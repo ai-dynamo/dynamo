@@ -137,6 +137,9 @@ type VolumeMount struct {
 	// mountPoint.
 	// +optional
 	MountPoint string `json:"mountPoint,omitempty"`
+	// SubPath specifics the subPath for the volume mount.
+	// Only used when UseAsCompilationCache is true
+	SubPath string `json:"subPath,omitempty"`
 	// UseAsCompilationCache indicates this volume should be used as a compilation cache.
 	// Only vLLM gets cache environment variables and a default mount point;
 	// other engines require mountPoint and only get the PVC mounted.
