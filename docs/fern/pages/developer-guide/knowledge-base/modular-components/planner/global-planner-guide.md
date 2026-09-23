@@ -225,7 +225,7 @@ What to keep from each profiling result:
 - Planner settings such as `prefill_engine_num_gpu` or `decode_engine_num_gpu`.
 - Any backend-specific flags that differ across pools.
 
-See [DGDR Templates](../../../../recipes/kubernetes-templates/dgdr.mdx) and [Profiler Guide](../profiler/profiler-guide.md) for DGDR details.
+See [DGDR Templates](../../../../recipes/examples/dgdr.mdx) and [Profiler Guide](../profiler/profiler-guide.md) for DGDR details.
 
 ## Step 2: Create The Control DGD
 
@@ -443,7 +443,7 @@ This keeps profiling and pool selection simple while still giving you one public
 
 - [Planner README](overview.md) — Planner overview and quick start
 - [Configure Planner](planner-guide.md) — Where each setting is documented, performance models, and retune
-- [DGDR Templates](../../../../recipes/kubernetes-templates/dgdr.mdx) — DGDR examples for generating per-pool configs
+- [DGDR Templates](../../../../recipes/examples/dgdr.mdx) — DGDR examples for generating per-pool configs
 - [Profiler Guide](../profiler/profiler-guide.md) — Pre-deployment profiling workflow
 - [Global Planner README](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/global_planner/README.md) — Centralized scale execution
 - [Global Router README](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/global_router/README.md) — Cross-pool request routing
