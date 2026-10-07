@@ -118,6 +118,7 @@ from .multimodal_utils.models.qwen_video_routing import (
     publish_vllm_qwen_video_processor_contract,
 )
 from .publisher import DYNAMO_COMPONENT_REGISTRY, StatLoggerFactory
+from .runtime_lora_protocol import publish_runtime_lora_capability
 from .snapshot import apply_restore_served_model_name, prepare_snapshot_engine
 from .state_agent import (
     StateAgentLifecycle,
@@ -1067,6 +1068,7 @@ async def register_vllm_model(
     """
     runtime_config = ModelRuntimeConfig()
     publish_recurrent_kv_layout(runtime_config, vllm_config)
+    publish_runtime_lora_capability(runtime_config, config, worker_type)
     max_gpu_lora_count = _base_model_lora_capacity(config, model_type)
     if max_gpu_lora_count is not None:
         # Lazy engine reload requires a locally registered adapter path.
