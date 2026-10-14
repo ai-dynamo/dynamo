@@ -338,6 +338,34 @@ fn drain_pending_mutations(
     }
 }
 
+/// Construction options for a single-threaded KV indexer.
+pub struct KvIndexerBuilder {
+    token: CancellationToken,
+    kv_block_size: u32,
+    metrics: Arc<KvIndexerMetrics>,
+    retention: Option<ApproximateRetentionConfig>,
+    shared_cache_provenance: bool,
+}
+
+impl KvIndexerBuilder {
+    pub fn retention(mut self, retention: ApproximateRetentionConfig) -> Self {
+        self.retention = Some(retention);
+        self
+    }
+
+    /// Keep per-block shared-cache eligibility so tree dumps can restore it.
+    /// Only needed when a dump consumer learns shared-cache identity from
+    /// replayed stores.
+    pub fn shared_cache_provenance(mut self, enabled: bool) -> Self {
+        self.shared_cache_provenance = enabled;
+        self
+    }
+
+    pub fn build(self) -> KvIndexer {
+        KvIndexer::from_builder(self)
+    }
+}
+
 /// The KV Indexer, managing the KV store and handling events and match requests.
 #[derive(Clone)]
 pub struct KvIndexer {
@@ -407,13 +435,47 @@ impl KvIndexer {
         metrics: Arc<KvIndexerMetrics>,
         retention: Option<ApproximateRetentionConfig>,
     ) -> Self {
+        let mut builder = Self::builder(token, kv_block_size, metrics);
+        builder.retention = retention;
+        builder.build()
+    }
+
+    /// Configure the indexer before its mutation thread starts.
+    pub fn builder(
+        token: CancellationToken,
+        kv_block_size: u32,
+        metrics: Arc<KvIndexerMetrics>,
+    ) -> KvIndexerBuilder {
+        KvIndexerBuilder {
+            token,
+            kv_block_size,
+            metrics,
+            retention: None,
+            shared_cache_provenance: false,
+        }
+    }
+
+    fn from_builder(builder: KvIndexerBuilder) -> Self {
         #[cfg(test)]
         {
-            Self::spawn(token, kv_block_size, metrics, retention, None)
+            Self::spawn(
+                builder.token,
+                builder.kv_block_size,
+                builder.metrics,
+                builder.retention,
+                builder.shared_cache_provenance,
+                None,
+            )
         }
         #[cfg(not(test))]
         {
-            Self::spawn(token, kv_block_size, metrics, retention)
+            Self::spawn(
+                builder.token,
+                builder.kv_block_size,
+                builder.metrics,
+                builder.retention,
+                builder.shared_cache_provenance,
+            )
         }
     }
 
@@ -429,7 +491,14 @@ impl KvIndexer {
         retention: Option<ApproximateRetentionConfig>,
     ) -> (Self, oneshot::Sender<()>) {
         let (release_tx, release_rx) = oneshot::channel();
-        let indexer = Self::spawn(token, kv_block_size, metrics, retention, Some(release_rx));
+        let indexer = Self::spawn(
+            token,
+            kv_block_size,
+            metrics,
+            retention,
+            false,
+            Some(release_rx),
+        );
         (indexer, release_tx)
     }
 
@@ -438,6 +507,7 @@ impl KvIndexer {
         kv_block_size: u32,
         metrics: Arc<KvIndexerMetrics>,
         retention: Option<ApproximateRetentionConfig>,
+        shared_cache_provenance: bool,
         #[cfg(test)] park: Option<oneshot::Receiver<()>>,
     ) -> Self {
         let (prune_config, approximate_lru_enabled) = match retention {
@@ -490,6 +560,9 @@ impl KvIndexer {
                     let mut dump_rx = dump_rx;
                     let mut flush_rx = flush_rx;
                     let mut trie = RadixTree::new();
+                    if shared_cache_provenance {
+                        trie.enable_shared_cache_provenance();
+                    }
                     let mut approximate_lru_lane = ApproximateLruLane::default();
                     let approximate_lru_rx = approximate_lru_rx;
 
