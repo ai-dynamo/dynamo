@@ -17,6 +17,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY
 from vllm.v1.engine.exceptions import EngineGenerateError
 
 import dynamo.llm as dynamo_llm
@@ -833,6 +835,34 @@ def test_should_register_model_fetch_weights_for_default_load_format():
     )
 
     assert should_register_model_ignore_weights(config) is False
+
+
+@pytest.mark.asyncio
+async def test_embedding_snapshot_selects_media_connector_before_engine_init(
+    tmp_path, monkeypatch
+):
+    vllm_main = _load_vllm_main()
+    monkeypatch.setattr(
+        AsyncEngineArgs,
+        "create_engine_config",
+        Mock(side_effect=RuntimeError("stop before model load")),
+    )
+    with patch.dict(
+        os.environ,
+        {
+            "DYN_SNAPSHOT_CONTROL_DIR": str(tmp_path),
+            "PROMETHEUS_MULTIPROC_DIR": str(tmp_path),
+            "VLLM_MEDIA_CONNECTOR": "http",
+        },
+    ):
+        with pytest.raises(RuntimeError, match="stop before model load"):
+            await vllm_main.worker(
+                ["--model", str(tmp_path), "--runner", "pooling", "--embedding-worker"]
+            )
+
+        name = os.environ["VLLM_MEDIA_CONNECTOR"]
+        assert name == "dynamo"
+        assert name in MEDIA_CONNECTOR_REGISTRY.name2class
 
 
 @pytest.mark.parametrize(
