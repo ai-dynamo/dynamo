@@ -24,6 +24,7 @@ from dynamo.vllm.health_check import (
     VllmHealthCheckPayload,
     VllmOmniHealthCheckPayload,
     VllmPrefillHealthCheckPayload,
+    VllmRerankHealthCheckPayload,
     VllmTranscriptionHealthCheckPayload,
 )
 
@@ -47,6 +48,7 @@ PAYLOAD_FACTORIES = [
         VllmEmbeddingHealthCheckPayload,
         id="VllmEmbeddingHealthCheckPayload",
     ),
+    pytest.param(VllmRerankHealthCheckPayload, id="VllmRerankHealthCheckPayload"),
 ]
 
 
@@ -161,3 +163,14 @@ def test_mask_mode_canary_passes_vllm_sampling_checks(cls):
     params = build_sampling_params_openai(text_payload, {})
     assert params.temperature > 0
     assert params.top_k > 0
+
+
+def test_rerank_payload_shape_matches_handler_contract():
+    """``VllmRerankHealthCheckPayload`` must produce the ``{model, query,
+    documents}`` shape that ``RerankWorkerHandler.generate`` reads."""
+    payload = VllmRerankHealthCheckPayload(
+        model_name="BAAI/bge-reranker-v2-m3"
+    ).to_dict()
+    assert payload["model"] == "BAAI/bge-reranker-v2-m3"
+    assert payload["query"] == "probe"
+    assert payload["documents"] == ["probe"]
