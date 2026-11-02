@@ -452,7 +452,7 @@ pub struct GenerateResponse {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct GenerateResponseOptions {
     include_logprobs: bool,
-    include_prompt_logprobs: bool,
+    pub(crate) include_prompt_logprobs: bool,
     include_prompt_token_ids: bool,
 }
 
@@ -652,6 +652,9 @@ pub(crate) struct GenerateAggregator {
     request_id: String,
     choices: HashMap<u32, GenerateChoiceAcc>,
     prompt_logprobs: Option<PromptLogprobs>,
+    /// Trailing prompt positions to drop: a retry's prompt ends with the
+    /// tokens already delivered as output.
+    retry_prompt_suffix: usize,
     kv_transfer_params: Option<Value>,
     kv_transfer_params_from_engine_data: bool,
     prompt_token_ids: Option<Vec<TokenIdType>>,
@@ -664,11 +667,29 @@ impl GenerateAggregator {
             request_id,
             choices: HashMap::new(),
             prompt_logprobs: None,
+            retry_prompt_suffix: 0,
             kv_transfer_params: None,
             kv_transfer_params_from_engine_data: false,
             prompt_token_ids: None,
             mm_placeholders: None,
         }
+    }
+
+    pub(crate) fn prompt_logprobs_delivered(&self) -> bool {
+        self.prompt_logprobs.is_some()
+    }
+
+    /// The next attempt's prompt ends with `delivered` output tokens; keep
+    /// only the original prompt's logprobs from it.
+    pub(crate) fn retry_after(&mut self, delivered: usize) {
+        self.retry_prompt_suffix = delivered;
+    }
+
+    /// Sampling masks cover a single attempt's tokens.
+    pub(crate) fn has_sampling_mask(&self) -> bool {
+        self.choices
+            .values()
+            .any(|choice| choice.sampling_mask.is_some())
     }
 
     pub(crate) fn apply_output(
@@ -685,7 +706,16 @@ impl GenerateAggregator {
             && self.prompt_logprobs.is_none()
             && let Some(prompt_logprobs) = engine_data.remove("prompt_logprobs")
         {
-            self.prompt_logprobs = Some(parse_prompt_logprobs(prompt_logprobs)?);
+            let mut prompt_logprobs = parse_prompt_logprobs(prompt_logprobs)?;
+            let Some(len) = prompt_logprobs.len().checked_sub(self.retry_prompt_suffix) else {
+                anyhow::bail!(
+                    "retry returned {} prompt logprobs for {} delivered tokens",
+                    prompt_logprobs.len(),
+                    self.retry_prompt_suffix
+                );
+            };
+            prompt_logprobs.truncate(len);
+            self.prompt_logprobs = Some(prompt_logprobs);
         }
         if options.include_prompt_token_ids
             && self.prompt_token_ids.is_none()
@@ -737,6 +767,7 @@ impl GenerateAggregator {
             kv_transfer_params_from_engine_data: _,
             prompt_token_ids,
             mm_placeholders,
+            retry_prompt_suffix: _,
         } = self;
 
         let mut choices: Vec<GenerateResponseChoice> = choices
@@ -911,6 +942,8 @@ impl GenerateStreamer {
         GenerateUsage::new(self.prompt_tokens, self.completion_tokens)
     }
 }
+
+pub(crate) mod migrate;
 
 #[cfg(test)]
 mod tests;
