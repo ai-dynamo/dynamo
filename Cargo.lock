@@ -4555,6 +4555,7 @@ dependencies = [
  "pep440_rs",
  "prost 0.14.6",
  "prost-types 0.14.6",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tempfile",
@@ -4564,6 +4565,7 @@ dependencies = [
  "tonic 0.14.6",
  "tonic-health 0.14.6",
  "tracing",
+ "uuid",
  "vllm-proto",
  "xxhash-rust",
 ]

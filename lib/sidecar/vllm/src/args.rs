@@ -3,13 +3,27 @@
 
 use dynamo_backend_common::transport::HttpEndpoint;
 use dynamo_sidecar_common::SidecarArgs;
-use dynamo_vllm::VllmEngineOptions;
+use dynamo_vllm::{KvConnector as EngineKvConnector, VllmEngineOptions};
 
 use std::num::NonZeroU32;
 
 fn parse_http_endpoint(raw: &str) -> Result<HttpEndpoint, String> {
     HttpEndpoint::parse(raw, "--vllm-http-endpoint").map_err(|error| error.to_string())
 }
+
+/// The vLLM KV-transfer connector the engine runs (`--kv-transfer-config`'s
+/// `kv_connector`).
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvConnector {
+    #[default]
+    #[value(name = "NixlConnector")]
+    Nixl,
+    #[value(name = "MooncakeConnector")]
+    Mooncake,
+}
+
+/// vLLM's default VLLM_MOONCAKE_BOOTSTRAP_PORT.
+pub(crate) const DEFAULT_MOONCAKE_BOOTSTRAP_PORT: u16 = 8998;
 
 #[derive(clap::Parser, Clone, Debug)]
 #[command(
@@ -33,6 +47,30 @@ pub struct Args {
     /// The value includes tensor, pipeline, prefill-context, and data parallelism.
     #[arg(long, env = "DYN_VLLM_RL_WORLD_SIZE")]
     pub vllm_rl_world_size: Option<NonZeroU32>,
+
+    /// The engine's KV-transfer connector.
+    #[arg(
+        long,
+        env = "DYN_VLLM_KV_CONNECTOR",
+        value_enum,
+        default_value = "NixlConnector"
+    )]
+    pub kv_connector: KvConnector,
+
+    /// Host the decode worker uses to reach this pod's Mooncake bootstrap
+    /// server, typically injected from `status.podIP`. Required when a prefill
+    /// worker runs `--kv-connector MooncakeConnector`.
+    #[arg(long, env = "DYN_VLLM_MOONCAKE_BOOTSTRAP_HOST")]
+    pub mooncake_bootstrap_host: Option<String>,
+
+    /// Mooncake bootstrap server port. Shares the engine's
+    /// VLLM_MOONCAKE_BOOTSTRAP_PORT variable.
+    #[arg(
+        long,
+        env = "VLLM_MOONCAKE_BOOTSTRAP_PORT",
+        default_value_t = DEFAULT_MOONCAKE_BOOTSTRAP_PORT
+    )]
+    pub mooncake_bootstrap_port: u16,
 }
 
 impl Args {
@@ -45,6 +83,12 @@ impl Args {
             http_endpoint: self.vllm_http_endpoint,
             rl_world_size: self.vllm_rl_world_size,
             structural_tag: common.dyn_structural_tag.take(),
+            kv_connector: match self.kv_connector {
+                KvConnector::Nixl => EngineKvConnector::Nixl,
+                KvConnector::Mooncake => EngineKvConnector::Mooncake,
+            },
+            mooncake_bootstrap_host: self.mooncake_bootstrap_host,
+            mooncake_bootstrap_port: self.mooncake_bootstrap_port,
             worker: common.worker_config(),
         }
     }
@@ -80,6 +124,12 @@ mod tests {
             "4",
             "--dyn-structural-tag",
             "false",
+            "--kv-connector",
+            "MooncakeConnector",
+            "--mooncake-bootstrap-host",
+            "10.0.0.1",
+            "--mooncake-bootstrap-port",
+            "8999",
             "--request-plane",
             "tcp",
             "--namespace",
@@ -121,6 +171,9 @@ mod tests {
         assert_eq!(options.rl_world_size, NonZeroU32::new(4));
         // An explicit `false`, which the engine must not turn back on.
         assert_eq!(options.structural_tag, Some(StructuralTagFlag(None)));
+        assert_eq!(options.kv_connector, EngineKvConnector::Mooncake);
+        assert_eq!(options.mooncake_bootstrap_host.as_deref(), Some("10.0.0.1"));
+        assert_eq!(options.mooncake_bootstrap_port, 8999);
 
         let worker = options.worker;
         assert_eq!(worker.runtime.request_plane.as_deref(), Some("tcp"));
@@ -149,5 +202,8 @@ mod tests {
         assert_eq!(options.structural_tag, None);
         assert_eq!(options.http_endpoint, None);
         assert_eq!(options.rl_world_size, None);
+        assert_eq!(options.kv_connector, EngineKvConnector::Nixl);
+        assert_eq!(options.mooncake_bootstrap_host, None);
+        assert_eq!(options.mooncake_bootstrap_port, 8998);
     }
 }
