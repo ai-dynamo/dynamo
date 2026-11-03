@@ -18,7 +18,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack, asynccontextmanager, closing, nullcontext
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, closing, nullcontext
 from dataclasses import replace
 from typing import (
     Any,
@@ -3630,6 +3630,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         admission_id=None,
         nvtx_stages=_nvtx.NO_STAGES,
     ):
+        gen = None
         try:
             # Log LoRA usage for this generation (debug level to avoid log spam)
             self._log_with_lora_context(
@@ -3881,6 +3882,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             logger.warning("Initiating Dynamo Runtime shutdown.")
             self.runtime.shutdown()
             os._exit(1)
+        finally:
+            if gen is not None:
+                await gen.aclose()
 
 
 class DecodeWorkerHandler(BaseWorkerHandler):
@@ -3969,18 +3973,20 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         request, context, request_id, nvtx_stages=nvtx_stages
                     )
 
-                async for chunk in _translate_vllm_client_errors(
-                    generator, request, request_id
+                async with (
+                    aclosing(generator),
+                    aclosing(_translate_vllm_client_errors(generator, request, request_id)) as translated,
                 ):
-                    if first_token:
-                        decode_timer.stop_interval()
-                        first_token = False
-                    if not self.use_vllm_tokenizer and not first_token_output_seen:
-                        token_ids = chunk.get("token_ids") or []
-                        if token_ids:
-                            first_token_output_seen = True
-                            context.notify_first_token()
-                    yield chunk
+                    async for chunk in translated:
+                        if first_token:
+                            decode_timer.stop_interval()
+                            first_token = False
+                        if not self.use_vllm_tokenizer and not first_token_output_seen:
+                            token_ids = chunk.get("token_ids") or []
+                            if token_ids:
+                                first_token_output_seen = True
+                                context.notify_first_token()
+                        yield chunk
         finally:
             nvtx_stages.close()
 
@@ -4437,7 +4443,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 accumulated_token_ids: dict[int, list[int]] = {}
                 accumulated_log_probs: dict[int, list[float]] = {}
                 try:
-                    async for tok in self.generate_tokens(
+                    token_generator = self.generate_tokens(
                         prompt,
                         sampling_params,
                         request_id,
@@ -4462,7 +4468,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             or want_engine_data
                             or _nvext_extra_field_requested(request, "routed_experts")
                         ),
-                    ):
+                    )
+                    await admission_stack.enter_async_context(aclosing(token_generator))
+                    async for tok in token_generator:
                         if artifact_forced_logprobs:
                             if client_logprob_width is None:
                                 tok = {
@@ -4664,10 +4672,12 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                 generator = self._generate_token_mode(
                     request, context, request_id, nvtx_stages=nvtx_stages
                 )
-                async for chunk in _translate_vllm_client_errors(
-                    generator, request, request_id
+                async with (
+                    aclosing(generator),
+                    aclosing(_translate_vllm_client_errors(generator, request, request_id)) as translated,
                 ):
-                    yield chunk
+                    async for chunk in translated:
+                        yield chunk
         finally:
             nvtx_stages.close()
 
@@ -4831,6 +4841,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                 self.runtime.shutdown()
                 os._exit(1)
 
+            await admission_stack.enter_async_context(aclosing(gen))
             async for res in gen:
                 if nvtx_stages.first_output_pending:
                     nvtx_stages.first_output()
