@@ -102,7 +102,7 @@ fn workers(params: &WorkloadParams) -> Vec<WorkerRequest> {
             data_parallel_size: Some(params.dp_size),
             max_num_batched_tokens: Some(params.max_num_batched_tokens as u64),
             total_kv_blocks: Some(params.num_gpu_blocks as u64),
-            is_eagle: Some(false),
+            lookahead_tokens: Some(0),
             ..WorkerRequest::default()
         })
         .collect()

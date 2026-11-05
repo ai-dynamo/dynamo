@@ -430,7 +430,7 @@ mod tests {
         let hash_options = BlockHashOptions {
             lora_name,
             cache_namespace: Some("tenant-ns"),
-            is_eagle: Some(hash_format == KvQueryHashFormat::DynamoEagleV1),
+            lookahead_tokens: Some(u32::from(hash_format == KvQueryHashFormat::DynamoEagleV1)),
             ..Default::default()
         };
         let local_hashes = compute_block_hash_for_seq(&tokens, block_size, hash_options);
