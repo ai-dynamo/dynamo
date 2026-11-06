@@ -47,6 +47,7 @@ from .sglang_prepost import (
     _effective_reasoning_parser_name,
     _get_history_tool_calls_count,
     _guided_output_requires_reasoning,
+    _is_named_tool_choice,
     _with_thinking_template_kwargs,
     convert_tools,
     create_parsers,
@@ -705,6 +706,12 @@ class SglangProcessor:
         """Parsers are passed in because the pool path must recreate them in the
         main process; they are not picklable.
         """
+        tool_choice = request.get("tool_choice")
+        named_tool = (
+            tool_choice["function"]["name"]
+            if _is_named_tool_choice(tool_choice)
+            else None
+        )
         recipe_parser = None
         if self.deepseek_spec is not None and not isinstance(
             tool_call_parser, JsonArrayParser
@@ -736,6 +743,7 @@ class SglangProcessor:
             ),
             tool_call_parser_name=self.tool_call_parser_name,
             named_zero_arg_tool=named_zero_arg_tool,
+            named_tool=named_tool,
             guided_json_is_content=_guided_json_is_content(dynamo_preproc),
             separate_reasoning=_client_wants_separate_reasoning(request),
             eos_token_ids=self.eos_token_ids,
