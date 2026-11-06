@@ -2160,10 +2160,16 @@ class SglangStreamingPostProcessor:
                 idx not in self._tool_call_args for idx in self._tool_call_names
             )
             should_reparse = False
+            # A complete early call does not prove streaming saw the whole array.
             # A call released whole by the delimiter gate reaches the
             # streaming parser in one chunk, and that parser reports one
             # event per chunk, so the full text is authoritative.
-            if missing_names or missing_args or self._released_whole_call:
+            if (
+                self._is_json_array_parser
+                or missing_names
+                or missing_args
+                or self._released_whole_call
+            ):
                 # Skip the re-parse when the accumulated text has no
                 # tool-call markers.  Avoids wasted `parse_non_stream`
                 # work on plain-text responses (common when tools are
