@@ -25,6 +25,7 @@ dynamo-global-router-store-dynamodb = { workspace = true }
 # For the PoolRelay protocol.
 dynamo-pool-relay = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }
+dynamo-error = { workspace = true }
 dynamo-runtime = { workspace = true }
 
 anyhow = { workspace = true }
