@@ -24,7 +24,7 @@ pub static DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION: LazyLock<bool> =
 
 /// Process-wide Jinja control-token handling. Enabled unless explicitly
 /// disabled. Read when the first prompt formatter is built.
-pub(crate) static REQUEST_CONTROL_TOKENS_AS_TEXT: LazyLock<bool> = LazyLock::new(|| {
+pub static REQUEST_CONTROL_TOKENS_AS_TEXT: LazyLock<bool> = LazyLock::new(|| {
     std::env::var(env_llm::DYN_REQUEST_CONTROL_TOKENS_AS_TEXT)
         .ok()
         .as_deref()
