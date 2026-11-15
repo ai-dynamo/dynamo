@@ -58,18 +58,18 @@ impl std::fmt::Display for RequestPhase {
 
 /// The worker selected for one phase of an attempt.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct RoutedWorker {
-    pub(crate) id: Option<u64>,
-    pub(crate) dp_rank: Option<u32>,
+pub struct RoutedWorker {
+    pub id: Option<u64>,
+    pub dp_rank: Option<u32>,
     /// Stored at routing time so metrics need no MDC lookup.
-    pub(crate) worker_type: Option<&'static str>,
+    pub worker_type: Option<&'static str>,
 }
 
 /// The workers of the latest routed attempt. Each field is first-write-wins within an attempt.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct RoutedWorkers {
-    pub(crate) prefill: RoutedWorker,
-    pub(crate) decode: RoutedWorker,
+pub struct RoutedWorkers {
+    pub prefill: RoutedWorker,
+    pub decode: RoutedWorker,
     /// A retry began, so its first write replaces these workers. Until then they still name
     /// the failed attempt, for a request that ends before it is routed again.
     superseded: bool,
@@ -231,7 +231,7 @@ pub struct RoutingData {
 
 impl RequestTracker {
     /// Apply metadata forwarded by a standalone router to this request's tracker.
-    pub(crate) fn ingest_routing_data(&self, data: RoutingData) {
+    pub fn ingest_routing_data(&self, data: RoutingData) {
         if let Some(timing) = data.timing {
             self.set_external_timing(timing);
         }
@@ -314,7 +314,7 @@ impl RequestTracker {
         *self.request_finish_time.lock() = Some(Instant::now());
     }
 
-    pub(crate) fn record_finish_if_missing(&self) {
+    pub fn record_finish_if_missing(&self) {
         self.request_finish_time
             .lock()
             .get_or_insert_with(Instant::now);
@@ -483,7 +483,7 @@ impl RequestTracker {
     }
 
     /// Start a migration retry: the next worker recorded replaces those of the failed attempt.
-    pub(crate) fn begin_retry(&self) {
+    pub fn begin_retry(&self) {
         self.workers.lock().superseded = true;
     }
 
@@ -558,12 +558,12 @@ impl RequestTracker {
     }
 
     /// Leave the request classifier's write handle, replacing an earlier dispatch's.
-    pub(crate) fn set_classifier_progress(&self, progress: RequestProgressUpdater) {
+    pub fn set_classifier_progress(&self, progress: RequestProgressUpdater) {
         *self.classifier_progress.lock() = Some(progress);
     }
 
     /// The request classifier's write handle from the latest dispatch, if any.
-    pub(crate) fn classifier_progress(&self) -> Option<RequestProgressUpdater> {
+    pub fn classifier_progress(&self) -> Option<RequestProgressUpdater> {
         self.classifier_progress.lock().clone()
     }
 
@@ -603,7 +603,7 @@ impl RequestTracker {
     }
 
     /// All worker fields under one lock, so they describe the same attempt.
-    pub(crate) fn workers(&self) -> RoutedWorkers {
+    pub fn workers(&self) -> RoutedWorkers {
         *self.workers.lock()
     }
 
