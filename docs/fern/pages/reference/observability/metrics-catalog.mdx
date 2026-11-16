@@ -67,10 +67,10 @@ For endpoints that canonicalize aliases, the `model` label holds the primary ser
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
 | `dynamo_frontend_metrics_start_time_seconds` | gauge | — | Unix timestamp in seconds when the HTTP frontend first initializes its metrics in this process. One series per frontend scrape target; all HTTP registries in the process expose the same fixed value. Planner uses it alongside request counters to detect a new exporter lifetime and reset its rate baseline. This is not the OS process start time or a model readiness signal. | Experimental |
-| `dynamo_frontend_active_requests` | gauge | `model` | Requests currently being handled by the frontend, from when the handler accepts the request, after body parsing, readiness checks, and validation, until the response stream completes. The top-level in-flight count with no stage breakdown. | |
+| `dynamo_frontend_active_requests` | gauge | `model` | Requests currently being handled by the frontend, from when the endpoint handler accepts the request until the response stream completes. On `/v1/completions`, images, and videos, a request is counted only after it passes validation; on `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, classify, rerank, and pooling, it is also counted while it is validated, including when validation rejects it. The top-level in-flight count with no stage breakdown. | |
 | `dynamo_frontend_stage_requests` | gauge | `stage`, `phase` | Requests currently in a given frontend pipeline stage. See [Stage values](metric-labels.mdx#stage-values) and [Phase values](metric-labels.mdx#phase-values). | |
 | `dynamo_frontend_inflight_requests` | gauge | `model` | In-flight requests, kept for backward compatibility. Use `dynamo_frontend_active_requests`, which has the same value. | Deprecated |
-| `dynamo_frontend_queued_requests` | gauge | `model` | Requests in the HTTP processing queue: counted from when the request passes validation until its first response token, or until it ends without one. Unlike `dynamo_frontend_awaiting_first_token_requests`, it does not count requests during validation or System One requests. | |
+| `dynamo_frontend_queued_requests` | gauge | `model` | Requests in the HTTP processing queue: counted from when the handler finishes validating the request (on `/v1/responses`, before validation) until its first response token, or until it ends without one. Unlike `dynamo_frontend_awaiting_first_token_requests`, it does not count System One requests, or requests being validated on `/v1/chat/completions`, `/v1/messages`, classify, rerank, and pooling. | |
 | `dynamo_frontend_awaiting_first_token_requests` | gauge | `model` | Admitted requests that have not produced an output token yet: being tokenized, queued, routed, or prefilled. Requests to endpoints that never stream tokens (embeddings, images, videos, tensors) stay here until they finish. | Experimental |
 | `dynamo_frontend_inflight_input_tokens` | gauge | `model`, `state` | Known prompt tokens of in-flight requests. `state` is `awaiting_first_token` (the requests in `dynamo_frontend_awaiting_first_token_requests`) or `generating`; sum over `state` for all in-flight prompt tokens. A request still being tokenized contributes zero. | Experimental |
 | `dynamo_frontend_input_tokens_total` | counter | `model` | Prompt tokens of admitted requests, counted at tokenization, including requests that fail or are cancelled before producing output. | Experimental |
@@ -80,13 +80,13 @@ For endpoints that canonicalize aliases, the `model` label holds the primary ser
 | `dynamo_frontend_disconnected_clients` | gauge | — | Client disconnects since the frontend started. The value only increases. Use `dynamo_frontend_model_cancellation_total`. The old value is `sum(dynamo_frontend_model_cancellation_total)`. | Deprecated |
 | `dynamo_frontend_time_to_first_token_seconds` | histogram | `model` | Time to first token in seconds. | |
 | `dynamo_frontend_inter_token_latency_seconds` | histogram | `model` | Inter-token latency in seconds. | |
-| `dynamo_frontend_request_duration_seconds` | histogram | `model` | End-to-end LLM request duration in seconds. | |
+| `dynamo_frontend_request_duration_seconds` | histogram | `model` | Time from when a frontend handler accepts the request until its response completes, in seconds, for every request in `dynamo_frontend_requests_total` (all endpoints and outcomes). | |
 | `dynamo_frontend_embedding_latency_seconds` | histogram | `model` | Latency of successful `/v1/embeddings` requests. | |
 | `dynamo_frontend_input_sequence_tokens` | histogram | `model` | Prompt length in tokens per request, recorded at the first output token. | |
 | `dynamo_frontend_output_sequence_tokens` | histogram | `model` | Output sequence length in tokens. | |
 | `dynamo_frontend_output_tokens_total` | counter | `model` | Total output tokens generated. | |
 | `dynamo_frontend_cached_tokens` | histogram | `model` | Prefix-cache hit tokens per request, as reported by the worker. | |
-| `dynamo_frontend_stage_duration_seconds` | histogram | `stage` | Time spent in each pipeline stage: `preprocess`, `route`, or `transport_roundtrip`. The `preprocess` stage is not recorded for `/v1/completions` or embeddings requests. | |
+| `dynamo_frontend_stage_duration_seconds` | histogram | `stage` | Time spent in each pipeline stage: `preprocess`, `route`, or `transport_roundtrip`. The `preprocess` stage is not recorded for `/v1/completions` or embeddings requests. `transport_roundtrip` also times the KV router's own queries to workers, such as the KV index recovery query it sends each worker when it starts. | |
 | `dynamo_frontend_tokenize_seconds` | histogram | — | Prompt tokenization time per request. Not recorded for `/v1/completions` or embeddings requests. | |
 | `dynamo_frontend_template_seconds` | histogram | — | Chat template rendering time per request. | |
 | `dynamo_frontend_tokenizer_latency_ms` | histogram | `operation` | Tokenizer latency in milliseconds, one observation per request: `tokenize` is the prompt's tokenization time, and `detokenize` is the average detokenization time per output token. | |
@@ -97,7 +97,7 @@ For endpoints that canonicalize aliases, the `model` label holds the primary ser
 | `dynamo_frontend_tokenizer_cache_cached_tokens_total` | counter | `model` | Tokens returned from the L1 tokenizer prefix cache. | |
 | `dynamo_frontend_tokenizer_cache_uncached_tokens_total` | counter | `model` | Tokens freshly encoded after an L1 tokenizer cache lookup. | |
 
-`dynamo_frontend_awaiting_first_token_requests`, `dynamo_frontend_inflight_input_tokens`, and `dynamo_frontend_input_tokens_total` have a zero-valued series for each registered model, and for `unknown_model`, before the first request. With `--dyn-chat-processor vllm` or `sglang`, chat requests skip Dynamo's preprocessor, so they record no `preprocess` stage and no template, tokenization, detokenization, or tokenizer-cache metrics.
+`dynamo_frontend_awaiting_first_token_requests`, `dynamo_frontend_inflight_input_tokens`, and `dynamo_frontend_input_tokens_total` have a zero-valued series for each registered model, and for `unknown_model`, before the first request. With `--dyn-chat-processor vllm` or `sglang`, chat requests skip Dynamo's preprocessor, so they record no `preprocess` stage and no template, tokenization, detokenization, or tokenizer-cache metrics, and their prompt tokens reach `dynamo_frontend_input_tokens_total` and `dynamo_frontend_inflight_input_tokens` only when the first response chunk reports them, so a request that fails before then adds none.
 
 Requests producing output tokens are `clamp_min(dynamo_frontend_active_requests - dynamo_frontend_awaiting_first_token_requests, 0)`; the clamp covers the two gauges being sampled a moment apart. Unlike the sum of `dynamo_frontend_input_sequence_tokens`, which is observed at the first output token, `dynamo_frontend_input_tokens_total` counts every admitted request when it is tokenized.
 
@@ -144,8 +144,8 @@ Counters for requests that end early: [cancellations](../../developer-guide/know
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
-| `dynamo_frontend_model_cancellation_total` | counter | [`request_type`](metric-labels.mdx#metric-specific-labels) | Request cancellations detected by the frontend: client disconnect or stream close. `endpoint` is the API route (`chat_completions`, `completions`, `embeddings`, …); `request_type` is `unary` or `stream`. | |
-| `dynamo_frontend_model_rejection_total` | counter | — | Overload responses surfaced to the client as HTTP 529 by default, for worker-scoped `WorkerOverloaded` and pool-scoped `ResourceExhausted` errors. Router queue rejections also return HTTP 529 but are not counted here; see `dynamo_frontend_router_admission_rejected_total`. | |
+| `dynamo_frontend_model_cancellation_total` | counter | [`request_type`](metric-labels.mdx#metric-specific-labels) | Request cancellations detected by the frontend: client disconnect or stream close. `endpoint` is the API route (`chat_completions`, `completions`, `responses`, `anthropic_messages`, …; `grpc_completions` for KServe gRPC completions); embeddings, classify, rerank, and pooling requests are never counted. `request_type` is `unary` or `stream`. | |
+| `dynamo_frontend_model_rejection_total` | counter | — | Overload responses surfaced to the client as HTTP 529 by default, for worker-scoped `WorkerOverloaded` and pool-scoped `ResourceExhausted` errors. Also counts System One and Decisions requests that the frontend refuses because its System One request or preprocessing capacity is exhausted. Router queue rejections also return HTTP 529 but are not counted here; see `dynamo_frontend_router_admission_rejected_total`. | |
 
 ### Per-Worker Load and Timing Gauges
 
@@ -226,7 +226,7 @@ Scope these queries to the target frontend and deployment. Evaluate each Fronten
 
 ### Model Metrics
 
-All `dynamo_frontend_model_*` gauges carry a `model` label. The gauges other than `dynamo_frontend_model_ready` are populated from worker backend registration. Each time a worker group for the model is committed or rebuilt, its configuration overwrites these values, so with several groups, such as prefill and decode, they show the most recently committed one. A worker that joins an existing group does not change them. `dynamo_frontend_model_total_kv_blocks`, `dynamo_frontend_model_max_num_seqs`, and `dynamo_frontend_model_max_num_batched_tokens` change only when the committed configuration reports a value: a group that omits one keeps the previous value, and the series is absent until some group reports it.
+All `dynamo_frontend_model_*` gauges carry a `model` label. The gauges other than `dynamo_frontend_model_ready` are populated from worker backend registration. Each time a worker group for the model is committed or rebuilt, its configuration overwrites these values, so with several groups, such as prefill and decode, they show the most recently committed one. A worker that joins or leaves a committed group normally does not change them; it does when it changes whether all of the group's workers publish the same Qwen video processor contract, because that rebuilds the group. Each LoRA adapter gets its own series, labeled with the adapter name and set from the adapter's registration when the adapter becomes available. When a model or adapter goes away, these gauges keep its series, with their last values, until the frontend restarts. `dynamo_frontend_model_total_kv_blocks`, `dynamo_frontend_model_max_num_seqs`, and `dynamo_frontend_model_max_num_batched_tokens` change only when the committed configuration reports a value: a group that omits one keeps the previous value, and the series is absent until some group reports it.
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
@@ -294,7 +294,7 @@ Health of the frontend's Tokio async runtime and of its request path to workers.
 | `dynamo_request_plane_send_seconds` | histogram | — | Time to send a request to a worker and receive its acknowledgement. | |
 | `dynamo_request_plane_roundtrip_ttft_seconds` | histogram | — | Time from sending a request until its first response arrives. | |
 | `dynamo_transport_tcp_bytes_sent_total` | counter | — | Request bytes sent over TCP. | |
-| `dynamo_transport_tcp_bytes_received_total` | counter | — | Acknowledgement bytes received over TCP. Streamed responses are not counted. | |
+| `dynamo_transport_tcp_bytes_received_total` | counter | — | Bytes of TCP acknowledgements received. A worker that accepts a request acknowledges it with an empty frame, so this grows only when a worker rejects one: an unknown endpoint, a worker at capacity, or a worker shutting down. Streamed responses are not counted. | |
 | `dynamo_transport_tcp_errors_total` | counter | — | Failed TCP requests, including send failures and timeouts. | |
 | `dynamo_transport_tcp_accept_backoff_total` | counter | — | Response-server accept failures caused by descriptor or memory exhaustion. | |
 | `dynamo_transport_nats_errors_total` | counter | `error_type` | NATS request errors. `error_type` is `max_payload_exceeded` (rejected before sending) or `request_failed`. Only with the NATS request plane. | |
@@ -303,7 +303,7 @@ Health of the frontend's Tokio async runtime and of its request path to workers.
 
 Emitted by backend workers (`python -m dynamo.vllm`, `python -m dynamo.sglang`, etc.) at `/metrics` on `DYN_SYSTEM_PORT`. Metrics registered on an endpoint carry the hierarchy labels (`dynamo_namespace`, `dynamo_component`, `dynamo_endpoint`) and `worker_id` — see [Runtime-injected labels](metric-labels.mdx#runtime-injected-labels). Metrics created on a component rather than an endpoint, such as `dynamo_backend_admission_*`, have no `dynamo_endpoint`, and `dynamo_work_handler_*` has no labels. Workers also expose their inference engine's own metrics; see [Engine Metrics](#engine-metrics).
 
-The request metrics below are recorded for every endpoint a process serves. vLLM workers also add `model` and `model_name` on their inference endpoints, except embedding, classify, and multimodal encode workers, which add only `model`. SGLang workers add `model`, except multimodal encode workers, which add `model` and `model_name`, and image and video diffusion workers, which add neither. TensorRT-LLM workers add `model` and `model_name` only with `--publish-kv-events`, `--publish-metrics`, or forward-pass metrics (`--fpm-trace` or `DYN_FORWARDPASS_METRIC_PORT`). Internal endpoints, such as the `worker_kv_query_source_*` endpoint the router uses to recover a worker's KV index, have no `model` label.
+The request metrics below are recorded for every endpoint a process serves. vLLM workers also add `model` and `model_name` on the endpoints they serve, except embedding, classify, and multimodal encode workers, which add only `model`. SGLang workers add `model`, except multimodal encode workers, which add `model` and `model_name`, and image and video diffusion workers, which add neither. TensorRT-LLM workers add `model` and `model_name` only with `--publish-kv-events`, `--publish-metrics`, or forward-pass metrics (`--fpm-trace` or `DYN_FORWARDPASS_METRIC_PORT`). Internal endpoints, such as the `worker_kv_query_source_*` endpoint the router uses to recover a worker's KV index, have no `model` label. Other processes that serve endpoints add `service` instead: `router` (standalone router), `kv_state_agent` (on its `health` endpoint only; its `control` endpoint adds no label), `pool_relay`, `global_router` (plus `type`: `prefill`, `decode`, or `agg`), `thunderagent_router`, or `squeeze_evolve`.
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
@@ -360,13 +360,13 @@ Workers that publish KV cache events to the router: vLLM and SGLang with `--kv-e
 | `dynamo_component_kv_publisher_zmq_filtered_events_total` | counter | `event_type`, `reason` | KV events filtered out before conversion. | |
 | `dynamo_component_kv_publisher_zmq_conversion_issues_total` | counter | `event_type`, `reason` | KV events dropped because they could not be converted. | |
 | `dynamo_component_kv_publisher_zmq_suspicious_events_total` | counter | `event_type`, `reason` | Suspicious KV events that were still forwarded. | |
-| `dynamo_component_worker_prefill_completion_enqueue_failures_total` | counter | `reason` | Prefill-completion events dropped because the local publish queue was full or closed. vLLM, SGLang, and TensorRT-LLM aggregated and decode workers only, whether or not they publish KV events. | |
+| `dynamo_component_worker_prefill_completion_enqueue_failures_total` | counter | `reason` | Prefill-completion events dropped because the local publish queue was full (`reason="full"`) or closed (`reason="closed"`). Aggregated and decode workers only: vLLM, SGLang, TensorRT-LLM, and the mocker, whether or not they publish KV events, and unified backend LLM workers unless KV routing is disabled. | |
 
 ### Engine State
 
-Label sets depend on the worker type:
+Embedding, classify, rerank, and image and video diffusion workers, SGLang multimodal workers, and vLLM multimodal encode workers do not export these gauges. Label sets depend on the worker type:
 
-- `python -m dynamo.vllm`, `dynamo.sglang`, and `dynamo.trtllm` add `model` and `dynamo_component` instead of the automatic labels. TensorRT-LLM updates the cache gauges only with `--publish-metrics` or forward-pass metrics (`--fpm-trace` or `DYN_FORWARDPASS_METRIC_PORT`).
+- `python -m dynamo.vllm`, `dynamo.sglang`, and `dynamo.trtllm` add `model` and `dynamo_component` instead of the automatic labels. TensorRT-LLM updates the cache gauges only with `--publish-metrics` or forward-pass metrics (`--fpm-trace` or `DYN_FORWARDPASS_METRIC_PORT`). SGLang updates them only with both `--enable-metrics` and `--kv-events-config`; otherwise they stay at 0.
 - [Unified backend](../../developer-guide/advanced-customizations/writing-custom-backends/writing-unified-backends.md) workers use the automatic labels plus `model` and `model_name`.
 
 | Metric | Type | Labels | Description | Status |
@@ -377,6 +377,8 @@ Label sets depend on the worker type:
 | `dynamo_component_model_load_time_seconds` | gauge | — | Time to load the model and start the engine. | |
 | `dynamo_component_drain_time_seconds` | gauge | — | Time a prefill worker waits at shutdown, after the grace period, before releasing the engine: until the engine reports its KV transfers done, or for `DYN_PREFILL_DRAIN_TIMEOUT_S` (default 30 seconds, capped at the graceful-shutdown timeout minus 5 seconds). No in-tree engine reports that yet, so prefill workers wait the full time. About 0 on aggregated and decode workers. Unified backend workers only. | |
 | `dynamo_component_cleanup_time_seconds` | gauge | — | Time spent releasing engine resources at shutdown. Unified backend workers only. | |
+
+`dynamo_component_gpu_cache_usage_percent` and `dynamo_component_total_blocks` report KV cache usage and size the same way for every engine, per DP rank. The engines' own metrics differ: vLLM reports the same usage value as `vllm:kv_cache_usage_perc`; SGLang's closest metrics are `sglang:token_usage` and `sglang:max_total_num_tokens`, in tokens rather than blocks; and TensorRT-LLM's `trtllm_kv_cache_utilization` has no DP rank label and, with attention data parallelism, reports rank 0 only. See [Metrics Comparison](metrics-comparison.md).
 
 ### Multimodal and Embedding Caches
 
@@ -404,7 +406,7 @@ The embedding cache metrics require `--multimodal-embedding-cache-capacity-gb` g
 
 ### TensorRT-LLM Metrics Computed by Dynamo
 
-TensorRT-LLM workers started with `--publish-metrics` add these to the engine's own `trtllm_*` metrics; the `trtllm_kv_transfer_*` metrics also need `--publish-per-request-metrics`. They carry `model_name`, `disaggregation_mode`, and `engine_type`, plus the labels Dynamo adds to [engine metrics](#engine-metrics).
+TensorRT-LLM workers started with `--publish-metrics` add these to the engine's own `trtllm_*` metrics. The `trtllm_kv_transfer_*` metrics also need `--publish-per-request-metrics`, and only decode workers, which receive the KV cache, record them. They carry `model_name`, `disaggregation_mode`, and `engine_type`, plus the labels Dynamo adds to [engine metrics](#engine-metrics).
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
@@ -434,7 +436,7 @@ vLLM workers with `--gms-shadow-mode` (GPU Memory Service shadow failover). Thes
 
 ## Router Metrics
 
-Emitted by every process that routes requests: the frontend, which serves them on its HTTP port, and the standalone router (`python -m dynamo.router`), which serves them on `DYN_SYSTEM_PORT`. The router adds `dynamo_namespace` and `dynamo_component` of the first worker component the process routes to (one value per process, even when it routes to both prefill and decode workers), and `worker_id`, which is the router's own ID in hex. The request metrics also carry `router_id`, the same ID in decimal. Not every metric appears in every deployment — see [Availability by Configuration](#availability-by-configuration).
+Emitted by every process that routes requests: the frontend, which serves them on its HTTP port, and the standalone router (`python -m dynamo.router`), which serves them on `DYN_SYSTEM_PORT`. The router adds `dynamo_namespace` and `dynamo_component` of the first worker component the process routes to (one value per process, even when it routes to both prefill and decode workers), and `worker_id`, which is the router's own ID in hex. The request metrics also carry `router_id`, the same ID in decimal. Not every metric appears in every deployment — see [Availability by Configuration](#availability-by-configuration). A frontend started with `--kserve-grpc-server` serves only the `dynamo_frontend_*` metrics in this section: its metrics port omits the `dynamo_component_*` router metrics, and it creates no `dynamo_router_*` metrics.
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
@@ -444,14 +446,14 @@ The `dynamo_component_router_worker_registered` sample can appear during schedul
 
 ### Router Request Metrics
 
-`dynamo_component_router_*` histograms and counters for aggregate request-level statistics. Populated per routing attempt in every router mode. In disaggregated serving, the prefill and decode hops record into the same series, so the request counters count a request once per hop, and the time-to-first-token and output-length histograms also get a prefill-hop sample when the prefill worker returns a token, as vLLM's does. The KV-specific metrics (`kv_hit_rate`, the [KV-cache reuse](#kv-cache-reuse-telemetry) counters, `non_max_overlap_selections_total`, and `overlap_blocks_lost`) are recorded only with `--router-mode kv`, and `non_max_overlap_selections_total` and `overlap_blocks_lost` only by a router that routes to prefill workers; in aggregated serving they stay at zero.
+`dynamo_component_router_*` histograms and counters for aggregate request-level statistics. Populated per routing attempt in every router mode. In disaggregated serving, the prefill and decode hops record into the same series, except for the `phase`-labeled input-length histogram and [KV-cache reuse](#kv-cache-reuse-telemetry) counters, so the request counters count a request once per hop, and the time-to-first-token and output-length histograms also get a prefill-hop sample when the prefill worker returns a token, as vLLM's does. The KV-specific metrics (`kv_hit_rate`, the KV-cache reuse counters, `non_max_overlap_selections_total`, and `overlap_blocks_lost`) are recorded only on hops that use KV routing, and `non_max_overlap_selections_total` and `overlap_blocks_lost` only by a router that routes to prefill workers; in aggregated serving they stay at zero.
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
 | `dynamo_component_router_requests_started_total` | counter | — | Requests admitted by the router scheduler. | |
 | `dynamo_component_router_requests_total` | counter | — | Total requests processed by the router. | |
 | `dynamo_component_router_time_to_first_token_seconds` | histogram | — | Time to first token in seconds. | |
-| `dynamo_component_router_inter_token_latency_seconds` | histogram | — | Average inter-token latency in seconds, recorded once per request when it completes. With `--router-mode kv`, it is recorded only when `--router-track-output-blocks` is set, as the request's running average at each output block, so a request adds one sample per output block; without the flag the histogram stays empty. | |
+| `dynamo_component_router_inter_token_latency_seconds` | histogram | — | Average inter-token latency of an attempt, in seconds. Without KV routing, one sample per dispatched attempt when its stream ends, including an attempt that fails or is cancelled after dispatch; attempts with fewer than two output tokens add none. With KV routing, recorded only when output-block tracking is on (`--router-track-output-blocks`, `DYN_ROUTER_TRACK_OUTPUT_BLOCKS`, or `router_track_output_blocks` in `--router-policy-config`), as the attempt's running average at each output-block boundary, so an attempt adds one sample per output block; otherwise the histogram stays empty. | |
 | `dynamo_component_router_input_sequence_tokens` | histogram | `phase`, `model` | Input sequence length per routing attempt, excluding query-only lookups. | |
 | `dynamo_component_router_output_sequence_tokens` | histogram | — | Output sequence length in tokens. | |
 | `dynamo_component_router_kv_hit_rate` | histogram | — | Predicted KV cache hit rate at routing time, from 0.0 to 1.0. | |
@@ -461,7 +463,7 @@ The `dynamo_component_router_worker_registered` sample can appear during schedul
 
 ### KV-Cache Reuse Telemetry
 
-The cache reuse funnel shows how much of the incoming prompt could be reused, and how much the worker reports reusing. Each step counts tokens, not requests. The first step, F0, is the tokens the router receives, recorded in every router mode: `dynamo_component_router_input_sequence_tokens_sum`. These counters record the other steps. They carry `router_id`, `model`, and `phase`, and are recorded only with `--router-mode kv`; they need no other flag:
+The cache reuse funnel shows how much of the incoming prompt could be reused, and how much the worker reports reusing. Each step counts tokens, not requests. The first step, F0, is the tokens the router receives, recorded in every router mode: `dynamo_component_router_input_sequence_tokens_sum`. These counters record the other steps. They carry `router_id`, `model`, and `phase`, and are recorded only on hops that use KV routing: with `--router-mode kv`, or for a worker set whose workers advertise `--router-mode kv`. They need no other flag:
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
@@ -474,7 +476,7 @@ Compare token increases over the same time window and matching KV-routing traffi
 vLLM, SGLang, and TensorRT-LLM workers report F4 on the final response chunk of each aggregated or prefill attempt, as `engine_data.kv_cache_hit` with `prompt_tokens` and `reused_tokens`. `reused_tokens` is the engine's per-request cached-token count, so it includes hits on host and storage tiers and KV connectors, the same tiers F2 and F3 count.
 
 - Disaggregated decode attempts do not report, because each engine counts the KV transferred from the prefill worker as cached; read worker reuse from the `prefill` phase. The exception is a decode attempt that prefills locally under conditional disaggregation, which reports under `phase="decode"`.
-- Attempts take their `phase` from the frontend's request tracker. A standalone router (`python -m dynamo.router`) does not set one, so all of its attempts are labeled `aggregated`.
+- Attempts take their `phase` from the frontend's request tracker. A standalone router (`python -m dynamo.router`) creates its own tracker for each request and never sets its phase, so all of its attempts are labeled `aggregated`.
 - The router counts a report only when its `prompt_tokens` equals the routed prompt length. Engines count multimodal prompts after placeholder expansion, so a multimodal report counts only when the router also routed on expanded tokens; TensorRT-LLM does not report multimodal requests. F2 and F3 count expanded routing tokens while F0 counts the unexpanded prompt, so multimodal ratios to F0 can exceed 100%.
 - With `n > 1`, vLLM and SGLang do not report. Later samples reuse the prompt blocks earlier samples just cached, vLLM keeps the first buffered sample's count when it merges outputs, and SGLang caches the prompt before running the samples.
 - Engines recompute the last prompt token, so a full-prefix hit reports at least one token less than F3, and up to one block less for vLLM.
@@ -482,7 +484,7 @@ vLLM, SGLang, and TensorRT-LLM workers report F4 on the final response chunk of 
 
 ### Per-Request Routing Overhead
 
-`dynamo_router_overhead_*` histograms (milliseconds) track time spent in each phase of the routing decision. Registered on the frontend port with only a `router_id` label (the frontend's discovery instance ID), without the `dynamo_namespace`, `dynamo_component`, and `worker_id` labels the router adds to its other metrics. Registered on every frontend and recorded only for KV routing decisions, so they stay at zero in non-KV modes. Not created on the standalone router.
+`dynamo_router_overhead_*` histograms (milliseconds) track time spent in each phase of the routing decision. Registered on the frontend port with only a `router_id` label (the frontend's discovery instance ID), without the `dynamo_namespace`, `dynamo_component`, and `worker_id` labels the router adds to its other metrics. Registered on every frontend except one started with `--kserve-grpc-server`, and recorded only for KV routing decisions, so they stay at zero in non-KV modes. Not created on the standalone router.
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
@@ -522,7 +524,7 @@ Each rejected attempt is counted once in `dynamo_frontend_router_admission_rejec
 | `dynamo_component_router_remote_indexer_query_failures_total` | counter | `router_id` | Failed overlap queries to a remote indexer. Only with `--use-remote-indexer`. | |
 | `dynamo_component_router_remote_indexer_write_failures_total` | counter | `router_id` | Failed routing-decision writes to a remote indexer. Only with `--use-remote-indexer`. | |
 
-`dynamo_component_kv_cache_events_applied` appears, at zero, once the router builds a local KV index: when the worker-selection policy requests `WorkerInputs::CACHE` or `WorkerInputs::KV_TRANSFER`, and either `--use-remote-indexer` is not set or `--router-predicted-ttl-secs` is set. It counts the KV events workers publish and the router's own predicted stores and expirations, which it makes with KV events disabled or with `--router-predicted-ttl-secs`. With `--router-event-threads 1`, TTL-based predicted events are not counted. The standalone indexer exposes the device-tier-only counter `dynamo_kvrouter_kv_cache_events_applied`; see [Standalone KV Indexer Metrics](#standalone-kv-indexer-metrics).
+`dynamo_component_kv_cache_events_applied` appears, at zero, once the router builds a local KV index: when the worker-selection policy requests `WorkerInputs::CACHE` or `WorkerInputs::KV_COPY` (formerly `KV_TRANSFER`), or a configured hint policy reads `KV_COPY`, and either `--use-remote-indexer` is not set or `--router-predicted-ttl-secs` is set. It counts the KV events workers publish and the router's own predicted stores and expirations, which it makes with KV events disabled or with `--router-predicted-ttl-secs`. With `--router-event-threads 1`, TTL-based predicted events are not counted. The standalone indexer exposes the device-tier-only counter `dynamo_kvrouter_kv_cache_events_applied`; see [Standalone KV Indexer Metrics](#standalone-kv-indexer-metrics).
 
 ### Shared KV Cache
 
@@ -531,8 +533,8 @@ Recorded only with `--shared-cache-type hicache`. These carry a `router_id` labe
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
 | `dynamo_component_router_shared_cache_hit_rate` | histogram | — | Fraction of request blocks found in the shared KV cache. | |
-| `dynamo_component_router_shared_cache_beyond_blocks` | histogram | — | Shared-cache blocks beyond the selected worker's device overlap. | |
-| `dynamo_router_shared_cache_errors_total` | counter | — | Failed shared-cache queries and subscriber errors. Frontend only; carries only `router_id`, like the [routing overhead](#per-request-routing-overhead) metrics. | |
+| `dynamo_component_router_shared_cache_beyond_blocks` | histogram | — | Shared-cache blocks beyond the selected worker's effective overlap (device blocks plus weighted host and disk hits, rounded). | |
+| `dynamo_router_shared_cache_errors_total` | counter | — | Failed shared-cache queries and subscriber errors. Frontend only, and not with `--kserve-grpc-server`; carries only `router_id`, like the [routing overhead](#per-request-routing-overhead) metrics. | |
 
 ### Active Sequence Synchronization
 
@@ -556,12 +558,12 @@ Track the active-request events each KV router applies to its view of worker loa
 
 ### Approximate Cache
 
-The approximate cache tracks likely-cached blocks when the router does not consume KV events. The two policy gauges are present on every KV router. The LRU metrics update only with `--router-approximate-cache-policy lru`, KV events disabled, and neither `--use-remote-indexer` nor `--serve-indexer`; with either of those, the router falls back to TTL.
+The approximate cache tracks likely-cached blocks when the router does not consume KV events. The two policy gauges are present on every KV router. The LRU metrics update only with `--router-approximate-cache-policy lru`, KV events disabled, and neither `--use-remote-indexer` nor `--serve-indexer`; with either of those, the router falls back to TTL. With several KV routers in one process, the policy gauges show the most recently started router and the LRU gauges the last one polled.
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
 | `dynamo_component_router_approximate_cache_configured_policy` | gauge | `policy` | 1 for the configured policy, `ttl` or `lru`; the `disabled` series is always 0. | Experimental |
-| `dynamo_component_router_approximate_cache_effective_policy` | gauge | `policy` | 1 for the policy in effect: `disabled` when the router builds no KV index, `lru` with the approximate LRU, and `ttl` otherwise, including when the router consumes KV events. | Experimental |
+| `dynamo_component_router_approximate_cache_effective_policy` | gauge | `policy` | 1 for the policy in effect: `disabled` when neither the worker-selection policy nor a hint policy reads the KV index, `lru` with the approximate LRU, and `ttl` otherwise, including with KV events or a remote indexer. | Experimental |
 | `dynamo_component_router_approximate_lru_ranks` | gauge | `policy` | Index ranks by retention policy: `lru` or `ttl_fallback`. | Experimental |
 | `dynamo_component_router_approximate_lru_blocks` | gauge | `state` | Blocks tracked by the approximate LRU, by state. | Experimental |
 | `dynamo_component_router_approximate_lru_leases` | gauge | — | Live request leases. | Experimental |
@@ -577,20 +579,24 @@ The approximate cache tracks likely-cached blocks when the router does not consu
 
 Not all router metrics appear in every deployment. This matrix shows which groups are **registered** and **populated** in each configuration.
 
+Columns name the router mode in effect for a worker set. The frontend's `--router-mode` applies unless the set's workers pass their own `--router-mode` (vLLM, SGLang, TensorRT-LLM, and the mocker), which replaces it for that set: for example, KV-routed prefill in front of round-robin decode.
+
 | Metric group | Frontend + KV (agg) | Frontend + KV (disagg) | Frontend + non-KV | Standalone router |
 |---|---|---|---|---|
-| `dynamo_component_router_*` | Registered and populated; `non_max_overlap_selections_total`, `overlap_blocks_lost`, and `kv_transfer_estimated_latency_seconds` stay at zero | Registered and populated | Request, latency, and sequence-length metrics populated; `kv_hit_rate`, `non_max_overlap_selections_total`, `overlap_blocks_lost`, and the shared-cache histograms **always zero**; other KV-specific metrics **not created** | Populated (on `DYN_SYSTEM_PORT`) |
+| `dynamo_component_router_*` | Registered and populated; `inter_token_latency_seconds` stays empty unless output-block tracking is on; `non_max_overlap_selections_total`, `overlap_blocks_lost`, and `kv_transfer_estimated_latency_seconds` stay at zero | Registered and populated; `inter_token_latency_seconds` stays empty unless output-block tracking is on | Request, latency, and sequence-length metrics populated; `kv_hit_rate`, `non_max_overlap_selections_total`, `overlap_blocks_lost`, and the shared-cache histograms **always zero**; other KV-specific metrics **not created** | Populated (on `DYN_SYSTEM_PORT`); `inter_token_latency_seconds` stays empty unless output-block tracking is on |
 | `dynamo_router_overhead_*` | Registered and populated | Registered and populated | Registered, **always zero** | **Not created** |
 | `dynamo_frontend_router_queue_*` | Registered; populated when a CLI or policy-class queue threshold is set | Registered; populated when a CLI or policy-class queue threshold is set | **Not registered** | **Not created** |
 | `dynamo_frontend_router_admission_*` | Registered and populated | Registered and populated | **Not registered** | **Not created** |
-| `dynamo_component_kv_cache_events_applied` | Populated by KV events, or by predicted events when KV events are disabled, except TTL predictions with `--router-event-threads 1` | Populated by KV events, or by predicted events when KV events are disabled, except TTL predictions with `--router-event-threads 1` | **Not registered** | Populated by KV events, or by predicted events when KV events are disabled, except TTL predictions with `--router-event-threads 1` |
-| `dynamo_frontend_worker_*` | Registered and populated | Registered and populated (`worker_type` = `prefill`/`decode`) | `worker_last_*` populated (`worker_type` = `decode`); `worker_active_*` absent | **Not created** |
+| `dynamo_component_kv_cache_events_applied` | Registered once the router builds a local KV index, otherwise absent; populated by KV events and predicted events, as described in [KV Indexer Metrics](#kv-indexer-metrics) | Registered once the router builds a local KV index, otherwise absent; populated by KV events and predicted events, as described in [KV Indexer Metrics](#kv-indexer-metrics) | **Not registered** | Registered once the router builds a local KV index, otherwise absent; populated by KV events and predicted events, as described in [KV Indexer Metrics](#kv-indexer-metrics) |
+| `dynamo_frontend_worker_*` | Registered and populated | Registered and populated (`worker_type` = `prefill`/`decode`) | `worker_last_*` populated (`worker_type` = `decode`, or `prefill`/`decode` in disaggregated serving); `worker_active_*` absent | **Not created** |
 
 **Key:**
 
 - **Registered and populated** — the metric appears at `/metrics` with real values.
 - **Registered, always zero** — the metric appears at `/metrics` but is never incremented (useful for dashboards that expect it to exist).
 - **Not registered / Not created** — the metric does not appear at `/metrics` at all.
+
+With `--kserve-grpc-server`, only the `dynamo_frontend_*` rows apply to the frontend: `dynamo_component_*` is not served and `dynamo_router_overhead_*` is not created.
 
 ## Every Process
 
@@ -647,7 +653,7 @@ Exposed by `python -m dynamo.planner` at `/metrics` on its own port, set by `met
 | `dynamo_planner_load_scaling_decision` | gauge | `dynamo_planner_load_scaling_decision` | Reason for the latest load-based scaling decision. A Prometheus Enum: the label, named after the metric, holds the reason. One series per reason; the current one is 1. | |
 | `dynamo_planner_throughput_scaling_decision` | gauge | `dynamo_planner_throughput_scaling_decision` | Reason for the latest throughput-based scaling decision. A Prometheus Enum: the label, named after the metric, holds the reason. One series per reason; the current one is 1. | |
 | `dynamo_planner_signal_unavailable` | gauge | `component`, `signal` | 1 if a required planner input was unavailable at its latest observation. | Experimental |
-| `dynamo_planner_degraded_signals_total` | counter | `component`, `signal` | Times a required input was unavailable for 3 observations in a row. | Experimental |
+| `dynamo_planner_degraded_signals_total` | counter | `component`, `signal` | Streaks in which a required input was unavailable for 3 observations in a row. A streak counts once, when it reaches 3. | Experimental |
 | `dynamo_planner_power_budget_total_watts` | gauge | — | Configured total GPU power budget, in watts. Set only with power awareness enabled; 0 otherwise. | |
 | `dynamo_planner_power_projected_watts` | gauge | — | Projected GPU power draw at the current replica counts, in watts. Set only with power awareness enabled; 0 otherwise. | |
 | `dynamo_planner_power_budget_utilization` | gauge | — | Projected power divided by the budget. Set only with power awareness enabled; 0 otherwise. Use `dynamo_planner_power_projected_watts / dynamo_planner_power_budget_total_watts`, which has the same value once both are set. | Deprecated |
@@ -660,7 +666,7 @@ Exposed by `python -m dynamo.planner` at `/metrics` on its own port, set by `met
 | `dynamo_planner_plugin_latency_seconds` | histogram | `plugin_id`, `stage` | Latency of successful plugin calls. In the propose, reconcile, and constrain stages the plugins run concurrently, and each call records the time until the slowest one in its stage finishes. | |
 | `dynamo_planner_plugin_circuit_state` | gauge | `plugin_id` | Circuit breaker state per plugin: 0 closed, 0.5 half open, 1 open. | |
 | `dynamo_planner_plugin_held_over_total` | counter | `plugin_id`, `stage` | Times a plugin's cached result was reused instead of calling it. Use `dynamo_planner_plugin_evaluations_total{result="held_over"}`, which has the same value. | Deprecated |
-| `dynamo_planner_plugin_cache_age_seconds` | gauge | `plugin_id` | Age of each plugin's cached result. | |
+| `dynamo_planner_plugin_cache_age_seconds` | gauge | `plugin_id` | Age of a plugin's cached result at the latest tick that reused it instead of calling the plugin. It keeps that value until the next reuse. | |
 | `dynamo_planner_plugin_override_active` | gauge | `plugin_id`, `stage`, `override_type` | 1 for each override type (`SET`, `AT_LEAST`, `AT_MOST`, or `REJECT`) the plugin returned in the stage at its latest evaluation, whether or not the override won the merge. | |
 | `dynamo_planner_reconcile_clamped_total` | counter | `sub_component_type`, `source` | Times the reconcile stage clamped the replica count to a floor or ceiling. | |
 | `dynamo_planner_constrain_capped_total` | counter | `sub_component_type`, `source` | Times the constrain stage clamped the final replica count to a floor or ceiling. | |
@@ -673,7 +679,7 @@ Exposed by `python -m dynamo.planner` at `/metrics` on its own port, set by `met
 
 ### Live Retune
 
-Recorded when live retune is configured (`retune` in the planner configuration), and by a planner without `retune` while it cleans up after a removed live retune: resetting the routers it changed and deleting its Leases. See [Planner Live Retune](../../kubernetes/auto-deployment/planner-live-retune.md).
+Recorded when live retune is configured (`retune` in the planner configuration), and by a planner without `retune` while it cleans up after a removed live retune: resetting the routers it changed, then deleting its DGDR Requests and both of its Leases. See [Planner Live Retune](../../kubernetes/auto-deployment/planner-live-retune.md).
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
@@ -685,14 +691,14 @@ Recorded when live retune is configured (`retune` in the planner configuration),
 | `dynamo_planner_retune_initialized` | gauge | — | 1 once the leader finished initializing from the persisted state. | Experimental |
 | `dynamo_planner_retune_rollback_pending` | gauge | — | 1 while routers are being reset to their startup parameters. | Experimental |
 | `dynamo_planner_retune_controller_generation` | gauge | — | Generation of the installed retune controller; it grows on each rebuild. | Experimental |
-| `dynamo_planner_retune_baseline_score` | gauge | — | Objective score of the current parameters on the latest launched window; NaN when not scored. | Experimental |
-| `dynamo_planner_retune_best_score` | gauge | — | Best candidate score on the latest launched window; NaN when there is none. | Experimental |
-| `dynamo_planner_retune_sweep_seconds` | gauge | — | Wall-clock duration of the latest sweep; NaN when it did not run. | Experimental |
-| `dynamo_planner_retune_missing_candidates` | gauge | — | Candidates of the latest sweep without a score. | Experimental |
+| `dynamo_planner_retune_baseline_score` | gauge | — | Objective score of the current parameters on the latest decided window that launched a sweep; NaN when not scored. | Experimental |
+| `dynamo_planner_retune_best_score` | gauge | — | Best candidate score on the latest decided window that launched a sweep; NaN when there is none. | Experimental |
+| `dynamo_planner_retune_sweep_seconds` | gauge | — | Wall-clock duration of the sweep of the latest decided window that launched one; NaN when it did not run. | Experimental |
+| `dynamo_planner_retune_missing_candidates` | gauge | — | Candidates without a score in the sweep of the latest decided window that launched one. | Experimental |
 | `dynamo_planner_retune_router_converged` | gauge | — | 1 when every frontend router holds the target policy parameters. | Experimental |
 | `dynamo_planner_retune_router_patch_errors_total` | counter | `code` | Failed `/router_policy` PATCH or reset calls, by HTTP status or error kind. | Experimental |
 | `dynamo_planner_retune_trace_sink_missing` | gauge | `pod` | 1 for a Ready frontend pod without its own trace segment directory. | Experimental |
-| `dynamo_planner_retune_trace_dropped_members_total` | counter | — | Runs of trace bytes without a valid gzip member that window cuts skipped, such as corrupt members or a segment's unfinished last write. A run counts once, however many members it held. | Experimental |
+| `dynamo_planner_retune_trace_dropped_members_total` | counter | — | Runs of trace bytes without a valid gzip member that window cuts skipped, such as corrupt members or a segment's unfinished last write. A run counts once, however many members it held. Counted when the window's decision is persisted, and only for a cut that read the trace and succeeded: a cut that fails (for example as `trace_corrupt`) or reuses an existing window file adds nothing. | Experimental |
 
 ## Standalone KV Indexer Metrics
 
@@ -700,7 +706,7 @@ Recorded when live retune is configured (`retune` in the planner configuration),
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
-| `dynamo_kvindexer_requests_total` | counter | `endpoint`, `method` | HTTP requests handled, excluding `/metrics`. | |
+| `dynamo_kvindexer_requests_total` | counter | `endpoint`, `method` | HTTP requests handled, excluding `/metrics`. Requests to a path the indexer does not serve are not counted here or in `dynamo_kvindexer_errors_total`. | |
 | `dynamo_kvindexer_request_duration_seconds` | histogram | `endpoint` | HTTP request latency. | |
 | `dynamo_kvindexer_errors_total` | counter | `endpoint`, `status_class` | HTTP error responses, `4xx` or `5xx`. | |
 | `dynamo_kvindexer_models` | gauge | — | Active model and routing-group indexers. | |
@@ -721,13 +727,13 @@ Recorded when live retune is configured (`retune` in the planner configuration),
 
 ## Power Agent Metrics
 
-Emitted by the power agent, a DaemonSet (`deploy/power-agent`) that enforces the per-GPU power limits set by the `dynamo.nvidia.com/gpu-power-limit` Pod annotation. It serves them at `/metrics` on `--prometheus-port` (`PROMETHEUS_PORT`); the default, `0`, turns the endpoint off, and the Helm chart sets `9100`.
+Emitted by the power agent, a DaemonSet (`deploy/power-agent`) that enforces the per-GPU power limits set by the `dynamo.nvidia.com/gpu-power-limit` Pod annotation. It serves them at `/metrics` on `--prometheus-port` (`PROMETHEUS_PORT`); the default, `0`, turns the endpoint off, and the Helm chart sets `9100`. The agent reconciles every 15 seconds and rewrites every cap each time, so its counters count again in every cycle a condition holds: a GPU that stays shared, clamped, or unwritable keeps adding to them.
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
 | `dynamo_power_agent_applied_limit_watts` | gauge | `gpu` | Power limit last applied to, or read back from, each GPU, in watts. `gpu` is the actuator's GPU index; with the DCGM actuator, a GPU that moves to a new index leaves its old series until the agent restarts. | |
-| `dynamo_power_agent_multi_pod_gpu_total` | counter | `disposition` | Times a GPU had more than one Pod: `agree` when their caps match, `conflict` when they differ. | |
-| `dynamo_power_agent_apply_failures_total` | counter | — | Times a cap could not be applied: the NVML or DCGM write failed, or the DCGM actuator could not verify the GPU's identity before writing. | |
+| `dynamo_power_agent_multi_pod_gpu_total` | counter | `disposition` | Reconcile cycles in which a GPU ran more than one Pod that carries the annotation, counted per GPU: `agree` when every Pod's annotation parses to the same cap, `conflict` when the caps differ or any Pod's annotation is not an integer (the agent then applies its safe default). | |
+| `dynamo_power_agent_apply_failures_total` | counter | — | Times a cap could not be applied: the NVML or DCGM write failed, or the DCGM actuator could not read the GPU's power-limit range or verify its identity before writing. | |
 | `dynamo_power_agent_safe_default_applied_total` | counter | — | Times the agent applied its safe-default cap, after a conflict between Pods or an annotation it could not parse. | |
 | `dynamo_power_agent_cap_clamped_total` | counter | `direction` | Times a requested cap was clamped to the GPU's supported range: `min` (raised to the minimum) or `max` (lowered to the maximum). | |
 | `dynamo_power_agent_k8s_list_failures_total` | counter | — | Times listing the node's Pods failed, so the agent skipped that reconcile cycle and kept the caps already applied. | |
@@ -746,7 +752,7 @@ These metrics show where the EPP spends a request's time and when its async runt
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
-| `dynamo_epp_stage_duration_seconds` | histogram | `model`, [`stage`](metric-labels.mdx#epp-stage-values) | Time one routed request spends in each EPP stage. `receive_body`, `pick`, `rewrite`, and `first_response` together split the EPP's part of a request's time to first token. | Experimental |
+| `dynamo_epp_stage_duration_seconds` | histogram | `model`, [`stage`](metric-labels.mdx#epp-stage-values) | Time one routed request spends in each EPP stage. `receive_body`, `model_probe`, `pick`, `rewrite` (recorded only when the EPP rewrites the body), and `first_response` together split the EPP's part of a request's time to first token. | Experimental |
 | `dynamo_epp_event_loop_delay_seconds` | histogram | — | How late a 10 ms sleep on the EPP's async runtime wakes. It runs late only when no worker thread services the runtime's timers, so it shows stalls of the whole runtime, not of one task. | Experimental |
 | `dynamo_epp_task_poll_seconds` | histogram | [`task`](metric-labels.mdx#epp-task-values) | Task polls that held an async worker thread at least `DYN_EPP_TASK_METRICS_MIN_US`. The work a poll runs through `block_in_place` does not count, nor does the rest of the poll once another thread has taken its worker over. Recorded only with `DYN_EPP_TASK_METRICS=1`. | Experimental |
 | `dynamo_epp_task_schedule_delay_seconds` | histogram | [`task`](metric-labels.mdx#epp-task-values) | Waits of at least `DYN_EPP_TASK_METRICS_MIN_US` between a task being woken and being polled. Long waits of `task="h2_connection"` mean a gateway connection, and every stream on it, stood still. Recorded only with `DYN_EPP_TASK_METRICS=1`. | Experimental |
@@ -764,7 +770,7 @@ Emitted by the Global Frontend at `/metrics` on its serving port. It forwards ea
 | `dynamo_global_frontend_response_errors_total` | counter | `pool`, `region` | Successful responses whose body broke off before it ended, for example because the pool frontend restarted mid-stream. The client's response ends early. | Experimental |
 | `dynamo_global_frontend_inflight_requests` | gauge | `pool`, `region` | Requests this Global Frontend has sent to each pool and not yet finished. Other replicas count their own. Read at scrape time for the routable pools, so a pool that stops being routable loses its series. | Experimental |
 
-For a streaming request, a Dynamo pool frontend sends its headers once a worker has the request, so a request the client gives up on while a worker queues it counts under its status in `dynamo_global_frontend_requests_total`, not as `cancelled`. A non-streaming response's headers arrive with its complete body, so a non-streaming request the client abandons before it completes counts as `cancelled`. `local` is `true` for a pool in the Global Frontend's `--region`, `false` for one elsewhere, and `unknown` without `--region`; the share of requests kept in the region is the `local="true"` rate over the total. A body over `DYN_HTTP_BODY_LIMIT_MB` gets 413 before it is read and is not counted as a rejection.
+For a streaming request, a Dynamo pool frontend sends its headers once a worker has the request, or, with `DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS` set, once the first token arrives or that window ends. A request the client gives up on after that, while a worker still queues it, counts under its status in `dynamo_global_frontend_requests_total`, not as `cancelled`. A non-streaming response's headers arrive with its complete body, so a non-streaming request the client abandons before it completes counts as `cancelled`. `local` is `true` for a pool in the Global Frontend's `--region`, `false` for one elsewhere, and `unknown` without `--region`; the share of requests kept in the region is the `local="true"` rate over the total. A body over `DYN_HTTP_BODY_LIMIT_MB` gets 413 before it is read and is not counted as a rejection.
 
 If the pool frontend sends SSE keep-alives before the first token, the first keep-alive counts as the first byte: at the `DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS` interval when set, or after 15 seconds for a request whose output a reasoning parser may hold back. The time-to-first-byte and duration histograms use the `dynamo_frontend_time_to_first_token_seconds` and `dynamo_frontend_request_duration_seconds` default buckets.
 
@@ -779,7 +785,7 @@ With `--router-policy affinity`, the Global Frontend also records how it keeps s
 | `dynamo_global_frontend_overhead_affinity_store_ms` | histogram | — | Time each session request spent in affinity storage, in milliseconds: its lookups, writes, and retry, cut off at `--affinity-timeout-ms` (default 20). Not recorded while the breaker is open. Uses the buckets of `dynamo_router_overhead_shared_cache_query_ms`. | Experimental |
 
 <ParamField path="dynamo_global_frontend_overhead_selection_ms" type="histogram">
-  **Experimental.** Time to select a pool for a request, in milliseconds, with either selection path (`--use-selection-core` or not) and any `--router-policy`. Counts every request that reaches selection, also one that no pool can take. No labels: a process runs one path and one policy, so compare paths across runs. Unit and buckets match the router's `dynamo_router_overhead_*_ms` histograms.
+  **Experimental.** Time to select a pool for a request, in milliseconds, with either selection path (`--use-selection-core` or not) and any `--router-policy`. Counts every request that reaches selection, also one that no pool can take. No labels: a process runs one path and one policy, so compare paths across runs. Unit and buckets match the router's `dynamo_router_overhead_*_ms` histograms other than `dynamo_router_overhead_block_hashing_ms` and `dynamo_router_overhead_seq_hashing_ms`.
 </ParamField>
 
 ## Mocker Metrics

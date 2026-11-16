@@ -45,7 +45,7 @@ Added by `create_metric()` in `lib/runtime/src/metrics.rs` for every metric regi
 
 ## Registration-time labels
 
-Passed via `metrics_labels=` when the worker calls `serve_endpoint()`. Not auto-injected, so presence depends on the backend.
+Passed via `metrics_labels=` when a worker or other process calls `serve_endpoint()`. Not auto-injected, so presence depends on the backend or process.
 
 <ParamField path="model" type="string">
   `[Shared]` The model being served (OpenAI-style label). Added on inference endpoints by vLLM workers, and by SGLang and TensorRT-LLM workers other than image and video diffusion workers; TensorRT-LLM workers add it only with `--publish-kv-events`, `--publish-metrics`, or forward-pass metrics. Internal endpoints, such as `worker_kv_query_source_*`, do not carry it. [Component Metrics](metrics-catalog.mdx#component-metrics) lists the labels each backend adds. Example: `Qwen/Qwen3-0.6B`.
@@ -55,9 +55,21 @@ Passed via `metrics_labels=` when the worker calls `serve_endpoint()`. Not auto-
   `[Shared]` Same model identifier under a second label name, retained for engine-native and dashboard back-compat. Added together with `model` by TensorRT-LLM workers, by SGLang multimodal encode workers, and by vLLM workers other than embedding, classify, and multimodal encode workers. Other SGLang workers add only `model`. Example: `Qwen/Qwen3-0.6B`.
 </ParamField>
 
+<ParamField path="service" type="string">
+  `[Shared]` The process that serves the endpoint, added by processes other than backend workers, which add `model` instead. The KV state agent adds it only on its `health` endpoint. Example: `router`.
+
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>router</Badge> <Badge intent="note" minimal>kv_state_agent</Badge> <Badge intent="note" minimal>pool_relay</Badge> <Badge intent="note" minimal>global_router</Badge> <Badge intent="note" minimal>thunderagent_router</Badge> <Badge intent="note" minimal>squeeze_evolve</Badge></span>
+</ParamField>
+
+<ParamField path="type" type="string">
+  `[Shared]` On the global router's endpoints, together with `service="global_router"` — the role of the endpoint.
+
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>prefill</Badge> <Badge intent="note" minimal>decode</Badge> <Badge intent="note" minimal>agg</Badge></span>
+</ParamField>
+
 ## Metric-specific labels
 
-Added by an individual metric family. Each label appears only on the metrics noted.
+Added by an individual metric family. Each entry below describes the label on the metrics it names. Other metrics reuse some of these names, such as `stage`, `state`, `reason`, `outcome`, `status`, and `error_type`, with values of their own; their [Metrics Catalog](metrics-catalog.mdx) rows describe those values.
 
 <ParamField path="error_type" type="string">
   `[Shared]` On `dynamo_component_errors_total` — the stage of request handling that failed. See [Component error types](#component-error-types) for the enumeration.
@@ -95,8 +107,8 @@ Added by an individual metric family. Each label appears only on the metrics not
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>prefill</Badge> <Badge intent="note" minimal>decode</Badge> <Badge intent="note" minimal>encode</Badge></span>
 </ParamField>
 
-<ParamField path="dp_rank" type="integer">
-  `[Shared]` On `dynamo_frontend_worker_*` — the data-parallel rank of the worker. Example: `0`.
+<ParamField path="dp_rank" type="string">
+  `[Shared]` The data-parallel rank of the worker, in decimal. On `dynamo_frontend_worker_*`, `dynamo_component_router_worker_registered`, the [Engine State](metrics-catalog.mdx#engine-state) gauges, `dynamo_backend_admission_*`, the embedding cache metrics that the vLLM scheduler records, and the planner's per-engine gauges. `dynamo_backend_admission_*` uses `unspecified` for unranked requests, and the `dynamo_frontend_worker_*` timing gauges use `none` when the rank is unknown. Example: `0`.
 </ParamField>
 
 <ParamField path="request_phase" type="string">
@@ -126,25 +138,25 @@ Added by an individual metric family. Each label appears only on the metrics not
 </ParamField>
 
 <ParamField path="request_type" type="string">
-  `[Shared]` On `dynamo_frontend_model_cancellation_total` — whether the cancelled request was unary or streaming.
+  `[Shared]` On `dynamo_frontend_requests_started_total`, `dynamo_frontend_requests_total`, and `dynamo_frontend_model_cancellation_total` — whether the request was unary or streaming.
 
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>unary</Badge> <Badge intent="note" minimal>stream</Badge></span>
 </ParamField>
 
 <ParamField path="status" type="string">
-  `[Shared]` On `dynamo_component_kv_cache_events_applied` — the outcome of applying a KV cache event to the router's radix-tree index.
+  `[Shared]` On `dynamo_component_kv_cache_events_applied`, and on `dynamo_kvrouter_kv_cache_events_applied` from the standalone indexer — the outcome of applying a KV cache event to the radix-tree index. `unknown` is an error kind the indexer does not recognize, reported by a newer KV event library. The standalone indexer keeps `unsupported_residency_domain` at 0.
 
-  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>ok</Badge> <Badge intent="note" minimal>parent_block_not_found</Badge> <Badge intent="note" minimal>block_not_found</Badge> <Badge intent="note" minimal>invalid_block</Badge> <Badge intent="note" minimal>capacity_exhausted</Badge> <Badge intent="note" minimal>allocation_failed</Badge> <Badge intent="note" minimal>ownership_degree_overflow</Badge> <Badge intent="note" minimal>indexer_invariant_violation</Badge></span>
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>ok</Badge> <Badge intent="note" minimal>parent_block_not_found</Badge> <Badge intent="note" minimal>block_not_found</Badge> <Badge intent="note" minimal>invalid_block</Badge> <Badge intent="note" minimal>capacity_exhausted</Badge> <Badge intent="note" minimal>allocation_failed</Badge> <Badge intent="note" minimal>ownership_degree_overflow</Badge> <Badge intent="note" minimal>indexer_invariant_violation</Badge> <Badge intent="note" minimal>unsupported_residency_domain</Badge> <Badge intent="note" minimal>unknown</Badge></span>
 </ParamField>
 
 <ParamField path="outcome" type="string">
-  `[Shared]` On `dynamo_component_ckf_mutation_total`, and on `dynamo_kvrouter_ckf_mutation_total` from the standalone indexer — the block-level CKF mutation outcome. Both counters are registered but never incremented today, so no series carries this label in practice.
+  `[Shared]` On `dynamo_component_ckf_mutation_total`, and on `dynamo_kvrouter_ckf_mutation_total` from the standalone indexer — the block-level CKF mutation outcome. Both counters are registered but never incremented, so their two series stay at 0.
 
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>unknown_remove</Badge> <Badge intent="note" minimal>capacity_exhausted</Badge></span>
 </ParamField>
 
 <ParamField path="event_type" type="string">
-  `[Shared]` On `dynamo_component_kv_cache_events_applied` — the kind of KV cache event.
+  `[Shared]` On `dynamo_component_kv_cache_events_applied` and `dynamo_kvrouter_kv_cache_events_applied` — the kind of KV cache event.
 
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>stored</Badge> <Badge intent="note" minimal>removed</Badge> <Badge intent="note" minimal>cleared</Badge></span>
 </ParamField>
@@ -192,18 +204,19 @@ Attached by the Prometheus scraper, not present in the exposition text the proce
 
 ### Component names
 
-Values you will see in the `dynamo_component` label on `dynamo_component_*` series. The HTTP frontend (`python -m dynamo.frontend`) is **not** in this list — it exposes its own `dynamo_frontend_*` metric family, not `dynamo_component_*`.
+Values you will see in the `dynamo_component` label on `dynamo_component_*` series. The HTTP frontend (`python -m dynamo.frontend`) has no component name of its own: its `dynamo_component_router_*` metrics carry the component of the workers it routes to.
 
 | Value | Meaning |
 |-------|---------|
 | `router` | The standalone KV router (`python -m dynamo.router`). |
 | `Planner` | The planner component (`python -m dynamo.planner`). Note the capital `P`. |
 | `prefill` | The prefill worker in disaggregated serving (all backends). |
-| `backend` | The decode worker in disaggregated serving for all backends, **and** the combined worker for vLLM in aggregated mode. |
+| `backend` | The aggregated and decode workers of vLLM, SGLang, and TensorRT-LLM, embedding workers, and SGLang image and video diffusion workers. |
 | `encode` | The encode worker for vLLM, SGLang, and TRT-LLM. |
+| `rerank` | The SGLang rerank worker. |
 | `diffusion` | The diffusion worker for TRT-LLM. |
 
-Internal subsystems (e.g. `kvbm` from the block manager, `sequences` from the KV router) also create components and may appear in `dynamo_component_*` series. The default for vLLM/SGLang can be overridden by passing `--endpoint dyn://<ns>.<component>.<endpoint>` on the worker command line.
+Other processes that serve endpoints use component names of their own. To override a worker's default, pass `--endpoint dyn://<ns>.<component>.<endpoint>` on its command line.
 
 <Note>
   The name `backend` for the decode worker is historical. The runtime has a TODO to introduce a `decode` constant and migrate to it (see `lib/runtime/src/metrics/prometheus_names.rs::component_names`).
@@ -217,6 +230,9 @@ Values you will see in the `dynamo_endpoint` label on backend workers.
 |-------|---------|
 | `generate` | Main inference RPC; one increment per request received. On a prefill worker this counts prefill-stage `generate` calls; on a decode worker this counts decode-stage `generate` calls. |
 | `clear_kv_blocks` | Admin RPC that flushes the worker's KV cache. Served by vLLM and SGLang prefill, decode, and aggregated workers. |
+| `get_perf_metrics` | Returns the worker's self-benchmark results from `--benchmark-mode`. Served by vLLM prefill, decode, and aggregated workers. |
+| `load_lora`, `unload_lora`, `list_loras` | Load, unload, and list LoRA adapters. Served by SGLang prefill, decode, and aggregated workers, and by vLLM workers started with `--enable-lora`. |
+| `rl` | Reinforcement-learning admin requests, dispatched to the worker's RL routes. Served by vLLM prefill, decode, and aggregated workers started with `--enable-rl`. |
 | `worker_kv_query_source_{id}` | The router's queries to the worker's local KV indexer, used to recover the worker's KV index. One endpoint per KV event publisher; `{id}` is the publisher's event-plane ID in hex. Appears on workers that publish KV events. |
 
 ### Component error types
@@ -228,7 +244,7 @@ The `dynamo_component_errors_total` counter is labeled with `error_type`, identi
 | `deserialization` | Ingress | Could not parse the incoming request payload. |
 | `invalid_message` | Ingress | Wire-format violation in the incoming message. |
 | `response_stream` | Stream setup | Before calling `generate`, the worker could not open the response stream back to the frontend. Also counted when the input stream of a bidirectional streaming request cannot be opened and, on the `quic` and `velo` response planes, when the stream's first message cannot be sent after `generate` returns. |
-| `generate` | Engine | The engine's `generate()` itself returned an error. This is the counter that reflects engine/inference failures. |
+| `generate` | Engine | The worker's `generate()` returned an error: the engine failed, or the backend admission gate refused the request (see `dynamo_backend_admission_rejection_total` and `dynamo_backend_admission_cancellation_total`). |
 | `serialization` | Streaming | The worker could not encode a response chunk for the frontend. The stream ends without the final stream-complete marker. |
 | `publish_response` | Streaming | The engine produced response chunks but the worker could not push one back to the frontend. **Also fires on client cancellation** — the frontend disconnecting before the stream finishes — so this counter can be inflated by user-aborted requests. |
 | `publish_final` | Teardown | All response chunks were sent, but the worker could not deliver the final stream-complete marker. The connection died right at the end. |
