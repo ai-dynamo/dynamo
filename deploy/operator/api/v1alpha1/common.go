@@ -138,6 +138,7 @@ type VolumeMount struct {
 	// +optional
 	MountPoint string `json:"mountPoint,omitempty"`
 	// Only used when UseAsCompilationCache is true
+	// +optional
 	SubPath string `json:"subPath,omitempty"`
 	// UseAsCompilationCache indicates this volume should be used as a compilation cache.
 	// Only vLLM gets cache environment variables and a default mount point;
