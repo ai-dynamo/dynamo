@@ -198,6 +198,7 @@ pub struct WorkerSet {
 
     /// The model deployment card used to build this set's pipeline
     card: ModelDeploymentCard,
+    pub(crate) native_parser_overrides: dynamo_model_card::local_model::NativeParserOverrides,
 
     /// Image support belongs to the serving pool, including for adapter views.
     excludes_images: bool,
@@ -267,6 +268,7 @@ impl WorkerSet {
             topology_target: None,
             mdcsum,
             card,
+            native_parser_overrides: Default::default(),
             excludes_images,
             chat_engine: None,
             completions_engine: None,
@@ -649,7 +651,9 @@ impl WorkerSet {
     }
 
     /// Share base-set engines, admission, and lifecycle under a LoRA model card.
-    pub(crate) fn adapter_view(&self, card: ModelDeploymentCard) -> Self {
+    pub(crate) fn adapter_view(&self, mut card: ModelDeploymentCard) -> Self {
+        self.native_parser_overrides
+            .apply_parser_names(&mut card.runtime_config);
         let lora_name = card
             .lora
             .as_ref()
@@ -668,6 +672,7 @@ impl WorkerSet {
             topology_target: self.topology_target.clone(),
             mdcsum: self.mdcsum.clone(),
             card,
+            native_parser_overrides: Default::default(),
             excludes_images: self.excludes_images,
             chat_engine: lora_context_engine(&self.chat_engine, &lora_name),
             completions_engine: lora_context_engine(&self.completions_engine, &lora_name),
