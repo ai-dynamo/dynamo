@@ -524,7 +524,6 @@ class TestRequestScopedEnabled:
         module.end_request_range(handle)  # idempotent at the wrapper level
 
         assert fake_core.log[0] == ("mark", "frontend.x", "rid-1", {"xrid": "abc"})
-        # None-valued attrs are dropped; no attrs at all becomes None.
         assert fake_core.log[1] == ("start", "a:b", "rid-1", {"engine_rid": "e1"})
         module.request_mark("plain", "rid-2")
         assert fake_core.log[-1] == ("mark", "plain", "rid-2", None)
@@ -640,30 +639,32 @@ class TestHandlerStages:
     def test_ends_on_async_generator_close_and_cancellation(self, enabled, fake_core):
         module, _domain = enabled
 
-        async def handler(stages):
+        async def handler(stages, parked):
             try:
                 stages.engine_start()
                 yield 1
-                await asyncio.sleep(3600)
+                parked.set()
+                await asyncio.Event().wait()  # only close or cancellation ends it
                 yield 2
             finally:
                 stages.close()
 
         async def early_close():
             stages = module.handler_stages("decode", "a")
-            agen = handler(stages)
+            agen = handler(stages, asyncio.Event())
             assert await agen.__anext__() == 1
             await agen.aclose()
 
         async def cancelled():
             stages = module.handler_stages("decode", "b")
+            parked = asyncio.Event()
 
             async def consume():
-                async for _ in handler(stages):
+                async for _ in handler(stages, parked):
                     pass
 
             task = asyncio.ensure_future(consume())
-            await asyncio.sleep(0.01)
+            await parked.wait()
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
