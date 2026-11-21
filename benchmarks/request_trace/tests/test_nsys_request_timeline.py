@@ -486,6 +486,18 @@ def test_resolve_key_ambiguous_xrid(reports: dict[str, Path], tmp_path: Path) ->
     assert "ambiguous" in message and RID in message and OTHER_RID in message
 
 
+def test_resolve_key_ambiguous_when_sanitized_rids_collide(
+    reports: dict[str, Path], tmp_path: Path
+) -> None:
+    # Another request whose id sanitizes to the same displayed rid, with its own payload.
+    extra = ReportBuilder(tmp_path / "frontend2.sqlite", BASE, 1001, "node-a")
+    text = f"dynamo.request rid={RID} xrid={XRID}"
+    extra._insert(extra._rel(10), None, 34, text, 1, False, RID + "\t")
+    extra.finish()
+    with pytest.raises(nrt.TimelineError, match="ambiguous"):
+        nrt.resolve_key(XRID, [*paths(reports), extra.path], None)
+
+
 def test_resolve_key_via_otel_only(tmp_path: Path) -> None:
     empty = ReportBuilder(tmp_path / "empty.sqlite", BASE, 1, "n").finish()
     inner = fake_tempo()
@@ -680,6 +692,33 @@ def test_pairing_uses_occurrence_order_for_retries() -> None:
     assert deltas == [1, 2]
 
 
+def test_pairing_base_name_fallback_rejects_conflicting_phases() -> None:
+    def ev(stage: str) -> nrt.NvtxEvent:
+        return nrt.NvtxEvent(
+            nrt.NvtxMessage(stage, RID, {}),
+            "r",
+            1,
+            1,
+            False,
+            1000,
+            1005,
+            False,
+            0.0,
+            0.0,
+        )
+
+    def sp(phase: str | None) -> nrt.OtelSpan:
+        attrs = {"phase": phase} if phase else {}
+        return nrt.OtelSpan(
+            TRACE, "a" * 16, "", "kv_router.route_request", "svc", 1001, 1006, attrs
+        )
+
+    route = "kv_router.route_request"
+    assert nrt.pair_spans([ev(f"{route}:prefill")], [sp("decode")]) == []
+    assert len(nrt.pair_spans([ev(f"{route}:prefill")], [sp(None)])) == 1
+    assert len(nrt.pair_spans([ev(route)], [sp("decode")])) == 1
+
+
 def test_ttft_breakdown_math(reports: dict[str, Path]) -> None:
     _, _, rows = _joined(reports)
     bd = nrt.build_breakdown(rows)
@@ -843,6 +882,34 @@ def test_cli_json_output(
     assert {r["stage"] for r in both} >= {"http-request", "handle_payload"}
     assert doc["timeline"][0]["t_ms"] == 0.0
     assert len(doc["zoom"]) == 3
+
+
+def test_cli_reads_every_batch_of_otlp_jsonl(
+    reports: dict[str, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    otel_file = tmp_path / "trace.jsonl"
+    otel_file.write_text(
+        "\n".join(json.dumps({"resourceSpans": [b]}) for b in otel_batches()) + "\n"
+    )
+    args = _args(reports, "--request", XRID, "--otel-json", str(otel_file), "--json")
+    assert nrt.run(args) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["resolution"]["rid"] == RID
+    assert doc["otel"]["spans"] == 5
+
+
+def test_cli_perfetto_refuses_to_overwrite_an_input(
+    reports: dict[str, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = reports["frontend"]
+    link = tmp_path / "alias.json"
+    link.symlink_to(target)
+    before = target.read_bytes()
+    for out in (target, link):
+        args = _args(reports, "--request", RID, "--perfetto", str(out))
+        assert nrt.run(args) != 0
+        assert "would overwrite an input" in capsys.readouterr().err
+    assert target.read_bytes() == before
 
 
 def test_cli_warns_without_otel_and_missing_frontend(
@@ -1114,6 +1181,44 @@ def test_breakdown_ties_worker_stages_to_the_leg_that_reached_them() -> None:
         and i.start_ms == pytest.approx(31.0)
         for i in bd.items
     )
+
+
+def test_breakdown_keeps_retries_to_the_same_worker_apart() -> None:
+    rows = [
+        _brow("http-request", 0, 120),
+        _brow("kv_router.route_request:aggregated", 5, 30),
+        _brow("handle_payload", 6, 30, role="aggregated", proc="A"),
+        _brow("worker.handler.prepare:aggregated", 7, 9, role="aggregated", proc="A"),
+        _brow("kv_router.route_request:aggregated", 31, 120),
+        _brow("handle_payload", 32, 120, role="aggregated", proc="A"),
+        _brow("worker.handler.prepare:aggregated", 33, 35, role="aggregated", proc="A"),
+        _brow("frontend.first_token", 62, mark=True),
+    ]
+    bd = nrt.build_breakdown(rows)
+    assert bd is not None
+    legs: list[list[float]] = []
+    for item in bd.items:
+        if item.depth == 0 and " leg (" in item.name:
+            legs.append([])
+        elif item.depth == 1 and legs and item.kind != "gap":
+            legs[-1].append(item.start_ms)
+    assert legs == [[6.0, 7.0], [32.0, 33.0]]
+
+
+def test_breakdown_counts_the_gap_before_first_token() -> None:
+    rows = [
+        _brow("http-request", 0, 100),
+        _brow("kv_router.route_request:aggregated", 5, 20),
+        _brow("frontend.first_token", 30, mark=True),
+    ]
+    bd = nrt.build_breakdown(rows)
+    assert bd is not None
+    assert bd.attributed_ms == pytest.approx(15.0)
+    assert bd.unattributed_ms == pytest.approx(15.0)
+    gaps = [
+        (i.start_ms, i.dur_ms) for i in bd.items if i.kind == "gap" and i.depth == 0
+    ]
+    assert gaps == [(0.0, 5.0), (20.0, 10.0)]
 
 
 def test_pairing_respects_worker_role_under_clock_skew() -> None:

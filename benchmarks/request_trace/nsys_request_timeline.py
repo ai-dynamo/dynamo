@@ -35,11 +35,13 @@ import glob
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
 import statistics
 import subprocess
 import sys
+import tempfile
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -370,9 +372,8 @@ def _cache_path_for(rep: Path) -> Path:
 
 def _is_writable(path: Path) -> bool:
     try:
-        probe = path / ".nsys_request_timeline_probe"
-        probe.touch()
-        probe.unlink()
+        with tempfile.TemporaryFile(dir=path):
+            pass
     except OSError:
         return False
     return True
@@ -765,7 +766,8 @@ def default_fetch(url: str, timeout: float = 15.0) -> tuple[int, Any]:
             body = resp.read()
             status = resp.status
     except urllib.error.HTTPError as exc:
-        return exc.code, None
+        with exc:
+            return exc.code, None
     except (urllib.error.URLError, TimeoutError) as exc:
         raise TimelineError(f"cannot reach Tempo at {url}: {exc}") from exc
     try:
@@ -900,7 +902,12 @@ class FileOtelSource(OtelSource):
     def __init__(self, path: Path) -> None:
         self.description = f"file {path}"
         try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
+            text = path.read_text(encoding="utf-8")
+            try:
+                doc: Any = json.loads(text)
+            except json.JSONDecodeError:
+                # OTLP JSONL (the collector's file exporter): one batch per line.
+                doc = [json.loads(line) for line in text.splitlines() if line.strip()]
         except (OSError, json.JSONDecodeError) as exc:
             raise TimelineError(f"cannot read OTel JSON {path}: {exc}") from exc
         self.spans = parse_otel_json(doc)
@@ -1066,9 +1073,11 @@ def resolve_key(
                 rid = value
         else:
             matches = _identity_matches(paths, kind, value)
-            rids = {r for r, _ in matches}
-            if len(rids) > 1:
-                raise _ambiguity_error(key, kind, rids)
+            # By payload: sanitizing can render two different request ids the same.
+            if len({p for _, p in matches}) > 1:
+                raise _ambiguity_error(
+                    key, kind, {f"{r} (key {p})" for r, p in matches}
+                )
             if matches:
                 rid, payload = next(iter(matches))
                 scans = _scan_key(paths, payload)
@@ -1191,7 +1200,9 @@ def pair_spans(
     used_spans: set[int] = set()
 
     def run(
-        event_key: Callable[[NvtxEvent], str], span_key: Callable[[OtelSpan], str]
+        event_key: Callable[[NvtxEvent], str],
+        span_key: Callable[[OtelSpan], str],
+        compatible: Callable[[NvtxEvent, OtelSpan], bool] = lambda e, s: True,
     ) -> None:
         by_key: dict[str, list[int]] = {}
         for idx, span in enumerate(spans):
@@ -1209,6 +1220,7 @@ def pair_spans(
                 for i in by_key.get(event_key(event), [])
                 if i not in used_spans
                 and _roles_compatible(role, _role_from_service(spans[i].service))
+                and compatible(event, spans[i])
             ]
             if not candidates:
                 continue
@@ -1221,8 +1233,12 @@ def pair_spans(
             used_spans.add(best)
             pairs.append((event, spans[best]))
 
+    def phases_agree(event: NvtxEvent, span: OtelSpan) -> bool:
+        ours, theirs = event.msg.qualifier, split_stage(span.stage)[1]
+        return ours is None or theirs is None or ours == theirs
+
     run(lambda e: e.msg.stage, lambda s: s.stage)
-    run(lambda e: e.msg.base, lambda s: s.name)
+    run(lambda e: e.msg.base, lambda s: s.name, phases_agree)
     return pairs
 
 
@@ -1495,9 +1511,16 @@ def build_breakdown(rows: Sequence[Row]) -> Breakdown | None:
             top.add(sel, f"{phase} selection ({_STAGE_SELECT})", note)
         if leg is not None:
             top.add(leg, f"{phase} leg ({leg.stage})")
-            processes = {r.process for r in reached.get(li, [])}
-            _add_leg_children(rows, leg, phase, single_leg, t0, ft, items, processes)
+            _add_leg_children(
+                rows, leg, phase, single_leg, t0, ft, items, reached.get(li, [])
+            )
 
+    if ft is not None and top.cursor is not None and top.cursor < ft:
+        gap = ft - top.cursor
+        top.gap_ns += gap
+        items.append(
+            BreakdownItem("gap", "gap (unattributed)", ms(top.cursor), gap / 1e6, 0)
+        )
     if first_token is not None and ft is not None:
         items.append(
             BreakdownItem(
@@ -1527,7 +1550,33 @@ def build_breakdown(rows: Sequence[Row]) -> Breakdown | None:
         merged_start, merged_end = start, end
     if merged_end is not None:
         attributed += merged_end - merged_start
+    if ttft_ms is not None:
+        # The complement of the same union, so the two always sum to TTFT.
+        unattributed = max(ttft_ms - attributed, 0.0)
     return Breakdown(t0_source, ttft_ms, attributed, unattributed, items, notes)
+
+
+def _handle_owner(rows: Sequence[Row]) -> dict[int, Row]:
+    """Map ``id(row)`` of each worker row to the ``handle_payload`` that contains it.
+
+    The owner is the latest ``handle_payload`` in the same process starting at or before
+    the row. A ``handle_payload`` owns itself; rows before any handle have no owner.
+    """
+    handles: dict[str, list[Row]] = {}
+    for r in rows:
+        if r.base == _STAGE_HANDLE and r.start_ns is not None:
+            handles.setdefault(r.process, []).append(r)
+    for hs in handles.values():
+        hs.sort(key=lambda r: r.start_ns or 0)
+    owner: dict[int, Row] = {}
+    for r in rows:
+        if r.start_ns is None:
+            continue
+        for h in handles.get(r.process, []):
+            if (h.start_ns or 0) > r.start_ns:
+                break
+            owner[id(r)] = h
+    return owner
 
 
 def _add_leg_children(
@@ -1538,20 +1587,32 @@ def _add_leg_children(
     t0: int,
     ft: int | None,
     items: list[BreakdownItem],
-    processes: set[str],
+    handles: Sequence[Row],
 ) -> None:
-    """Nest the worker stages of the processes this leg reached under it.
+    """Nest the worker stages of the ``handle_payload`` occurrences this leg reached.
 
-    ``processes`` comes from :func:`_legs_reached`; when it is empty (no
-    ``handle_payload`` was captured) fall back to matching by phase and role alone.
+    ``handles`` comes from :func:`_legs_reached`. A worker stage belongs to the latest
+    ``handle_payload`` in its process that started at or before it, so a retry that
+    reaches the same process twice keeps each attempt's stages apart. When ``handles``
+    is empty (no ``handle_payload`` was captured) fall back to phase and role alone.
     """
+    owner = _handle_owner(rows)
+    mine = {id(h) for h in handles}
+    processes = {h.process for h in handles}
+
+    def reached(r: Row) -> bool:
+        if not handles:
+            return True
+        h = owner.get(id(r))
+        return id(h) in mine if h is not None else r.process in processes
+
     kids = sorted(
         (
             r
             for r in rows
             if _worker_belongs(r, phase, single_leg)
             and r.start_ns is not None
-            and (not processes or r.process in processes)
+            and reached(r)
         ),
         key=lambda r: r.start_ns or 0,
     )
@@ -2126,6 +2187,13 @@ def run(
         )
         if args.perfetto:
             out = Path(args.perfetto)
+            sources = [*inputs, *sqlite_paths]
+            if args.otel_json:
+                sources.append(Path(args.otel_json))
+            if out.exists() and any(
+                p.exists() and os.path.samefile(out, p) for p in map(Path, sources)
+            ):
+                raise TimelineError(f"--perfetto {out} would overwrite an input file")
             out.parent.mkdir(parents=True, exist_ok=True)
             with out.open("w", encoding="utf-8") as f:
                 json.dump(build_perfetto(rows), f, separators=(",", ":"))
