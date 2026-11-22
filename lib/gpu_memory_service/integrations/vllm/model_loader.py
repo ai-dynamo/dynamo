@@ -220,6 +220,7 @@ def register_gms_loader(load_format: str = "gms") -> None:
             self.default_loader.load_weights(model, model_config)
 
         def load_model(self, vllm_config, model_config, prefix="") -> torch.nn.Module:
+            check_gms_supported(vllm_config)
             device = torch_device().current_device()
             extra = getattr(self.load_config, "model_loader_extra_config", {}) or {}
             mode = get_gms_lock_mode(extra)
@@ -240,6 +241,38 @@ def register_gms_loader(load_format: str = "gms") -> None:
                     self.default_loader,
                     torch.device(get_vmm_device_type().value, device),
                 )
+
+
+# Speculative methods that load no draft model through this loader.
+_DRAFT_FREE_SPECULATION = frozenset({"ngram", "ngram_gpu", "suffix", "custom_class"})
+
+
+def check_gms_supported(vllm_config) -> None:
+    """Refuse, before GMS is connected, what no GMS engine can serve.
+
+    - EPLB rearranges expert weights in place. Published weights are mapped
+      read-only in every engine, the writer included, so each engine would
+      fault at its first rearrangement.
+    - A draft model (EAGLE, MTP, a separate draft) loads through the same
+      loader as the target. GMS publishes one model per worker: the writer
+      fails with a second pending write, and a reader cannot tell the two
+      apart.
+    """
+    if vllm_config.parallel_config.enable_eplb:
+        raise RuntimeError(
+            "GMS weights are read-only once published, and EPLB moves experts "
+            "in place: disable --enable-eplb (a static "
+            "--expert-placement-strategy is supported)"
+        )
+    speculative = vllm_config.speculative_config
+    if speculative is not None and speculative.method not in _DRAFT_FREE_SPECULATION:
+        raise RuntimeError(
+            f"speculative decoding with method {speculative.method!r} loads a "
+            "draft model through the same loader as the target, and GMS "
+            "publishes one model per worker: run without speculative decoding, "
+            "or with a draft-free method "
+            f"({', '.join(sorted(_DRAFT_FREE_SPECULATION))})"
+        )
 
 
 # =============================================================================
