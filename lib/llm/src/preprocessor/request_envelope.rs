@@ -20,14 +20,13 @@ use dynamo_frontend_protocols::nvext::{
     SessionAffinityId, UPSTREAM_ELAPSED_CONTEXT_KEY, request_cache_salt, routing_constraints_to_kv,
 };
 use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+use dynamo_frontend_protocols::openai::sampling_scalars;
 use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 use dynamo_frontend_protocols::worker::preprocessor::{AgentContext, RouterParams};
 use dynamo_frontend_protocols::worker::preprocessor::{
     PreprocessedRequest, PreprocessedRequestBuilder, RoutingHints,
 };
-use dynamo_frontend_protocols::worker::{
-    SamplingOptions, SamplingOptionsProvider, StopConditions, StopConditionsProvider,
-};
+use dynamo_frontend_protocols::worker::{SamplingOptions, StopConditions, StopConditionsProvider};
 use dynamo_model_card::local_model::runtime_config::{TOKEN_BUDGET_RUNTIME_KEY, TokenBudget};
 use dynamo_model_card::model_card::ModelDeploymentCard;
 
@@ -108,7 +107,7 @@ impl RequestEnvelope {
             request_timestamp_ms: chat.nvext().and_then(|nvext| nvext.request_timestamp_ms),
             // A request these reject is left to the processor's own validation.
             stop_conditions: chat.extract_stop_conditions().ok(),
-            sampling_options: chat.extract_sampling_options().ok(),
+            sampling_options: sampling_scalars(chat).ok(),
             // `token_in` says the tokens came from the client; only the processor knows.
             nvext_args: nvext_passthrough_args(chat).map(|args| {
                 args.into_iter()
@@ -549,6 +548,9 @@ mod tests {
             "logit_bias": {"5": 1.5},
             "max_tokens": 64,
             "response_format": {"type": "json_object"},
+            // Conflicting grammars are the processor's to reject.
+            "guided_regex": "a+",
+            "guided_choice": ["x"],
             "logprobs": true,
             "stop": ["END"],
             "nvext": {
