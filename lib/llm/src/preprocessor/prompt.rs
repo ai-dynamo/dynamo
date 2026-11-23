@@ -20,13 +20,13 @@ use dynamo_renderer::{
     RenderedSegment, kimi_k3_formatter_for, native_formatter_for,
 };
 
-use crate::model_card::{
-    ModelDeploymentCard, PromptFormatterArtifact, TekkenMetadata, TokenizerKind,
-};
 use crate::protocols::openai::{
     chat_completions::NvCreateChatCompletionRequest, completions::NvCreateCompletionRequest,
 };
 use crate::protocols::unified::UnifiedRequest;
+use dynamo_model_card::model_card::{
+    ModelDeploymentCard, PromptFormatterArtifact, TekkenMetadata, TokenizerKind,
+};
 
 /// lib/llm-local extension carrying multimodal media-IO config. Kept off
 /// [`dynamo_renderer::OAIChatLikeRequest`] so `dynamo_renderer` stays free of the media module;
@@ -259,7 +259,10 @@ impl MediaRequestExt for UnifiedRequest {
 /// HF `tokenizer_config.json` template (and any separate chat-template file)
 /// and builds via [`PromptFormatter::from_parts`].
 pub fn prompt_formatter_from_mdc(mdc: &ModelDeploymentCard) -> Result<PromptFormatter> {
-    prompt_formatter_from_mdc_with(mdc, *crate::frontend_config::REQUEST_CONTROL_TOKENS_AS_TEXT)
+    prompt_formatter_from_mdc_with(
+        mdc,
+        *dynamo_model_card::frontend_config::REQUEST_CONTROL_TOKENS_AS_TEXT,
+    )
 }
 
 /// [`prompt_formatter_from_mdc`] with `DYN_REQUEST_CONTROL_TOKENS_AS_TEXT` given, not read.
