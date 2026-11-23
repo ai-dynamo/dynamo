@@ -368,6 +368,30 @@ mod tests {
         assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 2);
     }
 
+    /// Tokens the processor's parser holds back (a partial tool call) still report continuous
+    /// usage, so a stream cut off while they are held has counted them.
+    #[tokio::test]
+    async fn held_tokens_report_continuous_usage() {
+        let chunks = respond(
+            serde_json::json!({
+                "stream": true,
+                "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+            }),
+            vec![
+                step(serde_json::json!({"token_ids": [10, 11]})),
+                step(serde_json::json!({"delta": {"content": "x"}, "token_ids": [12]})),
+            ],
+        )
+        .await;
+
+        let usage: Vec<_> = chunks
+            .iter()
+            .map(|chunk| chunk["usage"]["completion_tokens"].clone())
+            .collect();
+        assert_eq!(usage[..2], [serde_json::json!(2), serde_json::json!(3)]);
+        assert_eq!(chunks[0]["usage"]["prompt_tokens"], 3);
+    }
+
     /// A processor that builds its own chunks is passed through untouched.
     #[tokio::test]
     async fn finished_chunks_pass_through() {
