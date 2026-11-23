@@ -8,12 +8,13 @@ use rustc_hash::FxHashMap;
 use tokio::time::Instant;
 
 use dynamo_router_protocol::worker::WorkerWithDpRank;
-use dynamo_slot_tracker::host::DecodeProgress;
+use dynamo_slot_tracker::host::{DecodeProgress, PartialDecodeProgress};
 use dynamo_slot_tracker::{
     ActiveSequencesMultiWorker, FullRankCounts, LifecycleMutationOutcome, RequestId, SequenceError,
     SequencePublisher, SequenceRequest, WorkerLoadProjection, WorkerLoadReader,
 };
 use dynamo_tokens::SequenceHash;
+use dynamo_worker_selection::host::DecodeProgressSource;
 
 use super::ActorWriteLog;
 use crate::types::AttemptId;
@@ -124,11 +125,6 @@ impl<P: SequencePublisher + 'static> ActorSlots<P> {
     }
 
     #[inline(always)]
-    pub(super) fn decode_progress_for(&self, worker: WorkerWithDpRank) -> Option<DecodeProgress> {
-        self.tracker.decode_progress_for(worker)
-    }
-
-    #[inline(always)]
     pub(super) fn additional_active_blocks(
         &self,
         token_sequence: &[SequenceHash],
@@ -136,5 +132,15 @@ impl<P: SequencePublisher + 'static> ActorSlots<P> {
     ) -> usize {
         self.tracker
             .additional_active_blocks(token_sequence, worker)
+    }
+}
+
+impl<P: SequencePublisher + 'static> DecodeProgressSource for ActorSlots<P> {
+    fn complete(&self, worker: WorkerWithDpRank) -> Option<DecodeProgress> {
+        self.tracker.decode_progress_for(worker)
+    }
+
+    fn partial(&self, worker: WorkerWithDpRank) -> Option<PartialDecodeProgress> {
+        self.tracker.partial_decode_progress_for(worker)
     }
 }
