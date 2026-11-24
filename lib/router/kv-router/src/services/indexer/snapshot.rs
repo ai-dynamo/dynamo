@@ -282,7 +282,8 @@ impl WorkerRegistry {
                 }
                 // The dump drains this partition's admissions while each listener
                 // is between batches. Other partitions can continue ingesting.
-                let partition = super::server::capture_partition(&indexer, block_size).await;
+                let partition =
+                    super::server::capture_partition(key.clone(), &indexer, block_size).await;
                 let checkpoints: Vec<_> = guards
                     .into_iter()
                     .map(|(worker_id, dp_rank, record, guard)| ListenerCheckpoint {
