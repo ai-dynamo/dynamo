@@ -32,6 +32,7 @@ pub mod pool_relay;
 pub mod preprocessor;
 pub mod recorder;
 pub mod request_trace;
+pub mod retune;
 mod routing_policy;
 pub mod scheduler_load;
 pub mod session_affinity;
