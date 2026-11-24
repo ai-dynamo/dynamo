@@ -415,6 +415,7 @@ impl SyncReplayIndexer {
             &device,
             LowerTierQueryOptions {
                 retain_kv_transfer_chain: retain,
+                retain_disk_kv_transfer_chain: false,
             },
         );
         TieredMatchDetails { device, lower_tier }
@@ -1742,7 +1743,7 @@ impl OfflineReplayRouter {
                 .and_then(|candidates| candidates.routing_snapshot.as_ref())
                 .and_then(|snapshot| snapshot.router_hint_source(owner))
                 .and_then(|source| source.attached_worker),
-            None => None,
+            Some(KvTransferCandidateSource::DiskCacheOwner(_)) | None => None,
         };
         rank.map(|worker| self.scheduler_id(worker)).transpose()
     }

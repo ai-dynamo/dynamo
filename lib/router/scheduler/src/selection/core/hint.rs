@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::hint_policy::runtime::{BookedCopy, HintInputs, compose_kv_hint};
-use crate::kv_hints::{KvCopySource, kv_copy_locations};
+use crate::kv_hints::{KvCopySource, KvTransferCandidateSource, kv_copy_locations};
 
 /// One booking's facts the hint stage reads.
 pub(super) struct BookingHint<'a> {
@@ -59,9 +59,14 @@ pub(super) fn booking_hint(
         let booked_copy = booking
             .kv_copy_source
             .filter(|_| worker_accepts_hints)
-            .map(|copy| {
+            .and_then(|copy| {
+                let requires_disk =
+                    matches!(copy.source(), KvTransferCandidateSource::DiskCacheOwner(_));
+                let live_snapshot = requires_disk
+                    .then(|| entry.indexer.residency_routing_snapshot())
+                    .flatten();
                 let locations = booking.kv_transfer_candidates.and_then(|candidates| {
-                    let locations = kv_copy_locations(&*workers, candidates, &copy)?;
+                    let locations = kv_copy_locations(&*workers, candidates, &copy, live_snapshot.as_deref())?;
                     let local_sources = [
                         Some(dynamo_kv_indexer::KvTransferCandidateSource::Worker(
                             booking.worker,
@@ -82,7 +87,7 @@ pub(super) fn booking_hint(
                     )?;
                     Some(locations.with_native_chain(chain))
                 });
-                BookedCopy::new(copy, locations)
+                (!requires_disk || locations.is_some()).then(|| BookedCopy::new(copy, locations))
             });
         (worker_accepts_hints, booked_copy)
     };

@@ -706,7 +706,7 @@ fn copy_accessors_follow_each_policys_declarations() {
         routing_snapshot: None,
     };
     let source = copy();
-    let locations = kv_copy_locations(&workers, &candidates, &source);
+    let locations = kv_copy_locations(&workers, &candidates, &source, None);
     assert_eq!(locations.as_ref().map(|l| l.local_prefix_blocks()), Some(1));
     let inputs = HintInputs {
         kv_copy_source: Some(BookedCopy::new(source, locations)),
@@ -738,5 +738,5 @@ fn copy_accessors_follow_each_policys_declarations() {
 
     // A source that left since selection has no locations.
     let gone: HashMap<WorkerId, HintWorker> = HashMap::new();
-    assert!(kv_copy_locations(&gone, &candidates, &source).is_none());
+    assert!(kv_copy_locations(&gone, &candidates, &source, None).is_none());
 }

@@ -141,7 +141,8 @@ impl FetchSources {
                         }),
                         EdgeOwnersEntry::Multi(multi) => multi.workers.contains(&worker),
                     },
-                    KvTransferCandidateSource::CacheOwner(owner) => {
+                    KvTransferCandidateSource::CacheOwner(owner)
+                    | KvTransferCandidateSource::DiskCacheOwner(owner) => {
                         edge.contains_exact_owner(owner, view.exact_id(owner))
                     }
                 };
@@ -713,27 +714,30 @@ impl EdgeOwnersEntry {
         view: OwnerView<'_>,
         sources: &mut HintSourceSet,
     ) {
-        let mut insert = |owner: ResidencyOwnerKey| {
+        self.visit_exact_owners(view, |owner| {
             if snapshot.has_router_hint_source(owner) {
                 sources.insert(owner);
             }
-        };
+        });
+    }
+
+    fn visit_exact_owners(&self, view: OwnerView<'_>, mut visit: impl FnMut(ResidencyOwnerKey)) {
         match self {
             Self::Single { owner, .. } => {
                 if let Some(owner) = view.exact(*owner) {
-                    insert(owner);
+                    visit(owner);
                 }
             }
             Self::Pair(pair) => {
                 for owner in pair.owners {
                     if let Some(owner) = view.exact(owner) {
-                        insert(owner);
+                        visit(owner);
                     }
                 }
             }
             Self::Multi(multi) => {
-                for owner in &multi.exact_owners {
-                    insert(*owner);
+                for &owner in &multi.exact_owners {
+                    visit(owner);
                 }
             }
         }
@@ -1455,6 +1459,157 @@ impl LowerTierIndexer {
 
         results
     }
+
+    /// Walk the established request chain and extend it with exact, readable
+    /// Disk sources. Prior coverage remains available as a separate offer.
+    pub(crate) fn query_disk_transfer_candidates(
+        &self,
+        sequence: &[LocalBlockHash],
+        continuations: &FxHashMap<WorkerWithDpRank, LowerTierContinuation>,
+        host: Option<&Self>,
+        device: Option<&KvTransferCandidates>,
+        previous: Option<&KvTransferCandidates>,
+        snapshot: &ResidencyRoutingSnapshot,
+    ) -> Option<(
+        Vec<ExternalSequenceBlockHash>,
+        Vec<KvTransferSourceInterval>,
+    )> {
+        let owners = self.owners.snapshot.load();
+        let disk_view = OwnerView::new(&owners, snapshot.projection());
+        let host_owners = host.map(|host| host.owners.snapshot.load());
+        let host_view = host_owners
+            .as_ref()
+            .map(|owners| OwnerView::new(owners, snapshot.projection()));
+        let known_hashes = previous.map_or(&[][..], |known| known.block_hashes.as_slice());
+        let local_frontiers: FxHashSet<_> = continuations
+            .values()
+            .map(|continuation| (continuation.start_pos, continuation.last_matched_hash))
+            .collect();
+        let device_prefixes: FxHashMap<_, _> = device
+            .into_iter()
+            .flat_map(|device| &device.owner_prefix_blocks)
+            .filter_map(|&(source, end)| match source {
+                KvTransferCandidateSource::Worker(worker) => {
+                    Some((snapshot.disk_device_owner(worker)?, end))
+                }
+                _ => None,
+            })
+            .collect();
+
+        let mut extra_hashes = Vec::new();
+        let mut intervals = Vec::new();
+        let mut disk_starts = FxHashMap::default();
+        let mut host_starts = FxHashMap::default();
+        let mut parent = None;
+        let mut end = 0;
+        for (pos, &local_hash) in sequence.iter().enumerate() {
+            let transition = TransitionKey::new(parent, local_hash);
+            let disk = self.edges.get(&transition);
+            let known_hash = known_hashes.get(pos).copied();
+            let Some(child) = known_hash.or_else(|| disk.as_ref().map(|edge| edge.child_hash()))
+            else {
+                break;
+            };
+            // A different child at an established position cannot be part of
+            // the retained chain, even if its parent and token hash agree.
+            let disk = disk.as_deref().filter(|edge| edge.child_hash() == child);
+            disk_starts.retain(|&owner, &mut start| {
+                let kept = disk.is_some_and(|edge| {
+                    edge.contains_exact_owner(owner, disk_view.exact_id(owner))
+                });
+                if !kept {
+                    intervals.push(disk_interval(owner, start, pos));
+                }
+                kept
+            });
+
+            let local_start = (pos == 0 || local_frontiers.contains(&(pos, parent))).then_some(pos);
+            let start_from_device = |owner| {
+                device_prefixes
+                    .get(&owner)
+                    .filter(|&&end| pos <= end)
+                    .map(|_| 0)
+            };
+            if let Some(edge) = disk {
+                edge.visit_exact_owners(disk_view, |owner| {
+                    if snapshot.disk_hint_source(owner).is_none() {
+                        return;
+                    }
+                    if let Some(start) = start_from_device(owner)
+                        .or_else(|| host_starts.get(&owner).copied())
+                        .or(local_start)
+                    {
+                        disk_starts
+                            .entry(owner)
+                            .and_modify(|old| *old = (*old).min(start))
+                            .or_insert(start);
+                    }
+                });
+            }
+
+            let host_edge = host.and_then(|host| host.edges.get(&transition));
+            let host_edge = host_edge
+                .as_deref()
+                .filter(|edge| edge.child_hash() == child);
+            if let (Some(edge), Some(view)) = (host_edge, host_view) {
+                host_starts
+                    .retain(|&owner, _| edge.contains_exact_owner(owner, view.exact_id(owner)));
+                edge.visit_exact_owners(view, |owner| {
+                    if snapshot.disk_hint_source(owner).is_some()
+                        && let Some(start) = start_from_device(owner).or(local_start)
+                    {
+                        host_starts.entry(owner).or_insert(start);
+                    }
+                });
+            } else {
+                host_starts.clear();
+            }
+
+            if known_hash.is_none() {
+                if disk_starts.is_empty() {
+                    break;
+                }
+                extra_hashes.push(child);
+            }
+            parent = Some(child);
+            end = pos + 1;
+        }
+        intervals.extend(
+            disk_starts
+                .into_iter()
+                .map(|(owner, start)| disk_interval(owner, start, end)),
+        );
+
+        // A later Disk run can cover an earlier one for the same owner when
+        // HostPinned or Device filled the gap. Keep the maximal intervals.
+        intervals.sort_unstable_by_key(|interval| {
+            (
+                interval.source,
+                interval.start,
+                std::cmp::Reverse(interval.end),
+            )
+        });
+        let mut previous = None;
+        intervals.retain(|interval| {
+            if previous
+                .is_some_and(|(source, end)| source == interval.source && end >= interval.end)
+            {
+                false
+            } else {
+                previous = Some((interval.source, interval.end));
+                true
+            }
+        });
+        (!intervals.is_empty()).then_some((extra_hashes, intervals))
+    }
+}
+
+fn disk_interval(owner: ResidencyOwnerKey, start: usize, end: usize) -> KvTransferSourceInterval {
+    KvTransferSourceInterval {
+        source: KvTransferCandidateSource::DiskCacheOwner(owner),
+        start,
+        end,
+    }
 }
 
 impl Default for LowerTierIndexer {
@@ -1770,7 +1925,8 @@ fn advance_state_to_breakpoint(
                 active_workers.len() < previous_worker_count,
                 |source| match source {
                     KvTransferCandidateSource::Worker(worker) => active_workers.contains(&worker),
-                    KvTransferCandidateSource::CacheOwner(owner) => {
+                    KvTransferCandidateSource::CacheOwner(owner)
+                    | KvTransferCandidateSource::DiskCacheOwner(owner) => {
                         active_hint_sources.contains(&owner)
                     }
                 },
@@ -1881,7 +2037,10 @@ fn advance_scalar(
                 previous_worker.is_some() && worker.is_none(),
                 |source| match source {
                     KvTransferCandidateSource::Worker(active) => worker == Some(active),
-                    KvTransferCandidateSource::CacheOwner(owner) => hint_source == Some(owner),
+                    KvTransferCandidateSource::CacheOwner(owner)
+                    | KvTransferCandidateSource::DiskCacheOwner(owner) => {
+                        hint_source == Some(owner)
+                    }
                 },
                 extensions,
                 observer,

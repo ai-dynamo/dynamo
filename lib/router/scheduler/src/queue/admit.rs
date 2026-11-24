@@ -103,11 +103,20 @@ impl<
     /// probes never do, so they do not pay for capture.
     fn select_worker_for_request(
         &self,
-        request: &SchedulingRequest,
+        request: &mut SchedulingRequest,
         admitted: bool,
-        prepared: Option<Box<PreparedAdmission>>,
+        mut prepared: Option<Box<PreparedAdmission>>,
         eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
     ) -> Result<SelectedWorkerForRequest, KvSchedulerError> {
+        if let Some(candidates) = request.kv_transfer_candidates.as_mut()
+            && let Some(live) = self
+                .overlap_scores_refresh
+                .as_deref()
+                .and_then(OverlapScoresRefresh::current_disk_snapshot)
+            && retain_current_disk_offers(candidates, &live)
+        {
+            prepared = None;
+        }
         self.eligibility.with_refresh(
             request,
             request.affinity_target,

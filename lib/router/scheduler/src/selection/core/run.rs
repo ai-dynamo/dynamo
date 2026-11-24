@@ -357,7 +357,8 @@ impl SelectionCore {
             entry.copy_sources_warning.call_once(|| {
                 tracing::warn!(
                     partition = %key,
-                    "KV copy sources need a local, event-driven KV index with no approximate side index; this partition's workers advertise router_hint, but the router computes no copy sources for them"
+                    disk_kv_transfer_hints = self.config.disk_kv_transfer_hints,
+                    "KV copy sources need a local, event-driven KV index with no approximate side index; this partition cannot retain transfer chains"
                 );
             });
         }
@@ -805,6 +806,8 @@ impl SelectionCore {
                         &normalized.block_hashes,
                         LowerTierQueryOptions {
                             retain_kv_transfer_chain,
+                            retain_disk_kv_transfer_chain: retain_kv_transfer_chain
+                                && self.config.disk_kv_transfer_hints,
                         },
                         Some(max_reusable_blocks(normalized.isl_tokens, entry.block_size)),
                     )

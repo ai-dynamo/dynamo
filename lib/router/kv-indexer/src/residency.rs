@@ -224,6 +224,7 @@ pub struct ResidencyRoutingSnapshot {
     projection: ResidencyProjection,
     router_hint_sources: FxHashMap<ResidencyOwnerKey, ResolvedRouterHintSource>,
     disk_hint_sources: FxHashMap<ResidencyOwnerKey, ResolvedDiskHintSource>,
+    disk_device_owners: FxHashMap<WorkerWithDpRank, ResidencyOwnerKey>,
 }
 
 impl ResidencyRoutingSnapshot {
@@ -260,7 +261,7 @@ impl ResidencyRoutingSnapshot {
         Self {
             projection,
             router_hint_sources,
-            disk_hint_sources: FxHashMap::default(),
+            ..Self::default()
         }
     }
 
@@ -275,11 +276,42 @@ impl ResidencyRoutingSnapshot {
                 (owner.compact_key(), source)
             })
             .collect();
+        self.disk_device_owners = if self.disk_hint_sources.is_empty() {
+            FxHashMap::default()
+        } else {
+            // An exact owner may share a projected worker, but its Device
+            // prefix can seed Disk coverage only with a unique live binding.
+            let mut projected = FxHashMap::default();
+            for (&owner, &worker) in &self.projection.exact_owners {
+                let candidate = self
+                    .disk_hint_source(owner)
+                    .filter(|disk| disk.worker == worker)
+                    .map(|_| owner);
+                projected
+                    .entry(worker)
+                    .and_modify(|owner| *owner = None)
+                    .or_insert(candidate);
+            }
+            projected
+                .into_iter()
+                .filter_map(|(worker, owner)| Some((worker, owner?)))
+                .collect()
+        };
         self
     }
 
     pub fn disk_hint_source(&self, owner: ResidencyOwnerKey) -> Option<&ResolvedDiskHintSource> {
         self.disk_hint_sources.get(&owner)
+    }
+
+    pub(crate) fn has_disk_hint_sources(&self) -> bool {
+        !self.disk_hint_sources.is_empty()
+    }
+
+    /// Associate Device coverage only with an unambiguous live attachment.
+    /// The V2 recovery fence publishes the attachment after restoring its worker lane.
+    pub(crate) fn disk_device_owner(&self, worker: WorkerWithDpRank) -> Option<ResidencyOwnerKey> {
+        self.disk_device_owners.get(&worker).copied()
     }
 
     pub fn projection(&self) -> &ResidencyProjection {

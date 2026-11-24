@@ -1277,6 +1277,7 @@ impl Indexer {
         let options = LowerTierQueryOptions {
             retain_kv_transfer_chain: options.retain_kv_transfer_chain
                 && self.supports_kv_transfer_chain_retention(),
+            ..options
         };
         self.find_matches_by_tier_with_limit(sequence, options, max_reusable_blocks)
             .await
@@ -1302,6 +1303,7 @@ impl Indexer {
         let options = LowerTierQueryOptions {
             retain_kv_transfer_chain: options.retain_kv_transfer_chain
                 && self.supports_kv_transfer_chain_retention(),
+            ..options
         };
         self.find_matches_by_tier_ref_with_limit(sequence, options, max_reusable_blocks)
             .await
@@ -1434,6 +1436,10 @@ impl Indexer {
 
 #[async_trait]
 impl TieredMatchProvider for Indexer {
+    fn residency_routing_snapshot(&self) -> Option<Arc<ResidencyRoutingSnapshot>> {
+        Indexer::residency_routing_snapshot(self)
+    }
+
     async fn find_tiered_matches(
         &self,
         sequence: &[LocalBlockHash],

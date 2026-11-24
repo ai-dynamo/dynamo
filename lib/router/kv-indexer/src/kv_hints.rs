@@ -31,6 +31,8 @@ pub enum KvTransferCandidateSource {
     Worker(WorkerWithDpRank),
     /// A cache owner, by the compact key of its residency owner.
     CacheOwner(ResidencyOwnerKey),
+    /// A cache owner whose offered coverage can require its remote Disk endpoint.
+    DiskCacheOwner(ResidencyOwnerKey),
 }
 
 impl From<WorkerWithDpRank> for KvTransferCandidateSource {

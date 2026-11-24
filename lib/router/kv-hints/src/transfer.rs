@@ -18,7 +18,8 @@ use std::hash::Hash;
 use rustc_hash::FxHashMap;
 
 use dynamo_kv_indexer::{
-    KvTransferCandidateSource, RemoteFetchCapabilities, ResolvedDiskHintSource,
+    KvTransferCandidateSource, RemoteFetchCapabilities, ResidencyRoutingSnapshot,
+    ResolvedDiskHintSource,
 };
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 
@@ -88,13 +89,17 @@ impl WorkerKvTransferKeys {
     /// Check transport protocol compatibility with a readable Disk source for
     /// this rank. Source selection also needs its usual topology and role checks.
     pub fn supports_disk_protocol_from(&self, rank: u32, source: &ResolvedDiskHintSource) -> bool {
+        self.remote_fetch_for_rank(rank)
+            .is_some_and(|capabilities| {
+                capabilities.has_common_disk_protocol(&source.metadata.remote_fetch_capabilities)
+            })
+    }
+
+    fn remote_fetch_for_rank(&self, rank: u32) -> Option<&RemoteFetchCapabilities> {
         self.remote_fetch_capabilities
             .binary_search_by_key(&rank, |(rank, _)| *rank)
-            .is_ok_and(|ix| {
-                self.remote_fetch_capabilities[ix]
-                    .1
-                    .has_common_disk_protocol(&source.metadata.remote_fetch_capabilities)
-            })
+            .ok()
+            .map(|index| &self.remote_fetch_capabilities[index].1)
     }
 
     /// Hashed hint worker type; `None` when the worker cannot consume hints.
@@ -126,6 +131,20 @@ pub struct KvTransferTarget {
     transfer_domain: Option<u64>,
     transfer_island: Option<u64>,
     preferred: bool,
+}
+
+impl KvTransferTarget {
+    /// Whether the source matches this target's hint role and topology enforcement.
+    pub fn allows_source(&self, worker_type: u64, topology: &[(u64, u64)]) -> bool {
+        self.worker_type == worker_type
+            && (self.preferred
+                || self.transfer_domain.is_none()
+                || self.transfer_island.is_some_and(|target_island| {
+                    self.transfer_domain
+                        .and_then(|domain| island(topology, domain))
+                        == Some(target_island)
+                }))
+    }
 }
 
 /// The targets a [`KvTransferSourceSummary`] answers, so it groups only the
@@ -378,26 +397,60 @@ impl SourceBucket {
     }
 }
 
-/// The eligible sources of one request, grouped so the source for any target
-/// in its scope is found without scanning sources. Root-prefix lookup is O(1);
-/// continuation lookup is O(log distinct start depths) per applicable bucket.
-pub struct KvTransferSourceSummary {
+#[derive(Default)]
+struct SourceBuckets {
     by_type: FxHashMap<u64, SourceBucket>,
     by_island: FxHashMap<(u64, u64, u64), SourceBucket>,
+}
+
+impl SourceBuckets {
+    fn offer(
+        &mut self,
+        scope: &KvTransferScope,
+        source: &ResolvedTransferSource,
+        ranked: RankedSource,
+    ) {
+        if scope.any_island {
+            SourceBucket::offer(self.by_type.entry(source.worker_type), source.start, ranked);
+        }
+        for &(domain, value) in &source.topology {
+            if scope.covers(domain, value) {
+                SourceBucket::offer(
+                    self.by_island.entry((source.worker_type, domain, value)),
+                    source.start,
+                    ranked,
+                );
+            }
+        }
+    }
+}
+
+/// The eligible sources of one request, grouped by hint role, topology and, for Disk,
+/// remote fetch protocol. Each receiver checks only the protocol buckets its DP rank advertises.
+pub struct KvTransferSourceSummary {
+    legacy: SourceBuckets,
+    disk: FxHashMap<String, SourceBuckets>,
     scope: KvTransferScope,
 }
 
 impl KvTransferSourceSummary {
-    /// Summarize `sources` for the targets in `scope`. The router resolves the request's
-    /// candidates into [`ResolvedTransferSource`]s (skipping any no target in the scope can
-    /// use) before calling this; root prefixes and continuations may arrive in any order.
+    /// Summarize the device and host-pinned offers usable by targets in `scope`.
     pub fn new(
         sources: impl IntoIterator<Item = ResolvedTransferSource>,
         scope: KvTransferScope,
     ) -> Self {
+        Self::with_snapshot(sources, scope, None)
+    }
+
+    /// Summarize sources using the immutable snapshot that supplied their Disk capabilities.
+    pub fn with_snapshot(
+        sources: impl IntoIterator<Item = ResolvedTransferSource>,
+        scope: KvTransferScope,
+        snapshot: Option<&ResidencyRoutingSnapshot>,
+    ) -> Self {
         let mut summary = Self {
-            by_type: FxHashMap::default(),
-            by_island: FxHashMap::default(),
+            legacy: SourceBuckets::default(),
+            disk: FxHashMap::default(),
             scope,
         };
         // Buckets take offers in nondecreasing start order: roots first, then continuations.
@@ -411,52 +464,105 @@ impl KvTransferSourceSummary {
                 },
                 attachment: source.attachment,
             };
-            if summary.scope.any_island {
-                SourceBucket::offer(
-                    summary.by_type.entry(source.worker_type),
-                    source.start,
-                    ranked,
-                );
-            }
-            for &(domain, value) in &source.topology {
-                if summary.scope.covers(domain, value) {
-                    SourceBucket::offer(
-                        summary.by_island.entry((source.worker_type, domain, value)),
-                        source.start,
-                        ranked,
-                    );
+            if let KvTransferCandidateSource::DiskCacheOwner(owner) = source.source {
+                let Some(disk) = snapshot.and_then(|snapshot| snapshot.disk_hint_source(owner))
+                else {
+                    continue;
+                };
+                for protocol in &disk.metadata.remote_fetch_capabilities.disk {
+                    if protocol.is_empty() {
+                        continue;
+                    }
+                    if let Some(buckets) = summary.disk.get_mut(protocol) {
+                        buckets.offer(&summary.scope, &source, ranked);
+                    } else {
+                        let mut buckets = SourceBuckets::default();
+                        buckets.offer(&summary.scope, &source, ranked);
+                        summary.disk.insert(protocol.clone(), buckets);
+                    }
                 }
+            } else {
+                summary.legacy.offer(&summary.scope, &source, ranked);
             }
         }
         summary
     }
 
-    /// The source `worker` fetches from: the eligible source with the longest
-    /// prefix beyond `local_prefix_blocks`, or `None` when there is none.
+    /// The best device or host-pinned offer for this target's local frontier.
     pub fn source_for(
         &self,
         worker: WorkerWithDpRank,
         target: KvTransferTarget,
         local_prefix_blocks: usize,
     ) -> Option<KvTransferSourceChoice> {
+        self.source_for_target(worker, target, local_prefix_blocks, None)
+    }
+
+    /// The best offer usable by the target's exact rank, including compatible Disk offers.
+    pub fn source_for_keys(
+        &self,
+        worker: WorkerWithDpRank,
+        keys: &WorkerKvTransferKeys,
+        local_prefix_blocks: usize,
+    ) -> Option<KvTransferSourceChoice> {
+        let disk = (!self.disk.is_empty())
+            .then(|| keys.remote_fetch_for_rank(worker.dp_rank))
+            .flatten();
+        self.source_for_target(worker, keys.target()?, local_prefix_blocks, disk)
+    }
+
+    fn source_for_target(
+        &self,
+        worker: WorkerWithDpRank,
+        target: KvTransferTarget,
+        local_prefix_blocks: usize,
+        capabilities: Option<&RemoteFetchCapabilities>,
+    ) -> Option<KvTransferSourceChoice> {
         debug_assert!(local_prefix_blocks >= self.scope.min_local_prefix_blocks);
-        let pick = |top: Option<&SourceBucket>| {
-            top?.best_for(worker, local_prefix_blocks)
+        let pick = |buckets: &SourceBuckets, within: Option<(u64, u64)>| {
+            let bucket = match within {
+                Some((domain, island)) => {
+                    buckets.by_island.get(&(target.worker_type, domain, island))
+                }
+                None => buckets.by_type.get(&target.worker_type),
+            }?;
+            bucket
+                .best_for(worker, local_prefix_blocks)
                 .filter(|choice| choice.prefix_blocks > local_prefix_blocks)
         };
-        let worker_type = target.worker_type;
+        let best_in = |within| {
+            let mut best = pick(&self.legacy, within);
+            if let Some(capabilities) = capabilities {
+                for protocol in &capabilities.disk {
+                    let Some(choice) = self
+                        .disk
+                        .get(protocol)
+                        .and_then(|buckets| pick(buckets, within))
+                    else {
+                        continue;
+                    };
+                    if best.is_none_or(|best| {
+                        choice.prefix_blocks > best.prefix_blocks
+                            || (choice.prefix_blocks == best.prefix_blocks
+                                && matches!(
+                                    best.source,
+                                    KvTransferCandidateSource::DiskCacheOwner(_)
+                                )
+                                && choice.source < best.source)
+                    }) {
+                        best = Some(choice);
+                    }
+                }
+            }
+            best
+        };
         let Some(domain) = target.transfer_domain else {
-            return pick(self.by_type.get(&worker_type));
+            return best_in(None);
         };
         target
             .transfer_island
-            .and_then(|island| pick(self.by_island.get(&(worker_type, domain, island))))
-            .or_else(|| {
-                target
-                    .preferred
-                    .then(|| pick(self.by_type.get(&worker_type)))
-                    .flatten()
-            })
+            .and_then(|island| best_in(Some((domain, island))))
+            .or_else(|| target.preferred.then(|| best_in(None)).flatten())
     }
 }
 
