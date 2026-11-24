@@ -553,19 +553,27 @@ pub(crate) async fn dump_registry(registry: &IndexRegistry) -> serde_json::Value
             (key, partition)
         }));
     }
-    let mut result = HashMap::new();
+    let mut result: HashMap<String, PartitionDump> = HashMap::new();
     for handle in handles {
         match handle.await {
             Ok((key, partition)) => {
-                result.insert(
-                    format!("{}:{}", key.model_name, key.routing_group),
-                    partition,
-                );
+                let map_key = dump_map_key(&key, |name| result.contains_key(name));
+                result.insert(map_key, partition);
             }
             Err(error) => tracing::warn!("dump task join error: {error}"),
         }
     }
     serde_json::json!(result)
+}
+
+/// The `/dump` map key for `key`, `model:routing_group`. Two partitions can join to one
+/// key when a name contains ':', so a key `taken` by another partition gets more ':'.
+pub(crate) fn dump_map_key(key: &RoutingPartitionId, taken: impl Fn(&str) -> bool) -> String {
+    let mut map_key = format!("{}:{}", key.model_name, key.routing_group);
+    while taken(&map_key) {
+        map_key.push(':');
+    }
+    map_key
 }
 
 async fn handle_health() -> StatusCode {

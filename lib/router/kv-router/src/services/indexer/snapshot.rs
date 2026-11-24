@@ -305,6 +305,7 @@ impl WorkerRegistry {
         drop(registration);
 
         let mut dump = serde_json::Map::new();
+        let mut names = std::collections::HashMap::new();
         for (key, partition, checkpoints) in captured {
             let mut entry = serde_json::to_value(partition)?;
             let states = checkpoints
@@ -312,12 +313,14 @@ impl WorkerRegistry {
                 .map(|checkpoint| Ok(serde_json::to_value(checkpoint.encode()?)?))
                 .collect::<Result<Vec<_>>>()?;
             entry["normalization_state"] = serde_json::Value::Array(states);
-            dump.insert(format!("{}:{}", key.model_name, key.routing_group), entry);
+            let name = super::server::dump_map_key(&key, |name| dump.contains_key(name));
+            dump.insert(name.clone(), entry);
+            names.insert(key, name);
         }
         for ((key, _), snapshot) in recovered {
-            let name = format!("{}:{}", key.model_name, key.routing_group);
-            if let Some(states) = dump
-                .get_mut(&name)
+            if let Some(states) = names
+                .get(&key)
+                .and_then(|name| dump.get_mut(name))
                 .and_then(|entry| entry["normalization_state"].as_array_mut())
             {
                 states.push(serde_json::to_value(snapshot.as_ref())?);
