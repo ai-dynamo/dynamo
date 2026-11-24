@@ -44,6 +44,7 @@
 
 use super::hint::{BookingHint, booking_hint};
 use dynamo_kv_indexer::max_reusable_blocks;
+use crate::disk_hint_diagnostics::{self, Rejection};
 use dynamo_session_affinity::{SessionAffinityMode, validate_dispatch_target};
 
 /// `try_acquire` then `join_initializing` attempts before a commit that finds
@@ -388,6 +389,29 @@ impl SelectionCore {
                 lookup,
             )
             .await?;
+        if disk_hint_diagnostics::enabled() {
+            let blocked = if !self.config.disk_kv_transfer_hints {
+                Some(Rejection::Disabled)
+            } else if !retain_kv_transfer_chain {
+                if hint_capable_workers {
+                    Some(Rejection::UnsupportedLookup)
+                } else if !entry.hint_capable_workers.load(Ordering::Relaxed) {
+                    Some(Rejection::UnsupportedReceiver)
+                } else {
+                    Some(Rejection::Policy)
+                }
+            } else {
+                None
+            };
+            disk_hint_diagnostics::lookup(
+                "lookup",
+                admission.request_id(),
+                &overlap.tier_overlap_blocks,
+                kv_transfer_candidates.as_ref(),
+                blocked,
+                || entry.indexer.residency_routing_snapshot(),
+            );
+        }
         if tracing::enabled!(tracing::Level::DEBUG) {
             let local_hashes: Vec<u64> = block_hashes.iter().map(|hash| hash.0).collect();
             tracing::debug!(

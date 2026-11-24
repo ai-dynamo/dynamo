@@ -330,6 +330,15 @@ Configure scoring through [default policy parameters](../../developer-guide/know
   Environment variable: `DYN_ROUTER_DISK_CACHE_HIT_WEIGHT`
 </ParamField>
 
+<ParamField path="--router-disk-kv-transfer-hints / --no-router-disk-kv-transfer-hints" type="boolean" default="false">
+  **Experimental.** Allows `kv_fetch` to use a compatible live V2 cache owner as a Disk source.
+  Requires a local event-driven KV indexer and a compatible receiving DP rank. An explicit
+  `router.disk_kv_transfer_hints` value in `--router-policy-config` takes precedence.
+  See [Disk KV Fetch Hints](../../developer-guide/knowledge-base/modular-components/router/topology-aware-kv-transfer.md#disk-kv-fetch-hints).
+
+  Environment variable: `DYN_ROUTER_DISK_KV_TRANSFER_HINTS`
+</ParamField>
+
 <ParamField path="--shared-cache-multiplier" type="float">
   **Deprecated.** Set `shared_cache_multiplier` in the default policy parameters. The policy defaults to `0.5` when shared cache is enabled.
 

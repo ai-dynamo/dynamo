@@ -45,7 +45,8 @@ use super::types::{
     NonMaxOverlapSelectionObserver, OverloadedWorkerProvider, SchedulingContext, SchedulingRequest,
     SchedulingResponse, WorkerAvailabilityProvider, WorkerIdSet,
 };
-use crate::kv_hints::retain_current_disk_offers;
+use crate::disk_hint_diagnostics::{self, Rejection};
+use crate::kv_hints::{KvTransferCandidateSource, retain_current_disk_offers};
 use crate::protocols::{WorkerConfigLike, WorkerSelectionResult};
 use crate::selector::WorkerCapacityExt;
 use crate::types::RejectThresholdsProvider;

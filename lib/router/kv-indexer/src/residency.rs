@@ -304,6 +304,11 @@ impl ResidencyRoutingSnapshot {
         self.disk_hint_sources.get(&owner)
     }
 
+    /// Read the current Disk publications when diagnosing a scored overlap.
+    pub fn disk_hint_sources(&self) -> impl Iterator<Item = &ResolvedDiskHintSource> {
+        self.disk_hint_sources.values()
+    }
+
     pub(crate) fn has_disk_hint_sources(&self) -> bool {
         !self.disk_hint_sources.is_empty()
     }

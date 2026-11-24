@@ -936,6 +936,8 @@ async fn fetch_continuation_books_one_source_from_each_actual_local_frontier() {
 async fn disk_opt_in_cannot_retain_hints_with_an_approximate_primary() {
     use dynamo_kv_indexer::RemoteFetchCapabilities;
 
+    let capture = crate::disk_hint_diagnostics::capture::Capture::default();
+    let _subscriber = tracing::subscriber::set_default(capture.clone());
     let mut config = test_config(false);
     config.disk_kv_transfer_hints = true;
     let (core, entry, tokens) = hint_fixture_with(config, 12, |request| {
@@ -951,6 +953,8 @@ async fn disk_opt_in_cannot_retain_hints_with_an_approximate_primary() {
     assert!(!entry.indexer.supports_kv_transfer_chain_retention());
     let response = reserve_pinned(&core, "approximate-index", &tokens, 2).await;
     assert!(response.kv_hint.is_none());
+    capture.assert_decision("lookup", "rejected", "unsupported_lookup");
+    capture.assert_request_id("lookup", "approximate-index");
 }
 
 #[tokio::test]
@@ -5432,6 +5436,9 @@ mod hint_policies {
             RoutingScopeId, StableDpSlotId,
         };
 
+        let capture = crate::disk_hint_diagnostics::capture::Capture::default();
+        let _subscriber = tracing::subscriber::set_default(capture.clone());
+
         let source = WorkerWithDpRank::new(1, 2);
         let target = WorkerWithDpRank::new(2, 5);
         let owner = CacheOwnerId::new(
@@ -5558,6 +5565,8 @@ mod hint_policies {
                 target
             );
         }
+        capture.assert_decision("lookup", "matched", "");
+        capture.assert_decision("lookup", "candidate_retained", "");
         let (retained, _) = core
             .selection_cache
             .peek(&default_key(), "same-generation", Instant::now())
@@ -5602,6 +5611,8 @@ mod hint_policies {
         let payload = &fallback.kv_hint.unwrap().actions[0].payload;
         assert_eq!(payload["source_control_endpoint"], legacy_endpoint);
         assert_eq!(payload["block_hashes"].as_array().unwrap().len(), 1);
+        capture.assert_decision("selection", "rejected", "unsupported_receiver");
+        capture.assert_request_id("selection", "legacy-fallback");
 
         for (id, current) in [
             ("unreadable", ResidencyRoutingSnapshot::default()),
@@ -5609,6 +5620,7 @@ mod hint_policies {
             ("new-generation", snapshot(2, 3, zone)),
             ("wrong-island", snapshot(1, 1, "remote")),
         ] {
+            capture.clear();
             entry.indexer.set_residency_routing_snapshot(current);
             let reserved = core
                 .create_reservation(replay_reservation(id))
@@ -5616,7 +5628,14 @@ mod hint_policies {
                 .unwrap();
             assert_eq!(reserved.worker_id, target.worker_id);
             assert!(reserved.kv_hint.is_none(), "{id}");
+            let reason = if id == "wrong-island" {
+                "incompatible_topology"
+            } else {
+                "stale_owner"
+            };
+            capture.assert_decision("booking", "rejected", reason);
         }
+        capture.clear();
         entry
             .indexer
             .set_residency_routing_snapshot(snapshot(1, 2, zone));
@@ -5629,6 +5648,8 @@ mod hint_policies {
             fresh.kv_hint.unwrap().actions[0].payload["source_control_endpoint"],
             disk_endpoint,
         );
+        capture.assert_decision("booking", "emitted", "");
+        capture.assert_request_id("booking", "fresh-lookup");
 
         entry
             .indexer
@@ -5645,6 +5666,36 @@ mod hint_policies {
             .unwrap();
         assert_eq!(reserved.worker_id, target.worker_id);
         assert!(reserved.kv_hint.is_none());
+        capture.assert_decision("booking", "rejected", "unsupported_receiver");
+
+        capture.clear();
+        core.upsert_worker(receiver(HashMap::from([(
+            target.dp_rank,
+            RemoteFetchCapabilities {
+                disk: ["different.v1".to_string()].into_iter().collect(),
+            },
+        )])))
+        .await
+        .unwrap();
+        let mut incompatible = reserve_request("wrong-protocol");
+        incompatible.prompt = prompt_of(&tokens);
+        incompatible.pinned_worker = Some(target);
+        let reserved = core.select_and_reserve(incompatible).await.unwrap();
+        assert_eq!(
+            reserved.kv_hint.unwrap().actions[0].payload["source_control_endpoint"],
+            legacy_endpoint,
+        );
+        capture.assert_decision("selection", "rejected", "incompatible_protocol");
+
+        capture.clear();
+        entry
+            .indexer
+            .set_residency_routing_snapshot(snapshot(1, 1, zone).with_disk_hint_sources([]));
+        let mut unsupported = reserve_request("unsupported-source");
+        unsupported.prompt = prompt_of(&tokens);
+        unsupported.pinned_worker = Some(target);
+        core.select_and_reserve(unsupported).await.unwrap();
+        capture.assert_decision("lookup", "rejected", "unsupported_source");
     }
 
     #[tokio::test]

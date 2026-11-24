@@ -30,6 +30,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use super::config::CacheHitWeights;
+use crate::disk_hint_diagnostics::{self, Rejection};
 use crate::kv_hints::KvTransferCandidates;
 use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_indexer::{LowerTierQueryOptions, ResidencyRoutingSnapshot, TieredMatchProvider};
@@ -158,6 +159,23 @@ impl<P: TieredMatchProvider> OverlapScoresRefresh for TieredOverlapRefresher<P> 
         let kv_transfer_candidates = retain_kv_transfer_chain
             .then(|| tiered.into_kv_transfer_candidates())
             .flatten();
+        if disk_hint_diagnostics::enabled() {
+            let blocked = if !self.disk_kv_transfer_hints {
+                Some(Rejection::Disabled)
+            } else if !retain_kv_transfer_chain {
+                Some(Rejection::Policy)
+            } else {
+                None
+            };
+            disk_hint_diagnostics::lookup(
+                "refresh",
+                None,
+                &overlap.tier_overlap_blocks,
+                kv_transfer_candidates.as_ref(),
+                blocked,
+                || self.provider.residency_routing_snapshot(),
+            );
+        }
         Some(RefreshedOverlap {
             overlap,
             kv_transfer_candidates,
