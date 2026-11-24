@@ -20,7 +20,6 @@ use dynamo_frontend_protocols::nvext::{
 };
 use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
 use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
-use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_frontend_protocols::worker::preprocessor::{
     AgentContext, PreprocessedRequest, RouterParams, RoutingHints,
 };
@@ -304,16 +303,6 @@ impl RequestScope {
                 .is_some_and(|facts| facts.wants_prompt_token_ids)
         {
             tracker.set_prompt_token_ids(request.token_ids.to_vec());
-        }
-    }
-
-    /// Take what the router reports about a request from an engine output before a chat
-    /// processor sees it. A standalone router sends its timing and worker this way.
-    pub fn observe_engine_output(&self, output: &LLMEngineOutput) {
-        if let Some(tracker) = &self.tracker
-            && let Some(routing_data) = output.routing_data.as_deref()
-        {
-            tracker.ingest_routing_data(routing_data.clone());
         }
     }
 
