@@ -29,10 +29,11 @@ pub trait WorkerKvTransferKeysExt: Sized {
 
 impl WorkerKvTransferKeysExt for WorkerKvTransferKeys {
     fn of<C: WorkerConfigLike + ?Sized>(config: &C) -> Self {
-        WorkerKvTransferKeys::from_worker(
+        WorkerKvTransferKeys::from_worker_with_remote_fetch(
             config.data_parallel_start_rank(),
             config.data_parallel_size(),
             |rank| config.kv_hint_transfer_metadata_for_dp_rank(rank),
+            |rank| config.remote_fetch_capabilities_for_dp_rank(rank),
             config.topology_domains(),
             config.kv_transfer_domain(),
             config.kv_transfer_enforcement(),
@@ -470,6 +471,7 @@ mod summary_tests {
             source_control_endpoint: "tcp://owner:23280".to_string(),
             worker_type: "prefill".to_string(),
             topology_domains: HashMap::new(),
+            remote_fetch_capabilities: Default::default(),
         };
         // The two longest sources both belong to the target.
         let mut candidates = candidates(vec![

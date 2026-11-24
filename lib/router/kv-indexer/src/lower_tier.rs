@@ -2504,6 +2504,7 @@ mod tests {
                     source_control_endpoint: "tcp://persistent-owner:23280".to_string(),
                     worker_type: "prefill".to_string(),
                     topology_domains: Default::default(),
+                    remote_fetch_capabilities: Default::default(),
                 },
                 None,
             )],
@@ -2570,6 +2571,7 @@ mod tests {
             source_control_endpoint: "tcp://owner:23280".to_string(),
             worker_type: "prefill".to_string(),
             topology_domains: Default::default(),
+            remote_fetch_capabilities: Default::default(),
         };
         let snapshot = ResidencyRoutingSnapshot::new(
             ResidencyProjection::default(),
@@ -2625,6 +2627,7 @@ mod tests {
                     source_control_endpoint: "tcp://owner:23280".to_string(),
                     worker_type: "prefill".to_string(),
                     topology_domains: Default::default(),
+                    remote_fetch_capabilities: Default::default(),
                 },
                 None,
             )],

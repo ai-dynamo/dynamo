@@ -1314,6 +1314,7 @@ mod tests {
                             source_control_endpoint: "tcp://source:9000".to_string(),
                             worker_type: "prefill".to_string(),
                             topology_domains: HashMap::new(),
+                            remote_fetch_capabilities: Default::default(),
                         },
                         None,
                     )
@@ -1454,6 +1455,7 @@ mod tests {
                         source_control_endpoint: "tcp://source:9000".to_string(),
                         worker_type: "prefill".to_string(),
                         topology_domains: HashMap::new(),
+                        remote_fetch_capabilities: Default::default(),
                     },
                     None,
                 )

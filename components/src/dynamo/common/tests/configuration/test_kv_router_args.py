@@ -1355,3 +1355,32 @@ def test_shared_router_settings_fixture_flows_to_binding_kwargs(pytestconfig):
     assert set(expected) == set(kv_router_args._ROUTER_SETTINGS)
     for name, value in expected.items():
         assert kwargs[name] == value, name
+
+
+def test_disk_transfer_hints_cli_env_and_yaml_precedence(monkeypatch, tmp_path):
+    monkeypatch.delenv("DYN_ROUTER_DISK_KV_TRANSFER_HINTS", raising=False)
+    parser = argparse.ArgumentParser()
+    KvRouterArgGroup().add_arguments(parser)
+
+    def resolved(args):
+        return KvRouterConfigBase.from_cli_args(
+            parser.parse_args(args)
+        ).kv_router_kwargs()["disk_kv_transfer_hints"]
+
+    assert resolved([]) is False
+    assert resolved(["--router-disk-kv-transfer-hints"]) is True
+    monkeypatch.setenv("DYN_ROUTER_DISK_KV_TRANSFER_HINTS", "true")
+    parser = argparse.ArgumentParser()
+    KvRouterArgGroup().add_arguments(parser)
+    assert resolved([]) is True
+    assert resolved(["--no-router-disk-kv-transfer-hints"]) is False
+    policy = tmp_path / "router.yaml"
+    policy.write_text("router: {}\n")
+    assert resolved(["--router-policy-config", str(policy)]) is True
+    policy.write_text("router:\n  disk_kv_transfer_hints: false\n")
+    assert (
+        resolved(
+            ["--router-disk-kv-transfer-hints", "--router-policy-config", str(policy)]
+        )
+        is False
+    )

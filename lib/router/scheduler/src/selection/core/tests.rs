@@ -190,6 +190,7 @@ fn worker(worker_id: WorkerId) -> WorkerRequest {
         router_hint_worker_type: None,
         router_hint_native_ids_worker_type: None,
         router_hint_source_control_endpoints: HashMap::new(),
+        router_hint_remote_fetch_capabilities: HashMap::new(),
         kv_event_source_mode: None,
         engine_owned_mm_identity: None,
         mm_request_cache_scope: None,
@@ -896,6 +897,7 @@ async fn fetch_continuation_books_one_source_from_each_actual_local_frontier() {
                 source_control_endpoint: format!("tcp://source-{id}:9000"),
                 worker_type: "decode".to_string(),
                 topology_domains: HashMap::new(),
+                remote_fetch_capabilities: Default::default(),
             },
             None,
         ));
@@ -4308,6 +4310,7 @@ fn hint_config(worker_type: &str, endpoints: &[(u32, &str)]) -> SelectionWorkerC
             .iter()
             .map(|(rank, endpoint)| (*rank, endpoint.to_string()))
             .collect(),
+        router_hint_remote_fetch_capabilities: HashMap::new(),
         kv_event_source_mode: None,
         kv_transfer_keys: Default::default(),
     }
@@ -4420,6 +4423,7 @@ fn hint_resolves_a_persistent_cache_owner_over_a_state_agent_worker() {
                 source_control_endpoint: "tcp://persistent-owner:23280".to_string(),
                 worker_type: "prefill".to_string(),
                 topology_domains: Default::default(),
+                remote_fetch_capabilities: Default::default(),
             },
             None,
         )],
@@ -4592,6 +4596,7 @@ fn cache_owner_island_is_published_or_taken_from_its_attached_worker() {
             .map(|island| (ISLAND_DOMAIN.to_string(), island.to_string()))
             .into_iter()
             .collect(),
+        remote_fetch_capabilities: Default::default(),
     };
     let configs = HashMap::from([
         (7, island_config("tcp://target:23280", "a")),

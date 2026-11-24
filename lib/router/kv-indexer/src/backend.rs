@@ -516,6 +516,16 @@ impl Indexer {
         }
     }
 
+    /// Read the latest local residency state independently of a retained lookup snapshot.
+    pub fn residency_routing_snapshot(&self) -> Option<Arc<ResidencyRoutingSnapshot>> {
+        match self {
+            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                Some(lower_tier.routing_snapshot())
+            }
+            Self::Remote { .. } | Self::None => None,
+        }
+    }
+
     /// Apply an event without tier dispatch — kept for callers that have
     /// already determined this is a device-tier event. Most callers should
     /// use [`Self::apply_event_routed`]. A group-tagged event still goes to

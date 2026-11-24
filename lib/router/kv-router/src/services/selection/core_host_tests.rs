@@ -111,6 +111,7 @@ fn worker(worker_id: WorkerId) -> WorkerRequest {
         router_hint_worker_type: None,
         router_hint_native_ids_worker_type: None,
         router_hint_source_control_endpoints: HashMap::new(),
+        router_hint_remote_fetch_capabilities: HashMap::new(),
         kv_event_source_mode: None,
         engine_owned_mm_identity: None,
         mm_request_cache_scope: None,

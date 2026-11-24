@@ -17,7 +17,9 @@ use std::hash::Hash;
 
 use rustc_hash::FxHashMap;
 
-use dynamo_kv_indexer::KvTransferCandidateSource;
+use dynamo_kv_indexer::{
+    KvTransferCandidateSource, RemoteFetchCapabilities, ResolvedDiskHintSource,
+};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 
 /// A worker's router-hint identity, with its labels hashed.
@@ -27,6 +29,8 @@ pub struct WorkerKvTransferKeys {
     worker_type: Option<u64>,
     /// DP ranks with a source control endpoint, ascending.
     source_ranks: Vec<u32>,
+    /// Nonempty receiver capabilities, sorted by global DP rank.
+    remote_fetch_capabilities: Vec<(u32, RemoteFetchCapabilities)>,
     /// `(domain, value)` topology labels.
     topology: Vec<(u64, u64)>,
     /// The `kv_transfer_domain` this worker fetches within, and its value for it.
@@ -46,10 +50,29 @@ impl WorkerKvTransferKeys {
         transfer_domain: Option<u64>,
         preferred: bool,
     ) -> Self {
+        Self::from_parts_with_remote_fetch(
+            worker_type,
+            source_ranks,
+            Vec::new(),
+            topology,
+            transfer_domain,
+            preferred,
+        )
+    }
+
+    pub(crate) fn from_parts_with_remote_fetch(
+        worker_type: Option<u64>,
+        source_ranks: Vec<u32>,
+        remote_fetch_capabilities: Vec<(u32, RemoteFetchCapabilities)>,
+        topology: Vec<(u64, u64)>,
+        transfer_domain: Option<u64>,
+        preferred: bool,
+    ) -> Self {
         let transfer_island = transfer_domain.and_then(|domain| island(&topology, domain));
         Self {
             worker_type,
             source_ranks,
+            remote_fetch_capabilities,
             topology,
             transfer_domain,
             transfer_island,
@@ -60,6 +83,18 @@ impl WorkerKvTransferKeys {
     /// Whether `dp_rank` publishes a source control endpoint.
     pub fn is_source(&self, dp_rank: u32) -> bool {
         self.source_ranks.binary_search(&dp_rank).is_ok()
+    }
+
+    /// Check transport protocol compatibility with a readable Disk source for
+    /// this rank. Source selection also needs its usual topology and role checks.
+    pub fn supports_disk_protocol_from(&self, rank: u32, source: &ResolvedDiskHintSource) -> bool {
+        self.remote_fetch_capabilities
+            .binary_search_by_key(&rank, |(rank, _)| *rank)
+            .is_ok_and(|ix| {
+                self.remote_fetch_capabilities[ix]
+                    .1
+                    .has_common_disk_protocol(&source.metadata.remote_fetch_capabilities)
+            })
     }
 
     /// Hashed hint worker type; `None` when the worker cannot consume hints.

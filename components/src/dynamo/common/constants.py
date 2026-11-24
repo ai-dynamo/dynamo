@@ -19,6 +19,9 @@ KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY = "router_hint_worker_type"
 KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY = (
     "router_hint_source_control_endpoints"
 )
+KV_HINT_TRANSFER_REMOTE_FETCH_CAPABILITIES_RUNTIME_KEY = (
+    "router_hint_remote_fetch_capabilities"
+)
 
 SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY = "sglang_ebnf_full_assistant"
 

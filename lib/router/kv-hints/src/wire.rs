@@ -25,6 +25,10 @@ pub const KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY: &str = "router_hint_worker_t
 pub const KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY: &str =
     "router_hint_source_control_endpoints";
 
+/// Worker runtime-data key: remote fetch capabilities by global DP rank.
+pub const KV_HINT_TRANSFER_REMOTE_FETCH_CAPABILITIES_RUNTIME_KEY: &str =
+    "router_hint_remote_fetch_capabilities";
+
 const KV_HINT_PROTOCOL_VERSION: &str = "0.1";
 /// Upper bound on the actions one hint carries.
 pub const MAX_KV_HINT_ACTIONS: usize = 32;

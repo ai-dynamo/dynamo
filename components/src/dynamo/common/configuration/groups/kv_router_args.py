@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 _ROUTER_SETTINGS = (
     "host_cache_hit_weight",
     "disk_cache_hit_weight",
+    "disk_kv_transfer_hints",
     "use_kv_events",
     "router_replica_sync",
     "router_track_active_blocks",
@@ -182,6 +183,7 @@ class KvRouterConfigBase(ConfigBase):
     decode_active_request_weight: float
     host_cache_hit_weight: float
     disk_cache_hit_weight: float
+    disk_kv_transfer_hints: bool = False
     router_temperature: float
     use_kv_events: bool
     router_replica_sync: bool
@@ -457,6 +459,15 @@ class KvRouterArgGroup(ArgGroup):
             ),
             arg_type=float,
             dest="disk_cache_hit_weight",
+            env=self.env,
+        )
+        add_negatable_bool_argument(
+            g,
+            flag_name="--router-disk-kv-transfer-hints",
+            env_var="DYN_ROUTER_DISK_KV_TRANSFER_HINTS",
+            default=False,
+            dest="disk_kv_transfer_hints",
+            help="Permit compatible Disk sources for retained KV transfer hints.",
             env=self.env,
         )
         add_argument(

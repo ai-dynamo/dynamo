@@ -6,6 +6,7 @@
 //! runtime config speaks about hints. The label hashing (`label_key`, `topology_keys`) is
 //! the indexer's, so worker keys and the indexer's cache-owner keys hash the same way.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::transfer::WorkerKvTransferKeys;
 
+use dynamo_kv_indexer::RemoteFetchCapabilities;
 use dynamo_kv_indexer::{label_key, topology_keys};
 
 /// TRANSFER hint metadata a worker config exposes for one global DP rank.
@@ -54,13 +56,39 @@ impl WorkerKvTransferKeys {
         transfer_domain: Option<&str>,
         enforcement: Option<KvTransferEnforcement>,
     ) -> Self {
+        Self::from_worker_with_remote_fetch(
+            start_rank,
+            dp_size,
+            per_rank_metadata,
+            |_| None,
+            topology,
+            transfer_domain,
+            enforcement,
+        )
+    }
+
+    /// Build keys with optional receiver capabilities for the exact global rank.
+    pub fn from_worker_with_remote_fetch<'a>(
+        start_rank: u32,
+        dp_size: u32,
+        per_rank_metadata: impl Fn(u32) -> Option<KvHintTransferWorkerMetadata<'a>>,
+        per_rank_remote_fetch: impl Fn(u32) -> Option<Cow<'a, RemoteFetchCapabilities>>,
+        topology: Option<&HashMap<String, String>>,
+        transfer_domain: Option<&str>,
+        enforcement: Option<KvTransferEnforcement>,
+    ) -> Self {
         let mut worker_type = None;
         let mut source_ranks = Vec::new();
+        let mut remote_fetch_capabilities = Vec::new();
         for rank in start_rank..start_rank.saturating_add(dp_size) {
             let Some(metadata) = per_rank_metadata(rank) else {
                 continue;
             };
             worker_type.get_or_insert_with(|| label_key(metadata.worker_type));
+            if let Some(capabilities) = per_rank_remote_fetch(rank).filter(|caps| !caps.is_empty())
+            {
+                remote_fetch_capabilities.push((rank, capabilities.into_owned()));
+            }
             if metadata
                 .source_control_endpoint
                 .is_some_and(|endpoint| !endpoint.is_empty())
@@ -70,9 +98,10 @@ impl WorkerKvTransferKeys {
         }
         let topology = topology.map(topology_keys).unwrap_or_default();
         let transfer_domain = transfer_domain.map(label_key);
-        WorkerKvTransferKeys::from_parts(
+        WorkerKvTransferKeys::from_parts_with_remote_fetch(
             worker_type,
             source_ranks,
+            remote_fetch_capabilities,
             topology,
             transfer_domain,
             enforcement == Some(KvTransferEnforcement::Preferred),
