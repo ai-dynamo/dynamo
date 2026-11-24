@@ -74,7 +74,7 @@ export const CURRENT_TAG = "1.7.0";
 export const CURRENT_WHEEL = "1.7.0";
 
 export const MAIN_TOT: BackendPins = {
-  sglang: "0.5.23",
+  sglang: "1.0.0",
   trtllm: "1.4.0rc4",
   vllm: "0.34.0",
   nixlSglang: "1.5.2",
