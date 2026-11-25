@@ -626,37 +626,36 @@ async fn anthropic_messages(
     let (mut orig_request, context) = request.into_parts();
     let model_for_resp = orig_request.model.clone();
 
-    // Surface selection errors after media refusal to preserve its configured status.
-    let (
-        _,
-        dynamo_discovery::ChatEngineSelection {
-            engine,
-            parsing_options,
-            input_policy,
-            ..
-        },
-    ) = engine_selection.map_err(|e| match e {
-        // Registered but not ready to serve yet → retryable 503 (mapped to
-        // "overloaded_error" by `anthropic_error`). Reuses the OpenAI path's
-        // canonical, customer-facing message so both APIs report the same
-        // text. Anything else is a genuine missing model → 404.
-        dynamo_discovery::ModelManagerError::ModelUnavailable(_) => AnthropicHandlerError::new(
-            ErrorClass::Unavailable,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "overloaded_error",
-            super::openai::model_not_ready_message(&model),
-            ErrorType::Unavailable,
+    // Looked up after the media refusal so a refused request gets the
+    // configured status, not this lookup's 404/503.
+    let (engine, parsing_options, input_policy) = state
+        .manager()
+        .get_chat_completions_engine_with_input_policy(
+            &model,
+            named_workers(&orig_request, &headers, state.nvext_enabled()),
         )
-        .into_marked_response(&mut inflight_guard),
-        _ => AnthropicHandlerError::new(
-            ErrorClass::NotFound,
-            StatusCode::NOT_FOUND,
-            "not_found_error",
-            format!("Model '{}' not found", model),
-            ErrorType::NotFound,
-        )
-        .into_marked_response(&mut inflight_guard),
-    })?;
+        .map_err(|e| match e {
+            // Registered but not ready to serve yet → retryable 503 (mapped to
+            // "overloaded_error" by `anthropic_error`). Reuses the OpenAI path's
+            // canonical, customer-facing message so both APIs report the same
+            // text. Anything else is a genuine missing model → 404.
+            crate::discovery::ModelManagerError::ModelUnavailable(_) => AnthropicHandlerError::new(
+                ErrorClass::Unavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                super::openai::model_not_ready_message(&model),
+                ErrorType::Unavailable,
+            )
+            .into_marked_response(&mut inflight_guard),
+            _ => AnthropicHandlerError::new(
+                ErrorClass::NotFound,
+                StatusCode::NOT_FOUND,
+                "not_found_error",
+                format!("Model '{}' not found", model),
+                ErrorType::NotFound,
+            )
+            .into_marked_response(&mut inflight_guard),
+        })?;
 
     input_policy.prepare_anthropic(&mut orig_request);
 
@@ -1376,6 +1375,19 @@ fn apply_anthropic_template_args(
             .entry("truncate_history_thinking".to_string())
             .or_insert(serde_json::Value::Bool(false));
     }
+}
+
+/// The workers the request names, read before its `nvext` is converted. A malformed `nvext`
+/// names nothing here and is rejected by the conversion that follows.
+fn named_workers(
+    request: &AnthropicCreateMessageRequest,
+    headers: &HeaderMap,
+    nvext_enabled: bool,
+) -> crate::discovery::NamedWorkers {
+    let nvext = request.nvext.as_ref().and_then(|nvext| {
+        serde_json::from_value::<crate::protocols::common::extensions::NvExt>(nvext.clone()).ok()
+    });
+    crate::discovery::NamedWorkers::from_request(nvext.as_ref(), headers, nvext_enabled)
 }
 
 fn apply_anthropic_nvext_policy(
