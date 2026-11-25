@@ -627,6 +627,7 @@ fn worker_selection_request(
     pinned_worker: Option<WorkerWithDpRank>,
 ) -> WorkerSelectionRequest<'_> {
     WorkerSelectionRequest::new(request_info_of(request, pinned_worker), block_size)
+        .with_tracked_request_blocks(request.tracked_request_blocks())
         .with_prefill_tracking(request.track_prefill_tokens)
         .with_router_temperature_override(
             request

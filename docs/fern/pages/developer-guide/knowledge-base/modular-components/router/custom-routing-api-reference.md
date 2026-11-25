@@ -67,6 +67,7 @@ The context describes the partition; each stage reads the request through `Worke
 | `WorkerSelectionRequest` accessor | Meaning |
 |---|---|
 | `request_blocks()` | Prompt size in KV blocks, rounded up. |
+| `potential_decode_blocks(load)` | Projected integer post-admission decode footprint for `load`, in KV blocks: the rank's slot-tracker decode projection plus any blocks of `request_blocks()` the slot tracker did not hash (a trailing partial block, blocks excluded by a lookahead window, or an untracked request). Unweighted, saturating, and not clamped to `total_kv_blocks()`. |
 | `block_size()` | Tokens per KV block. |
 | `tracks_prefill_tokens()` | Whether the request counts toward prefill load. |
 | `affinity_target()` | Optional advisory worker and rank from soft session affinity. |
@@ -126,7 +127,7 @@ Declare groups in `required_worker_inputs()`, combined with `|` such as `WorkerI
 | `LOAD` | `is_available()` | Whether the host supplied a load observation, as opposed to an idle worker. |
 | `LOAD` | `active_prefill_tokens()` | Tokens active in the worker's prefill stage. |
 | `LOAD` | `active_decode_blocks()` | Blocks the worker's active requests hold, excluding this one; output blocks only with `--router-track-output-blocks`, zero with `--no-router-track-active-blocks`. |
-| `LOAD` | `decode_cost_blocks()` | Projected decode footprint, including this request. |
+| `LOAD` | `decode_cost_blocks()` | Projected decode footprint from the slot tracker, including this request's tracked blocks (use `WorkerSelectionRequest::potential_decode_blocks(load)` for the exact integer post-admission footprint including untracked blocks). |
 | `LOAD` | `active_requests()` | Requests active on the worker. |
 | `PREFERRED_TAINT` | `preferred_taint_multiplier()` | Optional cost multiplier from matching preferred routing taints. |
 | `ACTIVE_REQUESTS` | `WorkerInputView::active_requests(row)` | Picker only; requests in flight, cheaper than `LOAD`, which needs the KV scheduler. |

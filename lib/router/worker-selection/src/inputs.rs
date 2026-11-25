@@ -390,7 +390,7 @@ pub struct WorkerLoadInput {
     pub(crate) available: bool,
     pub(crate) active_prefill_tokens: usize,
     pub(crate) active_decode_blocks: usize,
-    pub(crate) decode_cost_blocks: f64,
+    pub(crate) decode_cost_blocks: usize,
     pub(crate) active_requests: usize,
 }
 
@@ -615,10 +615,15 @@ impl WorkerLoadInput {
     }
 
     /// Return the projected active decode footprint in KV blocks, including the incoming
-    /// request's blocks not already active on this worker.
+    /// request's tracked blocks not already active on this worker.
+    ///
+    /// Excludes prompt blocks the slot tracker did not hash (such as a trailing partial block,
+    /// blocks outside a lookahead window, or an untracked request). For the scheduler's exact
+    /// integer post-admission decode footprint — including all untracked request blocks — use
+    /// [`WorkerSelectionRequest::potential_decode_blocks`](crate::WorkerSelectionRequest::potential_decode_blocks).
     #[inline]
     pub fn decode_cost_blocks(&self) -> f64 {
-        self.decode_cost_blocks
+        self.decode_cost_blocks as f64
     }
 
     /// Return this worker's active request count.

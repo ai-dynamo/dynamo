@@ -550,12 +550,16 @@ impl SchedulingRequest {
             .unwrap_or_else(|| self.unobserved_worker_load())
     }
 
+    pub(crate) fn tracked_request_blocks(&self) -> usize {
+        self.token_seq.as_ref().map_or(0, Vec::len)
+    }
+
     /// Load assumed for a configured worker that precedes its load projection. With no
     /// active-prefix evidence, count the full tracked request rather than treating its
     /// blocks as already present on that worker.
     pub(crate) fn unobserved_worker_load(&self) -> WorkerLoadProjection {
         WorkerLoadProjection {
-            additional_active_blocks: self.token_seq.as_ref().map_or(0, Vec::len),
+            additional_active_blocks: self.tracked_request_blocks(),
             ..Default::default()
         }
     }
@@ -570,8 +574,7 @@ impl SchedulingRequest {
         block_size: u32,
     ) -> usize {
         let request_blocks = self.request_blocks(block_size) as usize;
-        let tracked_request_blocks = self.token_seq.as_ref().map_or(0, Vec::len);
-        let untracked_request_blocks = request_blocks.saturating_sub(tracked_request_blocks);
+        let untracked_request_blocks = request_blocks.saturating_sub(self.tracked_request_blocks());
 
         self.worker_load_for(worker)
             .potential_decode_blocks()

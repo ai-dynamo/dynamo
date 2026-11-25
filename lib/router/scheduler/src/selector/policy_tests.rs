@@ -50,12 +50,13 @@ fn custom_picker_counts_tracked_blocks_without_worker_projection() {
 
         fn pick(
             &self,
-            _request: &WorkerSelectionRequest<'_>,
+            request: &WorkerSelectionRequest<'_>,
             input: WorkerInputView<'_>,
         ) -> Result<usize, WorkerSelectionPolicyError> {
             let load = &input.load().expect("requested load inputs")[0];
             assert!(!load.is_available());
             assert_eq!(load.decode_cost_blocks(), 2.0);
+            assert_eq!(request.potential_decode_blocks(load), 3);
             assert_eq!(load.active_prefill_tokens(), 0);
             assert_eq!(load.active_requests(), 0);
             Ok(0)
@@ -75,6 +76,74 @@ fn custom_picker_counts_tracked_blocks_without_worker_projection() {
             16,
         ))
         .unwrap();
+}
+
+#[test]
+fn potential_decode_blocks_matches_scheduler_after_admission() {
+    struct CheckFootprint(u64);
+
+    impl WorkerPicker for CheckFootprint {
+        fn required_worker_inputs(&self) -> WorkerInputs {
+            WorkerInputs::LOAD
+        }
+
+        fn pick(
+            &self,
+            request: &WorkerSelectionRequest<'_>,
+            input: WorkerInputView<'_>,
+        ) -> Result<usize, WorkerSelectionPolicyError> {
+            let load = &input.load().expect("requested load inputs")[0];
+            assert_eq!(request.potential_decode_blocks(load), self.0);
+            Ok(0)
+        }
+    }
+
+    let worker = WorkerWithDpRank::from_worker_id(0);
+    let workers = HashMap::from([(0, TaintedWorkerConfig::default())]);
+    for (name, isl_tokens, token_seq, observed, expected) in [
+        ("tracked_full", 32, Some(vec![0, 1]), Some((100, 2)), 102),
+        ("lookahead_window", 32, Some(vec![0]), Some((100, 1)), 102),
+        ("partial_tail", 33, Some(vec![0, 1]), Some((100, 2)), 103),
+        (
+            "full_overlap_partial_tail",
+            33,
+            Some(vec![0, 1]),
+            Some((100, 0)),
+            101,
+        ),
+        ("observed_untracked", 32, None, Some((100, 0)), 102),
+        ("unobserved_lookahead", 32, Some(vec![0]), None, 2),
+        ("unobserved_untracked", 32, None, None, 2),
+    ] {
+        let mut request = base_request(isl_tokens);
+        request.token_seq = token_seq;
+        if let Some((active_decode_blocks, additional_active_blocks)) = observed {
+            request.worker_loads.insert(
+                worker,
+                WorkerLoadProjection {
+                    active_decode_blocks,
+                    additional_active_blocks,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            request.potential_decode_blocks_after_admission(worker, 16) as u64,
+            expected,
+            "{name}"
+        );
+        let policy =
+            WorkerSelectionPolicy::new("test", Vec::new(), Box::new(CheckFootprint(expected)));
+        let result = policy
+            .select_worker(WorkerSelectionInput::configured(
+                &workers,
+                &request,
+                request.eligibility(),
+                16,
+            ))
+            .unwrap();
+        assert_eq!(result.potential_decode_blocks as u64, expected, "{name}");
+    }
 }
 
 #[test]

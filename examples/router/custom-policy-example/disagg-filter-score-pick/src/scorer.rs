@@ -36,19 +36,19 @@ impl WorkerScorer for PrefillLoadScorer {
     }
 }
 
-/// Scores decode workers by their projected decode cost in blocks.
+/// Scores decode workers by their projected post-admission decode footprint in blocks.
 pub(crate) struct DecodeLoadScorer;
 
 impl WorkerScorer for DecodeLoadScorer {
-    /// Requests load inputs for projected decode cost.
+    /// Requests load inputs for projected post-admission decode footprint.
     fn required_worker_inputs(&self) -> WorkerInputs {
         WorkerInputs::LOAD
     }
 
-    /// Returns the projected decode cost as a lower-is-better cost.
+    /// Returns the projected post-admission decode footprint as a lower-is-better cost.
     fn score(
         &self,
-        _request: &WorkerSelectionRequest<'_>,
+        request: &WorkerSelectionRequest<'_>,
         candidates: WorkerCandidates<'_>,
         costs: &mut [f64],
     ) -> Result<(), WorkerSelectionPolicyError> {
@@ -56,7 +56,7 @@ impl WorkerScorer for DecodeLoadScorer {
             let load = candidate
                 .load()
                 .ok_or_else(|| WorkerSelectionPolicyError::failed("load input unavailable"))?;
-            *cost = load.decode_cost_blocks();
+            *cost = request.potential_decode_blocks(load) as f64;
         }
         Ok(())
     }

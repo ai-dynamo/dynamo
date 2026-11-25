@@ -143,6 +143,8 @@ impl WorkerScorer for ActiveRequestsScorer {
 }
 ```
 
+For decode capacity checks or post-admission block scoring, call `request.potential_decode_blocks(load)` instead of reading `load.decode_cost_blocks()` alone: it returns the exact integer post-admission block footprint, including any prompt blocks the slot tracker did not hash (trailing partial blocks, blocks excluded by a lookahead window, or untracked prompts). See `DecodeLoadScorer` in [`disagg-filter-score-pick/src/scorer.rs`](https://github.com/ai-dynamo/dynamo/blob/main/examples/router/custom-policy-example/disagg-filter-score-pick/src/scorer.rs) and the [Request API reference](custom-routing-api-reference.md#request).
+
 ### Pick a Worker
 
 A picker sees every remaining worker and its total cost and returns one row index. Most pick the lowest cost; a picker can also sample, break ties or keep its own state:
