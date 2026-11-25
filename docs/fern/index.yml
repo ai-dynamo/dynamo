@@ -1603,6 +1603,8 @@ navigation:
             path: pages/kubernetes/fault-tolerance/admission-control.md
           - page: Graceful Shutdown
             path: pages/kubernetes/fault-tolerance/graceful-shutdown.md
+          - page: Local Worker Readiness
+            path: pages/kubernetes/fault-tolerance/local-worker-readiness.md
       - section: Performance
         skip-slug: true
         icon: gauge
