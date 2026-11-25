@@ -36,6 +36,199 @@ pub struct PreparedEngine {
     pub request_template: Option<RequestTemplate>,
 }
 
+async fn wait_for_min_initial_workers(
+    client: &Client,
+    min_initial_workers: usize,
+) -> anyhow::Result<()> {
+    if min_initial_workers == 0 {
+        return Ok(());
+    }
+
+    if min_initial_workers == 1 {
+        client.wait_for_instances().await?;
+        return Ok(());
+    }
+
+    // Held workers count, as they do for a single worker above: a worker set's pipeline is
+    // built while its workers are held, and they become routable when they are released.
+    let mut watcher = client.instance_dispatch_watcher();
+    loop {
+        let available = watcher.borrow_and_update().ids.len();
+        if available >= min_initial_workers {
+            return Ok(());
+        }
+
+        tokio::time::timeout(Duration::from_secs(120), watcher.changed())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "timed out waiting for {} initial workers for endpoint {}",
+                    min_initial_workers,
+                    client.endpoint.id()
+                )
+            })?
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "instance watcher closed before {} workers appeared for endpoint {}",
+                    min_initial_workers,
+                    client.endpoint.id()
+                )
+            })?;
+    }
+}
+
+fn router_client(
+    client: &Client,
+    router_mode: RouterMode,
+    chooser: Option<&Arc<KvRouter>>,
+) -> anyhow::Result<Client> {
+    if router_mode == RouterMode::KV {
+        let Some(chooser) = chooser else {
+            anyhow::bail!("RouterMode::KV requires KVRouter to not be null");
+        };
+        Ok(chooser.client().clone())
+    } else {
+        Ok(client.clone())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn build_preprocessed_routing(
+    client: &Client,
+    model_manager: Arc<crate::discovery::ModelManager>,
+    router_mode: RouterMode,
+    load_context: Arc<RoutingLoadContext>,
+    chooser: Option<Arc<KvRouter>>,
+    prefill_chooser: Option<Arc<PrefillRouter>>,
+    encoder_chooser: Option<Arc<EncoderRouter>>,
+    enable_multimodal_cache_indexer: bool,
+    session_affinity_ttl_secs: Option<u64>,
+) -> anyhow::Result<PreprocessedRouting> {
+    build_preprocessed_routing_with_session_affinity_mode(
+        client,
+        model_manager,
+        router_mode,
+        load_context,
+        chooser,
+        prefill_chooser,
+        encoder_chooser,
+        enable_multimodal_cache_indexer,
+        session_affinity_ttl_secs,
+        SessionAffinityMode::Hard,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_preprocessed_routing_with_session_affinity_mode(
+    client: &Client,
+    model_manager: Arc<crate::discovery::ModelManager>,
+    router_mode: RouterMode,
+    load_context: Arc<RoutingLoadContext>,
+    chooser: Option<Arc<KvRouter>>,
+    prefill_chooser: Option<Arc<PrefillRouter>>,
+    encoder_chooser: Option<Arc<EncoderRouter>>,
+    enable_multimodal_cache_indexer: bool,
+    session_affinity_ttl_secs: Option<u64>,
+    session_affinity_mode: SessionAffinityMode,
+) -> anyhow::Result<PreprocessedRouting> {
+    // Fail fast on an unsupported LoRA + router-mode combination BEFORE waiting for the initial
+    // worker set, so a misconfiguration surfaces immediately at startup rather than after the
+    // (possibly long) DYN_ROUTER_MIN_INITIAL_WORKERS wait.
+    validate_router_mode_for_lora(
+        router_mode,
+        model_manager.lora_enabled(),
+        session_affinity_ttl_secs.is_some(),
+    )?;
+    let runtime_lora_enabled = crate::lora::runtime::RuntimeLoraConfig::from_env()?.enabled;
+    let min_initial_workers = min_initial_workers_from_env()?;
+    let router_client = router_client(client, router_mode, chooser.as_ref())?;
+
+    wait_for_min_initial_workers(&router_client, min_initial_workers).await?;
+    let endpoint_id = router_client.endpoint.id();
+    let runtime_configs = if runtime_lora_enabled && !router_mode.is_kv_routing() {
+        Some(
+            model_manager
+                .get_or_create_runtime_config_watcher(&router_client.endpoint)
+                .await?,
+        )
+    } else {
+        None
+    };
+
+    let ttl = session_affinity_ttl_secs.map(Duration::from_secs);
+    let affinity = match (ttl, chooser.as_ref()) {
+        (Some(ttl), Some(chooser)) => {
+            let affinity = chooser.affinity_coordinator(ttl, session_affinity_mode)?;
+            affinity.enable_replica_sync(router_client.clone()).await?;
+            Some(affinity)
+        }
+        _ => create_affinity_coordinator(ttl, session_affinity_mode, router_client.clone()).await?,
+    };
+
+    let embedding_cache_indexer = if enable_multimodal_cache_indexer
+        && matches!(router_mode, RouterMode::DeviceAwareWeighted)
+    {
+        try_build_cache_indexer(&router_client.endpoint).await
+    } else {
+        None
+    };
+    let cache_key_extractor = embedding_cache_indexer.as_ref().map(|_| {
+        Arc::new(preprocessed_multimodal_cache_keys)
+            as MultimodalCacheKeyExtractor<PreprocessedRequest>
+    });
+
+    let prefill_router = prefill_chooser.unwrap_or_else(|| {
+        PrefillRouter::disabled_with_session_affinity_mode(
+            model_manager.clone(),
+            router_mode,
+            session_affinity_ttl_secs,
+            session_affinity_mode,
+        )
+    });
+    let encoder_router = encoder_chooser.unwrap_or_else(EncoderRouter::disabled);
+
+    // LoRA-aware selection lives in the host only for the built-in modes; under
+    // KV routing the KV router applies the adapter filter itself.
+    let candidate_policy = (router_mode != RouterMode::KV)
+        .then(|| {
+            model_manager
+                .lora_filter_for(&endpoint_id)
+                .map(|filter| (filter, model_manager.lora_load_estimator_for(&endpoint_id)))
+        })
+        .flatten()
+        .map(|(filter, estimator)| {
+            crate::lora_routing::LoraHostedPolicy::hosted(
+                filter,
+                estimator,
+                router_mode,
+                runtime_configs,
+            )
+        })
+        .transpose()?;
+    let routing_host = Arc::new(
+        RoutingHost::builder(router_client, router_mode)
+            .kv_router(chooser)
+            .load_context(load_context)
+            .affinity_coordinator(affinity)
+            .candidate_policy(candidate_policy)
+            .multimodal_cache(embedding_cache_indexer.zip(cache_key_extractor))
+            .build()
+            .await?,
+    );
+    if router_mode.is_kv_routing() && prefill_router.conditional_disagg_enabled() {
+        prefill_router
+            .set_decode_routing_host(routing_host.clone())
+            .context("install conditional-disagg decode RoutingHost")?;
+    }
+    let backend_engine: ServiceEngine<_, _> = routing_host;
+    Ok(PreprocessedRouting {
+        backend_engine,
+        prefill_router,
+        encoder_router,
+    })
+}
+
 /// Turns an EngineConfig into an OpenAI chat-completions and completions supported StreamingEngine.
 pub async fn prepare_engine(
     distributed_runtime: DistributedRuntime,
