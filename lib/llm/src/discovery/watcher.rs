@@ -39,7 +39,7 @@ use crate::{
         OpenAIPreprocessor, PreprocessedEmbeddingRequest, prompt::prompt_formatter_from_mdc,
     },
     protocols::{
-        common::llm_backend::EmbeddingsEngineOutput,
+        common::llm_backend::{EmbeddingsEngineOutput, LLMEngineOutput, PreprocessedRequest},
         openai::{
             audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
             chat_completions::{
@@ -560,8 +560,51 @@ impl ModelWatcher {
             &router_config,
         );
 
+        let worker_decision = self.systemone_enabled
+            && matches!(
+                card.decision_profile(),
+                Some((
+                    crate::protocols::systemone::DecisionExecution::WorkerCanonicalV1,
+                    _
+                ))
+            );
+        if self.systemone_enabled
+            && card
+                .runtime_config
+                .runtime_data
+                .contains_key(crate::protocols::systemone::WORKER_CANONICAL_V1)
+            && card.decision_profile().is_none()
+        {
+            anyhow::bail!("invalid or unsupported canonical decision worker capability");
+        }
+        if worker_decision {
+            // The worker renders and tokenizes canonical requests, so the frontend
+            // has no prompt tokens for KV cache matching. Other modes keep their
+            // configured scheduling policy; prefill and encoder routing stay bypassed.
+            let mode = if router_config.router_mode == RouterMode::KV {
+                tracing::info!(
+                    model_name = card.name(),
+                    requested_mode = ?router_config.router_mode,
+                    effective_mode = ?RouterMode::RoundRobin,
+                    "Canonical decision routing falls back to round-robin: prompt tokens are worker-owned"
+                );
+                RouterMode::RoundRobin
+            } else {
+                router_config.router_mode
+            };
+            worker_set.generate_engine = Some(Arc::new(
+                PushRouter::<PreprocessedRequest, Annotated<LLMEngineOutput>>::from_client_with_options(
+                    client.clone(),
+                    mode,
+                    crate::kv_router::plugins::push_router_options(),
+                )
+                .await?,
+            ));
+        }
         if card.model_input == ModelInput::Tokens
-            && (card.model_type.supports_chat() || card.model_type.supports_completions())
+            && (card.model_type.supports_chat()
+                || card.model_type.supports_completions()
+                || worker_decision)
         {
             // Case 1: Tokens + (Chat OR Completions OR Both)
             // A model that expects pre-processed requests meaning it's up to us whether we
@@ -577,7 +620,7 @@ impl ModelWatcher {
                 card.model_type.supports_chat() && self.chat_engine_factory.is_none();
             let needs_local_completions_pipeline = card.model_type.supports_completions();
             let needs_systemone_preprocessor =
-                self.systemone_enabled && card.is_systemone_serial_eligible();
+                self.systemone_enabled && card.supports_decisions() && !worker_decision;
             let needs_local_tokenizer =
                 needs_local_chat_pipeline || needs_local_completions_pipeline;
             let tokenizer = if needs_local_tokenizer && card.has_tokenizer() {
@@ -620,8 +663,9 @@ impl ModelWatcher {
             // tokenizer.is_some() implies a local chat or completions pipeline will be built.
             let needs_factory_chat_pipeline =
                 card.model_type.supports_chat() && self.chat_engine_factory.is_some();
-            let needs_generate_pipeline = needs_systemone_preprocessor
-                || supports_enabled_engine_generate(card, &self.generate_engine_capabilities);
+            let needs_generate_pipeline = !worker_decision
+                && (needs_systemone_preprocessor
+                    || supports_enabled_engine_generate(card, &self.generate_engine_capabilities));
             let needs_preprocessed_routing =
                 needs_factory_chat_pipeline || tokenizer.is_some() || needs_generate_pipeline;
 
@@ -1908,6 +1952,180 @@ mod tests {
             _store: store,
             _template: template,
         }
+    }
+
+    #[tokio::test]
+    async fn canonical_decision_dispatch_is_independent_of_frontend_routing() {
+        use crate::protocols::systemone::WORKER_CANONICAL_V1;
+        use dynamo_runtime::engine::AsyncEngineContextProvider;
+        use dynamo_runtime::pipeline::{ResponseStream, network::Ingress};
+
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::canonical_decision_dispatch_is_independent_of_frontend_routing"
+            ),
+            &[
+                ("DYN_TCP_RPC_HOST", "127.0.0.1"),
+                ("DYN_TCP_RPC_PORT", "0"),
+                ("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1"),
+                ("DYN_TCP_RESPONSE_STREAM_PORT", "0"),
+            ],
+        ) {
+            return;
+        }
+
+        #[derive(Debug)]
+        struct CanonicalWorker;
+        #[async_trait]
+        impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
+            for CanonicalWorker
+        {
+            async fn generate(
+                &self,
+                request: SingleIn<PreprocessedRequest>,
+            ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+                assert!(request.token_ids.is_empty());
+                let output = LLMEngineOutput {
+                    extra_args: request.extra_args.clone().map(Box::new),
+                    ..Default::default()
+                };
+                Ok(ResponseStream::new(
+                    Box::pin(futures::stream::iter([Annotated::from_data(output)])),
+                    request.context(),
+                ))
+            }
+        }
+
+        let mut fixture = unavailable_chat_runtime_config_fixture(WorkerType::Aggregated).await;
+        let serving = fixture
+            .endpoint
+            .endpoint_builder()
+            .handler(Ingress::for_engine(Arc::new(CanonicalWorker)).unwrap())
+            .start_with_registration()
+            .await
+            .unwrap();
+        let mut card = ModelDeploymentCard::with_name_only(fixture.spec.representative.card.name());
+        card.model_input = ModelInput::Tokens;
+        card.worker_type = Some(WorkerType::Aggregated);
+        card.runtime_config.runtime_data.insert(
+            WORKER_CANONICAL_V1.into(),
+            serde_json::json!({
+                "max_questions":8,"max_candidates":64,"question_types":["Predicate"],
+                "measured_cache_reads":false,"prompt_format_version":1
+            }),
+        );
+        let DiscoveryEvent::Added(discovery) = discovered_card(
+            &fixture.spec.representative.mcid.namespace,
+            fixture.watcher.drt.discovery().instance_id(),
+            &card,
+        ) else {
+            unreachable!()
+        };
+        let desired = fixture
+            .watcher
+            .normalize(discovery, &NamespaceFilter::Global)
+            .unwrap()
+            .unwrap();
+        fixture.spec = GroupSpec {
+            key: desired.group_key.clone(),
+            mdc_checksum: desired.mdc_checksum.clone(),
+            fingerprint: desired.mdc_checksum.clone(),
+            generation: 1,
+            video_contract: desired.video_contract.clone(),
+            representative: desired,
+        };
+        fixture.watcher.set_systemone_enabled(true);
+        let model_name = fixture.spec.representative.card.name().to_string();
+        for mode in [
+            RouterMode::RoundRobin,
+            RouterMode::KV,
+            RouterMode::Direct,
+            RouterMode::Random,
+            RouterMode::LeastLoaded,
+            RouterMode::DeviceAwareWeighted,
+        ] {
+            fixture.watcher.router_config.router_mode = mode;
+            let cancellation = fixture.runtime.child_token();
+            let prepared = tokio::time::timeout(
+                Duration::from_secs(5),
+                fixture.watcher.prepare_worker_set(
+                    &fixture.spec,
+                    fixture.admitted.clone(),
+                    cancellation.clone(),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let workers = prepared.worker_set.as_ref().unwrap();
+            assert!(workers.systemone_preprocessor.is_none());
+            assert!(!workers.has_chat_engine());
+            let request = || {
+                SingleIn::new(
+                    PreprocessedRequest::builder()
+                        .model(model_name.clone())
+                        .token_ids(Vec::<u32>::new())
+                        .stop_conditions(Default::default())
+                        .sampling_options(Default::default())
+                        .output_options(Default::default())
+                        .extra_args(Some(
+                            serde_json::json!({WORKER_CANONICAL_V1: {"request":"unrendered"}}),
+                        ))
+                        .build()
+                        .unwrap(),
+                )
+            };
+            let engine = workers.generate_engine.as_ref().unwrap();
+            let response = tokio::time::timeout(Duration::from_secs(5), engine.generate(request()))
+                .await
+                .unwrap();
+            if mode == RouterMode::Direct {
+                // Unlike KV, Direct must not silently change scheduling policy.
+                // It requires explicit worker targeting through a RoutingHost.
+                assert!(
+                    response
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("Direct routing")
+                );
+                cancellation.cancel();
+                continue;
+            }
+            let mut response = response.unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(5), response.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap();
+            assert_eq!(
+                frame.unwrap().extra_args.unwrap()[WORKER_CANONICAL_V1]["request"],
+                "unrendered"
+            );
+            fixture._admission_tx.send_replace(Vec::new());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while workers.worker_count() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), engine.generate(request()))
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            // Restore the original admitted instance for the next frontend configuration.
+            fixture
+                ._admission_tx
+                .send_replace(vec![fixture.watcher.drt.discovery().instance_id()]);
+            cancellation.cancel();
+        }
+        serving.shutdown().await.unwrap();
+        fixture.runtime.shutdown();
     }
 
     /// Failed optional discovery must preserve serving without exposing private JSON
@@ -3569,7 +3787,7 @@ request_classifier:
                     as crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
             })
         }));
-        assert!(!spec.representative.card.is_systemone_serial_eligible());
+        assert!(!spec.representative.card.supports_decisions());
         let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
         let prepared = watcher
             .prepare_worker_set(&spec, admission_rx, CancellationToken::new())
