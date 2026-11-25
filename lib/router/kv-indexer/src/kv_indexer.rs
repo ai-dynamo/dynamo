@@ -418,7 +418,6 @@ pub struct KvIndexer {
     kv_block_size: u32,
     /// How long an approximate entry lives. None in event-driven mode.
     approximate_ttl: Option<Duration>,
-    /// Cancels the token when the last clone drops.
     _cancel_on_last_drop: Arc<DropGuard>,
 }
 
