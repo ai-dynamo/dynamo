@@ -1560,6 +1560,7 @@ mod tests {
                 transport: TransportType::Nats(String::new()),
                 device_type: None,
                 request_plane_codec: None,
+                held: false,
             }),
         )
     }
@@ -3254,6 +3255,7 @@ mod tests {
                     transport: TransportType::Tcp("tcp://127.0.0.1:1".to_string()),
                     device_type: None,
                     request_plane_codec: None,
+                    held: false,
                 })
                 .await
                 .unwrap();
@@ -3302,6 +3304,7 @@ mod tests {
                 transport: TransportType::Nats(String::new()),
                 device_type: None,
                 request_plane_codec: None,
+                held: false,
             };
 
             let mut node_0_sources = Vec::new();
