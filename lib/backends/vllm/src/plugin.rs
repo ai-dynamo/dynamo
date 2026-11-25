@@ -14,7 +14,7 @@ use dynamo_backend_common::transport::GrpcTransportConfig;
 use futures::FutureExt;
 use serde::Deserialize;
 
-use crate::{GrpcEndpoint, HttpEndpoint, KvConnector, VllmEngine, VllmEngineOptions};
+use crate::{GrpcEndpoint, HttpEndpoint, VllmEngine, VllmEngineOptions};
 
 /// The engine type vLLM registers as.
 pub const ENGINE_TYPE: &str = "vllm";
@@ -31,9 +31,9 @@ pub struct VllmParameters {
     pub http_endpoint: Option<String>,
     pub rl_world_size: Option<NonZeroU32>,
     pub structural_tag: Option<StructuralTagFlag>,
-    /// The engine's KV-transfer connector; unset keeps `KvConnector::Nixl`.
+    /// The engine's KV-transfer connector; unset keeps `"NixlConnector"`.
     #[serde(default)]
-    pub kv_connector: Option<KvConnector>,
+    pub kv_connector: Option<String>,
     /// Host the decode worker uses to reach this pod's Mooncake bootstrap server.
     #[serde(default)]
     pub mooncake_bootstrap_host: Option<String>,
@@ -65,7 +65,7 @@ impl VllmParameters {
                 .map(|endpoint| endpoint.as_str().to_string()),
             rl_world_size: *rl_world_size,
             structural_tag: structural_tag.clone(),
-            kv_connector: (*kv_connector != KvConnector::Nixl).then_some(*kv_connector),
+            kv_connector: (*kv_connector != "NixlConnector").then_some(kv_connector.clone()),
             mooncake_bootstrap_host: mooncake_bootstrap_host.clone(),
             mooncake_bootstrap_port: (*mooncake_bootstrap_port
                 != crate::engine::DEFAULT_MOONCAKE_BOOTSTRAP_PORT)
@@ -170,7 +170,7 @@ mod tests {
         );
         options.rl_world_size = NonZeroU32::new(8);
         options.structural_tag = Some(StructuralTagFlag(None));
-        options.kv_connector = KvConnector::Mooncake;
+        options.kv_connector = "MooncakeConnector".to_string();
         options.mooncake_bootstrap_host = Some("10.0.0.1".to_string());
         options.mooncake_bootstrap_port = 8999;
         options
@@ -192,7 +192,10 @@ mod tests {
             rebuilt.mooncake_bootstrap_host,
             expected.mooncake_bootstrap_host
         );
-        assert_eq!(rebuilt.mooncake_bootstrap_port, expected.mooncake_bootstrap_port);
+        assert_eq!(
+            rebuilt.mooncake_bootstrap_port,
+            expected.mooncake_bootstrap_port
+        );
     }
 
     #[test]
@@ -206,7 +209,7 @@ mod tests {
         assert_eq!(rebuilt.http_endpoint, None);
         assert_eq!(rebuilt.rl_world_size, None);
         assert_eq!(rebuilt.structural_tag, None);
-        assert_eq!(rebuilt.kv_connector, KvConnector::Nixl);
+        assert_eq!(rebuilt.kv_connector, "NixlConnector");
         assert_eq!(rebuilt.mooncake_bootstrap_host, None);
         assert_eq!(rebuilt.mooncake_bootstrap_port, 8998);
     }
