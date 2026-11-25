@@ -4,11 +4,11 @@
 pub(crate) mod image_edits;
 mod model;
 pub(crate) mod readiness;
-pub use model::Model;
 pub(crate) use model::{
     ChatEngineSelection, GenerateEngineSelection, SystemOneExecutionSelection,
     SystemOneSelectionError,
 };
+pub use model::{Model, NamedWorkers};
 
 mod model_manager;
 pub(crate) mod router_policy;
