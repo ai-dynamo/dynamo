@@ -15,7 +15,9 @@ use serde::Serialize;
 
 use super::ModelManagerError;
 use super::worker_set::WorkerSet;
-use crate::chat_input::ChatInputPolicy;
+use crate::entrypoint::input::CompletionRouteProbe;
+use crate::local_model::runtime_config::VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY;
+use crate::model_card::ModelDeploymentCard;
 use crate::preprocessor::OpenAIPreprocessor;
 use dynamo_frontend_protocols::openai::ParsingOptions;
 use dynamo_model_card::local_model::runtime_config::{
@@ -1223,6 +1225,21 @@ impl Model {
         Ok(self
             .get_chat_engine_with_image_policy_for_capability(Some(capability), named)?
             .map(|selection| (selection.engine, selection.parsing_options)))
+    }
+
+    /// Look up the prepared probe in the exact candidate's WorkerSet, including held workers.
+    pub(crate) fn completion_route_probe(&self, worker_id: u64) -> Option<CompletionRouteProbe> {
+        let worker_sets = self.worker_sets.load();
+        let named = NamedWorkers {
+            worker: Some(worker_id),
+            prefill: None,
+        };
+        let NamedSelection::Owned(serving) = self.resolve_named(&worker_sets, named) else {
+            return None;
+        };
+        serving
+            .into_iter()
+            .find_map(|set| set.completion_route_probe.clone())
     }
 
     pub fn get_completions_engine_with_parsing(
