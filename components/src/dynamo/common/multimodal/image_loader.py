@@ -12,6 +12,7 @@ from io import BytesIO
 from typing import Any, Coroutine, Dict, Final, List, Literal, overload
 from urllib.parse import urlsplit
 
+import numpy as np
 from PIL import Image
 
 from dynamo.common.constants import IMAGE_FETCH_ERROR_MESSAGES, UUID_ONLY_VARIANT_KEY
@@ -149,8 +150,28 @@ async def read_decoded_media_via_nixl(*args: Any, **kwargs: Any) -> Any:
     return await _read_decoded_media_via_nixl(*args, **kwargs)
 
 
+INKLING2_MODEL_TYPES: Final = frozenset({"inkling2", "inkling2_loop"})
+
+
 def _pillow_rgb(image: Image.Image) -> Image.Image:
     return image.convert("RGB")
+
+
+def inkling2_rgb(image: Image.Image) -> Image.Image:
+    """Composite transparency onto an 8x8 gray checkerboard without EXIF rotation."""
+    if not image.has_transparency_data:
+        return image.convert("RGB")
+    rgba = np.asarray(image.convert("RGBA"), dtype=np.uint16)
+    height, width, _ = rgba.shape
+    rows, cols = np.ogrid[:height, :width]
+    background = np.where(((cols // 8) + (rows // 8)) % 2 == 0, 204, 153).astype(
+        np.uint16
+    )
+    alpha = rgba[:, :, 3:4]
+    blended = (
+        rgba[:, :, :3] * alpha + background[:, :, None] * (255 - alpha) + 127
+    ) // 255
+    return Image.fromarray(blended.astype(np.uint8), mode="RGB")
 
 
 class ImageLoader:

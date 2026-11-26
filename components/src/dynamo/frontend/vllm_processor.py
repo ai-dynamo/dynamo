@@ -1814,9 +1814,11 @@ class EngineFactory:
         # Register dynamo's ImageLoader as vLLM's media connector so the
         # renderer uses our LRU cache + in-flight dedup for image fetching.
         # This eliminates data URI encoding overhead entirely.
-        if os.environ.get("VLLM_MEDIA_CONNECTOR") != "dynamo":
-            os.environ["VLLM_MEDIA_CONNECTOR"] = "dynamo"
-        import dynamo.common.multimodal.media_connector  # noqa: F401
+        from dynamo.common.multimodal.media_connector import (
+            configure_vllm_media_connector,
+        )
+
+        configure_vllm_media_connector(model_config)
 
         input_processor = InputProcessor(vllm_config)
         tokenizer = input_processor.get_tokenizer()
