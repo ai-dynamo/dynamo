@@ -379,6 +379,9 @@ async fn handler(
                 dynamo_discovery::ModelManagerError::ModelUnavailable(_) => {
                     StatusCode::SERVICE_UNAVAILABLE
                 }
+                dynamo_discovery::ModelManagerError::EndpointNotSupported(..) => {
+                    StatusCode::BAD_REQUEST
+                }
                 _ => StatusCode::NOT_FOUND,
             };
             return reject(error_response(format, status, &error.to_string()));

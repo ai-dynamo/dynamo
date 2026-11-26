@@ -648,6 +648,15 @@ async fn anthropic_messages(
             ErrorType::Unavailable,
         )
         .into_marked_response(&mut inflight_guard),
+        // Registered but the requested capability is not implemented by any
+        // engine (e.g. a text-generation model asked for an endpoint it
+        // does not serve). A retry can never succeed → 400.
+        dynamo_discovery::ModelManagerError::EndpointNotSupported(_, endpoint) => {
+            AnthropicHandlerError::validation(format!(
+                "Model '{model}' does not support {endpoint} requests"
+            ))
+            .into_marked_response(&mut inflight_guard)
+        }
         _ => AnthropicHandlerError::new(
             ErrorClass::NotFound,
             StatusCode::NOT_FOUND,
