@@ -40,15 +40,20 @@ blake3 = { workspace = true, features = ["mmap", "rayon"] }
 derive_builder = { workspace = true }
 either = { workspace = true }
 futures = { workspace = true }
+gguf-rs-lib = "0.3.0"
 hf-hub = { workspace = true, features = ["tokio", "rustls-tls", "ureq"] }
 modelexpress-client = { workspace = true }
 modelexpress-common = { workspace = true }
 reqwest = { workspace = true }
+prost = { workspace = true }
+safetensors = "0.8"
 serde = { workspace = true }
 serde_json = { workspace = true }
 strum = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
@@ -63,13 +68,18 @@ tokenizers = { version = "0.23.2", default-features = false, features = [
 ] }
 utoipa = { version = "5.3" }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 sysinfo = { workspace = true }
 
 [dev-dependencies]
 mockito = "1.7.0"
 serial_test = "3"
 temp-env = { version = "0.3.6", features = ["async_closure"] }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+tonic = { workspace = true }
