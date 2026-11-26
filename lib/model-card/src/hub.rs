@@ -1,9 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::env;
+use std::io::{BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::{env, fs};
 
+use anyhow::Context as _;
+
+use gguf_rs_lib::{GGUFError, reader::stream_reader::GGUFStreamReader};
 use hf_hub::Cache;
 use modelexpress_client::{
     Client as MxClient, ClientConfig as MxClientConfig, ModelProvider as MxModelProvider,
@@ -11,6 +15,8 @@ use modelexpress_client::{
 use modelexpress_common::{cache as mx_cache, download as mx, envs as mx_envs};
 
 use dynamo_runtime::config::environment_names::model as env_model;
+
+mod onnx;
 
 const NGC_URI_PREFIX: &str = "ngc://";
 
@@ -52,6 +58,19 @@ fn get_cached_model_path_in(
         .get("config.json")?
         .parent()?
         .to_path_buf();
+    if !hf_tokenizer_file(&snapshot_path, false).is_ok_and(|file| file.is_some())
+        || (!ignore_weights
+            && match hf_safetensors_check(&snapshot_path) {
+                Ok(Some(ready)) => !ready,
+                Ok(None) => matches!(
+                    shared_offline_weights_ready(&snapshot_path),
+                    Ok(Some(false))
+                ),
+                Err(_) => true,
+            })
+    {
+        return None;
+    }
     cached_model_dir(model_name, snapshot_path, ignore_weights)
 }
 
@@ -82,12 +101,6 @@ fn has_required_model_files(dir: &Path, ignore_weights: bool) -> bool {
         return false;
     }
 
-    // Check for tokenizer files (at least one must exist). Only count
-    // artifacts that ``ModelDeploymentCard::TokenizerKind::from_disk`` can
-    // actually load -- ``tokenizer_config.json`` is metadata describing the
-    // tokenizer and cannot be used on its own, so a snapshot with only
-    // ``config.json`` + ``tokenizer_config.json`` would fall through to a
-    // download even though the cache appears "populated".
     let has_tokenizer = has("tokenizer.json") || has("tiktoken.model") || has_tiktoken_file(dir);
     if !has_tokenizer {
         return false;
@@ -110,6 +123,84 @@ fn has_tiktoken_file(dir: &Path) -> bool {
         .flatten()
         .flatten()
         .any(|e| e.path().extension().is_some_and(|ext| ext == "tiktoken"))
+}
+
+/// Prefer tokenizer.json, then tiktoken.model, then a single named .tiktoken file.
+pub(crate) fn hf_tokenizer_file(
+    dir: &Path,
+    propagate_permission_errors: bool,
+) -> anyhow::Result<Option<PathBuf>> {
+    let mut empty_error = None;
+    let result = (|| -> anyhow::Result<Option<PathBuf>> {
+        let mut first_error = None;
+        let mut readable = |path: &Path| match readable_metadata_file(path) {
+            Err(error)
+                if propagate_permission_errors && error.kind() == ErrorKind::PermissionDenied =>
+            {
+                Err(error)
+            }
+            Err(error)
+                if !propagate_permission_errors && error.kind() == ErrorKind::InvalidData =>
+            {
+                empty_error.get_or_insert(error);
+                Ok(false)
+            }
+            Err(error) if error.kind() != ErrorKind::InvalidData => {
+                first_error.get_or_insert(error);
+                Ok(false)
+            }
+            result => result,
+        };
+        for name in ["tokenizer.json", "tiktoken.model"] {
+            let path = dir.join(name);
+            if readable(&path)? {
+                return Ok(Some(path));
+            }
+        }
+        let mut candidate: Option<PathBuf> = None;
+        for entry in fs::read_dir(dir).with_context(|| format!("Reading {}", dir.display()))? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "tiktoken") {
+                if let Some(first) = candidate {
+                    anyhow::bail!(
+                        "Multiple .tiktoken files found in {}: {} and {}",
+                        dir.display(),
+                        first.display(),
+                        path.display()
+                    );
+                }
+                candidate = Some(path);
+            }
+        }
+        if let Some(path) = &candidate
+            && !readable(path)?
+        {
+            return Err(first_error.map_or_else(
+                || anyhow::anyhow!("Unreadable tokenizer file {}", path.display()),
+                Into::into,
+            ));
+        }
+        if candidate.is_none()
+            && let Some(error) = first_error
+        {
+            return Err(error.into());
+        }
+        Ok(candidate)
+    })();
+    if matches!(result, Ok(Some(_))) {
+        return result;
+    }
+    empty_error.map_or(result, |error| Err(error.into()))
+}
+
+pub(crate) fn mistral_sentencepiece_version(path: &Path) -> Option<u32> {
+    let name = path.file_name()?.to_str()?;
+    let version = name
+        .strip_prefix("tokenizer.model.v")
+        .or_else(|| name.strip_prefix("tokenizer.mm.model.v"))?
+        .parse::<u32>()
+        .ok()?;
+    (version < 11).then_some(version)
 }
 
 /// For a sharded-weights index file (e.g. `model.safetensors.index.json`), verify
@@ -160,21 +251,18 @@ fn is_no_shared_storage() -> bool {
 /// If the model is already cached locally with the required files, returns the cached
 /// path without making any network calls, regardless of HF_HUB_OFFLINE.
 pub async fn from_hf(name: impl AsRef<Path>, ignore_weights: bool) -> anyhow::Result<PathBuf> {
-    let name = name.as_ref();
-    let model_name = name.display().to_string();
+    from_hf_filtered(name, ignore_weights, None).await
+}
+
+type SnapshotFilter = dyn Fn(&Path) -> bool + Send + Sync;
+
+pub(crate) async fn from_hf_filtered(
+    name: impl AsRef<Path>,
+    ignore_weights: bool,
+    filter: Option<std::sync::Arc<SnapshotFilter>>,
+) -> anyhow::Result<PathBuf> {
+    let model_name = name.as_ref().display().to_string();
     let provider = provider_for(&model_name);
-
-    // Cache-first in all modes: if the snapshot is already on disk with the files we
-    // need, return it without touching the network.
-    if let Some(cached_path) = get_cached_model_path(&model_name, provider, ignore_weights) {
-        return Ok(cached_path);
-    }
-
-    if is_offline_mode() {
-        tracing::warn!(
-            "Offline mode enabled but model '{model_name}' not found in cache, attempting download anyway"
-        );
-    }
 
     let mut config: MxClientConfig = MxClientConfig::default();
     if provider == MxModelProvider::Ngc {
@@ -187,59 +275,2441 @@ pub async fn from_hf(name: impl AsRef<Path>, ignore_weights: bool) -> anyhow::Re
         config.cache.shared_storage = false;
     }
 
-    let result = match MxClient::new(config).await {
-        Ok(mut client) => {
-            tracing::info!("Successfully connected to ModelExpress server");
-            match client
-                .request_model(&model_name, provider, ignore_weights)
+    let huggingface = MxModelProvider::resolve_provider_for_model_name(&model_name, provider)
+        == MxModelProvider::HuggingFace;
+    if !huggingface || (config.cache.shared_storage && filter.is_none()) {
+        let name = model_name.clone();
+        let cached = tokio::task::spawn_blocking(move || {
+            get_cached_model_path(&name, provider, ignore_weights)
+        })
+        .await?;
+        if let Some(path) = cached {
+            return Ok(path);
+        }
+    }
+
+    let cache_dir = get_model_express_cache_dir(provider);
+    let repo_dir = || cache_dir.join(hf_hub::Repo::model(model_name.clone()).folder_name());
+    // The HF cache can include streamed snapshots even in shared-storage mode.
+    if huggingface {
+        let repo = repo_dir();
+        let matches = filter.clone();
+        let cached = tokio::task::spawn_blocking(move || {
+            matching_stream_snapshot(&repo, ignore_weights, matches.as_deref()).unwrap_or_else(
+                |error| {
+                    tracing::warn!(?repo, %error, "Failed to inspect cached Hugging Face snapshot");
+                    None
+                },
+            )
+        })
+        .await?;
+        if let Some(path) = cached {
+            tracing::info!(%model_name, ?path, "Found cached model, skipping download");
+            return Ok(path);
+        }
+    }
+
+    let shared_storage = config.cache.shared_storage;
+    let filter = filter.filter(|_| huggingface);
+    let path = download_model(
+        &model_name,
+        config,
+        provider,
+        cache_dir.clone(),
+        ignore_weights,
+        huggingface,
+        filter.clone(),
+    )
+    .await?;
+    if let Some(matches) = filter {
+        let repo = repo_dir();
+        return tokio::task::spawn_blocking(move || {
+            if matches(&path) {
+                return Ok(path);
+            }
+            // A shared fetch may have populated the HF cache while we waited for ModelExpress.
+            matching_stream_snapshot(&repo, ignore_weights, Some(matches.as_ref()))?.with_context(
+                || format!("No HF snapshot matches the model card checksums for {model_name}"),
+            )
+        })
+        .await?;
+    }
+    if huggingface && !ignore_weights {
+        let (path, needs_recovery) = tokio::task::spawn_blocking(move || {
+            let is_safetensors_ready = hf_safetensors_ready(&path)?;
+            anyhow::ensure!(
+                shared_storage || is_safetensors_ready,
+                "Hugging Face checkpoint in {} is incomplete",
+                path.display()
+            );
+            let needs_recovery = shared_storage
+                && (!is_safetensors_ready
+                    || matches!(shared_offline_weights_ready(&path), Ok(Some(false))));
+            Ok::<_, anyhow::Error>((path, needs_recovery))
+        })
+        .await??;
+        if needs_recovery {
+            let error = format!(
+                "Hugging Face checkpoint in {} is incomplete",
+                path.display()
+            );
+            return recover_published_snapshot(path, Some(repo_dir()), false, None, true, None)
                 .await
+                .context(error);
+        }
+        return Ok(path);
+    }
+    Ok(path)
+}
+
+async fn download_model(
+    model_name: &str,
+    mut config: MxClientConfig,
+    provider: MxModelProvider,
+    cache_dir: PathBuf,
+    ignore_weights: bool,
+    huggingface: bool,
+    filter: Option<std::sync::Arc<SnapshotFilter>>,
+) -> anyhow::Result<PathBuf> {
+    if is_offline_mode() {
+        tracing::warn!(
+            "Offline mode enabled but model '{model_name}' not found in cache, attempting download anyway"
+        );
+    }
+
+    let stream_hf = huggingface && !config.cache.shared_storage;
+    let server = async {
+        let staging = if stream_hf {
+            tokio::fs::create_dir_all(&cache_dir).await?;
+            // The client writes final filenames as chunks arrive. Keep those writes
+            // outside the HF snapshot tree until it verifies the end of the stream.
+            let dir = StagingCleanup::new(cache_dir.clone()).await?;
+            config.cache.local_path = dir.dir()?.path().to_owned();
+            Some(dir)
+        } else {
+            None
+        };
+        let mut client = MxClient::new(config).await?;
+        let download = client
+            .request_model_revision(model_name, provider, ignore_weights, None)
+            .await?;
+        let path = if staging.is_some() {
+            download
+                .path
+                .context("ModelExpress returned no streamed snapshot")?
+        } else {
+            let shared = if huggingface
+                && let Some(revision) = download.resolved_revision.as_deref()
             {
-                Ok(()) => {
-                    tracing::info!("Server download succeeded for model: {model_name}");
-                    match client.get_model_path(&model_name, provider).await {
-                        Ok(path) => Ok(path),
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to resolve local model path after server download for '{model_name}': {e}. \
-                                Falling back to direct download."
-                            );
-                            mx_download_direct(&model_name, provider, ignore_weights).await
-                        }
+                match download
+                    .path
+                    .filter(|path| path.file_name() == Some(revision.as_ref()))
+                {
+                    Some(path)
+                        if tokio::fs::metadata(&path)
+                            .await
+                            .is_ok_and(|metadata| metadata.is_dir())
+                            && (ignore_weights || filter.is_some() || {
+                                let inspect = path.clone();
+                                !tokio::task::spawn_blocking(move || {
+                                    matches!(
+                                        shared_offline_weights_ready(&inspect),
+                                        Ok(Some(false))
+                                    )
+                                })
+                                .await?
+                            }) =>
+                    {
+                        Some(path)
+                    }
+                    _ => {
+                        // MX and HF_HUB_CACHE can point at different shared cache roots.
+                        let repo = hf_hub::Repo::model(model_name.to_owned()).folder_name();
+                        let snapshots = cache_dir.join(repo).join("snapshots");
+                        let revision = revision.to_owned();
+                        let matches = filter.clone();
+                        tokio::task::spawn_blocking(move || {
+                            revision_snapshot(&snapshots, &revision).filter(|path| {
+                                snapshot_matches_request(path, ignore_weights, matches.as_deref())
+                                    .unwrap_or(false)
+                            })
+                        })
+                        .await?
                     }
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        "Server download failed for model '{model_name}': {e}. Falling back to direct download."
+            } else {
+                None
+            };
+            let path = match shared {
+                Some(path) => path,
+                None => client.get_model_path(model_name, provider).await?,
+            };
+            if huggingface && (is_upgrade_snapshot(&path) || filter.is_some()) {
+                let repo = cache_dir.join(hf_hub::Repo::model(model_name.to_owned()).folder_name());
+                recover_published_snapshot(
+                    path,
+                    Some(repo),
+                    ignore_weights,
+                    filter.clone(),
+                    false,
+                    None,
+                )
+                .await?
+            } else {
+                path
+            }
+        };
+        Ok::<_, anyhow::Error>((staging, path, download.resolved_revision))
+    };
+    let error = match server.await {
+        Err(error) => error,
+        Ok((None, path, _)) => return Ok(path),
+        Ok((Some(staging), snapshot, revision)) => {
+            let repo = hf_hub::Repo::model(model_name.to_owned()).folder_name();
+            let cache = cache_dir.clone();
+            let lock = match lock_hf_repo(&cache, &repo).await {
+                Ok(lock) => lock,
+                Err(error) => {
+                    let repo = cache.join(repo);
+                    return tokio::task::spawn_blocking(move || {
+                        let result = cached_snapshot_after_lock_error(
+                            &repo,
+                            ignore_weights,
+                            filter.as_deref(),
+                            error,
+                        );
+                        staging.close();
+                        result
+                    })
+                    .await?;
+                }
+            };
+            let matches = filter.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let _lock = lock;
+                let result = staging.dir().and_then(|dir| {
+                    publish_hf_snapshot(
+                        dir,
+                        &cache,
+                        &repo,
+                        &snapshot,
+                        revision.as_deref(),
+                        ignore_weights,
+                        matches.as_deref(),
+                    )
+                });
+                staging.close();
+                result
+            })
+            .await?;
+            match result {
+                Err(error)
+                    if error.is::<SnapshotInstallFailed>()
+                        || error.is::<SnapshotChecksumMismatch>()
+                        || error.is::<SnapshotSidecarConflict>() =>
+                {
+                    error
+                }
+                result => return result,
+            }
+        }
+    };
+    tracing::warn!(%model_name, %error, "ModelExpress fetch failed, falling back to direct download");
+    let blocked_revision = error
+        .downcast_ref::<SnapshotSidecarConflict>()
+        .map(|error| error.0.clone());
+    mx_download_direct(model_name, provider, cache_dir, ignore_weights, stream_hf, filter, blocked_revision).await
+        .map_err(|direct| anyhow::anyhow!(
+            "ModelExpress fetch failed for '{model_name}': {error:#}. Direct fallback failed: {direct:#}"
+        ))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Failed to install the staged Hugging Face snapshot")]
+struct SnapshotInstallFailed;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Streamed Hugging Face snapshot does not match the model card checksums")]
+struct SnapshotChecksumMismatch;
+
+#[derive(Debug, thiserror::Error)]
+#[error("ONNX sidecar conflicts with cached weights for revision {0}")]
+struct SnapshotSidecarConflict(String);
+
+fn require_stream_weights(snapshot: &Path, ignore_weights: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        ignore_weights || stream_weights_present(snapshot, false)?,
+        "Hugging Face snapshot {} is incomplete for the requested download",
+        snapshot.display()
+    );
+    Ok(())
+}
+
+// The direct provider writes live files. Serialize those writes with the stream's copy and swap.
+async fn lock_hf_repo(cache: &Path, repo: &str) -> anyhow::Result<fs::File> {
+    let repo_dir = cache.join(repo);
+    // Eviction removes the repository directory, so keep the lock outside it.
+    let locks = cache.join(".locks");
+    let lock_path = locks.join(format!("{repo}.dynamo-stream.lock"));
+    let cache = cache.to_path_buf();
+    let path_for_error = lock_path.clone();
+    let lock = tokio::task::spawn_blocking(move || {
+        ensure_cache_directory(&locks)?;
+        let lock = open_hf_lock(&lock_path);
+        #[cfg(target_os = "linux")]
+        let lock = lock.or_else(|error| {
+            use rustix::fs::{Access, AtFlags, CWD, accessat};
+            use std::os::unix::fs::OpenOptionsExt as _;
+            if error.kind() == ErrorKind::PermissionDenied
+                && accessat(CWD, &cache, Access::WRITE_OK, AtFlags::EACCESS).is_ok()
+            {
+                // Local flock can lock the same inode through a read-only descriptor.
+                fs::File::options()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&lock_path)
+                    .or(Err(error))
+            } else {
+                Err(error)
+            }
+        });
+        lock.and_then(|lock| {
+            if lock.metadata()?.is_file() {
+                Ok(lock)
+            } else {
+                Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "Expected a regular Hugging Face lock file",
+                ))
+            }
+        })
+        .with_context(|| format!("Failed to open Hugging Face lock {}", lock_path.display()))
+    })
+    .await??;
+    // A direct download needs the Tokio blocking pool for file I/O while it owns the lock.
+    loop {
+        match lock.try_lock() {
+            Ok(()) => {
+                return tokio::task::spawn_blocking(move || {
+                    match repo_dir.symlink_metadata() {
+                        Ok(metadata) if metadata.is_dir() => Ok(()),
+                        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                        Ok(_) => Err(std::io::Error::from(ErrorKind::AlreadyExists)),
+                        Err(error) => Err(error),
+                    }
+                    .with_context(|| {
+                        format!("Failed to validate cache directory {}", repo_dir.display())
+                    })?;
+                    Ok(lock)
+                })
+                .await?;
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await
+            }
+            Err(fs::TryLockError::Error(error)) => {
+                #[cfg(target_os = "linux")]
+                if error.raw_os_error() == Some(rustix::io::Errno::BADF.raw_os_error()) {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "Hugging Face lock {} requires write access for each cache writer on this filesystem",
+                            path_for_error.display()
+                        )
+                    });
+                }
+                return Err(error).with_context(|| {
+                    format!(
+                        "Failed to lock Hugging Face repository {repo} at {}",
+                        path_for_error.display()
+                    )
+                });
+            }
+        }
+    }
+}
+
+fn open_hf_lock(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::File::options();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        options.custom_flags(libc::O_NONBLOCK);
+
+        let locks = path.parent().expect("cache lock has a parent");
+        match options.open(path) {
+            // A group-writable setgid directory explicitly designates the lock's writer group.
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    && locks.metadata()?.permissions().mode() & 0o2020 == 0o2020 =>
+            {
+                // Set permissions before linking the file so all writers see the same inode
+                // with a writable descriptor available as soon as the lock name exists.
+                let staged = tempfile::NamedTempFile::new_in(locks)?;
+                staged
+                    .as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o660))?;
+                match fs::hard_link(staged.path(), path) {
+                    Ok(()) => return Ok(staged.into_file()),
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                        return options.open(path);
+                    }
+                    // Filesystems without hard links may report EPERM.
+                    Err(error)
+                        if error.kind() == ErrorKind::Unsupported
+                            || error.raw_os_error() == Some(libc::EPERM) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            result => return result,
+        }
+    }
+    options.create(true).truncate(false).open(path)
+}
+
+const UPGRADE_PREFIX: &str = ".dynamo-upgrade-";
+
+fn is_upgrade_snapshot(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        name.as_encoded_bytes()
+            .starts_with(UPGRADE_PREFIX.as_bytes())
+    })
+}
+
+fn revision_snapshot(snapshots: &Path, revision: &str) -> Option<PathBuf> {
+    if Path::new(revision).file_name()?.to_str()? != revision
+        || revision.starts_with(UPGRADE_PREFIX)
+    {
+        return None;
+    }
+    let path = snapshots.join(revision);
+    path.is_dir().then_some(path)
+}
+
+fn read_hf_ref(path: &Path) -> std::io::Result<String> {
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        #[cfg(unix)]
+        if metadata.is_dir() {
+            return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        // InvalidData is reserved for malformed ref text, which publication may replace.
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "Expected a regular Hugging Face ref file",
+        ));
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
+}
+
+fn cached_stream_snapshot(repo: &Path, ignore_weights: bool) -> anyhow::Result<Option<PathBuf>> {
+    let revision = match read_hf_ref(&repo.join("refs/main")) {
+        Ok(revision) => revision,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("Failed to read Hugging Face refs/main"),
+    };
+    let Some(path) = revision_snapshot(&repo.join("snapshots"), revision.trim()) else {
+        return Ok(None);
+    };
+    Ok(stream_model_ready(&path, ignore_weights)?.then_some(path))
+}
+
+// A metadata-only update can install a new revision while refs/main still serves full weights.
+fn matching_stream_snapshot(
+    repo: &Path,
+    ignore_weights: bool,
+    filter: Option<&SnapshotFilter>,
+) -> anyhow::Result<Option<PathBuf>> {
+    let Some(matches) = filter else {
+        return cached_stream_snapshot(repo, ignore_weights);
+    };
+    let preferred = if ignore_weights {
+        read_hf_ref(&repo.join("refs/main"))
+            .ok()
+            .and_then(|revision| revision_snapshot(&repo.join("snapshots"), revision.trim()))
+    } else {
+        cached_stream_snapshot(repo, ignore_weights).ok().flatten()
+    };
+    if preferred.as_deref().is_some_and(matches) {
+        return Ok(preferred);
+    }
+    let snapshots = match fs::read_dir(repo.join("snapshots")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut candidates = Vec::new();
+    let mut scan_error = None;
+    for entry in snapshots {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                scan_error = Some(error);
+                break;
+            }
+        };
+        let path = entry.path();
+        if is_upgrade_snapshot(&path) {
+            continue;
+        }
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) => {
+                scan_error.get_or_insert(error);
+                continue;
+            }
+        };
+        if kind.is_dir() && Some(&path) != preferred.as_ref() {
+            candidates.push(path);
+        }
+    }
+    candidates.sort_unstable();
+    match candidates.into_iter().find(|path| matches(path)) {
+        Some(path) => Ok(Some(path)),
+        None => scan_error.map_or(Ok(None), |error| Err(error.into())),
+    }
+}
+
+async fn recover_published_snapshot(
+    snapshot: PathBuf,
+    hf_repo: Option<PathBuf>,
+    ignore_weights: bool,
+    filter: Option<std::sync::Arc<SnapshotFilter>>,
+    shared_offline: bool,
+    blocked_revision: Option<String>,
+) -> anyhow::Result<PathBuf> {
+    tokio::task::spawn_blocking(move || {
+        let stream_offline = !shared_offline && mx_envs::hf_offline() && filter.is_none();
+        let filtered =
+            filter.is_some() || shared_offline || stream_offline || blocked_revision.is_some();
+        let ready = move |path: &Path| {
+            if blocked_revision.as_ref().is_some_and(|revision| {
+                path.file_name().and_then(|name| name.to_str()) == Some(revision.as_str())
+            }) {
+                return false;
+            }
+            if shared_offline {
+                filter.as_deref().is_none_or(|matches| matches(path))
+                    && shared_offline_snapshot_ready(path, filter.is_none()).unwrap_or(false)
+            } else if stream_offline {
+                offline_stream_snapshot_ready(path, ignore_weights).unwrap_or(false)
+            } else {
+                snapshot_matches_request(path, ignore_weights, filter.as_deref()).unwrap_or(false)
+            }
+        };
+        if !is_upgrade_snapshot(&snapshot) && ready(&snapshot) {
+            return Ok(snapshot);
+        }
+        if let Some(repo) = hf_repo {
+            // Prefer ModelExpress's revision across shared cache roots before other revisions.
+            if let Some(revision) = snapshot.file_name().and_then(|name| name.to_str())
+                && let Some(path) =
+                    revision_snapshot(&repo.join("snapshots"), revision).filter(|path| ready(path))
+            {
+                return Ok(path);
+            }
+            if (shared_offline || stream_offline)
+                && let Ok(revision) = read_hf_ref(&repo.join("refs/main"))
+                && let Some(path) = revision_snapshot(&repo.join("snapshots"), revision.trim())
+                    .filter(|path| ready(path))
+            {
+                return Ok(path);
+            }
+            if let Some(path) = matching_stream_snapshot(
+                &repo,
+                ignore_weights,
+                filtered.then_some(&ready as &SnapshotFilter),
+            )
+            .ok()
+            .flatten()
+            {
+                return Ok(path);
+            }
+        }
+
+        // The SDK can pick a private upgrade when it falls back to the newest directory.
+        let repo = snapshot
+            .parent()
+            .and_then(Path::parent)
+            .context("Missing HF repository")?;
+        if (shared_offline || stream_offline)
+            && let Ok(revision) = read_hf_ref(&repo.join("refs/main"))
+            && let Some(path) = revision_snapshot(&repo.join("snapshots"), revision.trim())
+                .filter(|path| ready(path))
+        {
+            return Ok(path);
+        }
+        matching_stream_snapshot(repo, ignore_weights, Some(&ready))?.with_context(|| {
+            format!(
+                "No published HF snapshot available beside {}",
+                snapshot.display()
+            )
+        })
+    })
+    .await?
+}
+
+fn publish_hf_snapshot(
+    staging: &tempfile::TempDir,
+    cache: &Path,
+    repo: &str,
+    snapshot: &Path,
+    resolved_revision: Option<&str>,
+    ignore_weights: bool,
+    filter: Option<&SnapshotFilter>,
+) -> anyhow::Result<PathBuf> {
+    let revision = snapshot
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Missing revision in streamed Hugging Face snapshot")?;
+    anyhow::ensure!(
+        snapshot == staging.path().join(repo).join("snapshots").join(revision)
+            && !is_upgrade_snapshot(snapshot)
+            && resolved_revision.is_none_or(|resolved| resolved == revision),
+        "Unexpected streamed Hugging Face snapshot {}",
+        snapshot.display()
+    );
+    let repo = cache.join(repo);
+    let snapshots = repo.join("snapshots");
+    let destination = snapshots.join(revision);
+    let parked_checkpoint = staging.path().join("model.safetensors");
+    if !ignore_weights {
+        let park = (resolved_revision == Some(revision)
+            && destination
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir()))
+        .then_some(parked_checkpoint.as_path());
+        discard_corrupt_safetensors(snapshot, park)?;
+    }
+    let ready = |path: &Path| snapshot_matches_request(path, ignore_weights, filter);
+    let staged_ready = ready(snapshot)?;
+    if !staged_ready
+        && filter.is_none()
+        && (ignore_weights
+            || resolved_revision != Some(revision)
+            || !destination
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir()))
+    {
+        // Only retry through the direct provider when the requested weights are accounted for.
+        require_stream_weights(snapshot, ignore_weights)?;
+        return Err(anyhow::anyhow!("Unsupported model metadata")).context(SnapshotInstallFailed);
+    }
+    ensure_cache_directory(&repo)?;
+    ensure_cache_directory(&snapshots)?;
+    let refs = repo.join("refs");
+    ensure_cache_directory(&refs)?;
+    let main_ref = refs.join("main");
+    let previous = match read_hf_ref(&main_ref) {
+        Ok(revision) => Some(revision),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => None,
+        Err(error) => return Err(error).context("Failed to read Hugging Face refs/main"),
+    };
+    let keep_ref = match previous.as_deref() {
+        Some(current) if current.trim() == revision => true,
+        // Artifact-only requests may be cached without becoming the default model snapshot.
+        _ if ignore_weights
+            && filter.is_some()
+            && !stream_metadata_present(snapshot).unwrap_or(false) =>
+        {
+            true
+        }
+        Some(current) if ignore_weights => (|| {
+            match revision_snapshot(&snapshots, current.trim()) {
+                Some(path) if filter.is_some() => {
+                    ignore_invalid_metadata(stream_model_ready(&path, false))
+                }
+                // A standalone GGUF may satisfy a full request without providing a tokenizer file.
+                Some(path) if ignore_invalid_metadata(stream_metadata_present(&path))? => {
+                    stream_weights_present(&path, false)
+                }
+                _ => Ok(false),
+            }
+        })()
+        .unwrap_or(true),
+        _ => false,
+    };
+    anyhow::ensure!(
+        staged_ready || destination.is_dir(),
+        SnapshotChecksumMismatch
+    );
+    // Existing revisions may need their cached shards before the index is complete.
+    if !ignore_weights
+        && matches!(destination.symlink_metadata(), Err(error) if error.kind() == ErrorKind::NotFound)
+        && snapshot.join("model.safetensors.index.json").is_file()
+    {
+        anyhow::ensure!(
+            stream_weights_present(snapshot, true)?
+                || stream_weights_with_bin(snapshot, false, false)?,
+            "Staged canonical safetensors index is incomplete"
+        );
+    }
+    let pending_ref = staging.path().join("main-ref");
+    if !keep_ref {
+        fs::write(&pending_ref, revision)?;
+    }
+    let merge = !staged_ready
+        || match fs::rename(snapshot, &destination) {
+            Ok(()) => false,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                true
+            }
+            Err(error) => {
+                let failure = Err(error)
+                    .with_context(|| format!("Failed to install {}", destination.display()));
+                return match destination.symlink_metadata() {
+                    Ok(meta) if meta.is_dir() => failure.context(SnapshotInstallFailed),
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        failure.context(SnapshotInstallFailed)
+                    }
+                    _ => failure,
+                };
+            }
+        };
+    if merge {
+        anyhow::ensure!(
+            destination.symlink_metadata()?.is_dir(),
+            "Expected a cache directory at {}",
+            destination.display()
+        );
+        // A same-parent exchange works even for a read-only checkout and keeps
+        // native HF blob links at the correct relative depth during validation.
+        let sibling = tempfile::Builder::new()
+            .prefix(UPGRADE_PREFIX)
+            .tempdir_in(&snapshots)
+            .context(SnapshotInstallFailed)?;
+        let staged = sibling.path();
+        let result = (|| {
+            fs::rename(snapshot, staged).context(SnapshotInstallFailed)?;
+            let denied = |error: &anyhow::Error| {
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == ErrorKind::PermissionDenied)
+            };
+            let keep_full = ignore_weights
+                && match ignore_invalid_metadata(stream_model_ready(&destination, false)) {
+                    Err(error)
+                        if denied(&error)
+                            && staged_ready
+                            && matches!(stream_metadata_present(staged), Ok(true))
+                            && stream_metadata_present(&destination)
+                                .is_err_and(|error| denied(&error)) =>
+                    {
+                        stream_weights_present(&destination, false)?
+                    }
+                    result => result?,
+                };
+            let replace_corrupt_safetensors =
+                is_corrupt_safetensors(&destination.join("model.safetensors"))
+                    && stream_index_complete(staged, "model.safetensors.index.json")
+                        .unwrap_or(false);
+            let mut sidecars = std::collections::HashSet::new();
+            for subdir in ["", "onnx"] {
+                for graph in onnx_files(&destination.join(subdir)) {
+                    let incoming = staged.join(graph.strip_prefix(&destination)?);
+                    let replaces_graph = incoming.exists();
+                    if replaces_graph && !ignore_weights {
+                        continue;
+                    }
+                    let referenced = onnx_sidecars(&graph);
+                    if !referenced.is_empty()
+                        && (!replaces_graph || same_sidecar(&graph, &incoming)?)
+                    {
+                        sidecars.extend(referenced);
+                    }
+                }
+            }
+            preserve_cached_files(
+                &destination,
+                staged,
+                &repo.join("blobs"),
+                replace_corrupt_safetensors,
+            )
+            .context(SnapshotInstallFailed)?;
+            if !ignore_weights {
+                discard_corrupt_safetensors(staged, None)?;
+                if readable_file_len(&parked_checkpoint)?.is_some() {
+                    let checkpoint = staged.join("model.safetensors");
+                    let saved = staging.path().join("cached-model.safetensors");
+                    let has_cached = match fs::rename(&checkpoint, &saved) {
+                        Ok(()) => true,
+                        Err(error) if error.kind() == ErrorKind::NotFound => false,
+                        Err(error) => return Err(error.into()),
+                    };
+                    fs::rename(&parked_checkpoint, &checkpoint)?;
+                    let referenced = onnx_uses_canonical_safetensors(staged);
+                    if has_cached {
+                        fs::rename(&checkpoint, &parked_checkpoint)?;
+                        fs::rename(&saved, &checkpoint)?;
+                        anyhow::ensure!(
+                            !referenced || same_sidecar(&checkpoint, &parked_checkpoint)?,
+                            SnapshotSidecarConflict(revision.to_owned())
+                        );
+                    } else if !referenced {
+                        fs::remove_file(checkpoint)?;
+                    }
+                }
+            }
+            for sidecar in sidecars {
+                let incoming = staged.join(sidecar.strip_prefix(&destination)?);
+                anyhow::ensure!(
+                    same_sidecar(&sidecar, &incoming)?,
+                    SnapshotSidecarConflict(revision.to_owned())
+                );
+            }
+            for subdir in ["", "onnx"] {
+                for cached in onnx_files(&destination.join(subdir)) {
+                    if !matches!(onnx::external_data_complete(&cached), Ok(true)) {
+                        continue;
+                    }
+                    let incoming = staged.join(cached.strip_prefix(&destination)?);
+                    let complete = onnx::shared_external_data_complete(
+                        &incoming,
+                        &mut std::collections::HashSet::new(),
+                        &mut false,
                     );
-                    mx_download_direct(&model_name, provider, ignore_weights).await
+                    // Incoming downloads are regular files; surviving graph links were retained.
+                    if !ignore_weights {
+                        if matches!(&complete, Ok(Some(false)))
+                            && (incoming.is_symlink() || same_sidecar(&cached, &incoming)?)
+                        {
+                            return Err(SnapshotSidecarConflict(revision.to_owned()).into());
+                        }
+                        continue;
+                    }
+                    anyhow::ensure!(
+                        complete? != Some(false),
+                        "Staged ONNX graph is incomplete after preserving cached files: {}",
+                        incoming.display()
+                    );
+                }
+            }
+            // An unreadable old index can still be repaired by a metadata update.
+            if !matches!(
+                safetensors_complete(&staged.join("model.safetensors"), true),
+                Ok(Some(true))
+            ) && matches!(
+                stream_index_complete(&destination, "model.safetensors.index.json"),
+                Ok(true)
+            ) {
+                anyhow::ensure!(
+                    stream_index_complete(staged, "model.safetensors.index.json")?,
+                    "Staged canonical safetensors index is incomplete"
+                );
+            }
+            preserve_directory_permissions(&destination, staged).context(SnapshotInstallFailed)?;
+            let staged_ready = ready(staged)?;
+            anyhow::ensure!(staged_ready || filter.is_none(), SnapshotChecksumMismatch);
+            anyhow::ensure!(
+                staged_ready && (!keep_full || stream_model_ready(staged, false)?),
+                "Staged Hugging Face snapshot is incomplete after preserving cached files"
+            );
+            exchange_snapshots(staged, &destination)
+                .with_context(|| {
+                    format!("Failed to exchange HF snapshot {}", destination.display())
+                })
+                .context(SnapshotInstallFailed)
+        })();
+        close_staging(sibling);
+        result?;
+    }
+    if !keep_ref {
+        fs::rename(pending_ref, main_ref).context("Failed to publish Hugging Face refs/main")?;
+    }
+    Ok(destination)
+}
+
+// Keep local-only files and native Hub blob links at the same relative paths.
+// Hard links let a metadata request retain existing weights without copying them.
+fn preserve_cached_files(
+    old: &Path,
+    staged: &Path,
+    blobs: &Path,
+    replace_corrupt_safetensors: bool,
+) -> anyhow::Result<()> {
+    for entry in fs::read_dir(old)? {
+        let entry = entry?;
+        let dest = staged.join(entry.file_name());
+        let source = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            ensure_cache_directory(&dest)?;
+            preserve_cached_files(&source, &dest, blobs, false)?;
+            preserve_directory_permissions(&source, &dest)?;
+        } else if dest.try_exists()? {
+            anyhow::ensure!(
+                dest.symlink_metadata()?.is_file(),
+                "Conflicting staged file {}",
+                dest.display()
+            );
+            // Keep access restrictions on a file replaced by the complete stream.
+            match source.metadata() {
+                Ok(meta) if meta.is_file() => {
+                    let permissions = meta.permissions();
+                    #[cfg(unix)]
+                    let permissions = {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        fs::Permissions::from_mode(permissions.mode() | 0o400)
+                    };
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt as _;
+                        let incoming = dest.metadata()?;
+                        if incoming.nlink() > 1 && incoming.permissions() != permissions {
+                            let copy = tempfile::NamedTempFile::new_in(staged)?;
+                            fs::copy(&dest, copy.path())?;
+                            copy.persist(&dest).map_err(|error| error.error)?;
+                        }
+                    }
+                    fs::set_permissions(&dest, permissions)?;
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Ok(_) => anyhow::bail!("Conflicting cache entry {}", source.display()),
+                Err(error) => return Err(error.into()),
+            }
+        } else if replace_corrupt_safetensors && entry.file_name() == "model.safetensors" {
+            // Loaders can prefer the corrupt file over the complete staged index.
+            continue;
+        } else if let Err(error) = fs::hard_link(&source, &dest) {
+            if error.kind() != ErrorKind::PermissionDenied || !(kind.is_file() || kind.is_symlink())
+            {
+                return Err(error)
+                    .with_context(|| format!("Failed to preserve {}", source.display()));
+            }
+            let source = if kind.is_symlink() {
+                hf_blob_target(&source, &blobs.canonicalize()?)?
+            } else {
+                source
+            };
+            fs::copy(&source, &dest)
+                .with_context(|| format!("Failed to copy cached file {}", source.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mut permissions = dest.metadata()?.permissions();
+                if permissions.mode() & 0o400 == 0 {
+                    permissions.set_mode(permissions.mode() | 0o400);
+                    fs::set_permissions(&dest, permissions).with_context(|| {
+                        format!(
+                            "Failed to add owner-read to copied cache file {}",
+                            dest.display()
+                        )
+                    })?;
                 }
             }
         }
-        Err(e) => {
-            tracing::warn!("Cannot connect to ModelExpress server: {e}. Using direct download.");
-            mx_download_direct(&model_name, provider, ignore_weights).await
-        }
-    };
+    }
+    Ok(())
+}
 
-    match result {
-        Ok(path) => {
-            tracing::info!("ModelExpress download completed successfully for model: {model_name}");
-            Ok(path)
-        }
-        Err(e) => {
-            tracing::warn!("ModelExpress download failed for model '{model_name}': {e}");
-            Err(e)
+fn preserve_directory_permissions(old: &Path, staged: &Path) -> std::io::Result<()> {
+    let permissions = old.metadata()?.permissions();
+    #[cfg(unix)]
+    let permissions = {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::Permissions::from_mode(permissions.mode() | 0o500)
+    };
+    fs::set_permissions(staged, permissions)
+}
+
+// Failure and cancellation must not recursively delete staging on a Tokio worker.
+struct StagingCleanup(Option<tempfile::TempDir>);
+
+impl StagingCleanup {
+    async fn new(cache_dir: PathBuf) -> anyhow::Result<Self> {
+        let span = tracing::Span::current();
+        Ok(tokio::task::spawn_blocking(move || {
+            let _span = span.enter();
+            tempfile::Builder::new()
+                .prefix(".mx-")
+                .tempdir_in(cache_dir)
+                .map(|dir| Self(Some(dir)))
+        })
+        .await??)
+    }
+
+    fn dir(&self) -> anyhow::Result<&tempfile::TempDir> {
+        self.0
+            .as_ref()
+            .context("Missing ModelExpress staging directory")
+    }
+
+    fn close(mut self) {
+        if let Some(dir) = self.0.take() {
+            close_staging(dir);
         }
     }
+}
+
+impl Drop for StagingCleanup {
+    fn drop(&mut self) {
+        let Some(dir) = self.0.take() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                let span = tracing::Span::current();
+                runtime.spawn_blocking(move || {
+                    let _span = span.enter();
+                    close_staging(dir);
+                });
+            }
+            Err(_) => close_staging(dir),
+        }
+    }
+}
+
+fn close_staging(staging: tempfile::TempDir) {
+    let path = staging.path().to_owned();
+    let cleanup = staging.close();
+    #[cfg(unix)]
+    let cleanup = cleanup.or_else(|error| {
+        if error.kind() != ErrorKind::PermissionDenied {
+            return Err(error);
+        }
+        make_staging_dirs_writable(&path)?;
+        fs::remove_dir_all(&path)
+    });
+    if let Err(error) = cleanup {
+        tracing::warn!(?path, %error, "Failed to remove ModelExpress staging directory");
+    }
+}
+
+// An exchanged checkout can retain read-only directories inside private staging.
+#[cfg(unix)]
+fn make_staging_dirs_writable(root: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let owner = root.symlink_metadata()?.uid();
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let meta = dir.symlink_metadata()?;
+        let mode = meta.permissions().mode();
+        if meta.uid() == owner && mode & 0o700 != 0o700 {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode | 0o700))?;
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn exchange_snapshots(staged: &Path, live: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(
+        CWD,
+        staged,
+        CWD,
+        live,
+        RenameFlags::EXCHANGE,
+    )?)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn exchange_snapshots(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(ErrorKind::Unsupported))
+}
+
+// The SDK can resolve a directory without checking which files it contains.
+fn snapshot_matches_request(
+    dir: &Path,
+    ignore_weights: bool,
+    filter: Option<&SnapshotFilter>,
+) -> anyhow::Result<bool> {
+    if let Some(matches) = filter {
+        return Ok(matches(dir) && (ignore_weights || stream_model_ready(dir, false)?));
+    }
+    stream_model_ready(dir, ignore_weights)
+}
+
+fn stream_model_ready(dir: &Path, ignore_weights: bool) -> anyhow::Result<bool> {
+    let has_metadata = stream_metadata_present(dir);
+    if ignore_weights {
+        return has_metadata;
+    }
+    // A standalone GGUF carries its own metadata, even if separate metadata is unreadable.
+    let weights = stream_weights_present(dir, !matches!(has_metadata, Ok(true)));
+    if matches!(weights, Ok(true)) {
+        return Ok(true);
+    }
+    if matches!(has_metadata, Ok(true))
+        && matches!(readable_metadata_file(&dir.join("config.json")), Ok(true))
+        && hf_tokenizer_file(dir, false)
+            .is_err_and(|error| empty_hf_tokenizer_name(&error).is_some())
+    {
+        match stream_weights_present(dir, true) {
+            Ok(true) => return Ok(true),
+            Err(error) if weights.is_ok() => return Err(error),
+            _ => {}
+        }
+    }
+    weights?;
+    has_metadata.map(|_| false)
+}
+
+fn readable_file(path: &Path) -> std::io::Result<Option<(fs::File, fs::Metadata)>> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let mut options = fs::File::options();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.custom_flags(libc::O_NONBLOCK);
+            }
+            let file = options.open(path)?;
+            let opened = file.metadata()?;
+            Ok(opened.is_file().then_some((file, opened)))
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn readable_file_len(path: &Path) -> std::io::Result<Option<u64>> {
+    Ok(readable_file(path)?.map(|(_, metadata)| metadata.len()))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Empty model metadata file {}", .0.display())]
+struct EmptyMetadataFile(PathBuf);
+
+pub(crate) fn empty_hf_tokenizer_name(error: &anyhow::Error) -> Option<&str> {
+    error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::get_ref)
+        .and_then(|error| error.downcast_ref::<EmptyMetadataFile>())
+        .and_then(|error| error.0.file_name()?.to_str())
+        .filter(|name| {
+            matches!(*name, "tokenizer.json" | "tiktoken.model") || name.ends_with(".tiktoken")
+        })
+}
+
+fn readable_metadata_file(path: &Path) -> std::io::Result<bool> {
+    match readable_file_len(path)? {
+        Some(0) => Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            EmptyMetadataFile(path.to_owned()),
+        )),
+        size => Ok(size.is_some()),
+    }
+}
+
+fn ignore_invalid_metadata(result: anyhow::Result<bool>) -> anyhow::Result<bool> {
+    match result {
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == ErrorKind::InvalidData) =>
+        {
+            Ok(false)
+        }
+        result => result,
+    }
+}
+
+fn stream_metadata_present(dir: &Path) -> anyhow::Result<bool> {
+    let mut first_error = None;
+    let mut readable = |path: &Path| match readable_metadata_file(path) {
+        Ok(readable) => readable,
+        Err(error) => {
+            first_error.get_or_insert(error);
+            false
+        }
+    };
+    let mut has = |name: &str| readable(&dir.join(name));
+    let hf_config = has("config.json");
+    if hf_config {
+        match hf_tokenizer_file(dir, false) {
+            Ok(Some(_)) => return Ok(true),
+            Ok(None) => {}
+            Err(error)
+                if empty_hf_tokenizer_name(&error).is_some()
+                    && readable_metadata_file(&dir.join("params.json"))?
+                    && readable_metadata_file(&dir.join("tekken.json"))?
+                    && crate::model_card::TokenizerKind::tekken_from_disk(dir)?.is_some() =>
+            {
+                return Ok(true);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if !hf_config && dir.join("config.json").try_exists()? {
+        return first_error.map_or(Ok(false), |error| Err(error.into()));
+    }
+    // Native loaders may use these sidecars when there is no Rust tokenizer.
+    let mistral = has("params.json");
+    let native = (hf_config
+        && (has("tokenizer.model")
+            || has("spiece.model")
+            || has("spm.model")
+            || has("sentencepiece.bpe.model")
+            || has("vocab.txt")
+            || (has("vocab.json") && has("merges.txt"))))
+        || (mistral && (has("tekken.json") || has("tokenizer.model")));
+    if native {
+        return Ok(true);
+    }
+    if mistral {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if mistral_sentencepiece_version(&path).is_some() && readable(&path) {
+                return Ok(true);
+            }
+        }
+    }
+    first_error.map_or(Ok(false), |error| Err(error.into()))
+}
+
+const SHARDED_WEIGHT_NAMES: [&str; 6] = [
+    "model.safetensors",
+    "consolidated.safetensors",
+    "pytorch_model.bin",
+    "model.bin",
+    "consolidated.pth",
+    "model.pth",
+];
+
+fn stream_weights_present(dir: &Path, gguf_only: bool) -> anyhow::Result<bool> {
+    stream_weights_with_bin(dir, gguf_only, true)
+}
+
+fn stream_weights_with_bin(
+    dir: &Path,
+    gguf_only: bool,
+    allow_pytorch_bin: bool,
+) -> anyhow::Result<bool> {
+    // The standard standalone file takes precedence over the sharded index.
+    if !gguf_only
+        && let Some(complete) = safetensors_complete(&dir.join("model.safetensors"), true)?
+    {
+        return Ok(complete || onnx_uses_canonical_safetensors(dir));
+    }
+    let mut first_error = None;
+    let mut nonempty = |name: &str| {
+        let file = dir.join(name);
+        let result = if name.ends_with(".safetensors") {
+            safetensors_complete(&file, true)
+        } else {
+            readable_file_len(&file).map(|size| size.map(|len| len > 0))
+        };
+        match result {
+            Ok(ready) => ready.unwrap_or(false),
+            Err(error) => {
+                first_error.get_or_insert_with(|| error.into());
+                false
+            }
+        }
+    };
+    if !gguf_only
+        && SHARDED_WEIGHT_NAMES
+            .into_iter()
+            .filter(|&name| {
+                !matches!(name, "model.bin" | "model.safetensors")
+                    && (allow_pytorch_bin || name != "pytorch_model.bin")
+            })
+            .chain([
+                "model.tflite",
+                "model.pt",
+                "model.h5",
+                "tf_model.h5",
+                "model.msgpack",
+                "flax_model.msgpack",
+            ])
+            .any(&mut nonempty)
+    {
+        return Ok(true);
+    }
+    // model.bin can be either standalone weights or an ONNX external data file.
+    let mut standalone_bin = !gguf_only && nonempty("model.bin");
+
+    let onnx_dir = if gguf_only {
+        None
+    } else {
+        match fs::read_dir(dir.join("onnx")) {
+            Ok(entries) => Some(entries),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                None
+            }
+            Err(error) => {
+                first_error.get_or_insert_with(|| error.into());
+                None
+            }
+        }
+    };
+    // A bad index for one format can coexist with a complete export in another.
+    for entry in fs::read_dir(dir)?.chain(onnx_dir.into_iter().flatten()) {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let at_root = path.parent() == Some(dir);
+        let result = match name {
+            _ if !gguf_only && name.ends_with(".onnx") && !entry.file_type()?.is_dir() => {
+                standalone_bin &= !at_root;
+                if !path.is_file() {
+                    continue;
+                }
+                onnx::external_data_complete(&path).map_err(Into::into)
+            }
+            _ if !at_root => continue,
+            _ if !gguf_only
+                && name
+                    .strip_suffix(".index.json")
+                    .is_some_and(|base| SHARDED_WEIGHT_NAMES.contains(&base))
+                && path.is_file() =>
+            {
+                stream_index_complete(dir, name)
+            }
+            _ if name.ends_with(".gguf") => gguf_weights_complete(dir, name).map_err(Into::into),
+            _ if !gguf_only => numbered_weights_complete(dir, name),
+            _ => continue,
+        };
+        match result {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    if standalone_bin {
+        return Ok(true);
+    }
+    first_error.map_or(Ok(false), Err)
+}
+
+fn numbered_weights_complete(dir: &Path, name: &str) -> anyhow::Result<bool> {
+    let Some((prefix, suffix)) = name.split_once("-00001-of-") else {
+        return Ok(false);
+    };
+    let Some((count, extension)) = suffix.split_once('.') else {
+        return Ok(false);
+    };
+    if count.len() != 5
+        || !count.bytes().all(|byte| byte.is_ascii_digit())
+        || !SHARDED_WEIGHT_NAMES
+            .iter()
+            .any(|base| base.rsplit_once('.') == Some((prefix, extension)))
+    {
+        return Ok(false);
+    }
+
+    // The canonical index can name shards with a different prefix (e.g. consolidated).
+    for base in SHARDED_WEIGHT_NAMES {
+        if base
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext == extension)
+        {
+            match fs::metadata(dir.join(format!("{base}.index.json"))) {
+                Ok(metadata) if metadata.is_file() => return Ok(false),
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    let total: u32 = count.parse()?;
+    let mut has_tensors = extension != "safetensors";
+    for part in 1..=total {
+        let shard = dir.join(format!("{prefix}-{part:05}-of-{count}.{extension}"));
+        let complete = if extension == "safetensors" {
+            safetensors_metadata(&shard)?.is_some_and(|(metadata, actual)| {
+                has_tensors |= metadata.data_len() != 0 || !metadata.tensors().is_empty();
+                metadata.data_len() as u64 == actual
+            })
+        } else {
+            readable_file_len(&shard)?.is_some_and(|len| len != 0)
+        };
+        if !complete {
+            return Ok(false);
+        }
+    }
+    Ok(total > 0 && has_tensors)
+}
+
+// A referenced file can also be an independent export. Keep ambiguous legacy checkpoints.
+fn shared_sidecar_may_be_checkpoint(path: &Path) -> std::io::Result<bool> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file()
+        || (crate::model_card::is_weight_file(path)
+            && path.extension().is_none_or(|extension| extension != "bin"))
+        || (path.file_name() == Some("model.bin".as_ref()) && metadata.len() != 0)
+    {
+        return Ok(true);
+    }
+    let mut prefix = [0; 4];
+    let Some((mut file, _)) = readable_file(path)? else {
+        return Ok(false);
+    };
+    match file.read_exact(&mut prefix) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => {}
+        Err(error) => return Err(error),
+    }
+    // ZIP and binary or legacy-text pickle may be independently loadable checkpoints.
+    Ok(prefix.starts_with(b"PK") || matches!(prefix[0], 0x80 | b'L'))
+}
+
+fn offline_stream_snapshot_ready(dir: &Path, ignore_weights: bool) -> anyhow::Result<bool> {
+    let ready = stream_model_ready(dir, ignore_weights)?;
+    Ok(ready || (!ignore_weights && stream_weights_present(dir, false)?))
+}
+
+fn shared_offline_snapshot_ready(dir: &Path, check_safetensors: bool) -> anyhow::Result<bool> {
+    // Unfiltered full requests apply this same check before returning to the caller.
+    Ok(shared_offline_weights_ready(dir)? != Some(false)
+        && (!check_safetensors || hf_safetensors_ready(dir)?))
+}
+
+// Shared SDK caches can contain exports whose layout the stream validator does not support.
+fn shared_offline_weights_ready(dir: &Path) -> anyhow::Result<Option<bool>> {
+    let strict = stream_weights_present(dir, false);
+    if matches!(strict, Ok(true)) {
+        return Ok(Some(true));
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotADirectory => return Ok(Some(false)),
+        Err(error) => return Err(error.into()),
+    };
+    let mut files = std::collections::HashSet::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() && matches!(path.try_exists(), Ok(false)) {
+            continue;
+        }
+        if file_type.is_dir() {
+            if entry.file_name() != "onnx" {
+                return Ok(None);
+            }
+            let children = match fs::read_dir(&path) {
+                Ok(children) => children,
+                Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            for child in children {
+                let child = child?;
+                let file_type = child.file_type()?;
+                if file_type.is_symlink() && matches!(child.path().try_exists(), Ok(false)) {
+                    continue;
+                }
+                if file_type.is_dir() {
+                    return Ok(None);
+                }
+                files.insert(child.path());
+            }
+        } else {
+            files.insert(path);
+        }
+    }
+    // A PEFT adapter needs its base model before it is a full checkpoint.
+    if files.remove(&dir.join("adapter_config.json")) {
+        files.remove(&dir.join("adapter_model.safetensors"));
+        files.remove(&dir.join("adapter_model.bin"));
+        files.remove(&dir.join("model.lora_weights.npy"));
+        files.remove(&dir.join(".dynamo_lora_complete"));
+    }
+    files.retain(|path| {
+        !path
+            .metadata()
+            .is_ok_and(|meta| !meta.is_file() && !meta.is_dir())
+    });
+    files.retain(|path| {
+        !(path.extension().is_some_and(|ext| ext == "gguf")
+            && open_gguf(path).is_ok_and(|reader| {
+                reader.is_some_and(|reader| {
+                    matches!(
+                        reader
+                            .metadata()
+                            .get("general.type")
+                            .and_then(|kind| kind.as_str()),
+                        Some("adapter" | "imatrix")
+                    )
+                })
+            }))
+    });
+    // Training state cannot make an otherwise incomplete checkout usable.
+    files.retain(|path| {
+        path.file_name()
+            .is_none_or(|name| name != "optimizer.bin" && name != "training_args.bin")
+    });
+    let onnx_files: Vec<_> = files
+        .iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "onnx"))
+        .cloned()
+        .collect();
+    let mut error = strict.err().filter(|error| {
+        error.downcast_ref::<std::io::Error>().is_none_or(|error| {
+            !matches!(
+                error.kind(),
+                ErrorKind::UnexpectedEof | ErrorKind::NotADirectory
+            )
+        })
+    });
+    let mut sidecars = std::collections::HashSet::new();
+    let mut has_bounds_error = false;
+    for path in onnx_files {
+        match onnx::shared_external_data_complete(&path, &mut sidecars, &mut has_bounds_error) {
+            Ok(Some(true)) => return Ok(Some(true)),
+            Ok(None) => continue,
+            Ok(Some(false)) => {}
+            Err(failure) if failure.kind() == ErrorKind::NotADirectory => {}
+            Err(failure) => {
+                error.get_or_insert_with(|| failure.into());
+            }
+        }
+        files.remove(&path);
+    }
+    for path in sidecars {
+        // A malformed model may stop before references to independent exports are visible.
+        if has_bounds_error || !files.contains(&path) {
+            continue;
+        }
+        match shared_sidecar_may_be_checkpoint(&path) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(failure) => {
+                error.get_or_insert_with(|| failure.into());
+            }
+        }
+        files.remove(&path);
+    }
+
+    // Only observed EOF rules out an opaque export; virtual files may report zero size.
+    files.retain(|path| {
+        (path.parent() == Some(dir)
+            && matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("model.safetensors.index.json" | "consolidated.safetensors.index.json")
+            ))
+            || !fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
+            || !readable_file(path)
+                .and_then(|opened| opened.map(|(mut file, _)| file.read(&mut [0])).transpose())
+                .is_ok_and(|read| read == Some(0))
+    });
+
+    // A shard's filename is not evidence of an independent alternative export.
+    let unsupported_shards = |paths: &[PathBuf],
+                              mut unsupported: bool,
+                              assignments: Option<
+        &std::collections::HashMap<PathBuf, Vec<&str>>,
+    >|
+     -> anyhow::Result<bool> {
+        let mut all_empty = !unsupported;
+        for path in paths {
+            match fs::metadata(path) {
+                Ok(metadata) if !metadata.is_file() && !metadata.is_dir() => return Ok(false),
+                Ok(metadata) if !metadata.is_file() => {
+                    all_empty = false;
+                    unsupported = true;
+                    continue;
+                }
+                Ok(metadata) if metadata.len() < 8 => return Ok(false),
+                Ok(_) => {}
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error.into()),
+            }
+            let Some((mut file, metadata)) = readable_file(path)? else {
+                return Ok(false);
+            };
+            let length = metadata.len();
+            if length < 8 {
+                return Ok(false);
+            }
+            let mut prefix = [0; 8];
+            match file.read_exact(&mut prefix) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(false),
+                Err(error) => return Err(error.into()),
+            }
+            if u64::from_le_bytes(prefix) > length - 8 {
+                return Ok(false);
+            }
+            match safetensors_metadata(path) {
+                Ok(Some((metadata, actual)))
+                    if metadata.data_len() as u64 != actual
+                        || assignments
+                            .and_then(|assignments| assignments.get(path))
+                            .is_some_and(|names| {
+                                names.iter().any(|name| metadata.info(name).is_none())
+                            }) =>
+                {
+                    return Ok(false);
+                }
+                Ok(None) => {
+                    let header_len = u64::from_le_bytes(prefix);
+                    if header_len <= 100_000_000 {
+                        let mut header = prefix.to_vec();
+                        header.resize(8 + header_len as usize, 0);
+                        match file.read_exact(&mut header[8..]) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
+                                return Ok(false);
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                        use safetensors::tensor::SafeTensorError::{
+                            InvalidOffset, MisalignedSlice, TensorInvalidInfo, ValidationOverflow,
+                        };
+                        // The library's final buffer-size sum is unchecked for valid headers.
+                        let metadata =
+                            serde_json::from_slice::<safetensors::tensor::Metadata>(&header[8..]);
+                        if metadata.as_ref().is_err_and(|error| error.is_eof()) {
+                            return Ok(false);
+                        }
+                        if let Ok(metadata) = metadata {
+                            all_empty &= metadata.data_len() == 0 && metadata.tensors().is_empty();
+                            let actual = file.metadata()?.len().checked_sub(8 + header_len);
+                            if actual != Some(metadata.data_len() as u64)
+                                || assignments
+                                    .and_then(|assignments| assignments.get(path))
+                                    .is_some_and(|names| {
+                                        names.iter().any(|name| metadata.info(name).is_none())
+                                    })
+                            {
+                                return Ok(false);
+                            }
+                        } else {
+                            all_empty = false;
+                            if matches!(
+                                safetensors::SafeTensors::read_metadata(&header),
+                                Err(TensorInvalidInfo
+                                    | InvalidOffset(_)
+                                    | ValidationOverflow
+                                    | MisalignedSlice)
+                            ) {
+                                return Ok(false);
+                            }
+                        }
+                    } else {
+                        all_empty = false;
+                    }
+                    unsupported = true;
+                }
+                Ok(Some((metadata, _))) => {
+                    all_empty &= metadata.data_len() == 0 && metadata.tensors().is_empty();
+                }
+                Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(false),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(unsupported && !all_empty)
+    };
+    let mut has_index = false;
+    for name in [
+        "model.safetensors.index.json",
+        "consolidated.safetensors.index.json",
+    ] {
+        let path = dir.join(name);
+        match fs::metadata(&path) {
+            Ok(metadata) if !metadata.is_file() => continue,
+            Err(failure) if failure.kind() == ErrorKind::NotFound => {
+                files.remove(&path);
+                continue;
+            }
+            Err(failure) => {
+                error.get_or_insert_with(|| failure.into());
+                files.remove(&path);
+                continue;
+            }
+            Ok(_) => {}
+        }
+        let index = match readable_file(&path) {
+            Ok(Some((file, _))) => {
+                serde_json::from_reader::<_, serde_json::Value>(BufReader::new(file))
+            }
+            Ok(None) => {
+                files.remove(&path);
+                continue;
+            }
+            Err(failure) if failure.kind() == ErrorKind::NotFound => {
+                files.remove(&path);
+                continue;
+            }
+            Err(failure) => {
+                error.get_or_insert_with(|| failure.into());
+                files.remove(&path);
+                continue;
+            }
+        };
+        has_index = true;
+        let index = match index {
+            Ok(index) => index,
+            Err(failure)
+                if failure.is_eof()
+                    && !files
+                        .iter()
+                        .any(|path| crate::model_card::is_weight_file(path)) =>
+            {
+                files.remove(&path);
+                continue;
+            }
+            Err(failure) if failure.is_io() => {
+                error.get_or_insert_with(|| failure.into());
+                files.remove(&path);
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let Some(shards) = index["weight_map"].as_object() else {
+            continue;
+        };
+        let mut paths = Vec::new();
+        let mut assignments = std::collections::HashMap::<_, Vec<_>>::new();
+        let mut unsupported = false;
+        for (tensor, shard) in shards {
+            let path = shard.as_str().map(Path::new).filter(|path| {
+                path.extension().is_some_and(|ext| ext == "safetensors")
+                    && path.components().all(|part| {
+                        matches!(
+                            part,
+                            std::path::Component::Normal(_) | std::path::Component::CurDir
+                        )
+                    })
+            });
+            let Some(path) = path else {
+                unsupported = true;
+                continue;
+            };
+            let path = dir.join(path);
+            assignments
+                .entry(path.clone())
+                .or_insert_with(|| {
+                    paths.push(path);
+                    Vec::new()
+                })
+                .push(tensor.as_str());
+        }
+        for path in &paths {
+            files.remove(path);
+        }
+        files.remove(&path);
+        match unsupported_shards(&paths, unsupported, Some(&assignments)) {
+            Ok(true) => {
+                files.insert(path);
+            }
+            Ok(false) => {}
+            Err(failure) => {
+                error.get_or_insert(failure);
+            }
+        }
+    }
+    let mut numbered = std::collections::HashMap::<_, Vec<PathBuf>>::new();
+    for path in files.clone() {
+        if path.parent() != Some(dir) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if matches!(name, "model.safetensors" | "consolidated.safetensors") {
+            match unsupported_shards(std::slice::from_ref(&path), false, None) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(failure) => {
+                    error.get_or_insert(failure);
+                }
+            }
+            files.remove(&path);
+            continue;
+        }
+        let Some((head, total)) = name
+            .strip_suffix(".safetensors")
+            .and_then(|name| name.rsplit_once("-of-"))
+        else {
+            continue;
+        };
+        let Some((prefix, part)) = head.rsplit_once('-') else {
+            continue;
+        };
+        if !matches!(prefix, "model" | "consolidated")
+            || part.len() != 5
+            || total.len() != 5
+            || !part
+                .bytes()
+                .chain(total.bytes())
+                .all(|byte| byte.is_ascii_digit())
+            || part.parse::<u32>()? == 0
+            || part.parse::<u32>()? > total.parse::<u32>()?
+        {
+            continue;
+        }
+        numbered
+            .entry((prefix.to_owned(), total.parse::<u32>()?))
+            .or_default()
+            .push(path.clone());
+        files.remove(&path);
+    }
+    if !has_index {
+        for ((_, total), paths) in numbered {
+            if paths.len() != total as usize {
+                continue;
+            }
+            match unsupported_shards(&paths, false, None) {
+                Ok(true) => {
+                    files.extend(paths);
+                }
+                Ok(false) => {}
+                Err(failure) => {
+                    error.get_or_insert(failure);
+                }
+            }
+        }
+    }
+    files.retain(|path| {
+        !(matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some(
+                "config.json"
+                    | "preprocessor_config.json"
+                    | "processor_config.json"
+                    | "video_preprocessor_config.json"
+                    | "tokenizer.json"
+                    | "tokenizer_config.json"
+                    | "generation_config.json"
+                    | "special_tokens_map.json"
+                    | "chat_template.jinja"
+                    | "chat_template.json"
+                    | "README.md"
+                    | "LICENSE"
+                    | ".gitattributes"
+                    | "params.json"
+                    | "tekken.json"
+                    | "merges.txt"
+                    | "vocab.json"
+                    | "vocab.txt"
+                    | "added_tokens.json"
+                    | "tokenizer.model"
+                    | "spiece.model"
+                    | "spm.model"
+                    | "sentencepiece.bpe.model"
+                    | "tiktoken.model"
+            )
+        ) || (path.file_name() == Some("LICENSE.txt".as_ref()) && path.is_file()))
+            && mistral_sentencepiece_version(path).is_none()
+            && path.extension().is_none_or(|ext| ext != "tiktoken")
+    });
+    if !files.is_empty() {
+        return Ok(None);
+    }
+    error.map_or(Ok(Some(false)), Err)
+}
+
+fn same_sidecar(cached: &Path, streamed: &Path) -> std::io::Result<bool> {
+    let Some((cached, cached_metadata)) = readable_file(cached)? else {
+        return Ok(false);
+    };
+    let Some((streamed, streamed_metadata)) = readable_file(streamed)? else {
+        return Ok(false);
+    };
+    if cached_metadata.len() != streamed_metadata.len() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    if same_inode(&cached_metadata, &streamed_metadata) {
+        return Ok(true);
+    }
+    let digest =
+        |file| Ok::<_, std::io::Error>(blake3::Hasher::new().update_reader(file)?.finalize());
+    Ok(digest(cached)? == digest(streamed)?)
+}
+
+#[cfg(unix)]
+fn same_inode(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+// Only a verified ONNX reference can override the standalone rejection.
+fn onnx_uses_canonical_safetensors(dir: &Path) -> bool {
+    let canonical = dir.join("model.safetensors");
+    let resolved = dir
+        .canonicalize()
+        .ok()
+        .zip(canonical.canonicalize().ok())
+        .filter(|(root, target)| target.starts_with(root));
+    let nested = dir.join("onnx");
+    onnx_files(dir)
+        .chain(onnx_files(&nested))
+        .flat_map(|path| onnx_sidecars(&path))
+        .any(|path| {
+            path == canonical
+                || resolved.as_ref().is_some_and(|(root, target)| {
+                    let Ok(path) = path.canonicalize() else {
+                        return false;
+                    };
+                    if !path.starts_with(root) {
+                        return false;
+                    }
+                    if path == *target {
+                        return true;
+                    }
+                    #[cfg(unix)]
+                    if let (Ok(left), Ok(right)) = (path.metadata(), target.metadata()) {
+                        return same_inode(&left, &right);
+                    }
+                    false
+                })
+        })
+}
+
+fn onnx_files(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "onnx"))
+}
+
+fn onnx_sidecars(path: &Path) -> std::collections::HashSet<PathBuf> {
+    let mut sidecars = std::collections::HashSet::new();
+    if !matches!(
+        onnx::shared_external_data_complete(path, &mut sidecars, &mut false),
+        Ok(Some(true))
+    ) {
+        sidecars.clear();
+    }
+    sidecars
+}
+
+fn hf_safetensors_ready(dir: &Path) -> anyhow::Result<bool> {
+    Ok(hf_safetensors_check(dir)? != Some(false))
+}
+
+// If the canonical check does not establish readiness, the shared probe may need to inspect other layouts.
+fn hf_safetensors_check(dir: &Path) -> anyhow::Result<Option<bool>> {
+    // Native metadata replacing an empty HF tokenizer must retain the standalone GGUF fallback.
+    let allow_gguf = || {
+        !matches!(stream_metadata_present(dir), Ok(true))
+            || (matches!(readable_metadata_file(&dir.join("config.json")), Ok(true))
+                && hf_tokenizer_file(dir, false)
+                    .is_err_and(|error| empty_hf_tokenizer_name(&error).is_some()))
+    };
+    let complete = safetensors_complete(&dir.join("model.safetensors"), true);
+    if complete.is_err() && allow_gguf() && matches!(stream_weights_present(dir, true), Ok(true)) {
+        return Ok(None);
+    }
+    match complete? {
+        Some(true) => Ok(Some(true)),
+        Some(false) => {
+            let fallback = (allow_gguf() && stream_weights_present(dir, true)?)
+                || onnx_uses_canonical_safetensors(dir);
+            Ok((!fallback).then_some(false))
+        }
+        None if dir.join("model.safetensors.index.json").is_file() => {
+            stream_weights_present(dir, false).map(Some)
+        }
+        None => Ok(None),
+    }
+}
+
+// Omit an unusable standalone checkpoint only after validating its replacement index.
+// An I/O failure inspecting the standalone checkpoint leaves it untouched.
+fn is_corrupt_safetensors(path: &Path) -> bool {
+    matches!(safetensors_complete(path, true), Ok(Some(false)))
+        && !path.parent().is_some_and(onnx_uses_canonical_safetensors)
+}
+
+fn discard_corrupt_safetensors(dir: &Path, park: Option<&Path>) -> anyhow::Result<()> {
+    let checkpoint = dir.join("model.safetensors");
+    if dir.join("model.safetensors.index.json").is_file()
+        && is_corrupt_safetensors(&checkpoint)
+        && stream_index_complete(dir, "model.safetensors.index.json")?
+    {
+        match park {
+            Some(path) => fs::rename(checkpoint, path)?,
+            None => fs::remove_file(checkpoint)?,
+        }
+    }
+    Ok(())
+}
+
+// Validate the safetensors header and payload length without reading the tensors.
+fn safetensors_complete(path: &Path, require_tensors: bool) -> std::io::Result<Option<bool>> {
+    match fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => return Ok(None),
+        Ok(meta) if meta.len() < 8 => return Ok(Some(false)),
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    Ok(Some(safetensors_metadata(path)?.is_some_and(
+        |(metadata, actual)| {
+            metadata.data_len() as u64 == actual
+                && (!require_tensors || metadata.data_len() != 0 || !metadata.tensors().is_empty())
+        },
+    )))
+}
+
+fn safetensors_metadata(
+    path: &Path,
+) -> std::io::Result<Option<(safetensors::tensor::Metadata, u64)>> {
+    match fs::metadata(path) {
+        Ok(meta) if !meta.is_file() || meta.len() < 8 => return Ok(None),
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let Some((mut file, _)) = readable_file(path)? else {
+        return Ok(None);
+    };
+    let mut prefix = [0; 8];
+    file.read_exact(&mut prefix)?;
+    let header_len = u64::from_le_bytes(prefix);
+    // The safetensors format limits the JSON header to 100 MB.
+    if header_len > 100_000_000 {
+        return Ok(None);
+    }
+    let Some(data_len) = file.metadata()?.len().checked_sub(8 + header_len) else {
+        return Ok(None);
+    };
+    let mut header = vec![0; header_len as usize];
+    file.read_exact(&mut header)?;
+    Ok(
+        serde_json::from_slice::<safetensors::tensor::Metadata>(&header)
+            .ok()
+            .map(|metadata| (metadata, data_len)),
+    )
+}
+
+fn stream_index_complete(dir: &Path, name: &str) -> anyhow::Result<bool> {
+    let file = match readable_file(&dir.join(name)) {
+        Ok(Some((file, _))) => file,
+        Ok(None) => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let index = match serde_json::from_reader::<_, serde_json::Value>(BufReader::new(file)) {
+        Ok(index) => index,
+        Err(error) if error.is_io() => return Err(error.into()),
+        Err(_) => return Ok(false),
+    };
+    let Some(shards) = index["weight_map"].as_object() else {
+        return Ok(false);
+    };
+    let extension = name
+        .strip_suffix(".index.json")
+        .and_then(|file| Path::new(file).extension())
+        .context("Missing weight format in index filename")?;
+    let mut checked = std::collections::HashMap::new();
+    for (tensor, shard) in shards {
+        let Some(shard) = shard.as_str() else {
+            return Ok(false);
+        };
+        let path = Path::new(shard);
+        let same_format = path.extension() == Some(extension)
+            || (matches!(extension.to_str(), Some("bin" | "pt" | "pth"))
+                && matches!(
+                    path.extension().and_then(|ext| ext.to_str()),
+                    Some("bin" | "pt" | "pth")
+                ));
+        if !same_format
+            || !path.components().all(|c| {
+                matches!(
+                    c,
+                    std::path::Component::CurDir | std::path::Component::Normal(_)
+                )
+            })
+        {
+            return Ok(false);
+        }
+        let metadata = match checked.entry(path) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let file = dir.join(path);
+                let metadata = if extension == "safetensors" {
+                    let Some((metadata, actual)) = safetensors_metadata(&file)? else {
+                        return Ok(false);
+                    };
+                    if metadata.data_len() as u64 != actual {
+                        return Ok(false);
+                    }
+                    Some(metadata)
+                } else {
+                    if readable_file_len(&file)?.is_none_or(|len| len == 0) {
+                        return Ok(false);
+                    }
+                    None
+                };
+                entry.insert(metadata)
+            }
+        };
+        if metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.info(tensor).is_none())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(!checked.is_empty())
+}
+
+fn gguf_weights_complete(dir: &Path, name: &str) -> std::io::Result<bool> {
+    let Some(stem) = name.strip_suffix(".gguf") else {
+        return Ok(false);
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let split = stem.rsplit_once("-of-").and_then(|(head, count)| {
+        let (base, part) = head.rsplit_once('-')?;
+        (digits(part) && digits(count)).then_some((base, part, count))
+    });
+    let base = split.map_or(stem, |(base, _, _)| base);
+    if base.is_empty()
+        || matches!(base.split('-').next(), Some("mmproj" | "mtp"))
+        || base
+            .rsplit('-')
+            .next()
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case("lora"))
+    {
+        return Ok(false);
+    }
+    if let Some((_, part, count)) = split {
+        if part != "00001" || count.len() != 5 {
+            return Ok(false);
+        }
+        let Ok(parts) = count.parse::<u16>() else {
+            return Ok(false);
+        };
+        if parts != 1 {
+            return split_gguf_complete(dir, base, parts);
+        }
+    }
+    let path = dir.join(name);
+    let Some(reader) = open_model_gguf(&path)? else {
+        return Ok(false);
+    };
+    let split_count = reader.metadata().get("split.count");
+    Ok(!reader.tensor_infos().is_empty()
+        && split_count.is_none_or(|count| matches!(count.as_u64(), Some(0 | 1))))
+}
+
+fn split_gguf_complete(dir: &Path, base: &str, parts: u16) -> std::io::Result<bool> {
+    use gguf_rs_lib::format::metadata::MetadataValue::{I32, U16};
+    let mut expected_tensors = 0;
+    let mut names = std::collections::HashSet::new();
+    for index in 0..parts {
+        let path = dir.join(format!("{base}-{:05}-of-{parts:05}.gguf", index + 1));
+        let Some(reader) = open_model_gguf(&path)? else {
+            return Ok(false);
+        };
+        let metadata = reader.metadata();
+        let Some(I32(total)) = metadata.get("split.tensors.count") else {
+            return Ok(false);
+        };
+        if index == 0 {
+            expected_tensors = *total;
+        }
+        if *total <= 0
+            || *total != expected_tensors
+            || metadata.get("split.no") != Some(&U16(index))
+            || metadata.get("split.count") != Some(&U16(parts))
+        {
+            return Ok(false);
+        }
+        if reader
+            .tensor_infos()
+            .iter()
+            .any(|tensor| !names.insert(tensor.name().to_owned()))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(expected_tensors > 0 && usize::try_from(expected_tensors).ok() == Some(names.len()))
+}
+
+fn open_model_gguf(path: &Path) -> std::io::Result<Option<GGUFStreamReader<impl Read>>> {
+    Ok(open_gguf(path)?.filter(|reader| {
+        reader
+            .metadata()
+            .get("general.type")
+            .is_none_or(|kind| kind.as_str() == Some("model"))
+    }))
+}
+
+fn open_gguf(path: &Path) -> std::io::Result<Option<GGUFStreamReader<impl Read>>> {
+    let Some((file, metadata)) = readable_file(path)? else {
+        return Ok(None);
+    };
+    let len = metadata.len();
+    let mut input = BufReader::new(file);
+    let mut prefix = [0; 8];
+    match input.read_exact(&mut prefix) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    // GGUF v3 added big-endian support. The little-endian v2 body is identical.
+    if prefix == *b"GGUF\x02\0\0\0" {
+        prefix[4] = 3;
+    }
+    let reader = match GGUFStreamReader::new(std::io::Cursor::new(prefix).chain(input)) {
+        Ok(reader) => reader,
+        Err(GGUFError::Io(error)) if error.kind() != ErrorKind::UnexpectedEof => return Err(error),
+        Err(_) => return Ok(None),
+    };
+    let layout = reader.summary();
+    if layout
+        .tensor_data_offset
+        .checked_add(layout.tensor_data_span)
+        .is_none_or(|end| end > len)
+    {
+        return Ok(None);
+    }
+    Ok(Some(reader))
+}
+
+fn ensure_cache_directory(path: &Path) -> anyhow::Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.kind() == ErrorKind::AlreadyExists && path.symlink_metadata()?.is_dir() =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error)
+            .with_context(|| format!("Failed to create cache directory {}", path.display())),
+    }
+}
+
+// A reader without write access to the lock can reuse a complete snapshot but cannot download into it.
+fn cached_snapshot_after_lock_error(
+    repo: &Path,
+    ignore_weights: bool,
+    filter: Option<&SnapshotFilter>,
+    error: anyhow::Error,
+) -> anyhow::Result<PathBuf> {
+    match error
+        .downcast_ref::<std::io::Error>()
+        .map(std::io::Error::kind)
+    {
+        Some(ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
+            matching_stream_snapshot(repo, ignore_weights, filter)
+                .ok()
+                .flatten()
+                .ok_or(error)
+        }
+        _ => Err(error),
+    }
+}
+
+fn hf_blob_target(path: &Path, blobs: &Path) -> anyhow::Result<PathBuf> {
+    let target = path.canonicalize()?;
+    anyhow::ensure!(
+        target.starts_with(blobs) && target.is_file(),
+        "Unexpected Hugging Face blob link {}",
+        path.display()
+    );
+    Ok(target)
+}
+
+// Hub snapshots may point back to blobs in the private download cache.
+fn materialize_hf_blobs(dir: &Path, blobs: &Path) -> anyhow::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            materialize_hf_blobs(&path, blobs)?;
+        } else if kind.is_symlink() {
+            let target = hf_blob_target(&path, blobs)?;
+            fs::remove_file(&path)?;
+            if fs::hard_link(&target, &path).is_err() {
+                fs::copy(&target, &path)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn mx_download_direct(
     model_name: &str,
     provider: MxModelProvider,
+    cache_dir: PathBuf,
     ignore_weights: bool,
+    stream_hf: bool,
+    mut filter: Option<std::sync::Arc<SnapshotFilter>>,
+    blocked_revision: Option<String>,
 ) -> anyhow::Result<PathBuf> {
-    let cache_dir = get_model_express_cache_dir(provider);
-    mx::download_model(model_name, provider, Some(cache_dir), ignore_weights).await
+    let offline = mx_envs::hf_offline();
+    if !offline && let Some(revision) = &blocked_revision {
+        let revision = revision.clone();
+        let original = filter;
+        filter = Some(std::sync::Arc::new(move |path: &Path| {
+            path.file_name().and_then(|name| name.to_str()) != Some(revision.as_str())
+                && original.as_ref().is_none_or(|matches| matches(path))
+        }));
+    }
+    let _lock = if provider == MxModelProvider::HuggingFace && !offline {
+        tokio::fs::create_dir_all(&cache_dir).await?;
+        let repo = hf_hub::Repo::model(model_name.to_owned()).folder_name();
+        let lock = match lock_hf_repo(&cache_dir, &repo).await {
+            Ok(lock) => lock,
+            Err(error) if blocked_revision.is_some() => return Err(error),
+            Err(error) => {
+                let repo = cache_dir.join(repo);
+                return tokio::task::spawn_blocking(move || {
+                    cached_snapshot_after_lock_error(
+                        &repo,
+                        ignore_weights,
+                        filter.as_deref(),
+                        error,
+                    )
+                })
+                .await?;
+            }
+        };
+        if let Some(matches) = filter {
+            // The provider writes refs/main while downloading. Verify a private checkout first.
+            let staging = StagingCleanup::new(cache_dir.clone()).await?;
+            let download = mx::download_model_revision(
+                model_name,
+                provider,
+                Some(staging.dir()?.path().to_owned()),
+                ignore_weights,
+                None,
+            )
+            .await?;
+            return tokio::task::spawn_blocking(move || {
+                let _lock = lock;
+                let result = (|| {
+                    let dir = staging.dir()?;
+                    let staged_repo = dir.path().join(&repo);
+                    let revision = download
+                        .resolved_revision
+                        .as_deref()
+                        .context("Missing Hugging Face revision")?;
+                    anyhow::ensure!(
+                        blocked_revision.as_deref() != Some(revision),
+                        SnapshotSidecarConflict(revision.to_owned())
+                    );
+                    let snapshot = revision_snapshot(&staged_repo.join("snapshots"), revision)
+                        .filter(|snapshot| *snapshot == download.path)
+                        .context("Unexpected downloaded Hugging Face snapshot")?;
+                    let blobs = dir.path().canonicalize()?.join(&repo).join("blobs");
+                    materialize_hf_blobs(&snapshot, &blobs)?;
+                    publish_hf_snapshot(
+                        dir,
+                        &cache_dir,
+                        &repo,
+                        &snapshot,
+                        Some(revision),
+                        ignore_weights,
+                        Some(matches.as_ref()),
+                    )
+                })();
+                staging.close();
+                result
+            })
+            .await?;
+        }
+        Some(lock)
+    } else {
+        None
+    };
+    let path = mx::download_model(model_name, provider, Some(cache_dir), ignore_weights).await?;
+    let shared_offline = offline
+        && !stream_hf
+        && !ignore_weights
+        && MxModelProvider::resolve_provider_for_model_name(model_name, provider)
+            == MxModelProvider::HuggingFace;
+    if provider == MxModelProvider::HuggingFace
+        && (is_upgrade_snapshot(&path)
+            || blocked_revision.as_deref().is_some_and(|revision| {
+                path.file_name().and_then(|name| name.to_str()) == Some(revision)
+            }))
+    {
+        return recover_published_snapshot(
+            path,
+            None,
+            ignore_weights,
+            filter,
+            shared_offline,
+            blocked_revision,
+        )
+        .await;
+    }
+    if shared_offline || (stream_hf && offline && (filter.is_none() || !ignore_weights)) {
+        // Checked metadata requests verify their own artifacts in from_hf_filtered.
+        let check_safetensors = filter.is_none();
+        let (path, ready) = tokio::task::spawn_blocking(move || {
+            let ready = if shared_offline {
+                shared_offline_snapshot_ready(&path, check_safetensors)
+            } else {
+                offline_stream_snapshot_ready(&path, ignore_weights)
+            };
+            (path, ready)
+        })
+        .await?;
+        match ready {
+            Ok(true) => return Ok(path),
+            Err(error) => {
+                return recover_published_snapshot(
+                    path,
+                    None,
+                    ignore_weights,
+                    filter,
+                    shared_offline,
+                    blocked_revision,
+                )
+                .await
+                .or(Err(error));
+            }
+            Ok(false) => {}
+        }
+        let message = format!(
+            "Hugging Face snapshot {} is incomplete for the requested download",
+            path.display()
+        );
+        return recover_published_snapshot(
+            path,
+            None,
+            ignore_weights,
+            filter,
+            shared_offline,
+            blocked_revision,
+        )
+        .await
+        .context(message);
+    }
+    Ok(path)
 }
 
 // TODO: remove in the future. This is a temporary workaround to find common
@@ -285,6 +2755,911 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn failed_or_cancelled_staging_cleanup_uses_blocking_pool() -> anyhow::Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?
+            .block_on(async {
+                for cancelled in [false, true] {
+                    let staging = StagingCleanup::new(std::env::temp_dir()).await?;
+                    let path = staging.dir()?.path().to_owned();
+                    fs::write(path.join("partial"), b"partial download")?;
+                    let (release, wait) = std::sync::mpsc::sync_channel(1);
+                    let (ready, started) = tokio::sync::oneshot::channel();
+                    let blocker = tokio::task::spawn_blocking(move || {
+                        let _ = ready.send(());
+                        wait.recv()
+                    });
+                    started.await?;
+                    let (ready, started) = tokio::sync::oneshot::channel();
+                    let owner = tokio::spawn(async move {
+                        let _staging = staging;
+                        let _ = ready.send(());
+                        if cancelled {
+                            std::future::pending::<()>().await;
+                        }
+                        Err::<(), _>(anyhow::anyhow!("download failed"))
+                    });
+                    started.await?;
+                    if cancelled {
+                        owner.abort();
+                    }
+                    let result = owner.await;
+                    let deferred = path.exists();
+                    release.send(())?;
+                    blocker.await??;
+                    assert!(deferred, "cleanup must wait for the blocking worker");
+                    if cancelled {
+                        assert!(result.unwrap_err().is_cancelled());
+                    } else {
+                        assert_eq!(result?.unwrap_err().to_string(), "download failed");
+                    }
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        while tokio::fs::try_exists(&path).await? {
+                            tokio::task::yield_now().await;
+                        }
+                        Ok::<_, std::io::Error>(())
+                    })
+                    .await??;
+                }
+                Ok(())
+            })
+    }
+
+    #[test]
+    fn shared_offline_weights_keep_opaque_exports() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        for name in [
+            "README.md",
+            "LICENSE",
+            "LICENSE.txt",
+            ".gitattributes",
+            "chat_template.jinja",
+            "chat_template.json",
+        ] {
+            fs::write(dir.path().join(name), b"repository metadata")?;
+        }
+        assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+        #[cfg(unix)]
+        {
+            let license = dir.path().join("LICENSE.txt");
+            let export = TempDir::new()?;
+            fs::remove_file(&license)?;
+            std::os::unix::fs::symlink(export.path(), &license)?;
+            assert_eq!(shared_offline_weights_ready(dir.path())?, None);
+            fs::remove_file(&license)?;
+            let metadata = export.path().join("license");
+            fs::write(&metadata, b"repository metadata")?;
+            std::os::unix::fs::symlink(metadata, &license)?;
+            assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+            fs::remove_file(&license)?;
+        }
+        for name in ["optimizer.bin", "training_args.bin"] {
+            let auxiliary = dir.path().join(name);
+            fs::write(&auxiliary, b"training state")?;
+            assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+            let eof_index = dir.path().join("consolidated.safetensors.index.json");
+            fs::write(&eof_index, b"{\"weight_map\":")?;
+            assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+            fs::remove_file(eof_index)?;
+            fs::remove_file(auxiliary)?;
+        }
+        let adapter = dir.path().join("adapter_model.safetensors");
+        fs::write(&adapter, SAFETENSORS_FIXTURE)?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, None);
+        fs::write(dir.path().join("adapter_config.json"), b"")?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+        fs::write(
+            dir.path().join("consolidated.safetensors.index.json"),
+            b"{\"weight_map\":",
+        )?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+        fs::remove_file(dir.path().join("consolidated.safetensors.index.json"))?;
+        let first = dir.path().join("consolidated-00001-of-00002.safetensors");
+        let second = dir.path().join("consolidated-00002-of-00002.safetensors");
+        fs::write(
+            &first,
+            &SAFETENSORS_FIXTURE[..SAFETENSORS_FIXTURE.len() - 1],
+        )?;
+        fs::write(&second, ZERO_SAFETENSORS_FIXTURE)?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+        let legacy = dir.path().join("legacy.safetensors");
+        fs::write(&legacy, SAFETENSORS_FIXTURE)?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, None);
+        fs::remove_file(legacy)?;
+        fs::write(&first, &SAFETENSORS_FIXTURE[..10])?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+        fs::write(&first, EMPTY_SAFETENSORS_FIXTURE)?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_offline_processor_configs_do_not_count_as_weights() -> anyhow::Result<()> {
+        for name in [
+            "preprocessor_config.json",
+            "processor_config.json",
+            "video_preprocessor_config.json",
+        ] {
+            let dir = TempDir::new()?;
+            fs::write(dir.path().join("config.json"), b"{}")?;
+            fs::write(dir.path().join("tokenizer.json"), b"{}")?;
+            fs::write(dir.path().join(name), b"{}")?;
+            fs::write(dir.path().join("model.onnx"), [0x08])?;
+            assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+            assert!(stream_model_ready(dir.path(), true)?);
+            let alternate = dir.path().join("legacy.safetensors");
+            fs::write(&alternate, SAFETENSORS_FIXTURE)?;
+            assert_eq!(shared_offline_weights_ready(dir.path())?, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_offline_empty_exports_do_not_preserve_eof_indexes() -> anyhow::Result<()> {
+        for nested in [false, true] {
+            let dir = TempDir::new()?;
+            let weights = if nested {
+                dir.path().join("onnx")
+            } else {
+                dir.path().to_owned()
+            };
+            fs::create_dir_all(&weights)?;
+            for name in ["legacy.safetensors", "legacy.export"] {
+                let legacy = weights.join(name);
+                fs::write(&legacy, b"")?;
+                fs::write(
+                    dir.path().join("consolidated.safetensors.index.json"),
+                    b"{\"weight_map\":",
+                )?;
+                assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+                fs::write(&legacy, b"opaque legacy export")?;
+                assert_eq!(shared_offline_weights_ready(dir.path())?, None);
+                fs::write(&legacy, b"")?;
+                fs::write(dir.path().join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+                assert_eq!(shared_offline_weights_ready(dir.path())?, Some(true));
+                fs::remove_file(dir.path().join("model.safetensors"))?;
+                fs::remove_file(legacy)?;
+            }
+            fs::remove_file(dir.path().join("consolidated.safetensors.index.json"))?;
+            let part = dir.path().join("consolidated-00001-of-00001.safetensors");
+            for name in [
+                "model.safetensors.index.json",
+                "consolidated.safetensors.index.json",
+            ] {
+                let index = dir.path().join(name);
+                fs::write(&index, b"")?;
+                fs::write(&part, SAFETENSORS_FIXTURE)?;
+                assert_eq!(shared_offline_weights_ready(dir.path())?, None);
+                fs::remove_file(&part)?;
+                assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+                fs::remove_file(index)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_offline_compatible_headers_need_a_tensor_and_complete_json() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let write = |path: &Path, header: &[u8], payload: usize| -> std::io::Result<()> {
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(header);
+            bytes.resize(bytes.len() + payload, 0);
+            fs::write(path, bytes)
+        };
+        let zero = br#" {"w":{"dtype":"F32","shape":[0],"data_offsets":[0,0]}}"#;
+        let unknown = br#" {"w":{"dtype":"FUTURE_DTYPE","shape":[1],"data_offsets":[0,4]}}"#;
+        let path = dir.path().join("consolidated.safetensors");
+        for (header, payload, expected) in [
+            (b" {}".as_slice(), 0, Some(false)),
+            (b"{".as_slice(), 0, Some(false)),
+            (br#"{"w":!}"#.as_slice(), 0, None),
+            (zero.as_slice(), 0, Some(true)),
+            (unknown.as_slice(), 3, None),
+        ] {
+            write(&path, header, payload)?;
+            assert_eq!(shared_offline_weights_ready(dir.path())?, expected);
+        }
+        let mut deep =
+            br#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4],"future":"#.to_vec();
+        deep.extend(std::iter::repeat_n(b'[', 160));
+        deep.push(b'0');
+        deep.extend(std::iter::repeat_n(b']', 160));
+        deep.extend_from_slice(b"}}");
+        write(&path, &deep, 4)?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, None);
+        fs::remove_file(&path)?;
+        let first = dir.path().join("consolidated-00001-of-00002.safetensors");
+        let second = dir.path().join("consolidated-00002-of-00002.safetensors");
+        write(&first, b" {}", 0)?;
+        write(&second, b" {}", 0)?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+        write(&second, zero, 0)?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, Some(true));
+        write(&second, unknown, 3)?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, None);
+        fs::write(&second, SAFETENSORS_FIXTURE)?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, Some(true));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_offline_zero_stat_does_not_imply_empty_export() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new()?;
+        let path = dir.path().join("legacy.safetensors");
+        symlink("/proc/self/cmdline", &path)?;
+        assert_eq!(fs::metadata(&path)?.len(), 0);
+        assert!(!fs::read(&path)?.is_empty());
+        assert_eq!(shared_offline_weights_ready(dir.path())?, None);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_offline_missing_links_do_not_preserve_eof_indexes() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        for nested in [false, true] {
+            let dir = TempDir::new()?;
+            let snapshot = dir.path().join("snapshot");
+            let weights = if nested {
+                snapshot.join("onnx")
+            } else {
+                snapshot.clone()
+            };
+            fs::create_dir_all(&weights)?;
+            fs::write(
+                snapshot.join("consolidated.safetensors.index.json"),
+                b"{\"weight_map\":",
+            )?;
+            let blob = dir.path().join("blob");
+            symlink(&blob, weights.join("legacy.safetensors"))?;
+            assert_eq!(shared_offline_weights_ready(&snapshot)?, Some(false));
+
+            fs::write(&blob, SAFETENSORS_FIXTURE)?;
+            assert_eq!(shared_offline_weights_ready(&snapshot)?, None);
+            symlink("README.md", snapshot.join("README.md"))?;
+            assert_eq!(shared_offline_weights_ready(&snapshot)?, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_offline_rejects_known_safetensors_layout_errors() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("consolidated.safetensors");
+        for (dtype, shape, offsets, expected) in [
+            ("F32", vec![2], [0, 4], Some(false)),
+            ("F32", vec![1], [1, 5], Some(false)),
+            ("F32", vec![1], [0, 4], Some(true)),
+            ("F32", vec![0], [0, 0], Some(true)),
+            ("FUTURE_DTYPE", vec![1], [0, 4], None),
+        ] {
+            let header = serde_json::to_vec(&serde_json::json!({
+                "w": {"dtype": dtype, "shape": shape, "data_offsets": offsets}
+            }))?;
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(&header);
+            bytes.resize(bytes.len() + offsets[1], 0);
+            fs::write(&path, bytes)?;
+            assert_eq!(shared_offline_weights_ready(dir.path())?, expected);
+        }
+        let mut tensors = serde_json::Map::new();
+        let step = usize::MAX / 8;
+        for index in 0..8 {
+            tensors.insert(
+                format!("t{index}"),
+                serde_json::json!({
+                    "dtype": "U8", "shape": [step],
+                    "data_offsets": [index * step, (index + 1) * step]
+                }),
+            );
+        }
+        let mut header = b" ".to_vec();
+        header.extend_from_slice(&serde_json::to_vec(&tensors)?);
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&header);
+        fs::write(&path, bytes)?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_offline_checks_compatible_safetensors_metadata() -> anyhow::Result<()> {
+        let root = TempDir::new()?;
+        let dir = root.path();
+        let shard = dir.join("weights.safetensors");
+        let index = dir.join("consolidated.safetensors.index.json");
+        let known = br#" {"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        let zero = br#" {"w":{"dtype":"F32","shape":[0],"data_offsets":[0,0]}}"#;
+        let unknown = br#" {"w":{"dtype":"FUTURE_DTYPE","shape":[1],"data_offsets":[0,4]}}"#;
+        for (header, payload, tensor, expected) in [
+            (known.as_slice(), 4, "w", Some(true)),
+            (zero.as_slice(), 0, "w", Some(true)),
+            (unknown.as_slice(), 3, "w", None),
+            (b" {}".as_slice(), 0, "w", Some(false)),
+            (known.as_slice(), 4, "missing", Some(false)),
+            (known.as_slice(), 3, "w", Some(false)),
+        ] {
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(header);
+            bytes.resize(bytes.len() + payload, 0);
+            fs::write(&shard, bytes)?;
+            fs::write(
+                &index,
+                serde_json::to_vec(&serde_json::json!({
+                    "weight_map": {(tensor): "weights.safetensors"}
+                }))?,
+            )?;
+            assert_eq!(
+                shared_offline_weights_ready(dir)?,
+                expected,
+                "tensor={tensor}"
+            );
+        }
+        fs::write(dir.join("legacy.safetensors"), SAFETENSORS_FIXTURE)?;
+        assert_eq!(shared_offline_weights_ready(dir)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_offline_index_keeps_unsupported_references() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        fs::write(dir.path().join("config.json"), b"{}")?;
+        for name in [
+            "model.safetensors.index.json",
+            "consolidated.safetensors.index.json",
+        ] {
+            let index = dir.path().join(name);
+            for shard in [
+                serde_json::json!("../weights.safetensors"),
+                serde_json::json!("/weights.safetensors"),
+                serde_json::json!("weights.bin"),
+                serde_json::json!(null),
+            ] {
+                fs::write(
+                    &index,
+                    serde_json::to_vec(&serde_json::json!({
+                        "weight_map": {"w": shard}
+                    }))?,
+                )?;
+                assert_eq!(shared_offline_weights_ready(dir.path())?, None);
+            }
+            for shard in ["missing.safetensors", "config.json/part.safetensors"] {
+                fs::write(
+                    &index,
+                    serde_json::to_vec(&serde_json::json!({"weight_map": {"w": shard}}))?,
+                )?;
+                assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+            }
+            fs::remove_file(index)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_offline_checks_missing_shards_after_non_regular_entries() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let _socket =
+            std::os::unix::net::UnixListener::bind(dir.path().join("socket.safetensors"))?;
+        let index = dir.path().join("consolidated.safetensors.index.json");
+        for (first, second) in [
+            ("socket.safetensors", "missing.safetensors"),
+            ("missing.safetensors", "socket.safetensors"),
+        ] {
+            fs::write(
+                &index,
+                serde_json::to_vec(&serde_json::json!({
+                    "weight_map": {"a": first, "b": second}
+                }))?,
+            )?;
+            assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+        }
+        fs::write(&index, br#"{"weight_map":{"a":"socket.safetensors"}}"#)?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+        let external = TempDir::new()?;
+        let shard = dir.path().join("directory.safetensors");
+        std::os::unix::fs::symlink(external.path(), &shard)?;
+        fs::write(&index, br#"{"weight_map":{"a":"directory.safetensors"}}"#)?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_offline_checks_known_shards_in_opaque_indexes() -> anyhow::Result<()> {
+        let root = TempDir::new()?;
+        let dir = root.path();
+        let known = dir.join("known.safetensors");
+        let unknown = dir.join("unknown.safetensors");
+        let header = br#"{"w":{"dtype":"FUTURE_DTYPE","shape":[1],"data_offsets":[0,4]}}"#;
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header);
+        bytes.extend_from_slice(&[0; 4]);
+        let index = dir.join("consolidated.safetensors.index.json");
+        for opaque in ["unknown.safetensors", "weights.bin"] {
+            if opaque == "unknown.safetensors" {
+                fs::write(&unknown, &bytes)?;
+            } else {
+                fs::remove_file(&unknown)?;
+            }
+            for opaque_tensor in ["a", "z"] {
+                fs::write(
+                    &index,
+                    serde_json::to_vec(&serde_json::json!({
+                        "weight_map": {(opaque_tensor): opaque, "w": "known.safetensors"}
+                    }))?,
+                )?;
+                fs::remove_file(&known).ok();
+                assert_eq!(shared_offline_weights_ready(dir)?, Some(false));
+                fs::write(
+                    &known,
+                    &SAFETENSORS_FIXTURE[..SAFETENSORS_FIXTURE.len() - 1],
+                )?;
+                assert_eq!(shared_offline_weights_ready(dir)?, Some(false));
+                fs::write(&known, SAFETENSORS_FIXTURE)?;
+                assert_eq!(shared_offline_weights_ready(dir)?, None);
+                fs::write(
+                    &index,
+                    serde_json::to_vec(&serde_json::json!({
+                        "weight_map": {
+                            (opaque_tensor): opaque,
+                            "w": "known.safetensors",
+                            "v": "known.safetensors"
+                        }
+                    }))?,
+                )?;
+                assert_eq!(shared_offline_weights_ready(dir)?, Some(false));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_full_gguf_publishes_main_without_promoting_metadata_only() -> anyhow::Result<()> {
+        for ignore_weights in [true, false] {
+            for previous in [None, Some("old")] {
+                let cache = TempDir::new()?;
+                let repo = cache.path().join(STREAM_REPO);
+                let main = repo.join("refs/main");
+                let bytes = gguf_fixture(None, None);
+                if let Some(revision) = previous {
+                    let old = repo.join("snapshots").join(revision);
+                    fs::create_dir_all(&old)?;
+                    fs::write(old.join("model.gguf"), &bytes)?;
+                    fs::create_dir(repo.join("refs"))?;
+                    fs::write(&main, revision)?;
+                }
+                let (staging, snapshot) =
+                    stage(cache.path(), "new", &[("model.gguf", bytes.as_slice())]);
+                let matches = |path: &Path| path.join("model.gguf").is_file();
+                let published = publish_hf_snapshot(
+                    &staging,
+                    cache.path(),
+                    STREAM_REPO,
+                    &snapshot,
+                    Some("new"),
+                    ignore_weights,
+                    Some(&matches),
+                )?;
+                assert_eq!(fs::read(published.join("model.gguf"))?, bytes);
+                assert_eq!(
+                    fs::read_to_string(&main).ok().as_deref(),
+                    if ignore_weights {
+                        previous
+                    } else {
+                        Some("new")
+                    },
+                );
+                if !ignore_weights {
+                    assert_eq!(cached_stream_snapshot(&repo, false)?, Some(published));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn artifact_filter_prefers_main_without_model_metadata() -> anyhow::Result<()> {
+        let root = TempDir::new()?;
+        let snapshots = root.path().join("snapshots");
+        for revision in ["aaa", "bbb"] {
+            let path = snapshots.join(revision);
+            fs::create_dir_all(&path)?;
+            fs::write(path.join("artifact.json"), b"expected")?;
+        }
+        fs::create_dir(root.path().join("refs"))?;
+        fs::write(root.path().join("refs/main"), "bbb")?;
+        let matches =
+            |path: &Path| fs::read(path.join("artifact.json")).is_ok_and(|v| v == b"expected");
+        assert_eq!(matching_stream_snapshot(root.path(), true, None)?, None);
+        assert_eq!(
+            matching_stream_snapshot(root.path(), true, Some(&matches))?,
+            Some(snapshots.join("bbb"))
+        );
+        fs::write(snapshots.join("aaa/config.json"), b"{}")?;
+        fs::write(snapshots.join("aaa/tokenizer.json"), b"{}")?;
+        fs::write(snapshots.join("aaa/model.safetensors"), SAFETENSORS_FIXTURE)?;
+        assert_eq!(
+            matching_stream_snapshot(root.path(), false, Some(&matches))?,
+            Some(snapshots.join("aaa"))
+        );
+        fs::write(snapshots.join("bbb/artifact.json"), b"different")?;
+        assert_eq!(
+            matching_stream_snapshot(root.path(), true, Some(&matches))?,
+            Some(snapshots.join("aaa"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn truncated_index_recovery_preserves_numbered_exports() -> anyhow::Result<()> {
+        let root = TempDir::new()?;
+        let snapshots = root.path().join("snapshots");
+        let full = snapshots.join("aaa");
+        let bad = snapshots.join("bbb");
+        fs::create_dir_all(&full)?;
+        fs::create_dir(&bad)?;
+        fs::write(full.join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+        fs::write(bad.join("config.json"), b"{}")?;
+        fs::write(bad.join("tokenizer.json"), b"{}")?;
+        fs::write(bad.join("consolidated.safetensors.index.json"), b"{")?;
+        assert_eq!(
+            recover_published_snapshot(bad.clone(), None, false, None, true, None).await?,
+            full
+        );
+        fs::write(
+            bad.join("model-00001-of-00001.safetensors"),
+            SAFETENSORS_FIXTURE,
+        )?;
+        assert_eq!(
+            recover_published_snapshot(bad.clone(), None, false, None, true, None).await?,
+            bad
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_excludes_conflicting_revision_without_rewriting_filter() -> anyhow::Result<()>
+    {
+        let root = TempDir::new()?;
+        let repo = root.path();
+        let blocked = repo.join("snapshots/aaa");
+        let alternate = repo.join("snapshots/bbb");
+        for dir in [&blocked, &alternate] {
+            fs::create_dir_all(dir)?;
+            fs::write(dir.join("config.json"), b"{}")?;
+            fs::write(dir.join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+        }
+        fs::create_dir(repo.join("refs"))?;
+        fs::write(repo.join("refs/main"), b"aaa")?;
+        assert_eq!(
+            recover_published_snapshot(
+                blocked.clone(),
+                None,
+                false,
+                None,
+                true,
+                Some("aaa".into())
+            )
+            .await?,
+            alternate
+        );
+        assert_eq!(fs::read(repo.join("refs/main"))?, b"aaa");
+        assert_eq!(
+            fs::read(blocked.join("model.safetensors"))?,
+            SAFETENSORS_FIXTURE
+        );
+        fs::remove_file(alternate.join("model.safetensors"))?;
+        assert!(
+            recover_published_snapshot(blocked, None, false, None, true, Some("aaa".into()))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_offline_recovery_keeps_opaque_refs_and_excludes_private() -> anyhow::Result<()>
+    {
+        let cache = TempDir::new()?;
+        let repo = cache.path().join(STREAM_REPO);
+        let snapshots = repo.join("snapshots");
+        let bad = snapshots.join("aaa");
+        let legacy = snapshots.join("bbb");
+        let full = snapshots.join("ccc");
+        let private = snapshots.join(format!("{UPGRADE_PREFIX}test"));
+        fs::create_dir_all(&bad)?;
+        fs::create_dir_all(&legacy)?;
+        fs::create_dir_all(&private)?;
+        fs::create_dir(repo.join("refs"))?;
+        fs::write(repo.join("refs/main"), "aaa")?;
+        fs::write(legacy.join("legacy.safetensors"), SAFETENSORS_FIXTURE)?;
+        fs::write(private.join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+        assert_eq!(
+            recover_published_snapshot(bad.clone(), None, false, None, true, None).await?,
+            legacy
+        );
+        assert_eq!(
+            recover_published_snapshot(private.clone(), None, false, None, true, None).await?,
+            legacy
+        );
+        fs::create_dir(&full)?;
+        fs::write(full.join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+
+        let ordinary_file = snapshots.join("ddd");
+        fs::write(&ordinary_file, b"not a directory")?;
+        assert!(!shared_offline_snapshot_ready(&ordinary_file, true)?);
+        fs::write(bad.join("config.json"), b"{}")?;
+        fs::write(bad.join("tokenizer.json"), b"{}")?;
+        fs::write(bad.join("model.safetensors"), b"truncated")?;
+        fs::write(bad.join("legacy.safetensors"), SAFETENSORS_FIXTURE)?;
+        assert!(shared_offline_snapshot_ready(&bad, false)?);
+        assert_eq!(
+            recover_published_snapshot(bad.clone(), None, false, None, true, None).await?,
+            legacy
+        );
+
+        fs::write(repo.join("refs/main"), "bbb")?;
+        assert_eq!(
+            recover_published_snapshot(bad.clone(), None, false, None, true, None).await?,
+            legacy
+        );
+        fs::remove_dir_all(legacy)?;
+        fs::remove_dir_all(full)?;
+        fs::write(repo.join("refs/main"), "aaa")?;
+        assert!(
+            recover_published_snapshot(bad, None, false, None, true, None)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[serial_test::serial]
+    #[test]
+    fn offline_recovers_before_returning_inspection_error() -> anyhow::Result<()> {
+        let cache = TempDir::new()?;
+        let first = build_hf_cache(cache.path(), "org/model", &[]);
+        let repo = cache.path().join(STREAM_REPO);
+        fs::remove_file(repo.join("refs/main"))?;
+        let second = repo.join("snapshots/other");
+        fs::create_dir(&second)?;
+        for path in [&first, &second] {
+            fs::write(path.join("config.json"), b"{}")?;
+            fs::write(path.join("tokenizer.json"), b"{}")?;
+            fs::write(path.join("model.safetensors"), [])?;
+            std::os::unix::fs::symlink(
+                "consolidated.safetensors",
+                path.join("consolidated.safetensors"),
+            )?;
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(temp_env::async_with_vars(
+                [("HF_HUB_OFFLINE", Some("1"))],
+                async {
+                    let fetch = |stream_hf| {
+                        mx_download_direct(
+                            "org/model",
+                            MxModelProvider::HuggingFace,
+                            cache.path().to_owned(),
+                            false,
+                            stream_hf,
+                            None,
+                            None,
+                        )
+                    };
+                    let selected = mx::download_model(
+                        "org/model",
+                        MxModelProvider::HuggingFace,
+                        Some(cache.path().to_owned()),
+                        false,
+                    )
+                    .await?;
+                    let complete = if selected == first {
+                        &second
+                    } else {
+                        assert_eq!(selected, second);
+                        &first
+                    };
+                    fs::write(complete.join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+                    fs::remove_file(selected.join("model.safetensors"))?;
+                    assert_eq!(
+                        mx::download_model(
+                            "org/model",
+                            MxModelProvider::HuggingFace,
+                            Some(cache.path().to_owned()),
+                            false
+                        )
+                        .await?,
+                        selected
+                    );
+                    for stream_hf in [false, true] {
+                        assert_eq!(fetch(stream_hf).await?, *complete);
+                    }
+                    fs::remove_file(complete.join("config.json"))?;
+                    fs::remove_file(complete.join("tokenizer.json"))?;
+                    for stream_hf in [false, true] {
+                        assert_eq!(fetch(stream_hf).await?, *complete);
+                    }
+                    fs::remove_dir_all(complete)?;
+                    for stream_hf in [false, true] {
+                        let error = fetch(stream_hf).await.unwrap_err();
+                        assert_eq!(
+                            error
+                                .downcast_ref::<std::io::Error>()
+                                .unwrap()
+                                .raw_os_error(),
+                            Some(libc::ELOOP),
+                        );
+                    }
+                    Ok::<_, anyhow::Error>(())
+                },
+            ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_offline_index_handles_non_regular_files() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let _socket = std::os::unix::net::UnixListener::bind(
+            dir.path().join("model.safetensors.index.json"),
+        )?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_offline_skips_non_regular_opaque_exports() -> anyhow::Result<()> {
+        for subdir in ["", "onnx"] {
+            let root = TempDir::new()?;
+            let full = root.path().join("snapshots/aaa");
+            let selected = root.path().join("snapshots/bbb");
+            fs::create_dir_all(&full)?;
+            fs::create_dir_all(selected.join(subdir))?;
+            fs::write(full.join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+            fs::write(selected.join("config.json"), b"{}")?;
+            fs::write(selected.join("tokenizer.json"), b"{}")?;
+            let _socket = std::os::unix::net::UnixListener::bind(
+                selected.join(subdir).join("legacy.safetensors"),
+            )?;
+            assert_eq!(shared_offline_weights_ready(&selected)?, Some(false));
+            assert!(stream_model_ready(&selected, true)?);
+            assert_eq!(
+                recover_published_snapshot(selected.clone(), None, false, None, true, None).await?,
+                full
+            );
+            let export = selected.join(subdir).join("legacy.export");
+            let blob = root.path().join("blob");
+            fs::write(&blob, b"independent legacy export")?;
+            std::os::unix::fs::symlink(&blob, &export)?;
+            assert_eq!(shared_offline_weights_ready(&selected)?, None);
+            fs::remove_file(&export)?;
+            fs::create_dir(&export)?;
+            assert_eq!(shared_offline_weights_ready(&selected)?, None);
+            fs::remove_dir(&export)?;
+            fs::write(selected.join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+            assert_eq!(shared_offline_weights_ready(&selected)?, Some(true));
+        }
+        let adapter = TempDir::new()?;
+        let _socket =
+            std::os::unix::net::UnixListener::bind(adapter.path().join("adapter_config.json"))?;
+        fs::write(
+            adapter.path().join("adapter_model.safetensors"),
+            SAFETENSORS_FIXTURE,
+        )?;
+        assert_eq!(shared_offline_weights_ready(adapter.path())?, Some(false));
+
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn metadata_refresh_repairs_denied_tokenizer_without_hiding_weight_errors() -> anyhow::Result<()>
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        // Root can read mode-000 files, so this permission regression needs an ordinary UID.
+        if unsafe { libc::geteuid() } == 0 {
+            return Ok(());
+        }
+        for kind in [
+            "repair",
+            "weight-denied",
+            "missing-tokenizer",
+            "invalid-tokenizer",
+            "healthy",
+        ] {
+            let cache = TempDir::new()?;
+            let live = cache.path().join(STREAM_REPO).join("snapshots/aaa");
+            fs::create_dir_all(&live)?;
+            fs::write(live.join("config.json"), b"{}")?;
+            fs::write(live.join("tokenizer.json"), b"{}")?;
+            fs::write(live.join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+            if kind != "healthy" {
+                fs::set_permissions(
+                    live.join("tokenizer.json"),
+                    fs::Permissions::from_mode(0o000),
+                )?;
+            }
+            if kind == "weight-denied" {
+                fs::set_permissions(
+                    live.join("model.safetensors"),
+                    fs::Permissions::from_mode(0o000),
+                )?;
+            }
+            let inode = live.metadata()?.ino();
+            let (staging, snapshot) = stage(cache.path(), "aaa", &[("config.json", b"{}")]);
+            if kind != "missing-tokenizer" {
+                fs::write(
+                    snapshot.join("tokenizer.json"),
+                    if kind == "invalid-tokenizer" {
+                        &b""[..]
+                    } else {
+                        &b"{}"[..]
+                    },
+                )?;
+            }
+            // A checked card can verify a config without verifying its tokenizer.
+            let config_only = |path: &Path| path.join("config.json").is_file();
+            let filter = matches!(kind, "missing-tokenizer" | "invalid-tokenizer")
+                .then_some(&config_only as &SnapshotFilter);
+            let result = publish_hf_snapshot(
+                &staging,
+                cache.path(),
+                STREAM_REPO,
+                &snapshot,
+                Some("aaa"),
+                true,
+                filter,
+            );
+            if matches!(kind, "repair" | "healthy") {
+                assert_eq!(result?, live);
+                assert!(stream_model_ready(&live, false)?);
+                assert_eq!(
+                    fs::read(live.join("model.safetensors"))?,
+                    SAFETENSORS_FIXTURE
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+                    Some(ErrorKind::PermissionDenied)
+                );
+                assert_eq!(live.metadata()?.ino(), inode);
+                assert!(!cache.path().join(STREAM_REPO).join("refs/main").exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_offline_weights_preserve_known_io_errors() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let broken = dir.path().join("consolidated.safetensors");
+        std::os::unix::fs::symlink("consolidated.safetensors", &broken)?;
+        let error = shared_offline_weights_ready(dir.path()).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::ELOOP)
+        );
+        fs::write(dir.path().join("legacy.safetensors"), SAFETENSORS_FIXTURE)?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, None);
+        Ok(())
+    }
 
     #[serial_test::serial]
     #[test]
@@ -346,9 +3721,2821 @@ mod tests {
         fs::create_dir_all(&refs_dir).unwrap();
         fs::write(refs_dir.join("main"), snapshot_hash).unwrap();
         for f in files {
-            fs::write(snapshot_dir.join(f), "{}").unwrap();
+            let bytes = if f.ends_with(".safetensors") {
+                SAFETENSORS_FIXTURE
+            } else {
+                b"{}"
+            };
+            fs::write(snapshot_dir.join(f), bytes).unwrap();
         }
         snapshot_dir
+    }
+
+    // One F32 tensor named "w" with four bytes of payload.
+    const SAFETENSORS_FIXTURE: &[u8] = b"\x36\0\0\0\0\0\0\0{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}\0\0\x80?";
+    const SAFETENSORS_V_FIXTURE: &[u8] = b"\x36\0\0\0\0\0\0\0{\"v\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}\0\0\x80?";
+    const EMPTY_SAFETENSORS_FIXTURE: &[u8] = b"\x02\0\0\0\0\0\0\0{}";
+    const ZERO_SAFETENSORS_FIXTURE: &[u8] =
+        b"\x36\0\0\0\0\0\0\0{\"w\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[0,0]}}";
+    const STREAM_REPO: &str = "models--org--model";
+
+    fn stage(root: &Path, revision: &str, files: &[(&str, &[u8])]) -> (TempDir, PathBuf) {
+        let staging = tempfile::tempdir_in(root).unwrap();
+        let snapshot = staging
+            .path()
+            .join(STREAM_REPO)
+            .join("snapshots")
+            .join(revision);
+        fs::create_dir_all(&snapshot).unwrap();
+        for (name, data) in files {
+            let path = snapshot.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, data).unwrap();
+        }
+        (staging, snapshot)
+    }
+
+    #[test]
+    fn partial_or_mismatched_stream_does_not_publish_a_revision() {
+        let cache = TempDir::new().unwrap();
+        let (staging, path) = stage(
+            cache.path(),
+            "aaa",
+            &[
+                ("config.json", b"{}"),
+                ("tokenizer.json", b"{}"),
+                (
+                    "model.safetensors.index.json",
+                    br#"{"weight_map":{"a":"missing.bin"}}"#,
+                ),
+            ],
+        );
+        for (resolved, metadata_only) in [(Some("bbb"), true), (Some("aaa"), false)] {
+            assert!(
+                publish_hf_snapshot(
+                    &staging,
+                    cache.path(),
+                    STREAM_REPO,
+                    &path,
+                    resolved,
+                    metadata_only,
+                    None,
+                )
+                .is_err()
+            );
+            let repo = cache.path().join(STREAM_REPO);
+            assert!(!repo.join("refs/main").exists());
+            assert!(!repo.join("snapshots/aaa").exists());
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn metadata_upgrade_keeps_native_files_and_ref_on_failure() -> anyhow::Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let cache = TempDir::new()?;
+        let root = cache.path();
+        let metadata: &[(&str, &[u8])] = &[("config.json", b"{}"), ("tokenizer.json", b"{}")];
+        let (staging, path) = stage(root, "aaa", metadata);
+        let live = publish_hf_snapshot(&staging, root, STREAM_REPO, &path, None, true, None)?;
+        assert_eq!(
+            Cache::new(root.to_owned())
+                .model("org/model".into())
+                .get("config.json"),
+            Some(live.join("config.json"))
+        );
+        let repo = root.join(STREAM_REPO);
+        fs::create_dir(repo.join("blobs"))?;
+        fs::write(repo.join("blobs/sidecar"), b"native")?;
+        symlink("../../blobs/sidecar", live.join("sidecar"))?;
+        let blob = repo.join("blobs/weights");
+        fs::write(&blob, b"old weights")?;
+        fs::set_permissions(&blob, fs::Permissions::from_mode(0o000))?;
+        symlink("../../blobs/weights", live.join("model.safetensors"))?;
+        fs::set_permissions(live.join("config.json"), fs::Permissions::from_mode(0o600))?;
+        let mut full = metadata.to_vec();
+        full.push(("model.safetensors", SAFETENSORS_FIXTURE));
+        full.push(("sidecar/conflict", b"conflict"));
+        let (staging, path) = stage(root, "aaa", &full);
+        assert!(
+            publish_hf_snapshot(&staging, root, STREAM_REPO, &path, Some("aaa"), false, None)
+                .is_err()
+        );
+        assert!(live.join("model.safetensors").is_symlink());
+        assert_eq!(fs::read_to_string(repo.join("refs/main"))?, "aaa");
+
+        full.pop();
+        let nested = live.join("nested");
+        fs::create_dir(&nested)?;
+        fs::write(nested.join("sidecar"), b"retired contents")?;
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o555))?;
+        full.push(("nested/sidecar", b"current contents"));
+        fs::set_permissions(&live, fs::Permissions::from_mode(0o555))?;
+        let (staging, path) = stage(root, "aaa", &full);
+        assert_eq!(
+            publish_hf_snapshot(&staging, root, STREAM_REPO, &path, Some("aaa"), false, None)?,
+            live
+        );
+        assert!(live.join("sidecar").is_symlink());
+        assert_eq!(fs::read(live.join("sidecar"))?, b"native");
+        assert_eq!(
+            fs::metadata(live.join("config.json"))?.permissions().mode() & 0o777,
+            0o600
+        );
+        let weight = live.join("model.safetensors");
+        assert_eq!(fs::read(&weight)?, SAFETENSORS_FIXTURE);
+        assert_eq!(weight.metadata()?.permissions().mode() & 0o777, 0o400);
+        assert_eq!(blob.metadata()?.permissions().mode() & 0o777, 0);
+        let private = staging.path().to_owned();
+        close_staging(staging);
+        assert!(!private.exists());
+        assert_eq!(fs::read(nested.join("sidecar"))?, b"current contents");
+        assert_eq!(nested.metadata()?.permissions().mode() & 0o777, 0o555);
+        assert_eq!(live.metadata()?.permissions().mode() & 0o777, 0o555);
+        assert_eq!(fs::read_dir(repo.join("snapshots"))?.count(), 1);
+        // Let the test's cache TempDir remove its deliberately read-only fixture.
+        fs::set_permissions(&live, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_stream_keeps_uninspectable_main_and_installs_new_revision() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+        for filtered in [false, true] {
+            let cache = TempDir::new()?;
+            let root = cache.path();
+            let metadata: &[(&str, &[u8])] = &[("config.json", b"{}"), ("tokenizer.json", b"{}")];
+            let (staging, snapshot) = stage(root, "aaa", metadata);
+            fs::write(snapshot.join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+            let old =
+                publish_hf_snapshot(&staging, root, STREAM_REPO, &snapshot, None, false, None)?;
+            fs::remove_file(old.join("model.safetensors"))?;
+            symlink("model.safetensors", old.join("model.safetensors"))?;
+
+            let (staging, snapshot) = stage(root, "bbb", metadata);
+            let matches = |path: &Path| stream_metadata_present(path).unwrap_or(false);
+            let published = publish_hf_snapshot(
+                &staging,
+                root,
+                STREAM_REPO,
+                &snapshot,
+                Some("bbb"),
+                true,
+                filtered.then_some(&matches as &SnapshotFilter),
+            )?;
+            assert_eq!(published, root.join(STREAM_REPO).join("snapshots/bbb"));
+            assert_eq!(fs::read(published.join("config.json"))?, b"{}");
+            assert_eq!(fs::read(root.join(STREAM_REPO).join("refs/main"))?, b"aaa");
+            assert!(old.join("model.safetensors").is_symlink());
+            assert_eq!(fs::read(old.join("config.json"))?, b"{}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_stream_replaces_an_unusable_main_ref() -> anyhow::Result<()> {
+        let cache = TempDir::new()?;
+        let root = cache.path();
+        let old = build_hf_cache(root, "org/model", &[]);
+        fs::write(old.join("config.json"), [])?;
+        let (staging, snapshot) = stage(
+            root,
+            "aaa",
+            &[("config.json", b"{}"), ("tokenizer.json", b"{}")],
+        );
+        let new = publish_hf_snapshot(&staging, root, STREAM_REPO, &snapshot, None, true, None)?;
+        assert_eq!(
+            cached_stream_snapshot(&root.join(STREAM_REPO), true)?,
+            Some(new)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn full_stream_repairs_invalid_main_ref() -> anyhow::Result<()> {
+        let cache = TempDir::new()?;
+        let root = cache.path();
+        let repo = root.join(STREAM_REPO);
+        fs::create_dir_all(repo.join("refs"))?;
+        fs::write(repo.join("refs/main"), [0xff])?;
+        let (staging, snapshot) = stage(
+            root,
+            "aaa",
+            &[
+                ("config.json", b"{}"),
+                ("tokenizer.json", b"{}"),
+                ("model.safetensors", SAFETENSORS_FIXTURE),
+            ],
+        );
+        let installed =
+            publish_hf_snapshot(&staging, root, STREAM_REPO, &snapshot, None, false, None)?;
+        assert_eq!(cached_stream_snapshot(&repo, false)?, Some(installed));
+        Ok(())
+    }
+
+    #[test]
+    fn artifact_only_stream_is_checked_before_publication() -> anyhow::Result<()> {
+        let cache = TempDir::new()?;
+        let root = cache.path();
+        let live = build_hf_cache(
+            root,
+            "org/model",
+            &["config.json", "tokenizer.json", "model.safetensors"],
+        );
+        let repo = root.join(STREAM_REPO);
+        let filename = "generation_config.json";
+        let matches =
+            move |path: &Path| fs::read(path.join(filename)).is_ok_and(|data| data == b"expected");
+        for (contents, accepted) in [(b"rejected".as_slice(), false), (b"expected", true)] {
+            let (staging, path) = stage(root, "aaa", &[(filename, contents)]);
+            let result = publish_hf_snapshot(
+                &staging,
+                root,
+                STREAM_REPO,
+                &path,
+                None,
+                true,
+                Some(&matches),
+            );
+            if accepted {
+                result?;
+            } else {
+                assert!(result.unwrap_err().is::<SnapshotChecksumMismatch>());
+            }
+            assert_eq!(repo.join("snapshots/aaa").exists(), accepted);
+            assert_eq!(cached_stream_snapshot(&repo, false)?.as_ref(), Some(&live));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_weight_index_does_not_hide_complete_numbered_shards() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        for part in 1..=2 {
+            let shard = format!("consolidated-{part:05}-of-00002.safetensors");
+            fs::write(dir.path().join(shard), SAFETENSORS_FIXTURE)?;
+        }
+        std::os::unix::fs::symlink(
+            "missing-index",
+            dir.path().join("model.safetensors.index.json"),
+        )?;
+        assert!(stream_weights_present(dir.path(), false)?);
+        fs::remove_file(dir.path().join("consolidated-00002-of-00002.safetensors"))?;
+        assert!(!stream_weights_present(dir.path(), false)?);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_index_does_not_hide_complete_numbered_shards() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        for part in 1..=2 {
+            fs::write(
+                dir.path()
+                    .join(format!("consolidated-{part:05}-of-00002.safetensors")),
+                SAFETENSORS_FIXTURE,
+            )?;
+        }
+        let index = dir.path().join("model.safetensors.index.json");
+        fs::create_dir(&index)?;
+        assert!(stream_weights_present(dir.path(), false)?);
+        fs::remove_dir(&index)?;
+        fs::write(&index, br#"{"weight_map":{"w":"missing.safetensors"}}"#)?;
+        assert!(!stream_weights_present(dir.path(), false)?);
+        Ok(())
+    }
+
+    #[test]
+    fn initial_publish_checks_index_without_rejecting_independent_exports() -> anyhow::Result<()> {
+        let index = "model.safetensors.index.json";
+        for layout in [
+            "missing",
+            "complete",
+            "standalone",
+            "gguf",
+            "gguf-unreadable",
+            "metadata",
+            "bin-only",
+        ] {
+            let cache = TempDir::new()?;
+            let (temp, snapshot) = stage(
+                cache.path(),
+                "aaa",
+                &[("config.json", b"{}"), ("tokenizer.json", b"{}")],
+            );
+            if layout != "metadata" {
+                fs::write(snapshot.join("pytorch_model.bin"), b"alternate weights")?;
+            }
+            if layout != "bin-only" {
+                fs::write(
+                    snapshot.join(index),
+                    br#"{"weight_map":{"w":"part.safetensors"}}"#,
+                )?;
+            }
+            match layout {
+                "complete" => fs::write(snapshot.join("part.safetensors"), SAFETENSORS_FIXTURE)?,
+                "standalone" => fs::write(snapshot.join("model.safetensors"), SAFETENSORS_FIXTURE)?,
+                "gguf" | "gguf-unreadable" => {
+                    fs::write(snapshot.join("model.gguf"), gguf_fixture(None, None))?;
+                    if layout == "gguf-unreadable" {
+                        fs::write(snapshot.join("config.json"), [])?;
+                        fs::write(snapshot.join("tokenizer.json"), [])?;
+                        let canonical = snapshot.join("model.safetensors");
+                        fs::write(&canonical, b"short")?;
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            fs::set_permissions(&canonical, fs::Permissions::from_mode(0o000))?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let result = publish_hf_snapshot(
+                &temp,
+                cache.path(),
+                STREAM_REPO,
+                &snapshot,
+                None,
+                layout == "metadata",
+                None,
+            );
+            let repo = cache.path().join(STREAM_REPO);
+            if layout == "missing" {
+                assert!(
+                    format!("{:#}", result.unwrap_err())
+                        .contains("Staged canonical safetensors index is incomplete")
+                );
+                assert!(!repo.join("snapshots/aaa").exists());
+                assert!(!repo.join("refs/main").exists());
+            } else {
+                assert_eq!(result?, repo.join("snapshots/aaa"), "{layout}");
+                assert_eq!(fs::read(repo.join("refs/main"))?, b"aaa", "{layout}");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn merges_preserve_complete_index_or_valid_standalone_weights() -> anyhow::Result<()> {
+        let index = "model.safetensors.index.json";
+        for ignore_weights in [true, false] {
+            for weights in [SAFETENSORS_FIXTURE, ZERO_SAFETENSORS_FIXTURE] {
+                for replacement in [
+                    "cached.safetensors",
+                    "replacement.safetensors",
+                    "missing.safetensors",
+                    "unreadable-old",
+                    "standalone",
+                ] {
+                    let cache = TempDir::new()?;
+                    let metadata: &[(&str, &[u8])] =
+                        &[("config.json", b"{}"), ("tokenizer.json", b"{}")];
+                    let (temp, snapshot) = stage(cache.path(), "aaa", metadata);
+                    fs::write(snapshot.join("cached.safetensors"), weights)?;
+                    fs::write(snapshot.join("replacement.safetensors"), weights)?;
+                    fs::write(
+                        snapshot.join("empty-part.safetensors"),
+                        EMPTY_SAFETENSORS_FIXTURE,
+                    )?;
+                    fs::write(snapshot.join("pytorch_model.bin"), b"alternate weights")?;
+                    let original = br#"{"weight_map":{"w":"cached.safetensors"}}"#;
+                    fs::write(snapshot.join(index), original)?;
+                    let live = publish_hf_snapshot(
+                        &temp,
+                        cache.path(),
+                        STREAM_REPO,
+                        &snapshot,
+                        None,
+                        false,
+                        None,
+                    )?;
+                    assert!(stream_index_complete(&live, index)?);
+                    let reference = cache.path().join(STREAM_REPO).join("refs/main");
+                    let old_ref = fs::read(&reference)?;
+                    let incoming = if replacement == "unreadable-old" {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        fs::set_permissions(live.join(index), fs::Permissions::from_mode(0o000))?;
+                        "replacement.safetensors"
+                    } else if replacement == "standalone" {
+                        "missing.safetensors"
+                    } else {
+                        replacement
+                    };
+                    let (temp, snapshot) = stage(cache.path(), "aaa", metadata);
+                    if !ignore_weights {
+                        fs::write(snapshot.join("pytorch_model.bin"), b"alternate weights")?;
+                    }
+                    if replacement == "standalone" {
+                        fs::write(snapshot.join("model.safetensors"), weights)?;
+                    }
+                    fs::write(
+                        snapshot.join(index),
+                        serde_json::to_vec(&serde_json::json!({"weight_map":{"w":incoming}}))?,
+                    )?;
+                    let result = publish_hf_snapshot(
+                        &temp,
+                        cache.path(),
+                        STREAM_REPO,
+                        &snapshot,
+                        None,
+                        ignore_weights,
+                        None,
+                    );
+                    if replacement == "missing.safetensors" {
+                        assert!(
+                            format!("{:#}", result.unwrap_err())
+                                .contains("Staged canonical safetensors index is incomplete")
+                        );
+                        assert_eq!(fs::read(live.join(index))?, original);
+                    } else {
+                        assert_eq!(result?, live);
+                    }
+                    assert!(replacement == "standalone" || stream_index_complete(&live, index)?);
+                    assert_eq!(fs::read(live.join("cached.safetensors"))?, weights);
+                    assert_eq!(
+                        fs::read(live.join("empty-part.safetensors"))?,
+                        EMPTY_SAFETENSORS_FIXTURE
+                    );
+                    assert_eq!(fs::read(&reference)?, old_ref);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn indexed_stream_replaces_only_corrupt_standalone_safetensors() -> anyhow::Result<()> {
+        let metadata: &[(&str, &[u8])] = &[("config.json", b"{}"), ("tokenizer.json", b"{}")];
+        let index = "model.safetensors.index.json";
+        let checkpoint = "model.safetensors";
+        let header = br#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        let mut valid = (header.len() as u64).to_le_bytes().to_vec();
+        valid.extend_from_slice(header);
+        valid.extend_from_slice(&1.0f32.to_le_bytes());
+        for (existing, corrupt) in [
+            (b"".as_slice(), true),
+            (b"x", true),
+            (&valid[..valid.len() - 1], true),
+            (EMPTY_SAFETENSORS_FIXTURE, true),
+            (ZERO_SAFETENSORS_FIXTURE, false),
+            (valid.as_slice(), false),
+        ] {
+            let cache = TempDir::new()?;
+            let root = cache.path();
+            let (staging, path) = stage(root, "aaa", metadata);
+            fs::write(path.join(checkpoint), existing)?;
+            fs::create_dir(path.join("local"))?;
+            fs::write(path.join("local").join(checkpoint), [])?;
+            let live = publish_hf_snapshot(&staging, root, STREAM_REPO, &path, None, true, None)?;
+
+            let (staging, path) = stage(root, "aaa", metadata);
+            let shard = "model-00001-of-00001.safetensors";
+            fs::write(path.join(shard), &valid)?;
+            fs::write(
+                path.join(index),
+                serde_json::to_vec(&serde_json::json!({"weight_map":{"w":shard}}))?,
+            )?;
+            publish_hf_snapshot(&staging, root, STREAM_REPO, &path, None, false, None)?;
+            assert!(stream_index_complete(&live, index)?);
+            assert!(live.join("local").join(checkpoint).is_file());
+            if corrupt {
+                assert!(!live.join(checkpoint).exists());
+            } else {
+                assert_eq!(fs::read(live.join(checkpoint))?, existing);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn full_stream_can_complete_the_confirmed_revision() -> anyhow::Result<()> {
+        let index = "model.safetensors.index.json";
+        let first = "model-00001-of-00002.safetensors";
+        let second = "model-00002-of-00002.safetensors";
+        for (previous, resolved, complete) in [
+            (Some("aaa"), Some("aaa"), true),
+            (Some("aaa"), None, false),
+            (Some("bbb"), Some("aaa"), false),
+            (None, Some("aaa"), false),
+        ] {
+            let cache = TempDir::new()?;
+            let root = cache.path();
+            let repo = root.join(STREAM_REPO);
+            if let Some(revision) = previous {
+                let prior = repo.join("snapshots").join(revision);
+                fs::create_dir_all(&prior)?;
+                fs::write(prior.join(second), SAFETENSORS_V_FIXTURE)?;
+            }
+            let (temp, snapshot) = stage(
+                root,
+                "aaa",
+                &[
+                    ("config.json", b"{}"),
+                    ("tokenizer.json", b"{}"),
+                    (first, SAFETENSORS_FIXTURE),
+                ],
+            );
+            fs::write(
+                snapshot.join(index),
+                serde_json::to_vec(&serde_json::json!({"weight_map":{"w":first,"v":second}}))?,
+            )?;
+            let result =
+                publish_hf_snapshot(&temp, root, STREAM_REPO, &snapshot, resolved, false, None);
+            assert_eq!(result.is_ok(), complete, "{result:?}");
+            assert_eq!(repo.join("refs/main").is_file(), complete);
+            if let Ok(path) = result {
+                assert!(stream_index_complete(&path, index)?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_safetensors_accept_whitespace_with_exact_payload() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("model.safetensors");
+        let json = br#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        for whitespace in [b"".as_slice(), b" ", b"\n\t"] {
+            let header = [whitespace, json].concat();
+            for payload in [3, 4, 5] {
+                let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+                bytes.extend_from_slice(&header);
+                bytes.resize(bytes.len() + payload, 0);
+                fs::write(&path, bytes)?;
+                assert_eq!(hf_safetensors_ready(dir.path())?, payload == 4);
+            }
+        }
+        Ok(())
+    }
+
+    const EXTERNAL_ONNX_FIXTURE: &[u8] = b"\x08\x09:[\x12\x12one-external-float*.\x08\x01\x10\x01B\x07weightsj\x1d\x0a\x08location\x12\x11model.safetensorsp\x01b\x15\x0a\x07weights\x12\x0a\x0a\x08\x08\x01\x12\x04\x0a\x02\x08\x01B\x02\x10\x0d";
+
+    const NONCANONICAL_ONNX_FIXTURE: &[u8] = b"\x08\x09:?\x12\x08external*\x22\x08\x01\x10\x01B\x01wj\x17\x0a\x08location\x12\x0bweights.binp\x01b\x0f\x0a\x01w\x12\x0a\x0a\x08\x08\x01\x12\x04\x0a\x02\x08\x01B\x02\x10\x0d";
+
+    const LARGER_EXTERNAL_ONNX_FIXTURE: &[u8] = b"\x08\x09:B\x12\x0breplacement*\x22\x08\x02\x10\x01B\x01wj\x17\x0a\x08location\x12\x0bweights.binp\x01b\x0f\x0a\x01w\x12\x0a\x0a\x08\x08\x01\x12\x04\x0a\x02\x08\x02B\x02\x10\x0d";
+
+    const INLINE_ONNX_FIXTURE: &[u8] = b"\x08\x09:@\x12\x12one-external-float*\x13\x08\x01\x10\x01B\x07weightsJ\x04\x00\x00\xa0?b\x15\x0a\x07weights\x12\x0a\x0a\x08\x08\x01\x12\x04\x0a\x02\x08\x01B\x02\x10\x0d";
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn preserved_onnx_sidecar_rejects_standalone_replacement() -> anyhow::Result<()> {
+        let raw = 1.25_f32.to_le_bytes();
+        for (old_graph, new_graph, other_graph, replacement, conflict) in [
+            (
+                EXTERNAL_ONNX_FIXTURE,
+                None,
+                false,
+                SAFETENSORS_FIXTURE,
+                true,
+            ),
+            (INLINE_ONNX_FIXTURE, None, false, SAFETENSORS_FIXTURE, false),
+            (
+                EXTERNAL_ONNX_FIXTURE,
+                Some(INLINE_ONNX_FIXTURE),
+                false,
+                SAFETENSORS_FIXTURE,
+                false,
+            ),
+            (
+                EXTERNAL_ONNX_FIXTURE,
+                Some(INLINE_ONNX_FIXTURE),
+                true,
+                SAFETENSORS_FIXTURE,
+                true,
+            ),
+            (EXTERNAL_ONNX_FIXTURE, None, false, raw.as_slice(), false),
+        ] {
+            let cache = TempDir::new()?;
+            let live = cache.path().join(STREAM_REPO).join("snapshots/aaa");
+            fs::create_dir_all(&live)?;
+            fs::write(live.join("model.onnx"), old_graph)?;
+            fs::write(live.join("model.safetensors"), raw)?;
+            if other_graph {
+                fs::write(live.join("other.onnx"), EXTERNAL_ONNX_FIXTURE)?;
+            }
+            let (staging, snapshot) = stage(
+                cache.path(),
+                "aaa",
+                &[
+                    ("config.json", b"{}"),
+                    ("tokenizer.json", b"{}"),
+                    ("model.safetensors", replacement),
+                ],
+            );
+            if let Some(graph) = new_graph {
+                fs::write(snapshot.join("model.onnx"), graph)?;
+            }
+            let result = publish_hf_snapshot(
+                &staging,
+                cache.path(),
+                STREAM_REPO,
+                &snapshot,
+                Some("aaa"),
+                false,
+                None,
+            );
+            if conflict {
+                assert!(result.unwrap_err().is::<SnapshotSidecarConflict>());
+                assert_eq!(fs::read(live.join("model.onnx"))?, old_graph);
+                assert_eq!(fs::read(live.join("model.safetensors"))?, raw);
+                assert!(!cache.path().join(STREAM_REPO).join("refs/main").exists());
+            } else {
+                assert_eq!(result?, live);
+                assert_eq!(fs::read(live.join("model.safetensors"))?, replacement);
+                assert!(onnx::external_data_complete(&live.join("model.onnx"))?);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn metadata_merge_keeps_previously_usable_onnx() -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let unknown = [NONCANONICAL_ONNX_FIXTURE, b"\x9b\x06\x9c\x06"].concat();
+        for subdir in ["", "onnx"] {
+            for (replacement, sidecar, rejected) in [
+                (Some(LARGER_EXTERNAL_ONNX_FIXTURE), None, true),
+                (
+                    Some(LARGER_EXTERNAL_ONNX_FIXTURE),
+                    Some(&[0_u8; 8][..]),
+                    false,
+                ),
+                (Some(unknown.as_slice()), None, false),
+                (None, None, false),
+            ] {
+                let cache = TempDir::new()?;
+                let live = cache.path().join(STREAM_REPO).join("snapshots/aaa");
+                fs::create_dir_all(live.join(subdir))?;
+                fs::write(live.join("config.json"), b"{}")?;
+                fs::write(live.join("tokenizer.json"), b"{}")?;
+                fs::write(live.join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+                fs::write(
+                    live.join(subdir).join("model.onnx"),
+                    NONCANONICAL_ONNX_FIXTURE,
+                )?;
+                let raw = 1.25_f32.to_le_bytes();
+                fs::write(live.join(subdir).join("weights.bin"), raw)?;
+                let inode = live.metadata()?.ino();
+                let (staging, snapshot) = stage(
+                    cache.path(),
+                    "aaa",
+                    &[("config.json", b"{}"), ("tokenizer.json", b"{}")],
+                );
+                fs::create_dir_all(snapshot.join(subdir))?;
+                if let Some(graph) = replacement {
+                    fs::write(snapshot.join(subdir).join("model.onnx"), graph)?;
+                } else {
+                    fs::write(
+                        snapshot.join(subdir).join("new.onnx"),
+                        LARGER_EXTERNAL_ONNX_FIXTURE,
+                    )?;
+                }
+                if let Some(bytes) = sidecar {
+                    fs::write(snapshot.join(subdir).join("weights.bin"), bytes)?;
+                }
+                let result = publish_hf_snapshot(
+                    &staging,
+                    cache.path(),
+                    STREAM_REPO,
+                    &snapshot,
+                    Some("aaa"),
+                    true,
+                    None,
+                );
+                if rejected {
+                    assert!(result.unwrap_err().to_string().contains("ONNX"));
+                    assert_eq!(live.metadata()?.ino(), inode);
+                    assert_eq!(
+                        fs::read(live.join(subdir).join("model.onnx"))?,
+                        NONCANONICAL_ONNX_FIXTURE
+                    );
+                    assert_eq!(fs::read(live.join(subdir).join("weights.bin"))?, raw);
+                    assert!(!cache.path().join(STREAM_REPO).join("refs/main").exists());
+                } else {
+                    assert_eq!(result?, live);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn preserved_onnx_protects_noncanonical_sidecars() -> anyhow::Result<()> {
+        let graph = NONCANONICAL_ONNX_FIXTURE;
+        let raw = 1.25_f32.to_le_bytes();
+        for ignore_weights in [false, true] {
+            for subdir in ["", "onnx"] {
+                for (replace_graph, extra_graph, unchanged, truncated, conflict) in [
+                    (false, false, false, false, true),
+                    (false, false, true, false, false),
+                    (true, false, false, false, false),
+                    (true, true, false, false, true),
+                    (true, false, true, true, true),
+                ] {
+                    let cache = TempDir::new()?;
+                    let live = cache.path().join(STREAM_REPO).join("snapshots/aaa");
+                    fs::create_dir_all(live.join(subdir))?;
+                    fs::write(live.join(subdir).join("model.onnx"), graph)?;
+                    fs::write(live.join(subdir).join("weights.bin"), raw)?;
+                    if extra_graph {
+                        fs::write(live.join(subdir).join("other.onnx"), graph)?;
+                    }
+                    let (staging, snapshot) = stage(
+                        cache.path(),
+                        "aaa",
+                        &[
+                            ("config.json", b"{}"),
+                            ("tokenizer.json", b"{}"),
+                            ("model.safetensors", SAFETENSORS_FIXTURE),
+                        ],
+                    );
+                    fs::create_dir_all(snapshot.join(subdir))?;
+                    let bytes = if unchanged {
+                        raw
+                    } else {
+                        1.5_f32.to_le_bytes()
+                    };
+                    fs::write(
+                        snapshot.join(subdir).join("weights.bin"),
+                        if truncated { &bytes[..3] } else { &bytes[..] },
+                    )?;
+                    if replace_graph {
+                        fs::write(snapshot.join(subdir).join("model.onnx"), graph)?;
+                    }
+                    let result = publish_hf_snapshot(
+                        &staging,
+                        cache.path(),
+                        STREAM_REPO,
+                        &snapshot,
+                        Some("aaa"),
+                        ignore_weights,
+                        None,
+                    );
+                    if conflict || (ignore_weights && !unchanged) {
+                        assert!(result.unwrap_err().is::<SnapshotSidecarConflict>());
+                        assert_eq!(fs::read(live.join(subdir).join("weights.bin"))?, raw);
+                        assert!(!cache.path().join(STREAM_REPO).join("refs/main").exists());
+                    } else {
+                        assert_eq!(result?, live);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn retained_onnx_link_keeps_complete_external_data() -> anyhow::Result<()> {
+        use std::os::unix::fs::{MetadataExt as _, symlink};
+        for subdir in ["", "onnx"] {
+            for replacement in [false, true] {
+                let cache = TempDir::new()?;
+                let live = cache.path().join(STREAM_REPO).join("snapshots/aaa");
+                let graphs = live.join(subdir);
+                fs::create_dir_all(&graphs)?;
+                fs::write(graphs.join("graph.proto"), NONCANONICAL_ONNX_FIXTURE)?;
+                symlink("graph.proto", graphs.join("model.onnx"))?;
+                let raw = 1.25_f32.to_le_bytes();
+                fs::write(graphs.join("weights.bin"), raw)?;
+                let inode = live.metadata()?.ino();
+                let (staging, snapshot) = stage(
+                    cache.path(),
+                    "aaa",
+                    &[
+                        ("config.json", b"{}"),
+                        ("tokenizer.json", b"{}"),
+                        ("model.safetensors", SAFETENSORS_FIXTURE),
+                    ],
+                );
+                fs::create_dir_all(snapshot.join(subdir))?;
+                fs::write(
+                    snapshot.join(subdir).join("graph.proto"),
+                    LARGER_EXTERNAL_ONNX_FIXTURE,
+                )?;
+                if replacement {
+                    fs::write(
+                        snapshot.join(subdir).join("model.onnx"),
+                        INLINE_ONNX_FIXTURE,
+                    )?;
+                }
+                let result = publish_hf_snapshot(
+                    &staging,
+                    cache.path(),
+                    STREAM_REPO,
+                    &snapshot,
+                    Some("aaa"),
+                    false,
+                    None,
+                );
+                if replacement {
+                    assert_eq!(result?, live);
+                    assert!(!graphs.join("model.onnx").is_symlink());
+                } else {
+                    assert!(result.unwrap_err().is::<SnapshotSidecarConflict>());
+                    assert_eq!(live.metadata()?.ino(), inode);
+                    assert_eq!(
+                        fs::read(graphs.join("model.onnx"))?,
+                        NONCANONICAL_ONNX_FIXTURE
+                    );
+                    assert_eq!(fs::read(graphs.join("weights.bin"))?, raw);
+                    assert!(!cache.path().join(STREAM_REPO).join("refs/main").exists());
+                }
+                assert!(onnx::external_data_complete(&graphs.join("model.onnx"))?);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_onnx_sidecar_accepts_local_aliases_only() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+        for subdir in ["", "onnx"] {
+            for alias in ["relative", "chain", "hardlink", "unrelated", "external"] {
+                let temp = TempDir::new()?;
+                let dir = temp.path().join("snapshot");
+                fs::create_dir(&dir)?;
+                fs::write(dir.join("config.json"), b"{}")?;
+                fs::write(dir.join("tokenizer.json"), b"{}")?;
+                let graphs = dir.join(subdir);
+                fs::create_dir_all(&graphs)?;
+                fs::write(graphs.join("model.onnx"), NONCANONICAL_ONNX_FIXTURE)?;
+                let canonical = dir.join("model.safetensors");
+                let target = if alias == "external" {
+                    temp.path().join("payload")
+                } else {
+                    canonical.clone()
+                };
+                if alias == "external" {
+                    symlink(&target, &canonical)?;
+                }
+                fs::write(&target, 1.25_f32.to_le_bytes())?;
+                let relative = if subdir.is_empty() {
+                    "model.safetensors"
+                } else {
+                    "../model.safetensors"
+                };
+                match alias {
+                    "hardlink" => fs::hard_link(&canonical, graphs.join("weights.bin"))?,
+                    "relative" => symlink(relative, graphs.join("weights.bin"))?,
+                    "chain" => {
+                        symlink(relative, graphs.join("alias.data"))?;
+                        symlink("alias.data", graphs.join("weights.bin"))?;
+                    }
+                    "external" => symlink(&target, graphs.join("weights.bin"))?,
+                    _ => fs::write(graphs.join("weights.bin"), 1.25_f32.to_le_bytes())?,
+                }
+                for length in [4, 3] {
+                    fs::write(&target, &1.25_f32.to_le_bytes()[..length])?;
+                    let ready = length == 4 && matches!(alias, "relative" | "chain" | "hardlink");
+                    assert_eq!(
+                        stream_weights_present(&dir, false)?,
+                        ready,
+                        "{alias}/{length}"
+                    );
+                    assert_eq!(hf_safetensors_ready(&dir)?, ready, "{alias}/{length}");
+                    assert!(stream_model_ready(&dir, true)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_merge_keeps_distinct_modes_for_shared_blobs() -> anyhow::Result<()> {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        for (shared, first, second) in [
+            (true, 0o600, 0o640),
+            (true, 0o644, 0o644),
+            (false, 0o600, 0o640),
+        ] {
+            let temp = TempDir::new()?;
+            let old = temp.path().join("old");
+            let staged = temp.path().join("staged");
+            let blobs = temp.path().join("blobs");
+            for dir in [&old, &staged, &blobs] {
+                fs::create_dir(dir)?;
+            }
+            let blob = blobs.join("identical");
+            fs::write(&blob, b"new")?;
+            fs::set_permissions(&blob, fs::Permissions::from_mode(0o644))?;
+            let mut inodes = Vec::new();
+            for (name, mode) in [("config.json", first), ("tokenizer_config.json", second)] {
+                fs::write(old.join(name), b"old")?;
+                fs::set_permissions(old.join(name), fs::Permissions::from_mode(mode))?;
+                if shared {
+                    fs::hard_link(&blob, staged.join(name))?;
+                } else {
+                    fs::write(staged.join(name), b"new")?;
+                }
+                inodes.push(staged.join(name).metadata()?.ino());
+            }
+            preserve_cached_files(&old, &staged, &blobs, false)?;
+            for ((name, mode), inode) in [("config.json", first), ("tokenizer_config.json", second)]
+                .into_iter()
+                .zip(inodes)
+            {
+                let meta = staged.join(name).metadata()?;
+                assert_eq!(meta.permissions().mode() & 0o777, mode);
+                assert_eq!(fs::read(staged.join(name))?, b"new");
+                assert_eq!(
+                    old.join(name).metadata()?.permissions().mode() & 0o777,
+                    mode
+                );
+                if !shared || mode == 0o644 {
+                    assert_eq!(meta.ino(), inode);
+                }
+            }
+            assert_eq!(blob.metadata()?.permissions().mode() & 0o777, 0o644);
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn metadata_merge_protects_onnx_link_targets() -> anyhow::Result<()> {
+        use std::os::unix::fs::{MetadataExt as _, symlink};
+        let raw = 1.25_f32.to_le_bytes();
+        for subdir in ["", "onnx"] {
+            for (changed, repeat_graph) in [(true, false), (true, true), (false, false)] {
+                let cache = TempDir::new()?;
+                let repo = cache.path().join(STREAM_REPO);
+                let live = repo.join("snapshots/aaa");
+                fs::create_dir_all(live.join(subdir))?;
+                fs::write(live.join("config.json"), b"{}")?;
+                fs::write(live.join("tokenizer.json"), b"{}")?;
+                fs::write(live.join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+                fs::write(
+                    live.join(subdir).join("model.onnx"),
+                    NONCANONICAL_ONNX_FIXTURE,
+                )?;
+                fs::write(live.join(subdir).join("payload.data"), raw)?;
+                symlink("payload.data", live.join(subdir).join("weights.bin"))?;
+                fs::create_dir_all(repo.join("refs"))?;
+                fs::write(repo.join("refs/main"), "aaa")?;
+                let inode = live.metadata()?.ino();
+                let (staging, snapshot) = stage(
+                    cache.path(),
+                    "aaa",
+                    &[("config.json", b"{}"), ("tokenizer.json", b"{}")],
+                );
+                fs::create_dir_all(snapshot.join(subdir))?;
+                fs::write(
+                    snapshot.join(subdir).join("payload.data"),
+                    if changed { 1.5_f32.to_le_bytes() } else { raw },
+                )?;
+                if repeat_graph {
+                    fs::write(
+                        snapshot.join(subdir).join("model.onnx"),
+                        NONCANONICAL_ONNX_FIXTURE,
+                    )?;
+                }
+                let result = publish_hf_snapshot(
+                    &staging,
+                    cache.path(),
+                    STREAM_REPO,
+                    &snapshot,
+                    Some("aaa"),
+                    true,
+                    None,
+                );
+                if changed {
+                    assert!(result.unwrap_err().is::<SnapshotSidecarConflict>());
+                    assert_eq!(live.metadata()?.ino(), inode);
+                } else {
+                    assert_eq!(result?, live);
+                }
+                assert_eq!(fs::read(live.join(subdir).join("weights.bin"))?, raw);
+                assert_eq!(
+                    fs::read_link(live.join(subdir).join("weights.bin"))?,
+                    Path::new("payload.data")
+                );
+                assert_eq!(fs::read_to_string(repo.join("refs/main"))?, "aaa");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn same_revision_merge_rejects_conflicting_onnx_sidecar() -> anyhow::Result<()> {
+        let raw = 1.25_f32.to_le_bytes();
+        for (existing, sidecar, conflict) in [
+            (None, raw.as_slice(), false),
+            (Some(SAFETENSORS_FIXTURE), raw.as_slice(), true),
+            (Some(SAFETENSORS_FIXTURE), &raw[..3], false),
+            (Some(raw.as_slice()), raw.as_slice(), false),
+        ] {
+            let cache = TempDir::new()?;
+            let live = cache.path().join(STREAM_REPO).join("snapshots/aaa");
+            fs::create_dir_all(&live)?;
+            fs::write(live.join("model.onnx"), EXTERNAL_ONNX_FIXTURE)?;
+            let checkpoint = live.join("model.safetensors");
+            if let Some(weights) = existing {
+                fs::write(&checkpoint, weights)?;
+            }
+            let index = "model.safetensors.index.json";
+            let (staging, snapshot) = stage(
+                cache.path(),
+                "aaa",
+                &[
+                    ("config.json", b"{}"),
+                    ("tokenizer.json", b"{}"),
+                    ("model.safetensors", sidecar),
+                    ("part.safetensors", SAFETENSORS_FIXTURE),
+                    (index, br#"{"weight_map":{"w":"part.safetensors"}}"#),
+                ],
+            );
+            let result = publish_hf_snapshot(
+                &staging,
+                cache.path(),
+                STREAM_REPO,
+                &snapshot,
+                Some("aaa"),
+                false,
+                None,
+            );
+            if conflict {
+                assert!(result.unwrap_err().is::<SnapshotSidecarConflict>());
+                assert!(!live.join(index).exists());
+                assert!(!cache.path().join(STREAM_REPO).join("refs/main").exists());
+            } else {
+                assert_eq!(result?, live);
+                assert!(stream_index_complete(&live, index)?);
+            }
+            assert_eq!(fs::read(checkpoint)?, existing.unwrap_or(sidecar));
+            assert!(onnx::external_data_complete(&live.join("model.onnx"))?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn complete_onnx_keeps_its_canonical_safetensors_sidecar() -> anyhow::Result<()> {
+        // Real ONNX IR 9/opset 13: one external FLOAT[1] initializer and graph output.
+        let inline = INLINE_ONNX_FIXTURE;
+        let temp = TempDir::new()?;
+        let dir = temp.path();
+        fs::write(dir.join("config.json"), b"{}")?;
+        fs::write(dir.join("tokenizer.json"), b"{}")?;
+        let canonical = dir.join("model.safetensors");
+        let onnx = dir.join("model.onnx");
+        fs::write(&canonical, 1.25_f32.to_le_bytes())?;
+        for model in [None, Some(inline)] {
+            if let Some(model) = model {
+                fs::write(&onnx, model)?;
+            }
+            assert!(!stream_weights_present(dir, false)?);
+            assert!(!hf_safetensors_ready(dir)?);
+            assert!(stream_model_ready(dir, true)?);
+        }
+        fs::write(&onnx, EXTERNAL_ONNX_FIXTURE)?;
+        assert!(stream_weights_present(dir, false)?);
+        assert!(hf_safetensors_ready(dir)?);
+        fs::write(&canonical, [0; 3])?;
+        assert!(!stream_weights_present(dir, false)?);
+        assert!(!hf_safetensors_ready(dir)?);
+        fs::write(&canonical, 1.25_f32.to_le_bytes())?;
+        fs::write(dir.join("part.safetensors"), SAFETENSORS_FIXTURE)?;
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"w":"part.safetensors"}}"#,
+        )?;
+        discard_corrupt_safetensors(dir, None)?;
+        assert!(canonical.exists());
+        assert!(onnx::external_data_complete(&onnx)?);
+        // Without the reference, the existing index-replacement cleanup is unchanged.
+        fs::write(&onnx, inline)?;
+        discard_corrupt_safetensors(dir, None)?;
+        assert!(!canonical.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_safetensors_require_tensors() -> anyhow::Result<()> {
+        let header = br#"{"__metadata__":{"format":"pt"}}"#;
+        let mut metadata_only = (header.len() as u64).to_le_bytes().to_vec();
+        metadata_only.extend_from_slice(header);
+        for name in ["model.safetensors", "consolidated.safetensors"] {
+            for (bytes, ready) in [
+                (EMPTY_SAFETENSORS_FIXTURE, false),
+                (metadata_only.as_slice(), false),
+                (ZERO_SAFETENSORS_FIXTURE, true),
+                (SAFETENSORS_FIXTURE, true),
+            ] {
+                let cache = TempDir::new()?;
+                let (staging, snapshot) = stage(
+                    cache.path(),
+                    "aaa",
+                    &[
+                        ("config.json", b"{}"),
+                        ("tokenizer.json", b"{}"),
+                        (name, bytes),
+                    ],
+                );
+                assert!(stream_model_ready(&snapshot, true)?);
+                assert_eq!(stream_model_ready(&snapshot, false)?, ready, "{name}");
+                if ready {
+                    publish_hf_snapshot(
+                        &staging,
+                        cache.path(),
+                        STREAM_REPO,
+                        &snapshot,
+                        None,
+                        false,
+                        None,
+                    )?;
+                }
+            }
+        }
+
+        let dir = TempDir::new()?;
+        fs::write(
+            dir.path().join("model.safetensors"),
+            EMPTY_SAFETENSORS_FIXTURE,
+        )?;
+        discard_corrupt_safetensors(dir.path(), None)?;
+        assert!(dir.path().join("model.safetensors").is_file());
+        assert!(!hf_safetensors_ready(dir.path())?);
+        fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            br#"{"weight_map":{"w":"part.safetensors"}}"#,
+        )?;
+        discard_corrupt_safetensors(dir.path(), None)?;
+        assert!(dir.path().join("model.safetensors").is_file());
+        fs::write(dir.path().join("part.safetensors"), SAFETENSORS_FIXTURE)?;
+        discard_corrupt_safetensors(dir.path(), None)?;
+        assert!(!dir.path().join("model.safetensors").exists());
+        assert!(hf_safetensors_ready(dir.path())?);
+        Ok(())
+    }
+
+    #[test]
+    fn numbered_safetensors_require_a_tensor() -> anyhow::Result<()> {
+        for prefix in ["model", "consolidated"] {
+            for count in [1, 2] {
+                let cache = TempDir::new()?;
+                let (staging, snapshot) = stage(
+                    cache.path(),
+                    "aaa",
+                    &[("config.json", b"{}"), ("tokenizer.json", b"{}")],
+                );
+                for part in 1..=count {
+                    fs::write(
+                        snapshot.join(format!("{prefix}-{part:05}-of-{count:05}.safetensors")),
+                        EMPTY_SAFETENSORS_FIXTURE,
+                    )?;
+                }
+                assert!(!stream_model_ready(&snapshot, false)?);
+                assert!(
+                    publish_hf_snapshot(
+                        &staging,
+                        cache.path(),
+                        STREAM_REPO,
+                        &snapshot,
+                        None,
+                        false,
+                        None
+                    )
+                    .is_err()
+                );
+                assert!(!cache.path().join(STREAM_REPO).join("refs/main").exists());
+                fs::write(
+                    snapshot.join(format!("{prefix}-{count:05}-of-{count:05}.safetensors")),
+                    ZERO_SAFETENSORS_FIXTURE,
+                )?;
+                assert!(stream_model_ready(&snapshot, false)?);
+                let live = publish_hf_snapshot(
+                    &staging,
+                    cache.path(),
+                    STREAM_REPO,
+                    &snapshot,
+                    None,
+                    false,
+                    None,
+                )?;
+                assert_eq!(
+                    cached_stream_snapshot(&cache.path().join(STREAM_REPO), false)?,
+                    Some(live)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn empty_safetensors_shards_remain_usable() -> anyhow::Result<()> {
+        for indexed in [false, true] {
+            let cache = TempDir::new()?;
+            let first = "consolidated-00001-of-00002.safetensors";
+            let second = "consolidated-00002-of-00002.safetensors";
+            let (staging, snapshot) = stage(
+                cache.path(),
+                "aaa",
+                &[
+                    ("config.json", b"{}"),
+                    ("tokenizer.json", b"{}"),
+                    (first, EMPTY_SAFETENSORS_FIXTURE),
+                    (
+                        second,
+                        if indexed {
+                            ZERO_SAFETENSORS_FIXTURE
+                        } else {
+                            SAFETENSORS_FIXTURE
+                        },
+                    ),
+                ],
+            );
+            if indexed {
+                fs::write(
+                    snapshot.join("model.safetensors.index.json"),
+                    serde_json::to_vec(&serde_json::json!({"weight_map":{"w":second}}))?,
+                )?;
+            }
+            let live = publish_hf_snapshot(
+                &staging,
+                cache.path(),
+                STREAM_REPO,
+                &snapshot,
+                None,
+                false,
+                None,
+            )?;
+            assert_eq!(
+                cached_stream_snapshot(&cache.path().join(STREAM_REPO), false)?,
+                Some(live)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_safetensors_require_assigned_tensors() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let index = "model.safetensors.index.json";
+        fs::write(dir.path().join("first.safetensors"), SAFETENSORS_FIXTURE)?;
+        fs::write(dir.path().join("second.safetensors"), SAFETENSORS_V_FIXTURE)?;
+        let mapping = serde_json::json!({"weight_map": {
+            "w": "first.safetensors", "v": "first.safetensors"
+        }});
+        fs::write(dir.path().join(index), serde_json::to_vec(&mapping)?)?;
+        assert!(!stream_index_complete(dir.path(), index)?);
+        let mapping = serde_json::json!({"weight_map": {
+            "w": "first.safetensors", "v": "second.safetensors"
+        }});
+        fs::write(dir.path().join(index), serde_json::to_vec(&mapping)?)?;
+        assert!(stream_index_complete(dir.path(), index)?);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn metadata_merge_preserves_full_numbered_snapshot() -> anyhow::Result<()> {
+        let cache = TempDir::new()?;
+        let root = cache.path();
+        let repo = root.join(STREAM_REPO);
+        let metadata: &[(&str, &[u8])] = &[("config.json", b"{}"), ("tokenizer.json", b"{}")];
+        let (staging, path) = stage(root, "aaa", metadata);
+        let first = "consolidated-00001-of-00002.safetensors";
+        let second = "consolidated-00002-of-00002.safetensors";
+        fs::write(path.join(first), SAFETENSORS_FIXTURE)?;
+        fs::write(path.join(second), SAFETENSORS_V_FIXTURE)?;
+        let live = publish_hf_snapshot(&staging, root, STREAM_REPO, &path, None, false, None)?;
+
+        let index = "consolidated.safetensors.index.json";
+        let (staging, path) = stage(root, "aaa", metadata);
+        fs::write(
+            path.join(index),
+            br#"{"weight_map":{"a":"missing.safetensors"}}"#,
+        )?;
+        let error =
+            publish_hf_snapshot(&staging, root, STREAM_REPO, &path, None, true, None).unwrap_err();
+        assert!(!error.is::<SnapshotInstallFailed>());
+        assert!(!live.join(index).exists());
+        assert_eq!(cached_stream_snapshot(&repo, false)?, Some(live.clone()));
+
+        let (staging, path) = stage(root, "aaa", metadata);
+        fs::write(
+            path.join(index),
+            serde_json::to_vec(&serde_json::json!({"weight_map":{"w":first,"v":second}}))?,
+        )?;
+        publish_hf_snapshot(&staging, root, STREAM_REPO, &path, None, true, None)?;
+        assert_eq!(cached_stream_snapshot(&repo, false)?, Some(live.clone()));
+        assert!(live.join(index).is_file());
+        assert_eq!(fs::read(live.join(first))?, SAFETENSORS_FIXTURE);
+        assert_eq!(fs::read(live.join(second))?, SAFETENSORS_V_FIXTURE);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_upgrade_does_not_mask_published_snapshot() -> anyhow::Result<()> {
+        let root = TempDir::new()?;
+        let files = ["config.json", "spm.model", "model.safetensors"];
+        let published = build_hf_cache(root.path(), "org/model", &files);
+        let snapshots = published.parent().unwrap();
+        fs::remove_file(snapshots.parent().unwrap().join("refs/main"))?;
+        let private = snapshots.join(".dynamo-upgrade-test");
+        fs::rename(&published, &private)?;
+        assert!(
+            recover_published_snapshot(private.clone(), None, false, None, false, None)
+                .await
+                .is_err()
+        );
+        fs::create_dir(&published)?;
+        for file in files {
+            let bytes = if file.ends_with(".safetensors") {
+                SAFETENSORS_FIXTURE
+            } else {
+                b"valid fixture"
+            };
+            fs::write(published.join(file), bytes)?;
+        }
+        assert_eq!(
+            recover_published_snapshot(private, None, false, None, false, None).await?,
+            published
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unpublished_upgrade_is_not_a_card_candidate() -> anyhow::Result<()> {
+        let root = TempDir::new()?;
+        let snapshots = root.path().join("snapshots");
+        fs::create_dir(&snapshots)?;
+        let sibling = tempfile::Builder::new()
+            .prefix(UPGRADE_PREFIX)
+            .tempdir_in(&snapshots)?;
+        fs::write(sibling.path().join("config.json"), b"from upgrade")?;
+        let matches = |path: &Path| path.join("config.json").is_file();
+        assert_eq!(
+            matching_stream_snapshot(root.path(), true, Some(&matches))?,
+            None
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_tiktoken_counts_unreadable_entries_before_selecting() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = TempDir::new()?;
+        let dir = temp.path();
+        let one = dir.join("one.tiktoken");
+        fs::write(&one, b"one")?;
+        std::os::unix::fs::symlink("missing", dir.join("two.tiktoken"))?;
+        assert!(
+            hf_tokenizer_file(dir, false)
+                .unwrap_err()
+                .to_string()
+                .contains("Multiple .tiktoken files")
+        );
+        assert!(crate::model_card::TokenizerKind::from_disk(dir).is_err());
+        fs::remove_file(dir.join("two.tiktoken"))?;
+        fs::write(dir.join("two.tiktoken"), b"two")?;
+        fs::set_permissions(dir.join("two.tiktoken"), fs::Permissions::from_mode(0o000))?;
+        assert!(
+            hf_tokenizer_file(dir, false)
+                .unwrap_err()
+                .to_string()
+                .contains("Multiple .tiktoken files")
+        );
+        assert!(crate::model_card::TokenizerKind::from_disk(dir).is_err());
+        for preferred in ["tiktoken.model", "tokenizer.json"] {
+            fs::write(dir.join(preferred), b"{}")?;
+            assert_eq!(hf_tokenizer_file(dir, false)?, Some(dir.join(preferred)));
+            fs::remove_file(dir.join(preferred))?;
+        }
+        fs::remove_file(dir.join("two.tiktoken"))?;
+        assert_eq!(hf_tokenizer_file(dir, false)?, Some(one.clone()));
+        fs::remove_file(&one)?;
+        std::os::unix::fs::symlink("missing", &one)?;
+        assert!(hf_tokenizer_file(dir, false).is_err());
+        fs::remove_file(&one)?;
+        fs::write(&one, [])?;
+        assert!(hf_tokenizer_file(dir, false).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn card_tokenizer_preserves_permission_errors() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new()?;
+        let dir = temp.path();
+        let preferred = dir.join("tokenizer.json");
+        let fallback = dir.join("tiktoken.model");
+        fs::write(&preferred, b"{}")?;
+        fs::write(&fallback, b"fallback")?;
+        fs::set_permissions(&preferred, fs::Permissions::from_mode(0o0))?;
+        if fs::File::open(&preferred).is_ok() {
+            return Ok(());
+        }
+        let error = crate::model_card::TokenizerKind::from_disk(dir).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(ErrorKind::PermissionDenied)
+        );
+        assert_eq!(hf_tokenizer_file(dir, false)?, Some(fallback));
+        fs::remove_file(preferred)?;
+        assert!(matches!(
+            crate::model_card::TokenizerKind::from_disk(dir)?,
+            Some(crate::model_card::TokenizerKind::TikTokenModel(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn streamed_tiktoken_layout_agrees_with_model_card() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let dir = temp.path();
+        fs::write(dir.join("config.json"), "{}")?;
+        fs::write(dir.join("one.tiktoken"), b"one")?;
+        assert!(stream_metadata_present(dir)?);
+        fs::write(dir.join("two.tiktoken"), b"two")?;
+        assert!(stream_metadata_present(dir).is_err());
+        assert!(crate::model_card::TokenizerKind::from_disk(dir).is_err());
+        for preferred in ["tiktoken.model", "tokenizer.json"] {
+            fs::write(dir.join(preferred), "{}")?;
+            assert!(stream_metadata_present(dir)?);
+            assert!(crate::model_card::TokenizerKind::from_disk(dir)?.is_some());
+            fs::remove_file(dir.join(preferred))?;
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("tokenizer.json", dir.join("tokenizer.json"))?;
+            fs::remove_file(dir.join("one.tiktoken"))?;
+            fs::remove_file(dir.join("two.tiktoken"))?;
+            assert!(
+                hf_tokenizer_file(dir, false)
+                    .unwrap_err()
+                    .is::<std::io::Error>()
+            );
+            fs::write(dir.join("tiktoken.model"), b"fallback")?;
+            assert!(stream_metadata_present(dir)?);
+            assert!(matches!(
+                crate::model_card::TokenizerKind::from_disk(dir)?,
+                Some(crate::model_card::TokenizerKind::TikTokenModel(_))
+            ));
+            fs::remove_file(dir.join("tiktoken.model"))?;
+            fs::write(dir.join("one.tiktoken"), b"fallback")?;
+            assert_eq!(
+                hf_tokenizer_file(dir, false)?,
+                Some(dir.join("one.tiktoken"))
+            );
+            fs::remove_file(dir.join("tokenizer.json"))?;
+        }
+        fs::write(dir.join("tokenizer.json"), [])?;
+        fs::write(dir.join("tiktoken.model"), b"fallback")?;
+        assert_eq!(
+            hf_tokenizer_file(dir, false)?,
+            Some(dir.join("tiktoken.model"))
+        );
+        assert!(hf_tokenizer_file(dir, true).is_err());
+        fs::remove_file(dir.join("tiktoken.model"))?;
+        for name in ["one.tiktoken", "two.tiktoken"] {
+            fs::write(dir.join(name), b"fallback")?;
+        }
+        let error = hf_tokenizer_file(dir, false).unwrap_err();
+        assert_eq!(empty_hf_tokenizer_name(&error), Some("tokenizer.json"));
+        fs::write(dir.join("tiktoken.model"), b"fallback")?;
+        fs::remove_file(dir.join("tokenizer.json"))?;
+        fs::create_dir(dir.join("tokenizer.json"))?;
+        assert!(stream_metadata_present(dir)?);
+        assert!(matches!(
+            crate::model_card::TokenizerKind::from_disk(dir)?,
+            Some(crate::model_card::TokenizerKind::TikTokenModel(_))
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_stream_does_not_replace_live_files_or_ref() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+        let cache = TempDir::new()?;
+        let live = build_hf_cache(
+            cache.path(),
+            "org/model",
+            &["config.json", "tokenizer.json"],
+        );
+        let repo = cache.path().join(STREAM_REPO);
+        let revision = live.file_name().unwrap().to_str().unwrap();
+        let (staging, snapshot) = stage(
+            cache.path(),
+            revision,
+            &[("config.json", b"new"), ("tokenizer.json", b"{}")],
+        );
+        symlink("model.safetensors", snapshot.join("model.safetensors"))?;
+        let old_config = fs::read(live.join("config.json"))?;
+        fs::create_dir(repo.join("snapshots/previous"))?;
+        fs::write(repo.join("refs/main"), b"previous")?;
+        let error = publish_hf_snapshot(
+            &staging,
+            cache.path(),
+            STREAM_REPO,
+            &snapshot,
+            None,
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.is::<std::io::Error>());
+        assert!(!error.is::<SnapshotInstallFailed>());
+        assert_eq!(fs::read(live.join("config.json"))?, old_config);
+        assert_eq!(fs::read(repo.join("refs/main"))?, b"previous");
+        assert!(!live.join("model.safetensors").is_symlink());
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_lock_failure_reuses_only_complete_snapshots() -> anyhow::Result<()> {
+        let cache = TempDir::new()?;
+        let path = build_hf_cache(cache.path(), "org/model", &["config.json", "spm.model"]);
+        let repo = cache.path().join(STREAM_REPO);
+        let probe = |kind: ErrorKind, ignore_weights| {
+            let error =
+                anyhow::Error::new(std::io::Error::from(kind)).context("opening the cache lock");
+            cached_snapshot_after_lock_error(&repo, ignore_weights, None, error)
+        };
+        assert_eq!(probe(ErrorKind::ReadOnlyFilesystem, true)?, path);
+        assert!(probe(ErrorKind::PermissionDenied, false).is_err());
+        fs::write(path.join("pytorch_model.bin"), b"weights")?;
+        assert_eq!(probe(ErrorKind::PermissionDenied, false)?, path);
+        assert!(probe(ErrorKind::InvalidData, false).is_err());
+        fs::write(repo.join("refs/main"), [0xff])?;
+        let error = probe(ErrorKind::PermissionDenied, true).unwrap_err();
+        assert_eq!(error.to_string(), "opening the cache lock");
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            ErrorKind::PermissionDenied
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_lock_failure_keeps_the_original_error_without_a_match() -> anyhow::Result<()> {
+        let cache = TempDir::new()?;
+        let path = build_hf_cache(cache.path(), "org/model", &["config.json"]);
+        let repo = cache.path().join(STREAM_REPO);
+        fs::remove_file(repo.join("refs/main"))?;
+        let matches = |path: &Path| path.join("artifact.json").is_file();
+        let probe = || {
+            let error = anyhow::Error::new(std::io::Error::from(ErrorKind::PermissionDenied))
+                .context("original writer lock error");
+            cached_snapshot_after_lock_error(&repo, true, Some(&matches), error)
+        };
+        let assert_original = |error: anyhow::Error| {
+            assert_eq!(error.to_string(), "original writer lock error");
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                ErrorKind::PermissionDenied
+            );
+        };
+        assert_original(probe().unwrap_err());
+        fs::write(path.join("artifact.json"), b"metadata")?;
+        assert_eq!(probe()?, path);
+        fs::rename(repo.join("snapshots"), repo.join("saved-snapshots"))?;
+        fs::write(repo.join("snapshots"), b"not a directory")?;
+        assert_original(probe().unwrap_err());
+        Ok(())
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn direct_hf_rejects_conflicting_revision_before_publication() {
+        let cache = TempDir::new().unwrap();
+        let live = build_hf_cache(
+            cache.path(),
+            "org/model",
+            &["config.json", "tokenizer.json"],
+        );
+        fs::write(live.join("model.safetensors"), SAFETENSORS_FIXTURE).unwrap();
+        let revision = live.file_name().unwrap().to_str().unwrap().to_owned();
+        let main = cache.path().join(STREAM_REPO).join("refs/main");
+        let old_ref = fs::read(&main).unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _info = server
+            .mock("GET", "/api/models/org/model/revision/main")
+            .with_body(
+                serde_json::json!({
+                    "id": "org/model",
+                    "sha": revision,
+                    "siblings": [{"rfilename": "model.safetensors"}]
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let _weights = server
+            .mock(
+                "GET",
+                format!("/org/model/resolve/{revision}/model.safetensors").as_str(),
+            )
+            .with_header("etag", "checkpoint")
+            .with_header("x-repo-commit", &revision)
+            .with_header(
+                "content-range",
+                format!(
+                    "bytes 0-{0}/{1}",
+                    SAFETENSORS_V_FIXTURE.len() - 1,
+                    SAFETENSORS_V_FIXTURE.len()
+                )
+                .as_str(),
+            )
+            .with_body(SAFETENSORS_V_FIXTURE)
+            .create_async()
+            .await;
+        let endpoint = server.url();
+        let result = temp_env::async_with_vars(
+            [
+                ("HF_ENDPOINT", Some(endpoint.as_str())),
+                ("HF_HUB_OFFLINE", Some("0")),
+            ],
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                mx_download_direct(
+                    "org/model",
+                    MxModelProvider::HuggingFace,
+                    cache.path().to_owned(),
+                    false,
+                    true,
+                    None,
+                    Some(revision),
+                ),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().is::<SnapshotSidecarConflict>());
+        assert_eq!(
+            fs::read(live.join("model.safetensors")).unwrap(),
+            SAFETENSORS_FIXTURE
+        );
+        assert_eq!(fs::read(main).unwrap(), old_ref);
+    }
+
+    #[tokio::test]
+    async fn hf_repo_lock_does_not_create_checkout() -> anyhow::Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let cache = TempDir::new()?;
+            let repo = cache.path().join(STREAM_REPO);
+            let lock = lock_hf_repo(cache.path(), STREAM_REPO).await?;
+            assert!(!repo.try_exists()?);
+            let contender = fs::File::options().write(true).open(
+                cache
+                    .path()
+                    .join(".locks")
+                    .join(format!("{STREAM_REPO}.dynamo-stream.lock")),
+            )?;
+            assert!(matches!(
+                contender.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            drop(lock);
+            contender.try_lock()?;
+            drop(contender);
+            fs::create_dir(&repo)?;
+            lock_hf_repo(cache.path(), STREAM_REPO).await?;
+            assert!(repo.is_dir());
+            Ok(())
+        })
+        .await?
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hf_repo_lock_rejects_non_directory_checkouts() -> anyhow::Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let cache = TempDir::new()?;
+            let repo = cache.path().join(STREAM_REPO);
+            fs::write(&repo, b"keep")?;
+            let error = lock_hf_repo(cache.path(), STREAM_REPO).await.unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind),
+                Some(ErrorKind::AlreadyExists)
+            );
+            assert_eq!(fs::read(&repo)?, b"keep");
+            fs::remove_file(&repo)?;
+            let target = TempDir::new()?;
+            fs::write(target.path().join("keep"), b"keep")?;
+            for path in [target.path().to_owned(), target.path().join("absent")] {
+                std::os::unix::fs::symlink(&path, &repo)?;
+                let error = lock_hf_repo(cache.path(), STREAM_REPO).await.unwrap_err();
+                assert_eq!(
+                    error
+                        .downcast_ref::<std::io::Error>()
+                        .map(std::io::Error::kind),
+                    Some(ErrorKind::AlreadyExists)
+                );
+                assert_eq!(fs::read_link(&repo)?, path);
+                fs::remove_file(&repo)?;
+            }
+            assert_eq!(fs::read(target.path().join("keep"))?, b"keep");
+            assert_eq!(fs::read_dir(target.path())?.count(), 1);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn hf_ref_pipes_do_not_block_publication() -> anyhow::Result<()> {
+        use std::{
+            process::Command,
+            time::{Duration, Instant},
+        };
+        const CHILD: &str = "DYNAMO_TEST_HF_REF_PIPE_CHILD";
+        if let Some(marker) = env::var_os(CHILD) {
+            let marker = PathBuf::from(marker);
+            let cache = tempfile::tempdir_in(marker.parent().expect("parent-owned marker"))?;
+            let repo = cache.path().join(STREAM_REPO);
+            fs::create_dir_all(repo.join("refs"))?;
+            let main = repo.join("refs/main");
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &main,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                0,
+            )?;
+            let (staging, snapshot) = stage(
+                cache.path(),
+                "aaa",
+                &[
+                    ("config.json", b"{}"),
+                    ("tokenizer.json", b"tokenizer"),
+                    ("model.safetensors", SAFETENSORS_FIXTURE),
+                ],
+            );
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let error = {
+                let _lock = runtime.block_on(lock_hf_repo(cache.path(), STREAM_REPO))?;
+                publish_hf_snapshot(
+                    &staging,
+                    cache.path(),
+                    STREAM_REPO,
+                    &snapshot,
+                    None,
+                    false,
+                    None,
+                )
+                .unwrap_err()
+            };
+            assert_eq!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind),
+                Some(ErrorKind::InvalidInput)
+            );
+            let contender = fs::File::options().write(true).open(
+                cache
+                    .path()
+                    .join(".locks")
+                    .join(format!("{STREAM_REPO}.dynamo-stream.lock")),
+            )?;
+            contender.try_lock()?;
+            drop(contender);
+            assert!(!repo.join("snapshots/aaa").exists());
+            assert!(cached_stream_snapshot(&repo, false).is_err());
+            fs::write(marker, b"complete")?;
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let marker = temp.path().join("complete");
+        let mut child = Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "hub::tests::hf_ref_pipes_do_not_block_publication",
+            ])
+            .env(CHILD, &marker)
+            .spawn()?;
+        let start = Instant::now();
+        let result = (|| {
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    anyhow::ensure!(status.success(), "HF ref FIFO child failed");
+                    anyhow::ensure!(marker.is_file(), "HF ref FIFO child did not execute");
+                    return Ok(());
+                }
+                if start.elapsed() > Duration::from_secs(3) {
+                    anyhow::bail!("HF ref FIFO read blocked");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn hf_repo_lock_rejects_fifos_without_blocking() -> anyhow::Result<()> {
+        use rustix::fs::{CWD, FileType, Mode, mknodat};
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        for (mode, reader) in [(0o600, false), (0o600, true), (0o400, false)] {
+            if mode == 0o400 && unsafe { libc::geteuid() } == 0 {
+                continue;
+            }
+            let cache = TempDir::new()?;
+            let locks = cache.path().join(".locks");
+            fs::create_dir(&locks)?;
+            let path = locks.join(format!("{STREAM_REPO}.dynamo-stream.lock"));
+            mknodat(CWD, &path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0)?;
+            let _reader = reader
+                .then(|| {
+                    fs::File::options()
+                        .read(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&path)
+                })
+                .transpose()?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+            let cache_path = cache.path().to_owned();
+            let mut task =
+                tokio::spawn(async move { lock_hf_repo(&cache_path, STREAM_REPO).await });
+            let result = tokio::time::timeout(std::time::Duration::from_secs(1), &mut task).await;
+            // Release a blocking open even on regression, before asserting or dropping the runtime.
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            let _peer = fs::File::options()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)?;
+            let result = match result {
+                Ok(result) => result?,
+                Err(error) => {
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::from_secs(3), &mut task).await?;
+                    panic!("FIFO lock open blocked (mode {mode:o}, reader {reader}): {error}");
+                }
+            };
+            assert!(result.is_err(), "FIFO was accepted as a lock");
+        }
+        Ok(())
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn direct_hf_download_holds_the_publication_lock() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let cache = TempDir::new().unwrap();
+        let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", hub.local_addr().unwrap());
+        let serve = async {
+            let (mut socket, _) = hub.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            let repo = cache.path().join(STREAM_REPO);
+            mx_cache::CacheConfig::from_path(cache.path())
+                .unwrap()
+                .clear_model("org/model", MxModelProvider::HuggingFace)
+                .unwrap();
+            fs::create_dir(&repo).unwrap();
+            let lock_path = cache
+                .path()
+                .join(".locks")
+                .join(format!("{STREAM_REPO}.dynamo-stream.lock"));
+            let lock = fs::File::options()
+                .read(true)
+                .write(true)
+                .open(lock_path)
+                .unwrap();
+            assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+            socket
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        };
+        let direct = mx_download_direct(
+            "org/model",
+            MxModelProvider::HuggingFace,
+            cache.path().to_owned(),
+            false,
+            true,
+            None,
+            None,
+        );
+        let env = [
+            ("HF_ENDPOINT", Some(endpoint.as_str())),
+            ("HF_HUB_OFFLINE", Some("0")),
+        ];
+        let (result, ()) = temp_env::async_with_vars(
+            env,
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(direct, serve)
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn published_sentencepiece_snapshot_is_reusable() -> anyhow::Result<()> {
+        for (config, tokenizer, ignore_weights) in [
+            ("config.json", "spm.model", true),
+            ("config.json", "spm.model", false),
+            ("params.json", "tokenizer.model.v3", false),
+        ] {
+            let cache = TempDir::new()?;
+            if ignore_weights {
+                let previous = build_hf_cache(cache.path(), "org/model", &[]);
+                fs::write(previous.join("model.gguf"), gguf_fixture(None, None))?;
+            }
+            let (staging, snapshot) = stage(
+                cache.path(),
+                "aaa",
+                &[(config, b"{}"), (tokenizer, b"tokenizer")],
+            );
+            if !ignore_weights {
+                fs::write(snapshot.join("pytorch_model.bin"), b"weights")?;
+            }
+            let published = publish_hf_snapshot(
+                &staging,
+                cache.path(),
+                STREAM_REPO,
+                &snapshot,
+                None,
+                ignore_weights,
+                None,
+            )?;
+            assert_eq!(
+                cached_stream_snapshot(&cache.path().join(STREAM_REPO), ignore_weights)?,
+                Some(published)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_stream_is_not_published() -> anyhow::Result<()> {
+        let cache = TempDir::new()?;
+        let (staging, snapshot) = stage(
+            cache.path(),
+            "aaa",
+            &[("config.json", b"{}"), ("tokenizer_config.json", b"{}")],
+        );
+        let publish = |ignore_weights| {
+            publish_hf_snapshot(
+                &staging,
+                cache.path(),
+                STREAM_REPO,
+                &snapshot,
+                None,
+                ignore_weights,
+                None,
+            )
+        };
+        assert!(!publish(false).unwrap_err().is::<SnapshotInstallFailed>());
+        assert!(publish(true).unwrap_err().is::<SnapshotInstallFailed>());
+        fs::write(snapshot.join("pytorch_model.bin"), b"weights")?;
+        assert!(publish(false).unwrap_err().is::<SnapshotInstallFailed>());
+        assert!(!cache.path().join(STREAM_REPO).join("refs/main").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn numbered_mistral_weights_publish_only_when_complete() -> anyhow::Result<()> {
+        let cache = TempDir::new()?;
+        let root = cache.path();
+        let (staging, snapshot) = stage(
+            root,
+            "aaa",
+            &[
+                ("params.json", b"{}"),
+                ("tekken.json", b"{}"),
+                (
+                    "consolidated-00001-of-00002.safetensors",
+                    SAFETENSORS_FIXTURE,
+                ),
+                (
+                    "consolidated-00002-of-00003.safetensors",
+                    b"different total",
+                ),
+            ],
+        );
+        let standalone = snapshot.join("consolidated.safetensors");
+        fs::write(&standalone, b"x")?;
+        assert!(!stream_weights_present(&snapshot, false)?);
+        fs::write(&standalone, SAFETENSORS_FIXTURE)?;
+        assert!(stream_weights_present(&snapshot, false)?);
+        fs::remove_file(standalone)?;
+        let publish =
+            || publish_hf_snapshot(&staging, root, STREAM_REPO, &snapshot, None, false, None);
+        assert!(publish().is_err());
+        assert!(!root.join(STREAM_REPO).join("refs/main").exists());
+        let second = snapshot.join("consolidated-00002-of-00002.safetensors");
+        fs::write(&second, b"")?;
+        assert!(!stream_weights_present(&snapshot, false)?);
+        fs::write(
+            &second,
+            &SAFETENSORS_V_FIXTURE[..SAFETENSORS_V_FIXTURE.len() - 1],
+        )?;
+        assert!(!stream_weights_present(&snapshot, false)?);
+        fs::write(second, SAFETENSORS_V_FIXTURE)?;
+
+        let index = snapshot.join("model.safetensors.index.json");
+        fs::write(&index, r#"{"weight_map":{"w":"named.safetensors"}}"#)?;
+        assert!(!stream_weights_present(&snapshot, false)?);
+        let consolidated_index = snapshot.join("consolidated.safetensors.index.json");
+        fs::rename(index, &consolidated_index)?;
+        fs::write(snapshot.join("named.safetensors"), SAFETENSORS_FIXTURE)?;
+        assert!(stream_weights_present(&snapshot, false)?);
+        fs::remove_file(consolidated_index)?;
+
+        let live = publish()?;
+        assert_eq!(
+            cached_stream_snapshot(&root.join(STREAM_REPO), false)?,
+            Some(live)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_metadata_requires_absent_or_readable_hf_config() -> anyhow::Result<()> {
+        let cache = TempDir::new()?;
+        let (staging, snapshot) = stage(
+            cache.path(),
+            "aaa",
+            &[
+                ("params.json", b"{}"),
+                ("tekken.json", b"{}"),
+                ("consolidated.safetensors", SAFETENSORS_FIXTURE),
+            ],
+        );
+        let dir = snapshot.as_path();
+        assert!(stream_metadata_present(dir)?);
+        let config = dir.join("config.json");
+        fs::create_dir(&config)?;
+        assert!(!stream_metadata_present(dir)?);
+        assert!(
+            publish_hf_snapshot(
+                &staging,
+                cache.path(),
+                STREAM_REPO,
+                dir,
+                Some("aaa"),
+                false,
+                None
+            )
+            .is_err()
+        );
+        assert!(!cache.path().join(STREAM_REPO).join("refs/main").exists());
+        fs::remove_dir(&config)?;
+        fs::write(&config, [])?;
+        assert!(stream_metadata_present(dir).is_err());
+        fs::write(&config, b"{}")?;
+        assert!(stream_metadata_present(dir)?);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_hf_tokenizer_requires_supported_native_metadata() -> anyhow::Result<()> {
+        let cache = TempDir::new()?;
+        let dir = cache.path();
+        fs::write(dir.join("config.json"), b"{}")?;
+        fs::write(dir.join("params.json"), b"{}")?;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../frontend/llm/tests/data/sample-models/mock-mistral-tekken/tekken.json");
+        let mut tekken: serde_json::Value = serde_json::from_slice(&fs::read(fixture)?)?;
+        for name in ["tokenizer.json", "tiktoken.model", "vocab.tiktoken"] {
+            let tokenizer = dir.join(name);
+            fs::write(&tokenizer, [])?;
+            for version in ["v13", "v15", "v12"] {
+                tekken["config"]["version"] = version.into();
+                fs::write(dir.join("tekken.json"), serde_json::to_vec(&tekken)?)?;
+                if version == "v12" {
+                    assert!(stream_metadata_present(dir).is_err());
+                } else {
+                    assert!(stream_metadata_present(dir)?);
+                    assert!(stream_model_ready(dir, true)?);
+                    fs::write(dir.join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+                    assert!(stream_model_ready(dir, false)?);
+                    assert!(hf_safetensors_ready(dir)?);
+                    fs::write(dir.join("model.safetensors"), [])?;
+                    fs::write(dir.join("model.gguf"), gguf_fixture(None, None))?;
+                    assert!(stream_model_ready(dir, false)?);
+                    assert!(hf_safetensors_ready(dir)?);
+                    // A healthy HF tokenizer keeps the canonical checkpoint's precedence.
+                    fs::write(&tokenizer, b"{}")?;
+                    assert!(!stream_model_ready(dir, false)?);
+                    assert!(!hf_safetensors_ready(dir)?);
+                    fs::write(&tokenizer, [])?;
+                    // Native-only metadata also keeps its previous checkpoint precedence.
+                    fs::remove_file(dir.join("config.json"))?;
+                    assert!(!stream_model_ready(dir, false)?);
+                    assert!(!hf_safetensors_ready(dir)?);
+                    fs::write(dir.join("config.json"), b"{}")?;
+                    fs::remove_file(dir.join("model.gguf"))?;
+                    assert!(!stream_model_ready(dir, false)?);
+                    fs::remove_file(dir.join("model.safetensors"))?;
+                }
+            }
+            fs::remove_file(tokenizer)?;
+        }
+        fs::write(dir.join("tokenizer.json"), [])?;
+        fs::write(dir.join("tekken.json"), b"not json")?;
+        assert!(stream_metadata_present(dir).is_err());
+        #[cfg(unix)]
+        {
+            let path = dir.join("tekken.json");
+            fs::remove_file(&path)?;
+            let _socket = std::os::unix::net::UnixListener::bind(&path)?;
+            assert!(stream_metadata_present(dir).is_err());
+        }
+        fs::remove_file(dir.join("tokenizer.json"))?;
+        fs::write(dir.join("tiktoken.model"), [])?;
+        assert!(stream_metadata_present(dir).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_metadata_does_not_make_a_stream_ready() -> anyhow::Result<()> {
+        for (config, tokenizer) in [
+            ("config.json", "tokenizer.json"),
+            ("config.json", "example.tiktoken"),
+            ("params.json", "tokenizer.model.v3"),
+        ] {
+            let cache = TempDir::new()?;
+            let dir = cache.path();
+            fs::write(dir.join(config), [])?;
+            fs::write(dir.join(tokenizer), b"tokenizer")?;
+            let error = stream_metadata_present(dir).unwrap_err();
+            assert_eq!(
+                error.downcast::<std::io::Error>()?.kind(),
+                ErrorKind::InvalidData
+            );
+            fs::write(dir.join(config), b"{}")?;
+            assert!(stream_metadata_present(dir)?);
+            fs::write(dir.join(tokenizer), [])?;
+            let error = stream_metadata_present(dir).unwrap_err();
+            assert_eq!(
+                error.downcast::<std::io::Error>()?.kind(),
+                ErrorKind::InvalidData
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn auxiliary_export_does_not_satisfy_full_request() -> anyhow::Result<()> {
+        let cache = TempDir::new()?;
+        let snapshot = cache.path();
+        fs::write(snapshot.join("config.json"), "{}")?;
+        fs::write(snapshot.join("tokenizer.json"), "{}")?;
+        // GPT-2 metadata can contain a TFLite export; training args are not weights either.
+        fs::write(snapshot.join("64.tflite"), b"auxiliary export")?;
+        for aux in [
+            "training_args.bin",
+            "optimizer.bin",
+            "optimizer-00001-of-00001.bin",
+            "adapter_model.safetensors",
+            "adapter_model-00001-of-00001.safetensors",
+        ] {
+            fs::write(snapshot.join(aux), b"auxiliary state")?;
+        }
+        assert!(stream_model_ready(snapshot, true)?);
+        assert!(!stream_model_ready(snapshot, false)?);
+        Ok(())
+    }
+
+    fn gguf_fixture(split_count: Option<u16>, artifact_type: Option<&str>) -> Vec<u8> {
+        // GGUF v3 with one 32-element Q4_0 block (a scale and 16 packed bytes).
+        let mut gguf = b"GGUF".to_vec();
+        gguf.extend(3_u32.to_le_bytes());
+        gguf.extend(1_u64.to_le_bytes()); // tensor count
+        let entries = u64::from(split_count.is_some()) + u64::from(artifact_type.is_some());
+        gguf.extend(entries.to_le_bytes());
+        if let Some(kind) = artifact_type {
+            gguf.extend(12_u64.to_le_bytes());
+            gguf.extend(b"general.type");
+            gguf.extend(8_u32.to_le_bytes()); // STRING
+            gguf.extend((kind.len() as u64).to_le_bytes());
+            gguf.extend(kind.as_bytes());
+        }
+        if let Some(count) = split_count {
+            gguf.extend(11_u64.to_le_bytes());
+            gguf.extend(b"split.count");
+            gguf.extend(2_u32.to_le_bytes()); // UINT16
+            gguf.extend(count.to_le_bytes());
+        }
+        gguf.extend(1_u64.to_le_bytes());
+        gguf.push(b'w');
+        gguf.extend(1_u32.to_le_bytes());
+        gguf.extend(32_u64.to_le_bytes());
+        gguf.extend(2_u32.to_le_bytes()); // Q4_0
+        gguf.extend(0_u64.to_le_bytes());
+        gguf.resize(gguf.len().next_multiple_of(32), 0); // tensor data is 32-byte aligned
+        gguf.extend([0; 18]);
+        gguf
+    }
+
+    #[tokio::test]
+    async fn shared_offline_gguf_adapter_does_not_hide_complete_revision() -> anyhow::Result<()> {
+        let root = TempDir::new()?;
+        let full = root.path().join("snapshots/aaa");
+        let selected = root.path().join("snapshots/bbb");
+        fs::create_dir_all(&full)?;
+        fs::create_dir_all(&selected)?;
+        fs::write(full.join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+        fs::write(selected.join("config.json"), b"{}")?;
+        fs::write(selected.join("tokenizer.json"), b"{}")?;
+        let gguf = selected.join("tiny.gguf");
+        for (kind, expected) in [
+            (Some("adapter"), Some(false)),
+            (Some("future"), None),
+            (Some("imatrix"), Some(false)),
+            (Some("model"), Some(true)),
+            (None, Some(true)),
+        ] {
+            fs::write(&gguf, gguf_fixture(None, kind))?;
+            assert_eq!(shared_offline_weights_ready(&selected)?, expected);
+            assert!(stream_model_ready(&selected, true)?);
+            let recovered =
+                recover_published_snapshot(selected.clone(), None, false, None, true, None).await?;
+            assert_eq!(
+                &recovered,
+                if expected == Some(false) {
+                    &full
+                } else {
+                    &selected
+                }
+            );
+        }
+        fs::write(&gguf, b"GGUF")?;
+        assert_eq!(shared_offline_weights_ready(&selected)?, None);
+        fs::write(&gguf, gguf_fixture(None, Some("imatrix")))?;
+        let legacy = selected.join("legacy.safetensors");
+        fs::write(&legacy, SAFETENSORS_FIXTURE)?;
+        assert_eq!(shared_offline_weights_ready(&selected)?, None);
+        fs::remove_file(legacy)?;
+        fs::write(selected.join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+        assert_eq!(shared_offline_weights_ready(&selected)?, Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn one_part_gguf_uses_standalone_metadata() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        for name in ["tiny.gguf", "tiny-00001-of-00001.gguf"] {
+            let path = dir.path().join(name);
+            for count in [None, Some(0), Some(1), Some(2)] {
+                let bytes = gguf_fixture(count, None);
+                fs::write(&path, &bytes)?;
+                assert_eq!(gguf_weights_complete(dir.path(), name)?, count != Some(2));
+                fs::write(&path, &bytes[..bytes.len() - 1])?;
+                assert!(!gguf_weights_complete(dir.path(), name)?);
+            }
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_gguf_requires_matching_complete_parts() -> anyhow::Result<()> {
+        use gguf_rs_lib::prelude::{
+            GGUFBuilder,
+            MetadataValue::{I32, U16},
+        };
+
+        let cache = TempDir::new()?;
+        let dir = cache.path();
+        let part = |index, tensors, tensor: &str| -> anyhow::Result<Vec<u8>> {
+            let (bytes, _) = GGUFBuilder::new()
+                .add_metadata("split.no", U16(index))
+                .add_metadata("split.count", U16(2))
+                .add_metadata("split.tensors.count", I32(tensors))
+                .add_f32_tensor(tensor, vec![1], vec![1.0])?
+                .build_to_bytes()?;
+            Ok(bytes)
+        };
+        fs::write(dir.join("tiny-00001-of-00002.gguf"), part(0, 2, "a")?)?;
+        assert!(!stream_model_ready(dir, false)?);
+        let second = dir.join("tiny-00002-of-00002.gguf");
+        for invalid in [part(0, 2, "b")?, part(1, 3, "b")?, part(1, 2, "a")?] {
+            fs::write(&second, invalid)?;
+            assert!(!stream_model_ready(dir, false)?);
+        }
+        let mut valid = part(1, 2, "b")?;
+        fs::write(&second, &valid)?;
+        assert!(stream_model_ready(dir, false)?);
+        valid.truncate(valid.len() - 32);
+        fs::write(second, valid)?;
+        assert!(!stream_model_ready(dir, false)?);
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_gguf_is_ready_without_sidecar_metadata() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let snapshot = build_hf_cache(dir.path(), "org/model", &[]);
+        let repo = dir.path().join(STREAM_REPO);
+        let path = snapshot.join("model.gguf");
+        for (count, kind, expected) in [
+            (None, None, true),
+            (Some(1), Some("model"), true),
+            (Some(2), Some("model"), false),
+            (None, Some("adapter"), false),
+            (Some(0), None, true),
+            (None, Some("imatrix"), false),
+        ] {
+            fs::write(&path, gguf_fixture(count, kind))?;
+            assert_eq!(
+                cached_stream_snapshot(&repo, false)?.as_deref(),
+                expected.then_some(snapshot.as_path()),
+                "{count:?}, {kind:?}"
+            );
+            assert!(cached_stream_snapshot(&repo, true)?.is_none());
+        }
+        fs::remove_file(&path)?;
+        #[cfg(unix)]
+        {
+            let checkpoint = snapshot.join("model.safetensors");
+            std::os::unix::fs::symlink("model.safetensors", &checkpoint)?;
+            assert!(hf_safetensors_ready(&snapshot).is_err());
+            fs::write(&path, gguf_fixture(None, None))?;
+            assert!(hf_safetensors_ready(&snapshot)?);
+            fs::remove_file(&path)?;
+            fs::remove_file(checkpoint)?;
+        }
+        fs::write(snapshot.join("model.safetensors"), b"weights")?;
+        assert!(cached_stream_snapshot(&repo, false)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn stream_index_requires_shards_in_the_index_format() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let dir = dir.path();
+        fs::create_dir(dir.join("weights"))?;
+        fs::write(dir.join("config.json"), b"{}")?;
+        fs::write(dir.join("weights/part.bin"), b"fixture")?;
+        fs::write(dir.join("blob"), SAFETENSORS_FIXTURE)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../blob", dir.join("weights/part.safetensors"))?;
+        #[cfg(not(unix))]
+        fs::copy(dir.join("blob"), dir.join("weights/part.safetensors"))?;
+        for (index, same_format, other_format) in [
+            (
+                "model.safetensors.index.json",
+                "weights/part.safetensors",
+                "weights/part.bin",
+            ),
+            (
+                "pytorch_model.bin.index.json",
+                "weights/part.bin",
+                "weights/part.safetensors",
+            ),
+        ] {
+            for (name, expected) in [
+                (same_format, true),
+                (&format!("./{same_format}"), true),
+                (&format!("weights/../{same_format}"), false),
+                (dir.join(same_format).to_str().unwrap(), false),
+                (other_format, false),
+                ("config.json", false),
+            ] {
+                fs::write(
+                    dir.join(index),
+                    serde_json::json!({"weight_map":{"w":name}}).to_string(),
+                )?;
+                assert_eq!(
+                    stream_index_complete(dir, index)?,
+                    expected,
+                    "{index}: {name}"
+                );
+            }
+        }
+
+        for extension in ["pt", "pth"] {
+            let shard = format!("weights/part.{extension}");
+            fs::write(dir.join(&shard), b"fixture")?;
+            let index = "pytorch_model.bin.index.json";
+            fs::write(
+                dir.join(index),
+                serde_json::json!({"weight_map":{"w":shard}}).to_string(),
+            )?;
+            assert!(stream_index_complete(dir, index)?);
+            fs::write(dir.join(&shard), [])?;
+            assert!(!stream_index_complete(dir, index)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_gguf_weights_accept_quantized_names() -> anyhow::Result<()> {
+        let cache = TempDir::new()?;
+        let snapshot = cache.path();
+        fs::write(snapshot.join("config.json"), "{}")?;
+        fs::write(snapshot.join("tokenizer.json"), "{}")?;
+        let mut gguf = gguf_fixture(None, None);
+        fs::write(
+            snapshot.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"w":"missing-shard.safetensors"}}"#,
+        )?;
+        for (name, expected) in [
+            ("model.gguf", true),
+            ("tiny-Q4_K_M.gguf", true),
+            ("Tree-of-Thought-Q4.gguf", true),
+            ("tiny-00001-of-00001.gguf", true),
+            ("tiny-00001-of-00002.gguf", false),
+            ("mmproj-tiny-F16.gguf", false),
+        ] {
+            let path = snapshot.join(name);
+            fs::write(&path, &gguf)?;
+            assert_eq!(stream_model_ready(snapshot, false)?, expected, "{name}");
+            fs::remove_file(path)?;
+        }
+        let path = snapshot.join("tokenizer.gguf");
+        gguf[4..8].copy_from_slice(&2_u32.to_le_bytes());
+        fs::write(&path, &gguf)?;
+        assert!(stream_model_ready(snapshot, false)?); // little-endian GGUF v2
+        for length in [25, 64, gguf.len() - 1] {
+            fs::write(&path, &gguf[..length])?;
+            assert!(
+                !stream_model_ready(snapshot, false)?,
+                "truncated at {length}"
+            );
+        }
+        gguf.truncate(24);
+        fs::write(&path, &gguf)?;
+        assert!(!stream_model_ready(snapshot, false)?); // only a header was written
+        gguf[8..16].fill(0);
+        gguf.resize(32, 0); // padded empty GGUF with no tensors
+        fs::write(path, gguf)?;
+        assert!(!stream_model_ready(snapshot, false)?);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_incomplete_onnx_keeps_independent_sidecar_exports() -> anyhow::Result<()> {
+        use prost::encoding::{WireType, encode_key, encode_varint};
+
+        let message = |number, bytes: &[u8], parent: &mut Vec<u8>| {
+            encode_key(number, WireType::LengthDelimited, parent);
+            encode_varint(bytes.len() as u64, parent);
+            parent.extend_from_slice(bytes);
+        };
+        let dir = TempDir::new()?;
+        let mut tensor = b"\x08\x01\x10\x01\x70\x01".to_vec();
+        message(13, b"\x0a\x08location\x12\x08data.bin", &mut tensor);
+        message(13, b"\x0a\x06length\x12\x049999", &mut tensor);
+        let mut graph = Vec::new();
+        message(5, &tensor, &mut graph);
+        let mut model = vec![0x08, 8];
+        message(7, &graph, &mut model);
+        fs::write(dir.path().join("alternative.onnx"), model)?;
+        let invalid = dir.path().join("model.onnx");
+        // Attribute length overruns its NodeProto before any external refs can be read.
+        fs::write(&invalid, [0x08, 8, 0x3a, 4, 0x0a, 2, 0x2a, 1])?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+        fs::write(dir.path().join("data.bin"), gguf_fixture(None, None))?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, None);
+        fs::write(&invalid, [])?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, None);
+        fs::remove_file(dir.path().join("data.bin"))?;
+        assert_eq!(shared_offline_weights_ready(dir.path())?, Some(false));
+
+        let mut tensor = b"\x08\x7f\x10\x01\x70\x01".to_vec();
+        message(3, &[16, 1], &mut tensor);
+        message(13, b"\x0a\x08location\x12\x08data.bin", &mut tensor);
+        let mut graph = Vec::new();
+        message(5, &tensor, &mut graph);
+        let mut model = vec![0x08, 8];
+        message(7, &graph, &mut model);
+        fs::write(&invalid, model)?;
+        fs::remove_file(dir.path().join("alternative.onnx"))?;
+        fs::write(dir.path().join("data.bin"), gguf_fixture(None, None))?;
+        assert_ne!(shared_offline_weights_ready(dir.path())?, Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn onnx_model_bin_sidecar_requires_the_declared_tensor_range() -> anyhow::Result<()> {
+        use prost::encoding::{WireType, encode_key, encode_varint};
+
+        let message = |number, bytes: &[u8], parent: &mut Vec<u8>| {
+            encode_key(number, WireType::LengthDelimited, parent);
+            encode_varint(bytes.len() as u64, parent);
+            parent.extend_from_slice(bytes);
+        };
+        // Model with one FLOAT initializer of shape [1] stored in model.bin.
+        let mut tensor = b"\x08\x01\x10\x01\x42\x01w\x70\x01".to_vec();
+        message(13, b"\x0a\x08location\x12\x09model.bin", &mut tensor);
+        let mut graph = b"\x12\x01g".to_vec();
+        message(5, &tensor, &mut graph);
+        message(
+            12,
+            b"\x0a\x01w\x12\x0a\x0a\x08\x08\x01\x12\x04\x0a\x02\x08\x01",
+            &mut graph,
+        );
+        let mut model = vec![0x08, 8]; // IR version
+        message(7, &graph, &mut model);
+        message(8, b"\x10\x0d", &mut model);
+
+        let cache = TempDir::new()?;
+        let snapshot = cache.path();
+        let onnx = snapshot.join("model.onnx");
+        let sidecar = snapshot.join("model.bin");
+        fs::write(snapshot.join("config.json"), "{}")?;
+        fs::write(snapshot.join("tokenizer.json"), "{}")?;
+        fs::write(&onnx, model)?;
+        fs::write(&sidecar, [0])?;
+        assert!(!stream_model_ready(snapshot, false)?);
+        assert!(stream_model_ready(snapshot, true)?);
+
+        let alternative = snapshot.join("model.safetensors");
+        fs::write(&alternative, SAFETENSORS_FIXTURE)?;
+        assert!(stream_model_ready(snapshot, false)?);
+        fs::remove_file(alternative)?;
+
+        fs::write(&sidecar, 1_f32.to_le_bytes())?;
+        assert!(stream_model_ready(snapshot, false)?);
+        let quantized = snapshot.join("model_quantized.onnx");
+        fs::rename(onnx, &quantized)?;
+        assert!(stream_model_ready(snapshot, false)?);
+        fs::write(&sidecar, [0])?;
+        assert!(!stream_model_ready(snapshot, false)?);
+        let nested = snapshot.join("onnx");
+        fs::create_dir(&nested)?;
+        let nested_sidecar = nested.join("model.bin");
+        fs::rename(&sidecar, &nested_sidecar)?;
+        fs::rename(quantized, nested.join("model_quantized.onnx"))?;
+        assert!(!stream_model_ready(snapshot, false)?);
+        fs::write(nested_sidecar, 1_f32.to_le_bytes())?;
+        assert!(stream_model_ready(snapshot, false)?);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_bin_rejects_empty_weights_and_keeps_alternatives() -> anyhow::Result<()> {
+        let cache = TempDir::new()?;
+        let model = "org/model";
+        let snapshot = build_hf_cache(cache.path(), model, &["config.json", "tokenizer.json"]);
+        let bin = snapshot.join("pytorch_model.bin");
+        fs::write(&bin, [])?;
+        assert_eq!(
+            get_cached_model_path_in(model, false, cache.path().to_owned()),
+            None
+        );
+        assert_eq!(
+            get_cached_model_path_in(model, true, cache.path().to_owned()),
+            Some(snapshot.clone())
+        );
+        fs::write(&bin, b"weights")?;
+        assert_eq!(
+            get_cached_model_path_in(model, false, cache.path().to_owned()),
+            Some(snapshot.clone())
+        );
+        fs::write(bin, [])?;
+        fs::write(snapshot.join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+        assert_eq!(
+            get_cached_model_path_in(model, false, cache.path().to_owned()),
+            Some(snapshot)
+        );
+        Ok(())
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn shared_full_fetch_recovers_weightless_provider_result() -> anyhow::Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let cache = TempDir::new()?;
+                let complete = cache.path().join(STREAM_REPO).join("snapshots/aaa");
+                fs::create_dir_all(&complete)?;
+                fs::write(complete.join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+                let metadata = build_hf_cache(
+                    cache.path(),
+                    "org/model",
+                    &["config.json", "tokenizer.json"],
+                );
+                let revision = metadata.file_name().unwrap().to_str().unwrap();
+                fs::remove_file(cache.path().join(STREAM_REPO).join("refs/main"))?;
+                let mut hub = mockito::Server::new_async().await;
+                let _info = hub.mock("GET", "/api/models/org/model/revision/main")
+            .with_body(serde_json::json!({
+                "id": "org/model", "sha": revision,
+                "siblings": [{"rfilename": "config.json"}, {"rfilename": "tokenizer.json"}]
+            }).to_string()).create_async().await;
+                let mut downloads = Vec::new();
+                for name in ["config.json", "tokenizer.json"] {
+                    downloads.push(
+                        hub.mock(
+                            "GET",
+                            format!("/org/model/resolve/{revision}/{name}").as_str(),
+                        )
+                        .with_header("etag", name)
+                        .with_header("x-repo-commit", revision)
+                        .with_header("content-range", "bytes 0-1/2")
+                        .with_body("{}")
+                        .create_async()
+                        .await,
+                    );
+                }
+                let mx = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let mx_endpoint = format!("http://{}", mx.local_addr()?);
+                let hub_endpoint = hub.url();
+                let cache_path = cache.path().to_str().unwrap();
+                let serve = async move {
+                    let (socket, _) = mx.accept().await?;
+                    drop(socket);
+                    Ok::<_, std::io::Error>(())
+                };
+                temp_env::async_with_vars(
+                    [
+                        ("HF_HUB_CACHE", Some(cache_path)),
+                        ("HF_ENDPOINT", Some(hub_endpoint.as_str())),
+                        ("HF_HUB_OFFLINE", Some("0")),
+                        ("MODEL_EXPRESS_URL", Some(mx_endpoint.as_str())),
+                        ("MODEL_EXPRESS_NO_SHARED_STORAGE", Some("0")),
+                    ],
+                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        let (result, served) = tokio::join!(from_hf("org/model", false), serve);
+                        served?;
+                        assert_eq!(result?, complete);
+                        assert_eq!(
+                            fs::read(complete.join("model.safetensors"))?,
+                            SAFETENSORS_FIXTURE
+                        );
+                        fs::write(
+                            metadata.join("model.safetensors"),
+                            &SAFETENSORS_FIXTURE[..SAFETENSORS_FIXTURE.len() - 1],
+                        )?;
+                        assert_eq!(from_hf("org/model", false).await?, complete);
+                        fs::remove_file(complete.join("model.safetensors"))?;
+                        let error = from_hf("org/model", false).await.unwrap_err().to_string();
+                        assert!(
+                            error.contains("checkpoint") && error.contains("incomplete"),
+                            "{error}"
+                        );
+                        Ok::<_, anyhow::Error>(())
+                    }),
+                )
+                .await??;
+                Ok(())
+            })
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn shared_full_fetch_recovers_successful_model_express_result() -> anyhow::Result<()> {
+        use modelexpress_common::grpc::model::{
+            self,
+            model_service_server::{ModelService, ModelServiceServer},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct ReportedModel {
+            revision: String,
+            requests: AtomicUsize,
+        }
+        #[tonic::async_trait]
+        impl ModelService for ReportedModel {
+            type EnsureModelDownloadedStream = futures::stream::Once<
+                std::future::Ready<Result<model::ModelStatusUpdate, tonic::Status>>,
+            >;
+            type StreamModelFilesStream =
+                futures::stream::Empty<Result<model::FileChunk, tonic::Status>>;
+            async fn ensure_model_downloaded(
+                &self,
+                request: tonic::Request<model::ModelDownloadRequest>,
+            ) -> Result<tonic::Response<Self::EnsureModelDownloadedStream>, tonic::Status>
+            {
+                self.requests.fetch_add(1, Ordering::Relaxed);
+                let request = request.into_inner();
+                let update = model::ModelStatusUpdate {
+                    model_name: request.model_name,
+                    provider: request.provider,
+                    status: model::ModelStatus::Downloaded as i32,
+                    resolved_revision: Some(self.revision.clone()),
+                    message: None,
+                };
+                Ok(tonic::Response::new(futures::stream::once(
+                    std::future::ready(Ok(update)),
+                )))
+            }
+            async fn stream_model_files(
+                &self,
+                _: tonic::Request<model::ModelFilesRequest>,
+            ) -> Result<tonic::Response<Self::StreamModelFilesStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("shared-storage test"))
+            }
+            async fn list_model_files(
+                &self,
+                _: tonic::Request<model::ModelFilesRequest>,
+            ) -> Result<tonic::Response<model::ModelFileList>, tonic::Status> {
+                Err(tonic::Status::unimplemented("shared-storage test"))
+            }
+            async fn delete_model(
+                &self,
+                _: tonic::Request<model::DeleteModelRequest>,
+            ) -> Result<tonic::Response<model::DeleteModelResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("shared-storage test"))
+            }
+        }
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let home = TempDir::new()?;
+                let cache = home.path().join(".model-express/cache");
+                let metadata =
+                    build_hf_cache(&cache, "org/model", &["config.json", "tokenizer.json"]);
+                let repo = cache.join(STREAM_REPO);
+                let complete = repo.join("snapshots/aaa");
+                fs::create_dir(&complete)?;
+                fs::write(complete.join("model.safetensors"), SAFETENSORS_FIXTURE)?;
+                fs::remove_file(repo.join("refs/main"))?;
+                let revision = metadata.file_name().unwrap().to_str().unwrap();
+                let mut hub = mockito::Server::new_async().await;
+                let info = hub.mock("GET", "/api/models/org/model/revision/main")
+                    .with_body(serde_json::json!({
+                        "id": "org/model", "sha": revision,
+                        "siblings": [{"rfilename": "config.json"}, {"rfilename": "tokenizer.json"}]
+                    }).to_string()).expect(1).create_async().await;
+                let service = Arc::new(ReportedModel {
+                    revision: revision.to_owned(),
+                    requests: AtomicUsize::new(0),
+                });
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let mx_endpoint = format!("http://{}", listener.local_addr()?);
+                let hub_endpoint = hub.url();
+                let incoming = futures::stream::try_unfold(listener, |listener| async {
+                    let (socket, _) = listener.accept().await?;
+                    Ok::<_, std::io::Error>(Some((socket, listener)))
+                });
+                let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
+                let server = tonic::transport::Server::builder()
+                    .add_service(ModelServiceServer::from_arc(service.clone()))
+                    .serve_with_incoming_shutdown(incoming, async {
+                        let _ = stopped.await;
+                    });
+                let result = temp_env::async_with_vars(
+                    [
+                        ("HOME", Some(home.path().to_str().unwrap())),
+                        ("HF_HUB_CACHE", Some(cache.to_str().unwrap())),
+                        ("HF_ENDPOINT", Some(hub_endpoint.as_str())),
+                        ("HF_HUB_OFFLINE", Some("0")),
+                        ("MODEL_EXPRESS_URL", Some(mx_endpoint.as_str())),
+                        ("MODEL_EXPRESS_NO_SHARED_STORAGE", Some("0")),
+                    ],
+                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        let fetch = async {
+                            let result = from_hf("org/model", false).await;
+                            let _ = shutdown.send(());
+                            result
+                        };
+                        tokio::join!(fetch, server)
+                    }),
+                )
+                .await?;
+                let (fetched, served) = result;
+                served?;
+                assert_eq!(fetched?, complete);
+                assert_eq!(service.requests.load(Ordering::Relaxed), 1);
+                info.assert_async().await;
+                assert_eq!(
+                    fs::read(complete.join("model.safetensors"))?,
+                    SAFETENSORS_FIXTURE
+                );
+                assert_eq!(fs::read(metadata.join("config.json"))?, b"{}");
+                assert_eq!(fs::read(metadata.join("tokenizer.json"))?, b"{}");
+                assert!(!repo.join("refs/main").exists());
+                assert!(
+                    !cache.join(".locks").exists(),
+                    "unexpected direct-download fallback"
+                );
+                Ok(())
+            })
     }
 
     #[test]
@@ -400,7 +6587,7 @@ mod tests {
         let snapshot = build_hf_cache(temp.path(), model, &["config.json", "tokenizer.json"]);
         fs::write(
             snapshot.join("model.safetensors.index.json"),
-            r#"{"weight_map": {"a.weight": "model-00001-of-00002.safetensors", "b.weight": "model-00002-of-00002.safetensors"}}"#,
+            r#"{"weight_map": {"w": "model-00001-of-00002.safetensors", "v": "model-00002-of-00002.safetensors"}}"#,
         )
         .unwrap();
 
@@ -410,8 +6597,16 @@ mod tests {
             "sharded cache without shard files must NOT satisfy ignore_weights=false"
         );
 
-        fs::write(snapshot.join("model-00001-of-00002.safetensors"), "").unwrap();
-        fs::write(snapshot.join("model-00002-of-00002.safetensors"), "").unwrap();
+        fs::write(
+            snapshot.join("model-00001-of-00002.safetensors"),
+            SAFETENSORS_FIXTURE,
+        )
+        .unwrap();
+        fs::write(
+            snapshot.join("model-00002-of-00002.safetensors"),
+            SAFETENSORS_V_FIXTURE,
+        )
+        .unwrap();
         let complete = get_cached_model_path_in(model, false, temp.path().to_path_buf());
         assert_eq!(complete.as_deref(), Some(snapshot.as_path()));
     }
@@ -443,6 +6638,62 @@ mod tests {
     }
 
     #[serial_test::serial]
+    #[test]
+    fn preferred_cache_probe_uses_blocking_pool() -> anyhow::Result<()> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let temp = TempDir::new()?;
+        let model = "test-org/cache-probe-pool";
+        let snapshot = build_hf_cache(
+            temp.path(),
+            model,
+            &["config.json", "tokenizer.json", "model.safetensors"],
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        let (started, ready) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let held = runtime.spawn_blocking(move || {
+            started.send(())?;
+            released.recv_timeout(Duration::from_secs(5))?;
+            anyhow::Ok(())
+        });
+        ready.recv_timeout(Duration::from_secs(5))?;
+        runtime.block_on(temp_env::async_with_vars(
+            [
+                ("HF_HUB_CACHE", Some(temp.path().to_str().unwrap())),
+                ("HF_HOME", None),
+                ("MODEL_EXPRESS_CACHE_PATH", None),
+                ("MODEL_EXPRESS_NO_SHARED_STORAGE", Some("0")),
+                ("HF_HUB_OFFLINE", Some("1")),
+                ("MODEL_EXPRESS_URL", Some("http://[")),
+                ("HF_ENDPOINT", Some("http://[")),
+            ],
+            async {
+                let mut fetch = Box::pin(from_hf(model, false));
+                let pending = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(
+                        std::future::Future::poll(fetch.as_mut(), cx).is_pending(),
+                    )
+                })
+                .await;
+                release.send(())?;
+                assert!(
+                    pending,
+                    "cache inspection ran before a blocking thread was available"
+                );
+                assert_eq!(fetch.await?, snapshot);
+                held.await??;
+                anyhow::Ok(())
+            },
+        ))?;
+        Ok(())
+    }
+
+    #[serial_test::serial]
     #[tokio::test]
     async fn test_from_hf_cache_first_in_online_mode() {
         // The cache-first short-circuit must fire even when HF_HUB_OFFLINE is
@@ -455,6 +6706,12 @@ mod tests {
             model,
             &["config.json", "tokenizer.json", "model.safetensors"],
         );
+        let native_model = "test-org/shared-sentencepiece";
+        let native_snapshot = build_hf_cache(
+            temp.path(),
+            native_model,
+            &["config.json", "spm.model", "pytorch_model.bin"],
+        );
 
         temp_env::async_with_vars(
             [
@@ -465,15 +6722,21 @@ mod tests {
                 (env_model::huggingface::HF_HUB_OFFLINE, None),
                 (env_model::huggingface::HF_HOME, None),
                 (env_model::model_express::MODEL_EXPRESS_CACHE_PATH, None),
+                (
+                    env_model::model_express::MODEL_EXPRESS_NO_SHARED_STORAGE,
+                    Some("0"),
+                ),
+                (
+                    env_model::model_express::MODEL_EXPRESS_URL,
+                    Some("http://["),
+                ),
+                ("HF_ENDPOINT", Some("http://[")),
             ],
             async {
-                let result = from_hf(PathBuf::from(model), false).await;
-
-                assert_eq!(
-                    result.ok().as_deref(),
-                    Some(snapshot.as_path()),
-                    "from_hf must return cached path in online mode without network"
-                );
+                for (name, expected) in [(model, snapshot), (native_model, native_snapshot)] {
+                    let path = from_hf(name, false).await.unwrap();
+                    assert_eq!(path, expected);
+                }
             },
         )
         .await;
@@ -527,6 +6790,11 @@ mod tests {
 
         fs::write(model_dir.join("model.safetensors"), "").unwrap();
         assert_eq!(lookup(false).as_deref(), Some(model_dir.as_path()));
+        fs::write(model_dir.join("tokenizer.json"), "").unwrap();
+        fs::write(model_dir.join("tiktoken.model"), "native tokenizer").unwrap();
+        for ignore_weights in [false, true] {
+            assert_eq!(lookup(ignore_weights).as_deref(), Some(model_dir.as_path()));
+        }
     }
 
     #[serial_test::serial]
