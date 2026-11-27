@@ -363,6 +363,26 @@ fn decoded_keys(store: &Store) -> Option<Vec<Option<Vec<ExtraKeyItem>>>> {
     from_slice(&to_vec(&store.extra_keys).unwrap()).unwrap()
 }
 
+/// A store's keys in the untagged shapes vLLM 0.34 publishes (`to_event_extra_keys`),
+/// which are the shapes #16431's oracle reads.
+fn event_keys(store: &Store) -> Option<Vec<Option<Vec<ExtraKeyItem>>>> {
+    let untagged = |key| match key {
+        ExtraKeyItem::Tagged(TaggedExtraKey::CacheSalt(salt)) => ExtraKeyItem::Hash(salt),
+        ExtraKeyItem::Tagged(TaggedExtraKey::Lora { name, .. }) => ExtraKeyItem::Hash(name),
+        ExtraKeyItem::Tagged(TaggedExtraKey::Mm(id, offset)) => {
+            ExtraKeyItem::HashWithSignedOffset((id, offset))
+        }
+        ExtraKeyItem::Tagged(TaggedExtraKey::PromptEmbeds(digest)) => ExtraKeyItem::Bytes(digest),
+        key => key,
+    };
+    decoded_keys(store).map(|blocks| {
+        blocks
+            .into_iter()
+            .map(|keys| keys.map(|keys| keys.into_iter().map(untagged).collect()))
+            .collect()
+    })
+}
+
 fn is_native_mm(key: &ExtraKeyItem) -> bool {
     matches!(
         key,
@@ -378,7 +398,7 @@ fn is_native_mm(key: &ExtraKeyItem) -> bool {
 fn oracle_text_prefix(chain: &[Store], skip_native_mm: bool) -> usize {
     let mut prefix = 0;
     for store in chain {
-        let mut keys = decoded_keys(store);
+        let mut keys = event_keys(store);
         if skip_native_mm {
             for block in keys.iter_mut().flatten().flatten() {
                 block.retain(|key| !is_native_mm(key));
@@ -408,7 +428,8 @@ fn oracle_text_prefix(chain: &[Store], skip_native_mm: bool) -> usize {
     prefix
 }
 
-/// vLLM 0.34 stores in the untagged shapes it publishes, as chains from a root.
+/// vLLM 0.34 stores in the untagged shapes it publishes, and in the tagged shapes
+/// it hashes, as chains from a root.
 fn vllm_034_corpus() -> Vec<(&'static str, Vec<Store>)> {
     let lora_blocks = |first: BlockKeys| {
         vec![
@@ -540,6 +561,56 @@ fn vllm_034_corpus() -> Vec<(&'static str, Vec<Store>)> {
             "more key lists than blocks",
             keys(vec![None, None, None, None]),
         ),
+        one(
+            "tagged Dynamo salt",
+            keys(vec![
+                block([json!(["cache_salt", salt_tag("tenant-a")])]),
+                None,
+                None,
+            ]),
+        ),
+        one(
+            "tagged non-Dynamo salt",
+            keys(vec![block([json!(["cache_salt", "tenant-a"])]), None, None]),
+        ),
+        one(
+            "tagged LoRA",
+            lora().keys(vec![
+                block([json!(["lora", "adapter-a", "/adapters/a"])]);
+                3
+            ]),
+        ),
+        one(
+            "tagged marked multimodal hash",
+            keys(vec![
+                None,
+                block([json!(["mm", marker(), 1])]),
+                block([json!(["mm", marker(), -3])]),
+            ]),
+        ),
+        one(
+            "tagged native multimodal identifier",
+            keys(vec![
+                None,
+                block([json!(["mm", NATIVE_MM_ID, 1])]),
+                block([json!(["mm", NATIVE_MM_ID, -3])]),
+            ]),
+        ),
+        one(
+            "tagged prompt-embeds digest",
+            keys(vec![
+                None,
+                Some(vec![Key::TaggedBin(
+                    "prompt_embeds",
+                    prompt_embeds_digest(),
+                )]),
+                None,
+            ]),
+        ),
+        one(
+            "unknown tagged key",
+            keys(vec![None, block([json!(["future_key", "x"])]), None]),
+        ),
         (
             "keyless child of an untagged-salt root",
             vec![
@@ -582,12 +653,20 @@ fn vllm_034_corpus() -> Vec<(&'static str, Vec<Store>)> {
 fn reachable_blocks_are_text_prefixes_of_16431_eligibility() {
     for (name, chain) in vllm_034_corpus() {
         let native_mm = chain.iter().any(|store| {
-            decoded_keys(store)
+            event_keys(store)
                 .into_iter()
                 .flatten()
                 .flatten()
                 .flatten()
                 .any(|key| is_native_mm(&key))
+        });
+        let lora_path = chain.iter().any(|store| {
+            decoded_keys(store)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .flatten()
+                .any(|key| matches!(key, ExtraKeyItem::Tagged(TaggedExtraKey::Lora { .. })))
         });
         let misaligned = chain.iter().any(|store| {
             store
@@ -613,8 +692,9 @@ fn reachable_blocks_are_text_prefixes_of_16431_eligibility() {
                 );
                 best = best.max(reached);
             }
-            // The fold trusts no block of a misaligned list; the bit ignored the misalignment.
-            let expected = if misaligned { 0 } else { allowed };
+            // The fold trusts no block of a misaligned list, nor a block whose tagged LoRA
+            // key carries the path vLLM hashes; the bit saw neither.
+            let expected = if misaligned || lora_path { 0 } else { allowed };
             assert_eq!(best, expected, "{name} ({form:?})");
         }
     }
