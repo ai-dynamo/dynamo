@@ -45,6 +45,8 @@ Fields vary by event and active span. Common fields include:
 `DYN_LOGGING_SPAN_EVENTS=true` adds span creation and exit events. This is useful for detailed
 debugging but increases log volume.
 
+Console lines go to stderr through a bounded queue and a background writer thread, so a log reader that falls behind (a container log pipe, a log agent, a batch system writing to a shared filesystem) does not block request handling. If the queue fills, new lines are dropped, a `WARN` line reports how many, and the frontend counts them in `dynamo_frontend_console_log_dropped_lines_total`. `DYN_LOGGING_CONSOLE_QUEUE_LINES` sets the queue size; `0` restores synchronous writes.
+
 ## Log Levels
 
 `DYN_LOG` accepts standard tracing filter syntax, including per-target overrides.

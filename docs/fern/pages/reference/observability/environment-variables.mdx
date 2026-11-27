@@ -194,6 +194,10 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   Emit span entry/close events (`SPAN_FIRST_ENTRY`, `SPAN_CLOSED` messages).
 </ParamField>
 
+<ParamField path="DYN_LOGGING_CONSOLE_QUEUE_LINES" type="integer" default="65536">
+  Console log lines held for a background thread that writes them to stderr, so a slow log reader cannot block request handling. When the queue is full, new lines are dropped; a `WARN` line reports how many, and the frontend counts them in `dynamo_frontend_console_log_dropped_lines_total`. Set `0` to write each line to stderr synchronously, which blocks whenever the reader falls behind.
+</ParamField>
+
 <ParamField path="DYN_LOG" type="string" default="info">
   Log level, optionally per target: `<default_level>,<module_path>=<level>,...`. Example: `info,dynamo_runtime::system_status_server:trace`.
 </ParamField>

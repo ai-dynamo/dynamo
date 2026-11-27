@@ -741,6 +741,8 @@ pub mod frontend_perf {
     pub const DETOKENIZE_TOKEN_COUNT: &str = "detokenize_token_count";
     /// Event loop delay canary (sleep 10ms, measure drift)
     pub const EVENT_LOOP_DELAY_SECONDS: &str = "event_loop_delay_seconds";
+    /// Console log lines dropped because stderr was not read fast enough
+    pub const CONSOLE_LOG_DROPPED_LINES_TOTAL: &str = "console_log_dropped_lines_total";
     /// Count of event loop stalls (delay > 5ms)
     pub const EVENT_LOOP_STALL_TOTAL: &str = "event_loop_stall_total";
 }
