@@ -504,8 +504,8 @@ fn create_stored_block_from_parts_with_video_context(
     let tokens_hash = match unmapped_key_fold {
         None => compute_block_hash_for_seq(hashed_tokens, kv_block_size, hash_options),
         Some(fold) => {
-            // Deriving a salt from strings cannot fail; a 0 base would still fold.
-            let base_seed = compute_salt_hash(cache_namespace, lora_name).unwrap_or(0);
+            let base_seed = compute_salt_hash(cache_namespace, lora_name)
+                .expect("string salt derivation is infallible");
             compute_block_hash_for_seq_with_seed(
                 hashed_tokens,
                 kv_block_size,
