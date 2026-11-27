@@ -2571,8 +2571,10 @@ async fn classify(
 async fn rerank(
     State(state): State<Arc<service_v2::State>>,
     headers: HeaderMap,
-    Json(mut request): Json<NvCreateRerankRequest>,
+    body: Body,
 ) -> Result<Response, ErrorResponse> {
+    let body = read_json_request_body(&headers, body).await?;
+    let mut request: NvCreateRerankRequest = parse_json_request("rerank", &body)?;
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
 

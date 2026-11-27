@@ -3580,6 +3580,45 @@ mod tests {
         handle.abort();
     }
 
+    /// Verifies that malformed JSON on `/v1/rerank` returns the standard JSON error
+    /// envelope instead of Axum's default plain-text rejection.
+    #[tokio::test]
+    async fn test_rerank_malformed_json_returns_json_error() {
+        let (port, state, handle) = spawn_service(|builder| builder).await;
+        // Rerank is enabled when a rerank model registers; no model is registered here.
+        state.flags.set(&EndpointType::Rerank, true);
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://localhost:{port}/v1/rerank"))
+            .header("content-type", "application/json")
+            .body(r#"{"model":"model","query":"#)
+            .send()
+            .await
+            .expect("request failed");
+
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.starts_with("application/json")),
+            Some(true),
+            "the 400 must be JSON, not Axum's text/plain rejection"
+        );
+        let body: serde_json::Value = resp.json().await.expect("body must be JSON");
+        assert_eq!(body["code"], 400);
+        assert!(
+            body["message"]
+                .as_str()
+                .expect("message must be a string")
+                .starts_with("Failed to deserialize the JSON body into the target type"),
+            "unexpected message: {}",
+            body["message"]
+        );
+
+        handle.abort();
+    }
+
     /// Verifies that an unknown response ID returns a JSON `404 Not Found` response.
     #[tokio::test]
     async fn test_unknown_response_id_returns_json_404() {
