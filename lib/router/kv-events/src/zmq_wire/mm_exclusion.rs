@@ -94,6 +94,7 @@ impl EngineMmState {
             token_ids,
             block_size,
             is_eagle,
+            extra_key_folds,
             ..
         } = raw
         else {
@@ -139,6 +140,9 @@ impl EngineMmState {
             }
             for hash in block_hashes.drain(block_idx..) {
                 self.exclude((worker, tier, hash.into_u64()));
+            }
+            if let Some(folds) = extra_key_folds {
+                folds.truncate(block_idx);
             }
             // Keep the overlap token the last surviving Eagle block hashes.
             token_ids.truncate(block_idx * block_len + usize::from(eagle && block_idx > 0));

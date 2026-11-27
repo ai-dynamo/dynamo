@@ -1006,6 +1006,7 @@ mod tests {
                         locality: None,
                         ownership: None,
                         session_id: None,
+                        extra_key_folds: None,
                     }
                 }
                 _ => {

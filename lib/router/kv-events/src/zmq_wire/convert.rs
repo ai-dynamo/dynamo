@@ -9,12 +9,15 @@ use crate::event::{
 };
 use crate::placement::{Placement, PlacementEvent};
 use crate::residency::StorageTier;
-use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
-use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
+use dynamo_kv_hashing::routing::{
+    BlockHashOptions, compute_block_hash_for_seq, compute_block_hash_for_seq_with_seed,
+};
+use dynamo_kv_hashing::{ExternalSequenceBlockHash, compute_salt_hash};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use rustc_hash::FxHashSet;
 
+use super::extra_keys::fold_block_seed;
 use super::types::{BlockHashValue, Locality, RawKvEvent};
 
 /// Stores up to this many hashes are checked for a repeat in place.
@@ -113,6 +116,7 @@ pub fn convert_event(
             locality: _,
             ownership: _,
             session_id,
+            extra_key_folds,
         } => {
             // Reject self-referencing blocks: all block hashes (including parent) must be unique.
             if has_duplicate_block_hashes(&block_hashes, parent_block_hash) {
@@ -147,7 +151,7 @@ pub fn convert_event(
                         .map(BlockHashValue::into_u64)
                         .map(ExternalSequenceBlockHash::from),
                     start_position: None,
-                    blocks: create_stored_blocks(
+                    blocks: create_stored_blocks_with_folds(
                         kv_block_size,
                         &token_ids,
                         &num_block_tokens,
@@ -159,6 +163,7 @@ pub fn convert_event(
                         is_eagle,
                         image_token_id,
                         video_token_id,
+                        extra_key_folds.as_deref(),
                     ),
                 }),
                 dp_rank,
@@ -425,15 +430,19 @@ pub fn create_stored_block_from_parts(
         token_ids,
         options,
         requires_exact_mm_mapping,
+        None,
     )
 }
 
+/// `unmapped_key_fold` is the block's non-zero digest from
+/// [`super::extra_keys::unmapped_extra_key_folds`], if it has one.
 fn create_stored_block_from_parts_with_video_context(
     kv_block_size: u32,
     block_hash: u64,
     token_ids: &[u32],
     options: StoredBlockOptions<'_>,
     requires_exact_mm_mapping: bool,
+    unmapped_key_fold: Option<u64>,
 ) -> KvCacheStoredBlockData {
     let StoredBlockOptions {
         lora_name,
@@ -485,16 +494,26 @@ fn create_stored_block_from_parts_with_video_context(
     } else {
         None
     };
-    let tokens_hash = compute_block_hash_for_seq(
-        normalized_tokens.as_deref().unwrap_or(token_ids),
-        kv_block_size,
-        BlockHashOptions {
-            block_mm_infos: fallback_mm_infos.as_deref(),
-            lora_name,
-            cache_namespace,
-            is_eagle,
-        },
-    )[0];
+    let hashed_tokens = normalized_tokens.as_deref().unwrap_or(token_ids);
+    let hash_options = BlockHashOptions {
+        block_mm_infos: fallback_mm_infos.as_deref(),
+        lora_name,
+        cache_namespace,
+        is_eagle,
+    };
+    let tokens_hash = match unmapped_key_fold {
+        None => compute_block_hash_for_seq(hashed_tokens, kv_block_size, hash_options),
+        Some(fold) => {
+            // Deriving a salt from strings cannot fail; a 0 base would still fold.
+            let base_seed = compute_salt_hash(cache_namespace, lora_name).unwrap_or(0);
+            compute_block_hash_for_seq_with_seed(
+                hashed_tokens,
+                kv_block_size,
+                hash_options,
+                fold_block_seed(base_seed, fold),
+            )
+        }
+    }[0];
 
     tracing::trace!(
         "Creating stored block: external_block_hash={}, tokens_hash={}, token_ids={:?}, kv_block_size={}, mm_extra_info={:?}",
@@ -524,6 +543,39 @@ pub fn create_stored_blocks(
     is_eagle: Option<bool>,
     image_token_id: Option<u32>,
     video_token_id: Option<u32>,
+) -> Vec<KvCacheStoredBlockData> {
+    create_stored_blocks_with_folds(
+        kv_block_size,
+        token_ids,
+        num_block_tokens,
+        block_hashes,
+        lora_name,
+        cache_namespace,
+        warning_count,
+        block_mm_infos,
+        is_eagle,
+        image_token_id,
+        video_token_id,
+        None,
+    )
+}
+
+/// [`create_stored_blocks`] for a decoded event, whose `extra_key_folds` are
+/// aligned with `block_hashes`.
+#[allow(clippy::too_many_arguments)]
+fn create_stored_blocks_with_folds(
+    kv_block_size: u32,
+    token_ids: &[u32],
+    num_block_tokens: &[u64],
+    block_hashes: &[u64],
+    lora_name: Option<&str>,
+    cache_namespace: Option<&str>,
+    warning_count: &Arc<AtomicU32>,
+    block_mm_infos: Option<&[Option<BlockExtraInfo>]>,
+    is_eagle: Option<bool>,
+    image_token_id: Option<u32>,
+    video_token_id: Option<u32>,
+    extra_key_folds: Option<&[u64]>,
 ) -> Vec<KvCacheStoredBlockData> {
     let mut blocks: Vec<KvCacheStoredBlockData> = Vec::new();
 
@@ -561,6 +613,10 @@ pub fn create_stored_blocks(
         let mm_extra_info = block_mm_infos
             .and_then(|infos| infos.get(block_idx))
             .and_then(|opt| opt.clone());
+        let unmapped_key_fold = extra_key_folds
+            .and_then(|folds| folds.get(block_idx))
+            .copied()
+            .filter(|&fold| fold != 0);
 
         blocks.push(create_stored_block_from_parts_with_video_context(
             kv_block_size,
@@ -575,6 +631,7 @@ pub fn create_stored_blocks(
                 video_token_id,
             },
             requires_exact_mm_mapping,
+            unmapped_key_fold,
         ));
         token_offset += *num_tokens_it as usize;
     }

@@ -67,6 +67,26 @@ The tail is parsed by type where possible. Because `group_idx` and
 order-sensitive: the first numeric tail value is `group_idx`, and the second is
 `kv_cache_spec_sliding_window`.
 
+## Extra Keys
+
+vLLM's `extra_keys` lists, per block, what it hashed into the block besides
+the tokens. The router maps what a request can reproduce: the event's LoRA name,
+the cache namespace as a `dynamo-cache-salt:` tag in the first block, and marked
+multimodal hashes. Multimodal `(identifier, offset)` pairs and raw `bin` keys
+keep their own handling: native identifiers hash as their placeholder tokens,
+and a raw key excludes its block and the blocks after it.
+
+Any other key folds into its block's hash seed, so no request reproduces that
+block's local hash: an untagged salt, an unmatched string, a number or boolean,
+the path of a tagged LoRA key, or a key of any other shape, which no longer
+fails the batch. A list whose length differs from the block count folds every
+block. vLLM's tagged keys (`("cache_salt", salt)`, `("mm", identifier, offset)`,
+`("lora", name, path)`, `("prompt_embeds", digest)`) decode like their untagged
+forms.
+
+Folded hashes exist only on the event side and are not part of the request
+hashing contract.
+
 ## Producer Notes
 
 vLLM's `BlockStored` tuple includes the vLLM-compatible fixed prefix before

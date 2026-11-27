@@ -26,6 +26,8 @@ mod dedup_tests;
 mod deserialize;
 mod extra_keys;
 mod filter;
+#[cfg(test)]
+mod fold_tests;
 mod mm_exclusion;
 #[cfg(test)]
 mod tests;
@@ -43,8 +45,8 @@ pub use extra_keys::{
 pub use filter::KvCacheSpecKind;
 pub use trtllm::IMAGE_ROUTING_UUID_PREFIX;
 pub use types::{
-    BlockHashValue, ExtraKeyItem, KvEventBatch, KvEventOwnership, KvTokenIds, Locality, RawKvEvent,
-    WIDE_TOKEN_SENTINEL,
+    BlockHashValue, ExtraKeyItem, KvEventBatch, KvEventOwnership, KvTokenIds, Locality,
+    OpaqueExtraKey, RawKvEvent, TaggedExtraKey, WIDE_TOKEN_SENTINEL,
 };
 
 use filter::KvCacheEventMetadata;
