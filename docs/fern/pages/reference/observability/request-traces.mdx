@@ -123,8 +123,8 @@ cost. By default each row keeps the 16 lowest-cost candidates plus the dispatche
 `candidate_count` is the number of workers scored before truncation. The dispatched worker is always
 among the candidates; locate it by joining the `request_end` row's worker id on `request_id`. Costs
 are in the policy's units (scheduler-tracked KV blocks for the builtin policy) at full precision.
-The record does not include the cost formula's inputs; custom policies own their formula, so the
-host only knows the final cost. For ad-hoc inspection without tracing,
+
+Two optional arrays, aligned with `candidates`, carry two inputs the policy's scorers read for each retained candidate: `candidate_overlap_blocks` is the effective cached prefix the router credited, in blocks, and `candidate_active_prefill_tokens` is the prefill tokens the router had already booked on that worker. An entry is `null` when the scorers did not read that input for the candidate, and an array is omitted when no candidate has a value, for example under a picker-only policy. Together with the cost they show why a selection skipped the worker with the most cached prefix. The record does not include the rest of the cost formula; custom policies own their formula. For ad-hoc inspection without tracing,
 `DYN_LOG='info,dynamo_scheduler::selector=trace'` logs the same per-candidate costs as
 `Scored worker candidate` lines, each stamped with `request_id`, `worker_type`, and `selected`.
 
@@ -185,7 +185,9 @@ candidates out of forty:
     "worker_type": "decode",
     "pinned": false,
     "candidate_count": 40,
-    "candidates": [[7, 0, 1.5], [9, 1, 1.5], [3, 0, 2.25]]
+    "candidates": [[7, 0, 1.5], [9, 1, 1.5], [3, 0, 2.25]],
+    "candidate_overlap_blocks": [12.0, 0.0, 30.0],
+    "candidate_active_prefill_tokens": [0, 512, 8192]
   }
 }
 ```
