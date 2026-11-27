@@ -21,6 +21,7 @@ pub use reasoning_replay::estimate_input_tokens;
 pub use tool_names::ToolNameMap;
 
 use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use dynamo_error::annotated::AnnotationsProvider;
 use dynamo_protocols::types::responses::{
@@ -2029,7 +2030,14 @@ pub fn chat_completion_to_response(
         id: response_id,
         object: "response".to_string(),
         created_at,
-        completed_at: incomplete_reason.is_none().then_some(created_at),
+        // `created_at` is when the request started; the response completes now.
+        completed_at: (status == Status::Completed).then(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                .max(created_at)
+        }),
         model: if chat_resp.model == "unknown" {
             params.model.clone().unwrap_or(chat_resp.model)
         } else {
@@ -5371,6 +5379,41 @@ mod tests {
             panic!("expected message output");
         };
         assert_eq!(message.status, OutputStatus::Incomplete);
+    }
+
+    #[test]
+    fn test_completed_response_reports_completion_time() {
+        let mut chat_resp = make_chat_resp_with_text("done");
+        chat_resp.inner.created = 1_000_000_000;
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let resp =
+            chat_completion_to_response(chat_resp, &ResponseParams::default(), None).unwrap();
+        let after = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        assert_eq!(resp.inner.status, Status::Completed);
+        assert_eq!(resp.inner.created_at, 1_000_000_000);
+        assert!(
+            resp.inner
+                .completed_at
+                .is_some_and(|at| (before..=after).contains(&at)),
+            "completed_at {:?} outside [{before}, {after}]",
+            resp.inner.completed_at
+        );
+
+        // Cross-node clock skew: a future created_at must not yield completed_at < created_at.
+        let mut skewed_resp = make_chat_resp_with_text("done");
+        let future_created = (after + 60) as u32;
+        skewed_resp.inner.created = future_created;
+        let skewed =
+            chat_completion_to_response(skewed_resp, &ResponseParams::default(), None).unwrap();
+        assert_eq!(skewed.inner.completed_at, Some(u64::from(future_created)));
     }
 
     #[test]
