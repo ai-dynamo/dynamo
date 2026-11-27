@@ -84,6 +84,11 @@ block. vLLM's tagged keys (`("cache_salt", salt)`, `("mm", identifier, offset)`,
 `("lora", name, path)`, `("prompt_embeds", digest)`) decode like their untagged
 forms.
 
+The fold sees only an event's own `extra_keys`: vLLM's OffloadingConnector
+republishes CPU copies of device blocks without them, so those copies keep plain
+hashes. `lookahead_token_ids`, which EAGLE and MTP workers hash, are still
+ignored.
+
 Folded hashes exist only on the event side and are not part of the request
 hashing contract.
 
