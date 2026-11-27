@@ -33,7 +33,7 @@ active_request_blocks = decode_active_request_weight * active_requests
 cost = prefill_load_scale * adjusted_prefill_blocks + potential_decode_blocks + active_request_blocks
 ```
 
-`overlap_credit_blocks` combines the configured device, host, disk, and shared-cache credits. `overlap_score_credit_decay` can reduce the device-local portion when a cache-rich worker has excess active prefill load. The adjusted prefill term is clamped at zero, so overlap credits never make it negative. `decode_active_request_weight` defaults to `0`, so the active-request term is opt-in. The router selects the lowest-cost eligible worker. For exact tuning behavior, see [Configuration and Tuning](configuration-and-tuning.md#tuning-guidelines).
+`overlap_credit_blocks` combines the configured device, host, disk, and shared-cache credits. `overlap_score_credit_decay` can reduce the device-local portion when a cache-rich worker has excess active prefill load. The adjusted prefill term is clamped at zero, so overlap credits never make it negative. `decode_active_request_weight` defaults to `0`, so the active-request term is opt-in, except on disaggregated decode workers, where an unset weight defaults to `200`. The router selects the lowest-cost eligible worker. For exact tuning behavior, see [Configuration and Tuning](configuration-and-tuning.md#tuning-guidelines).
 
 The experimental conditional-disaggregation path uses a decode-worker exception when prefill tracking is disabled and overlap credit remains positive: `cost = max(0, potential_decode_blocks - overlap_credit_blocks) + active_request_blocks`. This lets a cache-hot decode worker bypass the ordinary prefill path.
 
