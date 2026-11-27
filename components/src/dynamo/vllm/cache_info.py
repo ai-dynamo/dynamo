@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -26,7 +27,7 @@ MAX_RECURRENT_KV_GROUPS = 32
 
 @dataclass(frozen=True)
 class RecurrentKvLayout:
-    """The fixed-common-unit vLLM resume contract supported by this publisher."""
+    """The vLLM hybrid resume geometry supported by this publisher."""
 
     recurrent_groups: list[int]
     cache_groups: list[dict[str, Any]]
@@ -41,8 +42,8 @@ class RecurrentKvLayout:
 
     def runtime_metadata(self) -> dict[str, Any]:
         return {
-            "contract": "vllm_fixed_common_unit_v1",
-            "geometry_source": "validated_common_unit",
+            "contract": "vllm_hybrid_hash_chain_v1",
+            "geometry_source": "validated_hash_chain",
             "recurrent_groups": self.recurrent_groups,
             "alignment_blocks": self.alignment_blocks,
             "indexer_block_size": self.indexer_block_size,
@@ -157,10 +158,17 @@ def recurrent_kv_layout(
     if any(type(size) is not int or size <= 0 for size in sizes):
         raise ValueError("Recurrent KV events require positive group block sizes")
     unit = get_configured_kv_event_block_size(vllm_config)
-    if type(unit) is not int or unit <= 0 or any(size != unit for size in sizes):
+    attention_sizes = {
+        group["block_size"]
+        for group in metadata
+        if group["kind"] in MAIN_ATTENTION_KV_CACHE_KINDS
+    }
+    # Router positions are attention blocks. Context parallelism scales only the
+    # attention block, so recurrent groups may publish smaller blocks.
+    if type(unit) is not int or attention_sizes != {unit}:
         raise ValueError(
-            "Recurrent KV events require every cache group and the indexer to use "
-            "one common block size; mixed or finer-than-indexer geometry is unsupported"
+            "Recurrent KV events require every full-attention group to use the "
+            "indexer block size"
         )
 
     # These opt-in capabilities must be known explicitly. Older engine versions
@@ -185,14 +193,25 @@ def recurrent_kv_layout(
             "Recurrent KV events require prefix caching and mamba_cache_mode='align'"
         )
     if prefix_match_unit is not None and (
-        type(prefix_match_unit) is not int or prefix_match_unit != unit
+        type(prefix_match_unit) is not int or prefix_match_unit <= 0
     ):
+        raise ValueError("Recurrent KV events require a positive prefix_match_unit")
+    # vLLM hashes one chain at the hash unit and names each group block by the
+    # hash at its last unit, so a recurrent block and an attention block that end
+    # at the same token carry the same hash when every size is a multiple of it.
+    hash_unit = prefix_match_unit or math.gcd(*sizes)
+    if any(size % hash_unit for size in sizes):
         raise ValueError(
-            "Recurrent KV events require prefix_match_unit to equal the indexer "
-            "block size; finer hash geometry is unsupported"
+            "Recurrent KV events require every cache group block size to be a "
+            "multiple of the prefix-match unit"
         )
-    if dcp_size != 1 or pcp_size != 1:
-        raise ValueError("Recurrent KV events do not yet support context parallelism")
+    # Decode context parallelism shards attention KV and replicates recurrent
+    # state, and the scheduler publishes one event stream per data-parallel
+    # rank. Prefill context parallelism does not support recurrent groups.
+    if type(dcp_size) is not int or dcp_size < 1 or pcp_size != 1:
+        raise ValueError(
+            "Recurrent KV events do not support prefill context parallelism"
+        )
     if speculative is not None:
         raise ValueError(
             "Recurrent KV events do not yet support EAGLE or speculative decoding"
@@ -213,14 +232,16 @@ def recurrent_kv_layout(
                 "default CPU offloading spec"
             )
 
-    # With no CP, no speculative tail, equal physical group sizes and no finer
-    # prefix-match override, vLLM's scheduler LCM, hash GCD and hit alignment
-    # are all this same unit. This is intentionally narrower than general HMA.
+    # A resumable prefix ends at a multiple of every group block: the scheduler
+    # block. Engines with partial hash hits can also resume at finer boundaries;
+    # those checkpoints never end an indexer block and earn no credit, so the
+    # router stays conservative.
+    scheduler_block_size = math.lcm(*sizes)
     return RecurrentKvLayout(
         recurrent_groups=recurrent_groups,
         cache_groups=metadata,
         indexer_block_size=unit,
-        hash_block_size=unit,
-        scheduler_block_size=unit,
-        cache_hit_alignment_tokens=unit,
+        hash_block_size=hash_unit,
+        scheduler_block_size=scheduler_block_size,
+        cache_hit_alignment_tokens=scheduler_block_size,
     )
