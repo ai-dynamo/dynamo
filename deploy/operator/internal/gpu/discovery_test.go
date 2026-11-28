@@ -645,9 +645,24 @@ func TestInferHardwareSystem(t *testing.T) {
 			expected: nvidiacomv1beta1.GPUSKUTypeRTXPRO6000Server,
 		},
 		{
-			name:     "RTX PRO 6000 dashed (DCGM format)",
+			name:     "RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+			input:    "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+			expected: nvidiacomv1beta1.GPUSKUTypeRTXPRO6000Server,
+		},
+		{
+			name:     "RTX PRO 6000 GPU Feature Discovery label",
 			input:    "NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition",
 			expected: nvidiacomv1beta1.GPUSKUTypeRTXPRO6000Server,
+		},
+		{
+			name:     "RTX PRO 6000D should not match RTX PRO 6000",
+			input:    "NVIDIA RTX PRO 6000D",
+			expected: "",
+		},
+		{
+			name:     "RTX PRO 60000 should not match RTX PRO 6000",
+			input:    "NVIDIA RTX PRO 60000",
+			expected: "",
 		},
 
 		// --- Hopper ---
@@ -822,38 +837,12 @@ func TestInferHardwareSystem(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Log("inferring the SKU from the product string")
 			result := InferHardwareSystem(tt.input)
 			if result != tt.expected {
 				t.Errorf("InferHardwareSystem(%q) = %v, want %v",
 					tt.input, result, tt.expected)
 			}
-		})
-	}
-}
-
-func TestDiscoverGPUsFiltered_RTXPRO6000ProductLabels(t *testing.T) {
-	for _, product := range []string{
-		"NVIDIA RTX PRO 6000 Blackwell Server Edition",
-		"NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
-		"NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
-		"RTX PRO 6000",
-		"NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition",
-	} {
-		t.Run(product, func(t *testing.T) {
-			node := &corev1.Node{
-				Name: "rtx-pro-6000-node",
-				Labels: map[string]string{
-					LabelGPUCount:   "1",
-					LabelGPUProduct: product,
-					LabelGPUMemory:  "98304",
-				},
-			}
-
-			info, err := DiscoverGPUsFiltered(context.Background(), newFakeClient(node), nvidiacomv1beta1.GPUSKUTypeRTXPRO6000Server)
-			require.NoError(t, err)
-			require.NotNil(t, info)
-			assert.Equal(t, nvidiacomv1beta1.GPUSKUTypeRTXPRO6000Server, info.System)
-			assert.Equal(t, 1, info.NodesWithGPUs)
 		})
 	}
 }

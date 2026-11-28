@@ -2553,7 +2553,7 @@ _Appears in:_
 | `gb10` |  |
 | `b300_sxm` |  |
 | `b200_sxm` |  |
-| `rtx_pro_6000_server` |  |
+| `rtx_pro_6000_server` | RTX PRO 6000 Blackwell. Discovery also maps the Workstation and Max-Q Workstation<br />editions here because the AISimulate catalog has only the server profile.<br /> |
 | `h200_sxm` | --- Hopper ---<br /> |
 | `h100_sxm` |  |
 | `h100_pcie` |  |

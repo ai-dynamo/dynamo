@@ -185,10 +185,12 @@ const (
 	GPUSKUTypeGB200 GPUSKUType = "gb200"
 
 	// Deprecated: use GPUSKUTypeGB200. GB200 systems use NVL rather than SXM.
-	GPUSKUTypeGB200SXM         GPUSKUType = "gb200_sxm"
-	GPUSKUTypeGB10             GPUSKUType = "gb10"
-	GPUSKUTypeB300SXM          GPUSKUType = "b300_sxm"
-	GPUSKUTypeB200SXM          GPUSKUType = "b200_sxm"
+	GPUSKUTypeGB200SXM GPUSKUType = "gb200_sxm"
+	GPUSKUTypeGB10     GPUSKUType = "gb10"
+	GPUSKUTypeB300SXM  GPUSKUType = "b300_sxm"
+	GPUSKUTypeB200SXM  GPUSKUType = "b200_sxm"
+	// RTX PRO 6000 Blackwell. Discovery also maps the Workstation and Max-Q Workstation
+	// editions here because the AISimulate catalog has only the server profile.
 	GPUSKUTypeRTXPRO6000Server GPUSKUType = "rtx_pro_6000_server"
 	// --- Hopper ---
 	GPUSKUTypeH200SXM  GPUSKUType = "h200_sxm"

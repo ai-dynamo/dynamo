@@ -93,23 +93,20 @@ const (
 	tokenGB10    = "GB10"
 	tokenB300    = "B300"
 	tokenB200    = "B200"
-	// RTX PRO 6000 Blackwell product strings normalize to "RTXPRO6000..."
-	// (normalize strips spaces and dashes), so a single token covers
-	// server, workstation, bare, and dashed product variants.
-	tokenRTXPRO6000 = "RTXPRO6000"
-	tokenH200       = "H200"
-	tokenH100       = "H100"
-	tokenA100       = "A100"
-	tokenA30        = "A30"
-	tokenL40S       = "L40S"
-	tokenL40        = "L40"
-	tokenL4         = "L4"
-	tokenV100       = "V100"
-	tokenT4         = "T4"
-	tokenMI300      = "MI300"
-	tokenMI250      = "MI250"
-	tokenMI200      = "MI200"
-	LabelNVLink     = "nvlink"
+	tokenPRO6000 = "RTXPRO6000"
+	tokenH200    = "H200"
+	tokenH100    = "H100"
+	tokenA100    = "A100"
+	tokenA30     = "A30"
+	tokenL40S    = "L40S"
+	tokenL40     = "L40"
+	tokenL4      = "L4"
+	tokenV100    = "V100"
+	tokenT4      = "T4"
+	tokenMI300   = "MI300"
+	tokenMI250   = "MI250"
+	tokenMI200   = "MI200"
+	LabelNVLink  = "nvlink"
 )
 
 // awsInstanceTypePrefixes matches known GPU/accelerator instance families on EKS. See: https://aws.amazon.com/ec2/instance-types/
@@ -144,7 +141,11 @@ var gpuRules = []gpuRule{
 	{token: tokenGB10, singleSKU: nvidiacomv1beta1.GPUSKUTypeGB10},
 	{token: tokenB300, sxmSKU: nvidiacomv1beta1.GPUSKUTypeB300SXM},
 	{token: tokenB200, sxmSKU: nvidiacomv1beta1.GPUSKUTypeB200SXM},
-	{token: tokenRTXPRO6000, singleSKU: nvidiacomv1beta1.GPUSKUTypeRTXPRO6000Server},
+	// RTX PRO 6000 Blackwell: matching ignores spaces and dashes, so the Server, Workstation and
+	// Max-Q Workstation editions, the bare name and the GPU Feature Discovery label all match.
+	// Every edition maps to the server SKU, an approximation for the Workstation and Max-Q
+	// editions, because the AISimulate catalog has only the server profile.
+	{token: tokenPRO6000, boundedToken: true, singleSKU: nvidiacomv1beta1.GPUSKUTypeRTXPRO6000Server},
 
 	// Hopper
 	{token: tokenH200, sxmSKU: nvidiacomv1beta1.GPUSKUTypeH200SXM},
@@ -1022,6 +1023,8 @@ func extractGPUInfoFromNode(node *corev1.Node) (*GPUInfo, error) {
 // Limitations:
 //   - Cannot distinguish SXM vs. PCIe variants from labels alone (assumes SXM for datacenter GPUs)
 //   - New GPU models require code updates (gracefully returns empty string)
+//   - RTX PRO 6000 Workstation and Max-Q Workstation editions map to the server SKU
+//     because the AISimulate catalog has only the server profile
 //   - Non-standard SKU names may not match
 //
 // Users can manually override the system in their profiling config (hardware.system)
