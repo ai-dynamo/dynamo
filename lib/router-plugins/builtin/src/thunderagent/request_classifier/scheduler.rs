@@ -1036,10 +1036,15 @@ impl State {
         if smallest_paused.is_none_or(|smallest| smallest > largest_room) {
             return false;
         }
+        // With `class_aware`, a program with a turn queued resumes at the gate, which sizes it
+        // by that turn's input: resumed here, its turn would skip the gate's sizing.
         let mut paused: Vec<String> = self
             .paused_programs
             .iter()
             .filter(|session_id| self.programs.contains_key(*session_id))
+            .filter(|session_id| {
+                !(self.config.class_aware && self.queued.contains_key(*session_id))
+            })
             .cloned()
             .collect();
         paused.sort_unstable_by(|left, right| {
@@ -2042,5 +2047,43 @@ mod tests {
                 .1,
             0
         );
+    }
+
+    #[test]
+    fn class_aware_program_with_a_queued_turn_resumes_only_at_the_gate() {
+        let mut state = state(ThunderAgentConfig {
+            pause_threshold: 0.9,
+            pause_target: 0.7,
+            resume_hysteresis: 0.1,
+            class_aware: true,
+            ..config()
+        });
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        // p (charge 300) pauses when b's turn takes the rank to 1,000, with r's turn in flight.
+        dispatch(&mut state, "p1", "p", 200, 0, worker(1), &caps, now);
+        complete(&mut state, "p1", worker(1), 200, &caps, now);
+        dispatch(&mut state, "r1", "r", 400, 0, worker(1), &caps, now);
+        dispatch(&mut state, "b1", "b", 100, 1, worker(1), &caps, now);
+        assert_eq!(state.programs["p"].lifecycle, ProgramLifecycle::Paused);
+
+        // p's next turn needs 700. b's abort leaves 500 used: room for p's retained 300 under
+        // the resume ceiling of 800, not for its turn.
+        register(&mut state, "p2", "p", 600, now);
+        state.on_event(
+            ClassifyEvent::Aborted {
+                request_id: "b1".into(),
+                worker: Some(worker(1)),
+                error: None,
+            },
+            &caps,
+            now,
+        );
+        assert_eq!(state.normal_usage[&worker(1)], 500);
+        assert_eq!(state.programs["p"].lifecycle, ProgramLifecycle::Paused);
+        assert!(matches!(
+            state.check("p2", 0, &caps, now),
+            DispatchDecision::Hold { .. }
+        ));
     }
 }
