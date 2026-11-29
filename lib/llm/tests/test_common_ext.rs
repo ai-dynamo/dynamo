@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_frontend_protocols::common::extensions::NvExt;
+use dynamo_frontend_protocols::nvext::NvExt;
 use dynamo_frontend_protocols::{
     common::StopConditionsProvider,
     openai::{

@@ -53,7 +53,7 @@ use super::chat_completions::{NvCreateChatCompletionRequest, NvCreateChatComplet
 #[cfg(test)]
 use super::tools::custom_input;
 use super::{OpenAISamplingOptionsProvider, OpenAIStopConditionsProvider};
-use crate::common::extensions::{NvExt, NvExtProvider};
+use crate::nvext::{NvExt, NvExtProvider};
 use crate::openai::validate::DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION;
 
 /// Request body for `POST /v1/responses`.

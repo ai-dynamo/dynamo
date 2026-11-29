@@ -18,7 +18,7 @@ use crate::request_trace::{
     RequestTraceWorkerInfo, ToolCallMetadata, tool_relay::ToolEventRelay,
 };
 use dynamo_frontend_protocols::common::FinishReason as BackendFinishReason;
-use dynamo_frontend_protocols::common::extensions::AgentContext;
+use dynamo_frontend_protocols::common::preprocessor::AgentContext;
 use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
 use dynamo_frontend_protocols::openai::{
     chat_completions::NvCreateChatCompletionStreamResponse, completions::NvCreateCompletionResponse,
@@ -589,7 +589,7 @@ mod tests {
         record_chat_finish_reason_metadata, record_completion_finish_reason_metadata,
         request_metrics, request_metrics_from_agent_state,
     };
-    use dynamo_frontend_protocols::common::extensions::AgentContext;
+    use dynamo_frontend_protocols::common::preprocessor::AgentContext;
 
     #[test]
     fn request_end_records_client_tool_call_ids() {

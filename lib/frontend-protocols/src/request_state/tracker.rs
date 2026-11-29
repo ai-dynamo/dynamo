@@ -16,7 +16,7 @@ use dynamo_admission::host::RequestProgressUpdater;
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::common::extensions::WorkerIdInfo;
+use crate::common::timing::WorkerIdInfo;
 use crate::common::timing::{RoutingData, TimingInfo};
 
 /// Worker type constants for Prometheus metric labels.

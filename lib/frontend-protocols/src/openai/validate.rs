@@ -1211,7 +1211,7 @@ mod tests {
     #[test]
     fn null_passthrough_fields_are_omitted_from_chat_and_completion_requests() {
         use crate::ValidateRequest;
-        use crate::common::extensions::request_cache_salt;
+        use crate::nvext::request_cache_salt;
         use crate::openai::{
             OpenAIStopConditionsProvider, chat_completions::NvCreateChatCompletionRequest,
             completions::NvCreateCompletionRequest,

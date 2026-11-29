@@ -42,10 +42,8 @@ use crate::{
 };
 use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
 use dynamo_frontend_protocols::{
-    common::{
-        FinishReason, extensions::SessionAffinityId, llm_backend::LLMEngineOutput,
-        timing::RoutingData,
-    },
+    common::{FinishReason, llm_backend::LLMEngineOutput, timing::RoutingData},
+    nvext::SessionAffinityId,
     request_state::{
         migration::owned_abort_error,
         tracker::{RequestPhase, WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL},

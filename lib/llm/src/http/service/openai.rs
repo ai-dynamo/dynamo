@@ -60,12 +60,6 @@ use crate::preprocessor::{
     decode_base64_to_floats,
 };
 use dynamo_frontend_protocols::ValidateRequest;
-use dynamo_frontend_protocols::common::extensions::{
-    AGENT_CONTEXT_CONTEXT_KEY, AgentContext, InputTrigger, NvExt as CommonNvExt,
-    SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId, UPSTREAM_ELAPSED_CONTEXT_KEY,
-    agent_context_from_headers, apply_frontend_nvext_policy, has_non_cache_salt_routing_headers,
-    session_affinity_from_headers, upstream_elapsed_from_headers,
-};
 use dynamo_frontend_protocols::common::input_trigger::{
     classify_chat_request, classify_completion_request, classify_response_request,
 };
@@ -100,6 +94,15 @@ use dynamo_frontend_protocols::openai::{
 };
 use dynamo_frontend_protocols::types::Annotated;
 use dynamo_frontend_protocols::unified::UnifiedRequest;
+use dynamo_frontend_protocols::{
+    common::preprocessor::{AgentContext, InputTrigger},
+    nvext::{
+        AGENT_CONTEXT_CONTEXT_KEY, NvExt as CommonNvExt, SESSION_AFFINITY_CONTEXT_KEY,
+        SessionAffinityId, UPSTREAM_ELAPSED_CONTEXT_KEY, agent_context_from_headers,
+        apply_frontend_nvext_policy, has_non_cache_salt_routing_headers,
+        session_affinity_from_headers, upstream_elapsed_from_headers,
+    },
+};
 use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
 use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType};
 use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
@@ -6967,8 +6970,8 @@ mod tests {
 
     use super::*;
     use crate::discovery::ModelManagerError;
-    use dynamo_frontend_protocols::common::extensions::NvExt;
     use dynamo_frontend_protocols::common::{SamplingOptionsProvider, StopConditionsProvider};
+    use dynamo_frontend_protocols::nvext::NvExt;
     use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
     use dynamo_frontend_protocols::openai::common_ext::CommonExt;
     use dynamo_frontend_protocols::openai::completions::NvCreateCompletionRequest;

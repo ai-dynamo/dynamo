@@ -10,8 +10,8 @@ use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatComple
 use dynamo_frontend_protocols::{
     Annotated,
     codec::SseLineCodec,
-    common::extensions::NvExt,
     convert_sse_stream,
+    nvext::NvExt,
     openai::{
         audios::{AudioData, NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
         chat_completions::{NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse},

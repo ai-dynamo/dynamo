@@ -10,8 +10,9 @@ use super::{CompletionEcho, NvCreateCompletionResponse};
 use crate::{
     Annotated, DataStream,
     codec::{Message, SseCodecError},
-    common::{FinishReason, extensions::merge_response_nvext},
+    common::FinishReason,
     convert_sse_stream,
+    nvext::merge_response_nvext,
     openai::ParsingOptions,
 };
 

@@ -15,8 +15,8 @@ use super::{
 use crate::{
     Annotated,
     codec::{Message, SseCodecError},
-    common::extensions::merge_response_nvext,
     convert_sse_stream,
+    nvext::merge_response_nvext,
     openai::ParsingOptions,
 };
 

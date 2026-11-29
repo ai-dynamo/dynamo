@@ -33,10 +33,10 @@ use dynamo_frontend_protocols::response_merge::{
 };
 use dynamo_frontend_protocols::{
     common::{
-        extensions::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
         llm_backend::{LLMEngineOutput, PreprocessedRequest},
         preprocessor::{BootstrapInfo, PrefillResult, TraceLink},
     },
+    nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
     request_state::tracker::RequestPhase,
 };
 use dynamo_model_card::local_model::runtime_config::DISAGG_PREFILL_CANCEL_ANYTIME_V1;

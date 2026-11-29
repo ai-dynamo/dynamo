@@ -99,12 +99,10 @@ use dynamo_runtime::protocols::annotated::{Annotated, AnnotationsProvider};
 use crate::tokenizers::traits::Tokenizer;
 use dynamo_frontend_protocols::{
     TokenIdType,
-    common::{
-        OutputOptionsProvider, SamplingOptionsProvider, StopConditionsProvider,
-        extensions::{
-            AgentHints, NvExtProvider, merge_response_nvext, request_cache_salt,
-            routing_constraints_to_kv,
-        },
+    common::{OutputOptionsProvider, SamplingOptionsProvider, StopConditionsProvider},
+    nvext::{
+        AgentHints, NvExtProvider, merge_response_nvext, request_cache_salt,
+        routing_constraints_to_kv,
     },
     openai::{
         DeltaGeneratorExt, ParsingOptions,
@@ -1821,8 +1819,8 @@ fn attach_agent_context_from_context(
     context: &PipelineContext<()>,
 ) {
     if let Ok(agent_context) = context
-        .get::<dynamo_frontend_protocols::common::extensions::AgentContext>(
-            dynamo_frontend_protocols::common::extensions::AGENT_CONTEXT_CONTEXT_KEY,
+        .get::<dynamo_frontend_protocols::common::preprocessor::AgentContext>(
+            dynamo_frontend_protocols::nvext::AGENT_CONTEXT_CONTEXT_KEY,
         )
     {
         request.agent_context = Some(agent_context.as_ref().clone());
@@ -1833,9 +1831,7 @@ fn attach_image_cache_scope_from_context(
     request: &mut PreprocessedRequest,
     context: &PipelineContext<()>,
 ) {
-    use dynamo_frontend_protocols::common::extensions::{
-        SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId,
-    };
+    use dynamo_frontend_protocols::nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId};
 
     if let Ok(session_affinity) = context.get::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY) {
         request.image_cache_scope = Some(session_affinity.as_str().to_owned());
@@ -1845,7 +1841,7 @@ fn attach_image_cache_scope_from_context(
 /// Start the tracker's arrival age from the time a gateway reports it held the request, so a
 /// backend that orders admission by arrival counts the wait in front of this process too.
 fn apply_upstream_elapsed(context: &PipelineContext<()>, tracker: Option<&RequestTracker>) {
-    use dynamo_frontend_protocols::common::extensions::UPSTREAM_ELAPSED_CONTEXT_KEY;
+    use dynamo_frontend_protocols::nvext::UPSTREAM_ELAPSED_CONTEXT_KEY;
 
     if let Some(tracker) = tracker
         && let Ok(upstream_elapsed) =
@@ -2053,7 +2049,7 @@ impl<R: OutputOptionsProvider> OutputOptionsProvider for NormalizedArgsRequest<'
 }
 
 impl<R: NvExtProvider> NvExtProvider for NormalizedArgsRequest<'_, R> {
-    fn nvext(&self) -> Option<&dynamo_frontend_protocols::common::extensions::NvExt> {
+    fn nvext(&self) -> Option<&dynamo_frontend_protocols::nvext::NvExt> {
         self.inner.nvext()
     }
 
@@ -10475,10 +10471,12 @@ mod extra_args_media_copy_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_frontend_protocols::common::extensions::{AGENT_CONTEXT_CONTEXT_KEY, AgentContext};
     use dynamo_frontend_protocols::common::metrics::ANNOTATION_LLM_METRICS;
     use dynamo_frontend_protocols::common::preprocessor::MultimodalData;
     use dynamo_frontend_protocols::common::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_frontend_protocols::{
+        common::preprocessor::AgentContext, nvext::AGENT_CONTEXT_CONTEXT_KEY,
+    };
     use dynamo_protocols::types::{
         ChatChoiceStream, ChatCompletionStreamResponseDelta, CreateChatCompletionStreamResponse,
         FinishReason, Role,
@@ -15322,7 +15320,7 @@ mod tests {
 
     #[test]
     fn routing_priorities_keep_strict_tier_independent() {
-        let hints = dynamo_frontend_protocols::common::extensions::AgentHints {
+        let hints = dynamo_frontend_protocols::nvext::AgentHints {
             priority: Some(-3),
             strict_priority: Some(7),
             ..Default::default()
@@ -16985,7 +16983,7 @@ mod tests {
 
     #[test]
     fn upstream_elapsed_in_the_context_starts_the_tracker_from_it() {
-        use dynamo_frontend_protocols::common::extensions::UPSTREAM_ELAPSED_CONTEXT_KEY;
+        use dynamo_frontend_protocols::nvext::UPSTREAM_ELAPSED_CONTEXT_KEY;
         use std::time::Duration;
 
         let mut context = PipelineContext::new(());
@@ -17035,9 +17033,7 @@ mod tests {
 
     #[test]
     fn attach_request_context_metadata_keeps_affinity_separate_from_agent_context() {
-        use dynamo_frontend_protocols::common::extensions::{
-            SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId,
-        };
+        use dynamo_frontend_protocols::nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId};
 
         let agent_context = AgentContext {
             session_id: "agent-session".to_string(),

@@ -1,8 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+//! Dynamo's `nvext` extension to the client APIs: the request field ([`NvExt`]), the response
+//! field ([`NvExtResponse`]), and the HTTP header policy that fills and overrides them.
+//!
+//! This is client API. The parts of it a worker also receives are defined in
+//! [`crate::common`], next to the messages that carry them.
+
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use axum::http::HeaderMap;
@@ -19,7 +24,9 @@ use crate::common::FinishReason;
 use crate::common::llm_backend::PromptLogprobs;
 use crate::common::metadata_upload::ArtifactMode;
 pub use crate::common::metadata_upload::MetadataUpload;
-use crate::{common::timing::TimingInfo, request_state::tracker::RequestTracker};
+use crate::common::preprocessor::{AgentContext, RouterParams};
+use crate::common::timing::{TimingInfo, WorkerIdInfo};
+use crate::request_state::tracker::RequestTracker;
 
 /// Request-level taint constraints carried by `nvext.routing_constraints`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -29,82 +36,6 @@ pub struct RoutingConstraints {
     pub required_taints: HashSet<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub preferred_taints: HashMap<String, f32>,
-}
-
-/// Router-specific parameters carried via `nvext.router`.
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct RouterParams {
-    /// Target time-to-first-token in milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ttft_target: Option<f64>,
-
-    /// Target inter-token latency in milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub itl_target: Option<f64>,
-}
-
-/// Causal trigger that produced an incoming agent request.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum InputTrigger {
-    /// A new human/user message initiated the turn.
-    UserMessage,
-    /// A tool or function result was fed back, continuing the turn.
-    ToolResult,
-    /// Any request not triggered by a user message or tool result.
-    Other,
-}
-
-/// Identity metadata for agentic workloads.
-// Not `deny_unknown_fields`: `AgentContext` is part of the frontend->worker wire
-// format (`PreprocessedRequest.agent_context`), so additive fields must be tolerated
-// across the N-2 mixed-version compatibility window.
-#[derive(Serialize, Deserialize, Builder, Debug, Clone, PartialEq, Eq)]
-pub struct AgentContext {
-    /// Stable reasoning/tool session identifier.
-    pub session_id: String,
-
-    /// Optional parent session for subagents.
-    #[builder(default, setter(strip_option))]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_session_id: Option<String>,
-
-    /// Optional terminal marker for lifecycle-aware internal consumers.
-    #[builder(default, setter(strip_option))]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_final: Option<bool>,
-
-    /// Opaque coding-agent HTTP headers captured at ingress for this request.
-    ///
-    /// Names are lowercase; values retain their text and repetition order.
-    /// Capture includes open `x-claude-code-*` and `x-codex-*` families plus
-    /// supported session/subagent headers. It skips sensitive or non-text values
-    /// and bounds capture to 64 values, 16 KiB per value, and 32 KiB total
-    /// (including name bytes per value), omitting whole values over the limits.
-    /// Absence does not imply a negative signal. Consumers own interpretation,
-    /// including compaction, unknown values, and malformed embedded JSON.
-    /// Shared across pipeline clones; serialized as a JSON object of arrays.
-    #[builder(default)]
-    #[serde(default, skip_serializing_if = "agent_headers_empty")]
-    pub agent_headers: Arc<BTreeMap<String, Vec<String>>>,
-
-    /// Causal trigger that produced the request, derived from inbound request content.
-    #[builder(default, setter(strip_option))]
-    // Optional for v1.2/v1.3 payloads during the v1.4/v1.5 N-2 window.
-    // TODO(v1.6): Make required after v1.3 falls outside the N-2 window.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_trigger: Option<InputTrigger>,
-}
-
-impl AgentContext {
-    pub fn builder() -> AgentContextBuilder {
-        AgentContextBuilder::default()
-    }
-}
-
-fn agent_headers_empty(headers: &Arc<BTreeMap<String, Vec<String>>>) -> bool {
-    headers.is_empty()
 }
 
 /// Hints from the agent/caller about request characteristics.
@@ -605,22 +536,6 @@ pub fn routing_constraints_to_kv(
     }
 }
 
-/// Worker ID information for disaggregated serving.
-#[derive(ToSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct WorkerIdInfo {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prefill_worker_id: Option<u64>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prefill_dp_rank: Option<u32>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub decode_worker_id: Option<u64>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub decode_dp_rank: Option<u32>,
-}
-
 /// NVIDIA LLM response extensions.
 #[derive(ToSchema, Serialize, Deserialize, Debug, Clone)]
 pub struct NvExtResponse {
@@ -997,40 +912,6 @@ mod tests {
         fn unsupported_fields(&self) -> Option<&HashMap<String, serde_json::Value>> {
             Some(&self.unsupported_fields)
         }
-    }
-
-    #[test]
-    fn agent_context_accepts_missing_input_trigger() {
-        let context: AgentContext = serde_json::from_str(r#"{"session_id":"root"}"#).unwrap();
-        assert_eq!(context.input_trigger, None);
-    }
-
-    #[test]
-    fn agent_context_preserves_wire_compatibility() {
-        let context = serde_json::from_str::<AgentContext>(
-            r#"{"session_id":"root","compaction":{"trigger":"manual"}}"#,
-        )
-        .unwrap();
-        // Older frontends may send the optional normalized field. It never
-        // drove core behavior and is now ignored by tolerant wire readers.
-        assert!(context.agent_headers.is_empty());
-        assert_eq!(context.session_id, "root");
-        let wire = serde_json::to_value(context).unwrap();
-        assert!(wire.get("compaction").is_none());
-        assert!(wire.get("agent_headers").is_none());
-
-        #[derive(Deserialize)]
-        struct LegacyAgentContext {
-            session_id: String,
-            compaction: Option<serde_json::Value>,
-        }
-        let mut headers = HeaderMap::new();
-        headers.insert(HEADER_CODEX_THREAD_ID, "root".parse().unwrap());
-        headers.insert("x-codex-future", "unknown".parse().unwrap());
-        let wire = serde_json::to_value(agent_context_from_headers(&headers).unwrap()).unwrap();
-        let legacy: LegacyAgentContext = serde_json::from_value(wire).unwrap();
-        assert_eq!(legacy.session_id, "root");
-        assert!(legacy.compaction.is_none());
     }
 
     #[test]

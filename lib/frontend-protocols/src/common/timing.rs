@@ -8,7 +8,21 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::common::extensions::WorkerIdInfo;
+/// Worker ID information for disaggregated serving.
+#[derive(ToSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct WorkerIdInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_worker_id: Option<u64>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_dp_rank: Option<u32>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_worker_id: Option<u64>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_dp_rank: Option<u32>,
+}
 
 /// Data a standalone router (running the `PushRouter` bindings in its own process)
 /// hands back to the frontend on the engine output's `routing_data` field,

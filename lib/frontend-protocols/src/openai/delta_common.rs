@@ -9,10 +9,8 @@ use std::{
 use dynamo_protocols::types::{ChatCompletionStreamOptions, CompletionUsage};
 
 use crate::{
-    common::{
-        extensions::{NvExt, NvExtResponseFieldSelection},
-        llm_backend::BackendOutput,
-    },
+    common::llm_backend::BackendOutput,
+    nvext::{NvExt, NvExtResponseFieldSelection},
     request_state::tracker::RequestTracker,
 };
 

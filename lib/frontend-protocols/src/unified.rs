@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use dynamo_renderer::{OAIChatLikeRequest, TextInput};
 
-use crate::common::extensions::{NvExt, NvExtProvider};
+use crate::nvext::{NvExt, NvExtProvider};
 use crate::openai::chat_completions::NvCreateChatCompletionRequest;
 use crate::openai::common_ext::{CommonExt, CommonExtProvider};
 use crate::openai::{

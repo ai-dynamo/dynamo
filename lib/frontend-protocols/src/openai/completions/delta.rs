@@ -6,11 +6,8 @@ use std::sync::Arc;
 
 use super::{CompletionEcho, NvCreateCompletionRequest, NvCreateCompletionResponse};
 use crate::{
-    common::{
-        self,
-        extensions::{NvExtProvider, NvExtResponseInput},
-        llm_backend::PromptLogprobs,
-    },
+    common::{self, llm_backend::PromptLogprobs},
+    nvext::{NvExtProvider, NvExtResponseInput},
     openai::{
         convert_backend_top_logprobs,
         delta_common::{self, DeltaGeneratorOptions, DeltaGeneratorState},
@@ -585,9 +582,7 @@ mod tests {
         }
     }
 
-    fn make_request_with_nvext(
-        nvext: crate::common::extensions::NvExt,
-    ) -> NvCreateCompletionRequest {
+    fn make_request_with_nvext(nvext: crate::nvext::NvExt) -> NvCreateCompletionRequest {
         let mut request = create_test_request();
         request.nvext = Some(nvext);
         request
@@ -680,7 +675,7 @@ mod tests {
             inner,
             common: Default::default(),
             nvext: Some(
-                crate::common::extensions::NvExt::builder()
+                crate::nvext::NvExt::builder()
                     .extra_fields(fields)
                     .build()
                     .unwrap(),
@@ -965,7 +960,7 @@ mod tests {
 
     #[test]
     fn test_timing_extra_field_emits_timing_on_final_chunk() {
-        use crate::common::extensions::NvExt;
+        use crate::nvext::NvExt;
         let nvext = NvExt::builder()
             .extra_fields(vec!["timing".to_string()])
             .build()
@@ -989,7 +984,7 @@ mod tests {
 
     #[test]
     fn test_query_instance_id_emits_worker_id_and_token_ids() {
-        use crate::common::extensions::NvExt;
+        use crate::nvext::NvExt;
         let nvext = NvExt::builder()
             .annotations(vec!["query_instance_id:abc".to_string()])
             .build()
@@ -1024,7 +1019,7 @@ mod tests {
 
     #[test]
     fn test_routed_experts_extra_field_emits_routed_experts() {
-        use crate::common::extensions::NvExt;
+        use crate::nvext::NvExt;
         let nvext = NvExt::builder()
             .extra_fields(vec!["routed_experts".to_string()])
             .build()

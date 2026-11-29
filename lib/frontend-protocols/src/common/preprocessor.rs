@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +18,6 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::decoded_media::DecodedMediaDescriptor;
-use super::extensions::{AgentContext, RouterParams};
 use super::llm_backend::DecoderCheckpoint;
 use super::{OutputOptions, SamplingOptions, StopConditions};
 use crate::TokenIdType;
@@ -133,6 +132,82 @@ pub struct TraceLink {
     pub trace_id: String,
     /// W3C span_id of the predecessor span (16 hex chars).
     pub span_id: String,
+}
+
+/// Router-specific parameters carried via `nvext.router`.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RouterParams {
+    /// Target time-to-first-token in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_target: Option<f64>,
+
+    /// Target inter-token latency in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub itl_target: Option<f64>,
+}
+
+/// Causal trigger that produced an incoming agent request.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InputTrigger {
+    /// A new human/user message initiated the turn.
+    UserMessage,
+    /// A tool or function result was fed back, continuing the turn.
+    ToolResult,
+    /// Any request not triggered by a user message or tool result.
+    Other,
+}
+
+/// Identity metadata for agentic workloads.
+// Not `deny_unknown_fields`: `AgentContext` is part of the frontend->worker wire
+// format (`PreprocessedRequest.agent_context`), so additive fields must be tolerated
+// across the N-2 mixed-version compatibility window.
+#[derive(Serialize, Deserialize, Builder, Debug, Clone, PartialEq, Eq)]
+pub struct AgentContext {
+    /// Stable reasoning/tool session identifier.
+    pub session_id: String,
+
+    /// Optional parent session for subagents.
+    #[builder(default, setter(strip_option))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+
+    /// Optional terminal marker for lifecycle-aware internal consumers.
+    #[builder(default, setter(strip_option))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_final: Option<bool>,
+
+    /// Opaque coding-agent HTTP headers captured at ingress for this request.
+    ///
+    /// Names are lowercase; values retain their text and repetition order.
+    /// Capture includes open `x-claude-code-*` and `x-codex-*` families plus
+    /// supported session/subagent headers. It skips sensitive or non-text values
+    /// and bounds capture to 64 values, 16 KiB per value, and 32 KiB total
+    /// (including name bytes per value), omitting whole values over the limits.
+    /// Absence does not imply a negative signal. Consumers own interpretation,
+    /// including compaction, unknown values, and malformed embedded JSON.
+    /// Shared across pipeline clones; serialized as a JSON object of arrays.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "agent_headers_empty")]
+    pub agent_headers: Arc<BTreeMap<String, Vec<String>>>,
+
+    /// Causal trigger that produced the request, derived from inbound request content.
+    #[builder(default, setter(strip_option))]
+    // Optional for v1.2/v1.3 payloads during the v1.4/v1.5 N-2 window.
+    // TODO(v1.6): Make required after v1.3 falls outside the N-2 window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_trigger: Option<InputTrigger>,
+}
+
+impl AgentContext {
+    pub fn builder() -> AgentContextBuilder {
+        AgentContextBuilder::default()
+    }
+}
+
+fn agent_headers_empty(headers: &Arc<BTreeMap<String, Vec<String>>>) -> bool {
+    headers.is_empty()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -1371,5 +1446,43 @@ mod tests {
         received.tracker = Some(Arc::clone(&tracker));
         assert!(Arc::ptr_eq(received.ensure_tracker(), &tracker));
         assert!((0.0..1000.0).contains(&restamped(received)));
+    }
+
+    #[test]
+    fn agent_context_accepts_missing_input_trigger() {
+        let context: AgentContext = serde_json::from_str(r#"{"session_id":"root"}"#).unwrap();
+        assert_eq!(context.input_trigger, None);
+    }
+
+    #[test]
+    fn agent_context_preserves_wire_compatibility() {
+        use crate::agents::HEADER_CODEX_THREAD_ID;
+        use crate::nvext::agent_context_from_headers;
+        use axum::http::HeaderMap;
+
+        let context = serde_json::from_str::<AgentContext>(
+            r#"{"session_id":"root","compaction":{"trigger":"manual"}}"#,
+        )
+        .unwrap();
+        // Older frontends may send the optional normalized field. It never
+        // drove core behavior and is now ignored by tolerant wire readers.
+        assert!(context.agent_headers.is_empty());
+        assert_eq!(context.session_id, "root");
+        let wire = serde_json::to_value(context).unwrap();
+        assert!(wire.get("compaction").is_none());
+        assert!(wire.get("agent_headers").is_none());
+
+        #[derive(Deserialize)]
+        struct LegacyAgentContext {
+            session_id: String,
+            compaction: Option<serde_json::Value>,
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(HEADER_CODEX_THREAD_ID, "root".parse().unwrap());
+        headers.insert("x-codex-future", "unknown".parse().unwrap());
+        let wire = serde_json::to_value(agent_context_from_headers(&headers).unwrap()).unwrap();
+        let legacy: LegacyAgentContext = serde_json::from_value(wire).unwrap();
+        assert_eq!(legacy.session_id, "root");
+        assert!(legacy.compaction.is_none());
     }
 }

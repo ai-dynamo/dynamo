@@ -463,7 +463,7 @@ mod tests {
     use tokio::time::Instant;
 
     use crate::preprocessor::prompt::prompt_formatter_from_mdc;
-    use dynamo_frontend_protocols::common::extensions::{AgentHints, NvExt};
+    use dynamo_frontend_protocols::nvext::{AgentHints, NvExt};
     use dynamo_frontend_protocols::openai::responses::NvCreateResponse;
     use dynamo_model_card::model_card::ModelDeploymentCard;
 

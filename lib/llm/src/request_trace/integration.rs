@@ -252,7 +252,7 @@ mod tests {
     use super::*;
     use crate::request_trace::BUS;
     use crate::request_trace::RequestTraceEventSource;
-    use dynamo_frontend_protocols::common::extensions::{AgentContext, InputTrigger};
+    use dynamo_frontend_protocols::common::preprocessor::{AgentContext, InputTrigger};
     use dynamo_frontend_protocols::common::{OutputOptions, SamplingOptions, StopConditions};
 
     struct TrackerDropStream {

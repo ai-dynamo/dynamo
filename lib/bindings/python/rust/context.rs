@@ -11,8 +11,9 @@
 // `set_status` operations mirror the OTel `Span` API.
 
 use dynamo_backend_common::FirstTokenNotifier;
-use dynamo_frontend_protocols::common::extensions::{
-    AGENT_CONTEXT_CONTEXT_KEY, AgentContext, SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId,
+use dynamo_frontend_protocols::{
+    common::preprocessor::AgentContext,
+    nvext::{AGENT_CONTEXT_CONTEXT_KEY, SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
 };
 use dynamo_llm::http::service::response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders};
 use dynamo_runtime::logging::DistributedTraceContext;

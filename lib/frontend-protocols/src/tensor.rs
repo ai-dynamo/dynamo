@@ -20,7 +20,7 @@ use validator::Validate;
 // pub use aggregator::DeltaAggregator;
 
 // [gluo TODO] nvext is LLM specific, we really only use the annotation field
-pub use super::common::extensions::{NvExt, NvExtProvider};
+pub use crate::nvext::{NvExt, NvExtProvider};
 
 #[derive(Debug, Serialize, Clone, PartialEq, Deserialize)]
 // Self-describing encoding removes ambiguity between signed/unsigned and width variants.

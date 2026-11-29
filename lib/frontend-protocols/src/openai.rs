@@ -10,7 +10,7 @@ use super::{
     ContentProvider,
     common::{self, OutputOptionsProvider, SamplingOptionsProvider, StopConditionsProvider},
 };
-use crate::common::extensions::NvExt;
+use crate::nvext::NvExt;
 use crate::openai::common_ext::CommonExtProvider;
 use crate::types::TokenIdType;
 

@@ -14,6 +14,7 @@ pub mod agents;
 pub mod anthropic;
 pub mod codec;
 pub mod common;
+pub mod nvext;
 pub mod openai;
 pub mod request_state;
 pub mod response_merge;

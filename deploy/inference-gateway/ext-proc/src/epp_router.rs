@@ -27,7 +27,7 @@ use anyhow::Result;
 use tokio::sync::Semaphore;
 
 use dynamo_frontend_protocols::agents::HEADER_DYNAMO_SESSION_ID;
-use dynamo_frontend_protocols::common::extensions::{
+use dynamo_frontend_protocols::nvext::{
     AgentHints, HEADER_REQUEST_PRIORITY, HEADER_REQUEST_STRICT_PRIORITY, resolve_request_priority,
 };
 use dynamo_kv_router::plugins::RouterPluginRegistry;

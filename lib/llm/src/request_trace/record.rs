@@ -7,7 +7,7 @@ use std::time::UNIX_EPOCH;
 use crate::request_trace::RequestReplayMetrics;
 use crate::request_trace::RequestTraceEventSource;
 use crate::request_trace::RequestTracePayload;
-use dynamo_frontend_protocols::common::extensions::AgentContext;
+use dynamo_frontend_protocols::common::preprocessor::AgentContext;
 use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 
 use super::RequestTraceEventType;

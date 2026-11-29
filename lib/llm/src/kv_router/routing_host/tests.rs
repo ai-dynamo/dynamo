@@ -44,10 +44,8 @@ use crate::{
     migration::Migration,
 };
 use dynamo_frontend_protocols::{
-    common::{
-        extensions::{AgentContextBuilder, SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
-        preprocessor::{MmRoutingInfo, RoutingHints},
-    },
+    common::preprocessor::{AgentContextBuilder, MmRoutingInfo, RoutingHints},
+    nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
     request_state::tracker::RequestTracker,
 };
 use dynamo_metrics::request::Metrics;
@@ -5760,7 +5758,7 @@ async fn explicit_worker_validation_preserves_precedence_and_discovery_membershi
     ];
     host.inner.client.override_instance_avail(vec![]);
     for (value, phase) in cases {
-        let _: dynamo_frontend_protocols::common::extensions::NvExt =
+        let _: dynamo_frontend_protocols::nvext::NvExt =
             serde_json::from_value(value.clone()).unwrap();
         let mut content = request();
         content.routing = Some(serde_json::from_value(value).unwrap());

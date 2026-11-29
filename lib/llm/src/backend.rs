@@ -1995,7 +1995,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sglang_local_stop_discards_all_suffix_tokens() {
-        use dynamo_frontend_protocols::common::extensions::NvExt;
+        use dynamo_frontend_protocols::nvext::NvExt;
 
         let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
         let backend = Backend::from_tokenizer(Tokenizer::from(tokenizer));

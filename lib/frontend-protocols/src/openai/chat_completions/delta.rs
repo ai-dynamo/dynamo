@@ -5,10 +5,8 @@ use std::{collections::HashSet, sync::Arc};
 
 use super::{NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse};
 use crate::{
-    common::{
-        self,
-        extensions::{NvExtProvider, NvExtResponseInput},
-    },
+    common,
+    nvext::{NvExtProvider, NvExtResponseInput},
     openai::{
         convert_backend_top_logprobs,
         delta_common::{self, DeltaGeneratorOptions, DeltaGeneratorState},
@@ -510,9 +508,7 @@ mod tests {
         );
     }
 
-    fn make_request_with_nvext(
-        nvext: crate::common::extensions::NvExt,
-    ) -> NvCreateChatCompletionRequest {
+    fn make_request_with_nvext(nvext: crate::nvext::NvExt) -> NvCreateChatCompletionRequest {
         let mut request = create_test_request();
         request.nvext = Some(nvext);
         request
@@ -828,7 +824,7 @@ mod tests {
             },
             common: Default::default(),
             nvext: Some(
-                crate::common::extensions::NvExt::builder()
+                crate::nvext::NvExt::builder()
                     .extra_fields(fields)
                     .build()
                     .unwrap(),
@@ -941,7 +937,7 @@ mod tests {
             let mut request = create_test_request();
             if include_nvext {
                 request.nvext = Some(
-                    crate::common::extensions::NvExt::builder()
+                    crate::nvext::NvExt::builder()
                         .extra_fields(vec!["prompt_logprobs".to_string()])
                         .build()
                         .expect("valid nvext"),
@@ -1148,7 +1144,7 @@ mod tests {
 
     #[test]
     fn test_timing_extra_field_emits_timing_on_final_chunk() {
-        use crate::common::extensions::NvExt;
+        use crate::nvext::NvExt;
         let nvext = NvExt::builder()
             .extra_fields(vec!["timing".to_string()])
             .build()
@@ -1172,7 +1168,7 @@ mod tests {
 
     #[test]
     fn test_query_instance_id_emits_worker_id_and_token_ids() {
-        use crate::common::extensions::NvExt;
+        use crate::nvext::NvExt;
         let nvext = NvExt::builder()
             .annotations(vec!["query_instance_id:abc".to_string()])
             .build()
@@ -1207,7 +1203,7 @@ mod tests {
 
     #[test]
     fn test_routed_experts_extra_field_emits_routed_experts() {
-        use crate::common::extensions::NvExt;
+        use crate::nvext::NvExt;
         let nvext = NvExt::builder()
             .extra_fields(vec!["routed_experts".to_string()])
             .build()

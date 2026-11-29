@@ -17,7 +17,7 @@ use super::{
     common_ext::{CommonExt, CommonExtProvider},
     validate,
 };
-use crate::common::extensions::{
+use crate::nvext::{
     NvExt, NvExtProvider, validate_completion_token_ids_single_choice,
     validate_metadata_upload_single_choice, validate_metadata_upload_stop_strings,
 };

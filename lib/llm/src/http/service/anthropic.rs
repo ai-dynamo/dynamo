@@ -42,12 +42,12 @@ use dynamo_frontend_protocols::anthropic::types::{
     AnthropicCreateMessageRequest, AnthropicErrorBody, AnthropicErrorResponse, AnthropicMessage,
     AnthropicMessageContent, AnthropicTool, SystemContent, chat_completion_to_anthropic_response,
 };
-use dynamo_frontend_protocols::common::extensions::{
+use dynamo_frontend_protocols::common::input_trigger::classify_anthropic_request;
+use dynamo_frontend_protocols::nvext::{
     AGENT_CONTEXT_CONTEXT_KEY, SESSION_AFFINITY_CONTEXT_KEY, agent_context_from_headers,
     apply_cache_salt_header_override, apply_header_routing_overrides,
     has_non_cache_salt_routing_headers, session_affinity_from_headers,
 };
-use dynamo_frontend_protocols::common::input_trigger::classify_anthropic_request;
 use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
     NvCreateChatCompletionStreamResponse, aggregator::ChatCompletionAggregator,
@@ -1630,7 +1630,7 @@ pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_frontend_protocols::common::extensions::parse_nvext;
+    use dynamo_frontend_protocols::nvext::parse_nvext;
 
     fn request_with_nvext() -> AnthropicCreateMessageRequest {
         serde_json::from_value(serde_json::json!({

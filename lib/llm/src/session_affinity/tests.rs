@@ -16,10 +16,8 @@ use super::{
 };
 use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
 use dynamo_frontend_protocols::{
-    common::{
-        extensions::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
-        preprocessor::RoutingHints,
-    },
+    common::preprocessor::RoutingHints,
+    nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
     request_state::tracker::RequestPhase,
 };
 use dynamo_session_affinity::host::MAX_SESSION_AFFINITY_ID_BYTES;

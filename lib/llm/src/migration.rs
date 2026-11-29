@@ -15,10 +15,10 @@ use crate::session_affinity::explicit_target;
 use dynamo_frontend_protocols::{
     TokenIdType,
     common::{
-        extensions::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
         llm_backend::{BackendOutput, DecoderCheckpoint, LLMEngineOutput, PreprocessedRequest},
         preprocessor::MultimodalData,
     },
+    nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
     request_state::{migration::MigrationState, tracker::RequestPhase},
 };
 use dynamo_metrics::request::Metrics;
