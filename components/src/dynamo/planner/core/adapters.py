@@ -102,10 +102,8 @@ class PrefillPlanner(NativePlannerBase):
     require_decode = False
 
     async def _bootstrap_regression(self) -> None:
-        # Always drive ``_install_benchmark_fpms`` even when no benchmark
-        # data exists (fpms=None). The orchestrator path needs an
-        # empty-but-present regression installed so runtime FPM observation
-        # has somewhere to accumulate samples.
+        # Install even when fpms is None: the orchestrator path needs an empty
+        # regression so runtime FPM observations have somewhere to accumulate.
         fpms = await _fetch_benchmark_fpms(self, SubComponentType.PREFILL)
         await self._install_benchmark_fpms(prefill_fpms=fpms)
 
@@ -161,9 +159,8 @@ class DisaggPlanner(NativePlannerBase):
     require_decode = True
 
     async def _bootstrap_regression(self) -> None:
-        # Fetch each role separately, so one role's missing benchmark does
-        # not affect the other, then install both in one call so the
-        # orchestrator path does one ``bootstrap_from_fpms`` instead of two.
+        # Fetch roles separately so one missing benchmark does not affect the
+        # other; install both at once so the orchestrator bootstraps once.
         prefill_fpms = await _fetch_benchmark_fpms(self, SubComponentType.PREFILL)
         decode_fpms = await _fetch_benchmark_fpms(self, SubComponentType.DECODE)
         await self._install_benchmark_fpms(
