@@ -47,8 +47,8 @@ use dynamo_frontend_protocols::{
             LLMEngineOutput, PreprocessedRequest, TopLogprobs,
         },
         preprocessor::PreprocessedEmbeddingRequest,
-        timing::RequestTracker,
     },
+    request_state::tracker::RequestTracker,
 };
 use dynamo_protocols::types::StopReason;
 

@@ -2192,7 +2192,8 @@ impl ModelManager {
     /// load does not double-count the decode component's active sequences. Returns false when LoRA
     /// serving is disabled.
     fn should_start_lora_load_feed(lora_enabled: bool, worker_type: &str) -> bool {
-        lora_enabled && worker_type == dynamo_frontend_protocols::common::timing::WORKER_TYPE_DECODE
+        lora_enabled
+            && worker_type == dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE
     }
 
     fn hicache_cache_for(
@@ -3348,7 +3349,7 @@ mod tests {
                 16,
                 Some(config),
                 None,
-                dynamo_frontend_protocols::common::timing::WORKER_TYPE_DECODE,
+                dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE,
                 Some("test-model".to_string()),
                 false,
             )
@@ -3488,7 +3489,9 @@ mod tests {
 
     #[test]
     fn lora_load_feed_starts_for_aggregated_and_decode_not_prefill() {
-        use dynamo_frontend_protocols::common::timing::{WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL};
+        use dynamo_frontend_protocols::request_state::tracker::{
+            WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL,
+        };
         // Aggregated and disaggregated-decode deployments both route via WORKER_TYPE_DECODE
         // (create_kv_router_from_endpoint maps any non-prefill, active-block-tracking endpoint to
         // it), so the LoRA load feed must start for that worker type — otherwise the controller

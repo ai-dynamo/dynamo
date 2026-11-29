@@ -8,10 +8,12 @@ use std::{
 
 use dynamo_protocols::types::{ChatCompletionStreamOptions, CompletionUsage};
 
-use crate::common::{
-    extensions::{NvExt, NvExtResponseFieldSelection},
-    llm_backend::BackendOutput,
-    timing::RequestTracker,
+use crate::{
+    common::{
+        extensions::{NvExt, NvExtResponseFieldSelection},
+        llm_backend::BackendOutput,
+    },
+    request_state::tracker::RequestTracker,
 };
 
 /// Configuration options for the [`DeltaGenerator`], controlling response behavior.

@@ -32,10 +32,8 @@ use crate::{
 };
 use dynamo_frontend_protocols::{
     Annotated,
-    common::{
-        FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest,
-        timing::RequestTracker,
-    },
+    common::{FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest},
+    request_state::tracker::RequestTracker,
     response_merge::PREFILL_OUTPUT_ANNOTATION,
     systemone::{
         VllmScoreCollector, build_native_score_request, causal_scoring_request,

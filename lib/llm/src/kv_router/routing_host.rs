@@ -41,12 +41,12 @@ use crate::{
     },
 };
 use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
-use dynamo_frontend_protocols::common::{
-    FinishReason,
-    extensions::SessionAffinityId,
-    llm_backend::LLMEngineOutput,
-    preprocessor::owned_abort_error,
-    timing::{RequestPhase, RoutingData, WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL},
+use dynamo_frontend_protocols::{
+    common::{
+        FinishReason, extensions::SessionAffinityId, llm_backend::LLMEngineOutput,
+        preprocessor::owned_abort_error, timing::RoutingData,
+    },
+    request_state::tracker::{RequestPhase, WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL},
 };
 
 mod builder;

@@ -14,9 +14,9 @@ use std::{sync::Arc, time::Duration};
 use super::replica_sync::SessionAffinityUpdate;
 use super::{SessionAffinityMode, replica_sync::ReplicaSyncRuntime};
 use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
-use dynamo_frontend_protocols::common::{
-    extensions::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
-    timing::RequestPhase,
+use dynamo_frontend_protocols::{
+    common::extensions::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
+    request_state::tracker::RequestPhase,
 };
 use dynamo_runtime::{
     engine::AsyncEngineContext,

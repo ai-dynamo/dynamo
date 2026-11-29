@@ -19,7 +19,7 @@ use crate::common::FinishReason;
 use crate::common::llm_backend::PromptLogprobs;
 use crate::common::metadata_upload::ArtifactMode;
 pub use crate::common::metadata_upload::MetadataUpload;
-use crate::common::timing::{RequestTracker, TimingInfo};
+use crate::{common::timing::TimingInfo, request_state::tracker::RequestTracker};
 
 /// Request-level taint constraints carried by `nvext.routing_constraints`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -1992,30 +1992,33 @@ mod tests {
         );
     }
 
-    fn tracker_with_prefill_worker() -> std::sync::Arc<crate::common::timing::RequestTracker> {
-        use crate::common::timing::{RequestTracker, WORKER_TYPE_PREFILL};
+    fn tracker_with_prefill_worker() -> std::sync::Arc<crate::request_state::tracker::RequestTracker>
+    {
+        use crate::request_state::tracker::{RequestTracker, WORKER_TYPE_PREFILL};
         let tracker = std::sync::Arc::new(RequestTracker::new());
         tracker.record_worker(42, Some(0), WORKER_TYPE_PREFILL);
         tracker
     }
 
-    fn tracker_with_query_token_ids() -> std::sync::Arc<crate::common::timing::RequestTracker> {
-        use crate::common::timing::RequestTracker;
+    fn tracker_with_query_token_ids()
+    -> std::sync::Arc<crate::request_state::tracker::RequestTracker> {
+        use crate::request_state::tracker::RequestTracker;
         let tracker = std::sync::Arc::new(RequestTracker::new());
         tracker.set_external_query_token_ids(vec![11u32, 22, 33]);
         tracker
     }
 
-    fn tracker_with_prompt_token_ids() -> std::sync::Arc<crate::common::timing::RequestTracker> {
-        use crate::common::timing::RequestTracker;
+    fn tracker_with_prompt_token_ids()
+    -> std::sync::Arc<crate::request_state::tracker::RequestTracker> {
+        use crate::request_state::tracker::RequestTracker;
         let tracker = std::sync::Arc::new(RequestTracker::new());
         tracker.set_prompt_token_ids(vec![101u32, 102, 103]);
         tracker
     }
 
-    fn tracker_with_forwarded_worker_info() -> std::sync::Arc<crate::common::timing::RequestTracker>
-    {
-        use crate::common::timing::RequestTracker;
+    fn tracker_with_forwarded_worker_info()
+    -> std::sync::Arc<crate::request_state::tracker::RequestTracker> {
+        use crate::request_state::tracker::RequestTracker;
         let tracker = std::sync::Arc::new(RequestTracker::new());
         tracker.set_external_worker_info(WorkerIdInfo {
             prefill_worker_id: Some(7),

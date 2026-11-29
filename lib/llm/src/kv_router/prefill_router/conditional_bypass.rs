@@ -7,7 +7,9 @@ use dynamo_worker_selection::host::ConditionalDisaggDecisionInput;
 
 use super::PrefillRouter;
 use crate::kv_router::routing_host::{RoutePlan, RoutePlanSignals, is_cancelled};
-use dynamo_frontend_protocols::common::{llm_backend::PreprocessedRequest, timing::RequestPhase};
+use dynamo_frontend_protocols::{
+    common::llm_backend::PreprocessedRequest, request_state::tracker::RequestPhase,
+};
 
 /// An admitted decode route selected by `RoutingHost` together with the
 /// conditional-disagg policy's diagnostic signals.

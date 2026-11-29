@@ -10,12 +10,12 @@ use crate::{
         self,
         extensions::{NvExtProvider, NvExtResponseInput},
         llm_backend::PromptLogprobs,
-        timing::RequestTracker,
     },
     openai::{
         convert_backend_top_logprobs,
         delta_common::{self, DeltaGeneratorOptions, DeltaGeneratorState},
     },
+    request_state::tracker::RequestTracker,
     types::TokenIdType,
 };
 use dynamo_tokenizers::traits::Tokenizer;
@@ -560,8 +560,11 @@ impl crate::openai::DeltaGeneratorExt<NvCreateCompletionResponse> for DeltaGener
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::{self, llm_backend::BackendOutput, timing::WORKER_TYPE_PREFILL};
     use crate::openai::DeltaGeneratorExt;
+    use crate::{
+        common::{self, llm_backend::BackendOutput},
+        request_state::tracker::WORKER_TYPE_PREFILL,
+    };
     use dynamo_protocols::types::{CreateCompletionRequestArgs, Prompt};
 
     fn create_test_request() -> NvCreateCompletionRequest {

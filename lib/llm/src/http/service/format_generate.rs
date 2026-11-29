@@ -39,7 +39,7 @@ use crate::generate_format::{
 use dynamo_frontend_protocols::Annotated;
 use dynamo_frontend_protocols::common::llm_backend::{LLMEngineOutput, PreprocessedRequest};
 use dynamo_frontend_protocols::common::preprocessor::RequestContinuation;
-use dynamo_frontend_protocols::common::timing::RequestTracker;
+use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 use dynamo_frontend_protocols::response_merge::PREFILL_OUTPUT_ANNOTATION;
 use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
 use dynamo_http_server::request::get_body_limit;

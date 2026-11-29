@@ -13,10 +13,10 @@ use crate::request_trace::{
     AgentContextTraceState, RequestReplayMetrics, SharedFinishReasonMetadata,
 };
 use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
-use dynamo_frontend_protocols::common::timing::RequestTracker;
 use dynamo_frontend_protocols::openai::{
     chat_completions::NvCreateChatCompletionStreamResponse, completions::NvCreateCompletionResponse,
 };
+use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 
 struct RequestTraceRequestEndState {
     request_tracker: Arc<RequestTracker>,

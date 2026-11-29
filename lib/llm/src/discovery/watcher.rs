@@ -32,7 +32,7 @@ use crate::{
     worker_type::WorkerType,
 };
 use dynamo_frontend_protocols::common::preprocessor::PreprocessedEmbeddingRequest;
-use dynamo_frontend_protocols::common::timing::WORKER_TYPE_DECODE;
+use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::types::generic::realtime::{
     DynamoRealtimeClientEvent, RealtimeServerEvent,
 };

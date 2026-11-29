@@ -71,7 +71,7 @@ use dynamo_frontend_protocols::common::preprocessor::{
     MultimodalData, MultimodalDataMap, MultimodalItemRef, MultimodalUuidMap,
     PreprocessedRequestBuilder, RoutingHints,
 };
-use dynamo_frontend_protocols::common::timing::RequestTracker;
+use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
 use dynamo_model_card::local_model::runtime_config::{
     ModelRuntimeConfig, SGLANG_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
@@ -660,7 +660,7 @@ pub(crate) const DEFAULT_THINKING_MODE_RUNTIME_KEY: &str = "default_thinking_mod
 /// frontend's own recordings (when present) take precedence over the forwarded values.
 fn drain_router_routing_data(
     data: &mut Option<BackendOutput>,
-    tracker: Option<&dynamo_frontend_protocols::common::timing::RequestTracker>,
+    tracker: Option<&dynamo_frontend_protocols::request_state::tracker::RequestTracker>,
 ) {
     let Some(routing_data) = data.as_mut().and_then(|d| d.routing_data.take()) else {
         return;
@@ -21883,8 +21883,8 @@ mod tests {
     /// parser initialization must follow the actual decode worker.
     #[tokio::test]
     async fn glm_json_stream_uses_the_selected_worker_contract() {
-        use dynamo_frontend_protocols::common::timing::WORKER_TYPE_DECODE;
         use dynamo_frontend_protocols::openai::GuidedToolConstraint;
+        use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
         use std::time::Duration;
 
         let native_immediate = || glm_json_timing_config(Some(serde_json::json!(false)), None);

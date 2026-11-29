@@ -20,10 +20,10 @@ use crate::request_trace::{
 use dynamo_frontend_protocols::common::FinishReason as BackendFinishReason;
 use dynamo_frontend_protocols::common::extensions::AgentContext;
 use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
-use dynamo_frontend_protocols::common::timing::RequestTracker;
 use dynamo_frontend_protocols::openai::{
     chat_completions::NvCreateChatCompletionStreamResponse, completions::NvCreateCompletionResponse,
 };
+use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 use dynamo_model_card::local_model::LocalModel;
 
 #[derive(Clone, Debug, Default)]
@@ -569,13 +569,13 @@ fn tool_events_namespace(local_model: &LocalModel) -> String {
 mod tests {
     use std::{thread, time::Duration};
 
-    use dynamo_frontend_protocols::common::{
-        self,
-        timing::{RequestTracker, WORKER_TYPE_DECODE},
-    };
     use dynamo_frontend_protocols::openai::{
         chat_completions::NvCreateChatCompletionStreamResponse,
         completions::NvCreateCompletionResponse,
+    };
+    use dynamo_frontend_protocols::{
+        common,
+        request_state::tracker::{RequestTracker, WORKER_TYPE_DECODE},
     };
     use dynamo_protocols::types::{
         ChatChoiceStream, ChatCompletionMessageToolCallChunk, ChatCompletionStreamResponseDelta,

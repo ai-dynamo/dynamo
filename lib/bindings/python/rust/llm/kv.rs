@@ -62,8 +62,8 @@ use dynamo_model_card::router_config::LoadThresholdConfig as RsLoadThresholdConf
 use llm_rs::kv_router::RoutingHost;
 type RsRoutingHost = RoutingHost;
 type RsManagedKvRouter = llm_rs::kv_router::ManagedKvRouter;
-use dynamo_frontend_protocols::common::timing::RequestTracker;
 use dynamo_frontend_protocols::common::{OutputOptions, SamplingOptions, StopConditions};
+use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 use llm_rs::kv_router::publisher::{KvEventSourceConfig, create_stored_blocks};
 use llm_rs::session_affinity::{
     MAX_SESSION_AFFINITY_TTL_SECS, SessionAffinityMode as RsSessionAffinityMode,
@@ -1988,9 +1988,9 @@ fn infer_metric_worker_type(
         || component.to_lowercase().contains("prefill")
         || endpoint.to_lowercase().contains("prefill");
     if endpoint_is_prefill || !track_active_blocks {
-        dynamo_frontend_protocols::common::timing::WORKER_TYPE_PREFILL
+        dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL
     } else {
-        dynamo_frontend_protocols::common::timing::WORKER_TYPE_DECODE
+        dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE
     }
 }
 
@@ -2060,15 +2060,15 @@ mod metric_worker_type_tests {
     fn preserves_prefill_fallback_before_discovery() {
         assert_eq!(
             infer_metric_worker_type("prod", "prefill-workers", "generate", true),
-            dynamo_frontend_protocols::common::timing::WORKER_TYPE_PREFILL
+            dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL
         );
         assert_eq!(
             infer_metric_worker_type("prod", "workers", "generate", false),
-            dynamo_frontend_protocols::common::timing::WORKER_TYPE_PREFILL
+            dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL
         );
         assert_eq!(
             infer_metric_worker_type("prod", "decode-workers", "generate", true),
-            dynamo_frontend_protocols::common::timing::WORKER_TYPE_DECODE
+            dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE
         );
     }
 
@@ -2264,7 +2264,7 @@ async fn create_kv_router_from_endpoint(
                     None,
                     None,
                     if metric_worker_type
-                        == dynamo_frontend_protocols::common::timing::WORKER_TYPE_PREFILL
+                        == dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL
                     {
                         llm_rs::kv_router::RouterLoadSource::Prefill
                     } else {

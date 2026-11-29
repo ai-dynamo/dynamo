@@ -191,8 +191,8 @@ use dynamo_frontend_protocols::{
     common::{
         llm_backend::LLMEngineOutput,
         preprocessor::{PreprocessedRequest, RoutingHints},
-        timing::RequestTracker,
     },
+    request_state::tracker::RequestTracker,
     systemone::build_native_score_request,
 };
 use dynamo_model_card::model_card::ModelDeploymentCard;

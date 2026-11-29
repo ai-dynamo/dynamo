@@ -395,7 +395,7 @@ pub trait DeltaGeneratorExt<ResponseType: Send + 'static + std::fmt::Debug>:
 
     /// Returns the request tracker if available, for accessing worker timing metrics.
     /// Implementors that own request timing data must override this method.
-    fn tracker(&self) -> Option<std::sync::Arc<common::timing::RequestTracker>> {
+    fn tracker(&self) -> Option<std::sync::Arc<crate::request_state::tracker::RequestTracker>> {
         None
     }
 }

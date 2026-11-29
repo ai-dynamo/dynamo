@@ -8,13 +8,13 @@ use crate::{
     common::{
         self,
         extensions::{NvExtProvider, NvExtResponseInput},
-        timing::RequestTracker,
     },
     openai::{
         convert_backend_top_logprobs,
         delta_common::{self, DeltaGeneratorOptions, DeltaGeneratorState},
         token_to_utf8_bytes,
     },
+    request_state::tracker::RequestTracker,
     types::TokenIdType,
 };
 
@@ -415,8 +415,11 @@ impl crate::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamResponse> for 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::{self, llm_backend::BackendOutput, timing::WORKER_TYPE_PREFILL};
     use crate::openai::DeltaGeneratorExt;
+    use crate::{
+        common::{self, llm_backend::BackendOutput},
+        request_state::tracker::WORKER_TYPE_PREFILL,
+    };
     use dynamo_protocols::types::{
         ChatCompletionRequestMessage, ChatCompletionRequestUserMessage,
         ChatCompletionRequestUserMessageContent, CompletionTokensDetails, CompletionUsage,

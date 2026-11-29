@@ -43,10 +43,12 @@ use crate::{
     lora::{LoraReplicaConfig, LoraRoutingTable, LoraStateTracker},
     migration::Migration,
 };
-use dynamo_frontend_protocols::common::{
-    extensions::{AgentContextBuilder, SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
-    preprocessor::{MmRoutingInfo, RoutingHints},
-    timing::RequestTracker,
+use dynamo_frontend_protocols::{
+    common::{
+        extensions::{AgentContextBuilder, SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
+        preprocessor::{MmRoutingInfo, RoutingHints},
+    },
+    request_state::tracker::RequestTracker,
 };
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;

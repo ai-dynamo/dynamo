@@ -33,7 +33,7 @@ use crate::{
     },
     session_affinity::{SessionAffinityMode, create_affinity_coordinator},
 };
-use dynamo_frontend_protocols::common::timing::WORKER_TYPE_PREFILL;
+use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL;
 use dynamo_model_card::{model_card::ModelDeploymentCard, router_config::RouterConfig};
 
 /// What the prefill worker set's cards say about how to route to it.

@@ -148,6 +148,7 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 | Log target before | Log target now |
 | :---- | :---- |
 | `dynamo_llm::protocols` and the modules below it, for example `dynamo_llm::protocols::openai::chat_completions::aggregator` | the same path under `dynamo_frontend_protocols` without the `protocols` segment, for example `dynamo_frontend_protocols::openai::chat_completions::aggregator` |
+| `dynamo_llm::protocols::common::timing` | `dynamo_frontend_protocols::request_state::tracker` |
 | `dynamo_llm::types` | `dynamo_frontend_protocols::types` |
 
   > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm` or to `dynamo_llm::protocols` must also name `dynamo_frontend_protocols` or the new target, for example `dynamo_frontend_protocols=<level>`. There is no runtime alias, so the old directive no longer selects these lines.

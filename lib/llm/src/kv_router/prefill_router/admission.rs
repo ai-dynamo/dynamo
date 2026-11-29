@@ -13,9 +13,9 @@ use dynamo_runtime::{
 };
 
 use super::{PrefillCompletion, PrefillError, PrefillRouter, handoff::PrefillTask};
-use dynamo_frontend_protocols::common::{
-    llm_backend::{FinishReason, LLMEngineOutput},
-    timing::RequestTracker,
+use dynamo_frontend_protocols::{
+    common::llm_backend::{FinishReason, LLMEngineOutput},
+    request_state::tracker::RequestTracker,
 };
 
 impl PrefillRouter {
@@ -296,7 +296,7 @@ mod tests {
                                 let tracker = Arc::new(RequestTracker::new());
                                 let permit = tracker
                                     .set_phase(
-                                        dynamo_frontend_protocols::common::timing::RequestPhase::Prefill,
+                                        dynamo_frontend_protocols::request_state::tracker::RequestPhase::Prefill,
                                     )
                                     .await;
                                 router.spawn_prefill_task(response, Some(tracker), permit)

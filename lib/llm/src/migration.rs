@@ -18,8 +18,8 @@ use dynamo_frontend_protocols::{
         extensions::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
         llm_backend::{BackendOutput, DecoderCheckpoint, LLMEngineOutput, PreprocessedRequest},
         preprocessor::{MigrationState, MultimodalData},
-        timing::RequestPhase,
     },
+    request_state::tracker::RequestPhase,
 };
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::model_card::ModelDeploymentCard;
@@ -1117,9 +1117,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_frontend_protocols::common::{
-        GuidedDecodingOptions, OutputOptions, SamplingOptions, StopConditions,
-        preprocessor::RoutingHints, timing::RequestTracker,
+    use dynamo_frontend_protocols::{
+        common::{
+            GuidedDecodingOptions, OutputOptions, SamplingOptions, StopConditions,
+            preprocessor::RoutingHints,
+        },
+        request_state::tracker::RequestTracker,
     };
     use dynamo_metrics::request::Metrics;
     use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};

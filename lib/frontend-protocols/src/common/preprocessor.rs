@@ -22,9 +22,9 @@ use uuid::Uuid;
 use super::decoded_media::DecodedMediaDescriptor;
 use super::extensions::{AgentContext, RouterParams};
 use super::llm_backend::DecoderCheckpoint;
-use super::timing::{RequestPhase, RequestTracker};
 use super::{OutputOptions, SamplingOptions, StopConditions};
 use crate::TokenIdType;
+use crate::request_state::tracker::{RequestPhase, RequestTracker};
 
 /// Routing hints for directing requests to specific workers.
 /// These fields are extracted from nvext and used by the router to determine
