@@ -19,6 +19,11 @@ REPO_ROOT = SCRIPT_DIR.parent.parent.parent
 DEFAULT_FERN_ROOT = SCRIPT_DIR.parent
 DEFAULT_RELEASES_DATA = DEFAULT_FERN_ROOT / "components" / "releases.data.ts"
 
+# The shared generated-output helper lives in the repository's root scripts/.
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.append(str(REPO_ROOT / "scripts"))
+import generated_output  # noqa: E402
+
 
 def _outputs(fern_root: Path, reference: RustReference) -> dict[Path, str]:
     """Build every generated Rust output in one pass."""
@@ -43,17 +48,15 @@ def _apply_outputs(
     """
     stale = []
     for path, rendered in outputs.items():
-        current = path.read_text(encoding="utf-8") if path.is_file() else None
-        if current == rendered:
+        if path.is_file() and generated_output.is_current(path, rendered):
             print(f"{path.name}: unchanged")
             continue
         stale.append(path.name)
         if check:
             print(f"{path.name}: STALE (regeneration would change it)")
             continue
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(rendered, encoding="utf-8")
-        print(f"{path.name}: wrote {len(rendered.encode('utf-8'))} bytes")
+        written = generated_output.write(path, rendered, parents=True)
+        print(f"{path.name}: wrote {written} bytes")
     if check and stale:
         if not blame_branch:
             print(

@@ -66,6 +66,11 @@ NAV_YML = FERN_DIR / "index.yml"
 OVERVIEW_MDX = FERN_DIR / "pages" / "recipes" / "model-recipes" / "overview.mdx"
 STYLES_TSX = FERN_DIR / "components" / "RecipeStyles.tsx"
 
+# The shared generated-output helper lives in the repository's root scripts/.
+if str(FERN_DIR.parents[1] / "scripts") not in sys.path:
+    sys.path.append(str(FERN_DIR.parents[1] / "scripts"))
+import generated_output  # noqa: E402
+
 PROVIDER_KEY = re.compile(r"^[a-z0-9]+$")
 GENERATION = re.compile(r"^[0-9]+(\.[0-9]+)*$")
 # A version number in a title: not a size suffix (120B, 2.4T, A3B) and not a
@@ -526,13 +531,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"gen_recipe_nav: {err}", file=sys.stderr)
         return 1
 
-    stale = [p for p, text in outputs.items() if p.read_text(encoding="utf-8") != text]
+    stale = [
+        p for p, text in outputs.items() if not generated_output.is_current(p, text)
+    ]
     for path in stale:
         rel = path.relative_to(FERN_DIR.parent.parent)
         if args.check:
             print(f"stale: {rel}", file=sys.stderr)
         else:
-            path.write_text(outputs[path], encoding="utf-8")
+            generated_output.write(path, outputs[path])
             print(f"updated: {rel}")
     if args.check and stale:
         print(

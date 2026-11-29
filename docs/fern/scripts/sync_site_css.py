@@ -25,6 +25,11 @@ BLOCK = re.compile(
     re.DOTALL,
 )
 
+# The shared generated-output helper lives in the repository's root scripts/.
+if str(ROOT.parents[1] / "scripts") not in sys.path:
+    sys.path.append(str(ROOT.parents[1] / "scripts"))
+import generated_output  # noqa: E402
+
 
 def main() -> int:
     check = "--check" in sys.argv[1:]
@@ -45,7 +50,8 @@ def main() -> int:
         )
         return 1
     updated = BLOCK.sub(lambda m: m.group(1) + css.rstrip("\n") + m.group(2), footer)
-    if updated == footer:
+    # footer was read as text, which turns CRLF into LF, so compare bytes.
+    if generated_output.is_current(FOOTER, updated):
         print("sync_site_css: SITE_CSS is in sync")
         return 0
     if check:
@@ -55,7 +61,7 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    FOOTER.write_text(updated)
+    generated_output.write(FOOTER, updated)
     print("sync_site_css: SITE_CSS regenerated from main.css")
     return 0
 

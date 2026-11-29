@@ -41,6 +41,11 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_FERN_ROOT = SCRIPT_DIR.parent
 REPO_ROOT = SCRIPT_DIR.parent.parent.parent
 
+# The shared generated-output helper lives in the repository's root scripts/.
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.append(str(REPO_ROOT / "scripts"))
+import generated_output  # noqa: E402
+
 
 def _module_page_path(fern_root: Path, module: Module) -> Path:
     return fern_root / "pages" / "reference" / "api" / "python" / f"{module.slug}.mdx"
@@ -71,17 +76,15 @@ def _apply_outputs(
     """
     stale: list[str] = []
     for path, new_text in outputs.items():
-        old_text = path.read_text(encoding="utf-8") if path.is_file() else None
-        if new_text == old_text:
+        if path.is_file() and generated_output.is_current(path, new_text):
             print(f"{path.name}: unchanged")
             continue
         stale.append(path.name)
         if check:
             print(f"{path.name}: STALE (regeneration would change it)")
         else:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(new_text, encoding="utf-8")
-            print(f"{path.name}: wrote {len(new_text.encode('utf-8'))} bytes")
+            written = generated_output.write(path, new_text, parents=True)
+            print(f"{path.name}: wrote {written} bytes")
     if check and stale:
         if not blame_branch:
             print(

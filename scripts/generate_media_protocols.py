@@ -45,6 +45,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import generated_output
+
 REPO = Path(__file__).resolve().parent.parent
 SCHEMAS = REPO / "lib/llm/src/protocols/openai/media_schemas"
 MODELS = REPO / "components/src/dynamo/common/protocols"
@@ -248,8 +250,10 @@ def main() -> int:
         stale = [
             f"{module}_protocol.py"
             for module in MODULES
-            if (Path(tmp) / f"{module}_protocol.py").read_text()
-            != (MODELS / f"{module}_protocol.py").read_text()
+            if not generated_output.is_current(
+                MODELS / f"{module}_protocol.py",
+                (Path(tmp) / f"{module}_protocol.py").read_text(encoding="utf-8"),
+            )
         ]
     if stale:
         print(

@@ -249,6 +249,19 @@ def test_check_mode_detects_rust_page_drift(
     assert gen_rust_api.main(["--fern-root", str(workspace), "--check"]) == 1
 
 
+def test_check_mode_detects_crlf_rust_page_and_write_restores_lf(
+    workspace: Path,
+    cached_reference: rust_api_discovery.RustReference,
+) -> None:
+    assert gen_rust_api.main(["--fern-root", str(workspace)]) == 0
+    page = workspace / "pages" / "reference" / "api" / "rust" / "README.mdx"
+    lf = page.read_bytes()
+    page.write_bytes(lf.replace(b"\n", b"\r\n"))
+    assert gen_rust_api.main(["--fern-root", str(workspace), "--check"]) == 1
+    assert gen_rust_api.main(["--fern-root", str(workspace)]) == 0
+    assert page.read_bytes() == lf
+
+
 def test_rust_page_is_registered_and_linked_from_the_landing() -> None:
     index = (FERN_ROOT / "index.yml").read_text(encoding="utf-8")
     landing = (FERN_ROOT / "pages" / "reference" / "api" / "README.mdx").read_text(

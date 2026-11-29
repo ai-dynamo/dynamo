@@ -490,6 +490,17 @@ def test_check_mode_flags_mdx_shell_drift(workspace: Path) -> None:
     assert gen_kubernetes_api.main(["--fern-root", str(fern), "--check"]) == 1
 
 
+def test_check_mode_flags_crlf_mdx_and_write_restores_lf(workspace: Path) -> None:
+    fern = workspace / "docs" / "fern"
+    assert gen_kubernetes_api.main(["--fern-root", str(fern)]) == 0
+    mdx = fern / "pages" / "reference" / "kubernetes-api" / "full-api-reference.mdx"
+    lf = mdx.read_bytes()
+    mdx.write_bytes(lf.replace(b"\n", b"\r\n"))
+    assert gen_kubernetes_api.main(["--fern-root", str(fern), "--check"]) == 1
+    assert gen_kubernetes_api.main(["--fern-root", str(fern)]) == 0
+    assert mdx.read_bytes() == lf
+
+
 # ---------------------------------------------------------------------------
 # Cross-checks against the shipped tree
 # ---------------------------------------------------------------------------

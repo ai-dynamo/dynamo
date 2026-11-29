@@ -24,6 +24,12 @@ OUTPUT_PATHS = (
 GENERATED_WARNING = "Generated file. Do not edit this checked-in copy."
 REGENERATE_COMMAND = "python3 scripts/generate_kustomize_openapi.py"
 
+# Tests load this module by file path, so its own directory may not be on
+# sys.path.
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.append(str(REPO_ROOT / "scripts"))
+import generated_output  # noqa: E402
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
@@ -193,7 +199,7 @@ def main() -> int:
         stale = [
             path
             for path in OUTPUT_PATHS
-            if not path.exists() or path.read_text(encoding="utf-8") != rendered
+            if not path.exists() or not generated_output.is_current(path, rendered)
         ]
         if not stale:
             return 0
@@ -206,8 +212,7 @@ def main() -> int:
         return 1
 
     for path in OUTPUT_PATHS:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(rendered, encoding="utf-8")
+        generated_output.write(path, rendered, parents=True)
     return 0
 
 

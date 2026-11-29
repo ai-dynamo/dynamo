@@ -83,6 +83,11 @@ ASSETS_DIR = SCRIPT_DIR.parent / "assets"
 JSON_PATH = ASSETS_DIR / "releases.json"
 ATOM_PATH = ASSETS_DIR / "releases-atom.xml"
 
+# The shared generated-output helper lives in the repository's root scripts/.
+if str(SCRIPT_DIR.parents[2] / "scripts") not in sys.path:
+    sys.path.append(str(SCRIPT_DIR.parents[2] / "scripts"))
+import generated_output  # noqa: E402
+
 # Canonical prod host; notesHref values are absolute site paths (/dynamo/...).
 PROD_HOST = "https://docs.nvidia.com"
 PROD_BASE = f"{PROD_HOST}/dynamo"
@@ -1408,20 +1413,16 @@ def main(argv: list[str]) -> int:
             if path.is_relative_to(REFERENCE_DIR)
             else path.name
         )
-        # Compare and write raw bytes: read_text() would normalize CRLF away,
-        # letting a wrongly-encoded output pass as "unchanged" (and --check
-        # as fresh) without ever being healed.
-        old_bytes = path.read_bytes() if path.is_file() else None
-        new_bytes = new_text.encode("utf-8")
-        if new_bytes == old_bytes:
+        # Bytes that are not valid UTF-8 are stale here, not an error.
+        if path.is_file() and generated_output.is_current(path, new_text, strict=False):
             print(f"{name}: unchanged")
             continue
         stale.append(name)
         if args.check:
             print(f"{name}: STALE (regeneration would change it)")
         else:
-            path.write_bytes(new_bytes)
-            print(f"{name}: wrote {len(new_bytes)} bytes")
+            written = generated_output.write(path, new_text)
+            print(f"{name}: wrote {written} bytes")
 
     if args.check and stale:
         print(
