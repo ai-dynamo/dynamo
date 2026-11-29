@@ -588,7 +588,7 @@ pub(super) fn spawn_zmq_listener(
                 record.clone(),
                 ready,
                 generation,
-                cancel.clone(),
+                cancel,
             ) => result,
         };
         if let Err(error) = result {

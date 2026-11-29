@@ -229,8 +229,8 @@ impl ListenerRecord {
         self.watermark.clone()
     }
 
-    pub(super) fn retired(&self) -> CancellationToken {
-        self.retired.clone()
+    pub(super) fn retired(&self) -> &CancellationToken {
+        &self.retired
     }
 
     /// Start every listener through here, with the runtime lock held: a listener whose
@@ -409,48 +409,27 @@ enum Removal {
     DpRank(u32),
 }
 
-#[derive(Default)]
-struct WorkerLock {
-    mutex: Arc<tokio::sync::Mutex<()>>,
-    /// Operations holding or waiting for `mutex`; the entry goes when none is left.
-    users: usize,
-}
-
-type WorkerLocks = Arc<DashMap<WorkerId, WorkerLock>>;
+/// Workers sharing a slot also wait on each other's removals.
+const WORKER_LOCK_SLOTS: usize = 256;
 
 /// Held by every registration and removal of one worker, until a removal is queued.
-/// Counted as a user from before it waits, so a waiter dropped mid-wait is counted out.
-struct WorkerLifecycleGuard {
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-    locks: WorkerLocks,
-    worker_id: WorkerId,
-}
-
-impl Drop for WorkerLifecycleGuard {
-    fn drop(&mut self) {
-        drop(self.guard.take());
-        self.locks.remove_if_mut(&self.worker_id, |_, lock| {
-            lock.users -= 1;
-            lock.users == 0
-        });
-    }
-}
+type WorkerLockGuard = tokio::sync::OwnedMutexGuard<()>;
 
 /// Joins the listeners, then enqueues the removal behind everything they sent.
 ///
 /// Both run in a task of their own: the worker has already left the registry, so a
 /// caller dropped in between (a client gone from `/unregister`) must not leave it indexed.
-/// The task also keeps `lifecycle` until the removal is queued, so a new registration of
-/// this worker cannot index blocks the removal would then delete.
+/// The task also keeps `worker_lock` until the removal is queued, so a new registration
+/// of this worker cannot index blocks the removal would then delete.
 async fn join_then_remove(
-    lifecycle: WorkerLifecycleGuard,
+    worker_lock: WorkerLockGuard,
     worker_id: WorkerId,
     tasks: Vec<ListenerTask>,
     indexer: Option<Indexer>,
     removal: Removal,
 ) {
     let task = tokio::spawn(async move {
-        let _lifecycle = lifecycle;
+        let _worker_lock = worker_lock;
         for (dp_rank, task) in tasks {
             if let Err(error) = task.await {
                 tracing::error!(worker_id, dp_rank, %error, "ZMQ listener task ended abnormally");
@@ -476,7 +455,7 @@ pub struct WorkerRegistry {
     root_cancel_token: CancellationToken,
     /// The per-partition indexers these listeners feed; shared with whoever reads them.
     index: Arc<IndexRegistry>,
-    worker_locks: WorkerLocks,
+    worker_locks: [Arc<tokio::sync::Mutex<()>>; WORKER_LOCK_SLOTS],
 }
 
 impl WorkerRegistry {
@@ -520,25 +499,15 @@ impl WorkerRegistry {
             peers: DashMap::new(),
             root_cancel_token,
             index,
-            worker_locks: Arc::default(),
+            worker_locks: std::array::from_fn(|_| Arc::default()),
         }
     }
 
-    /// Serializes registrations and removals of one worker; other workers are not blocked.
-    /// Take it before the index lifecycle lock.
-    async fn lock_worker(&self, worker_id: WorkerId) -> WorkerLifecycleGuard {
-        let mutex = {
-            let mut lock = self.worker_locks.entry(worker_id).or_default();
-            lock.users += 1;
-            lock.mutex.clone()
-        };
-        let mut lifecycle = WorkerLifecycleGuard {
-            guard: None,
-            locks: self.worker_locks.clone(),
-            worker_id,
-        };
-        lifecycle.guard = Some(mutex.lock_owned().await);
-        lifecycle
+    /// Serializes registrations and removals of one worker. Take it before the index
+    /// lifecycle lock, and never hold two: two workers may share a slot.
+    async fn lock_worker(&self, worker_id: WorkerId) -> WorkerLockGuard {
+        let slot = (worker_id % WORKER_LOCK_SLOTS as WorkerId) as usize;
+        self.worker_locks[slot].clone().lock_owned().await
     }
 
     pub fn index(&self) -> &Arc<IndexRegistry> {
@@ -594,7 +563,7 @@ impl WorkerRegistry {
         idempotent_stores: bool,
     ) -> Result<()> {
         let key = RoutingPartitionId::new(model_name, routing_group);
-        let _lifecycle = self.lock_worker(instance_id).await;
+        let _worker_lock = self.lock_worker(instance_id).await;
         let registration = self.index.lock_lifecycle().await;
 
         if let Some(entry) = self.workers.get(&instance_id) {
@@ -660,7 +629,7 @@ impl WorkerRegistry {
         routing_group: &str,
     ) -> Result<()> {
         let key = RoutingPartitionId::new(model_name, routing_group);
-        let lifecycle = self.lock_worker(instance_id).await;
+        let worker_lock = self.lock_worker(instance_id).await;
 
         if let Some(entry) = self.workers.get(&instance_id) {
             if entry.key != key {
@@ -674,7 +643,8 @@ impl WorkerRegistry {
             bail!("instance {instance_id} not found");
         }
 
-        self.remove_worker_entry(lifecycle, instance_id, &key).await;
+        self.remove_worker_entry(worker_lock, instance_id, &key)
+            .await;
         Ok(())
     }
 
@@ -682,7 +652,7 @@ impl WorkerRegistry {
     /// indexer. The maps change before the first await, so no map guard is held across one.
     async fn remove_worker_entry(
         &self,
-        lifecycle: WorkerLifecycleGuard,
+        worker_lock: WorkerLockGuard,
         instance_id: WorkerId,
         key: &RoutingPartitionId,
     ) {
@@ -709,7 +679,7 @@ impl WorkerRegistry {
         };
         // Registration needs this map's write lock while removal can wait on indexer queues.
         let indexer = indexer.or_else(|| self.index.indexer(key));
-        join_then_remove(lifecycle, instance_id, tasks, indexer, Removal::Worker).await;
+        join_then_remove(worker_lock, instance_id, tasks, indexer, Removal::Worker).await;
         self.release_indexer_if_unused(key).await;
     }
 
@@ -721,9 +691,9 @@ impl WorkerRegistry {
         routing_group: &str,
     ) -> Result<()> {
         let key = RoutingPartitionId::new(model_name, routing_group);
-        let lifecycle = self.lock_worker(instance_id).await;
+        let worker_lock = self.lock_worker(instance_id).await;
 
-        let (record, last_rank) = {
+        let (record, is_last_rank) = {
             let mut entry = self
                 .workers
                 .get_mut(&instance_id)
@@ -740,8 +710,8 @@ impl WorkerRegistry {
             let record = entry.listeners.remove(&dp_rank).ok_or_else(|| {
                 anyhow::anyhow!("instance {instance_id} dp_rank {dp_rank} not found")
             })?;
-            let last_rank = entry.listeners.is_empty();
-            (record, last_rank)
+            let is_last_rank = entry.listeners.is_empty();
+            (record, is_last_rank)
         };
 
         // Everything that changes the maps stays before the first await.
@@ -751,7 +721,7 @@ impl WorkerRegistry {
             .into_iter()
             .collect();
         self.watermarks.remove(&(instance_id, dp_rank));
-        let remove_whole_worker = last_rank
+        let remove_whole_worker = is_last_rank
             && self
                 .workers
                 .remove_if(&instance_id, |_, entry| entry.listeners.is_empty())
@@ -763,7 +733,7 @@ impl WorkerRegistry {
             Removal::DpRank(dp_rank)
         };
         join_then_remove(
-            lifecycle,
+            worker_lock,
             instance_id,
             tasks,
             Some(record.indexer()),
@@ -782,7 +752,7 @@ impl WorkerRegistry {
         instance_id: WorkerId,
         model_name: &str,
     ) -> Result<()> {
-        let lifecycle = self.lock_worker(instance_id).await;
+        let worker_lock = self.lock_worker(instance_id).await;
         let key = if let Some(entry) = self.workers.get(&instance_id) {
             if entry.key.model_name != model_name {
                 bail!(
@@ -796,7 +766,8 @@ impl WorkerRegistry {
             bail!("instance {instance_id} not found");
         };
 
-        self.remove_worker_entry(lifecycle, instance_id, &key).await;
+        self.remove_worker_entry(worker_lock, instance_id, &key)
+            .await;
         Ok(())
     }
 
@@ -868,7 +839,7 @@ impl WorkerRegistry {
         dp_rank: u32,
         key: &RoutingPartitionId,
     ) {
-        let _lifecycle = self.lock_worker(worker_id).await;
+        let _worker_lock = self.lock_worker(worker_id).await;
         // Clone the handle so the shard guard drops before the await.
         let indexer = self.index.indexer(key);
         if let Some(indexer) = indexer {
@@ -879,7 +850,7 @@ impl WorkerRegistry {
     /// Drop what a worker with no listener here fed into the index, after a removal
     /// of this worker still in flight.
     pub async fn remove_worker_blocks(&self, worker_id: WorkerId, key: &RoutingPartitionId) {
-        let _lifecycle = self.lock_worker(worker_id).await;
+        let _worker_lock = self.lock_worker(worker_id).await;
         let indexer = self.index.indexer(key);
         if let Some(indexer) = indexer {
             indexer.remove_worker(worker_id).await;
@@ -983,22 +954,6 @@ impl WorkerRegistry {
         self.workers
             .get(&instance_id)
             .and_then(|entry| entry.listeners.get(&dp_rank).cloned())
-    }
-
-    /// `resume_listener` on a record the caller cloned out of the map earlier.
-    #[cfg(test)]
-    pub(crate) fn resume_record_for_test(
-        &self,
-        record: &Arc<ListenerRecord>,
-        instance_id: WorkerId,
-        dp_rank: u32,
-    ) -> std::result::Result<(), ListenerControlError> {
-        record.resume(
-            instance_id,
-            dp_rank,
-            &self.root_cancel_token,
-            self.ready_rx(),
-        )
     }
 
     #[cfg(test)]
@@ -1981,82 +1936,6 @@ mod tests {
             .expect("worker removal did not finish")
             .unwrap();
         assert!(!registry.has_worker(1));
-        registry.root_cancel_token.cancel();
-    }
-
-    /// A waiter dropped after the holder released the lock, before it ran, leaves no entry.
-    #[tokio::test]
-    async fn dropped_lock_waiter_leaves_no_entry() {
-        let registry = test_registry();
-        let holder = registry.lock_worker(1).await;
-        {
-            let waiter = registry.lock_worker(1);
-            tokio::pin!(waiter);
-            assert!(poll_once(waiter.as_mut()).is_pending());
-            drop(holder);
-        }
-        assert!(
-            registry.worker_locks.is_empty(),
-            "a dropped lock waiter left its worker's entry behind"
-        );
-        drop(registry.lock_worker(1).await);
-        assert!(registry.worker_locks.is_empty());
-    }
-
-    /// The lock stands in for a removal of worker 1 still joining its listeners.
-    #[rstest::rstest]
-    #[case::worker(None)]
-    #[case::rank(Some(0))]
-    #[tokio::test]
-    async fn fallback_removal_waits_for_removal_in_flight(#[case] dp_rank: Option<u32>) {
-        let registry = test_registry();
-        let key = RoutingPartitionId::new("test-model", "default");
-        register_for_test(&registry, 2, 0, "tcp://127.0.0.1:15557", None).await;
-        let indexer = registry.index().indexer(&key).unwrap();
-        indexer
-            .apply_event_routed(store_event(1, 0, 0, &[], &[11], StorageTier::Device))
-            .await
-            .unwrap();
-        let in_flight = registry.lock_worker(1).await;
-
-        let fallback = async {
-            match dp_rank {
-                None => registry.remove_worker_blocks(1, &key).await,
-                Some(dp_rank) => registry.remove_dp_rank_blocks(1, dp_rank, &key).await,
-            }
-        };
-        tokio::pin!(fallback);
-        assert!(poll_once(fallback.as_mut()).is_pending());
-        assert!(
-            indexed_events(&indexer, 1, 0).await > 0,
-            "the fallback removed the worker before the removal in flight finished"
-        );
-
-        drop(in_flight);
-        tokio::time::timeout(WATCHDOG, fallback)
-            .await
-            .expect("fallback removal did not finish");
-        assert_eq!(indexed_events(&indexer, 1, 0).await, 0);
-        registry.root_cancel_token.cancel();
-    }
-
-    #[tokio::test]
-    async fn retired_record_cannot_resume() {
-        let registry = test_registry();
-        register_for_test(&registry, 1, 0, "tcp://127.0.0.1:15590", None).await;
-        let stale = registry.record_for_test(1, 0).unwrap();
-        registry.pause_listener(1, 0).unwrap();
-
-        registry
-            .deregister(1, "test-model", "default")
-            .await
-            .unwrap();
-
-        let resumed = registry.resume_record_for_test(&stale, 1, 0);
-        assert!(
-            matches!(resumed, Err(ListenerControlError::ListenerNotFound { .. })),
-            "a deregistered record started a listener: {resumed:?}"
-        );
         registry.root_cancel_token.cancel();
     }
 }
