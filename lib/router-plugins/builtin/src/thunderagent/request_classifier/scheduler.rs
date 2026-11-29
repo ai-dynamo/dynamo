@@ -327,7 +327,7 @@ impl State {
         }
         let (required, resume) = match program {
             // A paused program resumes once a rank has room under the resume ceiling.
-            Some(program) => (self.buffered_program_tokens(program), true),
+            Some(program) => (self.resume_cost(program, input_tokens), true),
             // A new program fits wherever its first turn fits.
             None => (self.request_cost(input_tokens), false),
         };
@@ -742,7 +742,6 @@ impl State {
             .map(|(_, Reverse(worker))| worker)
     }
 
-    /// Free room on `worker` under `ceiling`, plus [`Self::preemptible_charge`].
     fn preemptible_room(
         &self,
         worker: WorkerWithDpRank,
@@ -789,7 +788,7 @@ impl State {
         };
         let (required, resume) = match self.programs.get(session_id) {
             Some(program) if program.lifecycle == ProgramLifecycle::Active => return 0,
-            Some(program) => (self.buffered_program_tokens(program), true),
+            Some(program) => (self.resume_cost(program, input_tokens), true),
             None => (self.request_cost(input_tokens), false),
         };
         let ceiling = self.admission_ceiling(resume);
@@ -1120,6 +1119,18 @@ impl State {
 
     fn buffered_program_tokens(&self, program: &Program) -> usize {
         current_token_total(program).saturating_add(self.config.buffer_per_program)
+    }
+
+    /// Room a paused program needs to resume with a turn of `input_tokens`. Class-aware mode
+    /// pauses other programs to make exactly this room, and [`Self::dispatched`] charges the
+    /// whole turn, so it also counts the pending input.
+    fn resume_cost(&self, program: &Program, input_tokens: usize) -> usize {
+        let retained = self.buffered_program_tokens(program);
+        if self.config.class_aware {
+            retained.max(self.request_cost(input_tokens))
+        } else {
+            retained
+        }
     }
 
     fn resume_program(&mut self, session_id: &str, worker: Option<WorkerWithDpRank>) -> bool {
@@ -1980,5 +1991,56 @@ mod tests {
         assert_eq!(state.programs["p"].lifecycle, ProgramLifecycle::Active);
         assert_eq!(state.programs["p"].assigned_worker, Some(worker(1)));
         assert_eq!(state.normal_usage[&worker(1)], 300);
+    }
+
+    #[test]
+    fn class_aware_resume_counts_the_pending_input() {
+        // Resume ceiling 0.8 of 1,000: 800.
+        let setup = |pending| {
+            let mut state = state(ThunderAgentConfig {
+                pause_threshold: 0.9,
+                pause_target: 0.7,
+                resume_hysteresis: 0.1,
+                class_aware: true,
+                ..config()
+            });
+            let caps = capacities(&[(1, 1_000)]);
+            let now = Instant::now();
+            // p of the first class is idle (charge 300) and r's turn is in flight (charge 500)
+            // when b's turn of the second class takes the rank to 1,000: p pauses. Then b is
+            // idle (charge 200): 700 used, 500 of it r's.
+            dispatch(&mut state, "p1", "p", 200, 0, worker(1), &caps, now);
+            complete(&mut state, "p1", worker(1), 200, &caps, now);
+            dispatch(&mut state, "r1", "r", 400, 0, worker(1), &caps, now);
+            dispatch(&mut state, "b1", "b", 100, 1, worker(1), &caps, now);
+            complete(&mut state, "b1", worker(1), 100, &caps, now);
+            assert_eq!(state.programs["p"].lifecycle, ProgramLifecycle::Paused);
+            assert_eq!(state.normal_usage[&worker(1)], 700);
+            register(&mut state, "p2", "p", pending, now);
+            (state, caps, now)
+        };
+
+        // p's next turn needs 300, which b's room covers.
+        let (mut state, caps, now) = setup(200);
+        assert_eq!(state.check("p2", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(
+            state.dispatched("p2", Some(worker(1)), Some(0), &caps, now),
+            (true, 1)
+        );
+        assert_eq!(state.programs["b"].lifecycle, ProgramLifecycle::Paused);
+        assert_eq!(state.normal_usage[&worker(1)], 800);
+
+        // A 600-token turn needs 700, more than b's room: p waits and b keeps running.
+        let (mut state, caps, now) = setup(600);
+        assert!(matches!(
+            state.check("p2", 0, &caps, now),
+            DispatchDecision::Hold { .. }
+        ));
+        assert_eq!(
+            state
+                .dispatched("p2", Some(worker(1)), Some(0), &caps, now)
+                .1,
+            0
+        );
     }
 }
