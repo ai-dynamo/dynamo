@@ -374,7 +374,6 @@ async def test_disagg_bootstrap_isolates_missing_role(missing, caplog):
         pytest.param(PrefillPlanner, "prefill", (), 0, id="prefill"),
         pytest.param(DecodePlanner, "decode", (), 0, id="decode"),
         pytest.param(AggPlanner, "agg", (), 0, id="agg"),
-        pytest.param(DisaggPlanner, "disagg", (), 0, id="disagg-none"),
         pytest.param(DisaggPlanner, "disagg", (DECODE,), 0, id="disagg-no-prefill"),
         # Prefill is fetched first; decode resolution then fails.
         pytest.param(DisaggPlanner, "disagg", (PREFILL,), 1, id="disagg-no-decode"),

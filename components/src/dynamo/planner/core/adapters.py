@@ -144,7 +144,7 @@ class AggPlanner(NativePlannerBase):
     async def _bootstrap_regression(self) -> None:
         # See PrefillPlanner._bootstrap_regression for rationale. The agg
         # worker is the decode worker, so its benchmark is the decode one.
-        fpms = await _fetch_benchmark_fpms(self, SubComponentType.DECODE, "agg")
+        fpms = await _fetch_benchmark_fpms(self, SubComponentType.DECODE, label="agg")
         await self._install_benchmark_fpms(agg_fpms=fpms)
 
     async def _apply_effects(self, effects: PlannerEffects) -> None:
