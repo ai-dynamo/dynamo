@@ -98,7 +98,7 @@ fn default_gain() -> f64 {
     4.0
 }
 fn default_spread_active_request_weight() -> f64 {
-    64.0
+    4000.0
 }
 fn default_dwell_cycles() -> u32 {
     4
@@ -421,7 +421,7 @@ mod tests {
 
     #[test]
     fn yaml_spread_active_request_weight_has_a_default_and_an_override() {
-        assert_eq!(parse("{}").unwrap().spread_active_request_weight, 64.0);
+        assert_eq!(parse("{}").unwrap().spread_active_request_weight, 4000.0);
         assert_eq!(
             parse("spread_active_request_weight: 128")
                 .unwrap()

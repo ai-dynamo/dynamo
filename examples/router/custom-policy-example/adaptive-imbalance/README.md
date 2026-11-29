@@ -38,7 +38,7 @@ Requests placed at random give each worker a count whose variance is about its m
 | `sigmoid_midpoint` | 0.5 | 0..1 | Imbalance at which the split is 0.5 |
 | `sigmoid_slope` | 10 | > 0 | Steepness of the sigmoid |
 | `gain` | 4.0 | >= 0 | How far the load weights rise at full split |
-| `spread_active_request_weight` | 64 | finite, >= 0 | Active-request weight added at full split, in KV blocks per in-flight request; 0 restores pure scaling |
+| `spread_active_request_weight` | 4000 | finite, >= 0 | Active-request weight added at full split, in KV blocks per in-flight request; 0 restores pure scaling |
 | `dwell_cycles` | 4 | integer >= 0 | Minimum cycles before the engaged state can change; 0 disables the dwell |
 | `stale_after_ms` | 5000 | >= `interval_ms` | Age after which the loop stops reading the last load sample and holds its state; the scorer refreshes the sample only when it scores a request, and a gap between requests says nothing about the pool's load, so the weights drain only when a new sample shows an even or idle pool |
 | `enter_threshold` | 0.6 | 0..1 | Smoothed imbalance that engages the loop |
