@@ -271,7 +271,6 @@ RUNTIME_NAMESPACE = "test-runtime-namespace"
 
 
 def _make_bootstrap_planner(cls, mode, *, roles_with_info):
-    """Create a planner whose benchmark installer is mocked."""
     planner, environment = _make_planner(
         cls, mode, roles_with_info=roles_with_info, port=0
     )
@@ -281,7 +280,6 @@ def _make_bootstrap_planner(cls, mode, *, roles_with_info):
 
 
 def _fetch_call(planner, role):
-    """Expected fetch_pre_deployment_metrics call for one role."""
     return call(
         runtime=planner.runtime,
         namespace=RUNTIME_NAMESPACE,
@@ -304,7 +302,6 @@ def _missing_data_warnings(caplog):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cls,mode,roles", MODES)
 async def test_bootstrap_fetches_owned_roles_and_installs_once(cls, mode, roles):
-    """Check each mode fetches its roles in order and installs their FPMs once."""
     planner = _make_bootstrap_planner(cls, mode, roles_with_info=roles)
     fpms = {role: [MagicMock(name=f"{role.value}-fpm")] for role in roles}
 
@@ -382,7 +379,6 @@ async def test_disagg_bootstrap_isolates_missing_role(missing, caplog):
 async def test_bootstrap_missing_worker_info_propagates(
     cls, mode, roles_with_info, fetched_roles
 ):
-    """Check missing worker info is not treated as missing benchmark data."""
     planner = _make_bootstrap_planner(cls, mode, roles_with_info=roles_with_info)
 
     with patch(FETCH, new=AsyncMock(return_value=[])) as fetch:
@@ -398,7 +394,6 @@ async def test_bootstrap_missing_worker_info_propagates(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cls,mode,roles", MODES)
 async def test_bootstrap_other_fetch_errors_propagate(cls, mode, roles):
-    """Check only PreDeploymentMetricsUnavailableError is swallowed."""
     planner = _make_bootstrap_planner(cls, mode, roles_with_info=roles)
 
     with patch(FETCH, new=AsyncMock(side_effect=ValueError("bad benchmark"))) as fetch:
