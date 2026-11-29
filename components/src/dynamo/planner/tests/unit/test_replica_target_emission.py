@@ -322,7 +322,6 @@ async def test_bootstrap_fetches_owned_roles_and_installs_once(cls, mode, roles)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cls,mode,roles", MODES)
 async def test_bootstrap_installs_none_and_warns_when_no_data(cls, mode, roles, caplog):
-    """Check missing benchmark data still installs once, with None, and warns."""
     planner = _make_bootstrap_planner(cls, mode, roles_with_info=roles)
 
     with (
@@ -343,7 +342,6 @@ async def test_bootstrap_installs_none_and_warns_when_no_data(cls, mode, roles, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("missing", [PREFILL, DECODE])
 async def test_disagg_bootstrap_isolates_missing_role(missing, caplog):
-    """Check one disagg role's missing data does not drop the other role's FPMs."""
     roles = (PREFILL, DECODE)
     planner = _make_bootstrap_planner(DisaggPlanner, "disagg", roles_with_info=roles)
     present = DECODE if missing == PREFILL else PREFILL
