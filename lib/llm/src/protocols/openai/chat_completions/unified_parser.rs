@@ -11477,7 +11477,7 @@ pub(crate) mod tests {
     }
 
     /// Parses one GLM-4.7 `probe(value=<raw>)` call on the batch and streaming paths
-    /// and returns a line for every path whose `value` differs from `expected`.
+    /// and returns a line for every path whose arguments differ from `{"value": expected}`.
     async fn glm47_value_mismatches(
         cases: &[(&serde_json::Value, &str, serde_json::Value)],
     ) -> Vec<String> {
@@ -11495,11 +11495,11 @@ pub(crate) mod tests {
             let native = format!(
                 "<tool_call>probe<arg_key>value</arg_key><arg_value>{raw}</arg_value></tool_call>"
             );
+            let expected = serde_json::json!({ "value": expected });
             for (path, actual) in glm47_arguments(&native, tools).await {
-                if actual["value"] != *expected {
+                if actual != expected {
                     failures.push(format!(
-                        "{path}: schema={schema} raw={raw} expected={expected} actual={}",
-                        actual["value"]
+                        "{path}: schema={schema} raw={raw} expected={expected} actual={actual}"
                     ));
                 }
             }
