@@ -13,12 +13,36 @@ We recommend using the [latest stable release](https://github.com/ai-dynamo/dyna
 
 Dynamo TensorRT-LLM integrates [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) engines into Dynamo's distributed runtime, enabling disaggregated serving, KV-aware routing, multi-node deployments, and request cancellation. It supports LLM inference, multimodal models, video diffusion, and advanced features like speculative decoding and attention data parallelism.
 
-## Experimental Sidecar
+## Features in Dynamo
 
-The experimental sidecar path runs the Dynamo worker outside TensorRT-LLM and
+Each feature page covers every engine; open its TensorRT-LLM tab. For every flag Dynamo adds, see the [Reference Guide](reference-guide.md).
+
+| Feature | What it gives you | Page |
+| --- | --- | --- |
+| Disaggregation | Prefill and decode on separate workers | [Disaggregation](../disaggregation.mdx) |
+| Multimodal | Image inputs and precomputed embeddings | [Multimodal](../multimodal.mdx) |
+| Speculative decoding | Draft models through the engine's own support | [Speculative Decoding](../../../../additional-resources/speculative-decoding/overview.mdx) |
+| KV cache transfer | Cache transceiver backends and settings for disaggregated serving | [KV Cache Transfer](../../../../additional-resources/tensorrt-llm-details/kv-cache-transfer.md) |
+| Observability | Dynamo worker metrics next to the engine's own | [Engine Observability](../observability.mdx) |
+
+Guides that apply only to TensorRT-LLM:
+
+| Feature | What it gives you | Page |
+| --- | --- | --- |
+| Logits processing | Modify next-token logits at every decoding step with your own processors | [Logits Processing](../../../../additional-resources/tensorrt-llm-details/logits-processing.md) |
+| DP rank routing | Route requests to attention data-parallel ranks by KV cache state | [DP Rank Routing](../../../../additional-resources/tensorrt-llm-details/dp-rank-routing.md) |
+| Custom container | Build the Dynamo TensorRT-LLM image yourself | [Building a Custom Container](../../../../additional-resources/tensorrt-llm-details/building-a-custom-container.md) |
+
+Worked examples for specific models and topologies are under **Examples**: [Multinode Examples](../../../../additional-resources/tensorrt-llm-details/multinode-examples.md), [Llama 4 with Eagle](../../../../additional-resources/tensorrt-llm-details/llama4-plus-eagle.md), [Gemma 3 Sliding Window](../../../../additional-resources/tensorrt-llm-details/gemma3-sliding-window.md), and [GPT-OSS](../../../../additional-resources/tensorrt-llm-details/gpt-oss.md). Pre-tuned per-model deployments are in Recipes.
+
+Which features combine with which is in the [Feature Support Matrix](#feature-support-matrix) below.
+
+## Run as a Sidecar
+
+**Experimental.** The sidecar path runs the Dynamo worker outside TensorRT-LLM and
 connects through TensorRT-LLM's native gRPC API. It keeps TensorRT-LLM's native
 server and argument surface while separating Dynamo and engine dependencies.
-See [TensorRT-LLM Sidecar](sidecar.md) for current readiness and a launch
+See [In-Process and Sidecar Engines](../../../concepts/system-architecture/sidecar-backends.mdx) for current readiness and a launch
 example.
 
 ## Feature Support Matrix
@@ -60,7 +84,7 @@ The matrix below shows which TensorRT-LLM feature pairs are validated to work to
 | **Speculative Decoding** | ✅ | ✅ | — | — | ✅ | ✅ | | ✅ | — |
 
 > **Notes:**
-> 1. **Multimodal Disaggregation**: Supports **EP/D** (Traditional) and **E/P/D** (Full Disaggregation) image flows, including image URLs and pre-computed embeddings. ([Source](multimodal.md))
+> 1. **Multimodal Disaggregation**: Supports **EP/D** (Traditional) and **E/P/D** (Full Disaggregation) image flows, including image URLs and pre-computed embeddings. ([Source](../multimodal.mdx))
 > 2. **Multimodal + KV-Aware Routing**: Image-aware KV routing is supported through the dedicated TRT-LLM MM Router Worker. It requires KV event publishing on the TRT-LLM workers. ([Source](../../../../../use-cases/image-understanding/vlm-performance-optimization/multimodal-kv-routing.md))
 > 3. **Request Cancellation**: Due to known issues, the TensorRT-LLM engine is temporarily not notified of request cancellations, meaning allocated resources for cancelled requests are not freed.
 
@@ -145,6 +169,6 @@ For full Kubernetes deployment instructions, see the [TensorRT-LLM Kubernetes De
 - **[Reference Guide](reference-guide.md)**: Features, configuration, and operational details
 - **[Examples](../../../../../recipes/cli-templates/tensorrt-llm.mdx)**: Local deployment launch scripts
 - **[KV Cache Transfer](../../../../additional-resources/tensorrt-llm-details/kv-cache-transfer.md)**: KV cache transfer methods for disaggregated serving
-- **[Observability](observability.md)**: Metrics and monitoring
+- **[Observability](../observability.mdx)**: Metrics and monitoring
 - **[Multinode Examples](../../../../additional-resources/tensorrt-llm-details/multinode-examples.md)**: Multi-node deployment with SLURM
 - **[Deploying TensorRT-LLM with Dynamo on Kubernetes](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends/trtllm/deploy/README.md)**: Kubernetes deployment guide

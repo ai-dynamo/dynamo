@@ -6,12 +6,33 @@ title: vLLM
 
 Dynamo vLLM integrates [vLLM](https://github.com/vllm-project/vllm) engines into Dynamo's distributed runtime, enabling disaggregated serving, KV-aware routing, and request cancellation while maintaining full compatibility with vLLM's native engine arguments. Dynamo leverages vLLM's native KV cache events, NIXL-based transfer mechanisms, and metric reporting to enable KV-aware routing and P/D disaggregation.
 
-## Experimental Sidecar
+## Features in Dynamo
 
-The experimental sidecar path runs the Dynamo worker outside vLLM and connects
+Each feature page covers every engine; open its vLLM tab. For every flag Dynamo adds, see the [Reference Guide](reference-guide.md).
+
+| Feature | What it gives you | Page |
+| --- | --- | --- |
+| Disaggregation | Prefill and decode on separate workers | [Disaggregation](../disaggregation.mdx) |
+| Multimodal | Image and video inputs; audio is experimental | [Multimodal](../multimodal.mdx) |
+| Speculative decoding | Draft models through the engine's own support | [Speculative Decoding](../../../../additional-resources/speculative-decoding/overview.mdx) |
+| KV cache offloading | Keep KV cache in host memory or storage | [Engine KV Cache Offloading](../kv-cache-offloading.mdx) |
+| Observability | Dynamo worker metrics next to the engine's own | [Engine Observability](../observability.mdx) |
+
+Guides that apply only to vLLM:
+
+| Feature | What it gives you | Page |
+| --- | --- | --- |
+| vLLM-Omni disaggregated serving | Split vLLM-Omni pipeline stages across workers | [vLLM-Omni Disaggregated Serving](vllm-omni-disaggregated-serving.md) |
+| Chat processor | vLLM's tokenizer, chat templates, and parsers in the frontend, in place of the default preprocessor | [Chat Processor](chat-processor.md) |
+
+Which features combine with which is in the [Feature Support Matrix](#feature-support-matrix) below.
+
+## Run as a Sidecar
+
+**Experimental.** The sidecar path runs the Dynamo worker outside vLLM and connects
 through vLLM's native gRPC API. It keeps vLLM's native server and argument
 surface while separating Dynamo and engine dependencies. See
-[vLLM Sidecar](sidecar.md) for current readiness and launch examples.
+[In-Process and Sidecar Engines](../../../concepts/system-architecture/sidecar-backends.mdx) for current readiness and launch examples.
 
 ## Installation
 
@@ -63,8 +84,8 @@ For development, use the [devcontainer](https://github.com/ai-dynamo/dynamo/tree
 | [**SLA-Based Planner**](../../planner/planner-guide.md) | ✅ | |
 | [**LMCache**](../../../../../cli/kv-cache-offloading/overview.mdx) | ✅ | CUDA 12.9 and arm64/aarch64 containers may require building LMCache from source |
 | [**FlexKV**](../../../../../cli/kv-cache-offloading/overview.mdx) | ✅ | Requires a separate FlexKV build |
-| [**Multimodal Support**](multimodal.md) | ✅ | Image, video, and audio input; generation via vLLM-Omni |
-| [**Observability**](observability.md) | ✅ | Metrics and monitoring |
+| [**Multimodal Support**](../multimodal.mdx) | ✅ | Image, video, and audio input; generation via vLLM-Omni |
+| [**Observability**](../observability.mdx) | ✅ | Metrics and monitoring |
 | **WideEP** | ✅ | Support for DeepEP |
 | **DP Rank Routing** | ✅ | [Hybrid load balancing](https://docs.vllm.ai/en/stable/serving/data_parallel_deployment/?h=external+dp#hybrid-load-balancing) via external DP rank control |
 | [**LoRA**](../../../../../cli/operations/lora-adapters.md) | ✅ | Dynamic loading/unloading from `file://`, `s3://`, and `hf://` sources; adapter-aware KV routing |
@@ -94,9 +115,9 @@ vLLM offers the broadest feature coverage in Dynamo, with full support for disag
 > **Notes:**
 > 1. **Multimodal + KV-Aware Routing**: Image-aware KV routing is supported in the documented vLLM paths. The default Rust frontend path supports model families handled by `llm-multimodal`; the Python chat-processor path delegates to vLLM's multimodal processor. ([Source](../../../../../use-cases/image-understanding/vlm-performance-optimization/multimodal-kv-routing.md))
 > 2. **KV-Aware LoRA Routing**: vLLM supports routing requests based on LoRA adapter affinity.
-> 3. **Audio Support**: vLLM supports audio models like Qwen2-Audio (experimental). ([Source](multimodal.md))
-> 4. **Video Support**: vLLM supports video input with frame sampling. ([Source](multimodal.md))
-> 5. **Speculative Decoding**: Eagle3 support documented. ([Source](../../../../additional-resources/speculative-decoding/speculative-decoding-with-vllm.md))
+> 3. **Audio Support**: vLLM supports audio models like Qwen2-Audio (experimental). ([Source](../multimodal.mdx))
+> 4. **Video Support**: vLLM supports video input with frame sampling. ([Source](../multimodal.mdx))
+> 5. **Speculative Decoding**: Eagle3 support documented. ([Source](../../../../additional-resources/speculative-decoding/overview.mdx))
 
 ## Quick Start
 
@@ -125,8 +146,8 @@ bash launch/agg.sh
 
 - **[Reference Guide](reference-guide.md)**: Configuration, arguments, and operational details
 - **[Examples](../../../../../recipes/cli-templates/vllm.mdx)**: Local deployment launch scripts
-- **[KV Cache Offloading](kv-cache-offloading.md)**: LMCache and FlexKV integrations
-- **[Observability](observability.md)**: Metrics and monitoring
+- **[KV Cache Offloading](../kv-cache-offloading.mdx)**: LMCache and FlexKV integrations
+- **[Observability](../observability.mdx)**: Metrics and monitoring
 - **[vLLM-Omni](../../../../../use-cases/diffusion/overview.md#install-the-backend)**: Image, video, and speech generation
 - **[Kubernetes Deployment](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends/vllm/deploy/README.md)**: Kubernetes deployment guide
 - **[vLLM Documentation](https://docs.vllm.ai/en/stable/)**: Upstream vLLM serve arguments

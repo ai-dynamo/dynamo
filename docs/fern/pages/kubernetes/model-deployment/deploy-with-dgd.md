@@ -262,6 +262,8 @@ vLLM and SGLang take tensor/pipeline/data parallelism as CLI flags (covered in t
 
 You normally do not need to set the top-level `spec.backendFramework` field — the operator infers the backend from the worker command. Set it explicitly (`vllm`, `sglang`, or `trtllm`) only when a feature needs the framework known up front, such as GMS failover, or when the operator cannot infer it from the worker command, which includes every native sidecar engine launch.
 
+To run the engine's own server image with a Dynamo sidecar instead of `python3 -m dynamo.<backend>`, see [Deploy with a Sidecar Engine](deploy-with-a-sidecar-engine.mdx).
+
 For per-backend setup and tuning, see [vLLM](../../developer-guide/knowledge-base/modular-components/backends/vllm/overview.md), [SGLang](../../developer-guide/knowledge-base/modular-components/backends/sglang/overview.md), and [TensorRT-LLM](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/overview.md).
 
 > [!NOTE]

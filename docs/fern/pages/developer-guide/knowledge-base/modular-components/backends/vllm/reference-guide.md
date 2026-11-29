@@ -219,6 +219,6 @@ Dynamo supports [request migration](../../../../../kubernetes/fault-tolerance/re
 
 - **[Examples](../../../../../recipes/cli-templates/vllm.mdx)**: Local deployment launch scripts
 - **[vLLM README](overview.md)**: Quick start and feature overview
-- **[Observability](observability.md)**: Metrics and monitoring setup
+- **[Observability](../observability.mdx)**: Metrics and monitoring setup
 - **[Configuration and Tuning](../../router/configuration-and-tuning.md)**: KV-aware routing configuration
 - **[Fault Tolerance](../../../../../kubernetes/fault-tolerance/introduction.md)**: Request migration, cancellation, and graceful shutdown
