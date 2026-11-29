@@ -333,7 +333,7 @@ async def test_bootstrap_installs_none_and_warns_when_no_data(cls, mode, roles, 
     ):
         await planner._bootstrap_regression()
 
-    assert fetch.await_count == len(roles)
+    assert fetch.await_args_list == [_fetch_call(planner, role) for role in roles]
     planner._install_benchmark_fpms.assert_awaited_once_with(
         **{kw: None for kw in INSTALL_KWARGS[mode]}
     )
@@ -369,18 +369,20 @@ async def test_disagg_bootstrap_isolates_missing_role(missing, caplog):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "cls,mode,roles_with_info,expected_fetches",
+    "cls,mode,roles_with_info,fetched_roles",
     [
-        pytest.param(PrefillPlanner, "prefill", (), 0, id="prefill"),
-        pytest.param(DecodePlanner, "decode", (), 0, id="decode"),
-        pytest.param(AggPlanner, "agg", (), 0, id="agg"),
-        pytest.param(DisaggPlanner, "disagg", (DECODE,), 0, id="disagg-no-prefill"),
+        pytest.param(PrefillPlanner, "prefill", (), (), id="prefill"),
+        pytest.param(DecodePlanner, "decode", (), (), id="decode"),
+        pytest.param(AggPlanner, "agg", (), (), id="agg"),
+        pytest.param(DisaggPlanner, "disagg", (DECODE,), (), id="disagg-no-prefill"),
         # Prefill is fetched first; decode resolution then fails.
-        pytest.param(DisaggPlanner, "disagg", (PREFILL,), 1, id="disagg-no-decode"),
+        pytest.param(
+            DisaggPlanner, "disagg", (PREFILL,), (PREFILL,), id="disagg-no-decode"
+        ),
     ],
 )
 async def test_bootstrap_missing_worker_info_propagates(
-    cls, mode, roles_with_info, expected_fetches
+    cls, mode, roles_with_info, fetched_roles
 ):
     """Check missing worker info is not treated as missing benchmark data."""
     planner = _make_bootstrap_planner(cls, mode, roles_with_info=roles_with_info)
@@ -389,7 +391,9 @@ async def test_bootstrap_missing_worker_info_propagates(
         with pytest.raises(RuntimeError, match="Missing worker info"):
             await planner._bootstrap_regression()
 
-    assert fetch.await_count == expected_fetches
+    assert fetch.await_args_list == [
+        _fetch_call(planner, role) for role in fetched_roles
+    ]
     planner._install_benchmark_fpms.assert_not_called()
 
 
@@ -403,5 +407,5 @@ async def test_bootstrap_other_fetch_errors_propagate(cls, mode, roles):
         with pytest.raises(ValueError, match="bad benchmark"):
             await planner._bootstrap_regression()
 
-    fetch.assert_awaited_once()
+    assert fetch.await_args_list == [_fetch_call(planner, roles[0])]
     planner._install_benchmark_fpms.assert_not_called()
