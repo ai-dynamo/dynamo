@@ -2,107 +2,59 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Set up KV Cache Offloading
-subtitle: Add a KV cache offloading connector to a worker in a DynamoGraphDeployment so KV blocks spill to host memory or disk.
+subtitle: Keep more KV cache than fits in GPU memory, and let workers reuse each other's cached prefixes.
 ---
 
-KV cache offloading lets a worker keep more KV cache than fits in GPU memory by spilling blocks to host (CPU) memory or local disk. This serves longer contexts and reuses cached prefixes across requests. This page shows how to turn it on **inside a DynamoGraphDeployment (DGD)** — the engine-internals and local-CLI details live in the per-backend pages linked at the end.
+KV cache offloading lets a worker keep KV blocks after they leave GPU memory, so a later request that repeats a prefix reuses it instead of recomputing prefill. Dynamo's recommended way to do this on Kubernetes is **KV Cache Runner (KVCR)**. Dynamo release images do not include KVCR yet, so you build your own image; KVCR with SGLang is a preview. LMCache, FlexKV, and SGLang HiCache remain available as [other integrations](#other-integrations).
 
-This is a [how-to](../model-deployment/deploy-with-dgd.md) for an existing deployment. If you have not authored a DGD yet, start with the [DGD Guide](../model-deployment/deploy-with-dgd.md).
+This is a how-to for a DynamoGraphDeployment (DGD). If you have not authored one yet, start with the [DGD Guide](../model-deployment/deploy-with-dgd.md).
 
-## The pattern
+## Why KVCR
 
-Offloading is configured **on the worker**, not the Frontend. For vLLM workers, pass a `--kv-transfer-config` JSON argument that names and configures the connector:
+KVCR is Dynamo's distributed KV cache manager. Each worker keeps a pool of KV blocks in host memory, and the KV router uses it in two ways:
 
-```yaml
-spec:
-  components:
-  - name: worker
-    type: worker
-    podTemplate:
-      spec:
-        containers:
-        - name: main
-          command:
-          - python3
-          - -m
-          - dynamo.vllm
-          args:
-          - --model
-          - Qwen/Qwen3-32B
-          - --kv-transfer-config
-          - '{"kv_connector":"<Connector>","kv_role":"kv_both","kv_connector_extra_config":{...}}'
-```
+- **It credits cached blocks when it picks a worker.** Workers publish KV events for their GPU cache and their KVCR pool, so the router knows which worker holds which prefix.
+- **It lets a worker fetch blocks another worker already computed.** When the router sends a request to a worker that lacks part of a prefix, it attaches a hint naming a peer that has it, and the worker's KVCR fetches the blocks over NIXL.
 
-<Steps toc={true}>
-<Step title="Choose a connector" id="choose-a-connector">
-Each offloading backend uses the same `--kv-transfer-config` hook with a different `kv_connector`. Pick one — they are alternatives, not layers.
+Engine-native offloading, and connectors such as LMCache, keep a cache for one worker. KVCR shares it across workers and nodes, directed by the router that already sees cache, load, and topology. For the design, see [KV Cache Runner (KVCR)](../../developer-guide/knowledge-base/kv-offload/kvcr.md).
 
-| Backend | `kv_connector` | Sizing | Best for |
-|---|---|---|---|
-| **LMCache** | `LMCacheConnectorV1` | `lmcache.max_local_cpu_size` in `kv_connector_extra_config` | vLLM host-memory offloading |
-| **[LMCache MP](./lmcache.mdx)** | `LMCacheMPConnector` | LMCache server config | Prefill-once / reuse-everywhere across a fleet |
-| **FlexKV** | `FlexKVConnectorV1` | `DYNAMO_USE_FLEXKV=1`, `FLEXKV_CPU_CACHE_GB` (env) | Distributed KV offloading runtime |
-| **SGLang HiCache** | n/a — use `--enable-hierarchical-cache` and `DYN_SHARED_CACHE_TYPE` instead | `DYN_SHARED_CACHE_MULTIPLIER` | SGLang hierarchical cache with a tier-aware router |
+## Before You Begin
 
-<Note>
-SGLang HiCache does not use the `--kv-transfer-config` connector mechanism. On an SGLang worker, set `--enable-hierarchical-cache` in `args` and `DYN_SHARED_CACHE_TYPE` in the container `env`. See [Using HiCache](../../developer-guide/knowledge-base/modular-components/backends/sglang/hicache.md).
-</Note>
+The KVCR examples need:
 
-</Step>
-<Step title="Configure LMCache on a vLLM worker" id="configure-lmcache-on-a-vllm-worker">
-This aggregated vLLM worker uses LMCache to offload KV blocks to 20 GB of host memory:
+- GPU nodes with an RDMA resource, because KVCR moves blocks between workers over NIXL.
+- The Dynamo operator with the Grove workload provider.
+- A runtime image with matching Dynamo, engine, KVCR, and NIXL builds. Dynamo release images do not include the KVCR package yet; build one from the KVCR quick start for [vLLM](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-vllm.md) or [SGLang](https://github.com/ai-dynamo/kvcr/blob/v0.2.0/docs/quick-start-sglang.md).
+- The frontend's KV router (`--router-mode kv`). KVCR fetches are planned by the router.
 
-```yaml
-spec:
-  components:
-  - name: worker
-    type: worker
-    replicas: 1
-    podTemplate:
-      spec:
-        containers:
-        - name: main
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.3.0
-          command:
-          - python3
-          - -m
-          - dynamo.vllm
-          args:
-          - --model
-          - Qwen/Qwen3-0.6B
-          - --kv-transfer-config
-          - '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.local_cpu":true,"lmcache.max_local_cpu_size":20}}'
-          envFrom:
-          - secretRef:
-              name: hf-token-secret
-          resources:
-            limits:
-              nvidia.com/gpu: "1"
-              memory: 40Gi
-            requests:
-              nvidia.com/gpu: "1"
-              memory: 30Gi
-```
+Each deployment page lists its exact requirements.
 
-Two things to size together:
+## Deploy With KVCR
 
-- `lmcache.max_local_cpu_size` sets the host-memory cache size in GB for each worker.
-- `resources.limits.memory` must hold the LMCache tier and the engine's normal host-memory footprint.
+| Engine | Page | What it deploys |
+|---|---|---|
+| vLLM | [Run KVCR on Kubernetes with vLLM](../../developer-guide/knowledge-base/kv-offload/kvcr-kubernetes-vllm.md) | A frontend with the KV router and two vLLM workers on two nodes, each with an in-process KVCR pool. Example: [`examples/backends/vllm/deploy/kvcr/agg.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/deploy/kvcr/agg.yaml) |
+| vLLM, cache survives a worker crash | [Run KVCR Guard on Kubernetes with vLLM](../../developer-guide/knowledge-base/kv-offload/kvcr-guard-kubernetes-vllm.md) | The same, with the pool in a Guard service beside each worker |
+| SGLang | [Run KVCR on Kubernetes with SGLang](../../developer-guide/knowledge-base/kv-offload/kvcr-kubernetes-sglang.md) | Two SGLang workers sharing KV cache through KVCR. **Preview**: needs a custom image built from unmerged changes |
+| SGLang, cache survives a worker crash | [Run KVCR Guard on Kubernetes with SGLang](../../developer-guide/knowledge-base/kv-offload/kvcr-guard-kubernetes-sglang.md) | The same, with Guard. **Preview**: needs unmerged changes |
 
-Use LMCache's persistent L2 adapters when the deployment needs a storage tier beyond host memory.
+After deploying, [Verify and Monitor KVCR with vLLM](../../developer-guide/knowledge-base/kv-offload/kvcr-testing-monitoring-vllm.md) shows how to confirm that a transfer happened. By default the router credits only blocks a worker already holds; to make it choose a worker that could fetch a prefix, see [Tune Routing for KVCR](../../developer-guide/knowledge-base/kv-offload/kvcr-routing-tuning.md).
 
-</Step>
-<Step title="Verify" id="verify">
-After the worker is `Running`, send repeated requests that share a long prefix. Compare Time To First Token (TTFT) and LMCache hit metrics across the requests.
+## Other Integrations
 
-</Step>
-</Steps>
+Use another cache manager when you already run it, or need a feature KVCR does not provide yet:
 
-## Related pages
+| Integration | Engine | Page |
+|---|---|---|
+| **LMCache** | vLLM | [Offload KV Cache with LMCache, FlexKV, or HiCache](./other-integrations.mdx#configure-lmcache-on-a-vllm-worker) |
+| **LMCache MP** | vLLM | [Deploy LMCache MP](./lmcache.mdx): a per-node LMCache MP DaemonSet shared with the workers over cross-Pod CUDA IPC |
+| **FlexKV** | vLLM | [Offload KV Cache with LMCache, FlexKV, or HiCache](./other-integrations.mdx#choose-a-connector) |
+| **SGLang HiCache** | SGLang | [Offload KV Cache with LMCache, FlexKV, or HiCache](./other-integrations.mdx#choose-a-connector) |
 
-These cover engine internals, the local-CLI workflow, and tuning for each backend:
+For how each one plugs into Dynamo, what the KV router can see from it, and vendor storage integrations, see [KV Cache Integrations](../../developer-guide/knowledge-base/kv-offload/integrations/overview.md).
 
-- [Deploy LMCache MP](./lmcache.mdx) — full LMCache MP deployment walkthrough (operator, `LMCacheEngine`, worker).
-- [Local KV Cache Offloading](../../cli/kv-cache-offloading/overview.mdx) — compare the available backends and run their local examples.
-- [Using HiCache](../../developer-guide/knowledge-base/modular-components/backends/sglang/hicache.md) — SGLang hierarchical cache.
-- [Publish KV Events](../../developer-guide/advanced-customizations/writing-custom-backends/publish-kv-events.md) — publish KV events from a custom engine.
+## Related Pages
+
+- [KV Cache Management Overview](../../developer-guide/knowledge-base/kv-offload/overview.md): cache tiers, internal and external cache managers, and how routing affects them.
+- [Local KV Cache Offloading](../../cli/kv-cache-offloading/overview.mdx): the same choice when you run Dynamo outside Kubernetes.
+- [KV-Aware Routing](../kv-aware-routing/overview.md)
