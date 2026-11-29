@@ -15,24 +15,30 @@ here, because the fix is a move plus a redirect.
 
 ## Tabs
 
-Nine tabs, each rooted at one directory. The nav key in `docs/fern/index.yml` and the directory name
-differ for two of them — match on the directory.
+Nine tabs. The nav, not the directory tree, decides which tab a page appears in: files stay in
+their directories, and a tab can list pages from several directories. Use this table to pick the
+directory for a new page, then add it to the tab's section in `docs/fern/index.yml`.
 
-| Tab (nav key) | Directory | Holds |
+| Tab (nav key) | Holds | Directories for new pages |
 |---|---|---|
-| `home` | `home/` | The landing page. Do not add pages here. |
-| `kubernetes-guide` | `kubernetes/` | Deploying and operating Dynamo **on Kubernetes** |
-| `cli-guide` | `cli/` | Running Dynamo **from the CLI** on local or bare-metal hosts |
-| `use-cases` | `use-cases/` | Workload-shaped guides (agents, multimodal, diffusion, RL, tool calling) |
-| `recipes` | `recipes/` | Model recipes, deployment templates, feature benchmarks |
-| `developer-guide` | `developer-guide/` | Internals, architecture, customization, contributor-facing knowledge |
-| `reference` | `reference/` | Exact contracts: APIs, CRDs, flags, metrics, releases, compatibility |
-| `blog` | `blog/` | Dated posts under a year directory |
-| `community` | `community/` | Contributing, governance, community process |
+| Home (`home`) | The landing page. Do not add pages here. | `home/` |
+| Deployment (`deployment`) | Installing Dynamo and deploying a model or feature. Two variants: **Kubernetes** and **Local**. | `kubernetes/` (Kubernetes variant), `cli/` (Local variant) |
+| Recipes (`recipes`) | Model recipes, deployment templates, feature benchmarks | `recipes/` |
+| Use Cases (`use-cases`) | Workload-shaped guides (agents, multimodal, diffusion, RL) | `use-cases/` |
+| How Dynamo Works (`architecture`) | How each part of Dynamo works, how to configure, verify, troubleshoot, and extend it, and design documents | `developer-guide/` (mostly `developer-guide/knowledge-base/`) |
+| Operations (`operations`) | Running an existing deployment: observe, recover, tune, secure | `kubernetes/operations/`, `kubernetes/fault-tolerance/`, `cli/operations/`, `operations/` |
+| Reference (`reference`) | Exact contracts: APIs, CRDs, flags, metrics, releases, compatibility | `reference/`, `enterprise/` |
+| Blog (`blog`) | Dated posts under a year directory | `blog/` |
+| Community & Contributing (`community`) | Contributing, governance, community process, agent skills | `community/`, `agent-skills/` |
 
-## The Kubernetes / CLI split
+Some existing pages are listed in a tab other than their directory suggests (for example the
+Tool Calling pages under `use-cases/` appear in How Dynamo Works, and some `reference/observability/`
+pages appear in Operations). Leave them where they are; their URLs come from the nav.
+
+## The Kubernetes / Local split
 
 `kubernetes/` and `cli/` are **parallel guides for two different readers**, not a topic hierarchy.
+They are the Kubernetes and Local variants of the Deployment tab.
 They share most section names:
 
 ```text
@@ -64,8 +70,14 @@ Work down this list and stop at the first match:
    [`recipes/_catalog/README.md`](recipes/_catalog/README.md) — those pages are a triple (page +
    catalog entry + nav), never a lone file.
 5. Is it organized around a workload rather than a deployment step? → `use-cases/`
-6. Is it internals, architecture, or customization for someone extending Dynamo? → `developer-guide/`
-7. Otherwise it is a deployment or operations task → `kubernetes/` or `cli/` per the split above.
+6. Is it about one part of Dynamo (router, KV cache, NIXL, engines, planner, frontend, and so on):
+   how it works, or how to configure, verify, troubleshoot, or extend it? → `developer-guide/`,
+   listed in that part's section of How Dynamo Works.
+7. Does it run against a deployment that already exists (observe, recover, tune, secure)? →
+   `kubernetes/operations/`, `kubernetes/fault-tolerance/`, or `cli/operations/`, listed in
+   Operations.
+8. Otherwise it installs Dynamo or deploys a model or feature → `kubernetes/` or `cli/` per the
+   split above, listed in the matching Deployment variant.
 
 Then place the file next to the **nearest existing page on the same topic** within that tab, and
 reuse that sibling's subdirectory. Read `docs/fern/index.yml` for the live structure; the section
@@ -84,8 +96,11 @@ in the nav is dead content.
   `- page:`. Sections are marked by a banner comment:
   `# ==================== <Section> ====================`.
 - `path:` is relative to `docs/fern/`, so it always starts with `pages/`.
-- `- link:` points at a URL instead of a file — used to surface one tab's page from another. It does
-  not move the page.
+- `- link:` points at a URL instead of a file. Do not use it to list another tab's page in a
+  sidebar; reference that page in the text of the section's overview instead.
+- A `- section:` with `path:` opens that page when the reader clicks the label, and the page is
+  served at the section's URL. Every section with its own overview should use this. Do not combine
+  `path:` with `skip-slug: true`: the page would land at the tab root.
 - Page keys worth knowing: `slug:` overrides the label-derived slug, `hidden: true` keeps a page
   reachable by URL but off the sidebar, `collapsed: open-by-default` expands a section, `icon:` sets
   the sidebar glyph.

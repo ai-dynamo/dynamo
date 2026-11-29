@@ -25,27 +25,24 @@ Structurally, that difference is one worker versus two. The rest of the
 <Tab title="Aggregated (1 worker)">
 
 ```yaml
-  services:
-    Frontend:
-      componentType: frontend
-    worker:
-      componentType: worker
-      # one worker does both prefill and decode
+  components:
+  - name: Frontend
+    type: frontend
+  - name: worker
+    type: worker        # one worker does both prefill and decode
 ```
 
 </Tab>
 <Tab title="Disaggregated (prefill + decode)">
 
 ```yaml
-  services:
-    Frontend:
-      componentType: frontend
-    prefill:
-      componentType: worker
-      subComponentType: prefill   # prompt processing only
-    decode:
-      componentType: worker
-      subComponentType: decode    # token generation only
+  components:
+  - name: Frontend
+    type: frontend
+  - name: prefill
+    type: prefill       # prompt processing only
+  - name: decode
+    type: decode        # token generation only
 ```
 
 </Tab>
@@ -110,19 +107,21 @@ Begin with the DGD skeleton — just a frontend. This is identical to an
 aggregated deployment; nothing about disaggregation changes it.
 
 ```yaml
-apiVersion: nvidia.com/v1alpha1
+apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
   name: dynamo-disagg
   namespace: your-namespace
 spec:
   backendFramework: vllm
-  services:
-    Frontend:
-      componentType: frontend
-      replicas: 1
-      extraPodSpec:
-        mainContainer:
+  components:
+  - name: Frontend
+    type: frontend
+    replicas: 1
+    podTemplate:
+      spec:
+        containers:
+        - name: main
           image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
           imagePullPolicy: IfNotPresent
 ```
@@ -134,23 +133,20 @@ spec:
 The prefill worker runs the prompt phase. Two things make it a prefill worker
 rather than a plain worker:
 
-- `subComponentType: prefill` tags the role for the operator and router.
+- `type: prefill` tags the role for the operator and router.
 - `--disaggregation-mode prefill` tells the engine to stop after producing the
-  KV cache instead of generating tokens.
+  KV cache instead of generating tokens. vLLM also needs a NIXL connector in
+  `--kv-transfer-config`; a prefill worker without it fails at startup.
 
 ```yaml
-    prefill:
-      envFromSecret: hf-token-secret
-      componentType: worker
-      subComponentType: prefill
-      replicas: 3
-      resources:
-        limits:
-          gpu: "1"
-      sharedMemory:
-        size: 16Gi
-      extraPodSpec:
-        mainContainer:
+  - name: prefill
+    type: prefill
+    replicas: 3
+    sharedMemorySize: 16Gi
+    podTemplate:
+      spec:
+        containers:
+        - name: main
           image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
           imagePullPolicy: IfNotPresent
           command: ["python3", "-m", "dynamo.vllm"]
@@ -159,11 +155,19 @@ rather than a plain worker:
             - Qwen/Qwen3-32B
             - --disaggregation-mode
             - prefill
+            - --kv-transfer-config
+            - '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
+          envFrom:
+          - secretRef:
+              name: hf-token-secret
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
 ```
 
-Qwen3-32B fits on a single H100, so each worker takes `gpu: "1"` with no tensor
+Qwen3-32B fits on a single H100, so each worker takes `nvidia.com/gpu: "1"` with no tensor
 parallelism. `replicas: 3` gives three prefill workers; size the count for your
-prompt load independently of decode. (`sharedMemory` is explained in the KV
+prompt load independently of decode. (`sharedMemorySize` is explained in the KV
 transfer step.)
 
 </Step>
@@ -171,23 +175,19 @@ transfer step.)
 <Step title="Add the decode worker">
 
 The decode worker continues generation after prefill hands off the KV cache. It
-mirrors the prefill worker with `subComponentType: decode` and
-`--disaggregation-mode decode`, and its replica count is sized for concurrency
+mirrors the prefill worker with `type: decode`,
+`--disaggregation-mode decode` and `kv_role` `kv_consumer`, and its replica count is sized for concurrency
 rather than prompt load.
 
 ```yaml
-    decode:
-      envFromSecret: hf-token-secret
-      componentType: worker
-      subComponentType: decode
-      replicas: 4
-      resources:
-        limits:
-          gpu: "1"
-      sharedMemory:
-        size: 16Gi
-      extraPodSpec:
-        mainContainer:
+  - name: decode
+    type: decode
+    replicas: 4
+    sharedMemorySize: 16Gi
+    podTemplate:
+      spec:
+        containers:
+        - name: main
           image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
           imagePullPolicy: IfNotPresent
           command: ["python3", "-m", "dynamo.vllm"]
@@ -196,6 +196,14 @@ rather than prompt load.
             - Qwen/Qwen3-32B
             - --disaggregation-mode
             - decode
+            - --kv-transfer-config
+            - '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
+          envFrom:
+          - secretRef:
+              name: hf-token-secret
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
 ```
 
 > [!WARNING]
@@ -235,7 +243,7 @@ The field you always set is shared memory, already in the worker specs above:
 
 | Setting | Why |
 |---|---|
-| `sharedMemory.size: 16Gi` | NIXL stages transfer metadata through the pod's `/dev/shm`. The pod default (64 MB) is too small and NIXL fails to initialize. `16Gi` is comfortable headroom, not a tightly-computed per-request budget — it does not consume that memory unless needed. |
+| `sharedMemorySize: 16Gi` | NIXL stages transfer metadata through the pod's `/dev/shm`. The pod default (64 MB) is too small and NIXL fails to initialize. `16Gi` is comfortable headroom, not a tightly-computed per-request budget; it does not consume that memory unless needed. |
 
 With these fields the KV transfer works: two workers tagged prefill/decode,
 matching `--model`, and enough shared memory for NIXL. The transport it uses
@@ -264,7 +272,7 @@ You want to see NIXL bring up a backend, for example:
 NIXL INFO Backend UCX was instantiated
 ```
 
-If NIXL fails to initialize, the usual cause is `sharedMemory.size` left at the
+If NIXL fails to initialize, the usual cause is `sharedMemorySize` left at the
 default. Symptoms of a broken transfer path include high TTFT despite free
 prefill capacity, decode workers sitting idle while prefill is busy, or
 disaggregated throughput falling below your aggregated baseline.
@@ -331,17 +339,12 @@ device plugin:
 > Decide with your cluster administrator whether this trade-off is acceptable.
 
 ```yaml
-    decode:
-      envFromSecret: hf-token-secret
-      componentType: worker
-      subComponentType: decode
-      replicas: 4
-      resources:
-        limits:
-          gpu: "1"
-      sharedMemory:
-        size: 16Gi
-      extraPodSpec:
+  - name: decode
+    type: decode
+    replicas: 4
+    sharedMemorySize: 16Gi
+    podTemplate:
+      spec:
         hostPID: true                 # share the host PID namespace
         initContainers:
           - name: gpu-ids             # record the GPUs the device plugin allocated
@@ -356,7 +359,8 @@ device plugin:
         volumes:
           - name: gpu-alloc
             emptyDir: {}
-        mainContainer:
+        containers:
+        - name: main
           image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
           securityContext:
             privileged: true          # make every GPU on the node visible
@@ -378,15 +382,23 @@ device plugin:
             - Qwen/Qwen3-32B
             - --disaggregation-mode
             - decode
+            - --kv-transfer-config
+            - '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
+          envFrom:
+          - secretRef:
+              name: hf-token-secret
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
 ```
 
-Apply the same change to the prefill worker, and keep its own `replicas` and
-`envFromSecret`.
+Apply the same change to the prefill worker, and keep its own `replicas`,
+`--disaggregation-mode prefill` and `kv_role`.
 
 The workers can use CUDA IPC only when they run on the same node. On a cluster
 with more than one GPU node, place all prefill and decode replicas on one node,
 for example with a `nodeSelector` on `kubernetes.io/hostname` in each worker's
-`extraPodSpec`. That node needs a free GPU for every replica: seven for this
+`podTemplate.spec`. That node needs a free GPU for every replica: seven for this
 example (three prefill, four decode).
 
 The pieces work together:

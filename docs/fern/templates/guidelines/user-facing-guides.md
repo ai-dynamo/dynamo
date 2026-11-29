@@ -6,7 +6,7 @@ subtitle: Create quickstarts, installation pages, and tutorials for Kubernetes, 
 ---
 
 User-facing guides help readers get Dynamo running or use it to complete a task. They live in the
-Kubernetes Guide, CLI Guide, and Use Cases, and follow one of three patterns: quickstart,
+Deployment tab (Kubernetes and Local variants) and Use Cases, and follow one of three patterns: quickstart,
 installation, or tutorial.
 
 For guidance on choosing between user-facing, knowledge-base, and reference content, see the
@@ -20,15 +20,15 @@ Choose the tab based on the reader's goal and execution environment.
 
 | Tab | Use it for |
 |---|---|
-| Kubernetes Guide | Core Dynamo workflows performed with Kubernetes resources, DynamoGraphDeployment (DGD) or DynamoGraphDeploymentRequest (DGDR) specifications, Helm, and `kubectl` |
-| CLI Guide | Core Dynamo workflows performed with local Python processes, containers, shell commands, or repository scripts |
+| Deployment > Kubernetes | Core Dynamo workflows performed with Kubernetes resources, DynamoGraphDeployment (DGD) or DynamoGraphDeploymentRequest (DGDR) specifications, Helm, and `kubectl` |
+| Deployment > Local | Core Dynamo workflows performed with local Python processes, containers, shell commands, or repository scripts |
 | Use Cases | Features and applications that build on the core Kubernetes or CLI deployment workflows |
 
-Put foundational installation and model-deployment workflows in the Kubernetes or CLI Guide. Put a
+Put foundational installation and model-deployment workflows in the Kubernetes or Local variant of the Deployment tab. Put a
 workflow in Use Cases when its primary purpose is applying Dynamo to a feature or application, such
-as tool calling, multimodal inference, or observability.
+as agents, multimodal inference, or reinforcement learning.
 
-### Kubernetes Guide
+### Deployment > Kubernetes
 
 - Show configuration in the Kubernetes-native surface readers must edit, such as a DGD or DGDR
   specification or Helm values. Do not show only a worker flag or environment variable and leave
@@ -36,17 +36,17 @@ as tool calling, multimodal inference, or observability.
 - Make commands copy-ready by defining reusable values such as versions, image tags, and namespaces
   as shell variables. Avoid bracketed placeholders when a variable can make the sequence directly
   executable.
-- Keep local-process examples in the CLI Guide unless they are necessary to explain or debug the
+- Keep local-process examples in the Local variant unless they are necessary to explain or debug the
   Kubernetes workflow.
 
-### CLI Guide
+### Deployment > Local
 
 - Use local Python processes, containers, shell commands, or repository scripts as appropriate for
   the workflow.
 - When a launch script demonstrates the workflow, show the core command that it runs and explain the
   arguments readers need to understand. Link to or embed the script as supporting material rather
   than presenting it as a black box.
-- Keep operator-specific resources and commands in the Kubernetes Guide.
+- Keep operator-specific resources and commands in the Kubernetes variant.
 
 ### Use Cases
 
@@ -65,7 +65,7 @@ as tool calling, multimodal inference, or observability.
 |---|---|---|
 | Quickstart | Reach a first working result | The primary Kubernetes or CLI entry point |
 | Installation | Prepare a cluster, host, dependency, or integration | Kubernetes or CLI installation sections; a use-case section only for unique prerequisites |
-| Tutorial | Complete a reusable task | Kubernetes Guide, CLI Guide, or Use Cases |
+| Tutorial | Complete a reusable task | Deployment (Kubernetes or Local) or Use Cases |
 
 A page should follow one primary pattern. If a tutorial needs substantial environment preparation,
 link to an installation page instead of embedding a second installation workflow. If a page becomes
@@ -80,7 +80,7 @@ shortest reliable path to a working result.
 - Choose one representative default instead of presenting configuration decisions.
 - Show the success signal directly.
 - Exclude architecture diagrams, implementation detail, tuning, and optional branches.
-- Link to installation, tutorials, the Developer Guide, and Reference for additional detail.
+- Link to installation, tutorials, How Dynamo Works, and Reference for additional detail.
 
 Quickstarts are few and deliberately curated, so they do not need a generic starter template.
 
@@ -105,7 +105,7 @@ Tutorials are concise, action-oriented walkthroughs for completing a task.
 - Explain the decisions users must make and the configuration values that materially affect the
   result.
 - Keep architecture, implementation detail, exhaustive options, and field definitions in the
-  Developer Guide or Reference.
+  How Dynamo Works or Reference.
 - End with a request, status check, or other direct verification.
 
 Describe a reusable workflow rather than one narrowly tailored deployment. Keep examples concrete

@@ -1,8 +1,8 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: 简介
-sidebar-title: 简介
+title: 在 Kubernetes 上入门
+sidebar-title: 入门
 ---
 
 Dynamo 是一个开源、高吞吐、低延迟的推理框架，专为在分布式环境中服务生成式 AI 工作负载而设计。本页概述 Dynamo 的设计原则、性能优势和生产级功能。
@@ -75,7 +75,7 @@ Dynamo ***不是为供应商锁定而设计的***。Dynamo 旨在赋能更广泛
 | :--- | :--- |
 | 推理引擎 | SGLang、TensorRT-LLM、vLLM |
 | Kubernetes | Inference gateway |
-| 内存管理 | [LMCache](../../../../../pages/cli/kv-cache-offloading/overview.mdx)、[SGLang HiCache](../../../../../pages/developer-guide/knowledge-base/modular-components/backends/sglang/hicache.md)、[FlexKV](../../../../../pages/cli/kv-cache-offloading/overview.mdx) |
+| 内存管理 | [LMCache](../../../../../pages/cli/kv-cache-offloading/overview.mdx)、[SGLang HiCache](../../../../../pages/developer-guide/knowledge-base/modular-components/backends/kv-cache-offloading.mdx)、[FlexKV](../../../../../pages/cli/kv-cache-offloading/overview.mdx) |
 | 网络和存储 | Mooncake、DOCA NetIO、GDS、POSIX、S3、3FS（[通过 NIXL 支持](https://github.com/ai-dynamo/nixl)） |
 | Multi-HW | Intel XPU、AMD |
 

@@ -242,6 +242,19 @@ const HEAT_CSS = `
     transform: translate(0, 0);
 }
 
+/* On narrow screens the SGLang column sits mid-grid, so a left-anchored
+   tooltip runs past the viewport and widens the page. Center it there. */
+@media (max-width: 640px) {
+    .dynref-heat-cell[data-backend="SGLang"] .dynref-heat-tooltip {
+        left: 50%;
+        transform: translate(-50%, 3px);
+    }
+    .dynref-heat-cell--titled[data-backend="SGLang"]:hover .dynref-heat-tooltip,
+    .dynref-heat-cell--titled[data-backend="SGLang"]:focus-visible .dynref-heat-tooltip {
+        transform: translate(-50%, 0);
+    }
+}
+
 @media (prefers-reduced-motion: reduce) {
     .dynref-heat-tooltip { transition: none; }
 }

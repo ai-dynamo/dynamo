@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Writing Knowledge Base Pages
-subtitle: Explain Dynamo architecture, behavior, and implementation in the Developer Guide.
+subtitle: Explain Dynamo architecture, behavior, and implementation in How Dynamo Works.
 ---
 
-Use the Developer Guide knowledge base to explain how or why Dynamo works. These pages build a
+Use the How Dynamo Works tab to explain how or why Dynamo works. These pages build a
 mental model for readers rather than walking them through an operational task or listing a complete
 configuration surface.
 

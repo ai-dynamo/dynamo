@@ -10,9 +10,8 @@ NVIDIA Dynamo registers `dgd` in the `aisim.output_adapters` entry-point group. 
 `DynamoGraphDeployment` (DGD) resources. For a complete workflow, see
 [Generate a DGD with AISim](../../kubernetes/auto-deployment/aisimulate-dgd.mdx).
 
-> [!WARNING]
-> **Experimental.** The CLI and output-adapter contracts may change without a standard deprecation
-> period.
+The CLI and output-adapter contracts are experimental and may change without a standard
+deprecation period.
 
 ## Configuration Fields
 

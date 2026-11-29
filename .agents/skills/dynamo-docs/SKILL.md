@@ -1,6 +1,6 @@
 ---
 name: dynamo-docs
-description: Adds, updates, moves, or removes content on the Dynamo Fern docs site — standard docs pages, catalog-driven recipe and feature-benchmark pages, examples, recipes, and translations — keeping everything in line with the documentation style guide. Use for any change under docs/, recipes/, or examples/ (new page, edit, tab or section move, rename, removal, recipe/benchmark page, .zh-CN translation, version cut), when deciding which docs tab a page belongs in (Kubernetes Guide vs CLI Guide vs Reference vs Use Cases), and whenever content needs its frontmatter, headings, links, callouts, or terminology fixed.
+description: Adds, updates, moves, or removes content on the Dynamo Fern docs site — standard docs pages, catalog-driven recipe and feature-benchmark pages, examples, recipes, and translations — keeping everything in line with the documentation style guide. Use for any change under docs/, recipes/, or examples/ (new page, edit, tab or section move, rename, removal, recipe/benchmark page, .zh-CN translation, version cut), when deciding which docs tab a page belongs in (Deployment, Operations, How Dynamo Works, Reference, or Use Cases), and whenever content needs its frontmatter, headings, links, callouts, or terminology fixed.
 license: Apache-2.0
 metadata:
   author: NVIDIA
@@ -353,30 +353,34 @@ are a snapshot, not an authority; sections get added, renamed, and removed. What
   `- page:`. Sections are marked by a banner comment
   (`# ==================== <Section> ====================`).
 - `path:` is relative to `docs/fern/`, so it always starts with `pages/`. 2-space indent.
-- `- link:` points at a URL rather than a file — used to surface one tab's page from another tab's
-  sidebar. It does not move the page.
+- `- link:` points at a URL rather than a file. Don't use it to list another tab's page in a
+  sidebar; reference that page in the section overview's text instead.
+- A `- section:` with `path:` opens that page when the label is clicked and serves it at the
+  section's URL. Give every section with an overview a `path:`. Never combine `path:` with
+  `skip-slug: true` (the page lands at the tab root).
 - Pages can carry `slug:` (overrides the label-derived slug) and `hidden: true` (reachable by URL but
   off the sidebar — used for per-benchmark pages); sections can carry `collapsed: open-by-default`.
 
-Nine tabs, each rooted at one directory under `docs/fern/pages/`. The nav key and the directory name
-differ for the two guide tabs — match on the directory:
+Nine tabs. The nav decides which tab a page appears in; files stay in their directories and one tab
+can list pages from several directories. Pick the directory for a new page from this table:
 
-| Tab (nav key) | Directory | Holds |
+| Tab (nav key) | Holds | Directories for new pages |
 |---|---|---|
-| `home` | `pages/home/` | The landing page. Don't add pages here |
-| `kubernetes-guide` | `pages/kubernetes/` | Deploying and operating Dynamo **on Kubernetes** |
-| `cli-guide` | `pages/cli/` | Running Dynamo **from the CLI** on local or bare-metal hosts |
-| `use-cases` | `pages/use-cases/` | Workload-shaped guides (agents, multimodal, diffusion, RL, tool calling) |
-| `recipes` | `pages/recipes/` | Model recipes, deployment templates, feature benchmarks |
-| `developer-guide` | `pages/developer-guide/` | Internals, architecture, customization |
-| `reference` | `pages/reference/` | Exact contracts: APIs, CRDs, flags, metrics, releases, compatibility |
-| `blog` | `pages/blog/` | Dated posts under a year directory |
-| `community` | `pages/community/` | Contributing, governance, community process |
+| Home (`home`) | The landing page. Don't add pages here | `pages/home/` |
+| Deployment (`deployment`) | Installing Dynamo and deploying a model or feature; variants **Kubernetes** and **Local** | `pages/kubernetes/`, `pages/cli/` |
+| Recipes (`recipes`) | Model recipes, deployment templates, feature benchmarks | `pages/recipes/` |
+| Use Cases (`use-cases`) | Workload-shaped guides (agents, multimodal, diffusion, RL) | `pages/use-cases/` |
+| How Dynamo Works (`architecture`) | How each part works, and how to configure, verify, troubleshoot, and extend it | `pages/developer-guide/` |
+| Operations (`operations`) | Running an existing deployment: observe, recover, tune, secure | `pages/kubernetes/operations/`, `pages/kubernetes/fault-tolerance/`, `pages/cli/operations/`, `pages/operations/` |
+| Reference (`reference`) | Exact contracts: APIs, CRDs, flags, metrics, releases, compatibility | `pages/reference/` |
+| Blog (`blog`) | Dated posts under a year directory | `pages/blog/` |
+| Community & Contributing (`community`) | Contributing, governance, community process, agent skills | `pages/community/`, `pages/agent-skills/` |
 
 **`kubernetes/` and `cli/` are parallel guides for two different readers, not a topic hierarchy.**
-They share most section names (Getting Started, Installation, Model Deployment, KV-Aware Routing,
-Disaggregated Serving, KV Cache Offloading, Operations; Kubernetes adds Fault Tolerance and Auto
-Deployment). Place a feature page by the surface its instructions target: manifests, Helm, CRDs,
+They are the Kubernetes and Local variants of the Deployment tab and share most section names
+(Getting Started, Installation, Model Deployment, KV-Aware Routing, Disaggregated Serving, KV Cache
+Offloading; Kubernetes adds Auto Deployment). Their `operations/` and `fault-tolerance/` pages are
+listed in the Operations tab. Place a feature page by the surface its instructions target: manifests, Helm, CRDs,
 operator behavior, or `kubectl` → `kubernetes/`; `dynamo` / `python3 -m dynamo.*` commands, local
 processes, env vars → `cli/`. If it genuinely covers both, write **two pages**, one per tab, each
 complete for its reader — never one page that branches on deployment surface halfway through. If it's

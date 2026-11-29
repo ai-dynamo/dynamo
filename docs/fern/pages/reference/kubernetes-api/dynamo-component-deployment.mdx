@@ -365,7 +365,7 @@ Multinode sidecar deployments require complete `leader` and `worker` `roles[].po
 
 For DGDs created with operator version 1.6.0 or later, `main` and each declared `runtime` receive `DYNAMO_RANK` and `DYNAMO_LEADER_ADDRESS`. The operator preserves the authored engine configuration in `main` and merges Dynamo defaults into each declared runtime init container. In sidecar mode, main container images are not used to infer Dynamo versions, including for workers without a runtime init container. Deployments that run the engine and Dynamo together in `main` retain shared-template support and generated multinode arguments.
 
-Shared memory, compilation cache, provider startup ordering, and group management retain their existing behavior. See the [SGLang sidecar guide](../../developer-guide/knowledge-base/modular-components/backends/sglang/sidecar.md), the [vLLM sidecar guide](../../developer-guide/knowledge-base/modular-components/backends/vllm/sidecar.md), and the [TensorRT-LLM sidecar guide](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/sidecar.md) for topology requirements and examples.
+Shared memory, compilation cache, provider startup ordering, and group management retain their existing behavior. See [Sidecar Engines](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx) for each engine's topology requirements and examples.
 
 Set the engine launch configuration and sidecar command for your backend. See the [vLLM](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/vllm/deploy) and [TensorRT-LLM](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/trtllm/deploy) sidecar manifests for complete examples, including `multinode_tp.yaml` and `multinode_dp.yaml`.
 
