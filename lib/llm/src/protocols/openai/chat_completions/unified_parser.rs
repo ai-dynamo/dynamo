@@ -11475,6 +11475,161 @@ pub(crate) mod tests {
              input"
         );
     }
+
+    // DIS-3579: GLM 5.2 `strict: false` tools. GLM's chat template writes non-string
+    // values with `tojson` and strings raw, so `-2500` under an integer-or-string
+    // schema is the integer. A quoted scalar under a schema with no string branch
+    // is coerced to the declared type. Legitimate strings, nulls and omitted keys
+    // are kept as written; the parser never adds a missing required key.
+    #[tokio::test]
+    async fn glm47_strict_false_arguments_keep_schema_types() {
+        let fuzz_amount = serde_json::json!({
+            "if": {"type": "integer"},
+            "then": {"minimum": -100000000, "type": "integer"},
+            "else": {"type": "string"}
+        });
+        let nullable_number = serde_json::json!({"anyOf": [{"type": "number"}, {"type": "null"}]});
+        let nullable_boolean =
+            serde_json::json!({"anyOf": [{"type": "boolean"}, {"type": "null"}]});
+        let cases = [
+            // Group 1: post_ledger_adjustment.amount.
+            (&fuzz_amount, "-2500", serde_json::json!(-2500)),
+            (&fuzz_amount, "-1800", serde_json::json!(-1800)),
+            // Group 2: bash.timeout, read.limit and create_ticket.blocking.
+            (&nullable_number, "\"30\"", serde_json::json!(30)),
+            (
+                &serde_json::json!({"type": ["number", "null"]}),
+                "\"50\"",
+                serde_json::json!(50),
+            ),
+            (
+                &serde_json::json!({"type": "boolean"}),
+                "\"true\"",
+                serde_json::json!(true),
+            ),
+            (&nullable_boolean, "\"true\"", serde_json::json!(true)),
+            (
+                &serde_json::json!({"type": ["boolean", "null"]}),
+                "\"true\"",
+                serde_json::json!(true),
+            ),
+            // Values the schema already accepts, legitimate strings and nulls.
+            (&fuzz_amount, "\"-2500\"", serde_json::json!("\"-2500\"")),
+            (&fuzz_amount, "12.50", serde_json::json!("12.50")),
+            (&nullable_number, "30", serde_json::json!(30)),
+            (&nullable_number, "null", serde_json::json!(null)),
+            (&nullable_number, "\"null\"", serde_json::json!("null")),
+            (&nullable_number, "\"thirty\"", serde_json::json!("thirty")),
+            (&nullable_boolean, "true", serde_json::json!(true)),
+            (
+                &serde_json::json!({"type": "string"}),
+                "\"30\"",
+                serde_json::json!("\"30\""),
+            ),
+            (
+                &serde_json::json!({"type": ["string", "integer"]}),
+                "007",
+                serde_json::json!("007"),
+            ),
+            (
+                &serde_json::json!({"anyOf": [{"const": "42"}, {"type": "integer"}]}),
+                "42",
+                serde_json::json!("42"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (schema, raw, expected) in cases {
+            let tools = vec![ToolDefinition {
+                name: "probe".to_string(),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {"value": schema},
+                    "required": ["value"],
+                })),
+                strict: Some(false),
+            }];
+            let native = format!(
+                "<tool_call>probe<arg_key>value</arg_key><arg_value>{raw}</arg_value></tool_call>"
+            );
+            let batch = parse_complete(
+                GLM47_UNIFIED_FAMILY,
+                &native,
+                &GuidedToolConstraint::None,
+                &tools,
+            )
+            .unwrap();
+            let responses = apply_stream(
+                stream::iter(vec![chunk(&native, true)]),
+                Some(tools),
+                None,
+                false,
+                UnifiedParserStartingState::None,
+                GLM47_UNIFIED_FAMILY,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let streamed: String = collect_choices(&responses)
+                .into_iter()
+                .flat_map(|choice| choice.delta.tool_calls.iter().flatten())
+                .filter_map(|call| call.function.as_ref()?.arguments.clone())
+                .collect();
+            for (path, arguments) in [
+                ("batch", batch.tool_calls[0].function.arguments.clone()),
+                ("stream", streamed),
+            ] {
+                let actual: serde_json::Value = serde_json::from_str(&arguments).unwrap();
+                if actual["value"] != expected {
+                    failures.push(format!(
+                        "{path}: schema={schema} raw={raw} expected={expected} actual={}",
+                        actual["value"]
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+        // Group 3: required nullable keys the model left out stay out, and explicit
+        // nulls stay null.
+        let create_ticket = vec![ToolDefinition {
+            name: "create_ticket".to_string(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "assignee": {"type": ["string", "null"]},
+                    "blocking": {"type": ["boolean", "null"]},
+                    "priority": {"enum": ["low", "medium", "high", "urgent"], "type": "string"},
+                    "title": {"type": "string"}
+                },
+                "required": ["title", "priority", "blocking", "assignee"],
+            })),
+            strict: Some(false),
+        }];
+        let title_and_priority = concat!(
+            "<tool_call>create_ticket<arg_key>title</arg_key><arg_value>Update docs</arg_value>",
+            "<arg_key>priority</arg_key><arg_value>low</arg_value>"
+        );
+        for (suffix, expected) in [
+            (
+                "",
+                serde_json::json!({"title": "Update docs", "priority": "low"}),
+            ),
+            (
+                "<arg_key>blocking</arg_key><arg_value>null</arg_value><arg_key>assignee</arg_key><arg_value>null</arg_value>",
+                serde_json::json!({"title": "Update docs", "priority": "low", "blocking": null, "assignee": null}),
+            ),
+        ] {
+            let parsed = parse_complete(
+                GLM47_UNIFIED_FAMILY,
+                &format!("{title_and_priority}{suffix}</tool_call>"),
+                &GuidedToolConstraint::None,
+                &create_ticket,
+            )
+            .unwrap();
+            let actual: serde_json::Value =
+                serde_json::from_str(&parsed.tool_calls[0].function.arguments).unwrap();
+            assert_eq!(actual, expected, "suffix={suffix}");
+        }
+    }
     #[tokio::test]
     async fn qwen_reasoning_detours_preserve_native_grammar_at_every_utf8_split() {
         async fn observe(
