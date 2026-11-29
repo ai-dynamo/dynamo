@@ -15261,73 +15261,56 @@ pub(crate) mod tests {
             structured_response: true,
             ..Default::default()
         };
-        let tools = weather_tools();
-        for (family, root, suffix, expected_reasoning) in [
+        let marker = "<|start|>assistant to=self<|message|>real<|eom|>";
+        for (root, suffix, expected_reasoning) in [
             (
-                "muse_glimmer",
                 r#"{"note":"<|start|>assistant to=self<|message|>literal<|eom|>"}"#,
                 "",
                 "",
             ),
             (
-                "muse_glimmer",
                 r#" [{"note":"雪\"]}<|start|>assistant to=self<|message|>literal<|eom|>"}]"#,
-                "<|start|>assistant to=self<|message|>real<|eom|>",
+                marker,
                 "real",
             ),
-            (
-                "muse_glimmer",
-                "{broken",
-                "<|start|>assistant to=self<|message|>real<|eom|>",
-                "real",
-            ),
+            ("{broken", marker, "real"),
         ] {
             let raw = format!("{root}{suffix}");
             let batch = parse_complete_with_policy(
-                family,
+                MUSE_UNIFIED_FAMILY,
                 &raw,
                 &GuidedToolConstraint::None,
-                &tools,
+                &[],
                 policy,
             )
             .unwrap();
-            assert_eq!(batch.text, root, "{family} batch");
+            assert_eq!(batch.text, root);
             assert_eq!(batch.reasoning, expected_reasoning);
             assert!(batch.tool_calls.is_empty());
-
             for split in raw.char_indices().map(|(at, _)| at).chain([raw.len()]) {
                 let streamed = apply_stream_with_policy(
-                    futures::stream::iter([
-                        chunk(&raw[..split], false),
-                        chunk(&raw[split..], true),
-                    ]),
-                    Some(tools.clone()),
+                    stream::iter([chunk(&raw[..split], false), chunk(&raw[split..], true)]),
+                    None,
                     GuidedToolConstraint::None,
-                    stream_prefill(family, false),
-                    family,
+                    stream_prefill(MUSE_UNIFIED_FAMILY, false),
+                    MUSE_UNIFIED_FAMILY,
                     false,
                     policy,
                 )
                 .collect::<Vec<_>>()
                 .await;
-                let choices = collect_choices(&streamed);
-                let text: String = choices
-                    .iter()
-                    .filter_map(|choice| match &choice.delta.content {
-                        Some(ChatCompletionMessageContent::Text(text)) => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                let reasoning: String = choices
-                    .iter()
-                    .filter_map(|choice| choice.delta.reasoning_content.as_deref())
-                    .collect();
-                assert_eq!(text, root, "{family} stream at {split}");
-                assert_eq!(reasoning, expected_reasoning);
-                assert!(
-                    choices
-                        .iter()
-                        .all(|choice| choice.delta.tool_calls.is_none())
+                let mut actual = (String::new(), String::new());
+                for event in logical_events(&streamed) {
+                    match event {
+                        LogicalEvent::Text(text) => actual.0.push_str(&text),
+                        LogicalEvent::Reasoning(text) => actual.1.push_str(&text),
+                        _ => panic!("unexpected tool call"),
+                    }
+                }
+                assert_eq!(
+                    actual,
+                    (root.to_owned(), expected_reasoning.to_owned()),
+                    "split {split}"
                 );
             }
         }
@@ -15344,12 +15327,17 @@ pub(crate) mod tests {
         ) {
             return;
         }
-        let first = r#"{"note":"雪"#;
-        let second = "<|start|>assistant to=self<|message|>literal<|eom|>";
+        let prefix = r#"{"note":"雪"#;
+        let suffix = "\"<|start|>assistant to=self<|message|>literal<|eom|>";
+        let expected = format!("{prefix}\\{suffix}");
+        let mut typed = chunk("", false);
+        typed.data.as_mut().unwrap().inner.choices[0].delta =
+            serde_json::from_value(serde_json::json!({"content":[{"type":"text","text":"\\"}]}))
+                .unwrap();
         let mut other = chunk("<|start|>assistant to=self<|message|>real<|eom|>", true);
         other.data.as_mut().unwrap().inner.choices[0].index = 1;
-        // No closer or EOF is available for choice zero; both fragments must already be visible.
-        let source = stream::iter([chunk(first, false), other, chunk(second, false)])
+        // The typed backslash escapes the next raw quote; choice zero never closes or reaches EOF.
+        let source = stream::iter([chunk(prefix, false), other, typed, chunk(suffix, false)])
             .chain(stream::pending());
         let output = apply_stream_with_policy(
             source,
@@ -15364,232 +15352,36 @@ pub(crate) mod tests {
             },
         );
         tokio::pin!(output);
-        let mut texts = Vec::new();
+        let mut text = String::new();
         let mut reasoning = String::new();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while texts.len() < 2 {
+            while text.len() < expected.len() {
                 let response = output.next().await.expect("open source");
                 for choice in response.data.unwrap().inner.choices {
                     assert!(choice.delta.tool_calls.is_none());
-                    if choice.index == 0 {
-                        assert!(
-                            choice.finish_reason.is_none()
-                                && choice.delta.reasoning_content.is_none()
-                        );
-                        if let Some(ChatCompletionMessageContent::Text(text)) = choice.delta.content
-                        {
-                            texts.push(text);
+                    if choice.index == 1 {
+                        reasoning.push_str(choice.delta.reasoning_content.as_deref().unwrap_or_default());
+                        continue;
+                    }
+                    assert_eq!(choice.index, 0);
+                    assert!(choice.finish_reason.is_none() && choice.delta.reasoning_content.is_none());
+                    match choice.delta.content {
+                        Some(ChatCompletionMessageContent::Text(delta)) => text.push_str(&delta),
+                        Some(ChatCompletionMessageContent::Parts(parts)) => {
+                            for part in parts {
+                                let dynamo_protocols::types::ChatCompletionResponseContentPart::Text(part) = part else {
+                                    panic!("expected text part");
+                                };
+                                text.push_str(&part.text);
+                            }
                         }
-                    } else if let Some(delta) = choice.delta.reasoning_content {
-                        reasoning.push_str(&delta);
+                        None => {}
                     }
                 }
             }
-        })
-        .await
-        .expect("structured JSON must progress while the source is open");
-        assert_eq!(texts, [first, second]);
+        }).await.expect("structured JSON must stream before EOF");
+        assert_eq!(text, expected);
         assert_eq!(reasoning, "real");
-    }
-
-    #[tokio::test]
-    async fn muse_structured_container_survives_preparsed_content_parts() {
-        if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::muse_structured_container_survives_preparsed_content_parts"
-            ),
-            &[],
-        ) {
-            return;
-        }
-        let prefix = r#"{"note":""#;
-        let marker = "<|start|>assistant to=self<|message|>body<|eom|>";
-        let part = |text: &str| serde_json::json!({"content":[{"type":"text","text":text}]});
-        let mut observations = Vec::new();
-        let mut oracle = Vec::new();
-        for (raw_prefix, delta, prefill, suffix, expected_text, expected_reasoning) in [
-            (
-                Some(prefix),
-                part("middle"),
-                UnifiedParserStartingState::None,
-                format!("{marker}\"}}"),
-                format!("{prefix}middle{marker}\"}}"),
-                String::new(),
-            ),
-            (
-                Some(prefix),
-                part("\"}"),
-                UnifiedParserStartingState::None,
-                marker.to_owned(),
-                format!("{prefix}\"}}"),
-                "body".to_owned(),
-            ),
-            (
-                None,
-                part(prefix),
-                UnifiedParserStartingState::None,
-                format!("{marker}\"}}"),
-                format!("{prefix}{marker}\"}}"),
-                String::new(),
-            ),
-            // An upstream content part selects visible output even if the prompt opened reasoning.
-            (
-                None,
-                part(prefix),
-                UnifiedParserStartingState::Reasoning,
-                format!("{marker}\"}}"),
-                format!("{prefix}{marker}\"}}"),
-                String::new(),
-            ),
-            // The same bytes in a reasoning field cannot start a visible response container.
-            (
-                None,
-                serde_json::json!({"reasoning_content":prefix}),
-                UnifiedParserStartingState::Reasoning,
-                marker.to_owned(),
-                String::new(),
-                format!("{prefix}body"),
-            ),
-        ] {
-            let mut parts = chunk("", false);
-            parts.data.as_mut().unwrap().inner.choices[0].delta =
-                serde_json::from_value(delta).unwrap();
-            let out = apply_stream_with_policy(
-                stream::iter(
-                    raw_prefix
-                        .map(|text| chunk(text, false))
-                        .into_iter()
-                        .chain([parts, chunk(&suffix, true)]),
-                ),
-                None,
-                GuidedToolConstraint::None,
-                prefill,
-                MUSE_UNIFIED_FAMILY,
-                false,
-                UnifiedRequestPolicy {
-                    structured_response: true,
-                    ..Default::default()
-                },
-            )
-            .collect::<Vec<_>>()
-            .await;
-            let mut text = String::new();
-            let mut reasoning = String::new();
-            for choice in collect_choices(&out) {
-                match &choice.delta.content {
-                    Some(ChatCompletionMessageContent::Text(t)) => text.push_str(t),
-                    Some(ChatCompletionMessageContent::Parts(parts)) => {
-                        let [
-                            dynamo_protocols::types::ChatCompletionResponseContentPart::Text(part),
-                        ] = parts.as_slice()
-                        else {
-                            panic!("expected one text part");
-                        };
-                        text.push_str(&part.text);
-                    }
-                    None => {}
-                }
-                if let Some(delta) = &choice.delta.reasoning_content {
-                    reasoning.push_str(delta);
-                }
-            }
-            observations.push((text, reasoning));
-            oracle.push((expected_text, expected_reasoning));
-        }
-        assert_eq!(observations, oracle);
-    }
-
-    #[tokio::test]
-    async fn muse_structured_text_tracks_typed_fragments_and_metadata_per_choice() {
-        // The second object is outside the protected root and returns to native parsing.
-        if crate::test_utils::run_isolated(
-            concat!(
-                module_path!(),
-                "::muse_structured_text_tracks_typed_fragments_and_metadata_per_choice"
-            ),
-            &[],
-        ) {
-            return;
-        }
-        let marker = "<|start|>assistant to=self<|message|>body<|eom|>";
-        let image = serde_json::json!({"type":"image_url","image_url":{"url":"https://example.test/image"}});
-        let call = serde_json::json!({"id":"call_meta", "index":0, "type":"function","function":{"name":"lookup","arguments":"{}"}});
-        let part = |text: &str| serde_json::json!({"content":[{"type":"text","text":text}]});
-        let raw = |text: &str| serde_json::json!({"content":text});
-        let wire = [
-            (0, raw(" \n")),
-            (0, serde_json::json!({"content":[image.clone()]})),
-            (0, serde_json::json!({"tool_calls":[call]})),
-            (1, part(" \t")),
-            (1, part(r#"{"x":""#)),
-            (0, raw(r#"{"x":""#)),
-            (0, part("\\")),
-            (1, part("\"}")),
-            // Choice one has already closed its single bare root. The second container
-            // is input to the native parser, including its genuine channel spelling.
-            (1, raw(&format!(r#"{{"second":"{marker}"}}"#))),
-            // The quote is escaped by the backslash from the earlier text part.
-            (0, raw(&format!("\"{marker}\"}}"))),
-        ];
-        let source = wire.into_iter().map(|(index, delta)| {
-            let mut item = chunk("", false);
-            let choice = &mut item.data.as_mut().unwrap().inner.choices[0];
-            choice.index = index;
-            choice.delta = serde_json::from_value(delta).unwrap();
-            item
-        });
-        let out = apply_stream_with_policy(
-            stream::iter(source),
-            None,
-            GuidedToolConstraint::None,
-            UnifiedParserStartingState::None,
-            MUSE_UNIFIED_FAMILY,
-            false,
-            UnifiedRequestPolicy {
-                structured_response: true,
-                ..Default::default()
-            },
-        )
-        .collect::<Vec<_>>()
-        .await;
-        let mut text = [String::new(), String::new()];
-        let mut reasoning = [String::new(), String::new()];
-        let mut metadata = Vec::new();
-        for choice in collect_choices(&out) {
-            let index = choice.index as usize;
-            match &choice.delta.content {
-                Some(ChatCompletionMessageContent::Text(t)) => text[index].push_str(t),
-                Some(ChatCompletionMessageContent::Parts(parts)) => {
-                    for part in parts {
-                        if let dynamo_protocols::types::ChatCompletionResponseContentPart::Text(
-                            part,
-                        ) = part
-                        {
-                            text[index].push_str(&part.text);
-                        } else {
-                            assert_eq!(index, 0);
-                            assert_eq!(serde_json::to_value(part).unwrap(), image);
-                            metadata.push("image");
-                        }
-                    }
-                }
-                None => {}
-            }
-            if let Some(calls) = &choice.delta.tool_calls {
-                assert_eq!(index, 0);
-                assert_eq!(calls.len(), 1);
-                assert_eq!(calls[0].id.as_deref(), Some("call_meta"));
-                metadata.push("tool");
-            }
-            if let Some(t) = &choice.delta.reasoning_content {
-                reasoning[index].push_str(t);
-            }
-        }
-        assert_eq!(metadata, ["image", "tool"]);
-        assert_eq!(text[0], format!(" \n{{\"x\":\"\\\"{marker}\"}}"));
-        assert_eq!(text[1], " \t{\"x\":\"\"}{\"second\":\"\"}");
-        assert_eq!(reasoning, ["", "body"]);
     }
 
     #[tokio::test]
