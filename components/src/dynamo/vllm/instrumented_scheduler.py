@@ -58,7 +58,7 @@ How metrics are measured
   parameter passed to ``update_from_output`` (the EngineCore always
   passes the correct output for the batch being processed, even in
   async mode where multiple batches are in flight).
-* **queued_requests**: computed from ``self.waiting`` at emit time.
+* **queued_requests**: computed from vLLM's waiting queues at emit time.
 * **wall_time**: approximates the GPU forward pass time for each batch.
   In steady state, measured as the interval between consecutive
   ``update_from_output()`` calls (accurate because CPU scheduling
@@ -67,9 +67,21 @@ How metrics are measured
   ``schedule()``-to-``update_from_output()`` timestamp recorded via a
   FIFO queue.  ``wall_time`` is ``0.0`` only for heartbeats.
 
+Heartbeats are sent when no frame has gone out for ``HEARTBEAT_INTERVAL``,
+including while a long forward pass is running.  They have ``wall_time=0``
+and empty ``scheduled_requests``, and carry the latest waiting-queue snapshot.
+Extra snapshots run on the scheduler thread at most once per heartbeat
+interval, plus when an empty snapshot first gains waiting work. Completed
+passes reuse their existing scan. Empty heartbeats are
+suppressed while scheduler-visible requests, scheduled batches, or pending
+connector work remain.
+This does not establish EngineCore idleness or invalidate an idle frame
+already cached by Planner.
+
 Serialization and ZMQ send are handled by a background thread
 (same approach as vLLM's ZmqEventPublisher) so the scheduler
-hot path only pays for accumulation + queue.put().
+hot path pays for accumulation, bounded snapshots, a constant-time activity
+handoff, and queue.put().
 
 Inject via:
     --scheduler-cls "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
@@ -77,6 +89,7 @@ Inject via:
 
 from __future__ import annotations
 
+import ctypes
 import enum
 import hashlib
 import inspect
@@ -84,29 +97,40 @@ import json
 import logging
 import math
 import os
+import platform
 import queue
 import random
 import shutil
+import sys
 import threading
 import time
 import uuid
+from array import array
 from collections import deque
-from collections.abc import Sequence
-from dataclasses import asdict, dataclass, field, replace
+from collections.abc import Iterable, Sequence
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timezone
-from itertools import count
+from importlib.metadata import version as _package_version
+from itertools import chain, count
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec.structs
+import vllm
+import vllm.envs as vllm_envs
 import zmq
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import CrossAttentionManager
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CrossAttentionManager,
+    FullAttentionManager,
+)
+from vllm.v1.engine.core import EngineCore
+from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, SlidingWindowSpec
 from vllm.v1.request import Request, RequestStatus
 
 from dynamo.common.forward_pass_metrics import (
@@ -119,6 +143,7 @@ from dynamo.common.forward_pass_metrics import (
 from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.vllm.benchmark_points import (
     BENCHMARK_MODES,
+    FPM_POWER_MIN_WINDOW_S,
     RANDOM_KDA_BOUND,
     RANDOM_KDA_POLICY,
     RANDOM_KDA_REQUEST_PREFIX,
@@ -135,6 +160,13 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.structured_output import StructuredOutputManager
 
+try:
+    # nvidia-ml-py; only the power window reads it, which reports nvml_error
+    # when it is absent.
+    import pynvml
+except ImportError:  # pragma: no cover - depends on the environment
+    pynvml = None
+
 configure_dynamo_logging()
 logger = logging.getLogger(__name__)
 
@@ -143,10 +175,421 @@ ENV_FPM_PORT = "DYN_FORWARDPASS_METRIC_PORT"
 ENV_FPM_WORKER_ID = "DYN_FPM_WORKER_ID"
 ENV_FPM_BENCHMARK_OUTPUT_PATH = "DYN_FPM_BENCHMARK_OUTPUT_PATH"
 ENV_FPM_BENCH_COLLECT_IMBALANCED = "DYN_FPM_BENCH_COLLECT_IMBALANCED"
+ENV_BENCH_CONTENT_SEED = "DYN_BENCH_CONTENT_SEED"
+EPHEMERAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
+
+# Rank artifact schema. Version 3, written only with the power window on, adds
+# the ``power`` block to every FPM; without the window the artifact stays 2.
+# The block's per-step ``step_wall_times_s`` is the evidence for the
+# collector's latency-stability power gate.
+BENCHMARK_RESULT_SCHEMA_VERSION = 3
+# Hard cap on the iterations of one point's power window.
+FPM_POWER_MAX_WINDOW_ITERATIONS = 2000
 
 
 def _utc_now_rfc3339() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+# ---------------------------------------------------------------------------
+# Engine provenance for the self-benchmark artifact
+# ---------------------------------------------------------------------------
+
+# Default substituted for indexer_kv_dtype="auto" by the DeepSeek sparse
+# indexer (vllm/v1/attention/backends/mla/indexer.py: dsa_indexer_uses_fp4
+# calls resolve_indexer_kv_dtype("fp8")). MiniMax M3 uses "bf16"; recording
+# the DeepSeek default is the useful case and the raw field is recorded too.
+_INDEXER_KV_DTYPE_DEFAULT = "fp8"
+
+# Sparse-indexer topology, read off hf_config when the model has an indexer.
+_INDEXER_FIELDS = ("index_topk", "index_n_heads", "index_head_dim")
+
+# JSON-safe scalars of vllm_config.speculative_config. The nested
+# *_model_config / *_parallel_config attributes must never be serialised.
+_SPECULATIVE_FIELDS = (
+    "method",
+    "model",
+    "num_speculative_tokens",
+    "draft_tensor_parallel_size",
+)
+
+
+def _json_safe(value: Any) -> Any:
+    """Coerce a vLLM config value into something ``json.dump`` accepts.
+
+    Enums become ``.name``: a plain ``Enum`` is not serialisable at all
+    (``AttentionBackendEnum``, ``CUDAGraphMode``) and an ``IntEnum`` would
+    silently become a bare integer (``KVQuantMode``). Dataclasses become
+    dicts, ``torch`` dtypes become their short name (vLLM's own convention).
+    Sets/frozensets become sorted lists -- hash order is per-process, and
+    Task 2's cross-rank merge needs a deterministic order, not hash order --
+    falling back to sorting by ``str()`` when the elements are not mutually
+    comparable. numpy/torch scalars go through ``.item()`` before the
+    ``str()`` fallback, and anything else falls back to ``str()``.
+    """
+    if isinstance(value, enum.Enum):
+        return value.name
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (set, frozenset)):
+        safe_items = [_json_safe(item) for item in value]
+        try:
+            return sorted(safe_items)
+        except TypeError:
+            return sorted(safe_items, key=str)
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if is_dataclass(value) and not isinstance(value, type):
+        return {
+            member.name: _json_safe(getattr(value, member.name, None))
+            for member in fields(value)
+        }
+    to_scalar = getattr(value, "item", None)
+    if callable(to_scalar):
+        try:
+            return _json_safe(to_scalar())
+        except Exception:
+            logger.debug("Could not convert value via .item()", exc_info=True)
+    return str(value).removeprefix("torch.")
+
+
+def _bench_engine_attention(attention_config: Any, hf_config: Any) -> dict[str, Any]:
+    """Attention facts the engine-core process can read.
+
+    Only *requested* values exist here: vLLM resolves the attention backend
+    inside the model workers and never writes it back into the config, so the
+    ``*_resolved`` fields stay None in the artifact; the launcher's worker
+    probe records the resolved values in a sidecar file instead.
+    """
+    indexer = {
+        name: _json_safe(getattr(hf_config, name, None))
+        for name in _INDEXER_FIELDS
+        if getattr(hf_config, name, None) is not None
+    }
+    indexer_kv_dtype = None
+    resolve = getattr(attention_config, "resolve_indexer_kv_dtype", None)
+    if indexer and callable(resolve):
+        try:
+            indexer_kv_dtype = _json_safe(resolve(_INDEXER_KV_DTYPE_DEFAULT))
+        except Exception:
+            indexer_kv_dtype = None
+            logger.debug(
+                "Could not resolve indexer_kv_dtype for engine provenance",
+                exc_info=True,
+            )
+    per_kind = getattr(attention_config, "backend_per_kind", None) or {}
+    block: dict[str, Any] = {
+        "backend_requested": _json_safe(getattr(attention_config, "backend", None)),
+        "backend_per_kind": {
+            str(kind): _json_safe(backend) for kind, backend in per_kind.items()
+        },
+        "mla_prefill_backend_requested": _json_safe(
+            getattr(attention_config, "mla_prefill_backend", None)
+        ),
+        "flash_attn_version": _json_safe(
+            getattr(attention_config, "flash_attn_version", None)
+        ),
+        "use_trtllm_attention": _json_safe(
+            getattr(attention_config, "use_trtllm_attention", None)
+        ),
+        "indexer_kv_dtype": indexer_kv_dtype,
+        "indexer_kv_dtype_configured": _json_safe(
+            getattr(attention_config, "indexer_kv_dtype", None)
+        ),
+        "backend_resolved": None,
+        "mla_prefill_backend_resolved": None,
+        "resolution": "pending_worker_probe",
+    }
+    if indexer:
+        block["indexer"] = indexer
+    return block
+
+
+def _bench_engine_kv_cache_spec(spec: Any) -> dict[str, Any]:
+    """One kv_cache_spec's identity, geometry and observed attention retention."""
+    entry: dict[str, Any] = {
+        "type": type(spec).__name__,
+        "dtype": _json_safe(getattr(spec, "dtype", None)),
+        "head_size": _json_safe(getattr(spec, "head_size", None)),
+        "num_kv_heads": _json_safe(getattr(spec, "num_kv_heads", None)),
+        "block_size": _json_safe(getattr(spec, "block_size", None)),
+    }
+    kv_quant_mode = getattr(spec, "kv_quant_mode", None)
+    if kv_quant_mode is not None:
+        entry["kv_quant_mode"] = _json_safe(kv_quant_mode)
+    # FullAttentionSpec can retain a sliding/chunked window when the hybrid
+    # allocator is disabled. Missing attributes must stay distinct from None.
+    missing = object()
+    for name in ("sliding_window", "attention_chunk_size", "non_causal"):
+        value = getattr(spec, name, missing)
+        if value is not missing:
+            entry[name] = _json_safe(value)
+    return entry
+
+
+def _bench_engine_kv_cache(cache_config: Any, kv_cache_config: Any) -> dict[str, Any]:
+    """KV-cache facts, including the per-group specs the workers reported.
+
+    ``num_gpu_blocks`` is deliberately NOT recorded here: vLLM writes it
+    per engine-core process after profiling with no cross-DP-rank reduction,
+    so it is rank-varying data, not engine identity. It is already recorded
+    per-rank at ``limits.num_gpu_blocks``.
+    """
+    groups: list[dict[str, Any]] = []
+    for group in getattr(kv_cache_config, "kv_cache_groups", None) or []:
+        spec = getattr(group, "kv_cache_spec", None)
+        if spec is None:
+            continue
+        entry = _bench_engine_kv_cache_spec(spec)
+        # vLLM's UniformTypeKVCacheSpecs wraps several same-kind specs that
+        # differ in per-layer attributes; its own dtype/head_size/
+        # num_kv_heads are always None, so fan out the wrapped specs too.
+        wrapped_specs = getattr(spec, "kv_cache_specs", None)
+        if isinstance(wrapped_specs, dict):
+            entry["specs"] = [
+                _bench_engine_kv_cache_spec(wrapped)
+                for wrapped in wrapped_specs.values()
+            ]
+        groups.append(entry)
+    block: dict[str, Any] = {
+        "cache_dtype": _json_safe(getattr(cache_config, "cache_dtype", None)),
+        "block_size": _json_safe(getattr(cache_config, "block_size", None)),
+        "enable_prefix_caching": _json_safe(
+            getattr(cache_config, "enable_prefix_caching", None)
+        ),
+        "groups": groups,
+    }
+    layout = getattr(kv_cache_config, "kv_cache_layout", None)
+    if layout is not None:
+        block["kv_cache_layout"] = _json_safe(layout)
+    return block
+
+
+def _bench_engine_quantization(vllm_config: Any, model_config: Any) -> dict[str, Any]:
+    """Quantization as declared by the checkpoint and as resolved by vLLM.
+
+    ``model_config.quantization_config`` is deliberately NOT read: it is the
+    user-facing *online*-quantization spec, not the checkpoint dict. The
+    normalised checkpoint dict lives on ``model_arch_config``.
+    """
+    arch_config = getattr(model_config, "model_arch_config", None)
+    checkpoint_config = getattr(arch_config, "quantization_config", None)
+    quant_config = getattr(vllm_config, "quant_config", None)
+    return {
+        "method": _json_safe(getattr(model_config, "quantization", None)),
+        "checkpoint_config": (
+            _json_safe(checkpoint_config)
+            if isinstance(checkpoint_config, dict)
+            else None
+        ),
+        "quant_config_class": (
+            type(quant_config).__name__ if quant_config is not None else None
+        ),
+    }
+
+
+def _bench_engine_versions() -> dict[str, Any]:
+    """Engine and runtime versions; every lookup is best-effort."""
+    try:
+        vllm_version = getattr(vllm, "__version__", None)
+    except Exception:
+        vllm_version = None
+        logger.debug("Could not determine vllm version", exc_info=True)
+    try:
+        build_commit = getattr(vllm_envs, "VLLM_BUILD_COMMIT", None)
+    except Exception:
+        build_commit = None
+        logger.debug("Could not determine vllm build commit", exc_info=True)
+    try:
+        dynamo_version = _package_version("ai-dynamo")
+    except Exception:
+        dynamo_version = None
+        logger.debug("Could not determine ai-dynamo package version", exc_info=True)
+    return {
+        "vllm": _json_safe(vllm_version),
+        "vllm_build_commit": _json_safe(build_commit),
+        "dynamo": _json_safe(dynamo_version),
+        "python": platform.python_version(),
+    }
+
+
+def _bench_capture_engine(
+    vllm_config: Any,
+    kv_cache_config: Any,
+    *,
+    cudagraph_mode: str,
+    cudagraph_capture_sizes: list[int],
+    dp_rank: int | None,
+) -> dict[str, Any]:
+    """One-shot engine provenance for the self-benchmark artifact.
+
+    Every field is read defensively; a missing attribute becomes None and any
+    unexpected failure is recorded under ``capture_error``. A provenance gap
+    must never cost a collection its measurements. ``cudagraph_mode`` and
+    ``cudagraph_capture_sizes`` are the values ``_bench_init`` already
+    normalised from ``compilation_config`` for the ``cudagraph`` block in
+    ``_bench_write_results``; recording the same values here instead of
+    re-deriving them keeps a single source of truth. ``dp_rank`` is likewise
+    passed in rather than read from ``parallel_config.data_parallel_rank``:
+    see the comment on ``engine["parallel"]["data_parallel_rank"]`` below.
+    """
+    engine: dict[str, Any] = {}
+    try:
+        model_config = getattr(vllm_config, "model_config", None)
+        cache_config = getattr(vllm_config, "cache_config", None)
+        attention_config = getattr(vllm_config, "attention_config", None)
+        scheduler_config = getattr(vllm_config, "scheduler_config", None)
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        hf_config = getattr(model_config, "hf_config", None)
+
+        engine["attention"] = _bench_engine_attention(attention_config, hf_config)
+        engine["kv_cache"] = _bench_engine_kv_cache(cache_config, kv_cache_config)
+        engine["kv_cache"]["num_hash_lookahead_tokens"] = _json_safe(
+            getattr(vllm_config, "num_hash_lookahead_tokens", 0)
+        )
+        engine["quantization"] = _bench_engine_quantization(vllm_config, model_config)
+        engine["scheduler"] = {
+            "max_num_batched_tokens": _json_safe(
+                getattr(scheduler_config, "max_num_batched_tokens", None)
+            ),
+            "max_num_seqs": _json_safe(getattr(scheduler_config, "max_num_seqs", None)),
+            "async_scheduling": _json_safe(
+                getattr(scheduler_config, "async_scheduling", None)
+            ),
+            "enable_chunked_prefill": _json_safe(
+                getattr(scheduler_config, "enable_chunked_prefill", None)
+            ),
+            "long_prefill_token_threshold": _json_safe(
+                getattr(scheduler_config, "long_prefill_token_threshold", None)
+            ),
+        }
+        engine["model"] = {
+            # max_model_len is deliberately NOT recorded here: vLLM's
+            # ``--max-model-len -1`` auto-fit lets each engine-core process
+            # resolve it from its own workers' available GPU memory, so it
+            # is rank-varying data, not engine identity -- the same
+            # reasoning that excludes kv_cache's num_gpu_blocks above. It is
+            # already recorded per rank at ``limits.max_model_len``.
+            "dtype": _json_safe(getattr(model_config, "dtype", None)),
+            "model_type": _json_safe(getattr(hf_config, "model_type", None)),
+            "architectures": _json_safe(
+                getattr(model_config, "architectures", None) or []
+            ),
+            "model": _json_safe(getattr(model_config, "model", None)),
+        }
+        engine["parallel"] = {
+            "data_parallel_size": _json_safe(
+                getattr(parallel_config, "data_parallel_size", None)
+            ),
+            # The one field that legitimately differs per rank; the merge
+            # excludes it from the identical-across-ranks check. Sourced
+            # from the resolved dp_rank (self._fpm_dp_rank, computed by
+            # _resolve_dp_rank), NOT parallel_config.data_parallel_rank
+            # directly: vLLM zeroes that field on every child process for
+            # dense (non-MoE) models under external DP (see
+            # _resolve_dp_rank's comment), which would silently disagree
+            # with this artifact's own ``dp.rank``.
+            "data_parallel_rank": _json_safe(dp_rank),
+            "tensor_parallel_size": _json_safe(
+                getattr(parallel_config, "tensor_parallel_size", None)
+            ),
+            "pipeline_parallel_size": _json_safe(
+                getattr(parallel_config, "pipeline_parallel_size", None)
+            ),
+            "prefill_context_parallel_size": _json_safe(
+                getattr(parallel_config, "prefill_context_parallel_size", None)
+            ),
+            "decode_context_parallel_size": _json_safe(
+                getattr(parallel_config, "decode_context_parallel_size", None)
+            ),
+            "enable_expert_parallel": _json_safe(
+                getattr(parallel_config, "enable_expert_parallel", None)
+            ),
+            "enable_eplb": _json_safe(getattr(parallel_config, "enable_eplb", None)),
+            "all2all_backend": _json_safe(
+                getattr(parallel_config, "all2all_backend", None)
+            ),
+            "eplb_config": _json_safe(getattr(parallel_config, "eplb_config", None)),
+        }
+        engine["speculative"] = (
+            {
+                name: _json_safe(getattr(speculative_config, name, None))
+                for name in _SPECULATIVE_FIELDS
+            }
+            if speculative_config is not None
+            else None
+        )
+        engine["graph"] = {
+            "cudagraph_mode": cudagraph_mode,
+            "cudagraph_capture_sizes": cudagraph_capture_sizes,
+            # The worker calls resolve_cudagraph_mode_and_sizes() and rewrites
+            # both fields; under a multiproc executor this copy never sees it.
+            "resolution": "pre_resolution",
+        }
+        engine["versions"] = _bench_engine_versions()
+        engine["resolved"] = None
+        engine["resolution"] = "pending_worker_probe"
+    except Exception as error:
+        logger.warning("Engine provenance capture failed: %s", error, exc_info=True)
+        engine["capture_error"] = str(error)
+    return engine
+
+
+def _ephemeral_port_range(
+    path: str = EPHEMERAL_PORT_RANGE_PATH,
+) -> tuple[int, int] | None:
+    """The kernel's ephemeral port range, or None when it cannot be read.
+
+    Absent on non-Linux hosts, where there is nothing to warn about.
+    """
+    try:
+        with open(path) as f:
+            low_text, high_text = f.read().split()[:2]
+        low, high = int(low_text), int(high_text)
+    except Exception:
+        logger.debug("Could not read the ephemeral port range", exc_info=True)
+        return None
+    return (low, high) if low <= high else None
+
+
+def _warn_if_fpm_ports_ephemeral(
+    base_port: int, dp_size: int, path: str = EPHEMERAL_PORT_RANGE_PATH
+) -> str | None:
+    """Warn once when the FPM port block sits inside the ephemeral range.
+
+    Each DP rank binds ``base_port + dp_rank``; when ``dp_size > 1`` the
+    benchmark synchronizer also binds ``base_port + dp_size``. At
+    ``dp_size <= 1`` no synchronizer is ever constructed (see
+    ``_bench_init``'s ``if self._bench_dp_size > 1:`` gate), so the only
+    bound port is ``base_port`` itself. If the bound block overlaps the
+    range the kernel hands out for outbound connections, an unrelated
+    connection can take one of those ports first and the bind fails with
+    "Address already in use" -- intermittently, and only under load.
+    """
+    port_range = _ephemeral_port_range(path)
+    if port_range is None:
+        return None
+    try:
+        low, high = port_range
+        dp_size = int(dp_size)
+        first = base_port
+        last = base_port + dp_size if dp_size > 1 else base_port
+        if last < low or first > high:
+            return None
+        message = (
+            f"FPM ports {first}-{last} overlap this host's ephemeral port range "
+            f"{low}-{high}; an outbound connection can take one of them first and "
+            f"the publisher bind then fails intermittently. Set "
+            f"{ENV_FPM_PORT} to a base below {low}."
+        )
+        logger.warning(message)
+        return message
+    except Exception:
+        logger.debug("Could not evaluate the FPM port block", exc_info=True)
+        return None
 
 
 def recurrent_shadow_range(
@@ -163,6 +606,249 @@ def recurrent_shadow_range(
 
 
 # ---------------------------------------------------------------------------
+# Power window: NVML energy over repeated iterations of one point
+# ---------------------------------------------------------------------------
+
+
+class _BenchPowerUnavailable(Exception):
+    """A power window cannot be measured; ``reason`` goes into the artifact."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _bench_power_unavailable(reason: str) -> dict:
+    """The artifact's ``unavailable`` power block: every key, no zero-fill."""
+    return {
+        "status": "unavailable",
+        "unavailable_reason": reason,
+        "gpu_energy": [],
+        "window_s": None,
+        "window_iterations": None,
+        "kv_drift_tokens": None,
+        "step_wall_times_s": None,
+    }
+
+
+def _bench_power_block(
+    start_mj: Sequence[tuple[str, int]],
+    end_mj: Sequence[tuple[str, int]],
+    *,
+    window_s: float,
+    window_iterations: int,
+    kv_drift_tokens: int,
+    step_wall_times_s: Sequence[float],
+    min_window_s: float,
+) -> dict:
+    """Power block of one finished window from the edge counter readings.
+
+    NVML's total-energy counter is in mJ, which equals W*ms, so the delta is
+    the window energy with no unit conversion. A window shorter than the
+    minimum (iteration cap reached first), a counter that went backwards
+    (wrap or driver reload) or did not advance is reported unavailable,
+    never as a short or zero measurement. ``step_wall_times_s`` holds, for
+    every forward step completed inside the window and in order (one per
+    decode repeat), the interval since the previous non-empty output; the
+    collector judges the window's stability from it.
+    """
+    if window_iterations < 1 or not math.isfinite(window_s) or window_s < min_window_s:
+        return _bench_power_unavailable("window_below_minimum")
+    gpu_energy = []
+    for (gpu_uuid, start), (_, end) in zip(start_mj, end_mj, strict=True):
+        if end < start:
+            return _bench_power_unavailable("counter_wrap")
+        if end == start:
+            return _bench_power_unavailable("counter_not_advancing")
+        gpu_energy.append({"gpu_uuid": gpu_uuid, "energy_wms": float(end - start)})
+    return {
+        "status": "measured",
+        "unavailable_reason": None,
+        "gpu_energy": gpu_energy,
+        "window_s": float(window_s),
+        "window_iterations": int(window_iterations),
+        "kv_drift_tokens": int(kv_drift_tokens),
+        "step_wall_times_s": [float(value) for value in step_wall_times_s],
+    }
+
+
+def _bench_nvml_reason(error: Exception) -> str:
+    if (
+        pynvml is not None
+        and isinstance(error, pynvml.NVMLError)
+        and getattr(error, "value", None) == pynvml.NVML_ERROR_NO_PERMISSION
+    ):
+        return "nvml_permission"
+    return "nvml_error"
+
+
+def _bench_power_device_ids(parallel_config: Any, visible: str | None) -> list[int]:
+    """CUDA ordinals of the GPUs this attention-DP rank's model workers use.
+
+    Follows vLLM's worker device choice: worker ``i`` runs on the logical GPU
+    ``ParallelConfig.get_local_gpu_index(i)`` (vLLM 0.33 and later). On older
+    vLLM this mirrors ``gpu_worker.Worker.init_device`` of vLLM 0.32.0, where
+    worker ``i`` of DP-local rank ``d`` has logical id ``d * world_size + i``.
+    Under in-node multiprocess DP every engine core keeps the full
+    ``CUDA_VISIBLE_DEVICES``, and an ``assigned_physical_gpu_ids`` entry names
+    a ``CUDA_VISIBLE_DEVICES`` entry by value
+    (``Platform.logical_device_id_to_visible_device_id``). The workers inherit
+    this process's CUDA environment (or are this process), so each ordinal
+    names the worker's GPU here too. Ray, external-launcher and multi-node
+    layouts have no local mapping (``get_local_gpu_index`` returns the bare
+    local rank there).
+    """
+    if (
+        getattr(parallel_config, "distributed_executor_backend", None)
+        in ("ray", "external_launcher")
+        or getattr(parallel_config, "data_parallel_backend", None) == "ray"
+        or getattr(parallel_config, "nnodes_within_dp", 1) != 1
+    ):
+        raise _BenchPowerUnavailable("gpu_mapping_unavailable")
+    world_size = int(getattr(parallel_config, "world_size", 1) or 1)
+    local_gpu_index = getattr(parallel_config, "get_local_gpu_index", None)
+    if callable(local_gpu_index):
+        logical = [int(local_gpu_index(rank)) for rank in range(world_size)]
+    else:
+        dp_local_rank = getattr(parallel_config, "data_parallel_rank_local", None)
+        if dp_local_rank is None:
+            dp_local_rank = getattr(parallel_config, "data_parallel_index", 0) or 0
+        logical = [dp_local_rank * world_size + rank for rank in range(world_size)]
+    # vLLM treats an empty CUDA_VISIBLE_DEVICES as unset.
+    entries = [entry.strip() for entry in (visible or "").split(",") if entry.strip()]
+    assigned = getattr(parallel_config, "assigned_physical_gpu_ids", None)
+    if assigned is None:
+        if entries and max(logical) >= len(entries):
+            raise _BenchPowerUnavailable("gpu_mapping_unavailable")
+        return logical
+    if max(logical) >= len(assigned):
+        raise _BenchPowerUnavailable("gpu_mapping_unavailable")
+    physical = [int(assigned[device]) for device in logical]
+    if not entries:
+        return physical
+    # vLLM matches UUID entries through NVML indices, which need not follow
+    # CUDA order; only integer entries map without NVML.
+    if not all(entry.isdigit() for entry in entries):
+        raise _BenchPowerUnavailable("gpu_mapping_unavailable")
+    visible_ids = [int(entry) for entry in entries]
+    if any(device not in visible_ids for device in physical):
+        raise _BenchPowerUnavailable("gpu_mapping_unavailable")
+    return [visible_ids.index(device) for device in physical]
+
+
+def _bench_cuda_device_uuid(ordinal: int) -> str:
+    """NVML-format UUID of CUDA device ``ordinal`` in this process.
+
+    Reads the driver API directly: ``cuInit`` and ``cuDeviceGetUuid`` create
+    no CUDA context and allocate no device memory.
+    """
+    cuda = ctypes.CDLL("libcuda.so.1")
+    device = ctypes.c_int()
+    raw = (ctypes.c_ubyte * 16)()
+    for call, args in (
+        ("cuInit", (0,)),
+        ("cuDeviceGet", (ctypes.byref(device), int(ordinal))),
+        ("cuDeviceGetUuid_v2", (raw, device)),
+    ):
+        status = getattr(cuda, call)(*args)
+        if status != 0:
+            raise RuntimeError(f"{call} returned CUDA error {status}")
+    value = bytes(raw).hex()
+    return f"GPU-{value[:8]}-{value[8:12]}-{value[12:16]}-{value[16:20]}-{value[20:]}"
+
+
+def _bench_open_power_gpus(ordinals: Sequence[int]) -> list[tuple[str, Any]]:
+    """NVML handles and UUIDs of the GPUs at CUDA ``ordinals``.
+
+    Each GPU is identified by the UUID CUDA reports for the ordinal the worker
+    runs on and opened by that UUID, never by an NVML index: NVML indexes in
+    PCI bus order, CUDA by default does not, and other GPUs on the node are
+    never touched. A successful open holds one NVML initialization, which
+    ``_bench_close_power_gpus`` releases.
+    """
+    try:
+        uuids = [_bench_cuda_device_uuid(ordinal) for ordinal in ordinals]
+    except Exception as error:
+        logger.warning("Power window: cannot identify the rank's GPUs", exc_info=True)
+        raise _BenchPowerUnavailable("gpu_mapping_unavailable") from error
+    if pynvml is None:
+        logger.warning("Power window: nvidia-ml-py (pynvml) is not installed")
+        raise _BenchPowerUnavailable("nvml_error")
+    try:
+        pynvml.nvmlInit()
+    except Exception as error:
+        logger.warning("Power window: cannot initialize NVML", exc_info=True)
+        raise _BenchPowerUnavailable(_bench_nvml_reason(error)) from error
+    try:
+        return [
+            (uuid_value, pynvml.nvmlDeviceGetHandleByUUID(uuid_value))
+            for uuid_value in uuids
+        ]
+    except Exception as error:
+        logger.warning("Power window: cannot open the rank's GPUs", exc_info=True)
+        _bench_close_power_gpus()
+        raise _BenchPowerUnavailable(_bench_nvml_reason(error)) from error
+
+
+def _bench_close_power_gpus() -> None:
+    """Release the NVML initialization of ``_bench_open_power_gpus``; NVML
+    counts initializations, so other NVML users in the process keep theirs.
+    Handles of the released initialization must not be used again."""
+    try:
+        pynvml.nvmlShutdown()
+    except Exception:
+        logger.warning("Power window: NVML shutdown failed", exc_info=True)
+
+
+def _bench_read_gpu_energy(gpus: Sequence[tuple[str, Any]]) -> list[tuple[str, int]]:
+    """Cumulative NVML energy counter (mJ) of every GPU, in ``gpus`` order."""
+    if pynvml is None:
+        raise _BenchPowerUnavailable("nvml_error")
+    try:
+        return [
+            (uuid_value, int(pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)))
+            for uuid_value, handle in gpus
+        ]
+    except Exception as error:
+        logger.warning("Power window: NVML energy read failed", exc_info=True)
+        raise _BenchPowerUnavailable(_bench_nvml_reason(error)) from error
+
+
+@dataclass
+class _BenchPowerWindow:
+    """One point's power window, from its opening group round to its close."""
+
+    point: BenchmarkPoint
+    # NVML handles read at the window's edges.
+    gpus: list[tuple[str, Any]]
+    # Monotonic time right after the opening round; the window's start edge.
+    t0: float
+    # Output time the next step interval is measured from: the latency
+    # sample's last non-empty output, then each completed repeat's.
+    last_output: float
+    # Monotonic time by which the outstanding repeat must have completed and
+    # drained; reset whenever a repeat is issued.
+    deadline: float
+    # Start counter readings (mJ); empty when the start read failed.
+    start: list[tuple[str, int]]
+    # Resident KV tokens at the start (decode); 0 for prefill.
+    kv_tokens: int = 0
+    # The latency sample's prompts and cache salts (prefill).
+    prompts: list[list[int]] = field(default_factory=list)
+    salts: list[str] | None = None
+    # Group rounds taken so far, including the opening one.
+    rounds: int = 1
+    dispatched: int = 0
+    completed: int = 0
+    step_wall_times_s: list[float] = field(default_factory=list)
+    stopping: bool = False
+    # Why this rank's window is unpowered; the group still iterates.
+    failure: str | None = None
+    # The next prefill repeat, decided while the previous one runs.
+    next_repeat: list[Request] | None = None
+
+
+# ---------------------------------------------------------------------------
 # Benchmark mode dataclasses
 # ---------------------------------------------------------------------------
 
@@ -171,6 +857,7 @@ def recurrent_shadow_range(
 class BenchmarkConfig:
     mode: BenchmarkMode = "agg"
     randomize_kda_state: bool = False
+    hybrid_live_state: bool = False
     warmup_iterations: int = 5
     output_path: str = "/tmp/benchmark_results.json"
     timeout: int = 900
@@ -179,11 +866,18 @@ class BenchmarkConfig:
     decode_max_kv_read_token_samples: int = 128
     decode_max_batch_size_samples: int = 128
     prefix_max_batch_size_samples: int = 3
+    # Cap on the decode batch-size axis, independent of the engine's own
+    # max_num_running_reqs: points above the cap are never generated. None
+    # keeps the historical behavior (axis runs to the engine limit).
+    max_batch_size: int | None = None
     # Measure the manifest's imbalanced prefill points (explicit rows, or a
     # partition) as well as its uniform ones. Those points come from an
     # explicit --benchmark-points-file; see the flag's comment in backend_args
     # for why this defaults off.
     collect_imbalanced: bool = False
+    # Minimum power window per point in seconds; 0 disables the window. The
+    # latency sample is collected the same way either way.
+    power_window_s: float = 0.0
 
 
 def _bench_point_is_imbalanced(candidate: PrefillPointCandidate) -> bool:
@@ -247,6 +941,21 @@ class BenchmarkPoint:
     rows: list[list[int]] | None = None
 
 
+def benchmark_content_point_key(point: dict) -> str:
+    """Content coordinates, independent of grid numbering and provenance labels."""
+    payload = {
+        "point_type": point["point_type"],
+        "batch_size": point["batch_size"],
+        "total_prefill_tokens": point.get("total_prefill_tokens", 0),
+        "total_kv_read_tokens": point.get("total_kv_read_tokens", 0),
+        "partition": point.get("partition"),
+        "rows": point.get("rows"),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
 @dataclass
 class BenchmarkPointResult:
     point: BenchmarkPoint
@@ -257,6 +966,46 @@ class BenchmarkPointResult:
 class SkippedBenchmarkPoint:
     point: BenchmarkPoint
     reason: str
+
+
+@dataclass
+class _BenchmarkWarmupEvidence:
+    kind: str
+    requested_shape: dict
+    forward_index_start: int | None
+    completed_points_before: int
+    status: str = "running"
+    validation: dict = field(
+        default_factory=lambda: {"status": "not_performed", "reason": None}
+    )
+    forward_index_end: int | None = None
+    observed_forward_count: int = 0
+    first_scheduled_requests: ScheduledRequestMetrics | None = None
+    last_scheduled_requests: ScheduledRequestMetrics | None = None
+
+
+def _bench_observed_cudagraph(stats: Any | None) -> dict:
+    """Copy optional CPU dispatch metadata, never infer mode from a point."""
+    if stats is not None:
+        try:
+            return {
+                "status": "observed",
+                "runtime_mode": stats.runtime_mode,
+                "num_unpadded_tokens": stats.num_unpadded_tokens,
+                "num_padded_tokens": stats.num_padded_tokens,
+                "num_paddings": stats.num_paddings,
+            }
+        except AttributeError:
+            # A runtime exposing only part of the optional structure does not
+            # establish which graph executed. Keep the collection usable.
+            pass
+    return {
+        "status": "unavailable",
+        "runtime_mode": None,
+        "num_unpadded_tokens": None,
+        "num_padded_tokens": None,
+        "num_paddings": None,
+    }
 
 
 @dataclass
@@ -1115,6 +1864,85 @@ class _BenchmarkSynchronizer:
             raise
         return _BenchmarkStageRound(all_done, verdict)
 
+    def power_round(
+        self, benchmark_id: int, seq: int, want: bool, ok: bool
+    ) -> tuple[bool, bool]:
+        """One power-window group barrier; blocking.
+
+        Every rank reports whether it wants another window iteration and
+        whether it can run one; every rank leaves with the same group view
+        ``(any rank wants one, every rank can run one)`` only after all ranks
+        arrived, so the window's edges and its iteration count are shared.
+        ``seq`` counts the rounds of the point's window; a rank at another
+        ``seq`` has fallen out of lockstep, which is a protocol error.
+        """
+        status = {
+            "type": "power_round",
+            "benchmark_id": benchmark_id,
+            "dp_rank": self.dp_rank,
+            "seq": seq,
+            "want": want,
+            "ok": ok,
+        }
+        if self.dp_rank == 0:
+            return self._coordinate_power_round(status)
+        deadline = time.monotonic() + self.timeout_seconds
+        self._socket.send_json(status)
+        reply = self._recv_follower(deadline, benchmark_id, "power_round_result")
+        any_want, all_ok = reply.get("want"), reply.get("ok")
+        if (
+            reply.get("seq") != seq
+            or not isinstance(any_want, bool)
+            or not isinstance(all_ok, bool)
+        ):
+            raise RuntimeError(f"invalid attention-DP power-window result: {reply}")
+        return any_want, all_ok
+
+    def _coordinate_power_round(self, local: dict) -> tuple[bool, bool]:
+        benchmark_id = local["benchmark_id"]
+        deadline = time.monotonic() + self.timeout_seconds
+        any_want, all_ok = local["want"], local["ok"]
+        identities: dict[int, bytes] = {}
+        try:
+            while len(identities) < self.dp_size - 1:
+                identity, message = self._recv_router(deadline, benchmark_id)
+                rank = message.get("dp_rank")
+                if (
+                    message.get("type") != "power_round"
+                    or not isinstance(rank, int)
+                    or not 1 <= rank < self.dp_size
+                    or rank in identities
+                    or identity != str(rank).encode()
+                    or not isinstance(message.get("want"), bool)
+                    or not isinstance(message.get("ok"), bool)
+                ):
+                    raise RuntimeError(
+                        f"invalid attention-DP power-window round: {message}"
+                    )
+                if message.get("seq") != local["seq"]:
+                    raise RuntimeError(
+                        "attention-DP power-window ranks are not in lockstep: "
+                        f"rank 0 is at round {local['seq']}, rank {rank} at "
+                        f"round {message.get('seq')}"
+                    )
+                identities[rank] = identity
+                any_want = any_want or message["want"]
+                all_ok = all_ok and message["ok"]
+            self._send_to_all(
+                identities,
+                {
+                    "type": "power_round_result",
+                    "benchmark_id": benchmark_id,
+                    "seq": local["seq"],
+                    "want": any_want,
+                    "ok": all_ok,
+                },
+            )
+        except Exception as error:
+            self._notify_error(self._all_follower_identities(), str(error))
+            raise
+        return any_want, all_ok
+
     @staticmethod
     def _deadline_elapsed(deadline: float | None) -> bool:
         return deadline is not None and time.monotonic() >= deadline
@@ -1639,7 +2467,9 @@ class _BenchmarkSynchronizer:
 class _FpmPublisherThread:
     """Background thread that serializes and sends ForwardPassMetrics over ZMQ.
 
-    Also emits periodic heartbeats when idle.
+    Also emits a heartbeat when nothing has been sent for HEARTBEAT_INTERVAL.
+    Heartbeats carry the latest queue snapshot. Empty heartbeats are suppressed
+    while the scheduler reports activity or uncertain completion.
     """
 
     SHUTDOWN_TIMEOUT: float = 1.0
@@ -1653,6 +2483,7 @@ class _FpmPublisherThread:
         max_queue_size: int = 10_000,
         start_paused: bool = False,
     ) -> None:
+        """Bind the metrics socket and start publishing, optionally paused."""
         self._queue: queue.Queue[ForwardPassMetrics | None] = queue.Queue(
             maxsize=max_queue_size
         )
@@ -1662,10 +2493,14 @@ class _FpmPublisherThread:
         self._publishing = threading.Event()
         if not start_paused:
             self._publishing.set()
+        self._heartbeat_lock = threading.Lock()
+        self._heartbeat_state = (QueuedRequestMetrics(), False)
 
         self._ctx = zmq.Context.instance()
         self._pub = self._ctx.socket(zmq.PUB)
         self._pub.bind(endpoint)
+        # Read socket metadata before the publisher thread takes ownership.
+        self.endpoint = self._pub.getsockopt_string(zmq.LAST_ENDPOINT)
 
         self._running = True
         self._thread = threading.Thread(
@@ -1681,8 +2516,19 @@ class _FpmPublisherThread:
         except queue.Full:
             pass
 
+    def set_activity(self, active: bool) -> None:
+        """Hand off scheduler activity without scanning its mutable queues."""
+        with self._heartbeat_lock:
+            self._heartbeat_state = (self._heartbeat_state[0], active)
+
+    def set_heartbeat_state(self, queued: QueuedRequestMetrics, active: bool) -> None:
+        """Replace the immutable queue snapshot and activity state together."""
+        with self._heartbeat_lock:
+            self._heartbeat_state = (queued, active)
+
     def resume(self) -> None:
         """Enable live publishing after startup self-benchmarking finishes."""
+        self.set_heartbeat_state(QueuedRequestMetrics(), False)
         self._publishing.set()
 
     def shutdown(self) -> None:
@@ -1699,7 +2545,7 @@ class _FpmPublisherThread:
             pass
 
     def _run(self) -> None:
-        topic = b""
+        """Send completed passes and heartbeats that do not report false idle."""
         last_publish = time.monotonic()
 
         while self._running or not self._queue.empty():
@@ -1710,25 +2556,40 @@ class _FpmPublisherThread:
                 if metrics is None:
                     break
             except queue.Empty:
-                if time.monotonic() - last_publish >= self.HEARTBEAT_INTERVAL:
+                if time.monotonic() - last_publish < self.HEARTBEAT_INTERVAL:
+                    continue
+                # Keep the activity handoff and heartbeat send ordered. The
+                # socket is nonblocking; mutable queues stay on the scheduler.
+                with self._heartbeat_lock:
+                    queued, active = self._heartbeat_state
                     metrics = ForwardPassMetrics(
                         worker_id=self._worker_id,
                         dp_rank=self._dp_rank,
+                        queued_requests=queued,
                     )
-                else:
-                    continue
+                    if active and metrics.is_idle():
+                        continue
+                    if self._send(metrics):
+                        last_publish = time.monotonic()
+                continue
 
-            try:
-                seq = next(self._seq)
-                metrics = msgspec.structs.replace(metrics, counter_id=seq)
-                payload = encode(metrics)
-                seq_bytes = seq.to_bytes(8, "big")
-                self._pub.send_multipart((topic, seq_bytes, payload), flags=zmq.NOBLOCK)
+            if self._send(metrics):
                 last_publish = time.monotonic()
-            except zmq.Again:
-                pass
-            except Exception:
-                logger.warning("FPM publisher send failed", exc_info=True)
+
+    def _send(self, metrics: ForwardPassMetrics) -> bool:
+        """Serialize and send one frame, returning whether it reached ZMQ."""
+        try:
+            seq = next(self._seq)
+            metrics = msgspec.structs.replace(metrics, counter_id=seq)
+            payload = encode(metrics)
+            seq_bytes = seq.to_bytes(8, "big")
+            self._pub.send_multipart((b"", seq_bytes, payload), flags=zmq.NOBLOCK)
+            return True
+        except zmq.Again:
+            return False
+        except Exception:
+            logger.warning("FPM publisher send failed", exc_info=True)
+            return False
 
 
 # ---------------------------------------------------------------------------
@@ -1736,12 +2597,16 @@ class _FpmPublisherThread:
 # ---------------------------------------------------------------------------
 
 
-_BASE_SCHEDULE_TAKES_THROTTLE = (
-    "throttle_prefills" in inspect.signature(AsyncScheduler.schedule).parameters
+# vLLM 0.33 (CPU, XPU and enterprise images) requires Model Runner V1's
+# resume fields; remove once they ship 0.34.
+_HAS_V1_RESUME_FIELDS = (
+    "resumed_req_ids" in inspect.signature(CachedRequestData).parameters
 )
 
 
 class InstrumentedScheduler(AsyncScheduler):
+    running: list[Request]
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -1751,6 +2616,7 @@ class InstrumentedScheduler(AsyncScheduler):
         hash_block_size: int | None = None,
         **kwargs,
     ) -> None:
+        """Initialize scheduling, live heartbeat tracking, and startup benchmarking."""
         super().__init__(
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
@@ -1767,14 +2633,22 @@ class InstrumentedScheduler(AsyncScheduler):
         self._fpm_worker_id = os.environ.get(ENV_FPM_WORKER_ID, "")
         self._fpm_dp_rank = dp_rank
 
+        self._inflight_outputs: dict[int, SchedulerOutput] = {}
+        self._heartbeat_queued = QueuedRequestMetrics()
+        self._heartbeat_snapshot_time = float("-inf")
         self._schedule_times: deque[float] = deque()
         self._last_update_time: float = 0.0
+        self._bench_last_output_arrival: float = 0.0
         self._prompt_len_per_req: dict[str, int] = {}
         self._bench_active: bool = False
         self._bench_phase: _BenchPhase = _BenchPhase.IDLE
         self._bench_synchronizer: _BenchmarkSynchronizer | None = None
 
         base_port = int(os.environ.get(ENV_FPM_PORT, str(DEFAULT_FPM_PORT)))
+        _warn_if_fpm_ports_ephemeral(
+            base_port,
+            int(getattr(vllm_config.parallel_config, "data_parallel_size", 1) or 1),
+        )
         self._bench_init(vllm_config)
 
         port = base_port + dp_rank
@@ -1867,9 +2741,6 @@ class InstrumentedScheduler(AsyncScheduler):
                     total_num_scheduled_tokens=0,
                     scheduled_spec_decode_tokens={},
                     scheduled_encoder_inputs={},
-                    num_common_prefix_blocks=(
-                        [0] * self.kv_cache_manager.num_kv_cache_groups
-                    ),
                     finished_req_ids=self.finished_req_ids,
                     free_encoder_mm_hashes=[],
                 )
@@ -1897,13 +2768,9 @@ class InstrumentedScheduler(AsyncScheduler):
     def _schedule_and_record_time(
         self, throttle_prefills: bool = False
     ) -> SchedulerOutput:
-        # vLLM added `throttle_prefills` to Scheduler.schedule() after some of
-        # the runtime images were built; pass it only when the base accepts it
-        # so one overlay works across both.
-        if _BASE_SCHEDULE_TAKES_THROTTLE:
-            output = super().schedule(throttle_prefills)
-        else:
-            output = super().schedule()
+        """Dispatch a step and track it until its matching output is processed."""
+        self._mark_heartbeat_busy()
+        output = super().schedule(throttle_prefills)
         if output.total_num_scheduled_tokens > 0:
             if self._bench_active:
                 try:
@@ -1917,7 +2784,71 @@ class InstrumentedScheduler(AsyncScheduler):
                     self._bench_abort(error)
                     raise
             self._schedule_times.append(time.monotonic())
+        if not self._bench_active and output.total_num_scheduled_tokens > 0:
+            # Retain the output so a missing completion cannot reuse its id.
+            self._inflight_outputs[id(output)] = output
+        self._refresh_heartbeat_state()
         return output
+
+    def add_request(self, request: Request) -> None:
+        """Mark arrivals busy before vLLM changes its scheduling queues."""
+        self._mark_heartbeat_busy()
+        super().add_request(request)
+        self._refresh_heartbeat_state(allow_snapshot=False)
+
+    def finish_requests(
+        self,
+        request_ids: str | Iterable[str] | None,
+        finished_status: RequestStatus,
+    ) -> list[Request]:
+        """Finish requests without forgetting batches still awaiting output."""
+        self._mark_heartbeat_busy()
+        aborted = super().finish_requests(request_ids, finished_status)
+        self._refresh_heartbeat_state()
+        return aborted
+
+    def _mark_heartbeat_busy(self) -> None:
+        """Suppress idle heartbeats while a scheduler mutation is in progress."""
+        if not self._bench_active:
+            self._publisher.set_activity(True)
+
+    def _refresh_heartbeat_state(
+        self, queued: QueuedRequestMetrics | None = None, *, allow_snapshot: bool = True
+    ) -> None:
+        """Reuse completed-pass snapshots and bound additional queue scans."""
+        if self._bench_active:
+            return
+        waiting = bool(self.waiting) or bool(self.kv_holding_waiting)
+        # vLLM 0.33 (CPU, XPU and enterprise images) has no async_kv_waiting
+        # queue; remove the check once they ship 0.34.
+        if hasattr(self, "async_kv_waiting"):
+            waiting = waiting or bool(self.async_kv_waiting)
+        now = time.monotonic()
+        if queued is not None:
+            self._heartbeat_snapshot_time = now
+        elif not waiting:
+            queued = QueuedRequestMetrics()
+        elif allow_snapshot and (
+            now - self._heartbeat_snapshot_time >= self._publisher.HEARTBEAT_INTERVAL
+            or (
+                self._heartbeat_queued.num_prefill_requests == 0
+                and self._heartbeat_queued.num_decode_requests == 0
+            )
+        ):
+            # The first waiting work needs a nonempty snapshot before a long
+            # pass. Further steps reuse it until the interval or queue drain.
+            queued = self._compute_queued()
+            self._heartbeat_snapshot_time = now
+        else:
+            queued = self._heartbeat_queued
+        self._heartbeat_queued = queued
+        active = (
+            waiting
+            or bool(self.running)
+            or bool(self._inflight_outputs)
+            or super().has_requests()
+        )
+        self._publisher.set_heartbeat_state(queued, active)
 
     def shutdown(self) -> None:
         if self._bench_active and self._bench_active_req_ids:
@@ -1955,10 +2886,14 @@ class InstrumentedScheduler(AsyncScheduler):
         scheduler_output: SchedulerOutput,
         model_runner_output: "ModelRunnerOutput",
     ):
+        """Process a step's output and update its metrics and heartbeat queue."""
         model_output_arrival = (
             time.monotonic() if scheduler_output.total_num_scheduled_tokens > 0 else 0.0
         )
+        self._mark_heartbeat_busy()
         result = super().update_from_output(scheduler_output, model_runner_output)
+        if not self._bench_active:
+            self._inflight_outputs.pop(id(scheduler_output), None)
 
         if scheduler_output.total_num_scheduled_tokens > 0:
             t_sched = self._schedule_times.popleft() if self._schedule_times else 0.0
@@ -1974,28 +2909,75 @@ class InstrumentedScheduler(AsyncScheduler):
                 # iteration time (and is what the non-benchmark path reports
                 # for production steps).
                 wall_time = model_output_arrival - self._last_update_time
+                timing_basis = "inter_output"
+                timing_start: float | None = self._last_update_time
             else:
                 wall_time = self._iteration_wall_time(
                     model_output_arrival,
                     t_sched,
                     is_benchmark_point=is_benchmark_point,
                 )
+                use_previous_output = (
+                    not is_benchmark_point and self._last_update_time > 0
+                )
+                timing_basis = (
+                    "inter_output" if use_previous_output else "schedule_to_output"
+                )
+                timing_start = (
+                    self._last_update_time
+                    if use_previous_output
+                    else t_sched
+                    if t_sched > 0
+                    else None
+                )
             self._last_update_time = model_output_arrival
+            # Unlike _last_update_time, empty steps never clear it: the power
+            # window measures its repeats from the latency sample's last output.
+            self._bench_last_output_arrival = model_output_arrival
 
+            queued = self._compute_queued()
+            self._refresh_heartbeat_state(queued)
             metrics = self._extract_metrics(
                 scheduler_output,
-                self._compute_queued(),
+                queued,
                 wall_time,
                 scheduled=scheduled,
             )
-            self._publish_or_record_metrics(metrics)
+            benchmark_sample = None
+            if self._bench_active:
+                forward_index = self._bench_forward_index
+                self._bench_forward_index += 1
+                self._bench_observe_warmup(scheduled)
+                self._bench_power_step_completed(model_output_arrival)
+                if is_benchmark_point:
+                    # Older vLLM versions may not expose this optional output
+                    # field. Absence is unknown, never evidence of eager mode.
+                    stats = getattr(model_runner_output, "cudagraph_stats", None)
+                    benchmark_sample = {
+                        "forward_index": forward_index,
+                        "timing": {
+                            "basis": timing_basis,
+                            "start_monotonic": timing_start,
+                            "end_monotonic": model_output_arrival,
+                        },
+                        "cudagraph": _bench_observed_cudagraph(stats),
+                        # The scheduler decision is not proof of the runner's
+                        # executed drafts (V1 and DP may handle it differently).
+                        "scheduler_skip_drafts": getattr(
+                            scheduler_output, "skip_drafts", None
+                        ),
+                    }
+            self._publish_or_record_metrics(metrics, benchmark_sample)
         else:
             self._last_update_time = 0.0
+            self._refresh_heartbeat_state()
 
         self._cleanup_finished(scheduler_output)
         return result
 
-    def _publish_or_record_metrics(self, metrics: ForwardPassMetrics) -> None:
+    def _publish_or_record_metrics(
+        self, metrics: ForwardPassMetrics, benchmark_sample: dict | None = None
+    ) -> None:
         """Keep benchmark FPMs local; publish only post-benchmark traffic."""
         if not self._bench_active:
             self._publisher.publish(metrics)
@@ -2009,9 +2991,13 @@ class InstrumentedScheduler(AsyncScheduler):
             metrics,
             counter_id=point.benchmark_id,
         )
-        self._bench_current_fpms.append(
-            json.loads(msgspec.json.encode(benchmark_metrics))
-        )
+        fpm = json.loads(msgspec.json.encode(benchmark_metrics))
+        if benchmark_sample is not None:
+            fpm["benchmark_sample"] = {
+                "sample_index": len(self._bench_current_fpms),
+                **benchmark_sample,
+            }
+        self._bench_current_fpms.append(fpm)
 
     # ------------------------------------------------------------------
     # Metric extraction (single-pass with WelfordAccumulator, no lists)
@@ -2128,64 +3114,33 @@ class InstrumentedScheduler(AsyncScheduler):
         self, scheduled: ScheduledRequestMetrics
     ) -> bool:
         point = getattr(self, "_bench_current_point", None)
-        if point is None:
+        if point is None or self._bench_power_window is not None:
+            # Power-window iterations are never FPM samples: they stay out of
+            # the point's latency and of measured_iteration_seconds.
             return False
         if point.point_type == "prefill":
             return scheduled.num_prefill_requests > 0
         return scheduled.num_decode_requests > 0
 
     def _compute_queued(self) -> QueuedRequestMetrics:
-        """Single-pass aggregation over ``self.waiting`` and ``self.skipped_waiting``.
-
-        vLLM's scheduler parks requests in two queues:
-
-        * ``self.waiting`` holds requests in ``WAITING`` (new, never scheduled)
-          and ``PREEMPTED`` (were decoding, evicted back for memory) states.
-        * ``self.skipped_waiting`` holds "blocked-waiting" requests awaiting an
-          async precondition — see ``Scheduler._is_blocked_waiting_status`` /
-          ``Scheduler._enqueue_waiting_request``:
-
-              WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
-                                          -- grammar/structured-output compile
-                                          -- WAITING_FOR_FSM on older vLLM
-              WAITING_FOR_REMOTE_KVS      -- disagg decode-engine KV transfer
-              WAITING_FOR_STREAMING_REQ   -- streaming request handshake
-
-        A ``WAITING_FOR_REMOTE_KVS`` request is a **decode** request: the
-        prefill engine has already computed its KV and is transferring it; once
-        finished the request goes straight to decode without a local prefill
-        step. ``num_computed_tokens`` is pre-set to the transferred KV length
-        (see ``Scheduler.schedule`` at the ``load_kv_async`` branch), so it is
-        the correct decode-KV-context value for FPM purposes.
-
-        ``WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR`` /
-        ``WAITING_FOR_STREAMING_REQ`` have no KV computed yet — they are queued
-        prefill requests blocked on a precondition.
-
-        Only iterating ``self.waiting`` (the previous behaviour) silently
-        misses every ``WAITING_FOR_REMOTE_KVS`` request on the decode engine
-        in disaggregated serving, and misclassifies it as queued prefill if it
-        ever transiently appears in ``self.waiting``.
-        """
+        """Classify requests across vLLM's waiting queues by their next work."""
         prefill = WelfordAccumulator()
         decode_kv = WelfordAccumulator()
-
-        for request in self.waiting:
-            if request.status == RequestStatus.PREEMPTED:
+        waiting_queues: tuple[Iterable[Request], ...] = (
+            self.waiting,
+            self.kv_holding_waiting,
+        )
+        # vLLM 0.33 (CPU, XPU and enterprise images) has no async_kv_waiting
+        # queue; remove the check once they ship 0.34.
+        if hasattr(self, "async_kv_waiting"):
+            waiting_queues += (self.async_kv_waiting,)
+        for request in chain.from_iterable(waiting_queues):
+            if request.status in (
+                RequestStatus.PREEMPTED,
+                RequestStatus.WAITING_FOR_REMOTE_KVS,
+            ):
                 decode_kv.add(request.num_computed_tokens)
             else:
-                prefill.add(request.num_tokens)
-
-        for request in self.skipped_waiting:
-            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-                # Disagg decode side: KV already computed on the prefill
-                # engine and being transferred. Next schedule() step will
-                # start generating -- count as queued decode.
-                decode_kv.add(request.num_computed_tokens)
-            else:
-                # Structured-output waits / WAITING_FOR_STREAMING_REQ:
-                # no KV yet, essentially a queued prefill awaiting a
-                # precondition.
                 prefill.add(request.num_tokens)
 
         return QueuedRequestMetrics(
@@ -2210,6 +3165,25 @@ class InstrumentedScheduler(AsyncScheduler):
     # ------------------------------------------------------------------
 
     _bench_random_kda: bool = False
+    _bench_hybrid_live_state: bool = False
+    _bench_content_seed: str = "0"
+    _bench_prompt_evidence: dict | None = None
+    _bench_forward_index: int = 0
+    _bench_warmup_evidence: list[_BenchmarkWarmupEvidence] | None = None
+    _bench_active_warmup: _BenchmarkWarmupEvidence | None = None
+    _bench_eager_warmup: _BenchmarkWarmupEvidence | None = None
+    # Power window (``--benchmark-power-window-s``): the window in progress
+    # for the current point, the finished block awaiting the point's save,
+    # the CUDA ordinals of this rank's GPUs (None when they cannot be mapped),
+    # their open NVML handles (None until the first window), why the rank's
+    # GPUs cannot be read (None while they can), and the prompts and salts of
+    # the last prefill injection.
+    _bench_power_window: _BenchPowerWindow | None = None
+    _bench_power_result: dict | None = None
+    _bench_power_device_ids: list[int] | None = None
+    _bench_power_gpus: list[tuple[str, Any]] | None = None
+    _bench_power_gpu_reason: str | None = "gpu_mapping_unavailable"
+    _bench_last_prefill: tuple[list[list[int]], list[str] | None] | None = None
 
     def _bench_init(self, vllm_config: "VllmConfig") -> None:
         """Parse benchmark config and initialise state machine."""
@@ -2244,6 +3218,10 @@ class InstrumentedScheduler(AsyncScheduler):
         for k in _INT_FIELDS:
             if k in cfg and not isinstance(cfg[k], int):
                 cfg[k] = int(cfg[k])
+        if cfg.get("max_batch_size") is not None and not isinstance(
+            cfg["max_batch_size"], int
+        ):
+            cfg["max_batch_size"] = int(cfg["max_batch_size"])
         # A bool that arrives as JSON text: "false" is a non-empty string and
         # would otherwise turn the collection on.
         if "collect_imbalanced" in cfg and isinstance(cfg["collect_imbalanced"], str):
@@ -2257,9 +3235,17 @@ class InstrumentedScheduler(AsyncScheduler):
         config_values = {k: v for k, v in cfg.items() if k in known}
         config_values["mode"] = mode
         self._bench_config = BenchmarkConfig(**config_values)
+        self._bench_content_seed = os.environ.get(ENV_BENCH_CONTENT_SEED, "0")
         if not isinstance(self._bench_config.randomize_kda_state, bool):
             raise ValueError("benchmark randomize_kda_state must be a boolean")
         self._bench_random_kda = self._bench_config.randomize_kda_state
+        if not isinstance(self._bench_config.hybrid_live_state, bool):
+            raise ValueError("benchmark hybrid_live_state must be a boolean")
+        self._bench_hybrid_live_state = self._bench_config.hybrid_live_state
+        if self._bench_hybrid_live_state and self._bench_random_kda:
+            raise ValueError(
+                "benchmark hybrid_live_state and randomize_kda_state are mutually exclusive"
+            )
         if (
             self._bench_random_kda
             and vllm_config.parallel_config.worker_cls != RANDOM_KDA_WORKER
@@ -2269,6 +3255,21 @@ class InstrumentedScheduler(AsyncScheduler):
             )
         if self._bench_config.timeout <= 0:
             raise ValueError("benchmark timeout must be positive")
+        power_window_s = float(self._bench_config.power_window_s or 0.0)
+        if power_window_s != 0.0 and not (
+            math.isfinite(power_window_s) and power_window_s >= FPM_POWER_MIN_WINDOW_S
+        ):
+            # A shorter window could never be reported as measured.
+            raise ValueError(
+                "benchmark power_window_s must be 0 (disabled) or a finite value "
+                f"of at least {FPM_POWER_MIN_WINDOW_S}"
+            )
+        self._bench_config.power_window_s = power_window_s
+        if (
+            self._bench_config.max_batch_size is not None
+            and self._bench_config.max_batch_size < 1
+        ):
+            raise ValueError("benchmark max_batch_size must be positive")
         uniform_sample_limits = {
             "prefill_max_new_token_samples": (
                 self._bench_config.prefill_max_new_token_samples
@@ -2396,6 +3397,10 @@ class InstrumentedScheduler(AsyncScheduler):
         self._bench_skipped_points: list[SkippedBenchmarkPoint] = []
         self._bench_missing_phases: list[str] = []
         self._bench_current_fpms: list[dict] = []
+        self._bench_forward_index = 0
+        self._bench_warmup_evidence = []
+        self._bench_active_warmup = None
+        self._bench_eager_warmup = None
         self._bench_active_req_ids: set[str] = set()
         self._bench_seq = 0
         self._bench_grid_built = False
@@ -2429,6 +3434,16 @@ class InstrumentedScheduler(AsyncScheduler):
 
         parallel_config = vllm_config.parallel_config
         self._bench_dp_size = parallel_config.data_parallel_size
+        # GPUs this attention-DP rank drives, read by the power window.
+        self._bench_power_gpus = None
+        try:
+            self._bench_power_device_ids = _bench_power_device_ids(
+                parallel_config, os.environ.get("CUDA_VISIBLE_DEVICES")
+            )
+            self._bench_power_gpu_reason = None
+        except _BenchPowerUnavailable as error:
+            self._bench_power_device_ids = None
+            self._bench_power_gpu_reason = error.reason
         self._bench_run_id = uuid.uuid4().hex
         if self._bench_dp_size > 1:
             sync_port = (
@@ -2458,8 +3473,17 @@ class InstrumentedScheduler(AsyncScheduler):
                 self.cache_config.prefix_caching_hash_algo
             )
             init_none_hash(caching_hash_fn)
+            # vLLM 0.33 hashes the drafter's lookahead tokens too. Earlier
+            # runtimes expose neither the config property nor the argument.
+            hash_lookahead = getattr(vllm_config, "num_hash_lookahead_tokens", 0)
             self._bench_block_hasher = get_request_block_hasher(
-                self._bench_hash_block_size, caching_hash_fn
+                self._bench_hash_block_size,
+                caching_hash_fn,
+                **(
+                    {"num_hash_lookahead_tokens": hash_lookahead}
+                    if hash_lookahead
+                    else {}
+                ),
             )
         else:
             self._bench_block_hasher = None
@@ -2486,6 +3510,19 @@ class InstrumentedScheduler(AsyncScheduler):
                 "biases measured latency",
                 self._bench_vocab_size,
             )
+
+        # Engine provenance: one snapshot of what this engine was configured
+        # with. Worker-resolved facts are recorded later, out of process, by
+        # the launcher's one-shot worker probe in a sidecar next to the merged
+        # artifact (worker_factory._attach_engine_resolved); this block keeps
+        # its placeholders.
+        self._bench_engine = _bench_capture_engine(
+            vllm_config,
+            getattr(self, "kv_cache_config", None),
+            cudagraph_mode=self._bench_cudagraph_mode,
+            cudagraph_capture_sizes=self._bench_cudagraph_capture_sizes,
+            dp_rank=self._fpm_dp_rank,
+        )
 
         logger.info(
             "Benchmark mode enabled: %s (cudagraph_mode=%s, capture_sizes=%s)",
@@ -2515,9 +3552,7 @@ class InstrumentedScheduler(AsyncScheduler):
                         f"{type(manager).__module__}.{type(manager).__qualname__}"
                     ),
                     "block_size": getattr(manager, "block_size", None),
-                    "admission_cap": getattr(
-                        manager, "_max_admission_blocks_per_request", None
-                    ),
+                    "admission_cap": self._kvwarm_admission_cap(manager),
                     "mamba_cache_mode": getattr(manager, "mamba_cache_mode", None),
                     "num_prefill_checkpoint_blocks": getattr(
                         getattr(manager, "kv_cache_spec", None),
@@ -2538,8 +3573,10 @@ class InstrumentedScheduler(AsyncScheduler):
         scheduler_config = getattr(self, "scheduler_config", None)
         payload = {
             "benchmark_config": benchmark_config,
+            "measurement_protocol": self._bench_measurement_protocol(),
             "block_size": self.block_size,
             "hash_block_size": self._bench_hash_block_size,
+            "num_hash_lookahead_tokens": getattr(self, "num_hash_lookahead_tokens", 0),
             "cache_block_size": getattr(self.cache_config, "block_size", None),
             "enable_prefix_caching": getattr(
                 self.cache_config, "enable_prefix_caching", True
@@ -2725,7 +3762,12 @@ class InstrumentedScheduler(AsyncScheduler):
                 len(warmup_points),
             )
         self._bench_expected_points = len(self._bench_grid) - len(warmup_points)
-        # Finalize execution order BEFORE numbering: IDs then follow execution
+        # Native plans need a distinct key for every execution, including eager
+        # replicas and duplicate coordinates. These temporary IDs are translated
+        # to the public IDs after warm-up planning finalizes execution order.
+        for execution_id, point in enumerate(self._bench_grid, start=1):
+            point.benchmark_id = execution_id
+        # Finalize execution order BEFORE public numbering: IDs follow execution
         # order, so a soft-timeout artifact holds the contiguous prefix 1..k
         # the native-artifact contract requires, and the grid digest covers
         # the order every rank will actually run.
@@ -2737,13 +3779,29 @@ class InstrumentedScheduler(AsyncScheduler):
         # ID order are independent.
         real_id = 0
         warmup_id = self._bench_expected_points
+        public_ids = {}
         for point in self._bench_grid:
+            execution_id = point.benchmark_id
             if EAGER_WARMUP_REASON in point.sample_reasons:
                 warmup_id += 1
                 point.benchmark_id = warmup_id
             else:
                 real_id += 1
                 point.benchmark_id = real_id
+            public_ids[execution_id] = point.benchmark_id
+        if self._kvwarm_native and getattr(self, "_kvwarm_plan", None):
+            # Rebase from the old dictionary in one pass: updating it in place
+            # could overwrite another execution's key during the permutation.
+            # Attention-DP removes uncovered points from the grid
+            # (``_kvwarm_prepare``): drop their plan entries and keep their
+            # capacity fallbacks without a public ID.
+            self._kvwarm_plan = {
+                (public_ids[execution_id], batch, kv_tokens): depth
+                for (execution_id, batch, kv_tokens), depth in self._kvwarm_plan.items()
+                if execution_id in public_ids
+            }
+            for fallback in self._kvwarm_meta.get("capacity_fallbacks", []):
+                fallback["benchmark_id"] = public_ids.get(fallback["benchmark_id"])
         grid_payload = json.dumps(
             [asdict(point) for point in self._bench_grid],
             sort_keys=True,
@@ -2931,11 +3989,24 @@ class InstrumentedScheduler(AsyncScheduler):
             )
             return
 
+        new_token_candidates = _cudagraph_axis_points(
+            self._bench_prefill_capture_sizes,
+            max_tokens,
+        )
+        if getattr(self, "need_mamba_block_aligned_split", False):
+            # Hybrid align mode splits any chunk that crosses a cache-block boundary at
+            # that boundary, so a point whose per-request new-token count is above one
+            # block and not block-aligned can never run as planned and fails the
+            # feasibility check below. The cudagraph axis (powers of two) has no such
+            # values, which leaves small-batch prefill with more than one block of new
+            # tokens uncollected -- exactly the steps a served long prompt produces
+            # (block-multiple chunks). Add block-multiple totals so those shapes are
+            # candidates; the configured sample limit applies to the combined axis.
+            new_token_candidates = self._bench_block_aligned_prefill_axis(
+                new_token_candidates, max_tokens
+            )
         total_prefill_tokens = _limit_cudagraph_axis(
-            _cudagraph_axis_points(
-                self._bench_prefill_capture_sizes,
-                max_tokens,
-            ),
+            new_token_candidates,
             self._bench_prefill_capture_sizes,
             self._bench_config.prefill_max_new_token_samples,
         )
@@ -2979,6 +4050,25 @@ class InstrumentedScheduler(AsyncScheduler):
         # prefill phase so larger workload coordinates run first.  Keep
         # decode ordering and the aggregate prefill-before-decode boundary intact.
         self._bench_grid.extend(reversed(prefill_points))
+
+    def _bench_block_aligned_prefill_axis(
+        self, axis: Sequence[int], max_tokens: int
+    ) -> list[int]:
+        """Union of ``axis`` with the whole-block totals ``k * block_size`` (k >= 2)
+        that fit ``max_tokens``: per-request chunks of whole cache blocks are the only
+        multi-block chunks a hybrid align-mode scheduler runs unsplit, and every
+        small-batch multiple of the block size is itself such a total.
+        """
+        block_size = int(
+            getattr(getattr(self, "cache_config", None), "block_size", 0)
+            or self.block_size
+            or 0
+        )
+        if block_size <= 0:
+            return list(axis)
+        totals = set(int(t) for t in axis)
+        totals.update(range(2 * block_size, int(max_tokens) + 1, block_size))
+        return sorted(totals)
 
     def _bench_prefill_batch_sizes(self, total_tokens: int) -> list[int]:
         """Return the smallest configured presets from the legal batch axis."""
@@ -3154,16 +4244,18 @@ class InstrumentedScheduler(AsyncScheduler):
         except ValueError:
             return False
 
-        eagle_cache_drop_tokens = self._bench_eagle_cache_drop_tokens()
-        if eagle_cache_drop_tokens and any(
-            kv_read_tokens > 0 and new_tokens <= eagle_cache_drop_tokens
+        proof_tokens = self._bench_prefix_proof_tokens()
+        if self.num_spec_tokens > 0:
+            # Cached single-token admissions are padded even without EAGLE hashes.
+            proof_tokens = max(proof_tokens, 1)
+        if proof_tokens and any(
+            kv_read_tokens > 0 and new_tokens <= proof_tokens
             for new_tokens, kv_read_tokens in zip(
                 new_token_lengths, kv_read_lengths, strict=True
             )
         ):
-            # EAGLE recomputes the last matched cache block. A request needs
-            # more than that block's tokens to reach the extra seeded block
-            # while preserving both benchmark axes.
+            # Keep an independent measured tail after the shared tokens that
+            # prove the last cache hit, for both EAGLE hashing regimes.
             return False
 
         prompt_lengths = [
@@ -3224,8 +4316,17 @@ class InstrumentedScheduler(AsyncScheduler):
         *,
         has_cache_hit: bool = False,
         apply_admission_cap: bool = False,
+        resident_chain: bool = False,
     ) -> int:
-        """Predict the shared-pool block footprint of one request."""
+        """Predict the shared-pool block footprint of one request.
+
+        ``resident_chain``: a prefilled kvwarm chain that stays resident and keeps
+        growing across stages holds TWO Mamba 'align' state blocks per group (current +
+        previous aligned boundary; vLLM MambaSpec sizes align mode as page_size * (2 +
+        num_speculative_blocks)). A freshly injected decode request holds one (+1 when
+        it pins a prefix-cache hit). Under-counting the chain footprint let the stage
+        plan admit more chains than the pool holds (stage-build deadlock at the pool
+        edge)."""
         coordinator = getattr(
             getattr(self, "kv_cache_manager", None), "coordinator", None
         )
@@ -3242,7 +4343,7 @@ class InstrumentedScheduler(AsyncScheduler):
                 continue
 
             blocks = math.ceil(num_tokens / block_size)
-            admission_cap = getattr(manager, "_max_admission_blocks_per_request", None)
+            admission_cap = self._kvwarm_admission_cap(manager)
             if (
                 apply_admission_cap
                 and isinstance(admission_cap, int)
@@ -3267,6 +4368,11 @@ class InstrumentedScheduler(AsyncScheduler):
                     0,
                 )
                 blocks = 2 + speculative_blocks + checkpoint_blocks
+                if resident_chain and num_tokens < block_size:
+                    # A parked kvwarm chain below one cache block has not crossed a
+                    # block boundary yet and holds only its live state block; past the
+                    # first boundary the allocator bound above applies.
+                    blocks = 1 + speculative_blocks
             elif mamba_cache_mode is not None:
                 blocks += speculative_blocks
 
@@ -3375,7 +4481,16 @@ class InstrumentedScheduler(AsyncScheduler):
 
     def _bench_realseed_on(self) -> bool:
         """Real-KV seeding for prefill points (``DYN_BENCH_PREFILL_REAL_SEED``,
-        default off).
+        default auto).
+
+        Auto: on when the KV-cache layout has a recurrent-state (Mamba/GDN/KDA)
+        group and there is a single attention-DP rank, off otherwise.
+        Synthetic prefix blocks carry no recurrent state, so a hybrid layout in
+        Mamba "align" mode never reports a hit on them: every past-KV prefill
+        point would be skipped and the run rejected. Auto stays off under
+        attention-DP because real-seed retries are not coordinated across
+        ranks: a rank that misses re-stages while a rank that hits waits at
+        the measured barrier.
 
         Off: a point that reads past KV gets synthetic prefix blocks that are
         registered in the prefix cache but never computed (see
@@ -3394,11 +4509,20 @@ class InstrumentedScheduler(AsyncScheduler):
         skips the point on a miss, so an evicted prefix can never be measured
         silently as a fake one.
         """
-        return os.environ.get("DYN_BENCH_PREFILL_REAL_SEED", "off").lower() in (
-            "on",
-            "1",
-            "true",
-        )
+        value = os.environ.get("DYN_BENCH_PREFILL_REAL_SEED", "auto").lower()
+        if value in ("on", "1", "true"):
+            return True
+        if value == "auto":
+            if getattr(self, "_bench_dp_size", 1) > 1:
+                return False
+            config = getattr(
+                getattr(self, "kv_cache_manager", None), "kv_cache_config", None
+            )
+            return any(
+                self._kvwarm_is_state_spec(getattr(group, "kv_cache_spec", None))
+                for group in getattr(config, "kv_cache_groups", None) or []
+            )
+        return False
 
     def _bench_realseed_chain(self, batch_size: int) -> dict:
         """Per-batch seeding registry: one fixed cache salt per request slot
@@ -3423,9 +4547,16 @@ class InstrumentedScheduler(AsyncScheduler):
         return chain
 
     def _bench_seed_prompt_len(self, kv_read_tokens: int) -> int:
-        # EAGLE/MTP deliberately drops the last matched cache block. Seed one
-        # additional block so the measured request still reads the grid target.
-        return kv_read_tokens + self._bench_eagle_cache_drop_tokens()
+        if kv_read_tokens == 0:
+            return 0
+        return kv_read_tokens + self._bench_prefix_proof_tokens()
+
+    def _bench_prefix_proof_tokens(self) -> int:
+        # 0.33 replaces EAGLE's trailing block drop with lookahead hashes
+        # where supported; KV connectors retain the legacy drop regime.
+        return self._bench_eagle_cache_drop_tokens() + getattr(
+            self, "num_hash_lookahead_tokens", 0
+        )
 
     def _bench_uses_per_group_cache_lookup(self) -> bool:
         kv_cache_manager = getattr(self, "kv_cache_manager", None)
@@ -3457,6 +4588,10 @@ class InstrumentedScheduler(AsyncScheduler):
             return
 
         feasible_max_batch = self._bench_decode_feasible_max_batch_size()
+        if self._bench_config.max_batch_size is not None:
+            feasible_max_batch = min(
+                feasible_max_batch, self._bench_config.max_batch_size
+            )
         self._bench_feasible_max_decode_batch_size = feasible_max_batch
         if feasible_max_batch < 1:
             logger.warning("KV cache too small for decode grid, skipping")
@@ -3635,17 +4770,97 @@ class InstrumentedScheduler(AsyncScheduler):
 
     # -- Request injection / cleanup ------------------------------------
 
+    @staticmethod
+    def _bench_point_content_key(point: BenchmarkPoint) -> str:
+        return benchmark_content_point_key(asdict(point))
+
+    def _bench_measurement_protocol(self) -> dict:
+        """Shared benchmark policy; input hashes never establish cache equality."""
+        content_mode = os.environ.get("DYN_BENCH_PREFILL_CONTENT", "")
+        if content_mode not in ("sharegpt", "sharegpt_chain"):
+            content_mode = "random"
+        return {
+            "schema_version": 1,
+            "content_identity": "coordinate_rank_slot_v1",
+            "content_seed": self._bench_content_seed,
+            "synthetic_content": content_mode
+            if self._bench_vocab_size > 1
+            else "zeros",
+            "synthetic_pool_tag": os.environ.get("DYN_BENCH_POOL_TAG", ""),
+            "prompt_hash_encoding": "uint32_le",
+            "independent_repetitions": 1,
+            "timing_metric": "scheduler_wall_time",
+            "execution_evidence": {
+                "schema_version": 1,
+                "sample_field": "benchmark_sample",
+                "warmup_field": "warmup_evidence",
+                "forward_index_scope": "rank_process",
+                "timing_clock": "process_local_monotonic",
+                "cudagraph_source": "ModelRunnerOutput.cudagraph_stats",
+                "warmup_scope": "request_completion_and_existing_shape_validation",
+            },
+            "input_evidence_scope": "injected_prompt_token_ids",
+            # Async decode may consume GPU-side prev_sampled_token_ids while
+            # the CPU request still contains -1 placeholders. Reading those
+            # placeholders is not an observation of the model's actual input;
+            # synchronizing to copy the device tokens would alter timing.
+            "unobserved": [
+                "sampled_continuation_token_ids",
+                "kv_cache_tensors",
+                "recurrent_state_tensors",
+                "execution_history_equivalence",
+                "warmup_graph_kernel_and_cache_equivalence",
+                "decode_real_kv_chain_warmup_history",
+            ],
+            "preparation": {
+                "warmup_iterations": self._bench_config.warmup_iterations,
+                "prefill_real_seed": self._bench_realseed_on(),
+                "decode_real_kv_warmup": self._kvwarm_flag_on(),
+                "giant_kv_threshold": self._kvwarm_giant_threshold(),
+                "giant_kv_repeats": self._kvwarm_giant_repeats(),
+            },
+        }
+
+    def _bench_record_prompt_evidence(self, prompts: Sequence[Sequence[int]]) -> None:
+        """Hash actual admission prompts outside forward-pass timing.
+
+        Request IDs/cache salts isolate allocations and are deliberately not
+        part of input identity. No output placeholders or sampled continuations
+        are hashed, and no worker synchronization is added.
+        """
+        requests = []
+        for slot, tokens in enumerate(prompts):
+            encoded = array("I", tokens)
+            if sys.byteorder != "little":
+                encoded.byteswap()
+            requests.append(
+                {
+                    "slot": slot,
+                    "num_tokens": len(tokens),
+                    "sha256": hashlib.sha256(encoded.tobytes()).hexdigest(),
+                }
+            )
+        self._bench_prompt_evidence = {
+            "status": "recorded",
+            "requests": requests,
+            "sha256": hashlib.sha256(
+                json.dumps(requests, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest(),
+        }
+
     def _bench_synthetic_token_ids(self, salt: str, length: int) -> list[int]:
-        """Salt-seeded random token ids for synthetic benchmark prompts.
+        """Deterministic token ids for synthetic benchmark prompts.
 
         All-zero prompts are not measurement-neutral: an MoE router collapses
         constant input onto a few experts, which skews expert-parallel load
         balance and biases measured latency in both phases.
 
-        Determinism contract: ``random.Random(salt)`` seeds from a stable
-        hash of the string, and ``choices`` consumes the stream one draw per
-        element, so the same salt yields the same sequence across processes
-        AND a shorter draw is a strict prefix of a longer one. The fake
+        Determinism contract: the content seed, data-parallel rank, and stable
+        content salt select the token stream. In random mode,
+        ``random.Random(seed)`` seeds from a stable hash of that combination,
+        and ``choices`` consumes the stream one draw per element, so the same
+        inputs yield the same sequence across processes and a shorter draw is
+        a strict prefix of a longer one. The fake
         prefix-cache pairing depends on that prefix property: the seed
         request (length = prefix_tokens) and the measuring request
         (length = full prompt) share a salt, so their first prefix_tokens
@@ -3654,13 +4869,13 @@ class InstrumentedScheduler(AsyncScheduler):
         vocab_size = getattr(self, "_bench_vocab_size", 0)
         if vocab_size <= 1:
             return [0] * length
-        # Mix the attention-DP rank into the seed: salts are derived from
-        # rank-local counters that lockstep keeps identical across ranks, so
+        # Mix the attention-DP rank into the seed: stable content salts are
+        # otherwise identical across ranks, so
         # without this every rank would inject byte-identical token streams
         # and expert routing would be correlated across the whole DP group --
         # a milder cousin of the constant-input collapse this method removes.
         dp_rank = getattr(self, "_fpm_dp_rank", 0)
-        seed = f"dp{dp_rank}:{salt}"
+        seed = f"content-v1:{self._bench_content_seed}:dp{dp_rank}:{salt}"
         mode = os.environ.get("DYN_BENCH_PREFILL_CONTENT", "")
         if mode == "sharegpt":
             return self._bench_content_pool_ids(seed, length)
@@ -3730,10 +4945,13 @@ class InstrumentedScheduler(AsyncScheduler):
         self,
         prefix_lengths: Sequence[int],
         cache_salts: Sequence[str],
+        content_salts: Sequence[str] | None = None,
     ) -> bool:
         """Register block-aligned synthetic prefixes without running a model."""
         if len(prefix_lengths) != len(cache_salts):
             raise ValueError("cache_salts must match prefix_lengths")
+        if content_salts is not None and len(content_salts) != len(prefix_lengths):
+            raise ValueError("content_salts must match prefix_lengths")
 
         seed_requests: list[Request] = []
 
@@ -3772,11 +4990,13 @@ class InstrumentedScheduler(AsyncScheduler):
                     continue
                 req = Request(
                     request_id=f"__bench_fake_prefix_{self._bench_seq + index}",
-                    # Salted by cache_salt: the measuring request draws its
-                    # prompt from the same salt, so the seeded prefix matches
-                    # token-for-token and the block hashes line up.
+                    # Content salt matches the measuring request; cache_salt
+                    # still isolates this allocation from other points.
                     prompt_token_ids=self._bench_synthetic_token_ids(
-                        cache_salt, prefix_tokens
+                        content_salts[index]
+                        if content_salts is not None
+                        else cache_salt,
+                        prefix_tokens,
                     ),
                     sampling_params=SamplingParams(max_tokens=1),
                     pooling_params=None,
@@ -3821,6 +5041,7 @@ class InstrumentedScheduler(AsyncScheduler):
         cache_salts: Sequence[str] | None = None,
         expected_kv_read_tokens: Sequence[int] | None = None,
         prompt_token_ids_list: Sequence[Sequence[int]] | None = None,
+        content_salts: Sequence[str] | None = None,
     ) -> int:
         """Build and atomically enqueue a possibly heterogeneous prefill batch.
 
@@ -3828,9 +5049,47 @@ class InstrumentedScheduler(AsyncScheduler):
         request (real-seed shots pair a seeded prefix with a fresh tail); the
         salt still names the prefix-cache entry.
         """
+        built = self._bench_build_prefill_requests(
+            prompt_lens,
+            max_tokens,
+            cache_salts=cache_salts,
+            expected_kv_read_tokens=expected_kv_read_tokens,
+            prompt_token_ids_list=prompt_token_ids_list,
+            content_salts=content_salts,
+        )
+        if built is None:
+            return 0
+        requests, prompts = built
+        self._bench_record_prompt_evidence(prompts)
+        self._bench_last_prefill = (
+            prompts,
+            list(cache_salts) if cache_salts is not None else None,
+        )
+        self._bench_admit_requests(requests)
+        return len(requests)
+
+    def _bench_admit_requests(self, requests: Sequence[Request]) -> None:
+        self._bench_seq += len(requests)
+        for req in requests:
+            self.add_request(req)
+            self._bench_active_req_ids.add(req.request_id)
+
+    def _bench_build_prefill_requests(
+        self,
+        prompt_lens: Sequence[int],
+        max_tokens: int,
+        cache_salts: Sequence[str] | None = None,
+        expected_kv_read_tokens: Sequence[int] | None = None,
+        prompt_token_ids_list: Sequence[Sequence[int]] | None = None,
+        content_salts: Sequence[str] | None = None,
+    ) -> tuple[list[Request], list[list[int]]] | None:
+        """Requests of ``_bench_inject_prefill`` without enqueueing them; None
+        when a request's prefix-cache hit differs from its expected length."""
         batch_size = len(prompt_lens)
         if cache_salts is not None and len(cache_salts) != batch_size:
             raise ValueError("cache_salts must match prompt_lens")
+        if content_salts is not None and len(content_salts) != batch_size:
+            raise ValueError("content_salts must match prompt_lens")
         if prompt_token_ids_list is not None:
             if len(prompt_token_ids_list) != batch_size:
                 raise ValueError("prompt_token_ids_list must match prompt_lens")
@@ -3847,18 +5106,29 @@ class InstrumentedScheduler(AsyncScheduler):
             raise ValueError("expected_kv_read_tokens must match prompt_lens")
 
         requests: list[Request] = []
+        prompts: list[list[int]] = []
+        shape = json.dumps(list(prompt_lens), separators=(",", ":"))
+        # Digest the O(B) shape once per batch: interpolating it into every
+        # slot's salt made seeding a batch of B requests O(B^2).
+        shape_digest = hashlib.sha256(shape.encode()).hexdigest()
         for index, prompt_len in enumerate(prompt_lens):
             req_id = f"__bench_{self._bench_seq + index}"
             salt = cache_salts[index] if cache_salts is not None else req_id
+            content_salt = (
+                content_salts[index]
+                if content_salts is not None
+                else cache_salts[index]
+                if cache_salts is not None
+                else f"prefill:{shape_digest}:slot{index}"
+            )
+            prompt = (
+                list(prompt_token_ids_list[index])
+                if prompt_token_ids_list is not None
+                else self._bench_synthetic_token_ids(content_salt, prompt_len)
+            )
             req = Request(
                 request_id=req_id,
-                # Same salt as the fake-prefix seed for this slot: the first
-                # expected_kv_read_tokens ids reproduce the seeded prefix.
-                prompt_token_ids=(
-                    list(prompt_token_ids_list[index])
-                    if prompt_token_ids_list is not None
-                    else self._bench_synthetic_token_ids(salt, prompt_len)
-                ),
+                prompt_token_ids=prompt,
                 sampling_params=SamplingParams(max_tokens=max_tokens),
                 pooling_params=None,
                 block_hasher=self._bench_block_hasher,
@@ -3876,15 +5146,11 @@ class InstrumentedScheduler(AsyncScheduler):
                         expected_tokens,
                         actual_kv_read_tokens,
                     )
-                    return 0
+                    return None
 
             requests.append(req)
-
-        self._bench_seq += len(requests)
-        for req in requests:
-            self.add_request(req)
-            self._bench_active_req_ids.add(req.request_id)
-        return len(requests)
+            prompts.append(prompt)
+        return requests, prompts
 
     def _bench_inject_fake_decode(
         self, context_lengths: Sequence[int]
@@ -3921,14 +5187,22 @@ class InstrumentedScheduler(AsyncScheduler):
         new_reqs_data: list[NewRequestData] = []
         num_scheduled_tokens: dict[str, int] = {}
 
-        for ctx_len in context_lengths:
+        shape = json.dumps(list(context_lengths), separators=(",", ":"))
+        # One digest per batch, as in _bench_inject_prefill: a per-slot copy
+        # of the O(B) shape made seeding the batch O(B^2).
+        shape_digest = hashlib.sha256(shape.encode()).hexdigest()
+        for index, ctx_len in enumerate(context_lengths):
             req_id = f"{RANDOM_KDA_REQUEST_PREFIX if self._bench_random_kda else '__bench_'}{self._bench_seq}"
             padded_len = ctx_len + 1
-            prompt = self._bench_synthetic_token_ids(req_id, padded_len)
+            prompt = self._bench_synthetic_token_ids(
+                f"decode:{shape_digest}:slot{index}", padded_len
+            )
             req = Request(
                 request_id=req_id,
                 prompt_token_ids=prompt,
-                sampling_params=SamplingParams(max_tokens=100_000),
+                # ignore_eos: a sampled EOS would end the request mid power
+                # window; the forward pass is the same either way.
+                sampling_params=SamplingParams(max_tokens=100_000, ignore_eos=True),
                 pooling_params=None,
                 block_hasher=self._bench_block_hasher,
                 cache_salt=req_id,
@@ -3971,11 +5245,11 @@ class InstrumentedScheduler(AsyncScheduler):
                     block_ids=block_ids,
                     num_computed_tokens=ctx_len,
                     lora_request=None,
-                    # vLLM >=0.22's v2 GPU model runner requires `prefill_token_ids`
+                    # vLLM's v2 GPU model runner requires `prefill_token_ids`
                     # (asserted non-None in gpu/model_runner.add_requests, used as the
                     # request's `all_token_ids`). vLLM's own scheduler passes
                     # `req._all_token_ids` for new requests; mirror that here for the
-                    # synthetic decode requests we build directly. Older runners ignore it.
+                    # synthetic decode requests we build directly.
                     prefill_token_ids=req._all_token_ids,
                 )
             )
@@ -3987,6 +5261,9 @@ class InstrumentedScheduler(AsyncScheduler):
             else None
         )
 
+        self._bench_record_prompt_evidence(
+            [request.prompt_token_ids for request in new_reqs_data]
+        )
         output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=CachedRequestData.make_empty(),
@@ -3994,7 +5271,6 @@ class InstrumentedScheduler(AsyncScheduler):
             total_num_scheduled_tokens=len(new_reqs_data),
             scheduled_spec_decode_tokens={},
             scheduled_encoder_inputs={},
-            num_common_prefix_blocks=([0] * self.kv_cache_manager.num_kv_cache_groups),
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=[],
             new_block_ids_to_zero=new_block_ids_to_zero,
@@ -4053,6 +5329,8 @@ class InstrumentedScheduler(AsyncScheduler):
             [rid for rid in self._bench_active_req_ids if rid in self.requests]
         )
         self._bench_active_req_ids.clear()
+        self._kvwarm_native_active = False
+        self._kvwarm_native_resume_ids = set()
         self._schedule_times.clear()
         self._bench_extra_steps_left = 0
 
@@ -4096,7 +5374,15 @@ class InstrumentedScheduler(AsyncScheduler):
 
     def _bench_synchronize_output(self, output: SchedulerOutput) -> None:
         """Release one measured point only after every ADP rank is ready."""
-        if not self._bench_sync_pending or output.total_num_scheduled_tokens <= 0:
+        window = self._bench_power_window
+        check_window = (
+            window is not None
+            and window.point.point_type == "prefill"
+            and window.failure is None
+        )
+        if output.total_num_scheduled_tokens <= 0 or not (
+            self._bench_sync_pending or check_window
+        ):
             return
         point = self._bench_current_point
         if point is None:
@@ -4112,6 +5398,15 @@ class InstrumentedScheduler(AsyncScheduler):
             "sum_decode_kv_tokens": scheduled.sum_decode_kv_tokens,
         }
         validation_error = self._bench_output_validation_error(point, output_summary)
+        if not self._bench_sync_pending:
+            # A prefill repeat of the power window must run the latency
+            # sample's shape; a different one leaves the point unpowered.
+            if validation_error is not None and window is not None:
+                logger.warning(
+                    "Power window repeat shape mismatch: %s", validation_error
+                )
+                window.failure = "window_shape_mismatch"
+            return
         if self._bench_synchronizer is not None:
             self._bench_run_id = self._bench_synchronizer.synchronize(
                 point,
@@ -4165,8 +5460,15 @@ class InstrumentedScheduler(AsyncScheduler):
         self._bench_sync_pending = False
         self._bench_extra_steps_left = 0
         self._bench_expected_fpms = 1
+        self._bench_power_window = None
+        self._bench_power_result = None
+        if self._bench_power_gpus is not None:
+            # The handles die with the NVML initialization they came from.
+            self._bench_power_gpus = None
+            _bench_close_power_gpus()
         self._schedule_times.clear()
         self._last_update_time = 0.0
+        self._bench_last_output_arrival = 0.0
         self._kvwarm_release_heavy_state()
         if resume_publisher:
             self._publisher.resume()
@@ -4177,6 +5479,12 @@ class InstrumentedScheduler(AsyncScheduler):
         _fpm_gc_policy.stop_gc_policy()
 
     def _bench_abort(self, error: Exception) -> None:
+        self._bench_finish_warmup(str(error))
+        if self._bench_eager_warmup is not None:
+            self._bench_eager_warmup.status = "failed"
+            self._bench_eager_warmup.forward_index_end = self._bench_forward_index
+            self._bench_eager_warmup.validation["reason"] = str(error)
+            self._bench_eager_warmup = None
         if self._bench_synchronizer is not None:
             try:
                 self._bench_synchronizer.abort(str(error))
@@ -4206,6 +5514,70 @@ class InstrumentedScheduler(AsyncScheduler):
             ) from cleanup_error
 
     # -- State machine --------------------------------------------------
+
+    def _bench_begin_warmup(
+        self, kind: str, requested_shape: dict, *, eager: bool = False
+    ) -> _BenchmarkWarmupEvidence:
+        if self._bench_warmup_evidence is None:
+            self._bench_warmup_evidence = []
+        record = _BenchmarkWarmupEvidence(
+            kind=kind,
+            requested_shape=requested_shape,
+            forward_index_start=self._bench_forward_index,
+            completed_points_before=len(self._bench_results),
+        )
+        self._bench_warmup_evidence.append(record)
+        if eager:
+            self._bench_eager_warmup = record
+        else:
+            self._bench_active_warmup = record
+        return record
+
+    def _bench_observe_warmup(self, scheduled: ScheduledRequestMetrics) -> None:
+        # Keep at most two shapes per attempt, even when a seed is chunked or
+        # the global warmup generates many decode steps. No token/GPU copies.
+        for record in (self._bench_active_warmup, self._bench_eager_warmup):
+            if record is None:
+                continue
+            record.observed_forward_count += 1
+            if record.first_scheduled_requests is None:
+                record.first_scheduled_requests = scheduled
+            record.last_scheduled_requests = scheduled
+
+    def _bench_finish_warmup(self, reason: str | None = None) -> None:
+        record = self._bench_active_warmup
+        if record is None:
+            return
+        record.status = "failed" if reason is not None else "completed"
+        record.forward_index_end = self._bench_forward_index
+        record.validation["reason"] = reason
+        self._bench_active_warmup = None
+
+    def _bench_finish_eager_warmup(
+        self,
+        point: BenchmarkPoint,
+        *,
+        reason: str | None,
+        validated: bool,
+        failed_dp_rank: int | None = None,
+    ) -> None:
+        record = self._bench_eager_warmup
+        if record is None:
+            # Failure before an observed attempt must not manufacture history.
+            record = self._bench_begin_warmup("eager_shape", asdict(point), eager=True)
+            record.forward_index_start = None
+        record.status = "failed" if reason is not None else "completed"
+        record.forward_index_end = self._bench_forward_index
+        record.validation = {
+            "status": ("failed" if reason is not None else "passed")
+            if validated
+            else "not_performed",
+            "reason": reason,
+        }
+        if validated:
+            record.validation["scope"] = "attention_dp_group"
+            record.validation["failed_dp_rank"] = failed_dp_rank
+        self._bench_eager_warmup = None
 
     def _bench_start_timing(self) -> None:
         if getattr(self, "_bench_start_monotonic", None) is not None:
@@ -4318,7 +5690,14 @@ class InstrumentedScheduler(AsyncScheduler):
         if not self._bench_active_req_ids:
             iters = self._bench_config.warmup_iterations
             if iters > 0:
-                self._bench_inject_prefill(prompt_lens=[256], max_tokens=iters)
+                self._bench_begin_warmup(
+                    "global", {"prompt_lengths": [256], "max_tokens": iters}
+                )
+                injected = self._bench_inject_prefill(
+                    prompt_lens=[256], max_tokens=iters
+                )
+                if injected != 1:
+                    self._bench_finish_warmup("warmup_injection_failed")
                 logger.info("Benchmark warmup: 1 prefill + %d decode steps", iters)
             else:
                 self._bench_transition_after_warmup()
@@ -4330,6 +5709,7 @@ class InstrumentedScheduler(AsyncScheduler):
         return None
 
     def _bench_transition_after_warmup(self) -> None:
+        self._bench_finish_warmup()
         self._bench_cleanup_requests()
         self._bench_current_fpms.clear()
         mode = self._bench_config.mode
@@ -4388,12 +5768,20 @@ class InstrumentedScheduler(AsyncScheduler):
         if slots:
             self._bench_current_point = None
             self._bench_current_fpms = []
+            self._bench_begin_warmup(
+                "real_prefix_seed",
+                {
+                    "point": asdict(point),
+                    "prompt_lengths": [needs[slot] for slot in slots],
+                },
+            )
             injected = self._bench_inject_prefill(
                 prompt_lens=[needs[slot] for slot in slots],
                 max_tokens=1,
                 cache_salts=[chain["salts"][slot] for slot in slots],
             )
             if injected != len(slots):
+                self._bench_finish_warmup("real_seed_injection_failed")
                 self._bench_skip_point(point, "real_seed_injection_failed")
                 logger.warning(
                     "Skipping benchmark prefill point after real-seed staging "
@@ -4439,12 +5827,13 @@ class InstrumentedScheduler(AsyncScheduler):
         if pending is None:
             return False
         point, kv_read_lengths, new_token_lengths = pending
+        # The caller waits for the previous preparation requests to drain.
+        # Completion alone does not prove a cache hit or exact shape warming.
+        self._bench_finish_warmup()
         chain = self._bench_realseed_chain(point.batch_size)
-        # Under EAGLE/MTP the prefix-cache lookup drops the last matched
-        # block, so the chain holds ``seed_len = kv + drop`` tokens per slot
-        # and the measured prompt must reproduce all of them for the hit to
-        # come back as exactly ``kv``; the fresh tail fills the rest of the
-        # request's new tokens (feasibility guarantees new > drop).
+        # Reproduce the proof tokens after the cached prefix too: either the
+        # legacy EAGLE block or the tokens covered by lookahead hashes. Only
+        # the remaining tail differs between the warm and measured shots.
         seed_lens = [
             self._bench_seed_prompt_len(kv) if kv > 0 else 0 for kv in kv_read_lengths
         ]
@@ -4458,7 +5847,13 @@ class InstrumentedScheduler(AsyncScheduler):
             )
         ]
 
+        point_key = self._bench_point_content_key(point)
+
         def prompts(tail_tag: str) -> list[list[int]]:
+            # Eager warmup must not leave the measured tail in the prefix
+            # cache: only the intentionally shared seed prefix may hit.
+            if EAGER_WARMUP_REASON in point.sample_reasons:
+                tail_tag = f"{tail_tag}_eager_warmup"
             out: list[list[int]] = []
             for slot, (prompt_len, seed_len) in enumerate(
                 zip(prompt_lens, seed_lens, strict=True)
@@ -4472,23 +5867,35 @@ class InstrumentedScheduler(AsyncScheduler):
                 )
                 tail = list(
                     self._bench_synthetic_token_ids(
-                        f"__bench_{tail_tag}_{self._bench_seq}_{slot}",
+                        f"point:{point_key}:{tail_tag}:slot{slot}",
                         prompt_len - len(prefix),
                     )
                 )
                 out.append(prefix + tail)
             return out
 
+        # Stable prompt content must not turn a zero-KV slot into a prefix
+        # hit when aligned points repeat or content is all zeros. Isolate each
+        # warm/measured request; only positive-KV slots reuse the seeded chain.
+        cache_salts = [
+            chain["salts"][slot] if kv > 0 else f"__bench_{self._bench_seq + slot}"
+            for slot, kv in enumerate(kv_read_lengths)
+        ]
         if getattr(self, "_bench_realseed_stage", "warm") == "warm":
             self._bench_current_point = None
             self._bench_current_fpms = []
+            self._bench_begin_warmup(
+                "real_prefix_shape",
+                {"point": asdict(point), "prompt_lengths": prompt_lens},
+            )
             injected = self._bench_inject_prefill(
                 prompt_lens=prompt_lens,
                 max_tokens=1,
-                cache_salts=chain["salts"],
+                cache_salts=cache_salts,
                 prompt_token_ids_list=prompts("rswarm"),
             )
             if injected != point.batch_size:
+                self._bench_finish_warmup("real_seed_warm_injection_failed")
                 self._bench_realseed_ready = None
                 self._bench_realseed_retried = False
                 self._bench_skip_point(point, "real_seed_warm_injection_failed")
@@ -4513,7 +5920,7 @@ class InstrumentedScheduler(AsyncScheduler):
         injected = self._bench_inject_prefill(
             prompt_lens=prompt_lens,
             max_tokens=1,
-            cache_salts=chain["salts"],
+            cache_salts=cache_salts,
             expected_kv_read_tokens=list(kv_read_lengths),
             prompt_token_ids_list=prompts("rsm"),
         )
@@ -4565,8 +5972,26 @@ class InstrumentedScheduler(AsyncScheduler):
                 and not self._bench_current_fpms
                 and self._bench_point_result_timed_out()
             ):
+                if self._bench_power_window_pending():
+                    # Join the group's opening power round, which reports
+                    # latency_sample_incomplete; the save follows next pass.
+                    self._bench_power_window_step()
+                    return None
                 self._bench_save_current_point()
+            if self._bench_power_window is not None:
+                # Runs while a repeat is in flight too: it prepares the next one.
+                self._bench_power_window_step()
+                if self._bench_power_window is not None:
+                    return None
+                # Closed: drained, or past its deadline with the outstanding
+                # repeat retired. Save in this pass.
+                still_alive = any(
+                    rid in self.requests for rid in self._bench_active_req_ids
+                )
             if still_alive:
+                return None
+            if self._bench_power_window_pending():
+                self._bench_power_window_step()
                 return None
             self._bench_save_current_point()
             self._bench_cleanup_requests()
@@ -4594,6 +6019,7 @@ class InstrumentedScheduler(AsyncScheduler):
         point = next_point
 
         self._bench_current_fpms = []
+        self._bench_prompt_evidence = None
         new_token_lengths = self._bench_prefill_new_token_lengths(
             point.total_prefill_tokens, point.batch_size, point.partition, point.rows
         )
@@ -4613,12 +6039,18 @@ class InstrumentedScheduler(AsyncScheduler):
                 f"__bench_kv_seed_{self._bench_seq}_{index}"
                 for index in range(point.batch_size)
             ]
+            point_key = self._bench_point_content_key(point)
+            content_salts = [
+                f"point:{point_key}:fake_prefix:slot{index}"
+                for index in range(point.batch_size)
+            ]
             if not self._bench_cache_fake_prefixes(
                 prefix_lengths=[
                     self._bench_seed_prompt_len(kv_read_tokens)
                     for kv_read_tokens in kv_read_lengths
                 ],
                 cache_salts=cache_salts,
+                content_salts=content_salts,
             ):
                 self._bench_skip_point(point, "fake_prefix_cache_allocation_failed")
                 logger.warning(
@@ -4646,6 +6078,7 @@ class InstrumentedScheduler(AsyncScheduler):
                 max_tokens=1,
                 cache_salts=cache_salts,
                 expected_kv_read_tokens=kv_read_lengths,
+                content_salts=content_salts,
             )
             if injected != point.batch_size:
                 self._bench_current_point = None
@@ -4708,8 +6141,15 @@ class InstrumentedScheduler(AsyncScheduler):
     # Socket-level timeout: a stalled endpoint must fail the download (and
     # with it the warm-up) instead of blocking the scheduler indefinitely.
     _KVWARM_DOWNLOAD_TIMEOUT_S = 60
+    _kvwarm_native: bool = False
+    # Only the current fleet resumed from a ready native stage has this guarantee.
+    _kvwarm_native_active: bool = False
+    _kvwarm_stage_point: BenchmarkPoint | None = None
+    _kvwarm_native_resume_ids: set[str] | None = None
     _kvwarm_stage_t0: float | None
     _kvwarm_stage_batch: int | None
+    # Stage depth by ``_kvwarm_plan_key``: a batch rung, or one native execution.
+    _kvwarm_plan: dict
     # Local outcome ``(batch, ok, detail)`` of the active stage once this
     # rank's build has closed, held until the group's round says every rank
     # is done (``_kvwarm_stage_round``).
@@ -4756,6 +6196,7 @@ class InstrumentedScheduler(AsyncScheduler):
                 "stages": [],
                 "points_real_kv": 0,
                 "points_fake_fallback": 0,
+                "points_gate_skipped": 0,
                 "giant_kv_threshold": self._kvwarm_giant_threshold(),
                 "giant_kv_repeats": self._kvwarm_giant_repeats(),
             }
@@ -4763,10 +6204,11 @@ class InstrumentedScheduler(AsyncScheduler):
         return meta
 
     def _kvwarm_state_layer_groups(self) -> list[str]:
-        """Recurrent groups whose state must never be borrowed from a chain.
+        """Recurrent groups, whose exact state no shared chain can provide.
 
-        Random-state mode gives shadows private slots; without that mode,
-        these groups remain ineligible for the real-KV warm-up.
+        Native exact-context warm-up admits them: each point computes its own
+        state. The shared-chain path still needs random-state mode (private
+        synthetic slots) or live-state mode (the chain's deeper live state).
         """
         manager = getattr(self, "kv_cache_manager", None)
         config = getattr(manager, "kv_cache_config", None)
@@ -4777,6 +6219,42 @@ class InstrumentedScheduler(AsyncScheduler):
             if "Mamba" in spec_name:
                 names.append(spec_name)
         return names
+
+    @staticmethod
+    def _kvwarm_is_state_spec(spec) -> bool:
+        """Recurrent (Mamba/KDA) state group; same predicate as live-state mode."""
+        return isinstance(spec, MambaSpec) or "Mamba" in type(spec).__name__
+
+    def _kvwarm_native_layout(self) -> bool:
+        """Layouts whose decode state must come from each point's own prefill.
+
+        A deep parked chain may have evicted the history a shallower point
+        needs (finite windows, including Inkling's convolution cache), and a
+        recurrent state cannot be borrowed from a chain at another depth.
+        Native allocation and forward execution build both exactly. Necessary,
+        not sufficient: the gate also requires experts or state layers.
+        """
+        specs = [
+            group.kv_cache_spec
+            for group in self.kv_cache_manager.kv_cache_config.kv_cache_groups
+        ]
+
+        def finite_window(spec) -> bool:
+            return isinstance(spec, SlidingWindowSpec) and spec.sliding_window > 0
+
+        return (
+            not self._bench_random_kda
+            and any(
+                finite_window(spec) or self._kvwarm_is_state_spec(spec)
+                for spec in specs
+            )
+            and all(
+                isinstance(spec, FullAttentionSpec)
+                or finite_window(spec)
+                or self._kvwarm_is_state_spec(spec)
+                for spec in specs
+            )
+        )
 
     def _kvwarm_seed_regime(self, point) -> str:
         """Row-level KV seed provenance for artifact consumers.
@@ -4834,10 +6312,14 @@ class InstrumentedScheduler(AsyncScheduler):
                 setattr(self, attr, None)
 
     def _kvwarm_warm_eligible(self) -> bool:
-        """Select real attention-KV warm-up for EP MoE or explicit random-state mode.
+        """Select native exact-context or shared-prefix attention-KV warm-up.
 
         Random-state mode also admits hybrid MoE without EP: its attention
         prefixes are real, while recurrent states remain private and synthetic.
+        Native warm-up instead prefills and continues each point's own requests
+        for models with experts or recurrent-state layers whose layout
+        qualifies (``_kvwarm_native_layout``); this needs neither expert
+        parallelism nor prefix caching.
 
         The verdict travels in the capacity envelope (see
         ``_bench_make_local_capacity``), so every host-local input the stage
@@ -4879,7 +6361,24 @@ class InstrumentedScheduler(AsyncScheduler):
                     False,
                 )
             )
-            if not has_experts:
+            # Native for MoE with or without EP, or recurrent-state layers; dense
+            # attention-only stays synthetic. TP-only MoE with a qualifying layout
+            # stays native, not balanced by construction: Inkling's convolution cache
+            # is a SlidingWindowSpec that the layout cannot tell apart from other
+            # finite windows, and must stay exact.
+            self._kvwarm_native = self._kvwarm_native_layout() and (
+                has_experts or bool(self._kvwarm_state_layer_groups())
+            )
+            if self._kvwarm_native:
+                if self._bench_hybrid_live_state:
+                    logger.info(
+                        "KVWARM: native exact-context warm-up computes the "
+                        "recurrent state; --benchmark-hybrid-live-state is unused"
+                    )
+                reason = self._kvwarm_probe_content()
+                eligible = reason is None
+                meta["initialization_strategy"] = "native_exact_context"
+            elif not has_experts:
                 reason = "dense_model_content_insensitive"
             elif not ep_enabled and not self._bench_random_kda:
                 reason = "moe_tp_balanced_by_construction"
@@ -4888,7 +6387,11 @@ class InstrumentedScheduler(AsyncScheduler):
                 # to deepen incrementally; with prefix cache off a full chain
                 # rebuild is prohibitively expensive -- prefer skipping.
                 reason = "prefix_caching_disabled"
-            elif self._kvwarm_state_layer_groups() and not self._bench_random_kda:
+            elif (
+                self._kvwarm_state_layer_groups()
+                and not self._bench_random_kda
+                and not self._bench_hybrid_live_state
+            ):
                 reason = "hybrid_state_layers_unsupported"
             else:
                 reason = self._kvwarm_probe_content()
@@ -4953,7 +6456,9 @@ class InstrumentedScheduler(AsyncScheduler):
         token), so the cap keeps drift headroom below the model length. The
         negotiated length applies once it exists; before negotiation the
         local length stands in, an upper bound of the group's."""
-        return self._bench_capacity_limit("max_model_len") - 4
+        return self._bench_capacity_limit("max_model_len") - (
+            3 if self._kvwarm_native else 4
+        )
 
     # ------- Dataset: three-tier resolution + even-half pool + lazy tokenize -------
 
@@ -5061,7 +6566,7 @@ class InstrumentedScheduler(AsyncScheduler):
         return tok
 
     def _kvwarm_chain_token_ids(self, chain_index: int, depth: int) -> list:
-        """Deterministic chain assembly: seed = (grid digest, dp_rank, chain);
+        """Deterministic chain assembly: seed = (content seed, dp_rank, chain);
         conversation-level shuffle and packing. Per-chain caches grow
         monotonically -- across generations a chain only extends, never
         recomputes (prefix-cache hits also require the chain prefix to be
@@ -5073,8 +6578,8 @@ class InstrumentedScheduler(AsyncScheduler):
         tokens, cursor, order = cache.get(chain_index, ([], 0, None))
         if order is None:
             texts = self._kvwarm_load_texts()
-            seed = f"{self._bench_grid_digest}:{self._fpm_dp_rank}:{chain_index}"
-            rng = __import__("random").Random(seed)
+            seed = f"content-v1:{self._bench_content_seed}:{self._fpm_dp_rank}:{chain_index}"
+            rng = random.Random(seed)
             order = list(range(len(texts)))
             rng.shuffle(order)
         if len(tokens) < depth:
@@ -5147,57 +6652,151 @@ class InstrumentedScheduler(AsyncScheduler):
         # ``_kvwarm_point_need`` and the block check in
         # ``_kvwarm_register_shadow``, otherwise a covered point's shadow can
         # need one block more than its chain holds.
-        repeats = self._kvwarm_giant_repeats()
-        margin = 1 + repeats
-        plan: dict = {}
-        for p in decode_pts:
-            ctxs = self._bench_decode_context_lengths(
-                p.total_kv_read_tokens, p.batch_size
-            )
-            want = min(max(ctxs) + margin, self._kvwarm_depth_cap())
-            plan[p.batch_size] = max(plan.get(p.batch_size, 0), want)
-        # Shadows own private tail blocks (the admission write plus the steady
-        # headroom) on top of the shared chain prefix, drawn from the same pool
-        # while the chains are parked. Reserve them per request and per KV
-        # group; otherwise a rung whose chains fill the pool dies at injection
-        # ("Cannot get N free blocks from the pool").
-        # The pool figure is the group's negotiated one (the smallest rank's;
-        # local before negotiation), like the depth cap: the plan decides
-        # which rung every rank builds and which points it warms, and the
-        # stage round (``_kvwarm_stage_round``) relies on every rank
-        # agreeing on both.
-        shadow_tail_blocks = self._kvwarm_shadow_tail_blocks(repeats)
-        for batch, depth in list(plan.items()):
-            usable = self._bench_grid_usable_blocks(batch, reserve_watermark=True)
-            while depth > 8 and (
-                (self._bench_blocks_per_req(depth) + shadow_tail_blocks) * batch
-                > usable
-            ):
-                depth -= 1
-            required = (self._bench_blocks_per_req(depth) + shadow_tail_blocks) * batch
-            if required > usable:
-                # Reaching the depth floor does not prove the fleet fits.
-                # This also covers an initially short chain below the floor.
-                # Preserve the points with explicit fake-KV provenance, but
-                # do not build a stage that violates the warmup pool budget.
-                meta.setdefault("capacity_fallbacks", []).append(
-                    {
-                        "batch": batch,
-                        "depth": depth,
-                        "required_blocks": required,
-                        "usable_blocks": usable,
-                    }
+        if self._kvwarm_native:
+            plan: dict = {}
+            for point in decode_pts:
+                contexts = self._bench_decode_context_lengths(
+                    point.total_kv_read_tokens, point.batch_size
                 )
-                logger.warning(
-                    "KVWARM: batch=%d depth=%d needs %d blocks including "
-                    "shadow reserves, pool has %d; using fake-KV fallback",
-                    batch,
-                    depth,
-                    required,
-                    usable,
+                injected = [max(1, context - 1) for context in contexts]
+                required = self._kvwarm_native_required_blocks(injected)
+                usable = self._bench_grid_usable_blocks(
+                    point.batch_size, reserve_watermark=True
                 )
-                depth = 0
-            plan[batch] = depth
+                depth = max(injected)
+                plan[self._kvwarm_plan_key(point)] = (
+                    depth
+                    if required <= usable and depth <= self._kvwarm_depth_cap()
+                    else 0
+                )
+                if required > usable:
+                    meta.setdefault("capacity_fallbacks", []).append(
+                        {
+                            "benchmark_id": point.benchmark_id,
+                            "batch": point.batch_size,
+                            "total_kv_read_tokens": point.total_kv_read_tokens,
+                            "depth": depth,
+                            "required_blocks": required,
+                            "usable_blocks": usable,
+                        }
+                    )
+                    logger.warning(
+                        "KVWARM: native point batch=%d kv=%d needs %d blocks, "
+                        "pool has %d; using fake-KV fallback",
+                        point.batch_size,
+                        point.total_kv_read_tokens,
+                        required,
+                        usable,
+                    )
+        else:
+            repeats = self._kvwarm_giant_repeats()
+            margin = 1 + repeats
+            plan = {}
+            rung_ctxs: dict = {}
+            for p in decode_pts:
+                ctxs = self._bench_decode_context_lengths(
+                    p.total_kv_read_tokens, p.batch_size
+                )
+                want = min(max(ctxs) + margin, self._kvwarm_depth_cap())
+                plan[p.batch_size] = max(plan.get(p.batch_size, 0), want)
+                rung_ctxs.setdefault(p.batch_size, set()).update(int(c) for c in ctxs)
+            # Shadows own private tail blocks (the admission write plus the steady
+            # headroom) on top of the shared chain prefix, drawn from the same pool
+            # while the chains are parked. Reserve them per request and per KV
+            # group; otherwise a rung whose chains fill the pool dies at injection
+            # ("Cannot get N free blocks from the pool").
+            # The pool figure is the group's negotiated one (the smallest rank's;
+            # local before negotiation), like the depth cap: the plan decides
+            # which rung every rank builds and which points it warms, and the
+            # stage round (``_kvwarm_stage_round``) relies on every rank
+            # agreeing on both.
+            worst_case_tail = self._kvwarm_shadow_tail_blocks(repeats)
+            for batch, depth in list(plan.items()):
+                # Reserve the tails the rung's OWN points take (exact per-group arithmetic
+                # at each measured context), bounded by the worst case; the worst case alone
+                # (two blocks per group) over-reserves on hybrids.
+                shadow_tail_blocks = min(
+                    worst_case_tail,
+                    max(
+                        (
+                            # the shadow is admitted at ctx - 1 with ``repeats`` steady
+                            # steps (``_bench_step_decode`` / ``_kvwarm_inject_borrowed``);
+                            # the recurrent read slot can cross a block boundary between
+                            # ctx and ctx - 1, so reserve at the admission geometry
+                            self._kvwarm_shadow_tail_blocks_for(
+                                max(1, ctx - 1), max(1, repeats)
+                            )
+                            for ctx in rung_ctxs.get(batch, ())
+                        ),
+                        default=worst_case_tail,
+                    ),
+                )
+                usable = self._bench_grid_usable_blocks(batch, reserve_watermark=True)
+                # Plan against a margin of the pool: the per-request footprint estimate is a
+                # lower bound (block-boundary rounding, transient Mamba boundary blocks),
+                # and a stage whose chains do not ALL fit loses its real coverage, so a
+                # small margin buys full stages. Under attention-DP every rank must build
+                # the same stages: leave more headroom (a per-rank stall would desynchronize
+                # the ranks) -- 15% for DP>1, 5% otherwise.
+                pool_margin = 0.85 if getattr(self, "_bench_dp_size", 1) > 1 else 0.95
+                pool = int(usable * pool_margin)
+                while depth > 8 and (
+                    (
+                        self._bench_blocks_per_req(
+                            depth, apply_admission_cap=True, resident_chain=True
+                        )
+                        + shadow_tail_blocks
+                    )
+                    * batch
+                    > pool
+                ):
+                    depth -= 1
+                required = (
+                    self._bench_blocks_per_req(
+                        depth, apply_admission_cap=True, resident_chain=True
+                    )
+                    + shadow_tail_blocks
+                ) * batch
+                # The margin only steers the depth trim above; whether a stage is built at
+                # all is decided against the full pool, as upstream does (a rung already at
+                # the depth floor is not demoted by the margin).
+                if required > usable:
+                    # Reaching the depth floor does not prove the fleet fits.
+                    # This also covers an initially short chain below the floor.
+                    # Preserve the points with explicit fake-KV provenance, but
+                    # do not build a stage that violates the warmup pool budget.
+                    meta.setdefault("capacity_fallbacks", []).append(
+                        {
+                            "batch": batch,
+                            "depth": depth,
+                            "required_blocks": required,
+                            "usable_blocks": usable,
+                        }
+                    )
+                    logger.warning(
+                        "KVWARM: batch=%d depth=%d needs %d blocks including "
+                        "shadow reserves, pool has %d; using fake-KV fallback",
+                        batch,
+                        depth,
+                        required,
+                        usable,
+                    )
+                    depth = 0
+                plan[batch] = depth
+            # Slot budget: a stage parks ``batch`` chains on the worker and measures each of
+            # its points by injecting ``batch`` shadow requests on top, so ``2 * batch``
+            # request slots must exist (worker asserts "No free indices" otherwise). Rungs
+            # above that fall back to fake injection (measured after the chains are
+            # released). On models whose max_num_seqs is memory-capped (Mamba/KDA state
+            # blocks) this bites at batch > max_num_seqs / 2.
+            try:
+                slots = int(self._bench_capacity_limit("max_num_running_reqs"))
+            except (AttributeError, TypeError, ValueError):
+                # capacity unknown (e.g. partially constructed scheduler): leave the plan alone
+                slots = 0
+            if slots > 0:
+                for batch in [b for b in plan if 2 * b > slots]:
+                    plan.pop(batch)
         self._kvwarm_plan = plan
         # Second reordering: all warmed points first, fake fallbacks last --
         # fake injection fills the whole pool and evicts the chains' cached
@@ -5205,11 +6804,64 @@ class InstrumentedScheduler(AsyncScheduler):
         # deepening back to full rebuilds.
         warmed_pts = [p for p in decode_pts if self._kvwarm_plan_covers(p)]
         fake_pts = [p for p in decode_pts if not self._kvwarm_plan_covers(p)]
+        if getattr(self, "_bench_dp_size", 1) > 1 and fake_pts:
+            # Attention-DP: fake injection is not rank-consistent on the small per-rank
+            # pools (TP1): points truncate or OOM on some ranks, get skipped, and the
+            # group_prepare barrier times out (observed dep4: dozens of
+            # measured_decode_context_mismatch skips then "timed out waiting for
+            # attention-DP benchmark group_prepare"). Keep the grid real-KV only under
+            # DP; renumber so published ids stay contiguous and 1-based. Explicit
+            # manifest points carry the contract "measured or rejected with an error":
+            # never drop them silently.
+            explicit = [pt for pt in fake_pts if "explicit" in pt.sample_reasons]
+            if explicit:
+                coords = ", ".join(
+                    f"(batch={pt.batch_size}, total_kv_read_tokens={pt.total_kv_read_tokens})"
+                    for pt in explicit
+                )
+                raise RuntimeError(
+                    "KVWARM: attention-DP runs measure real-KV points only, and the "
+                    f"warm-up plan cannot cover explicit decode point(s) {coords} "
+                    "(rung depth trimmed by the per-rank pool / slot budget, or a "
+                    "native point's footprint exceeds the per-rank pool); lower "
+                    "the requested batch or context, or run without attention-DP"
+                )
+            logger.warning(
+                "KVWARM: attention-DP (dp_size=%d): dropping %d fake-fallback decode "
+                "points; grid is real-KV only",
+                self._bench_dp_size,
+                len(fake_pts),
+            )
+            fake_pts = []
+            # Eager warm-up replicas are executed but their results are discarded
+            # (``_bench_save_current_point``): count only real points, as
+            # ``_bench_build_grid`` does; it assigns the final IDs afterwards.
+            self._bench_expected_points = sum(
+                EAGER_WARMUP_REASON not in pt.sample_reasons
+                for pt in other_pts + warmed_pts
+            )
+            if not warmed_pts:
+                # The filter emptied the decode phase (e.g. a per-rank slot budget
+                # below two requests): the phase was generated, so
+                # ``_bench_build_grid`` did not record it as missing. Record it here
+                # so the artifact cannot report a complete, usable run with no decode
+                # measurements.
+                missing = getattr(self, "_bench_missing_phases", None)
+                if missing is None:
+                    missing = self._bench_missing_phases = []
+                if "decode" not in missing:
+                    missing.append("decode")
+                logger.warning(
+                    "KVWARM: attention-DP warm-up plan covers no decode point; "
+                    "decode phase recorded as missing"
+                )
         self._bench_grid = deque(other_pts + warmed_pts + fake_pts)
         self._kvwarm_chain_ids: list = []
         self._kvwarm_chain_prompts: dict = {}
         self._kvwarm_borrowed_ids: set = set()
         self._kvwarm_stage_batch = None
+        self._kvwarm_stage_point = None
+        self._kvwarm_native_resume_ids = set()
         self._kvwarm_building = False
         self._kvwarm_stage_local = None
         self._kvwarm_round_seq = 0
@@ -5222,10 +6874,81 @@ class InstrumentedScheduler(AsyncScheduler):
 
     # ------- Warmup state machine (intercepts before phase dispatch) -------
 
+    @staticmethod
+    def _kvwarm_admission_cap(manager) -> int | None:
+        cap = getattr(manager, "max_admission_blocks_per_request", None)
+        return cap if isinstance(cap, int) and cap > 0 else None
+
+    def _kvwarm_circular_table_manager(self, manager) -> bool:
+        """True for admission-capped groups whose block table is a fixed-length circular
+        buffer rather than a position-indexed table (GLM5-Next's k-pool tail: one block
+        per request, excluded from prefix caching). Sliding-window / chunked-local
+        groups are admission-capped too, but keep positional tables with null
+        placeholders for expired positions, so they take the positional path.
+        """
+        if self._kvwarm_admission_cap(manager) is None:
+            return False
+        spec = getattr(manager, "kv_cache_spec", None)
+        return getattr(spec, "participates_in_prefix_caching", True) is False
+
+    def _kvwarm_live_state_manager(self, manager) -> bool:
+        """Recurrent-state groups served by live-state borrowing (hybrid live-state mode,
+        random mode off).
+        """
+        # Keyed on the KV-cache spec like the eligibility gate ("Mamba" in the spec
+        # name) and the random-state path (``isinstance(spec, MambaSpec)``), not on
+        # manager class names, so a vLLM rename or subclass cannot silently route a
+        # recurrent group to the positional path. The k-pool tail is not a recurrent
+        # state table; it is served by the circular-table predicate.
+        spec = getattr(manager, "kv_cache_spec", None)
+        return (
+            self._bench_hybrid_live_state
+            and not self._bench_random_kda
+            and (isinstance(spec, MambaSpec) or "Mamba" in type(spec).__name__)
+        )
+
     def _kvwarm_random_state_manager(self, manager) -> bool:
         return self._bench_random_kda and isinstance(
             getattr(manager, "kv_cache_spec", None), MambaSpec
         )
+
+    def _kvwarm_shadow_tail_blocks_for(self, ctx_len: int, headroom: int) -> int:
+        """Private tail blocks one shadow at ``ctx_len`` takes across the KV-cache groups
+        (the exact arithmetic of ``_kvwarm_register_shadow`` /
+        ``_kvwarm_shadow_pool_shortfall``): the write positions ctx .. ctx+headroom
+        minus the shared full prefix blocks; random-state groups their state-table span;
+        admission-capped groups their whole (capped) table. The worst case
+        (``_kvwarm_shadow_tail_blocks``) charges two blocks per group for any context;
+        on a hybrid with many small groups that alone pushes the large rungs over the
+        pool.
+        """
+        coordinator = getattr(
+            getattr(self, "kv_cache_manager", None), "coordinator", None
+        )
+        managers = getattr(coordinator, "single_type_managers", ())
+        if not managers:
+            block_size = int(getattr(self.cache_config, "block_size", 16) or 16)
+            return -(-(ctx_len + 1 + headroom) // block_size) - ctx_len // block_size
+        need = 0
+        for manager in managers:
+            bs = int(
+                getattr(
+                    manager, "block_size", getattr(self.cache_config, "block_size", 16)
+                )
+            )
+            if self._kvwarm_circular_table_manager(manager):
+                need += (
+                    self._kvwarm_admission_cap(manager) or 0
+                )  # fixed ring, whatever the mode
+                continue
+            if self._kvwarm_random_state_manager(
+                manager
+            ) or self._kvwarm_live_state_manager(manager):
+                first, end = recurrent_shadow_range(ctx_len, headroom, bs)
+                need += end - first
+                continue
+            need += -(-(ctx_len + 1 + headroom) // bs) - ctx_len // bs
+        return need
 
     def _kvwarm_shadow_tail_blocks(self, repeats: int) -> int:
         """Bound private attention tails and recurrent-state write positions."""
@@ -5240,11 +6963,74 @@ class InstrumentedScheduler(AsyncScheduler):
         return sum(
             1
             + -(
-                -(headroom + int(self._kvwarm_random_state_manager(manager)))
+                -(
+                    headroom
+                    + int(
+                        self._kvwarm_random_state_manager(manager)
+                        or (
+                            self._kvwarm_live_state_manager(manager)
+                            and not self._kvwarm_circular_table_manager(manager)
+                        )
+                    )
+                )
                 // manager.block_size
             )
             for manager in managers
         )
+
+    def _kvwarm_plan_key(self, point) -> int | tuple[int, int, int]:
+        if self._kvwarm_native:
+            return (
+                point.benchmark_id,
+                point.batch_size,
+                self._bench_decode_steady_kv_tokens(
+                    point.batch_size, point.total_kv_read_tokens
+                ),
+            )
+        return point.batch_size
+
+    def _kvwarm_native_required_blocks(self, context_lengths: list[int]) -> int:
+        """Native fleet peak, including admission and repeated steady writes.
+
+        Each align-mode state group adds one block per stage: a prefill that
+        ends on a hash boundary inside a Mamba block registers its own partial
+        tail in that group's manager, and the first decode's admission check
+        then asks the group for one block more than it allocates. The
+        coordinator sums the asks over groups.
+        """
+        repeats = min(
+            self._kvwarm_giant_repeats(),
+            max(
+                1,
+                self._bench_capacity_limit("max_model_len") - 2 - max(context_lengths),
+            ),
+        )
+        align_headroom = sum(
+            getattr(manager, "mamba_cache_mode", None) == "align"
+            for manager in self.kv_cache_manager.coordinator.single_type_managers
+        )
+        return align_headroom + sum(
+            self._bench_blocks_per_req(
+                context + 1 + repeats + self.num_lookahead_tokens,
+                apply_admission_cap=True,
+            )
+            for context in context_lengths
+        )
+
+    def _kvwarm_native_pool_shortfall(self) -> int:
+        """Check the remaining native allocation headroom before ranks agree."""
+        manager = self.kv_cache_manager
+        contexts = [
+            len(self._kvwarm_chain_prompts[req_id]) for req_id in self._kvwarm_chain_ids
+        ]
+        resident = sum(
+            not block.is_null
+            for group in manager.coordinator.single_type_managers
+            for req_id in self._kvwarm_chain_ids
+            for block in group.req_to_blocks[req_id]
+        )
+        required = self._kvwarm_native_required_blocks(contexts)
+        return max(0, required - resident - manager.block_pool.get_num_free_blocks())
 
     def _kvwarm_plan_covers(self, point) -> bool:
         """Plan-level coverage decision (independent of live chains): the shared
@@ -5252,9 +7038,11 @@ class InstrumentedScheduler(AsyncScheduler):
         plan = getattr(self, "_kvwarm_plan", None)
         if not plan:
             return False
-        depth = plan.get(point.batch_size, 0)
+        depth = plan.get(self._kvwarm_plan_key(point), 0)
         if not depth:
             return False
+        if self._kvwarm_native:
+            return True
         ctxs = self._bench_decode_context_lengths(
             point.total_kv_read_tokens, point.batch_size
         )
@@ -5323,19 +7111,47 @@ class InstrumentedScheduler(AsyncScheduler):
             if self._kvwarm_chain_ids:
                 self._kvwarm_shed_chains()
             return self._bench_frees_pending()
-        if self._kvwarm_stage_batch != nxt.batch_size:
+        new_native_point = self._kvwarm_native and (
+            not self._kvwarm_chain_ids
+            or self._kvwarm_stage_point is None
+            or self._kvwarm_plan_key(self._kvwarm_stage_point)
+            != self._kvwarm_plan_key(nxt)
+        )
+        if self._kvwarm_stage_batch != nxt.batch_size or new_native_point:
             self._kvwarm_shed_chains()
             if self._bench_frees_pending():
                 return True  # the next fleet would draw from blocks still fenced
-            self._kvwarm_start_stage(nxt.batch_size, self._kvwarm_plan[nxt.batch_size])
+            if self._kvwarm_native:
+                self._kvwarm_start_stage(
+                    nxt.batch_size,
+                    self._kvwarm_plan[self._kvwarm_plan_key(nxt)],
+                    point=nxt,
+                )
+            else:
+                self._kvwarm_start_stage(
+                    nxt.batch_size, self._kvwarm_plan[nxt.batch_size]
+                )
             return True
         return False
 
-    def _kvwarm_start_stage(self, batch: int, depth: int) -> None:
-        """Launch chain prefills for one ``(batch, depth)`` warm-up stage."""
+    def _kvwarm_start_stage(
+        self, batch: int, depth: int, *, point: BenchmarkPoint | None = None
+    ) -> None:
+        """Launch real prefills, at each admission context for finite windows."""
+        depths = [depth] * batch
+        if self._kvwarm_native:
+            if point is None:
+                raise ValueError("native KV warm-up requires an exact benchmark point")
+            depths = [
+                max(1, context - 1)
+                for context in self._bench_decode_context_lengths(
+                    point.total_kv_read_tokens, batch
+                )
+            ]
+        self._kvwarm_stage_point = point
         t0 = time.monotonic()
-        for i in range(batch):
-            tokens = self._kvwarm_chain_token_ids(i, depth)
+        for i, request_depth in enumerate(depths):
+            tokens = self._kvwarm_chain_token_ids(i, request_depth)
             req_id = f"__kvwarm_chain_{self._kvwarm_seq}"
             self._kvwarm_seq += 1
             req = Request(
@@ -5344,9 +7160,13 @@ class InstrumentedScheduler(AsyncScheduler):
                 sampling_params=SamplingParams(max_tokens=100_000, ignore_eos=True),
                 pooling_params=None,
                 block_hasher=self._bench_block_hasher,
-                # Salts are stable per (rank, chain index): a new generation's chain
-                # hits the old chain's cached blocks and computes only the extension
-                cache_salt=f"__kvwarm_{self._fpm_dp_rank}_{i}",
+                # Only shared-prefix stages reuse salts across generations.
+                # Native points own all writable blocks, including partial tails.
+                cache_salt=(
+                    f"__kvwarm_native_{self._fpm_dp_rank}_{req_id}"
+                    if self._kvwarm_native
+                    else f"__kvwarm_{self._fpm_dp_rank}_{i}"
+                ),
             )
             self.add_request(req)
             self._kvwarm_chain_ids.append(req_id)
@@ -5370,7 +7190,10 @@ class InstrumentedScheduler(AsyncScheduler):
                 )
                 vanished.append(req_id)
                 continue
-            if req.num_computed_tokens >= len(self._kvwarm_chain_prompts[req_id]):
+            target = len(self._kvwarm_chain_prompts[req_id])
+            if self._kvwarm_native and req.num_computed_tokens > target:
+                return self._kvwarm_stage_outcome(False, {"context_overshoot": req_id})
+            if req.num_computed_tokens >= target:
                 running = self.running  # type: ignore[has-type]
                 if any(r.request_id == req_id for r in running):
                     # Park: leave the scheduler's view; blocks and requests
@@ -5385,20 +7208,29 @@ class InstrumentedScheduler(AsyncScheduler):
             else:
                 pending = True
         if vanished:
-            # A partially built fleet cannot serve its rung: surviving chains
-            # would only pin KV that fake injection needs. Fail the whole
-            # stage (every point of this rung takes the fake-injection
-            # fallback) and release the survivors.
+            # A partially built fleet cannot serve its stage: surviving chains
+            # would only pin KV that the next stage or fake injection needs. Fail
+            # the whole stage and release the survivors. The points the stage
+            # served lose real-KV coverage: every point of the batch rung for
+            # shared chains, the one point for native prefills. Outside
+            # attention-DP they take the fake-injection fallback; under
+            # attention-DP they are skipped, because fake injection is not
+            # rank-consistent.
             logger.warning(
                 "KVWARM: %d chain(s) of stage batch=%s vanished during the "
-                "build; failing the stage, its points fall back to fake injection",
+                "build; failing the stage, its points fall back to fake injection "
+                "(skipped under attention-DP)",
                 len(vanished),
                 self._kvwarm_stage_batch,
             )
             return self._kvwarm_stage_outcome(False, {"vanished": len(vanished)})
         if pending:
             return True
-        if self._bench_synchronizer is not None:
+        if self._kvwarm_native:
+            shortfall = self._kvwarm_native_pool_shortfall()
+            if shortfall:
+                return self._kvwarm_stage_outcome(False, {"pool_shortfall": shortfall})
+        elif self._bench_synchronizer is not None:
             # Under attention-DP the rung's verdict is shared, so the pool
             # check injection repeats per point runs here for the whole rung
             # first: a rank skipping one point on its own would fork the
@@ -5434,6 +7266,12 @@ class InstrumentedScheduler(AsyncScheduler):
         (``_kvwarm_stage_round``). True either way: the step is idle.
         """
         batch = self._kvwarm_stage_batch
+        if self._kvwarm_native and self._kvwarm_stage_point is not None:
+            detail = {
+                "benchmark_id": self._kvwarm_stage_point.benchmark_id,
+                "total_kv_read_tokens": self._kvwarm_stage_point.total_kv_read_tokens,
+                **detail,
+            }
         self._kvwarm_building = False
         if not ok:
             self._kvwarm_shed_chains()
@@ -5495,9 +7333,12 @@ class InstrumentedScheduler(AsyncScheduler):
         return True
 
     def _kvwarm_stage_settle(self, batch: int | None, ok: bool, detail: dict) -> None:
-        """Record the final outcome of a stage. A failed rung has its plan
-        depth zeroed so every point of the rung takes the fake-injection
-        fallback (``_kvwarm_plan_covers`` reads the plan)."""
+        """Record the final outcome of a stage. A failed stage has its plan
+        depth zeroed, so the points it served lose coverage
+        (``_kvwarm_plan_covers`` reads the plan): the whole batch rung for
+        shared chains, the one point for native prefills. Outside attention-DP
+        they take the fake-injection fallback; under attention-DP they are
+        skipped, because fake injection is not rank-consistent."""
         meta = self._kvwarm_meta_init()
         if ok:
             meta["stages"].append({"batch": batch, **detail})
@@ -5507,12 +7348,14 @@ class InstrumentedScheduler(AsyncScheduler):
                 detail.get("build_seconds", 0.0),
             )
             return
-        if batch is not None:
+        if self._kvwarm_native and self._kvwarm_stage_point is not None:
+            self._kvwarm_plan[self._kvwarm_plan_key(self._kvwarm_stage_point)] = 0
+        elif batch is not None:
             self._kvwarm_plan[batch] = 0
         meta["stages"].append({"batch": batch, "failed": True, **detail})
         logger.warning(
             "KVWARM: stage batch=%s failed (%s); its points fall back to fake "
-            "injection",
+            "injection (skipped under attention-DP)",
             batch,
             detail,
         )
@@ -5553,6 +7396,8 @@ class InstrumentedScheduler(AsyncScheduler):
         self._kvwarm_chain_prompts = {}
         self._kvwarm_stage_batch = None
         self._kvwarm_building = False
+        # Preserve the exact point until its local/group outcome settles:
+        # failed native stages retire only that point's plan entry.
 
     # ------- Shadow injection: borrow chain blocks, original two-step flow -------
 
@@ -5575,6 +7420,19 @@ class InstrumentedScheduler(AsyncScheduler):
         chains = self._kvwarm_chain_ids
         if len(chains) < point.batch_size:
             return False
+        if self._kvwarm_native:
+            return (
+                self._kvwarm_stage_point is not None
+                and self._kvwarm_plan_key(self._kvwarm_stage_point)
+                == self._kvwarm_plan_key(point)
+                and all(
+                    (request := self.requests.get(chains[i])) is not None
+                    and request.num_computed_tokens == injected
+                    and request.num_output_placeholders == 0
+                    and len(self._kvwarm_chain_prompts[chains[i]]) == injected
+                    for i, injected in enumerate(injected_lengths)
+                )
+            )
         need = self._kvwarm_point_need()
         return all(
             injected + need <= len(self._kvwarm_chain_prompts[chains[i]])
@@ -5639,12 +7497,50 @@ class InstrumentedScheduler(AsyncScheduler):
                 n_shared = ctx_len // bs
                 n_total = -(-(ctx_len + 1 + headroom) // bs)
                 chain_blocks = list(mgr.req_to_blocks[chain_id])
-                if n_total > len(chain_blocks):
-                    raise RuntimeError(
-                        f"KVWARM: chain {chain_id} too shallow for shadow {req_id}: "
-                        f"needs {n_total} blocks, has {len(chain_blocks)}"
-                    )
-                tail_src = chain_blocks[n_shared:n_total]
+                is_circular = self._kvwarm_circular_table_manager(mgr) and len(
+                    chain_blocks
+                ) <= (self._kvwarm_admission_cap(mgr) or 0)
+                # A circular table (k-pool tail) is a fixed ring, never a positional
+                # state table: it keeps its own geometry even when live-state mode is on
+                # (the manager matches both predicates).
+                is_live_state = (
+                    not is_circular
+                    and self._kvwarm_live_state_manager(mgr)
+                    and bool(chain_blocks)
+                )
+                if is_live_state:
+                    # Recurrent state is read at ceil(ctx/bs)-1 and written at the
+                    # admission and steady positions (``recurrent_shadow_range``); at an
+                    # exact block boundary the read slot is the last SHARED entry, which
+                    # may be a pruned/null checkpoint. Fork the whole read/write span
+                    # privately.
+                    n_shared, n_total = recurrent_shadow_range(ctx_len, headroom, bs)
+                if is_circular:
+                    # Circular fixed-length table (k-pool tail): the chain holds ``cap``
+                    # blocks whatever its depth and the runner's table for the group has
+                    # ``cap`` columns, so the shadow shares nothing and forks the
+                    # chain's block(s) instead of walking positional indices.
+                    n_shared = 0
+                    n_total = len(chain_blocks)
+                    tail_src = list(chain_blocks)
+                else:
+                    if n_total > len(chain_blocks):
+                        raise RuntimeError(
+                            f"KVWARM: chain {chain_id} too shallow for shadow {req_id}: "
+                            f"needs {n_total} blocks, has {len(chain_blocks)}"
+                        )
+                    tail_src = chain_blocks[n_shared:n_total]
+                if is_live_state:
+                    # Live-state mode for recurrent groups: the state has no
+                    # per-position history and the only valid state a chain holds is in
+                    # its LIVE (last) block. Entries below it are align-mode retention
+                    # checkpoints that may already be evicted and recycled; a shadow at
+                    # ctx << chain depth forked from chain_blocks[ctx // bs] copies a
+                    # stale block, its hidden state degenerates and MoE routing
+                    # collapses (2-3x too-fast decode steps measured on GLM-5.3-Flash).
+                    # Fork the private span from the live block instead: a valid,
+                    # deeper-context state.
+                    tail_src = [chain_blocks[-1]] * len(tail_src)
                 fresh = block_pool.get_new_blocks(len(tail_src))
                 staged.append((mgr, n_shared, chain_blocks[:n_shared], tail_src, fresh))
         except Exception:
@@ -5682,23 +7578,17 @@ class InstrumentedScheduler(AsyncScheduler):
 
     def _kvwarm_shadow_pool_shortfall(self, context_lengths, headroom: int) -> int:
         """Free blocks the pool lacks for the private tails of these shadows
-        (0 when they fit). Mirrors the per-group tail arithmetic of
-        ``_kvwarm_register_shadow`` so the check and the allocation agree."""
+        (0 when they fit). Uses the per-context reserve of
+        ``_kvwarm_shadow_tail_blocks_for`` so planning, this check and the
+        allocation in ``_kvwarm_register_shadow`` agree."""
         manager = self.kv_cache_manager
         free_fn = getattr(manager.block_pool, "get_num_free_blocks", None)
         if not callable(free_fn):
             return 0
-        need = 0
-        for mgr in manager.coordinator.single_type_managers:
-            bs = int(
-                getattr(mgr, "block_size", getattr(self.cache_config, "block_size", 16))
-            )
-            for ctx_len in context_lengths:
-                if self._kvwarm_random_state_manager(mgr):
-                    first, end = recurrent_shadow_range(ctx_len, headroom, bs)
-                    need += end - first
-                else:
-                    need += -(-(ctx_len + 1 + headroom) // bs) - ctx_len // bs
+        need = sum(
+            self._kvwarm_shadow_tail_blocks_for(ctx_len, headroom)
+            for ctx_len in context_lengths
+        )
         return max(0, need - int(free_fn()))
 
     def _kvwarm_take_cow_copies(self) -> list:
@@ -5804,6 +7694,9 @@ class InstrumentedScheduler(AsyncScheduler):
             # block left referenced fails the prefix-cache reset).
             self._kvwarm_take_cow_copies()
             raise
+        self._bench_record_prompt_evidence(
+            [request.prompt_token_ids for request in new_reqs_data]
+        )
         output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=CachedRequestData.make_empty(),
@@ -5811,7 +7704,6 @@ class InstrumentedScheduler(AsyncScheduler):
             total_num_scheduled_tokens=len(new_reqs_data),
             scheduled_spec_decode_tokens={},
             scheduled_encoder_inputs={},
-            num_common_prefix_blocks=([0] * self.kv_cache_manager.num_kv_cache_groups),
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=[],
             new_block_ids_to_zero=zero_ids or None,
@@ -5827,6 +7719,22 @@ class InstrumentedScheduler(AsyncScheduler):
                 output
             )
         return output
+
+    def _kvwarm_resume_native(self) -> SchedulerOutput | None:
+        """Continue the prefills themselves; their private window state is exact."""
+        req_ids = self._kvwarm_chain_ids
+        # The stage prompts are this point's injected input. The admission
+        # token is a sampled continuation, which prompt evidence never covers.
+        self._bench_record_prompt_evidence(
+            [self._kvwarm_chain_prompts[req_id] for req_id in req_ids]
+        )
+        self._kvwarm_native_active = True
+        self._kvwarm_native_resume_ids = set(req_ids)
+        self._bench_active_req_ids.update(req_ids)
+        self.running.extend(self.requests[req_id] for req_id in req_ids)
+        self._kvwarm_chain_ids = []
+        self._kvwarm_chain_prompts = {}
+        return self._bench_make_steady_step()
 
     def _bench_make_steady_step(self) -> SchedulerOutput | None:
         """One production-shaped decode step for the injected requests.
@@ -5845,6 +7753,20 @@ class InstrumentedScheduler(AsyncScheduler):
         isolation is guaranteed by the per-request cache salts and the
         post-benchmark ``reset_prefix_cache``).
         """
+        allocation = self._bench_allocate_steady_step()
+        if allocation is None:
+            return None
+        return self._bench_steady_step_output(*allocation)
+
+    def _bench_allocate_steady_step(
+        self, *, power_window: bool = False
+    ) -> tuple[list[Request], dict[str, Any]] | None:
+        """Slots for one steady decode step, or None when they do not fit.
+
+        Kept apart from ``_bench_steady_step_output`` so the power window can
+        allocate before its group round and build the step only once the
+        group goes ahead.
+        """
         reqs = [
             request
             for request in self.running
@@ -5855,29 +7777,69 @@ class InstrumentedScheduler(AsyncScheduler):
             return None
         kvwarm_borrowed: set[str] = getattr(self, "_kvwarm_borrowed_ids", set())
         new_blocks: dict[str, Any] = {}
-        for request in reqs:
-            if request.request_id in kvwarm_borrowed:
-                # KVWARM shadow: blocks borrowed from a parked chain; depth headroom
-                # already covers the steady write -- zero allocation.
-                new_blocks[request.request_id] = None
-                continue
-            blocks = self.kv_cache_manager.allocate_slots(
-                request,
-                1,
-                num_lookahead_tokens=getattr(self, "num_lookahead_tokens", 0),
-                delay_cache_blocks=True,
-            )
-            if blocks is None:
-                return None
-            new_blocks[request.request_id] = blocks
+        try:
+            for request in reqs:
+                if request.request_id in kvwarm_borrowed and not power_window:
+                    # KVWARM shadow: blocks borrowed from a parked chain; depth headroom
+                    # already covers the steady write -- zero allocation. A power
+                    # window outgrows that headroom, so there the shadow extends its
+                    # own table like any request (see _bench_power_decode_step).
+                    new_blocks[request.request_id] = None
+                    continue
+                blocks = self.kv_cache_manager.allocate_slots(
+                    request,
+                    1,
+                    num_lookahead_tokens=getattr(self, "num_lookahead_tokens", 0),
+                    delay_cache_blocks=True,
+                )
+                if blocks is None:
+                    if self._kvwarm_native_active and not power_window:
+                        # The stage already proved fleet headroom on every rank.
+                        # The power window's extra steps were never planned:
+                        # its caller reports the failure to the group instead.
+                        # A partial allocation cannot be retried safely or skipped
+                        # on one rank while peers execute a collective.
+                        raise RuntimeError(
+                            "native KV warm-up allocation failed after stage readiness"
+                        )
+                    if self._kvwarm_native:
+                        self._kvwarm_take_cow_copies()
+                    return None
+                new_blocks[request.request_id] = blocks
+        except Exception:
+            if self._kvwarm_native:
+                self._kvwarm_take_cow_copies()
+            raise
+        return reqs, new_blocks
+
+    def _bench_steady_step_output(
+        self, reqs: list[Request], new_blocks: dict[str, Any]
+    ) -> SchedulerOutput:
+        native_resumes = self._kvwarm_native_resume_ids or set()
+        resumed: set[str] = set()
+        v1_resume_fields: dict[str, Any] = {}
+        if _HAS_V1_RESUME_FIELDS:
+            # V1 dropped parked requests from its persistent batch. Restore their
+            # full native tables and sampled token history. V2 retains the table
+            # until finish and only accepts appended block deltas.
+            if native_resumes and not self.use_v2_model_runner:
+                resumed = native_resumes
+            v1_resume_fields = {
+                "resumed_req_ids": resumed,
+                "all_token_ids": {
+                    request.request_id: request.all_token_ids.copy()
+                    for request in reqs
+                    if request.request_id in native_resumes
+                },
+            }
         cached = CachedRequestData(
             req_ids=[request.request_id for request in reqs],
-            resumed_req_ids=set(),
             new_token_ids=[],
-            all_token_ids={},
             new_block_ids=[
                 (
-                    new_blocks[request.request_id].get_block_ids(allow_none=True)
+                    self.kv_cache_manager.get_block_ids(request.request_id)
+                    if request.request_id in resumed
+                    else new_blocks[request.request_id].get_block_ids(allow_none=True)
                     if new_blocks[request.request_id] is not None
                     else None
                 )
@@ -5888,6 +7850,7 @@ class InstrumentedScheduler(AsyncScheduler):
                 max(1, request.num_output_tokens + request.num_output_placeholders)
                 for request in reqs
             ],
+            **v1_resume_fields,
         )
         output = SchedulerOutput(
             scheduled_new_reqs=[],
@@ -5896,7 +7859,6 @@ class InstrumentedScheduler(AsyncScheduler):
             total_num_scheduled_tokens=len(reqs),
             scheduled_spec_decode_tokens={},
             scheduled_encoder_inputs={},
-            num_common_prefix_blocks=([0] * self.kv_cache_manager.num_kv_cache_groups),
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=[],
             new_block_ids_to_zero=(
@@ -5905,6 +7867,12 @@ class InstrumentedScheduler(AsyncScheduler):
                 else None
             ),
         )
+        if self._kvwarm_native:
+            copies, retained = self.kv_cache_manager.take_kv_cache_block_copies()
+            if copies:
+                self._free_cow_retained_blocks(retained, self.sched_step_seq + 1)
+                output.kv_cache_block_copies = copies
+        self._kvwarm_native_resume_ids = set()
         if self.connector is not None:
             output.kv_connector_metadata = self.connector.build_connector_meta(output)
         if self.ec_connector is not None:
@@ -5941,6 +7909,13 @@ class InstrumentedScheduler(AsyncScheduler):
             if len(self._bench_current_fpms) < getattr(self, "_bench_expected_fpms", 1):
                 if not self._bench_point_result_timed_out():
                     return None
+            if self._bench_power_window_pending():
+                output = self._bench_power_window_step()
+                if output is not None or self._bench_power_window_pending():
+                    return output
+                # The window closed in this pass. After a repeat deadline it
+                # can close with that repeat in flight: retire the point's
+                # requests now so no late output is recorded as its sample.
             self._bench_save_current_point()
             self._bench_cleanup_requests()
             if self._bench_transition_to_timeout_done():
@@ -5978,21 +7953,48 @@ class InstrumentedScheduler(AsyncScheduler):
                 sample_reasons=[*point.sample_reasons, "context_clamped"],
             )
         kvwarm_real = self._kvwarm_covers(point, injected_lengths)
+        if (
+            not kvwarm_real
+            and self._kvwarm_flag_on()
+            and getattr(self, "_bench_dp_size", 1) > 1
+            and self._kvwarm_warm_eligible()
+        ):
+            # Attention-DP grids are real-KV only (``_kvwarm_prepare``); a point reaches
+            # here without coverage only when its rung's stage failed afterwards (group
+            # verdict, so every rank sees the same point). Fake injection is not
+            # rank-consistent, so record a skip instead -- explicit points raise in the
+            # skip path.
+            logger.warning(
+                "KVWARM: attention-DP point without real-KV coverage (stage failed): "
+                "skipping %s",
+                point,
+            )
+            self._bench_skip_point(point, "stage_failed_under_attention_dp")
+            self._bench_current_point = None
+            self._bench_extra_steps_left = 0
+            return None
         if self._kvwarm_flag_on():
             meta = self._kvwarm_meta_init()
+            stamp: str | None
             if kvwarm_real:
                 meta["points_real_kv"] += 1
+                stamp = "kvwarm_real_kv"
+            elif meta.get("warm_eligible") is False:
+                # The gate rejected the whole configuration, so every point uses
+                # synthetic KV and none fell back: no real-KV attempt existed. The
+                # row regime reads skip:<reason> (``_kvwarm_seed_regime``); the
+                # reason says why, for example dense_model_content_insensitive
+                # (synthetic KV is correct by construction) or dataset_empty.
+                meta["points_gate_skipped"] += 1
+                stamp = None
             else:
                 meta["points_fake_fallback"] += 1
-            point = replace(
-                point,
-                sample_reasons=[
-                    *point.sample_reasons,
-                    "kvwarm_real_kv" if kvwarm_real else "kvwarm_fake_fallback",
-                ],
-            )
+                stamp = "kvwarm_fake_fallback"
+            if stamp is not None:
+                point = replace(point, sample_reasons=[*point.sample_reasons, stamp])
         self._bench_current_point = point
         self._bench_current_fpms = []
+        self._bench_prompt_evidence = None
         self._bench_extra_steps_left = 1
         self._bench_expected_fpms = 2
         if self._kvwarm_flag_on() and (
@@ -6010,11 +8012,17 @@ class InstrumentedScheduler(AsyncScheduler):
             # Model-length cap: after step k, total = ctx+k <= max_model_len,
             # and runner bookkeeping writes through +1 (points at the cap
             # fall back to the legacy single steady step automatically).
+            # Use the negotiated limit so every DP rank executes the same steps.
             max_ctx = max(injected_lengths) + 1
-            repeats = min(repeats, max(1, self.max_model_len - 1 - max_ctx))
+            repeats = min(
+                repeats,
+                max(1, self._bench_capacity_limit("max_model_len") - 1 - max_ctx),
+            )
             if not kvwarm_real:
                 multi = sum(
-                    self._bench_blocks_per_req(max(c, 2) + repeats)
+                    self._bench_blocks_per_req(
+                        max(c, 2) + repeats, apply_admission_cap=True
+                    )
                     for c in injected_lengths
                 )
                 if multi > self._bench_usable_blocks(
@@ -6029,15 +8037,17 @@ class InstrumentedScheduler(AsyncScheduler):
             point.batch_size,
         )
         output = (
-            self._kvwarm_inject_borrowed(injected_lengths)
+            self._kvwarm_resume_native()
+            if kvwarm_real and self._kvwarm_native
+            else self._kvwarm_inject_borrowed(injected_lengths)
             if kvwarm_real
             else self._bench_inject_fake_decode(injected_lengths)
         )
-        if output.total_num_scheduled_tokens != point.batch_size:
+        if output is None or output.total_num_scheduled_tokens != point.batch_size:
             logger.warning(
                 "Skipping benchmark decode point after request injection produced "
                 "%d of %d requests: %s",
-                output.total_num_scheduled_tokens,
+                output.total_num_scheduled_tokens if output is not None else 0,
                 point.batch_size,
                 point,
             )
@@ -6053,7 +8063,10 @@ class InstrumentedScheduler(AsyncScheduler):
         while self._bench_grid:
             pt = self._bench_grid[0]
             if pt.point_type == point_type:
-                return self._bench_grid.popleft()
+                point = self._bench_grid.popleft()
+                if EAGER_WARMUP_REASON in point.sample_reasons:
+                    self._bench_begin_warmup("eager_shape", asdict(point), eager=True)
+                return point
             break
         return None
 
@@ -6063,10 +8076,395 @@ class InstrumentedScheduler(AsyncScheduler):
             and time.monotonic() >= self._bench_point_deadline
         )
 
+    # -- Power window ---------------------------------------------------
+
+    def _bench_power_window_s(self) -> float:
+        config = getattr(self, "_bench_config", None)
+        return float(getattr(config, "power_window_s", 0.0) or 0.0)
+
+    def _bench_power_window_pending(self) -> bool:
+        """Whether the current point still owes its power window."""
+        if self._bench_power_window_s() <= 0:
+            return False
+        point = getattr(self, "_bench_current_point", None)
+        return (
+            point is not None
+            and EAGER_WARMUP_REASON not in point.sample_reasons
+            and self._bench_power_result is None
+        )
+
+    def _bench_take_power_result(self) -> dict | None:
+        """The current point's power block (None with the window off);
+        consumed by the point's save."""
+        result = self._bench_power_result
+        self._bench_power_result = None
+        return result
+
+    def _bench_power_round(
+        self, point: BenchmarkPoint, seq: int, want: bool, ok: bool
+    ) -> tuple[bool, bool]:
+        if self._bench_synchronizer is None:
+            return want, ok
+        return self._bench_synchronizer.power_round(point.benchmark_id, seq, want, ok)
+
+    def _bench_power_window_round(
+        self, window: _BenchPowerWindow, want: bool, ok: bool
+    ) -> tuple[bool, bool]:
+        seq = window.rounds
+        window.rounds += 1
+        return self._bench_power_round(window.point, seq, want, ok)
+
+    def _bench_power_repeat_timeout_s(self) -> float:
+        """How long an issued repeat may take to complete and drain: the
+        point deadline's budget, which stays below the group round timeout,
+        so an overdue rank still reaches its peers' round in time."""
+        return float(
+            getattr(
+                self,
+                "_bench_point_result_timeout_seconds",
+                float(_BenchmarkSynchronizer.MAX_SYNC_TIMEOUT_SECONDS) * 0.8,
+            )
+        )
+
+    def _bench_power_repeat_overdue(self, window: _BenchPowerWindow) -> bool:
+        """Whether an issued repeat is still outstanding past its deadline."""
+        if time.monotonic() < window.deadline:
+            return False
+        if window.completed < window.dispatched:
+            return True
+        return window.point.point_type == "prefill" and (
+            any(req_id in self.requests for req_id in self._bench_active_req_ids)
+            or self._bench_frees_pending()
+        )
+
+    def _bench_power_step_completed(self, arrival: float) -> None:
+        """Count one finished forward step of an open window and keep the
+        interval since the previous non-empty output (``arrival`` is this
+        step's output time). The window keeps its own anchor because an
+        empty step clears ``_last_update_time``, which would otherwise turn
+        an interval into a schedule-to-output span. The first interval
+        starts at the latency sample's last output, so it also covers the
+        window's opening barrier and NVML start read."""
+        window = self._bench_power_window
+        if window is not None:
+            window.completed += 1
+            window.step_wall_times_s.append(arrival - window.last_output)
+            window.last_output = arrival
+
+    def _bench_power_kv_tokens(self) -> int:
+        return sum(
+            self.requests[req_id].num_computed_tokens
+            for req_id in self._bench_active_req_ids
+            if req_id in self.requests
+        )
+
+    def _bench_power_window_step(self) -> SchedulerOutput | None:
+        """Advance the current point's power window by one scheduler pass.
+
+        The latency sample is already recorded. The point then repeats until
+        the elapsed time since the window's opening group barrier reaches
+        ``power_window_s``. Every repeat is decided in a group round
+        (``power_round``) before it is issued, so all ranks run the same
+        iterations and stop together. Decode repeats go out back to back;
+        a prefill repeat is decided and built while the previous one runs and
+        is admitted as soon as that one drained. A closing round follows the
+        completion of every issued iteration, and the NVML counters are read
+        right after the opening and the closing round. No repeat is an FPM
+        sample, so none of them enters the point's latency or
+        ``measured_iteration_seconds``.
+
+        A repeat that has not completed and drained by its deadline
+        (``_bench_power_repeat_timeout_s`` after it was issued) makes this
+        rank refuse the next repeat, which stops the group in that round. The
+        rank then retires its outstanding prefill requests and closes the
+        window as ``window_step_timeout``; the caller saves the point in the
+        same pass.
+        """
+        point = self._bench_current_point
+        assert point is not None
+        prefill = point.point_type == "prefill"
+        window = self._bench_power_window
+        if window is None:
+            if prefill and self._bench_frees_pending():
+                return None  # open only once the latency sample has drained
+            window = self._bench_power_open(point)
+            if window is None:
+                return None
+        if self._bench_power_repeat_overdue(window):
+            if not window.stopping:
+                window.next_repeat = None
+                self._bench_power_decide(point, window, overdue=True)
+            window.failure = window.failure or "window_step_timeout"
+            logger.warning(
+                "Power window of benchmark_id=%d: repeat %d did not complete "
+                "within %.1fs; closing the window",
+                point.benchmark_id,
+                window.dispatched,
+                self._bench_power_repeat_timeout_s(),
+            )
+            if prefill:
+                self._bench_finish_requests(
+                    [rid for rid in self._bench_active_req_ids if rid in self.requests]
+                )
+            self._bench_power_close(window)
+            return None
+        if prefill:
+            if not window.stopping and window.next_repeat is None:
+                window.next_repeat = self._bench_power_decide(point, window)
+            if (
+                window.completed < window.dispatched
+                or any(req_id in self.requests for req_id in self._bench_active_req_ids)
+                or self._bench_frees_pending()
+            ):
+                return None
+            if window.stopping:
+                self._bench_power_close(window)
+                return None
+            assert window.next_repeat is not None
+            # Every earlier repeat has drained and freed; drop its IDs so the
+            # per-pass scans over the active set stay one repeat long instead
+            # of growing with the window (their cost lands inside the
+            # energy window).
+            self._bench_active_req_ids.clear()
+            self._bench_admit_requests(window.next_repeat)
+            window.next_repeat = None
+            self._bench_power_dispatched(window)
+            return None
+        if window.stopping:
+            if window.completed == window.dispatched:
+                self._bench_power_close(window)
+            return None
+        allocation = self._bench_power_decide(point, window)
+        if allocation is None:
+            return None
+        self._bench_power_dispatched(window)
+        return self._bench_steady_step_output(*allocation)
+
+    def _bench_power_dispatched(self, window: _BenchPowerWindow) -> None:
+        window.dispatched += 1
+        window.deadline = time.monotonic() + self._bench_power_repeat_timeout_s()
+
+    def _bench_power_decide(
+        self, point: BenchmarkPoint, window: _BenchPowerWindow, *, overdue: bool = False
+    ) -> Any:
+        """Group decision on the next repeat: its prepared inputs, or None
+        once the group stops (``window.stopping``). An ``overdue`` rank
+        refuses the repeat, which stops the group."""
+        elapsed = time.monotonic() - window.t0
+        capped = window.dispatched >= FPM_POWER_MAX_WINDOW_ITERATIONS
+        want = not capped and elapsed < self._bench_power_window_s()
+        candidate: Any = None
+        cause: str | None = "window_step_timeout" if overdue else None
+        if not capped and not overdue:
+            # Prepared before the round: a rank that cannot run the next
+            # repeat must say so before any rank issues it.
+            candidate, cause = (
+                self._bench_power_prefill_requests(point, window)
+                if point.point_type == "prefill"
+                else self._bench_power_decode_step(point)
+            )
+        any_want, all_ok = self._bench_power_window_round(
+            window, want, not overdue and (capped or candidate is not None)
+        )
+        if any_want and all_ok:
+            return candidate
+        if any_want:
+            # The group stopped before the window reached its minimum.
+            if cause is not None:
+                logger.warning(
+                    "Power window of benchmark_id=%d stopped after %d "
+                    "iteration(s): %s",
+                    point.benchmark_id,
+                    window.dispatched,
+                    cause,
+                )
+            window.failure = window.failure or cause or "window_step_unavailable"
+        if candidate is not None and self._kvwarm_native:
+            # A dropped decode allocation keeps its slots until the point's
+            # cleanup; its copy-on-write forks must not reach a later step.
+            self._kvwarm_take_cow_copies()
+        window.stopping = True
+        return None
+
+    def _bench_power_open(self, point: BenchmarkPoint) -> _BenchPowerWindow | None:
+        """Opening group barrier and start readings; None when the group
+        cannot run the window (the point then reports ``unavailable``)."""
+        if self._bench_power_gpus is None and self._bench_power_gpu_reason is None:
+            if self._bench_power_device_ids is None:
+                self._bench_power_gpu_reason = "gpu_mapping_unavailable"
+            else:
+                try:
+                    self._bench_power_gpus = _bench_open_power_gpus(
+                        self._bench_power_device_ids
+                    )
+                except _BenchPowerUnavailable as error:
+                    self._bench_power_gpu_reason = error.reason
+        local_reason = self._bench_power_gpu_reason
+        if local_reason is None and (
+            len(self._bench_current_fpms) < self._bench_expected_fpms
+        ):
+            local_reason = "latency_sample_incomplete"
+        _, all_ok = self._bench_power_round(point, 0, True, local_reason is None)
+        if not all_ok:
+            self._bench_power_result = _bench_power_unavailable(
+                local_reason or "power_window_peer_unavailable"
+            )
+            return None
+        assert self._bench_power_gpus is not None
+        t0 = time.monotonic()
+        window = _BenchPowerWindow(
+            point=point,
+            gpus=self._bench_power_gpus,
+            t0=t0,
+            # The latency sample's last output; t0 only if none was recorded.
+            last_output=self._bench_last_output_arrival or t0,
+            deadline=t0 + self._bench_power_repeat_timeout_s(),
+            start=[],
+        )
+        try:
+            window.start = _bench_read_gpu_energy(window.gpus)
+        except _BenchPowerUnavailable as error:
+            # Keep running the group's iterations; only this rank is unpowered.
+            window.failure = error.reason
+        if point.point_type == "prefill":
+            assert self._bench_last_prefill is not None
+            prompts, salts = self._bench_last_prefill
+            window.prompts, window.salts = prompts, salts
+        else:
+            window.kv_tokens = self._bench_power_kv_tokens()
+        self._bench_power_window = window
+        return window
+
+    def _bench_power_close(self, window: _BenchPowerWindow) -> None:
+        """Closing group barrier, end readings and the point's power block."""
+        point = window.point
+        self._bench_power_window_round(window, False, True)
+        window_s = time.monotonic() - window.t0
+        failure = window.failure
+        end: list[tuple[str, int]] = []
+        if failure is None:
+            try:
+                end = _bench_read_gpu_energy(window.gpus)
+            except _BenchPowerUnavailable as error:
+                failure = error.reason
+        # Decode repeats append one token per request per iteration, so the
+        # resident KV grows by batch_size tokens per repeat; prefill repeats
+        # are new requests and move no resident KV.
+        drift = (
+            0
+            if point.point_type == "prefill"
+            else self._bench_power_kv_tokens() - window.kv_tokens
+        )
+        result = (
+            _bench_power_unavailable(failure)
+            if failure is not None
+            else _bench_power_block(
+                window.start,
+                end,
+                window_s=window_s,
+                window_iterations=window.dispatched,
+                kv_drift_tokens=drift,
+                step_wall_times_s=window.step_wall_times_s,
+                min_window_s=self._bench_power_window_s(),
+            )
+        )
+        self._bench_power_result = result
+        self._bench_power_window = None
+        logger.info(
+            "Power window benchmark_id=%d: %d iteration(s) in %.3fs, %s (%s)",
+            point.benchmark_id,
+            window.dispatched,
+            window_s,
+            result["status"],
+            result["unavailable_reason"],
+        )
+
+    def _bench_power_decode_step(
+        self, point: BenchmarkPoint
+    ) -> tuple[tuple[list[Request], dict[str, Any]] | None, str | None]:
+        """Slots for the next decode repeat over the resident requests, or why
+        there are none."""
+        requests = [
+            request
+            for request in self.running
+            if request.request_id in self._bench_active_req_ids
+            and not request.is_finished()
+        ]
+        if len(requests) != point.batch_size:
+            return None, "window_request_finished"
+        borrowed: set[str] = getattr(self, "_kvwarm_borrowed_ids", set())
+        if any(request.request_id in borrowed for request in requests) and not all(
+            type(manager) is FullAttentionManager
+            and self._kvwarm_admission_cap(manager) is None
+            for manager in self.kv_cache_manager.coordinator.single_type_managers
+        ):
+            # A KV warm-up shadow owns private tail blocks for the latency
+            # sample's steady steps only. Past them it extends its own table,
+            # a plain append only on positional full-attention groups. V1
+            # limitation: other layouts (hybrid, sliding window, Mamba) keep
+            # latency without power; follow-up is per-layout tail extension
+            # with GPU validation.
+            return None, "kvwarm_shadow_headroom"
+        max_model_len = self._bench_capacity_limit("max_model_len")
+        if any(request.num_computed_tokens + 2 > max_model_len for request in requests):
+            return None, "max_model_len_reached"
+        allocation = self._bench_allocate_steady_step(power_window=True)
+        if allocation is None:
+            return None, "kv_capacity_exhausted"
+        return allocation, None
+
+    def _bench_power_prefill_requests(
+        self, point: BenchmarkPoint, window: _BenchPowerWindow
+    ) -> tuple[list[Request] | None, str | None]:
+        """Next prefill repeat: the latency sample's prompts with fresh suffixes.
+
+        Each request keeps the prefix tokens it read from the prefix cache and
+        its cache salt, so it hits exactly the staged prefix again; the rest
+        is drawn from the same synthetic generator under a per-repeat salt, so
+        no block of it hits an earlier repeat. A cached-token count that
+        differs from the latency sample's leaves the point unpowered rather
+        than measuring a different prefill shape.
+        """
+        kv_read_lengths = self._bench_prefill_kv_read_lengths(
+            point.total_kv_read_tokens, point.batch_size, point.partition, point.rows
+        )
+        point_key = self._bench_point_content_key(point)
+        repeat = window.dispatched
+        prompts = []
+        for slot, (prompt, kv_read_tokens) in enumerate(
+            zip(window.prompts, kv_read_lengths, strict=True)
+        ):
+            prefix_len = (
+                self._bench_seed_prompt_len(kv_read_tokens) if kv_read_tokens > 0 else 0
+            )
+            prompts.append(
+                list(prompt[:prefix_len])
+                + list(
+                    self._bench_synthetic_token_ids(
+                        f"point:{point_key}:power{repeat}:slot{slot}",
+                        len(prompt) - prefix_len,
+                    )
+                )
+            )
+        built = self._bench_build_prefill_requests(
+            [len(prompt) for prompt in prompts],
+            max_tokens=1,
+            cache_salts=window.salts,
+            expected_kv_read_tokens=kv_read_lengths,
+            prompt_token_ids_list=prompts,
+        )
+        if built is None:
+            return None, "prefill_cache_mismatch"
+        return built[0], None
+
     def _bench_save_current_point(self) -> None:
         if self._bench_current_point is not None:
             point = self._bench_current_point
+            power = self._bench_take_power_result()
             local_fpms = list(self._bench_current_fpms)
+            raw_fpms = deepcopy(local_fpms)
+            reduction = "single_step"
+            sample_indices = list(range(len(local_fpms)))
             expected_fpms = getattr(self, "_bench_expected_fpms", 1)
             if expected_fpms > 2 and len(local_fpms) >= 2:
                 # Giant-KV median: several adjacent steady steps, counting however
@@ -6080,15 +8478,53 @@ class InstrumentedScheduler(AsyncScheduler):
                 chosen = dict(steadies[0])
                 chosen["wall_time"] = walls[len(walls) // 2]
                 chosen["kvwarm_giant_median_of"] = len(steadies)
+                chosen["kvwarm_steady_sample"] = True
                 local_fpms = [chosen]
+                reduction = "adjacent_upper_median"
+                sample_indices = list(range(1, 1 + len(steadies)))
             elif expected_fpms > 1 and len(local_fpms) >= expected_fpms:
                 # Keep only the steady-state sample; the admission step is
                 # scaffolding. A rank that reached the deadline with the
                 # admission FPM alone sends it through collect_result
                 # unchanged: the shape validator rejects it
                 # (sum_decode_kv_tokens mismatch) and every rank skips the
-                # point together -- no rank ever bypasses the barrier.
-                local_fpms = local_fpms[-1:]
+                # point together -- no rank ever bypasses the barrier. Both
+                # save paths mark the sample they keep as a recorded steady
+                # step, which the giant off-by-batch correction requires.
+                chosen = dict(local_fpms[-1])
+                chosen["kvwarm_steady_sample"] = True
+                local_fpms = [chosen]
+                reduction = "last_step"
+                sample_indices = [len(raw_fpms) - 1]
+            if len(local_fpms) == 1:
+                # A median combines several raw samples; its copied shape is
+                # not the execution that supplied its wall time. Observations
+                # stay attached only to their raw sample identities.
+                local_fpms[0].pop("benchmark_sample", None)
+                local_fpms[0]["benchmark_measurement"] = {
+                    "schema_version": 1,
+                    "point_key": self._bench_point_content_key(point),
+                    "dp_rank": self._fpm_dp_rank,
+                    "prompts": self._bench_prompt_evidence
+                    or {"status": "unavailable", "sha256": None, "requests": []},
+                    "preparation": {
+                        "grid_digest": self._bench_grid_digest,
+                        "completed_points_before": len(self._bench_results),
+                        "kv_seed_regime": self._kvwarm_seed_regime(point),
+                        "warmup_records_before": len(self._bench_warmup_evidence)
+                        if self._bench_warmup_evidence is not None
+                        else None,
+                    },
+                    "expected_internal_samples": expected_fpms,
+                    "raw_fpms": raw_fpms,
+                    "estimate": {
+                        "method": reduction,
+                        "raw_sample_indices": sample_indices,
+                    },
+                }
+                if power is not None:
+                    # Exchanged with the FPM, so the group copy carries it too.
+                    local_fpms[0]["power"] = power
             if self._bench_synchronizer is not None:
                 group_result = self._bench_synchronizer.collect_result(
                     point,
@@ -6112,9 +8548,21 @@ class InstrumentedScheduler(AsyncScheduler):
 
             wall_times: list[float] = []
             validation_failure: tuple[int, str] | None = None
+            measured_decode_totals: dict[int, int] = {}
             for result in rank_results:
                 dp_rank = result["dp_rank"]
                 fpms = result.get("fpms")
+                if isinstance(fpms, list) and not fpms:
+                    # The point deadline elapsed before this rank recorded a
+                    # single FPM (the first pass at a fresh giant shape can
+                    # outlast the deadline where a kernel JIT-compiles or the
+                    # backend is simply slower than the validation platform).
+                    # The deadline contract is a group-synchronized skip --
+                    # the same funnel an admission-only shape mismatch takes
+                    # -- not a sweep abort.
+                    if validation_failure is None:
+                        validation_failure = (dp_rank, "no_fpm_before_deadline")
+                    continue
                 if not isinstance(fpms, list) or len(fpms) != 1:
                     raise RuntimeError(
                         "each self-benchmark point must produce exactly one FPM: "
@@ -6137,8 +8585,36 @@ class InstrumentedScheduler(AsyncScheduler):
                 reason = self._bench_fpm_validation_failure(point, fpm)
                 if reason is not None and validation_failure is None:
                     validation_failure = (dp_rank, reason)
+                if point.point_type == "decode":
+                    measured_decode_totals[dp_rank] = int(
+                        fpm.get("scheduled_requests", {}).get(
+                            "sum_decode_kv_tokens", -1
+                        )
+                    )
+            if (
+                point.point_type == "decode"
+                and validation_failure is None
+                and len(set(measured_decode_totals.values())) > 1
+            ):
+                # Giant fake-KV points may run one batch short of the plan; the
+                # normalization below must move every rank to the SAME coordinate,
+                # otherwise the rank artifacts disagree and the merge rejects them.
+                odd = next(
+                    r
+                    for r, m in measured_decode_totals.items()
+                    if m != measured_decode_totals[rank_results[0]["dp_rank"]]
+                )
+                validation_failure = (odd, "giant_measured_coordinate_mismatch")
 
             if EAGER_WARMUP_REASON in point.sample_reasons:
+                self._bench_finish_eager_warmup(
+                    point,
+                    reason=validation_failure[1] if validation_failure else None,
+                    validated=True,
+                    failed_dp_rank=validation_failure[0]
+                    if validation_failure
+                    else None,
+                )
                 # Warmup replicas are best-effort scaffolding and must be
                 # discarded BEFORE the shape-validation skip: recording one
                 # as a skipped point would flip the published artifact to
@@ -6178,6 +8654,35 @@ class InstrumentedScheduler(AsyncScheduler):
                     self._bench_request_timeout_stop(point)
                 return
 
+            if point.point_type == "decode":
+                # Benign giant-KV fake off-by-batch (accepted by
+                # _bench_fpm_validation_failure): the steady step measured one token per
+                # request short of the declared coordinate. Record the point AT THE
+                # MEASURED coordinate so the artifact stays self-consistent -- the
+                # collector re-checks scheduled.sum_decode_kv_tokens ==
+                # point.total_kv_read_tokens exactly and fails the whole cell otherwise.
+                measured = set(measured_decode_totals.values())
+                if len(measured) == 1:
+                    m = measured.pop()
+                    if m > 0 and m != point.total_kv_read_tokens:
+                        point = replace(
+                            point,
+                            total_kv_read_tokens=m,
+                            sample_reasons=[
+                                *point.sample_reasons,
+                                "giant_fake_off_by_batch",
+                            ],
+                        )
+                        # Every rank keyed its measurement evidence at the
+                        # declared coordinate before the exchange; the merge
+                        # requires point_key to name the recorded point.
+                        point_key = self._bench_point_content_key(point)
+                        for fpm in local_fpms + [
+                            fpm for result in rank_results for fpm in result["fpms"]
+                        ]:
+                            measurement = fpm.get("benchmark_measurement")
+                            if isinstance(measurement, dict):
+                                measurement["point_key"] = point_key
             self._bench_results.append(
                 BenchmarkPointResult(
                     point=point,
@@ -6203,8 +8708,9 @@ class InstrumentedScheduler(AsyncScheduler):
         self._bench_current_fpms = []
         self._bench_point_deadline = 0.0
 
-    @staticmethod
-    def _bench_fpm_validation_failure(point: BenchmarkPoint, fpm: dict) -> str | None:
+    def _bench_fpm_validation_failure(
+        self, point: BenchmarkPoint, fpm: dict
+    ) -> str | None:
         scheduled = fpm.get("scheduled_requests", {})
         batch_size_key = (
             "num_prefill_requests"
@@ -6219,6 +8725,25 @@ class InstrumentedScheduler(AsyncScheduler):
             if scheduled.get("sum_prefill_kv_tokens") != point.total_kv_read_tokens:
                 return "measured_kv_read_mismatch"
         elif scheduled.get("sum_decode_kv_tokens") != point.total_kv_read_tokens:
+            # Giant-KV fake points: the repeated-steady-step fake path measures exactly
+            # one token per request short of the declared coordinate (measured ==
+            # declared - batch, all requests admitted). That is a <0.1% context shift on
+            # a giant point; ``_bench_save_current_point`` records it at the MEASURED
+            # coordinate instead of skipping the point and failing the strict
+            # all-or-nothing publish gate. The admission step has the same total, so
+            # the correction requires a recorded steady sample (``kvwarm_steady_sample``,
+            # set by both save paths): a point that hit its deadline with the admission
+            # FPM alone stays a validation skip. Fake means any warm-up point without
+            # real KV: gate-skipped points take the same path but carry no stamp.
+            measured = scheduled.get("sum_decode_kv_tokens")
+            if (
+                self._kvwarm_flag_on()
+                and "kvwarm_real_kv" not in (point.sample_reasons or ())
+                and point.total_kv_read_tokens >= self._kvwarm_giant_threshold()
+                and measured == point.total_kv_read_tokens - point.batch_size
+                and bool(fpm.get("kvwarm_steady_sample"))
+            ):
+                return None
             return "measured_decode_context_mismatch"
         return None
 
@@ -6229,6 +8754,7 @@ class InstrumentedScheduler(AsyncScheduler):
                 f"explicit benchmark point failed: {reason}"
             )
         if EAGER_WARMUP_REASON in point.sample_reasons:
+            self._bench_finish_eager_warmup(point, reason=reason, validated=False)
             # Warmup replicas are best-effort scaffolding on EVERY failure
             # path, not just shape validation: fake-prefix allocation,
             # injection shortfall, and validation failures all land here,
@@ -6283,7 +8809,9 @@ class InstrumentedScheduler(AsyncScheduler):
             and timing_valid
         )
         output = {
-            "schema_version": 2,
+            "schema_version": BENCHMARK_RESULT_SCHEMA_VERSION
+            if self._bench_power_window_s() > 0
+            else 2,
             **(
                 {"kvwarm": self._kvwarm_meta}
                 if getattr(self, "_kvwarm_meta", None) is not None
@@ -6327,7 +8855,12 @@ class InstrumentedScheduler(AsyncScheduler):
                 "completed_points": completed_points,
                 "skipped_points": skipped_points,
             },
-            "config": asdict(self._bench_config),
+            # Without the power window the config reads exactly as before it.
+            "config": {
+                key: value
+                for key, value in asdict(self._bench_config).items()
+                if key != "power_window_s" or value
+            },
             "limits": {
                 "max_num_scheduled_tokens": self.max_num_scheduled_tokens,
                 "max_num_running_reqs": self.max_num_running_reqs,
@@ -6343,6 +8876,16 @@ class InstrumentedScheduler(AsyncScheduler):
                 "initialization": "random" if self._bench_random_kda else "unchanged",
                 "policy": RANDOM_KDA_POLICY if self._bench_random_kda else None,
                 "uniform_bound": RANDOM_KDA_BOUND if self._bench_random_kda else None,
+            },
+            "measurement_protocol": self._bench_measurement_protocol(),
+            "warmup_evidence": {
+                "status": "recorded"
+                if self._bench_warmup_evidence is not None
+                else "unavailable",
+                "records": [
+                    msgspec.to_builtins(asdict(record))
+                    for record in self._bench_warmup_evidence or []
+                ],
             },
             "measurement_policy": {
                 "decode": "steady_state_second_step",
@@ -6387,6 +8930,11 @@ class InstrumentedScheduler(AsyncScheduler):
                     self, "_bench_decode_capture_sizes", []
                 ),
             },
+            **(
+                {"engine": self._bench_engine}
+                if getattr(self, "_bench_engine", None) is not None
+                else {}
+            ),
             "results": [
                 {
                     "point": asdict(r.point),
@@ -6417,3 +8965,25 @@ class InstrumentedScheduler(AsyncScheduler):
             dest,
             len(self._bench_results),
         )
+
+
+# TODO(upstream-vllm): remove once vLLM exposes a way to update scheduler
+# identity after engine construction. In snapshot mode the engine is built
+# before the Dynamo runtime exists, so the FPM worker_id is baked as "".
+def _install_fpm_worker_id_utility() -> None:
+    if hasattr(EngineCore, "set_fpm_worker_id"):
+        return
+
+    def set_fpm_worker_id(self, new_worker_id: str) -> None:
+        scheduler = self.scheduler
+        if not isinstance(scheduler, InstrumentedScheduler):
+            raise RuntimeError(
+                f"scheduler is {type(scheduler).__name__}, not InstrumentedScheduler"
+            )
+        scheduler._fpm_worker_id = new_worker_id
+        scheduler._publisher._worker_id = new_worker_id
+
+    EngineCore.set_fpm_worker_id = set_fpm_worker_id
+
+
+_install_fpm_worker_id_utility()

@@ -15,10 +15,11 @@ use modelexpress_common::providers::{HuggingFaceProvider, ModelProviderTrait as 
 
 use crate::common::checked_file::CheckedFile;
 use crate::entrypoint::RouterConfig;
-use crate::frontend_config::{FrontendApiConfig, MetricsConfig};
+use crate::frontend_config::{ChatTemplateDefaults, FrontendApiConfig, MetricsConfig};
 use crate::model_card::{ModelDeploymentCard, is_weight_file};
 use crate::model_type::{ModelInput, ModelType};
 use crate::preprocessor::media::{MediaDecoder, MediaFetcher};
+use crate::protocols::tensor::TensorModelConfig;
 use crate::reasoning_field::ReasoningField;
 use crate::request_template::RequestTemplate;
 
@@ -65,6 +66,7 @@ pub struct LocalModelBuilder {
     http_host: Option<String>,
     http_port: u16,
     http_metrics_port: Option<u16>,
+    batch_gateway_url: Option<String>,
     metrics_config: MetricsConfig,
     frontend_api_config: FrontendApiConfig,
     tls_cert_path: Option<PathBuf>,
@@ -82,6 +84,7 @@ pub struct LocalModelBuilder {
     namespace_prefix: Option<String>,
     media_decoder: Option<MediaDecoder>,
     media_fetcher: Option<MediaFetcher>,
+    tensor_model_config: Option<TensorModelConfig>,
 }
 
 impl Default for LocalModelBuilder {
@@ -91,6 +94,7 @@ impl Default for LocalModelBuilder {
             http_host: Default::default(),
             http_port: DEFAULT_HTTP_PORT,
             http_metrics_port: None,
+            batch_gateway_url: None,
             metrics_config: Default::default(),
             frontend_api_config: Default::default(),
             tls_cert_path: Default::default(),
@@ -115,6 +119,7 @@ impl Default for LocalModelBuilder {
             namespace_prefix: Default::default(),
             media_decoder: Default::default(),
             media_fetcher: Default::default(),
+            tensor_model_config: Default::default(),
         }
     }
 }
@@ -126,7 +131,7 @@ impl LocalModelBuilder {
         self
     }
 
-    /// The HF name of the model before we downloaded it, or a local path if
+    /// The HF name or NGC URI before we downloaded the model, or a local path if
     /// that was given on the cmd line. We need this because `model_path` is always
     /// a local path.
     pub fn source_path(&mut self, source_path: PathBuf) -> &mut Self {
@@ -170,6 +175,11 @@ impl LocalModelBuilder {
         self
     }
 
+    pub fn batch_gateway_url(&mut self, url: Option<String>) -> &mut Self {
+        self.batch_gateway_url = url;
+        self
+    }
+
     pub fn metrics_prefix(&mut self, prefix: Option<String>) -> &mut Self {
         self.metrics_config.set_prefix(prefix);
         self
@@ -210,6 +220,15 @@ impl LocalModelBuilder {
         self.frontend_api_config
             .streaming_dispatch_mut()
             .set_reasoning_dispatch(enabled);
+        self
+    }
+
+    pub fn chat_template_defaults(
+        &mut self,
+        chat_template_defaults: ChatTemplateDefaults,
+    ) -> &mut Self {
+        self.frontend_api_config
+            .set_chat_template_defaults(chat_template_defaults);
         self
     }
 
@@ -312,8 +331,16 @@ impl LocalModelBuilder {
         self
     }
 
+    pub fn tensor_model_config(
+        &mut self,
+        tensor_model_config: Option<TensorModelConfig>,
+    ) -> &mut Self {
+        self.tensor_model_config = tensor_model_config;
+        self
+    }
+
     /// Make an LLM ready for use:
-    /// - Download it from Hugging Face (and NGC in future) if necessary
+    /// - Download it from Hugging Face or NGC if necessary
     /// - Resolve the path
     /// - Load it's ModelDeploymentCard card
     /// - Name it correctly
@@ -355,6 +382,7 @@ impl LocalModelBuilder {
             card.runtime_config = self.runtime_config.clone();
             card.media_decoder = self.media_decoder.clone();
             card.media_fetcher = self.media_fetcher.clone();
+            card.tensor_model_config = self.tensor_model_config.clone();
             card.router_config = self.router_config.clone();
             if !self.model_aliases.is_empty() {
                 card.set_aliases(self.model_aliases.clone());
@@ -368,6 +396,7 @@ impl LocalModelBuilder {
                 http_host: self.http_host.take(),
                 http_port: self.http_port,
                 http_metrics_port: self.http_metrics_port,
+                batch_gateway_url: self.batch_gateway_url.take(),
                 metrics_config: self.metrics_config.clone(),
                 frontend_api_config: self.frontend_api_config.clone(),
                 tls_cert_path: self.tls_cert_path.take(),
@@ -391,7 +420,8 @@ impl LocalModelBuilder {
                 model_path.display(),
             );
         }
-        let model_path = fs::canonicalize(model_path)?;
+        let original_model_path = model_path;
+        let model_path = fs::canonicalize(&original_model_path)?;
 
         let mut card =
             ModelDeploymentCard::load_from_disk(&model_path, self.custom_template_path.as_deref())?;
@@ -399,6 +429,11 @@ impl LocalModelBuilder {
         // path of the downloaded model.
         if let Some(source_path) = self.source_path.take() {
             card.set_source_path(source_path);
+        } else if self.model_name.as_deref().is_some_and(|name| {
+            name != original_model_path.to_string_lossy() && name != card.display_name
+        }) {
+            // A served name must not replace the local metadata source during registration.
+            card.set_source_path(model_path.clone());
         }
         // The served model name defaults to the full model path.
         // This matches what vllm and sglang do.
@@ -412,6 +447,7 @@ impl LocalModelBuilder {
         card.runtime_config = self.runtime_config.clone();
         card.media_decoder = self.media_decoder.clone();
         card.media_fetcher = self.media_fetcher.clone();
+        card.tensor_model_config = self.tensor_model_config.clone();
         card.router_config = self.router_config.clone();
         if !self.model_aliases.is_empty() {
             card.set_aliases(self.model_aliases.clone());
@@ -425,6 +461,7 @@ impl LocalModelBuilder {
             http_host: self.http_host.take(),
             http_port: self.http_port,
             http_metrics_port: self.http_metrics_port,
+            batch_gateway_url: self.batch_gateway_url.take(),
             metrics_config: self.metrics_config.clone(),
             frontend_api_config: self.frontend_api_config.clone(),
             tls_cert_path: self.tls_cert_path.take(),
@@ -450,6 +487,7 @@ pub struct LocalModel {
     http_host: Option<String>,
     http_port: u16,
     http_metrics_port: Option<u16>,
+    batch_gateway_url: Option<String>,
     metrics_config: MetricsConfig,
     frontend_api_config: FrontendApiConfig,
     tls_cert_path: Option<PathBuf>,
@@ -476,29 +514,42 @@ pub async fn register_model_card(
     endpoint: &Endpoint,
     card: &ModelDeploymentCard,
 ) -> anyhow::Result<()> {
-    let lora_name = card.lora.as_ref().map(|info| info.name.as_str());
-    let model_suffix = derive_lora_suffix(lora_name);
-
-    let discovery = endpoint.drt().discovery();
-    let wire_card = card.for_mdc_wire();
-    let spec = DiscoverySpec::from_model_with_suffix(
+    let spec = model_card_spec(
         endpoint.component().namespace().name().to_string(),
         endpoint.component().name().to_string(),
         endpoint.name().to_string(),
-        &wire_card,
-        model_suffix,
+        card,
     )?;
-    let _instance = discovery.register(spec).await?;
-
-    // Size the process-global admission gate from this card, after registration
-    // succeeds. LoRA adapters carry no capacity of their own.
-    if lora_name.is_none() {
-        dynamo_runtime::admission_gate::record_engine_capacity(
-            card.runtime_config.max_num_seqs,
-            Some(card.runtime_config.data_parallel_size),
-        );
-    }
+    let _instance = endpoint.drt().discovery().register(spec).await?;
     Ok(())
+}
+
+/// The discovery record [`register_model_card`] publishes for `card`, for a
+/// worker whose instance id is `instance_id` rather than this process's.
+pub fn model_card_instance(
+    namespace: String,
+    component: String,
+    endpoint: String,
+    card: &ModelDeploymentCard,
+    instance_id: u64,
+) -> anyhow::Result<DiscoveryInstance> {
+    Ok(model_card_spec(namespace, component, endpoint, card)?.into_instance(instance_id))
+}
+
+fn model_card_spec(
+    namespace: String,
+    component: String,
+    endpoint: String,
+    card: &ModelDeploymentCard,
+) -> anyhow::Result<DiscoverySpec> {
+    let model_suffix = derive_lora_suffix(card.lora.as_ref().map(|info| info.name.as_str()));
+    DiscoverySpec::from_model_with_suffix(
+        namespace,
+        component,
+        endpoint,
+        &card.for_mdc_wire(),
+        model_suffix,
+    )
 }
 
 /// Replace the caller-managed taints on this worker's existing model card.
@@ -525,7 +576,7 @@ pub async fn update_model_taints(
 
 impl LocalModel {
     /// Ensure a model is accessible locally, returning it's path.
-    /// Downloads the model from Hugging Face if necessary.
+    /// Downloads the model from Hugging Face, or from NGC for `ngc://` names, if necessary.
     /// If ignore_weights is true, model weight files will be skipped and only the model config
     /// will be downloaded.
     /// Returns the path to the model files
@@ -566,6 +617,10 @@ impl LocalModel {
 
     pub fn http_metrics_port(&self) -> Option<u16> {
         self.http_metrics_port
+    }
+
+    pub fn batch_gateway_url(&self) -> Option<&str> {
+        self.batch_gateway_url.as_deref()
     }
 
     pub fn metrics_prefix(&self) -> Option<String> {
@@ -697,7 +752,9 @@ impl LocalModel {
         }
 
         let source_path = PathBuf::from(self.card.source_path());
-        if !source_path.exists() {
+        // NGC retains worker HTTP/file locations; the frontend can fall back to NGC
+        // when a worker's local metadata files are not accessible there.
+        if !source_path.exists() && !self.card.source_path().starts_with("ngc://") {
             // The consumers of MDC (frontend) might not have the same local path as us, so
             // replace disk paths with a custom URL like "hf://Qwen/Qwen3-0.6B/config.json".
             //
@@ -931,6 +988,102 @@ fn harvest_extra_files(
         out.push(CheckedFile::from_disk(&path)?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod local_source_tests {
+    use super::*;
+
+    fn model_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/sample-models/TinyLlama_v1.1")
+    }
+
+    #[tokio::test]
+    async fn renamed_local_model_publishes_local_metadata() {
+        let canonical = fs::canonicalize(model_dir()).unwrap();
+        let runtime = dynamo_runtime::Runtime::from_current().unwrap();
+        let drt = dynamo_runtime::DistributedRuntime::new(
+            runtime,
+            dynamo_runtime::distributed::DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let endpoint = drt
+            .namespace("local-source")
+            .unwrap()
+            .component("worker")
+            .unwrap()
+            .endpoint("generate");
+        let mut model = LocalModelBuilder::default()
+            .model_path(model_dir())
+            .model_name(Some("local-qwen".to_string()))
+            .self_host_metadata(false)
+            .build()
+            .await
+            .unwrap();
+
+        model
+            .attach(
+                &endpoint,
+                ModelType::Chat,
+                ModelInput::Tokens,
+                None,
+                Some(crate::worker_type::WorkerType::Aggregated),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let instances = drt
+            .discovery()
+            .list(dynamo_runtime::discovery::DiscoveryQuery::AllModels)
+            .await
+            .unwrap();
+        assert_eq!(instances.len(), 1);
+        let card: ModelDeploymentCard = instances[0].deserialize_model().unwrap();
+        assert_eq!(card.display_name, "local-qwen");
+        assert_eq!(card.source_path(), canonical.to_str().unwrap());
+        let files = card.iter_metadata_files();
+        assert!(!files.is_empty());
+        for (file, _) in files {
+            assert!(file.url().is_none(), "unexpected remote metadata: {file:?}");
+            assert!(file.path().unwrap().starts_with(&canonical));
+        }
+        drt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn default_names_keep_their_representation() {
+        let canonical = fs::canonicalize(model_dir()).unwrap();
+        let path_name = canonical.to_str().unwrap().to_string();
+        let relative = model_dir()
+            .strip_prefix(std::env::current_dir().unwrap())
+            .unwrap()
+            .to_path_buf();
+        let dir = tempfile::tempdir().unwrap();
+        let symlink = dir.path().join("model");
+        std::os::unix::fs::symlink(&canonical, &symlink).unwrap();
+        for (path, name) in [
+            (model_dir(), None),
+            (model_dir(), Some(path_name.clone())),
+            (relative.clone(), Some(relative.display().to_string())),
+            (symlink.clone(), Some(symlink.display().to_string())),
+        ] {
+            let mut builder = LocalModelBuilder::default();
+            builder.model_path(path).model_name(name.clone());
+            let model = builder.build().await.unwrap();
+            assert_eq!(model.display_name(), name.as_deref().unwrap_or(&path_name));
+            assert_eq!(model.card().source_path, None);
+            let mut original = LocalModelBuilder::default()
+                .model_path(model_dir())
+                .build()
+                .await
+                .unwrap()
+                .card()
+                .clone();
+            original.set_name(name.as_deref().unwrap_or(&path_name));
+            assert_eq!(model.card().mdcsum(), original.mdcsum());
+        }
+    }
 }
 
 #[cfg(test)]
