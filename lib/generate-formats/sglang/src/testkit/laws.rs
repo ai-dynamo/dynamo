@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use crate::response_merge::{Assembler, RuleSet};
-use dynamo_frontend_protocols::common::llm_backend::LLMEngineOutput;
+use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_llm::generate_format::{ClientRequest, Opened, SharedFormat};
 use proptest::collection::vec;
 use proptest::prelude::*;

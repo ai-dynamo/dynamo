@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
-use dynamo_frontend_protocols::common::StopConditions;
 use dynamo_frontend_protocols::types::TokenIdType;
+use dynamo_frontend_protocols::worker::StopConditions;
 use dynamo_llm::backend::Decoder;
 use dynamo_llm::tokenizers::DecodeStream;
 use dynamo_llm::tokenizers::FastTokenizer;

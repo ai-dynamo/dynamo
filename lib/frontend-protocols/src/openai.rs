@@ -6,13 +6,13 @@ use dynamo_parsers::tool_calling::ToolDefinition;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use super::{
-    ContentProvider,
-    common::{self, OutputOptionsProvider, SamplingOptionsProvider, StopConditionsProvider},
-};
 use crate::nvext::NvExt;
 use crate::openai::common_ext::CommonExtProvider;
 use crate::types::TokenIdType;
+use crate::{
+    ContentProvider,
+    worker::{self, OutputOptionsProvider, SamplingOptionsProvider, StopConditionsProvider},
+};
 
 pub mod audios;
 pub mod batches;
@@ -171,7 +171,7 @@ pub(crate) trait OpenAIOutputOptionsProvider {
 }
 
 impl<T: OpenAISamplingOptionsProvider + CommonExtProvider> SamplingOptionsProvider for T {
-    fn extract_sampling_options(&self) -> Result<common::SamplingOptions> {
+    fn extract_sampling_options(&self) -> Result<worker::SamplingOptions> {
         // let result = self.validate();
         // if let Err(e) = result {
         //     return Err(format!("Error validating sampling options: {}", e));
@@ -217,7 +217,7 @@ impl<T: OpenAISamplingOptionsProvider + CommonExtProvider> SamplingOptionsProvid
         let guided_grammar = self.get_guided_grammar();
         let guided_choice = self.get_guided_choice();
         let guided_whitespace_pattern = self.get_guided_whitespace_pattern();
-        let guided_decoding = common::GuidedDecodingOptions::from_optional(
+        let guided_decoding = worker::GuidedDecodingOptions::from_optional(
             guided_json,
             guided_regex,
             guided_choice,
@@ -226,7 +226,7 @@ impl<T: OpenAISamplingOptionsProvider + CommonExtProvider> SamplingOptionsProvid
             guided_whitespace_pattern,
             None,
         )?;
-        Ok(common::SamplingOptions {
+        Ok(worker::SamplingOptions {
             n,
             best_of,
             frequency_penalty,
@@ -247,7 +247,7 @@ impl<T: OpenAISamplingOptionsProvider + CommonExtProvider> SamplingOptionsProvid
 }
 
 impl<T: OpenAIStopConditionsProvider> StopConditionsProvider for T {
-    fn extract_stop_conditions(&self) -> Result<common::StopConditions> {
+    fn extract_stop_conditions(&self) -> Result<worker::StopConditions> {
         let max_tokens = self.get_max_tokens();
         let min_tokens = self.get_min_tokens();
         let stop = self.get_stop();
@@ -259,7 +259,7 @@ impl<T: OpenAIStopConditionsProvider> StopConditionsProvider for T {
         if let Some(stop) = &stop
             && stop.len() > MAX_STOP_SEQUENCES
         {
-            return Err(common::invalid_argument_error(format!(
+            return Err(worker::invalid_argument_error(format!(
                 "Maximum of {} stop sequences allowed, got {}",
                 MAX_STOP_SEQUENCES,
                 stop.len()
@@ -268,7 +268,7 @@ impl<T: OpenAIStopConditionsProvider> StopConditionsProvider for T {
         if let Some(stop_token_ids) = &stop_token_ids
             && stop_token_ids.len() > MAX_STOP_SEQUENCES
         {
-            return Err(common::invalid_argument_error(format!(
+            return Err(worker::invalid_argument_error(format!(
                 "Maximum of {} stop token IDs allowed, got {}",
                 MAX_STOP_SEQUENCES,
                 stop_token_ids.len()
@@ -278,7 +278,7 @@ impl<T: OpenAIStopConditionsProvider> StopConditionsProvider for T {
         // Use the trait method to get ignore_eos, which handles precedence
         let ignore_eos = self.get_ignore_eos();
 
-        Ok(common::StopConditions {
+        Ok(worker::StopConditions {
             max_tokens,
             min_tokens,
             stop,
@@ -292,14 +292,14 @@ impl<T: OpenAIStopConditionsProvider> StopConditionsProvider for T {
 }
 
 impl<T: OpenAIOutputOptionsProvider> OutputOptionsProvider for T {
-    fn extract_output_options(&self) -> Result<common::OutputOptions> {
+    fn extract_output_options(&self) -> Result<worker::OutputOptions> {
         let logprobs = self.get_logprobs();
         let prompt_logprobs = self.get_prompt_logprobs();
         let skip_special_tokens = self.get_skip_special_tokens();
         let formatted_prompt = self.get_formatted_prompt();
         let return_tokens_as_token_ids = self.get_return_tokens_as_token_ids();
 
-        Ok(common::OutputOptions {
+        Ok(worker::OutputOptions {
             retain_model_stop_token_text: None,
             logprobs,
             prompt_logprobs,
@@ -324,7 +324,7 @@ pub fn token_to_utf8_bytes(token: &str) -> Option<Vec<u8>> {
 /// Converts a list of internal backend `TopLogprob` entries into the OpenAI-compatible
 /// `TopLogprobs` format. Ensures the selected token is present in the list.
 pub fn convert_backend_top_logprobs(
-    top_lps: &[common::llm_backend::TopLogprob],
+    top_lps: &[worker::llm_backend::TopLogprob],
     selected_token: &str,
     selected_token_id: TokenIdType,
     selected_logprob: f32,
@@ -375,7 +375,7 @@ pub trait DeltaGeneratorExt<ResponseType: Send + 'static + std::fmt::Debug>:
 {
     fn choice_from_postprocessor(
         &mut self,
-        response: common::llm_backend::BackendOutput,
+        response: worker::llm_backend::BackendOutput,
     ) -> Result<ResponseType>;
 
     /// Gets the current prompt token count (Input Sequence Length).

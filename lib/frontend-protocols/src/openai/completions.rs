@@ -13,9 +13,9 @@ use crate::ValidateRequest;
 use super::{
     ContentProvider, OpenAIOutputOptionsProvider, OpenAISamplingOptionsProvider,
     OpenAIStopConditionsProvider,
-    common::{self, OutputOptionsProvider, SamplingOptionsProvider, StopConditionsProvider},
     common_ext::{CommonExt, CommonExtProvider},
     validate,
+    worker::{self, OutputOptionsProvider, SamplingOptionsProvider, StopConditionsProvider},
 };
 use crate::nvext::{
     NvExt, NvExtProvider, validate_completion_token_ids_single_choice,
@@ -467,7 +467,7 @@ impl ResponseFactory {
 }
 
 /// Implements TryFrom for converting an OpenAI's CompletionRequest to an Engine's CompletionRequest
-impl TryFrom<NvCreateCompletionRequest> for common::CompletionRequest {
+impl TryFrom<NvCreateCompletionRequest> for worker::CompletionRequest {
     type Error = anyhow::Error;
 
     fn try_from(request: NvCreateCompletionRequest) -> Result<Self, Self::Error> {
@@ -508,12 +508,12 @@ impl TryFrom<NvCreateCompletionRequest> for common::CompletionRequest {
             .extract_output_options()
             .context("Failed to extract output options")?;
 
-        let prompt = common::PromptType::Completion(common::CompletionContext {
+        let prompt = worker::PromptType::Completion(worker::CompletionContext {
             prompt: prompt_to_string(&request.inner.prompt),
             system_prompt: None,
         });
 
-        Ok(common::CompletionRequest {
+        Ok(worker::CompletionRequest {
             prompt,
             stop_conditions,
             sampling_options,
@@ -524,10 +524,10 @@ impl TryFrom<NvCreateCompletionRequest> for common::CompletionRequest {
     }
 }
 
-impl TryFrom<common::StreamingCompletionResponse> for dynamo_protocols::types::Choice {
+impl TryFrom<worker::StreamingCompletionResponse> for dynamo_protocols::types::Choice {
     type Error = anyhow::Error;
 
-    fn try_from(response: common::StreamingCompletionResponse) -> Result<Self, Self::Error> {
+    fn try_from(response: worker::StreamingCompletionResponse) -> Result<Self, Self::Error> {
         let text = response
             .delta
             .text
@@ -693,7 +693,7 @@ mod conversion_error_tests {
             let options = request.extract_output_options().unwrap();
             assert_eq!(options.no_stop_trim, no_stop_trim);
             assert_eq!(options.skip_special_tokens, Some(false));
-            let round_trip: common::OutputOptions =
+            let round_trip: worker::OutputOptions =
                 serde_json::from_value(serde_json::to_value(options).unwrap()).unwrap();
             assert_eq!(round_trip.no_stop_trim, no_stop_trim);
         }
@@ -720,7 +720,7 @@ mod conversion_error_tests {
         }))
         .expect("request should deserialize");
 
-        let error = common::CompletionRequest::try_from(request).unwrap_err();
+        let error = worker::CompletionRequest::try_from(request).unwrap_err();
         let dynamo_error = error
             .chain()
             .find_map(|source| source.downcast_ref::<dynamo_runtime::error::DynamoError>())
@@ -736,7 +736,7 @@ mod conversion_error_tests {
 mod tests {
     use super::*;
     use crate::ValidateRequest;
-    use crate::common::OutputOptionsProvider;
+    use crate::worker::OutputOptionsProvider;
     use base64::Engine;
     use serde_json::json;
 

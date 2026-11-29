@@ -14,8 +14,8 @@ use dynamo_runtime::{
 
 use super::{PrefillCompletion, PrefillError, PrefillRouter, handoff::PrefillTask};
 use dynamo_frontend_protocols::{
-    common::llm_backend::{FinishReason, LLMEngineOutput},
     request_state::tracker::RequestTracker,
+    worker::llm_backend::{FinishReason, LLMEngineOutput},
 };
 
 impl PrefillRouter {
@@ -152,7 +152,7 @@ impl PrefillRouter {
         }
 
         Ok(PrefillCompletion::Handoff {
-            result: dynamo_frontend_protocols::common::preprocessor::PrefillResult {
+            result: dynamo_frontend_protocols::worker::preprocessor::PrefillResult {
                 disaggregated_params,
                 prompt_tokens_details,
             },

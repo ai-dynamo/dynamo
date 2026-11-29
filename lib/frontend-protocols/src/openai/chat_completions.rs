@@ -355,7 +355,7 @@ pub struct NvCreateChatCompletionResponse {
     #[serde(flatten)]
     pub inner: dynamo_protocols::types::CreateChatCompletionResponse,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_logprobs: Option<Arc<crate::common::llm_backend::PromptLogprobs>>,
+    pub prompt_logprobs: Option<Arc<crate::worker::llm_backend::PromptLogprobs>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nvext: Option<serde_json::Value>,
 }
@@ -394,7 +394,7 @@ pub struct NvCreateChatCompletionStreamResponse {
         skip_serializing,
         deserialize_with = "deserialize_prompt_logprobs"
     )]
-    pub prompt_logprobs: Option<Arc<crate::common::llm_backend::PromptLogprobs>>,
+    pub prompt_logprobs: Option<Arc<crate::worker::llm_backend::PromptLogprobs>>,
     /// Internal frontend metrics payload. This must never be serialized to
     /// client-facing OpenAI-compatible streams.
     #[serde(default, skip_serializing)]
@@ -414,11 +414,11 @@ pub struct NvCreateChatCompletionStreamResponse {
 
 fn deserialize_prompt_logprobs<'de, D>(
     deserializer: D,
-) -> Result<Option<Arc<crate::common::llm_backend::PromptLogprobs>>, D::Error>
+) -> Result<Option<Arc<crate::worker::llm_backend::PromptLogprobs>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    use crate::common::llm_backend::PromptLogprobEntry;
+    use crate::worker::llm_backend::PromptLogprobEntry;
 
     #[derive(Deserialize)]
     #[serde(transparent)]
@@ -895,7 +895,7 @@ impl NvCreateChatCompletionRequest {
 mod tests {
     use super::*;
     use crate::ValidateRequest;
-    use crate::common::{
+    use crate::worker::{
         GuidedDecodingOptions, OutputOptionsProvider, SamplingOptionsProvider,
         StopConditionsProvider,
     };

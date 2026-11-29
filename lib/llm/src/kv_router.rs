@@ -410,9 +410,9 @@ fn start_approximate_lru_metrics(
 }
 
 pub(crate) fn to_worker_selection_session_context(
-    context: &dynamo_frontend_protocols::common::preprocessor::AgentContext,
+    context: &dynamo_frontend_protocols::worker::preprocessor::AgentContext,
 ) -> dynamo_router_protocol::session::SessionContext {
-    use dynamo_frontend_protocols::common::preprocessor::{AgentContext, InputTrigger};
+    use dynamo_frontend_protocols::worker::preprocessor::{AgentContext, InputTrigger};
     use dynamo_router_protocol::session::{SessionContext, WorkerSelectionInputTrigger};
 
     // Keep this exhaustive so a new wire-level field must be handled here.
@@ -2114,7 +2114,7 @@ mod tests {
 
     #[test]
     fn worker_selection_receives_complete_session_context() {
-        use dynamo_frontend_protocols::common::preprocessor::{AgentContext, InputTrigger};
+        use dynamo_frontend_protocols::worker::preprocessor::{AgentContext, InputTrigger};
         use dynamo_router_protocol::session::WorkerSelectionInputTrigger;
 
         let context = AgentContext {

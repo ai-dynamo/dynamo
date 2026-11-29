@@ -1124,8 +1124,8 @@ impl Model {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
-    use dynamo_frontend_protocols::{Annotated, common::llm_backend::LLMEngineOutput};
+    use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+    use dynamo_frontend_protocols::{Annotated, worker::llm_backend::LLMEngineOutput};
     use dynamo_model_card::local_model::runtime_config::{
         VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
     };

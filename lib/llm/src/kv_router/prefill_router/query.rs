@@ -164,7 +164,7 @@ mod tests {
         kv_router::{KvRouter, RouterLoadSource, RoutingHost, RoutingLoadContext},
         worker_type::WorkerType,
     };
-    use dynamo_frontend_protocols::common::{
+    use dynamo_frontend_protocols::worker::{
         FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest,
     };
 

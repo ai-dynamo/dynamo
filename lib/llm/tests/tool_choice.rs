@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_frontend_protocols::common;
-use dynamo_frontend_protocols::common::llm_backend::BackendOutput;
+use dynamo_frontend_protocols::worker;
+use dynamo_frontend_protocols::worker::llm_backend::BackendOutput;
 use dynamo_protocols::types::{
     ChatCompletionMessageContent, ChatCompletionNamedToolChoice, ChatCompletionRequestMessage,
     ChatCompletionRequestUserMessage, ChatCompletionRequestUserMessageContent,
@@ -140,7 +140,7 @@ fn build_backend_output(text: &str) -> BackendOutput {
         cum_log_probs: None,
         log_probs: None,
         top_logprobs: None,
-        finish_reason: Some(common::FinishReason::Stop),
+        finish_reason: Some(worker::FinishReason::Stop),
         stop_reason: None,
         index: Some(0),
         completion_usage: None,
@@ -311,7 +311,7 @@ async fn test_streaming_named_tool_buffers_until_finish() {
             log_probs: None,
             top_logprobs: None,
             finish_reason: if i == chunks.len() - 1 {
-                Some(common::FinishReason::Stop)
+                Some(worker::FinishReason::Stop)
             } else {
                 None
             },
@@ -383,7 +383,7 @@ async fn test_streaming_required_tool_parallel() {
             log_probs: None,
             top_logprobs: None,
             finish_reason: if i == chunks.len() - 1 {
-                Some(common::FinishReason::Stop)
+                Some(worker::FinishReason::Stop)
             } else {
                 None
             },

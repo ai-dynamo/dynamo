@@ -188,12 +188,12 @@ use super::{
 use crate::{discovery::SystemOneExecutionSelection, preprocessor::OpenAIPreprocessor};
 use dynamo_frontend_protocols::{
     Annotated,
-    common::{
+    request_state::tracker::RequestTracker,
+    systemone::build_native_score_request,
+    worker::{
         llm_backend::LLMEngineOutput,
         preprocessor::{PreprocessedRequest, RoutingHints},
     },
-    request_state::tracker::RequestTracker,
-    systemone::build_native_score_request,
 };
 use dynamo_model_card::model_card::ModelDeploymentCard;
 

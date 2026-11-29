@@ -45,9 +45,9 @@ pub(super) fn terminal(
             output = LLMEngineOutput {
                 finish_reason: Some(match outcome {
                     Outcome::Cancelled => {
-                        dynamo_frontend_protocols::common::FinishReason::Cancelled
+                        dynamo_frontend_protocols::worker::FinishReason::Cancelled
                     }
-                    _ => dynamo_frontend_protocols::common::FinishReason::Error(
+                    _ => dynamo_frontend_protocols::worker::FinishReason::Error(
                         "private worker detail".into(),
                     ),
                 }),

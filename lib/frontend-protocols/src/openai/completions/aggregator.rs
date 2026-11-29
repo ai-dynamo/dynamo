@@ -10,10 +10,10 @@ use super::{CompletionEcho, NvCreateCompletionResponse};
 use crate::{
     Annotated, DataStream,
     codec::{Message, SseCodecError},
-    common::FinishReason,
     convert_sse_stream,
     nvext::merge_response_nvext,
     openai::ParsingOptions,
+    worker::FinishReason,
 };
 
 /// Aggregates a stream of `CompletionResponse`s into a single `CompletionResponse`.

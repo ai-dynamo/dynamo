@@ -14,12 +14,12 @@ use futures::{Stream, stream::StreamExt};
 use crate::session_affinity::explicit_target;
 use dynamo_frontend_protocols::{
     TokenIdType,
-    common::{
+    nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
+    request_state::{migration::MigrationState, tracker::RequestPhase},
+    worker::{
         llm_backend::{BackendOutput, DecoderCheckpoint, LLMEngineOutput, PreprocessedRequest},
         preprocessor::MultimodalData,
     },
-    nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
-    request_state::{migration::MigrationState, tracker::RequestPhase},
 };
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::model_card::ModelDeploymentCard;
@@ -49,7 +49,7 @@ pub(crate) trait HasTokenIds {
     fn token_ids(&self) -> &[TokenIdType];
     fn worker_trace_link(
         &self,
-    ) -> Option<&dynamo_frontend_protocols::common::preprocessor::TraceLink>;
+    ) -> Option<&dynamo_frontend_protocols::worker::preprocessor::TraceLink>;
     fn decoder_checkpoint(&self) -> Option<&DecoderCheckpoint>;
     fn completion_usage_mut(&mut self) -> Option<&mut CompletionUsage>;
 }
@@ -60,7 +60,7 @@ impl HasTokenIds for BackendOutput {
     }
     fn worker_trace_link(
         &self,
-    ) -> Option<&dynamo_frontend_protocols::common::preprocessor::TraceLink> {
+    ) -> Option<&dynamo_frontend_protocols::worker::preprocessor::TraceLink> {
         self.worker_trace_link.as_deref()
     }
     fn decoder_checkpoint(&self) -> Option<&DecoderCheckpoint> {
@@ -77,7 +77,7 @@ impl HasTokenIds for LLMEngineOutput {
     }
     fn worker_trace_link(
         &self,
-    ) -> Option<&dynamo_frontend_protocols::common::preprocessor::TraceLink> {
+    ) -> Option<&dynamo_frontend_protocols::worker::preprocessor::TraceLink> {
         self.worker_trace_link.as_deref()
     }
     fn decoder_checkpoint(&self) -> Option<&DecoderCheckpoint> {
@@ -500,7 +500,7 @@ where
     metrics: Arc<Metrics>,
     /// Latest worker span pointer seen on the active stream; stamped as
     /// `migration_link` on the next retry. Populated by `track_response`.
-    last_worker_link: Option<dynamo_frontend_protocols::common::preprocessor::TraceLink>,
+    last_worker_link: Option<dynamo_frontend_protocols::worker::preprocessor::TraceLink>,
     /// Router-owned metadata for the active attempt. The router fills in its
     /// selected worker ID so a later migration can identify the failed worker.
     active_route_trace: Option<Arc<RouteTraceContext>>,
@@ -1118,11 +1118,11 @@ where
 mod tests {
     use super::*;
     use dynamo_frontend_protocols::{
-        common::{
+        request_state::tracker::RequestTracker,
+        worker::{
             GuidedDecodingOptions, OutputOptions, SamplingOptions, StopConditions,
             preprocessor::RoutingHints,
         },
-        request_state::tracker::RequestTracker,
     };
     use dynamo_metrics::request::Metrics;
     use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
@@ -4065,7 +4065,7 @@ mod tests {
     /// original.
     #[tokio::test]
     async fn test_retry_manager_propagates_migration_link_over_two_hops() {
-        use dynamo_frontend_protocols::common::preprocessor::TraceLink;
+        use dynamo_frontend_protocols::worker::preprocessor::TraceLink;
         use dynamo_runtime::pipeline::network::egress::route_span::get_route_trace_context;
         use std::sync::Mutex;
 

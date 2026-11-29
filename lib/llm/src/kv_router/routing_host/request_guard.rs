@@ -16,13 +16,13 @@ use crate::{
     routing_policy::AttemptLease,
 };
 use dynamo_admission::host::AbortCause;
-use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_frontend_protocols::{
-    common::llm_backend::LLMEngineOutput,
     request_state::{
         migration::MigrationState,
         tracker::{RequestPhase, RequestTracker},
     },
+    worker::llm_backend::LLMEngineOutput,
 };
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_kv_hashing::routing::{

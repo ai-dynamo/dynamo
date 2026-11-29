@@ -3880,8 +3880,8 @@ mod zero_top_logprobs {
 
     use dynamo_frontend_protocols::{
         Annotated,
-        common::{FinishReason, llm_backend::BackendOutput},
         openai::{DeltaGeneratorExt, chat_completions::NvCreateChatCompletionRequest},
+        worker::{FinishReason, llm_backend::BackendOutput},
     };
     use serde_json::{Value, json};
 

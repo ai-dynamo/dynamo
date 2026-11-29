@@ -9,9 +9,9 @@ use std::{
 use dynamo_protocols::types::{ChatCompletionStreamOptions, CompletionUsage};
 
 use crate::{
-    common::llm_backend::BackendOutput,
     nvext::{NvExt, NvExtResponseFieldSelection},
     request_state::tracker::RequestTracker,
+    worker::llm_backend::BackendOutput,
 };
 
 /// Configuration options for the [`DeltaGenerator`], controlling response behavior.

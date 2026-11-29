@@ -17,13 +17,13 @@ use crate::request_trace::{
     DEFAULT_TOOL_EVENTS_TOPIC, FinishReasonMetadata, RequestReplayMetrics, RequestTraceMetrics,
     RequestTraceWorkerInfo, ToolCallMetadata, tool_relay::ToolEventRelay,
 };
-use dynamo_frontend_protocols::common::FinishReason as BackendFinishReason;
-use dynamo_frontend_protocols::common::preprocessor::AgentContext;
-use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
 use dynamo_frontend_protocols::openai::{
     chat_completions::NvCreateChatCompletionStreamResponse, completions::NvCreateCompletionResponse,
 };
 use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
+use dynamo_frontend_protocols::worker::FinishReason as BackendFinishReason;
+use dynamo_frontend_protocols::worker::preprocessor::AgentContext;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_model_card::local_model::LocalModel;
 
 #[derive(Clone, Debug, Default)]
@@ -574,8 +574,8 @@ mod tests {
         completions::NvCreateCompletionResponse,
     };
     use dynamo_frontend_protocols::{
-        common,
         request_state::tracker::{RequestTracker, WORKER_TYPE_DECODE},
+        worker,
     };
     use dynamo_protocols::types::{
         ChatChoiceStream, ChatCompletionMessageToolCallChunk, ChatCompletionStreamResponseDelta,
@@ -589,7 +589,7 @@ mod tests {
         record_chat_finish_reason_metadata, record_completion_finish_reason_metadata,
         request_metrics, request_metrics_from_agent_state,
     };
-    use dynamo_frontend_protocols::common::preprocessor::AgentContext;
+    use dynamo_frontend_protocols::worker::preprocessor::AgentContext;
 
     #[test]
     fn request_end_records_client_tool_call_ids() {
@@ -778,7 +778,7 @@ mod tests {
         record_backend_finish_reason_metadata(
             Some(&finish_reason_metadata),
             Some(0),
-            Some(&common::FinishReason::Stop),
+            Some(&worker::FinishReason::Stop),
             Some(&StopReason::String("END".to_string())),
         );
 
@@ -919,7 +919,7 @@ mod tests {
         record_backend_finish_reason_metadata(
             Some(&finish_reason_metadata),
             Some(0),
-            Some(&common::FinishReason::Stop),
+            Some(&worker::FinishReason::Stop),
             Some(&StopReason::String("END".to_string())),
         );
 

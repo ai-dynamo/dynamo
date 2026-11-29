@@ -44,8 +44,8 @@ pub mod openai {
 
     pub mod generate {
         use super::*;
-        use crate::common::llm_backend::LLMEngineOutput;
-        use crate::common::preprocessor::PreprocessedRequest;
+        use crate::worker::llm_backend::LLMEngineOutput;
+        use crate::worker::preprocessor::PreprocessedRequest;
 
         /// A [`ServerStreamingEngine`] implementation for the token-in/token-out
         /// `Generate` API.

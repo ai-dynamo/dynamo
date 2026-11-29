@@ -20,7 +20,7 @@ use crate::{
         KvAdmissionPolicy,
     },
 };
-use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 
 fn policy(request: &PreprocessedRequest) -> RequestPolicy {
@@ -348,7 +348,7 @@ mod tests {
 
     #[test]
     fn kv_policy_rejects_runtime_requests_when_runtime_loading_is_disabled() {
-        use dynamo_frontend_protocols::common::preprocessor::RoutingHints;
+        use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
 
         temp_env::with_vars(
             [
@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn accounting_uses_typed_runtime_metadata_not_adapter_name() {
-        use dynamo_frontend_protocols::common::preprocessor::RoutingHints;
+        use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
         use dynamo_scheduler::host::AccountingAttribution;
 
         let mut request = PreprocessedRequest::builder()
@@ -464,7 +464,7 @@ mod tests {
 
     #[test]
     fn partial_runtime_metadata_is_rejected_and_never_replayed() {
-        use dynamo_frontend_protocols::common::preprocessor::RoutingHints;
+        use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
         use dynamo_scheduler::host::AccountingAttribution;
 
         let mut request = PreprocessedRequest::builder()
@@ -574,7 +574,7 @@ mod tests {
 
     #[test]
     fn selected_runtime_worker_remains_eligible_after_scale_up() {
-        use dynamo_frontend_protocols::common::preprocessor::RoutingHints;
+        use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
 
         let mut config = ModelRuntimeConfig::default();
         config.taints.insert("dynamo.runtime-lora/v2".into());

@@ -5,7 +5,6 @@ use std::{collections::HashSet, sync::Arc};
 
 use super::{NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse};
 use crate::{
-    common,
     nvext::{NvExtProvider, NvExtResponseInput},
     openai::{
         convert_backend_top_logprobs,
@@ -14,6 +13,7 @@ use crate::{
     },
     request_state::tracker::RequestTracker,
     types::TokenIdType,
+    worker,
 };
 
 impl NvCreateChatCompletionRequest {
@@ -53,7 +53,7 @@ pub struct DeltaGenerator {
     /// Whether the unary response should include prompt logprobs at its root.
     should_return_prompt_logprobs: bool,
     /// Prompt logprobs may arrive before the terminal backend delta.
-    prompt_logprobs: Option<common::llm_backend::PromptLogprobs>,
+    prompt_logprobs: Option<worker::llm_backend::PromptLogprobs>,
 }
 
 impl DeltaGenerator {
@@ -94,10 +94,10 @@ impl DeltaGenerator {
 
     pub fn create_logprobs(
         &self,
-        tokens: Vec<common::llm_backend::TokenType>,
+        tokens: Vec<worker::llm_backend::TokenType>,
         token_ids: &[TokenIdType],
-        logprobs: Option<common::llm_backend::LogProbs>,
-        top_logprobs: Option<common::llm_backend::TopLogprobs>,
+        logprobs: Option<worker::llm_backend::LogProbs>,
+        top_logprobs: Option<worker::llm_backend::TopLogprobs>,
     ) -> Option<dynamo_protocols::types::ChatChoiceLogprobs> {
         if !self.state.options().enable_logprobs || logprobs.is_none() {
             return None;
@@ -260,7 +260,7 @@ impl crate::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamResponse> for 
     /// * `delta` - The backend response containing generated text and metadata.
     fn choice_from_postprocessor(
         &mut self,
-        delta: crate::common::llm_backend::BackendOutput,
+        delta: crate::worker::llm_backend::BackendOutput,
     ) -> anyhow::Result<NvCreateChatCompletionStreamResponse> {
         if let Err(error) = self
             .state
@@ -285,18 +285,18 @@ impl crate::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamResponse> for 
 
         // Map backend finish reasons to OpenAI's finish reasons.
         let finish_reason = match delta.finish_reason.as_ref() {
-            Some(common::FinishReason::EoS) => Some(dynamo_protocols::types::FinishReason::Stop),
-            Some(common::FinishReason::Stop) => Some(dynamo_protocols::types::FinishReason::Stop),
-            Some(common::FinishReason::Length) => {
+            Some(worker::FinishReason::EoS) => Some(dynamo_protocols::types::FinishReason::Stop),
+            Some(worker::FinishReason::Stop) => Some(dynamo_protocols::types::FinishReason::Stop),
+            Some(worker::FinishReason::Length) => {
                 Some(dynamo_protocols::types::FinishReason::Length)
             }
-            Some(common::FinishReason::Cancelled) => {
+            Some(worker::FinishReason::Cancelled) => {
                 Some(dynamo_protocols::types::FinishReason::Stop)
             }
-            Some(common::FinishReason::ContentFilter) => {
+            Some(worker::FinishReason::ContentFilter) => {
                 Some(dynamo_protocols::types::FinishReason::ContentFilter)
             }
-            Some(common::FinishReason::Error(err_msg)) => {
+            Some(worker::FinishReason::Error(err_msg)) => {
                 return Err(anyhow::anyhow!(err_msg.clone()));
             }
             None => None,
@@ -306,7 +306,7 @@ impl crate::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamResponse> for 
         // Create the streaming response.
         let index = delta.index.unwrap_or(0);
         let mut stream_response = self.create_choice(index, delta.text, finish_reason, logprobs);
-        if self.tool_call_eos_enabled && delta.finish_reason == Some(common::FinishReason::EoS) {
+        if self.tool_call_eos_enabled && delta.finish_reason == Some(worker::FinishReason::EoS) {
             stream_response.model_eos.push(index);
         }
 
@@ -325,7 +325,7 @@ impl crate::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamResponse> for 
         if self.prompt_logprobs.is_none()
             && (include_root_prompt_logprobs || include_nvext_prompt_logprobs)
         {
-            self.prompt_logprobs = common::llm_backend::prompt_logprobs_from_engine_data(
+            self.prompt_logprobs = worker::llm_backend::prompt_logprobs_from_engine_data(
                 delta.engine_data.as_deref(),
             )?;
         }
@@ -415,8 +415,8 @@ mod tests {
     use super::*;
     use crate::openai::DeltaGeneratorExt;
     use crate::{
-        common::{self, llm_backend::BackendOutput},
         request_state::tracker::WORKER_TYPE_PREFILL,
+        worker::{self, llm_backend::BackendOutput},
     };
     use dynamo_protocols::types::{
         ChatCompletionRequestMessage, ChatCompletionRequestUserMessage,
@@ -454,11 +454,11 @@ mod tests {
     #[test]
     fn model_eos_requires_an_installed_turn_grammar() {
         for (enabled, reason) in [
-            (false, common::FinishReason::EoS),
-            (true, common::FinishReason::EoS),
-            (true, common::FinishReason::Stop),
-            (true, common::FinishReason::Length),
-            (true, common::FinishReason::Cancelled),
+            (false, worker::FinishReason::EoS),
+            (true, worker::FinishReason::EoS),
+            (true, worker::FinishReason::Stop),
+            (true, worker::FinishReason::Length),
+            (true, worker::FinishReason::Cancelled),
         ] {
             let mut generator = create_test_request().response_generator("eos".into());
             generator.enable_tool_call_eos(enabled);
@@ -467,7 +467,7 @@ mod tests {
             let response = generator.choice_from_postprocessor(output).unwrap();
             assert_eq!(
                 response.model_eos.contains(&0),
-                enabled && reason == common::FinishReason::EoS
+                enabled && reason == worker::FinishReason::EoS
             );
         }
     }
@@ -522,7 +522,7 @@ mod tests {
             cum_log_probs: None,
             log_probs: None,
             top_logprobs: None,
-            finish_reason: Some(common::FinishReason::Stop),
+            finish_reason: Some(worker::FinishReason::Stop),
             stop_reason: None,
             index: Some(0),
             completion_usage: None,
@@ -678,7 +678,7 @@ mod tests {
             request.inner.top_logprobs = Some(0);
             request.return_tokens_as_token_ids = Some(return_as_ids);
             let generator = request.response_generator("req-logprobs-mixed-top".to_string());
-            let candidate = common::llm_backend::TopLogprob {
+            let candidate = worker::llm_backend::TopLogprob {
                 rank: 1,
                 token_id: 1,
                 token: Some("hello".to_string()),
@@ -714,7 +714,7 @@ mod tests {
     }
 
     fn assert_chat_logprobs_missing_alternatives_keep_fallback(requested_top: Option<u8>) {
-        let candidate = common::llm_backend::TopLogprob {
+        let candidate = worker::llm_backend::TopLogprob {
             rank: 1,
             token_id: 1,
             token: Some("hello".to_string()),
@@ -782,7 +782,7 @@ mod tests {
         request.inner.logprobs = Some(true);
         request.inner.top_logprobs = Some(1);
         let generator = request.response_generator("req-logprobs-top-control".to_string());
-        let candidates = vec![common::llm_backend::TopLogprob {
+        let candidates = vec![worker::llm_backend::TopLogprob {
             rank: 1,
             token_id: 2,
             token: Some("hi".to_string()),
@@ -838,15 +838,15 @@ mod tests {
         }
     }
 
-    fn make_backend_output_with_engine_data() -> crate::common::llm_backend::BackendOutput {
-        crate::common::llm_backend::BackendOutput {
+    fn make_backend_output_with_engine_data() -> crate::worker::llm_backend::BackendOutput {
+        crate::worker::llm_backend::BackendOutput {
             token_ids: vec![42],
             tokens: vec![Some("hello".to_string())],
             text: Some("hello".to_string()),
             cum_log_probs: None,
             log_probs: None,
             top_logprobs: None,
-            finish_reason: Some(crate::common::FinishReason::Stop),
+            finish_reason: Some(crate::worker::FinishReason::Stop),
             stop_reason: None,
             index: Some(0),
             completion_usage: None,
@@ -908,7 +908,7 @@ mod tests {
         );
 
         let mut cancelled = final_backend_output();
-        cancelled.finish_reason = Some(common::FinishReason::Cancelled);
+        cancelled.finish_reason = Some(worker::FinishReason::Cancelled);
         cancelled.engine_data = None;
         let response = request
             .response_generator("artifact-cancelled".into())
@@ -1128,7 +1128,7 @@ mod tests {
             create_test_request_with_extra_fields(vec!["detailed_finish_reason".to_string()]);
         let mut generator = request.response_generator("req-cancelled-nvext".to_string());
         let mut output = final_backend_output();
-        output.finish_reason = Some(common::FinishReason::Cancelled);
+        output.finish_reason = Some(worker::FinishReason::Cancelled);
 
         let response = generator
             .choice_from_postprocessor(output)
@@ -1288,14 +1288,14 @@ mod tests {
         let request = create_test_request_with_extra_fields(vec!["engine_data".to_string()]);
         let mut generator = request.response_generator("req-engine-4".to_string());
 
-        let backend_output = crate::common::llm_backend::BackendOutput {
+        let backend_output = crate::worker::llm_backend::BackendOutput {
             token_ids: vec![42],
             tokens: vec![Some("hello".to_string())],
             text: Some("hello".to_string()),
             cum_log_probs: None,
             log_probs: None,
             top_logprobs: None,
-            finish_reason: Some(crate::common::FinishReason::Stop),
+            finish_reason: Some(crate::worker::FinishReason::Stop),
             stop_reason: None,
             index: Some(0),
             completion_usage: None,

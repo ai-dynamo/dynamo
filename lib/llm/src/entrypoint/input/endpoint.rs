@@ -10,13 +10,13 @@ use crate::{
     first_token::{FirstTokenNotifier, FirstTokenSource},
     worker_type::WorkerType,
 };
-use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
 use dynamo_frontend_protocols::types::{
     Annotated,
     openai::chat_completions::{
         NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
     },
 };
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_model_card::model_type::{ModelInput, ModelType};
 
 use dynamo_runtime::engine::AsyncEngineStream;
@@ -38,7 +38,7 @@ struct FirstTokenExecutionContext {
 impl
     AsyncEngine<
         SingleIn<PreprocessedRequest>,
-        ManyOut<Annotated<dynamo_frontend_protocols::common::llm_backend::LLMEngineOutput>>,
+        ManyOut<Annotated<dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput>>,
         Error,
     > for FirstTokenExecutionContext
 {
@@ -46,7 +46,7 @@ impl
         &self,
         input: SingleIn<PreprocessedRequest>,
     ) -> Result<
-        ManyOut<Annotated<dynamo_frontend_protocols::common::llm_backend::LLMEngineOutput>>,
+        ManyOut<Annotated<dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput>>,
         Error,
     > {
         let request_id = input.id().to_string();
@@ -218,7 +218,7 @@ mod tests {
 
     use super::*;
     use crate::kv_router::sequence::ActiveSequenceEventPublisher;
-    use dynamo_frontend_protocols::common::llm_backend::LLMEngineOutput;
+    use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 
     struct SyntheticExecutionContext;
 

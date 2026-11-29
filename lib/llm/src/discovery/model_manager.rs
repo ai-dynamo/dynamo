@@ -2527,9 +2527,9 @@ impl ModelManager {
         let has_direct_kv_events = endpoint
             .drt()
             .direct_dispatch::<
-                dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest,
+                dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest,
                 dynamo_frontend_protocols::Annotated<
-                    dynamo_frontend_protocols::common::llm_backend::LLMEngineOutput,
+                    dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
                 >,
             >()
             .is_some()
@@ -3060,7 +3060,7 @@ mod tests {
     use crate::discovery::{KvEventSource, KvSourceStatus};
     use dynamo_frontend_protocols::{
         Annotated,
-        common::{llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest},
+        worker::{llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest},
     };
     use dynamo_model_card::local_model::runtime_config::{
         DISAGG_PREFILL_CANCEL_ANYTIME_V1, ModelRuntimeConfig,

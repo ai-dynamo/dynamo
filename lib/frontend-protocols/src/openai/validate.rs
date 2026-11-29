@@ -152,7 +152,7 @@ fn validate_no_unsupported_fields_with_ignore(
         let token_ids: Vec<crate::types::TokenIdType> = serde_json::from_value(value.clone())
             .map_err(|_| anyhow::anyhow!("`stop_token_ids` must be an array of token IDs"))?;
         if token_ids.len() > MAX_STOP_SEQUENCES {
-            return Err(crate::common::invalid_argument_error(format!(
+            return Err(crate::worker::invalid_argument_error(format!(
                 "Maximum of {} stop token IDs allowed, got {}",
                 MAX_STOP_SEQUENCES,
                 token_ids.len()
@@ -450,7 +450,7 @@ pub fn validate_stop(stop: &Option<dynamo_protocols::types::Stop>) -> Result<(),
                     return Ok(());
                 }
                 if sequences.len() > MAX_STOP_SEQUENCES {
-                    return Err(crate::common::invalid_argument_error(format!(
+                    return Err(crate::worker::invalid_argument_error(format!(
                         "Maximum of {} stop sequences allowed, got {}",
                         MAX_STOP_SEQUENCES,
                         sequences.len()
@@ -467,7 +467,7 @@ pub fn validate_stop(stop: &Option<dynamo_protocols::types::Stop>) -> Result<(),
                     anyhow::bail!("Stop token IDs array cannot be empty");
                 }
                 if token_ids.len() > MAX_STOP_SEQUENCES {
-                    return Err(crate::common::invalid_argument_error(format!(
+                    return Err(crate::worker::invalid_argument_error(format!(
                         "Maximum of {} stop token IDs allowed, got {}",
                         MAX_STOP_SEQUENCES,
                         token_ids.len()
@@ -968,7 +968,7 @@ pub fn validate_chat_template_args(
 
 /// Rejects a request with conflicting guided-decoding options.
 ///
-/// The conflict rule itself lives in [`crate::common::GuidedDecodingOptions::validate`],
+/// The conflict rule itself lives in [`crate::worker::GuidedDecodingOptions::validate`],
 /// reached here through `from_optional`, so this function adds no second copy of it. What it adds is
 /// the call at the request-validation boundary: every other field is checked here, where
 /// a failure becomes a 400 naming the problem, while guided decoding was checked only

@@ -5,7 +5,7 @@
 //! field ([`NvExtResponse`]), and the HTTP header policy that fills and overrides them.
 //!
 //! This is client API. The parts of it a worker also receives are defined in
-//! [`crate::common`], next to the messages that carry them.
+//! [`crate::worker`], next to the messages that carry them.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -20,13 +20,13 @@ use crate::TokenIdType;
 use crate::agents::{
     AgentContextHeaderValues, agent_context_header_values, session_affinity_header_value,
 };
-use crate::common::FinishReason;
-use crate::common::llm_backend::PromptLogprobs;
-use crate::common::metadata_upload::ArtifactMode;
-pub use crate::common::metadata_upload::MetadataUpload;
-use crate::common::preprocessor::{AgentContext, RouterParams};
-use crate::common::timing::{TimingInfo, WorkerIdInfo};
 use crate::request_state::tracker::RequestTracker;
+use crate::worker::FinishReason;
+use crate::worker::llm_backend::PromptLogprobs;
+use crate::worker::metadata_upload::ArtifactMode;
+pub use crate::worker::metadata_upload::MetadataUpload;
+use crate::worker::preprocessor::{AgentContext, RouterParams};
+use crate::worker::timing::{TimingInfo, WorkerIdInfo};
 
 /// Request-level taint constraints carried by `nvext.routing_constraints`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -861,7 +861,7 @@ pub(crate) fn validate_metadata_upload_single_choice(
             .and_then(|ext| ext.metadata_upload.as_ref())
             .is_some_and(MetadataUpload::is_artifact)
     {
-        return Err(crate::common::invalid_argument_error(
+        return Err(crate::worker::invalid_argument_error(
             "generation_artifact metadata_upload requires a single prompt and n = best_of = 1",
         ));
     }
@@ -877,7 +877,7 @@ pub(crate) fn validate_metadata_upload_stop_strings(
             .and_then(|ext| ext.metadata_upload.as_ref())
             .is_some_and(MetadataUpload::is_artifact)
     {
-        return Err(crate::common::invalid_argument_error(
+        return Err(crate::worker::invalid_argument_error(
             "generation_artifact metadata_upload does not support stop strings",
         ));
     }
@@ -2110,7 +2110,7 @@ mod tests {
         let mut entry = std::collections::HashMap::new();
         entry.insert(
             42u32,
-            crate::common::llm_backend::PromptLogprobEntry {
+            crate::worker::llm_backend::PromptLogprobEntry {
                 logprob: -1.234,
                 rank: Some(1),
                 decoded_token: None,

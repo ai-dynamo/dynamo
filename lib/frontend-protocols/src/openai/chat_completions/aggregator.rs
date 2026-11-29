@@ -169,7 +169,7 @@ pub struct DeltaAggregator {
     /// Aggregated nvext field from stream responses
     nvext: Option<serde_json::Value>,
     /// Prompt logprobs captured from the terminal chunk.
-    prompt_logprobs: Option<Arc<crate::common::llm_backend::PromptLogprobs>>,
+    prompt_logprobs: Option<Arc<crate::worker::llm_backend::PromptLogprobs>>,
 }
 
 /// Represents the accumulated state of a single chat choice during streaming aggregation.

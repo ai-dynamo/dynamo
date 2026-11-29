@@ -2103,8 +2103,8 @@ mod tests {
     };
 
     use super::*;
-    use crate::common::StopConditionsProvider;
     use crate::types::openai::chat_completions::NvCreateChatCompletionResponse;
+    use crate::worker::StopConditionsProvider;
 
     fn make_response_with_input(text: &str) -> NvCreateResponse {
         NvCreateResponse {

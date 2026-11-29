@@ -3,12 +3,12 @@
 
 use async_trait::async_trait;
 use dynamo_frontend_protocols::annotations::ANNOTATION_PAYLOAD_USAGE;
-use dynamo_frontend_protocols::common::llm_backend::{BackendOutput, FinishReason};
 use dynamo_frontend_protocols::openai::ParsingOptions;
 use dynamo_frontend_protocols::openai::chat_completions::{
     DeltaGenerator, NvCreateChatCompletionRequest, aggregator::ChatCompletionAggregator,
 };
 use dynamo_frontend_protocols::openai::completions::NvCreateCompletionRequest;
+use dynamo_frontend_protocols::worker::llm_backend::{BackendOutput, FinishReason};
 use dynamo_llm::preprocessor::OpenAIPreprocessor;
 use dynamo_protocols::types::{
     ChatCompletionRequestMessage, ChatCompletionRequestUserMessage,

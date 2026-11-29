@@ -20,10 +20,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use dynamo_frontend_protocols::TokenIdType;
-use dynamo_frontend_protocols::common::llm_backend::{LLMEngineOutput, PromptLogprobs};
-use dynamo_frontend_protocols::common::{OutputOptions, SamplingOptions, StopConditions};
 use dynamo_frontend_protocols::openai::validate;
 use dynamo_frontend_protocols::openai::{convert_backend_top_logprobs, token_to_utf8_bytes};
+use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PromptLogprobs};
+use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
 use dynamo_llm::preprocessor::media::max_data_url_bytes;
 
 /// Token-in/token-out generation request.
@@ -473,14 +473,14 @@ impl GenerateChoiceAcc {
     fn apply(&mut self, output: &LLMEngineOutput, options: GenerateResponseOptions) -> Result<()> {
         if let Some(finish_reason) = output.finish_reason.as_ref() {
             match finish_reason {
-                dynamo_frontend_protocols::common::FinishReason::Error(message) => {
+                dynamo_frontend_protocols::worker::FinishReason::Error(message) => {
                     return Err(DynamoError::builder()
                         .error_type(DynamoErrorType::Backend(BackendError::Unknown))
                         .message(message)
                         .build()
                         .into());
                 }
-                dynamo_frontend_protocols::common::FinishReason::Cancelled => {
+                dynamo_frontend_protocols::worker::FinishReason::Cancelled => {
                     return Err(DynamoError::builder()
                         .error_type(DynamoErrorType::Cancelled)
                         .message("backend cancelled generation")

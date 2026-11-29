@@ -62,8 +62,8 @@ use dynamo_model_card::router_config::LoadThresholdConfig as RsLoadThresholdConf
 use llm_rs::kv_router::RoutingHost;
 type RsRoutingHost = RoutingHost;
 type RsManagedKvRouter = llm_rs::kv_router::ManagedKvRouter;
-use dynamo_frontend_protocols::common::{OutputOptions, SamplingOptions, StopConditions};
 use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
+use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
 use llm_rs::kv_router::publisher::{KvEventSourceConfig, create_stored_blocks};
 use llm_rs::session_affinity::{
     MAX_SESSION_AFFINITY_TTL_SECS, SessionAffinityMode as RsSessionAffinityMode,
@@ -2338,7 +2338,7 @@ pub(crate) struct KvRouter {
 /// Attach worker_id info from the tracker to `routing_data` so it survives the
 /// Rust->Python->Rust router path to the frontend (data survives, annotations don't).
 fn inject_worker_id_from_tracker(
-    data: &mut dynamo_frontend_protocols::common::llm_backend::LLMEngineOutput,
+    data: &mut dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
     tracker: &RequestTracker,
 ) {
     let Some(worker_info) = tracker.get_worker_info() else {
@@ -2353,7 +2353,7 @@ fn inject_worker_id_from_tracker(
 /// Attach the request's timing to `routing_data` so it survives the
 /// Rust->Python->Rust router path to the frontend (data survives, annotations don't).
 fn inject_timing_from_tracker(
-    data: &mut dynamo_frontend_protocols::common::llm_backend::LLMEngineOutput,
+    data: &mut dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
     tracker: &RequestTracker,
 ) {
     data.routing_data
@@ -2367,7 +2367,7 @@ impl KvRouter {
     fn process_request_to_stream<'p>(
         py: Python<'p>,
         inner: Arc<RsRoutingHost>,
-        request: SingleIn<dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest>,
+        request: SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
         tracker: Option<Arc<RequestTracker>>,
         response_buffer_size: usize,
         dispatch_span: tracing::Span,
@@ -2426,7 +2426,7 @@ impl KvRouter {
     fn dispatch_request_to_stream<'p>(
         py: Python<'p>,
         inner: Arc<RsRoutingHost>,
-        request: SingleIn<dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest>,
+        request: SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
         tracker: Option<Arc<RequestTracker>>,
         response_buffer_mode: ResponseBufferMode,
         dispatch_span: tracing::Span,
@@ -2590,7 +2590,7 @@ impl KvRouter {
             .transpose()?;
 
         let multi_modal_data: Option<
-            dynamo_frontend_protocols::common::preprocessor::MultimodalDataMap,
+            dynamo_frontend_protocols::worker::preprocessor::MultimodalDataMap,
         > = if let Some(obj) = multi_modal_data {
             Some(depythonize(obj.bind(py)).map_err(to_pyerr)?)
         } else {
@@ -2598,12 +2598,12 @@ impl KvRouter {
         };
 
         let mm_routing_info: Option<
-            dynamo_frontend_protocols::common::preprocessor::MmRoutingInfo,
+            dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo,
         > = if let Some(obj) = mm_routing_info {
             Some(depythonize(obj.bind(py)).map_err(to_pyerr)?)
         } else {
             block_mm_infos.map(|infos| {
-                dynamo_frontend_protocols::common::preprocessor::MmRoutingInfo {
+                dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo {
                     routing_token_ids: token_ids.clone(),
                     block_mm_infos: infos,
                     expanded_prompt_len: token_ids.len(),
@@ -2616,7 +2616,7 @@ impl KvRouter {
 
         // Build the PreprocessedRequest
         let mut request_builder =
-            dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest::builder();
+            dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest::builder();
         request_builder
             .model(model)
             .token_ids(token_ids)
@@ -2631,7 +2631,7 @@ impl KvRouter {
 
         // Set routing hints if worker_id or dp_rank is provided
         if worker_id.is_some() || dp_rank.is_some() || routing_constraints.is_some() {
-            let routing = dynamo_frontend_protocols::common::preprocessor::RoutingHints {
+            let routing = dynamo_frontend_protocols::worker::preprocessor::RoutingHints {
                 backend_instance_id: worker_id,
                 dp_rank,
                 routing_constraints: routing_constraints.map(Into::into),
@@ -2665,7 +2665,7 @@ impl KvRouter {
     ) -> PyResult<Bound<'p, PyAny>> {
         let response_buffer_size = validate_response_buffer_size(response_buffer_size)?;
         // Depythonize the request directly into PreprocessedRequest
-        let mut request: dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest =
+        let mut request: dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest =
             depythonize(request.bind(py)).map_err(to_pyerr)?;
 
         // The tracker captures worker routing info, and carries on from the age an upstream

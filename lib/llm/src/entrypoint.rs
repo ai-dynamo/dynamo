@@ -24,11 +24,11 @@ use dynamo_model_card::{local_model::LocalModel, model_card::ModelDeploymentCard
 /// Callback type for chat engine factory (async)
 pub type PrefillRoutedEngine = dynamo_runtime::pipeline::ServiceEngine<
     dynamo_runtime::pipeline::SingleIn<
-        dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest,
+        dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest,
     >,
     dynamo_runtime::pipeline::ManyOut<
         dynamo_frontend_protocols::types::Annotated<
-            dynamo_frontend_protocols::common::llm_backend::LLMEngineOutput,
+            dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
         >,
     >,
 >;

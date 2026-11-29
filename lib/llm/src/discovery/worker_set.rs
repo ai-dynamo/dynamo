@@ -171,10 +171,10 @@ struct LoraGenerateEngine {
 #[async_trait]
 impl
     AsyncEngine<
-        SingleIn<dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest>,
+        SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
         ManyOut<
             dynamo_frontend_protocols::types::Annotated<
-                dynamo_frontend_protocols::common::llm_backend::LLMEngineOutput,
+                dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
             >,
         >,
         Error,
@@ -182,11 +182,11 @@ impl
 {
     async fn generate(
         &self,
-        mut request: SingleIn<dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest>,
+        mut request: SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
     ) -> Result<
         ManyOut<
             dynamo_frontend_protocols::types::Annotated<
-                dynamo_frontend_protocols::common::llm_backend::LLMEngineOutput,
+                dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
             >,
         >,
         Error,
@@ -703,8 +703,6 @@ impl Drop for WorkerSet {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use dynamo_frontend_protocols::common::llm_backend::LLMEngineOutput;
-    use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
     use dynamo_frontend_protocols::types::Annotated;
     use dynamo_frontend_protocols::types::generic::tensor::{
         NvCreateTensorRequest, NvCreateTensorResponse,
@@ -739,6 +737,8 @@ mod tests {
     use dynamo_frontend_protocols::types::openai::videos::{
         NvCreateVideoRequest, NvVideosResponse,
     };
+    use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
+    use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
     use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_runtime::engine::AsyncEngine;
     use dynamo_runtime::pipeline::{Error, ManyOut, SingleIn};

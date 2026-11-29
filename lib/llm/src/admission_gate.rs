@@ -168,8 +168,8 @@ use futures::Stream;
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
-use dynamo_frontend_protocols::common::llm_backend::LLMEngineOutput;
-use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
+use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_model_card::model_card::ModelDeploymentCard;
 
 mod metrics;
@@ -5953,7 +5953,7 @@ mod tests {
     #[test]
     fn engine_outputs_classify_their_tokens_and_completion_independently() {
         use dynamo_frontend_protocols::TokenIdType;
-        use dynamo_frontend_protocols::common::FinishReason;
+        use dynamo_frontend_protocols::worker::FinishReason;
         use dynamo_protocols::types::CompletionUsage;
 
         let output =

@@ -20,9 +20,9 @@ use crate::{
     kv_router::{FindBestMatchAdmission, FindBestMatchOutcome, routing_host::RoutingHost},
     session_affinity::AffinityTarget,
 };
-use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_frontend_protocols::{
-    TokenIdType, common::preprocessor::RoutingHints, request_state::tracker::RequestPhase,
+    TokenIdType, request_state::tracker::RequestPhase, worker::preprocessor::RoutingHints,
 };
 
 #[cfg(test)]
@@ -525,7 +525,7 @@ mod tests {
         filter::LoraFilter, routing::table::LoraRoutingTable, state_tracker::LoraStateTracker,
     };
     use dynamo_frontend_protocols::{
-        common::preprocessor::RoutingHints, request_state::tracker::RequestPhase,
+        request_state::tracker::RequestPhase, worker::preprocessor::RoutingHints,
     };
     use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 

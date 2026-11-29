@@ -540,7 +540,7 @@ impl UnifiedRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::StopConditionsProvider;
+    use crate::worker::StopConditionsProvider;
 
     #[test]
     fn test_chat_completions_roundtrip() {

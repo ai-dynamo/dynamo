@@ -39,8 +39,8 @@ areas:
   - lib/frontend-protocols/src/lib.rs
   - lib/frontend-protocols/src/
   - lib/frontend-protocols/src/anthropic/
-  - lib/frontend-protocols/src/common.rs
-  - lib/frontend-protocols/src/common/
+  - lib/frontend-protocols/src/worker.rs
+  - lib/frontend-protocols/src/worker/
   - lib/frontend-protocols/src/openai.rs
   - lib/frontend-protocols/src/openai/
   - lib/model-card/src/parser_family.rs
@@ -609,6 +609,14 @@ shared:
   owners:
   - ops
   - docs
+- glob: lib/frontend-protocols/src/worker.rs
+  owners:
+  - frontend
+  - runtime
+- glob: lib/frontend-protocols/src/worker/
+  owners:
+  - frontend
+  - runtime
 - glob: lib/frontend-protocols/src/agents.rs
   owners:
   - frontend

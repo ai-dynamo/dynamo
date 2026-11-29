@@ -67,11 +67,11 @@ use crate::discovery::RuntimeConfigWatch;
 use crate::preprocessor::media::MediaFetcherPolicy;
 use crate::preprocessor::media::{MediaLoader, max_data_url_bytes};
 use crate::tokenizers::Encoding;
-use dynamo_frontend_protocols::common::preprocessor::{
+use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
+use dynamo_frontend_protocols::worker::preprocessor::{
     MultimodalData, MultimodalDataMap, MultimodalItemRef, MultimodalUuidMap,
     PreprocessedRequestBuilder, RoutingHints,
 };
-use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
 use dynamo_model_card::local_model::runtime_config::{
     ModelRuntimeConfig, SGLANG_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
@@ -99,7 +99,6 @@ use dynamo_runtime::protocols::annotated::{Annotated, AnnotationsProvider};
 use crate::tokenizers::traits::Tokenizer;
 use dynamo_frontend_protocols::{
     TokenIdType,
-    common::{OutputOptionsProvider, SamplingOptionsProvider, StopConditionsProvider},
     nvext::{
         AgentHints, NvExtProvider, merge_response_nvext, request_cache_salt,
         routing_constraints_to_kv,
@@ -113,6 +112,7 @@ use dynamo_frontend_protocols::{
         completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
         embeddings::{NvCreateEmbeddingRequest, NvCreateEmbeddingResponse},
     },
+    worker::{OutputOptionsProvider, SamplingOptionsProvider, StopConditionsProvider},
 };
 
 use crate::preprocessor::prompt::{
@@ -122,10 +122,10 @@ use dynamo_frontend_protocols::openai::common_ext::CommonExtProvider;
 use dynamo_renderer::{OAIChatLikeRequest, PromptFormatter, PromptInput, TextInput, TokenInput};
 
 use dynamo_frontend_protocols::annotations::{ANNOTATION_PAYLOAD_USAGE, LLMMetricAnnotation};
-use dynamo_frontend_protocols::common::llm_backend::{
+use dynamo_frontend_protocols::worker::llm_backend::{
     BackendOutput, EmbeddingsEngineOutput, PreprocessedRequest,
 };
-use dynamo_frontend_protocols::common::preprocessor::PreprocessedEmbeddingRequest;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
 
 /// Takes the encoder's token buffer rather than copying it. The tokenizer cache and fastokens
 /// return `Encoding::Sp` with an exactly sized buffer, so a copy only adds a prompt-sized
@@ -588,8 +588,8 @@ mod into_token_ids_tests {
 mod embedding_base64_transport_tests {
     use super::{OpenAIPreprocessor, decode_base64_to_floats};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use dynamo_frontend_protocols::common::llm_backend::EmbeddingsEngineOutput;
     use dynamo_frontend_protocols::openai::embeddings::NvCreateEmbeddingRequest;
+    use dynamo_frontend_protocols::worker::llm_backend::EmbeddingsEngineOutput;
     use dynamo_runtime::protocols::annotated::Annotated;
     use futures::StreamExt;
     use futures::stream;
@@ -1819,7 +1819,7 @@ fn attach_agent_context_from_context(
     context: &PipelineContext<()>,
 ) {
     if let Ok(agent_context) = context
-        .get::<dynamo_frontend_protocols::common::preprocessor::AgentContext>(
+        .get::<dynamo_frontend_protocols::worker::preprocessor::AgentContext>(
             dynamo_frontend_protocols::nvext::AGENT_CONTEXT_CONTEXT_KEY,
         )
     {
@@ -2027,7 +2027,7 @@ impl<R: AnnotationsProvider> AnnotationsProvider for NormalizedArgsRequest<'_, R
 impl<R: SamplingOptionsProvider> SamplingOptionsProvider for NormalizedArgsRequest<'_, R> {
     fn extract_sampling_options(
         &self,
-    ) -> anyhow::Result<dynamo_frontend_protocols::common::SamplingOptions> {
+    ) -> anyhow::Result<dynamo_frontend_protocols::worker::SamplingOptions> {
         self.inner.extract_sampling_options()
     }
 }
@@ -2035,7 +2035,7 @@ impl<R: SamplingOptionsProvider> SamplingOptionsProvider for NormalizedArgsReque
 impl<R: StopConditionsProvider> StopConditionsProvider for NormalizedArgsRequest<'_, R> {
     fn extract_stop_conditions(
         &self,
-    ) -> anyhow::Result<dynamo_frontend_protocols::common::StopConditions> {
+    ) -> anyhow::Result<dynamo_frontend_protocols::worker::StopConditions> {
         self.inner.extract_stop_conditions()
     }
 }
@@ -2043,7 +2043,7 @@ impl<R: StopConditionsProvider> StopConditionsProvider for NormalizedArgsRequest
 impl<R: OutputOptionsProvider> OutputOptionsProvider for NormalizedArgsRequest<'_, R> {
     fn extract_output_options(
         &self,
-    ) -> anyhow::Result<dynamo_frontend_protocols::common::OutputOptions> {
+    ) -> anyhow::Result<dynamo_frontend_protocols::worker::OutputOptions> {
         self.inner.extract_output_options()
     }
 }
@@ -4584,7 +4584,7 @@ impl OpenAIPreprocessor {
                                 // The text holds a fixed modality key and two
                                 // numbers, so the 400 body can carry it.
                                 return Err(
-                                    dynamo_frontend_protocols::common::invalid_argument_error(
+                                    dynamo_frontend_protocols::worker::invalid_argument_error(
                                         message,
                                     ),
                                 );
@@ -5081,8 +5081,8 @@ impl OpenAIPreprocessor {
         entries: &[MmRoutingEntry],
         token_ids: &[dynamo_frontend_protocols::TokenIdType],
         image_text_prompt_len: Option<usize>,
-    ) -> Option<dynamo_frontend_protocols::common::preprocessor::MmRoutingInfo> {
-        use dynamo_frontend_protocols::common::preprocessor::MmRoutingInfo;
+    ) -> Option<dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo> {
+        use dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo;
 
         if entries.is_empty() {
             return None;
@@ -7138,7 +7138,7 @@ impl OpenAIPreprocessor {
             chunk_tokens: usize,
             nvext: Option<serde_json::Value>,
             prompt_logprobs:
-                Option<Arc<dynamo_frontend_protocols::common::llm_backend::PromptLogprobs>>,
+                Option<Arc<dynamo_frontend_protocols::worker::llm_backend::PromptLogprobs>>,
             logprobs: std::collections::BTreeMap<u32, dynamo_protocols::types::ChatChoiceLogprobs>,
             response_template: Option<dynamo_protocols::types::CreateChatCompletionStreamResponse>,
         }
@@ -10202,7 +10202,7 @@ mod strip_tests {
 #[cfg(test)]
 mod extra_args_media_copy_tests {
     use super::*;
-    use dynamo_frontend_protocols::common::preprocessor::MultimodalData;
+    use dynamo_frontend_protocols::worker::preprocessor::MultimodalData;
     use dynamo_model_card::model_card::ModelDeploymentCard;
 
     pub(super) fn test_preprocessor() -> OpenAIPreprocessor {
@@ -10472,10 +10472,10 @@ mod extra_args_media_copy_tests {
 mod tests {
     use super::*;
     use dynamo_frontend_protocols::annotations::ANNOTATION_LLM_METRICS;
-    use dynamo_frontend_protocols::common::preprocessor::MultimodalData;
-    use dynamo_frontend_protocols::common::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_frontend_protocols::worker::preprocessor::MultimodalData;
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
     use dynamo_frontend_protocols::{
-        common::preprocessor::AgentContext, nvext::AGENT_CONTEXT_CONTEXT_KEY,
+        nvext::AGENT_CONTEXT_CONTEXT_KEY, worker::preprocessor::AgentContext,
     };
     use dynamo_protocols::types::{
         ChatChoiceStream, ChatCompletionStreamResponseDelta, CreateChatCompletionStreamResponse,
@@ -13608,7 +13608,7 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_jail_preserves_prompt_logprobs_metadata() {
-        let expected: dynamo_frontend_protocols::common::llm_backend::PromptLogprobs =
+        let expected: dynamo_frontend_protocols::worker::llm_backend::PromptLogprobs =
             serde_json::from_value(serde_json::json!([
                 null,
                 {"17": {"logprob": -0.25, "rank": 1, "decoded_token": " hello"}}
@@ -16966,7 +16966,7 @@ mod tests {
     }
 
     fn preprocessed_budget_request(max_tokens: Option<u32>) -> PreprocessedRequest {
-        let stop_conditions = dynamo_frontend_protocols::common::StopConditions {
+        let stop_conditions = dynamo_frontend_protocols::worker::StopConditions {
             max_tokens,
             ..Default::default()
         };
@@ -16975,8 +16975,8 @@ mod tests {
             .model("test-model".to_string())
             .token_ids(vec![1, 2, 3])
             .stop_conditions(stop_conditions)
-            .sampling_options(dynamo_frontend_protocols::common::SamplingOptions::default())
-            .output_options(dynamo_frontend_protocols::common::OutputOptions::default())
+            .sampling_options(dynamo_frontend_protocols::worker::SamplingOptions::default())
+            .output_options(dynamo_frontend_protocols::worker::OutputOptions::default())
             .build()
             .unwrap()
     }
@@ -17372,7 +17372,7 @@ mod tests {
                 cum_log_probs: None,
                 log_probs: None,
                 top_logprobs: None,
-                finish_reason: Some(dynamo_frontend_protocols::common::FinishReason::Stop),
+                finish_reason: Some(dynamo_frontend_protocols::worker::FinishReason::Stop),
                 stop_reason: None,
                 index: Some(0),
                 completion_usage: None,

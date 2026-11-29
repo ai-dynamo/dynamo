@@ -189,7 +189,7 @@ pub struct BackendOutput {
     /// can record an OTel `Link` on its `engine.generate` span. Engines
     /// should NOT read or write this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker_trace_link: Option<Box<crate::common::preprocessor::TraceLink>>,
+    pub worker_trace_link: Option<Box<crate::worker::preprocessor::TraceLink>>,
 
     /// Opaque engine data passed through from the backend worker to the response.
     /// Dynamo does not inspect this field; it is serialized as-is into `nvext.engine_data`.
@@ -198,9 +198,9 @@ pub struct BackendOutput {
 
     /// Router-computed data handed back to the frontend (e.g. per-request timing from
     /// a standalone router) so it joins this request's trace/metrics. Dynamo-internal,
-    /// consumed by the frontend and not surfaced to clients. See [`RoutingData`](crate::common::timing::RoutingData).
+    /// consumed by the frontend and not surfaced to clients. See [`RoutingData`](crate::worker::timing::RoutingData).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routing_data: Option<Box<crate::common::timing::RoutingData>>,
+    pub routing_data: Option<Box<crate::worker::timing::RoutingData>>,
 
     /// Frontend-only decoder checkpoint for a possible migration retry. Its serialized
     /// representation remains the historical optional `jailed_text` string; pending token
@@ -285,7 +285,7 @@ pub struct LLMEngineOutput {
     /// prefill terminal chunk; consumed by the decode adapter. Engines
     /// should NOT read or write this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker_trace_link: Option<Box<crate::common::preprocessor::TraceLink>>,
+    pub worker_trace_link: Option<Box<crate::worker::preprocessor::TraceLink>>,
 
     /// Additional arguments for extensibility
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,9 +301,9 @@ pub struct LLMEngineOutput {
     pub engine_data: Option<Box<serde_json::Value>>,
 
     /// Router-computed data handed back to the frontend (e.g. standalone-router timing).
-    /// Dynamo-internal; consumed by the frontend. See [`RoutingData`](crate::common::timing::RoutingData).
+    /// Dynamo-internal; consumed by the frontend. See [`RoutingData`](crate::worker::timing::RoutingData).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routing_data: Option<Box<crate::common::timing::RoutingData>>,
+    pub routing_data: Option<Box<crate::worker::timing::RoutingData>>,
 
     /// Frontend-only decoder checkpoint for a possible migration retry. Engines never set
     /// it; `Backend` populates it after worker deserialization. The legacy optional-string

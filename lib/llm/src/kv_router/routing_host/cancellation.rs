@@ -12,8 +12,8 @@ use dynamo_runtime::{
     pipeline::{AsyncEngineContext, Error},
 };
 
-use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
 use dynamo_frontend_protocols::request_state::tracker::RequestPhase;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 
 /// How long a disconnected decode request may keep router state alive while it
 /// finishes reaching its worker. On expiry we abandon the operation and release

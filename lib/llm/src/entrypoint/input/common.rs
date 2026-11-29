@@ -19,9 +19,6 @@ use crate::{
     preprocessor::{OpenAIPreprocessor, prompt::prompt_formatter_from_mdc},
     session_affinity::{SessionAffinityMode, create_affinity_coordinator},
 };
-use dynamo_frontend_protocols::common::llm_backend::{
-    BackendOutput, LLMEngineOutput, PreprocessedRequest,
-};
 use dynamo_frontend_protocols::types::{
     Annotated,
     openai::{
@@ -31,6 +28,9 @@ use dynamo_frontend_protocols::types::{
         },
         completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
     },
+};
+use dynamo_frontend_protocols::worker::llm_backend::{
+    BackendOutput, LLMEngineOutput, PreprocessedRequest,
 };
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::{model_card::ModelDeploymentCard, request_template::RequestTemplate};

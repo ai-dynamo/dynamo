@@ -32,13 +32,13 @@ use crate::{
 };
 use dynamo_frontend_protocols::{
     Annotated,
-    common::{FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest},
     request_state::tracker::RequestTracker,
     response_merge::PREFILL_OUTPUT_ANNOTATION,
     systemone::{
         VllmScoreCollector, build_native_score_request, causal_scoring_request,
         parse_candidate_scores,
     },
+    worker::{FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest},
 };
 use dynamo_http_server::disconnect::create_connection_monitor;
 use dynamo_metrics::request::{CancellationLabels, Endpoint, Metrics, SystemOnePhase};

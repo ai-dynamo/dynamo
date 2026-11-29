@@ -23,7 +23,7 @@ use dynamo_runtime::{
 };
 
 use crate::discovery::{WorkerSetTarget, WorkerSetTargetId};
-use dynamo_frontend_protocols::common::{
+use dynamo_frontend_protocols::worker::{
     llm_backend::{LLMEngineOutput, PreprocessedRequest},
     preprocessor::{MultimodalData, TraceLink},
 };
@@ -458,8 +458,8 @@ mod tests {
     };
 
     use crate::discovery::CommittedWorkerSetTarget;
-    use dynamo_frontend_protocols::common::preprocessor::MultimodalData;
-    use dynamo_frontend_protocols::common::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_frontend_protocols::worker::preprocessor::MultimodalData;
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
     use dynamo_model_card::model_card::ModelDeploymentCard;
 
     use super::*;

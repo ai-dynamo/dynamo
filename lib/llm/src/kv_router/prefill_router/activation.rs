@@ -663,7 +663,7 @@ mod tests {
     use super::*;
     use crate::discovery::CommittedWorkerSetTarget;
     use crate::kv_router::prefill_router::PrefillRouterLifecycle;
-    use dynamo_frontend_protocols::common::llm_backend::{LLMEngineOutput, PreprocessedRequest};
+    use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
     use dynamo_kv_router::config::KvRouterConfig;
     use dynamo_model_card::router_config::RouterConfig;
     use dynamo_runtime::protocols::annotated::Annotated;

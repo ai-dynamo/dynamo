@@ -11,7 +11,6 @@ use crate::preprocessor::structural_tag::{
     SelectedStructuralTagBuilder, requires_native_tool_call_format,
 };
 use crate::preprocessor::{OpenAIPreprocessor, PromptReasoningPrefill};
-use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
 use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
 use dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::is_beam_parser;
 #[cfg(test)]
@@ -21,6 +20,7 @@ use dynamo_frontend_protocols::openai::tools::{
     ToolChoiceGuidance, get_tool_choice_guidance_from_tools, validate_openai_tool_choice,
 };
 use dynamo_frontend_protocols::openai::{GuidedToolConstraint, validate};
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 
 use dynamo_parsers::tool_calling::{ToolChoice, ToolDefinition};
 use dynamo_protocols::types::{
@@ -979,7 +979,7 @@ mod tests {
     use std::{path::PathBuf, sync::Arc};
 
     use super::*;
-    use dynamo_frontend_protocols::common::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
     use dynamo_model_card::local_model::runtime_config::{
         LLGUIDANCE_LARK_GRAMMAR_RUNTIME_KEY, StructuralTagMode,
     };
@@ -2920,8 +2920,8 @@ mod tests {
     /// `guided_json` as preprocessing sets it from the request's reply schema.
     fn guided_json(
         schema: &Value,
-    ) -> Option<dynamo_frontend_protocols::common::GuidedDecodingOptions> {
-        dynamo_frontend_protocols::common::GuidedDecodingOptions::from_optional(
+    ) -> Option<dynamo_frontend_protocols::worker::GuidedDecodingOptions> {
+        dynamo_frontend_protocols::worker::GuidedDecodingOptions::from_optional(
             Some(schema.clone()),
             None,
             None,

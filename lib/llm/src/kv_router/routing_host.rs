@@ -40,14 +40,14 @@ use crate::{
         explicit_target, from_table, invalid_argument, subagent_group_affinity_id,
     },
 };
-use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_frontend_protocols::{
-    common::{FinishReason, llm_backend::LLMEngineOutput, timing::RoutingData},
     nvext::SessionAffinityId,
     request_state::{
         migration::owned_abort_error,
         tracker::{RequestPhase, WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL},
     },
+    worker::{FinishReason, llm_backend::LLMEngineOutput, timing::RoutingData},
 };
 
 mod builder;

@@ -40,7 +40,8 @@ use dynamo_runtime::{
 use crate::tokenizers::{DecodeStream, Tokenizer};
 use dynamo_frontend_protocols::{
     TokenIdType,
-    common::{
+    request_state::tracker::RequestTracker,
+    worker::{
         StopConditions,
         llm_backend::{
             BackendOutput, DecoderCheckpoint, EmbeddingsEngineOutput, FinishReason,
@@ -48,7 +49,6 @@ use dynamo_frontend_protocols::{
         },
         preprocessor::PreprocessedEmbeddingRequest,
     },
-    request_state::tracker::RequestTracker,
 };
 use dynamo_protocols::types::StopReason;
 
@@ -1441,11 +1441,11 @@ impl Decoder {
 mod tests {
     use super::*;
     use crate::tokenizers::traits;
-    use dynamo_frontend_protocols::common::llm_backend::TopLogprob;
-    use dynamo_frontend_protocols::common::{OutputOptions, SamplingOptions};
     use dynamo_frontend_protocols::openai::{
         DeltaGeneratorExt, chat_completions::DeltaGenerator, delta_common::DeltaGeneratorOptions,
     };
+    use dynamo_frontend_protocols::worker::llm_backend::TopLogprob;
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions};
     use dynamo_runtime::pipeline::{AsyncEngine, Error, ResponseStream};
     use futures::StreamExt;
     use std::sync::Arc;
@@ -2072,10 +2072,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_no_stop_trim_raw_completion_output() {
-        use dynamo_frontend_protocols::common::{
+        use dynamo_frontend_protocols::openai::completions::NvCreateCompletionRequest;
+        use dynamo_frontend_protocols::worker::{
             OutputOptionsProvider, SamplingOptionsProvider, StopConditionsProvider,
         };
-        use dynamo_frontend_protocols::openai::completions::NvCreateCompletionRequest;
 
         for no_stop_trim in [Some(false), Some(true)] {
             for user_stop in [false, true] {

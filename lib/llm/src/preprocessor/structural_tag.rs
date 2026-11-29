@@ -9,11 +9,11 @@ mod v2;
 use std::borrow::Cow;
 
 use crate::preprocessor::OpenAIPreprocessor;
-use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
 use dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::is_beam_parser;
 use dynamo_frontend_protocols::openai::tools::{
     ToolChoiceValidation, validate_tool_choice_against_names,
 };
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_model_card::local_model::runtime_config::{
     ModelRuntimeConfig, StructuralTagConfig, StructuralTagReasoningBoundary, StructuralTagScope,
     TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
@@ -959,7 +959,7 @@ pub(super) fn validate_runtime_config(
 mod tests {
     use std::{path::PathBuf, sync::Arc};
 
-    use dynamo_frontend_protocols::common::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
     use dynamo_model_card::{
         local_model::runtime_config::StructuralTagConfig, model_card::ModelDeploymentCard,
     };

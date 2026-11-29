@@ -808,7 +808,7 @@ mod tests {
         );
         // The wire form must keep the registration alive until the worker has read the region.
         let wire =
-            dynamo_frontend_protocols::common::decoded_media::DecodedMediaDescriptor::try_from(
+            dynamo_frontend_protocols::worker::decoded_media::DecodedMediaDescriptor::try_from(
                 descriptor.clone(),
             )
             .unwrap();

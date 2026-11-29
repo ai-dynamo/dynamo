@@ -354,7 +354,7 @@ fn image_routing_hints_require_capability_and_exact_frontend_metadata() {
     add_images(&mut req, ["https://example.com/first.png"]);
     req.extra_args = Some(json!({"mm_hashes": ["0123456789abcdef"]}));
     req.mm_routing_info = Some(
-        dynamo_frontend_protocols::common::preprocessor::MmRoutingInfo {
+        dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo {
             routing_token_ids: vec![11, 22, 33],
             expanded_prompt_len: 3,
             ..Default::default()
@@ -422,7 +422,7 @@ fn image_routing_uses_only_the_image_hashes_from_grouped_metadata() {
         "mm_hashes_by_modality": {"image": ["0123456789abcdef"], "video": ["fedcba9876543210"]}
     }));
     req.mm_routing_info = Some(
-        dynamo_frontend_protocols::common::preprocessor::MmRoutingInfo {
+        dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo {
             routing_token_ids: vec![11],
             expanded_prompt_len: 1,
             ..Default::default()
@@ -475,7 +475,7 @@ fn mixed_media_image_hints_follow_modality_indices_and_preserve_video_uuids() {
         "mm_hashes_by_modality": {"image": ["1111111111111111", "2222222222222222"]}
     }));
     req.mm_routing_info = Some(
-        dynamo_frontend_protocols::common::preprocessor::MmRoutingInfo {
+        dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo {
             routing_token_ids: vec![11, 22, 33],
             expanded_prompt_len: 3,
             ..Default::default()
@@ -551,7 +551,7 @@ fn malformed_image_routing_hashes_are_rejected_before_dispatch() {
         add_images(&mut req, ["https://example.com/first.png"]);
         req.extra_args = Some(json!({"mm_hashes": hashes}));
         req.mm_routing_info = Some(
-            dynamo_frontend_protocols::common::preprocessor::MmRoutingInfo {
+            dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo {
                 routing_token_ids: vec![11],
                 expanded_prompt_len: 1,
                 ..Default::default()

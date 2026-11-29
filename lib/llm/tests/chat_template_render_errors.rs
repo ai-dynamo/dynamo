@@ -18,11 +18,11 @@ use std::sync::Arc;
 
 use anyhow::Error;
 use dynamo_frontend_protocols::Annotated;
-use dynamo_frontend_protocols::common::llm_backend::BackendOutput;
-use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
 use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
+use dynamo_frontend_protocols::worker::llm_backend::BackendOutput;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_llm::http::service::service_v2::HttpService;
 use dynamo_llm::preprocessor::OpenAIPreprocessor;
 use dynamo_model_card::model_card::ModelDeploymentCard;
@@ -76,7 +76,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>
             cum_log_probs: None,
             log_probs: None,
             top_logprobs: None,
-            finish_reason: Some(dynamo_frontend_protocols::common::FinishReason::Stop),
+            finish_reason: Some(dynamo_frontend_protocols::worker::FinishReason::Stop),
             stop_reason: None,
             index: Some(0),
             completion_usage: None,

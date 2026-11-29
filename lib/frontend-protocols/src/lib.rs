@@ -14,7 +14,6 @@ pub mod agents;
 pub mod annotations;
 pub mod anthropic;
 pub mod codec;
-pub mod common;
 pub mod nvext;
 pub mod openai;
 pub mod request_state;
@@ -23,6 +22,7 @@ pub mod systemone;
 pub mod tensor;
 pub mod types;
 pub mod unified;
+pub mod worker;
 
 #[cfg(test)]
 #[path = "../../runtime/src/test_utils.rs"]

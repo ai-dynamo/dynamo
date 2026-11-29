@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use super::{CompletionEcho, NvCreateCompletionRequest, NvCreateCompletionResponse};
 use crate::{
-    common::{self, llm_backend::PromptLogprobs},
     nvext::{NvExtProvider, NvExtResponseInput},
     openai::{
         convert_backend_top_logprobs,
@@ -14,6 +13,7 @@ use crate::{
     },
     request_state::tracker::RequestTracker,
     types::TokenIdType,
+    worker::{self, llm_backend::PromptLogprobs},
 };
 use dynamo_tokenizers::traits::Tokenizer;
 
@@ -207,10 +207,10 @@ impl DeltaGenerator {
 
     pub fn create_logprobs(
         &self,
-        tokens: Vec<common::llm_backend::TokenType>,
+        tokens: Vec<worker::llm_backend::TokenType>,
         token_ids: Vec<TokenIdType>,
-        logprobs: Option<common::llm_backend::LogProbs>,
-        top_logprobs: Option<common::llm_backend::TopLogprobs>,
+        logprobs: Option<worker::llm_backend::LogProbs>,
+        top_logprobs: Option<worker::llm_backend::TopLogprobs>,
     ) -> Option<dynamo_protocols::types::Logprobs> {
         if !self.state.options().enable_logprobs || logprobs.is_none() {
             return None;
@@ -355,7 +355,7 @@ impl DeltaGenerator {
 impl crate::openai::DeltaGeneratorExt<NvCreateCompletionResponse> for DeltaGenerator {
     fn choice_from_postprocessor(
         &mut self,
-        delta: common::llm_backend::BackendOutput,
+        delta: worker::llm_backend::BackendOutput,
     ) -> anyhow::Result<NvCreateCompletionResponse> {
         if let Err(error) = self
             .state
@@ -388,7 +388,7 @@ impl crate::openai::DeltaGeneratorExt<NvCreateCompletionResponse> for DeltaGener
         // Backend errors are response errors, not successful OpenAI stop reasons.
         // Keep completions aligned with the chat-completions delta generator.
         let finish_reason = match delta.finish_reason.as_ref() {
-            Some(common::FinishReason::Error(err_msg)) => {
+            Some(worker::FinishReason::Error(err_msg)) => {
                 self.state.tracker_ref().record_finish();
                 return Err(anyhow::anyhow!(err_msg.clone()));
             }
@@ -420,7 +420,7 @@ impl crate::openai::DeltaGeneratorExt<NvCreateCompletionResponse> for DeltaGener
         };
         let prompt_logprobs =
             if self.state.options().response_fields.prompt_logprobs || wants_echo_logprobs {
-                common::llm_backend::prompt_logprobs_from_engine_data(delta.engine_data.as_deref())?
+                worker::llm_backend::prompt_logprobs_from_engine_data(delta.engine_data.as_deref())?
             } else {
                 None
             };
@@ -559,8 +559,8 @@ mod tests {
     use super::*;
     use crate::openai::DeltaGeneratorExt;
     use crate::{
-        common::{self, llm_backend::BackendOutput},
         request_state::tracker::WORKER_TYPE_PREFILL,
+        worker::{self, llm_backend::BackendOutput},
     };
     use dynamo_protocols::types::{CreateCompletionRequestArgs, Prompt};
 
@@ -596,7 +596,7 @@ mod tests {
             cum_log_probs: None,
             log_probs: None,
             top_logprobs: None,
-            finish_reason: Some(common::FinishReason::Stop),
+            finish_reason: Some(worker::FinishReason::Stop),
             stop_reason: None,
             index: Some(0),
             completion_usage: None,
@@ -654,7 +654,7 @@ mod tests {
         );
 
         let mut cancelled = final_backend_output();
-        cancelled.finish_reason = Some(common::FinishReason::Cancelled);
+        cancelled.finish_reason = Some(worker::FinishReason::Cancelled);
         cancelled.engine_data = None;
         let response = request
             .response_generator("artifact-cancelled".into())
@@ -695,7 +695,7 @@ mod tests {
             cum_log_probs: None,
             log_probs: None,
             top_logprobs: None,
-            finish_reason: Some(common::FinishReason::Stop),
+            finish_reason: Some(worker::FinishReason::Stop),
             stop_reason: None,
             index: Some(0),
             completion_usage: None,
@@ -754,7 +754,7 @@ mod tests {
         let request = create_test_request();
         let mut generator = request.response_generator("req-backend-error".to_string());
         let mut output = final_backend_output();
-        output.finish_reason = Some(common::FinishReason::Error(
+        output.finish_reason = Some(worker::FinishReason::Error(
             "invalid prompt embeddings".to_string(),
         ));
         assert!(generator.tracker().total_time_ms().is_none());
@@ -809,7 +809,7 @@ mod tests {
             create_test_request_with_extra_fields(vec!["detailed_finish_reason".to_string()]);
         let mut generator = request.response_generator("req-cancelled-nvext".to_string());
         let mut output = final_backend_output();
-        output.finish_reason = Some(common::FinishReason::Cancelled);
+        output.finish_reason = Some(worker::FinishReason::Cancelled);
 
         let response = generator
             .choice_from_postprocessor(output)
@@ -856,7 +856,7 @@ mod tests {
                 vec![Some("hello".to_string())],
                 vec![123],
                 Some(vec![-0.5]),
-                Some(vec![vec![common::llm_backend::TopLogprob {
+                Some(vec![vec![worker::llm_backend::TopLogprob {
                     rank: 1,
                     token_id: 999,
                     token: Some("other".to_string()),
@@ -886,14 +886,14 @@ mod tests {
                 vec![123],
                 Some(vec![-0.5]),
                 Some(vec![vec![
-                    common::llm_backend::TopLogprob {
+                    worker::llm_backend::TopLogprob {
                         rank: 1,
                         token_id: 123,
                         token: Some("é".to_string()),
                         logprob: -0.5,
                         bytes: None,
                     },
-                    common::llm_backend::TopLogprob {
+                    worker::llm_backend::TopLogprob {
                         rank: 2,
                         token_id: 999,
                         token: Some("é".to_string()),
@@ -925,14 +925,14 @@ mod tests {
             output.text = Some(text.to_string());
             output.log_probs = Some(vec![-0.5]);
             // The selected token is outside the backend's top-k.
-            output.top_logprobs = Some(vec![vec![common::llm_backend::TopLogprob {
+            output.top_logprobs = Some(vec![vec![worker::llm_backend::TopLogprob {
                 rank: 1,
                 token_id: 999,
                 token: Some("other".to_string()),
                 logprob: -0.25,
                 bytes: None,
             }]]);
-            output.finish_reason = (i == 1).then_some(common::FinishReason::Stop);
+            output.finish_reason = (i == 1).then_some(worker::FinishReason::Stop);
             let chunk = generator.choice_from_postprocessor(output).expect("chunk");
             let wire = serde_json::to_value(&chunk).expect("serialized chunk");
             assert_eq!(
@@ -1111,7 +1111,7 @@ mod tests {
             cum_log_probs: None,
             log_probs: None,
             top_logprobs: None,
-            finish_reason: Some(common::FinishReason::Stop),
+            finish_reason: Some(worker::FinishReason::Stop),
             stop_reason: None,
             index: Some(0),
             completion_usage: None,

@@ -8,7 +8,7 @@ use axum::{
 };
 use dynamo_frontend_protocols::{
     Annotated,
-    common::llm_backend::{LLMEngineOutput, PreprocessedRequest},
+    worker::llm_backend::{LLMEngineOutput, PreprocessedRequest},
 };
 use dynamo_llm::generate_format::{ClientRequest, SharedFormat};
 use dynamo_llm::http::service::{format_generate, service_v2};
@@ -196,7 +196,7 @@ async fn native_responses_record_cached_token_metrics() {
 
 #[tokio::test]
 async fn vllm_format_preserves_binding_terminal_status_and_wire_shape() {
-    use dynamo_frontend_protocols::common::FinishReason;
+    use dynamo_frontend_protocols::worker::FinishReason;
     for (finish, missing_logprobs, status) in [
         (FinishReason::Length, false, StatusCode::OK),
         (FinishReason::Cancelled, false, CANCELLED),
@@ -438,7 +438,7 @@ async fn format_request_id_is_correlation_only() {
             assert_eq!(envelope_id, Some("client-id"));
             let output = LLMEngineOutput {
                 token_ids: vec![7],
-                finish_reason: Some(dynamo_frontend_protocols::common::FinishReason::Length),
+                finish_reason: Some(dynamo_frontend_protocols::worker::FinishReason::Length),
                 engine_data: Some(Box::new(serde_json::json!({"sglang_response": {
                     "output_ids": [7], "meta_info": {"id": "engine-private"}
                 }}))),
@@ -495,7 +495,7 @@ impl AsyncEngine<Input, Output, Error> for ConcurrentEchoEngine {
         let token_ids = request.content().token_ids.to_vec();
         let output = LLMEngineOutput {
             token_ids: token_ids.clone(),
-            finish_reason: Some(dynamo_frontend_protocols::common::FinishReason::Stop),
+            finish_reason: Some(dynamo_frontend_protocols::worker::FinishReason::Stop),
             engine_data: Some(Box::new(
                 serde_json::json!({"sglang_response": {"output_ids": token_ids}}),
             )),

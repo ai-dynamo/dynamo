@@ -44,10 +44,10 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 
 use crate::response_merge::{Assembler, RuleSet};
-use dynamo_frontend_protocols::common::llm_backend::{LLMEngineOutput, PreprocessedRequest};
-use dynamo_frontend_protocols::common::preprocessor::RoutingHints;
-use dynamo_frontend_protocols::common::{OutputOptions, SamplingOptions, StopConditions};
 use dynamo_frontend_protocols::response_merge::prefill_annotations;
+use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
+use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
+use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
 use dynamo_llm::generate_format::{
     Bound, ClientError, ClientRequest, GenerateExchange, GenerateFormat, Opened,
 };

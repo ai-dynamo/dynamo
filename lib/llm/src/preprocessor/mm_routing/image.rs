@@ -654,7 +654,7 @@ mod tests {
         ModelDeploymentCard, NvCreateChatCompletionRequest, OpenAIPreprocessor,
         RoutingImagePromptLayout,
     };
-    use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
+    use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 
     struct TestImageRoutingBackend {
         failing_width: Option<u32>,

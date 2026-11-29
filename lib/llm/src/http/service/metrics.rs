@@ -1647,13 +1647,13 @@ mod tests {
         use crate::preprocessor::OpenAIPreprocessor;
         use crate::request_trace::payload_stream::scan_aggregate_with_future;
         use dynamo_frontend_protocols::annotations::ANNOTATION_PAYLOAD_USAGE;
-        use dynamo_frontend_protocols::common::llm_backend::{BackendOutput, FinishReason};
         use dynamo_frontend_protocols::openai::ParsingOptions;
         use dynamo_frontend_protocols::openai::chat_completions::aggregator::ChatCompletionAggregator;
         use dynamo_frontend_protocols::openai::chat_completions::{
             NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
         };
         use dynamo_frontend_protocols::types::Annotated;
+        use dynamo_frontend_protocols::worker::llm_backend::{BackendOutput, FinishReason};
         use dynamo_runtime::engine::AsyncEngineContext;
         use futures::{Stream, StreamExt};
 

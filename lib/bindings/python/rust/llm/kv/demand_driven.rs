@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use dynamo_frontend_protocols::common::llm_backend::LLMEngineOutput;
+use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use futures::Stream;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -194,7 +194,7 @@ impl DemandDrivenResponseStream {
 pub(super) fn process_request_to_stream<'p>(
     py: Python<'p>,
     inner: Arc<RsRoutingHost>,
-    request: SingleIn<dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest>,
+    request: SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
     tracker: Option<Arc<RequestTracker>>,
     dispatch_span: tracing::Span,
 ) -> PyResult<Bound<'p, PyAny>> {

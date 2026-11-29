@@ -63,7 +63,6 @@ use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::input_trigger::{
     classify_chat_request, classify_completion_request, classify_response_request,
 };
-use dynamo_frontend_protocols::common::metadata_upload::UniqueJsonValue;
 use dynamo_frontend_protocols::openai::chat_completions::{
     aggregator::ChatCompletionAggregator,
     allowed_tools::{AllowedToolsRequest, ToolAllowlist},
@@ -94,14 +93,15 @@ use dynamo_frontend_protocols::openai::{
 };
 use dynamo_frontend_protocols::types::Annotated;
 use dynamo_frontend_protocols::unified::UnifiedRequest;
+use dynamo_frontend_protocols::worker::metadata_upload::UniqueJsonValue;
 use dynamo_frontend_protocols::{
-    common::preprocessor::{AgentContext, InputTrigger},
     nvext::{
         AGENT_CONTEXT_CONTEXT_KEY, NvExt as CommonNvExt, SESSION_AFFINITY_CONTEXT_KEY,
         SessionAffinityId, UPSTREAM_ELAPSED_CONTEXT_KEY, agent_context_from_headers,
         apply_frontend_nvext_policy, has_non_cache_salt_routing_headers,
         session_affinity_from_headers, upstream_elapsed_from_headers,
     },
+    worker::preprocessor::{AgentContext, InputTrigger},
 };
 use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
 use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType};
@@ -1289,11 +1289,11 @@ pub(super) fn attach_upstream_elapsed<T: Send + Sync + 'static>(
 /// router's request classifier (e.g. ThunderAgent) reads the session only from the request field,
 /// so without this every native generate request is classified as session-less.
 pub(super) fn preprocessed_context_from_headers(
-    mut request: dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest,
+    mut request: dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest,
     request_id: String,
     headers: &HeaderMap,
 ) -> Result<
-    Context<dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest>,
+    Context<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
     ErrorResponse,
 > {
     let agent_context = agent_context_from_headers(headers);
@@ -6970,7 +6970,6 @@ mod tests {
 
     use super::*;
     use crate::discovery::ModelManagerError;
-    use dynamo_frontend_protocols::common::{SamplingOptionsProvider, StopConditionsProvider};
     use dynamo_frontend_protocols::nvext::NvExt;
     use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
     use dynamo_frontend_protocols::openai::common_ext::CommonExt;
@@ -6978,6 +6977,7 @@ mod tests {
     use dynamo_frontend_protocols::openai::pooling::{PoolingData, PoolingUsage};
     use dynamo_frontend_protocols::openai::responses::NvCreateResponse;
     use dynamo_frontend_protocols::openai::validate::{MAX_LOGPROBS, MAX_TOP_LOGPROBS};
+    use dynamo_frontend_protocols::worker::{SamplingOptionsProvider, StopConditionsProvider};
     use dynamo_protocols::types::responses::{CreateResponse, Input, PromptConfig};
     use dynamo_protocols::types::{
         ChatCompletionRequestMessage, ChatCompletionRequestUserMessage,
@@ -7707,7 +7707,7 @@ mod tests {
     #[test]
     fn test_preprocessed_context_from_headers_attaches_agent_context_to_request() {
         let request = || {
-            dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest::builder()
+            dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest::builder()
                 .model("test-model".to_string())
                 .token_ids(vec![1])
                 .stop_conditions(Default::default())

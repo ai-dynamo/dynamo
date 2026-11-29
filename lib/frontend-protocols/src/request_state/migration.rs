@@ -10,7 +10,7 @@ use dynamo_router_protocol::worker::WorkerId;
 use dynamo_runtime::error::{DynamoError, ErrorType, match_error_chain};
 use dynamo_scheduler::host::RequestLifecycle;
 
-use crate::common::preprocessor::PreprocessedRequest;
+use crate::worker::preprocessor::PreprocessedRequest;
 
 /// Rebuilds a request whose engine-native format owns state the canonical
 /// fields do not carry, such as a `/generate` body's own token budget. The

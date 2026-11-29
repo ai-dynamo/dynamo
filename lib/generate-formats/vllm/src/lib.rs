@@ -17,9 +17,9 @@ use serde_json::{Value, json};
 use crate::generate::{
     GenerateAggregator, GenerateContentPart, GenerateRequest, GenerateResponseOptions,
 };
-use dynamo_frontend_protocols::common::llm_backend::{LLMEngineOutput, PreprocessedRequest};
-use dynamo_frontend_protocols::common::preprocessed_mm_identifier;
-use dynamo_frontend_protocols::common::preprocessor::{
+use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
+use dynamo_frontend_protocols::worker::preprocessed_mm_identifier;
+use dynamo_frontend_protocols::worker::preprocessor::{
     MmRoutingInfo, MultimodalData, MultimodalDataMap, MultimodalItemRef, MultimodalUuidMap,
 };
 use dynamo_llm::generate_format::{
@@ -483,7 +483,7 @@ fn preprocessed_from_generate(
         .multi_modal_order(media.order)
         .mm_routing_info(mm_routing_info)
         .routing(Some(
-            dynamo_frontend_protocols::common::preprocessor::RoutingHints {
+            dynamo_frontend_protocols::worker::preprocessor::RoutingHints {
                 dp_rank: data_parallel_rank,
                 expected_output_tokens: max_tokens,
                 lora_name: worker.lora_name.map(str::to_owned),

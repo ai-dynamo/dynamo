@@ -17,8 +17,8 @@ use tracing::Instrument;
 use super::PrefillError;
 use crate::kv_router::UnknownPolicyClassRefusal;
 use dynamo_frontend_protocols::{
-    common::llm_backend::{FinishReason, LLMEngineOutput},
     response_merge::{PREFILL_OUTPUT_ANNOTATION, PrefillNeed},
+    worker::llm_backend::{FinishReason, LLMEngineOutput},
 };
 use dynamo_metrics::request::request_deadline_exceeded;
 

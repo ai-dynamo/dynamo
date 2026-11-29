@@ -31,11 +31,11 @@ use dynamo_runtime::pipeline::{Context as PipelineContext, Error, ManyOut, Singl
 use dynamo_runtime::protocols::annotated::Annotated;
 
 use crate::tokenizers::traits::Tokenizer;
-use dynamo_frontend_protocols::common::llm_backend::{BackendOutput, PreprocessedRequest};
-use dynamo_frontend_protocols::common::{OutputOptions, SamplingOptions, StopConditions};
 use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
+use dynamo_frontend_protocols::worker::llm_backend::{BackendOutput, PreprocessedRequest};
+use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
 use dynamo_renderer::{OAIChatLikeRequest, OAIPromptFormatter};
 
 /// Maximum asynchronous warmup lifetime after the client turn completes.

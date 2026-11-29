@@ -31,13 +31,12 @@ use crate::{
     preprocessor::{OpenAIPreprocessor, prompt::prompt_formatter_from_mdc},
     worker_type::WorkerType,
 };
-use dynamo_frontend_protocols::common::preprocessor::PreprocessedEmbeddingRequest;
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::types::generic::realtime::{
     DynamoRealtimeClientEvent, RealtimeServerEvent,
 };
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
 use dynamo_frontend_protocols::{
-    common::llm_backend::EmbeddingsEngineOutput,
     openai::{
         audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
         chat_completions::{NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse},
@@ -51,6 +50,7 @@ use dynamo_frontend_protocols::{
         videos::{NvCreateVideoRequest, NvVideosResponse},
     },
     tensor::{NvCreateTensorRequest, NvCreateTensorResponse},
+    worker::llm_backend::EmbeddingsEngineOutput,
 };
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::{
@@ -1919,7 +1919,7 @@ mod tests {
     /// through the representative card's immediate-grammar claim.
     #[tokio::test]
     async fn encode_chat_survives_unavailable_runtime_metadata_without_trusting_representative() {
-        use dynamo_frontend_protocols::common::llm_backend::{
+        use dynamo_frontend_protocols::worker::llm_backend::{
             FinishReason, LLMEngineOutput, PreprocessedRequest,
         };
         use dynamo_protocols::types::ChatCompletionMessageContent;
@@ -2177,7 +2177,7 @@ mod tests {
 
     #[tokio::test]
     async fn retired_worker_set_prevents_late_prefill_from_retained_chat_pipeline() {
-        use dynamo_frontend_protocols::common::llm_backend::{BackendOutput, PreprocessedRequest};
+        use dynamo_frontend_protocols::worker::llm_backend::{BackendOutput, PreprocessedRequest};
         use dynamo_runtime::engine::AsyncEngineContextProvider;
         use dynamo_runtime::pipeline::ResponseStream;
         use futures::StreamExt;

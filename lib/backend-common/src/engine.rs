@@ -21,15 +21,15 @@ use tokio::sync::watch;
 
 use crate::error::DynamoError;
 
-pub use dynamo_frontend_protocols::common::llm_backend::{
+pub use dynamo_frontend_protocols::worker::llm_backend::{
     LLMEngineOutput, LogProbs, TopLogprob, TopLogprobs,
 };
-pub use dynamo_frontend_protocols::common::preprocessor::{
+pub use dynamo_frontend_protocols::worker::preprocessor::{
     BootstrapInfo, KV_HINT_TRANSFER_CAPABILITY_KEY, KvHint, KvHintAction, KvSourceLocationsPayload,
     MultimodalData, MultimodalDataMap, MultimodalItemRef, PrefillResult, PreprocessedRequest,
     RoutingHints,
 };
-pub use dynamo_frontend_protocols::common::{
+pub use dynamo_frontend_protocols::worker::{
     FinishReason, GuidedDecodingOptions, OutputOptions, SamplingOptions, StopConditions,
 };
 pub use dynamo_llm::first_token::FirstTokenNotifier;

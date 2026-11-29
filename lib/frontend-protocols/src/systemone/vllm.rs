@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::SystemOneError;
-use crate::common::{FinishReason, llm_backend::LLMEngineOutput};
+use crate::worker::{FinishReason, llm_backend::LLMEngineOutput};
 
 /// Build an isolated one-token read, without inherited generation controls.
 pub fn causal_scoring_request(
@@ -130,7 +130,7 @@ impl VllmScoreCollector {
 
     fn observe_scores(
         &mut self,
-        rows: &[Vec<crate::common::llm_backend::TopLogprob>],
+        rows: &[Vec<crate::worker::llm_backend::TopLogprob>],
     ) -> Result<(), SystemOneError> {
         if self.scores.is_some()
             || rows.len() != 1

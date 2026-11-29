@@ -32,12 +32,12 @@ use dynamo_frontend_protocols::response_merge::{
     PREFILL_OUTPUT_ANNOTATION, PREFILL_OUTPUT_FIRST_ANNOTATION, PrefillNeed,
 };
 use dynamo_frontend_protocols::{
-    common::{
+    nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
+    request_state::tracker::RequestPhase,
+    worker::{
         llm_backend::{LLMEngineOutput, PreprocessedRequest},
         preprocessor::{BootstrapInfo, PrefillResult, TraceLink},
     },
-    nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
-    request_state::tracker::RequestPhase,
 };
 use dynamo_model_card::local_model::runtime_config::DISAGG_PREFILL_CANCEL_ANYTIME_V1;
 
@@ -933,12 +933,12 @@ mod tests {
     use tokio::sync::oneshot;
 
     use dynamo_frontend_protocols::{
-        common::{
+        request_state::tracker::RequestTracker,
+        worker::{
             FinishReason,
             preprocessor::{PreprocessedRequest, RoutingHints},
             timing::RoutingData,
         },
-        request_state::tracker::RequestTracker,
     };
 
     const MAX_ROOM: u64 = i64::MAX as u64;

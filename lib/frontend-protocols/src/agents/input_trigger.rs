@@ -9,7 +9,7 @@
 //! Responses API `function_call_output` items) that is lost or split during protocol
 //! normalization.
 
-use crate::common::preprocessor::InputTrigger;
+use crate::worker::preprocessor::InputTrigger;
 use crate::{
     anthropic::{
         AnthropicContentBlock, AnthropicCreateMessageRequest, AnthropicMessageContent,

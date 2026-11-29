@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 use crate::kv_router::{
     MULTIMODAL_EMBEDDING_CACHE_SUBJECT, publisher::MultimodalEmbeddingCacheEvent,
 };
-use dynamo_frontend_protocols::common::{
+use dynamo_frontend_protocols::worker::{
     llm_backend::PreprocessedRequest, preprocessor::MultimodalData,
 };
 

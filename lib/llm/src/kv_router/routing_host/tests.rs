@@ -44,9 +44,9 @@ use crate::{
     migration::Migration,
 };
 use dynamo_frontend_protocols::{
-    common::preprocessor::{AgentContextBuilder, MmRoutingInfo, RoutingHints},
     nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
     request_state::tracker::RequestTracker,
+    worker::preprocessor::{AgentContextBuilder, MmRoutingInfo, RoutingHints},
 };
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;

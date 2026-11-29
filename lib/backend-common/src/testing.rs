@@ -27,8 +27,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use dynamo_frontend_protocols::common::preprocessor::{MultimodalData, PreprocessedRequest};
-use dynamo_frontend_protocols::common::{
+use dynamo_frontend_protocols::worker::preprocessor::{MultimodalData, PreprocessedRequest};
+use dynamo_frontend_protocols::worker::{
     FinishReason, OutputOptions, SamplingOptions, StopConditions,
 };
 use dynamo_runtime::engine::AsyncEngineContext;
