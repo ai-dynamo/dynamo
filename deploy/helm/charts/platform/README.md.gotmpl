@@ -540,11 +540,9 @@ probes, and ports unchanged and merges Dynamo defaults into each declared `runti
 
 **Affected:** New multinode DGDs that opt into sidecar mode.
 
-**Action:** None for existing workloads. To opt in, see the
-[SGLang](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/sglang/sidecar.md#deploy-on-kubernetes),
-[vLLM](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/vllm/sidecar.md#deploy-on-kubernetes),
-and [TensorRT-LLM](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/sidecar.md#deploy-on-kubernetes)
-sidecar guides.
+**Action:** None for existing workloads. To opt in, see
+[Deploy with a Sidecar Engine](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/kubernetes/model-deployment/deploy-with-a-sidecar-engine.mdx)
+(SGLang, vLLM, and TensorRT-LLM).
 
 **Existing deployments:** No existing workload rolls. Components without a `runtime` init
 container keep running the engine and Dynamo together in `main`.

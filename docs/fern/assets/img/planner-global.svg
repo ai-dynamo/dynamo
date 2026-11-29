@@ -1,0 +1,140 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 950" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">Single-endpoint, multi-pool deployment</title>
+<desc id="dyo-desc">A client sends a request to the Frontend in the control DGD, which passes it to the GlobalRouter. The GlobalRouter sends each request to one pool DGD: a prefill pool for short prompts, a prefill pool for long prompts, or a decode pool. In each pool, a local router sends the request to that pool&#x27;s workers. Each pool&#x27;s Planner reads the pool router&#x27;s metrics through Prometheus and sends a scale request to the GlobalPlanner in the control DGD. The GlobalPlanner sends replica targets to orchestration, the Kubernetes operator, which updates the replicas of every pool DGD.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:20.0px;font-weight:700;}
+.dyo .t-gtitle{font-size:20.0px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:18.0px;font-weight:700;}
+.dyo .t-gname{font-size:18.0px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:17.0px;}
+.dyo .t-sub{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:16.0px;}
+.dyo .t-italic{font-size:16.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:16.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:16.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:16.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<rect x="40" y="20" width="160" height="60" class="dyo-nbox"/>
+<text x="120" y="56.3" text-anchor="middle" class="t-name">CLIENT</text>
+<rect x="20" y="110" width="800" height="130" class="dyo-container"/>
+<text x="800" y="144" text-anchor="end" class="t-gtitle">CONTROL DGD</text>
+<rect x="40" y="160" width="160" height="64" class="dyo-gbox-strong"/>
+<text x="120" y="184.3" text-anchor="middle" class="t-gname">FRONTEND</text>
+<text x="120" y="212.3" text-anchor="middle" class="t-sub">Public endpoint</text>
+<rect x="280" y="160" width="200" height="64" class="dyo-gbox"/>
+<text x="380" y="184.3" text-anchor="middle" class="t-gname">GLOBAL ROUTER</text>
+<text x="380" y="212.3" text-anchor="middle" class="t-sub">Selects a pool</text>
+<rect x="600" y="160" width="200" height="64" class="dyo-gbox"/>
+<text x="700" y="184.3" text-anchor="middle" class="t-gname">GLOBAL PLANNER</text>
+<text x="700" y="212.3" text-anchor="middle" class="t-sub">Applies scaling</text>
+<polyline points="120,80 120,156" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="132" y="102" text-anchor="start" class="t-label-strong">Request</text>
+<polyline points="200,192 276,192" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="238" y="182" text-anchor="middle" class="t-label-strong">Request</text>
+<rect x="60" y="290" width="580" height="165" rx="6" class="dyo-group"/>
+<text x="76" y="318" text-anchor="start" class="t-section">PREFILL POOL · SHORT PROMPTS</text>
+<rect x="80" y="340" width="130" height="60" class="dyo-gbox"/>
+<text x="145" y="362.3" text-anchor="middle" class="t-gname">ROUTER</text>
+<text x="145" y="390.3" text-anchor="middle" class="t-sub">Pool-local</text>
+<rect x="306" y="328" width="130" height="60" class="dyo-shadow"/>
+<rect x="298" y="334" width="130" height="60" class="dyo-shadow"/>
+<rect x="290" y="340" width="130" height="60" class="dyo-gbox"/>
+<text x="355" y="362.3" text-anchor="middle" class="t-gname">WORKERS</text>
+<text x="355" y="390.3" text-anchor="middle" class="t-sub">Prefill</text>
+<rect x="480" y="340" width="140" height="60" class="dyo-gbox"/>
+<text x="550" y="362.3" text-anchor="middle" class="t-gname">PLANNER</text>
+<text x="550" y="390.3" text-anchor="middle" class="t-sub">Pool-local</text>
+<polyline points="210,370 286,370" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="248" y="362" text-anchor="middle" class="t-label-strong">Request</text>
+<polyline points="145,400 145,422 550,422 550,404" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="348" y="444" text-anchor="middle" class="t-label">Router metrics · via Prometheus</text>
+<polyline points="380,224 380,268 36,268 36,370 76,370" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polyline points="620,370 700,370 700,228" class="dyo-green" marker-end="url(#ah-green)"/>
+<rect x="60" y="475" width="580" height="165" rx="6" class="dyo-group"/>
+<text x="76" y="503" text-anchor="start" class="t-section">PREFILL POOL · LONG PROMPTS</text>
+<rect x="80" y="525" width="130" height="60" class="dyo-gbox"/>
+<text x="145" y="547.3" text-anchor="middle" class="t-gname">ROUTER</text>
+<text x="145" y="575.3" text-anchor="middle" class="t-sub">Pool-local</text>
+<rect x="306" y="513" width="130" height="60" class="dyo-shadow"/>
+<rect x="298" y="519" width="130" height="60" class="dyo-shadow"/>
+<rect x="290" y="525" width="130" height="60" class="dyo-gbox"/>
+<text x="355" y="547.3" text-anchor="middle" class="t-gname">WORKERS</text>
+<text x="355" y="575.3" text-anchor="middle" class="t-sub">Prefill</text>
+<rect x="480" y="525" width="140" height="60" class="dyo-gbox"/>
+<text x="550" y="547.3" text-anchor="middle" class="t-gname">PLANNER</text>
+<text x="550" y="575.3" text-anchor="middle" class="t-sub">Pool-local</text>
+<polyline points="210,555 286,555" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="248" y="547" text-anchor="middle" class="t-label-strong">Request</text>
+<polyline points="145,585 145,607 550,607 550,589" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="348" y="629" text-anchor="middle" class="t-label">Router metrics · via Prometheus</text>
+<polyline points="380,224 380,268 36,268 36,555 76,555" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polyline points="620,555 700,555 700,228" class="dyo-green" marker-end="url(#ah-green)"/>
+<rect x="60" y="660" width="580" height="165" rx="6" class="dyo-group"/>
+<text x="76" y="688" text-anchor="start" class="t-section">DECODE POOL</text>
+<rect x="80" y="710" width="130" height="60" class="dyo-gbox"/>
+<text x="145" y="732.3" text-anchor="middle" class="t-gname">ROUTER</text>
+<text x="145" y="760.3" text-anchor="middle" class="t-sub">Pool-local</text>
+<rect x="306" y="698" width="130" height="60" class="dyo-shadow"/>
+<rect x="298" y="704" width="130" height="60" class="dyo-shadow"/>
+<rect x="290" y="710" width="130" height="60" class="dyo-gbox"/>
+<text x="355" y="732.3" text-anchor="middle" class="t-gname">WORKERS</text>
+<text x="355" y="760.3" text-anchor="middle" class="t-sub">Decode</text>
+<rect x="480" y="710" width="140" height="60" class="dyo-gbox"/>
+<text x="550" y="732.3" text-anchor="middle" class="t-gname">PLANNER</text>
+<text x="550" y="760.3" text-anchor="middle" class="t-sub">Pool-local</text>
+<polyline points="210,740 286,740" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="248" y="732" text-anchor="middle" class="t-label-strong">Request</text>
+<polyline points="145,770 145,792 550,792 550,774" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="348" y="814" text-anchor="middle" class="t-label">Router metrics · via Prometheus</text>
+<polyline points="380,224 380,268 36,268 36,740 76,740" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polyline points="620,740 700,740 700,228" class="dyo-green" marker-end="url(#ah-green)"/>
+<text x="210" y="260" text-anchor="middle" class="t-label-strong">Request to one pool</text>
+<text x="688" y="270" text-anchor="end" class="t-label">Scale requests</text>
+<rect x="60" y="870" width="580" height="64" class="dyo-gbox"/>
+<text x="350" y="894.3" text-anchor="middle" class="t-gname">ORCHESTRATION</text>
+<text x="350" y="922.3" text-anchor="middle" class="t-sub">Kubernetes operator</text>
+<polyline points="350,866 350,829" class="dyo-green" marker-end="url(#ah-green)"/>
+<text x="362" y="853" text-anchor="start" class="t-label">Replica updates · every pool DGD</text>
+<polyline points="800,192 826,192 826,902 644,902" class="dyo-green" marker-end="url(#ah-green)"/>
+<text x="735" y="892" text-anchor="middle" class="t-label">Replica targets</text>
+</svg>

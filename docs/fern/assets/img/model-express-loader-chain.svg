@@ -1,0 +1,100 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 470" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">Model Express loader strategy chain</title>
+<desc id="dyo-desc">Inside the worker, the Model Express loader builds a fixed list of strategies and keeps the ones that are eligible: 1 RDMA from a ready peer, 2 server cache, 3 InstantTensor, 4 ModelStreamer, 5 GPUDirect Storage, 6 the engine&#x27;s native loader. It tries them in that order; when one fails it moves to the next. The first strategy that succeeds loads the weights, and the worker then publishes itself as a peer-to-peer source when P2P is available.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:20.0px;font-weight:700;}
+.dyo .t-gtitle{font-size:20.0px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:18.0px;font-weight:700;}
+.dyo .t-gname{font-size:18.0px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:17.0px;}
+.dyo .t-sub{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:16.0px;}
+.dyo .t-italic{font-size:16.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:16.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:16.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:16.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:16.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<rect x="20" y="20" width="800" height="320" rx="6" class="dyo-group"/>
+<text x="36" y="48" text-anchor="start" class="t-section">MODEL EXPRESS LOADER, INSIDE THE WORKER</text>
+<rect x="50" y="75" width="220" height="95" class="dyo-gbox"/>
+<text x="160" y="114.8" text-anchor="middle" class="t-name">RDMA</text>
+<text x="160" y="142.8" text-anchor="middle" class="t-sub">From a ready peer</text>
+<circle cx="54" cy="79" r="15" class="dyo-step"/>
+<text x="54" y="85" text-anchor="middle" class="t-step">1</text>
+<rect x="310" y="75" width="220" height="95" class="dyo-gbox"/>
+<text x="420" y="114.8" text-anchor="middle" class="t-name">Server cache</text>
+<text x="420" y="142.8" text-anchor="middle" class="t-sub">Streamed by server</text>
+<circle cx="314" cy="79" r="15" class="dyo-step"/>
+<text x="314" y="85" text-anchor="middle" class="t-step">2</text>
+<rect x="570" y="75" width="220" height="95" class="dyo-gbox"/>
+<text x="680" y="114.8" text-anchor="middle" class="t-name">InstantTensor</text>
+<text x="680" y="142.8" text-anchor="middle" class="t-sub">Local safetensors</text>
+<circle cx="574" cy="79" r="15" class="dyo-step"/>
+<text x="574" y="85" text-anchor="middle" class="t-step">3</text>
+<rect x="50" y="225" width="220" height="95" class="dyo-gbox"/>
+<text x="160" y="253.8" text-anchor="middle" class="t-name">ModelStreamer</text>
+<text x="160" y="281.8" text-anchor="middle" class="t-sub">S3 · GCS · Azure</text>
+<text x="160" y="303.8" text-anchor="middle" class="t-sub">local path</text>
+<circle cx="54" cy="229" r="15" class="dyo-step"/>
+<text x="54" y="235" text-anchor="middle" class="t-step">4</text>
+<rect x="310" y="225" width="220" height="95" class="dyo-gbox"/>
+<text x="420" y="264.8" text-anchor="middle" class="t-name">GDS</text>
+<text x="420" y="292.8" text-anchor="middle" class="t-sub">GPUDirect Storage</text>
+<circle cx="314" cy="229" r="15" class="dyo-step"/>
+<text x="314" y="235" text-anchor="middle" class="t-step">5</text>
+<rect x="570" y="225" width="220" height="95" class="dyo-gbox"/>
+<text x="680" y="264.8" text-anchor="middle" class="t-name">Native loader</text>
+<text x="680" y="292.8" text-anchor="middle" class="t-sub">Engine default</text>
+<circle cx="574" cy="229" r="15" class="dyo-step"/>
+<text x="574" y="235" text-anchor="middle" class="t-step">6</text>
+<polyline points="270,122 306,122" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polyline points="530,122 566,122" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polyline points="680,170 680,204 160,204 160,221" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polyline points="270,272 306,272" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<polyline points="530,272 566,272" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="420" y="194" text-anchor="middle" class="t-label">Next strategy if this one fails or is not eligible</text>
+<rect x="250" y="385" width="340" height="56" rx="28.0" class="dyo-terminal"/>
+<text x="420" y="420" text-anchor="middle" class="t-label-strong">Weights loaded</text>
+<polyline points="420,340 420,381" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="432" y="368" text-anchor="start" class="t-label">First success</text>
+</svg>
