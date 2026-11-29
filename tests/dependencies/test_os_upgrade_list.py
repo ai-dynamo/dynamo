@@ -104,7 +104,11 @@ def upgrade_list(text: str, shared: list[str]) -> list[str]:
             f"expected one --only-upgrade install, found {len(starts)}"
         )
     run = max(i for i in range(starts[0] + 1) if lines[i].startswith("RUN "))
-    mounted = any(SHARED_MOUNT in line for line in lines[run : starts[0]])
+    # Docker drops comment lines inside a continued RUN, so they mount nothing.
+    mounted = any(
+        SHARED_MOUNT in line and not line.lstrip().startswith("#")
+        for line in lines[run : starts[0]]
+    )
     packages: list[str] = []
     expanded = False
     for line in lines[starts[0] + 1 :]:
@@ -155,6 +159,11 @@ def test_a_list_can_end_with_a_semicolon() -> None:
         upgrade_list(text.replace(SHARED_MOUNT, "--mount=type=cache"), ["gpg"])
     with pytest.raises(AssertionError, match="does not expand"):
         upgrade_list(text.replace(SHARED_EXPANSION, "gpg"), ["gpg"])
+    commented = text.replace(
+        f"RUN {SHARED_MOUNT} \\\n", f"RUN \\\n    # {SHARED_MOUNT}\n"
+    )
+    with pytest.raises(AssertionError, match="without"):
+        upgrade_list(commented, ["gpg"])
 
 
 @pytest.mark.parametrize("path", DOCKERFILES)
