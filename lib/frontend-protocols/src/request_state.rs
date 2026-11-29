@@ -6,4 +6,5 @@
 //! Nothing here is serialized: the messages that carry these types hold them in
 //! `#[serde(skip)]` fields, so they never reach a client or a worker.
 
+pub mod migration;
 pub mod tracker;

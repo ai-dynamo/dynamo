@@ -3129,7 +3129,7 @@ mod tests {
             // `jailed_text` is only populated when migration is possible (see
             // `DecoderParams::migration_possible`); this test asserts on it.
             .migration_state(Some(
-                dynamo_frontend_protocols::common::preprocessor::MigrationState::default(),
+                dynamo_frontend_protocols::request_state::migration::MigrationState::default(),
             ))
             .build()
             .expect("valid preprocessed request");

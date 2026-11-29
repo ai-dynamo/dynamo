@@ -8315,7 +8315,8 @@ mod tests {
         // A rank's refusal as the last failure recorded, as the routing host
         // records it, for a request migration has no untried worker left for:
         // the exhaustion error is an overload too.
-        let migration = dynamo_frontend_protocols::common::preprocessor::MigrationState::default();
+        let migration =
+            dynamo_frontend_protocols::request_state::migration::MigrationState::default();
         migration.record_failure(
             7,
             delivered_refusal(ErrorType::WorkerRankOverloaded(4))

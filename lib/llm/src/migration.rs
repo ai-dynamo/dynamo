@@ -17,9 +17,9 @@ use dynamo_frontend_protocols::{
     common::{
         extensions::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
         llm_backend::{BackendOutput, DecoderCheckpoint, LLMEngineOutput, PreprocessedRequest},
-        preprocessor::{MigrationState, MultimodalData},
+        preprocessor::MultimodalData,
     },
-    request_state::tracker::RequestPhase,
+    request_state::{migration::MigrationState, tracker::RequestPhase},
 };
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::model_card::ModelDeploymentCard;
@@ -249,7 +249,7 @@ pub struct Migration {
     max_seq_len: Option<u32>,
     model_name: Arc<String>,
     metrics: Arc<Metrics>,
-    /// A request migrates only when it carries a [`RequestContinuation`](dynamo_frontend_protocols::common::preprocessor::RequestContinuation).
+    /// A request migrates only when it carries a [`RequestContinuation`](dynamo_frontend_protocols::request_state::migration::RequestContinuation).
     requires_continuation: bool,
 }
 
@@ -277,7 +277,7 @@ impl Migration {
 
     /// For a pipeline whose requests carry engine-native state that canonical
     /// replay does not rebuild: a request migrates only when its format
-    /// supplies a [`RequestContinuation`](dynamo_frontend_protocols::common::preprocessor::RequestContinuation).
+    /// supplies a [`RequestContinuation`](dynamo_frontend_protocols::request_state::migration::RequestContinuation).
     pub fn requiring_continuation(
         mdc: &ModelDeploymentCard,
         migration_limit: u32,
@@ -1462,7 +1462,9 @@ mod tests {
 
     struct RefusingContinuation;
 
-    impl dynamo_frontend_protocols::common::preprocessor::RequestContinuation for RefusingContinuation {
+    impl dynamo_frontend_protocols::request_state::migration::RequestContinuation
+        for RefusingContinuation
+    {
         fn next_attempt(&self, _: usize, _: &mut PreprocessedRequest) -> Result<(), String> {
             Err("the test format refuses".to_string())
         }

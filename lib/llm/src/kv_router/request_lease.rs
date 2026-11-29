@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::indexer::ApproximateRequestLease;
-use dynamo_frontend_protocols::common::preprocessor::PrefillBookingRelease;
+use dynamo_frontend_protocols::request_state::migration::PrefillBookingRelease;
 
 const LEASE_QUIET: u8 = 0;
 const LEASE_TOUCHED: u8 = 1;

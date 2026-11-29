@@ -18,8 +18,11 @@ use crate::{
 use dynamo_admission::host::AbortCause;
 use dynamo_frontend_protocols::common::preprocessor::PreprocessedRequest;
 use dynamo_frontend_protocols::{
-    common::{llm_backend::LLMEngineOutput, preprocessor::MigrationState},
-    request_state::tracker::{RequestPhase, RequestTracker},
+    common::llm_backend::LLMEngineOutput,
+    request_state::{
+        migration::MigrationState,
+        tracker::{RequestPhase, RequestTracker},
+    },
 };
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_kv_hashing::routing::{
@@ -976,7 +979,7 @@ impl RequestGuard {
     pub(super) async fn abort(&mut self, cause: Option<&AbortCause>) {
         if let Some(lifecycle) = self.cleanup.request_lifecycle_mut() {
             lifecycle.abort(
-                cause.map(dynamo_frontend_protocols::common::preprocessor::owned_abort_error),
+                cause.map(dynamo_frontend_protocols::request_state::migration::owned_abort_error),
             );
         }
         self.cleanup.finish().await;
