@@ -57,7 +57,6 @@ pub fn invalid_argument_error(message: impl Into<String>) -> anyhow::Error {
 
 pub mod decoded_media;
 mod guided_grammar;
-pub mod input_trigger;
 pub mod llm_backend;
 pub mod metadata_upload;
 pub mod metrics;

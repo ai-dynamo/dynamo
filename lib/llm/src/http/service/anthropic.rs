@@ -36,13 +36,13 @@ use super::{
     service_v2::{self, BackendErrorCheck},
 };
 use dynamo_frontend_protocols::ValidateRequest;
+use dynamo_frontend_protocols::agents::input_trigger::classify_anthropic_request;
 use dynamo_frontend_protocols::anthropic::stream_converter::AnthropicStreamConverter;
 use dynamo_frontend_protocols::anthropic::types::{
     AnthropicContentBlock, AnthropicCountTokensRequest, AnthropicCountTokensResponse,
     AnthropicCreateMessageRequest, AnthropicErrorBody, AnthropicErrorResponse, AnthropicMessage,
     AnthropicMessageContent, AnthropicTool, SystemContent, chat_completion_to_anthropic_response,
 };
-use dynamo_frontend_protocols::common::input_trigger::classify_anthropic_request;
 use dynamo_frontend_protocols::nvext::{
     AGENT_CONTEXT_CONTEXT_KEY, SESSION_AFFINITY_CONTEXT_KEY, agent_context_from_headers,
     apply_cache_salt_header_override, apply_header_routing_overrides,

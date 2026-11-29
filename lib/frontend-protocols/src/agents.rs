@@ -3,6 +3,8 @@
 
 //! Coding-agent request metadata recognized at Dynamo's HTTP boundary.
 
+pub mod input_trigger;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

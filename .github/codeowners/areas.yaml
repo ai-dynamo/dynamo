@@ -613,6 +613,10 @@ shared:
   owners:
   - frontend
   - agents
+- glob: lib/frontend-protocols/src/agents/
+  owners:
+  - frontend
+  - agents
 - glob: docs/fern/pages/use-cases/agents/
   owners:
   - docs

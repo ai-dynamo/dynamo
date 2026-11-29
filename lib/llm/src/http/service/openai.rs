@@ -60,7 +60,7 @@ use crate::preprocessor::{
     decode_base64_to_floats,
 };
 use dynamo_frontend_protocols::ValidateRequest;
-use dynamo_frontend_protocols::common::input_trigger::{
+use dynamo_frontend_protocols::agents::input_trigger::{
     classify_chat_request, classify_completion_request, classify_response_request,
 };
 use dynamo_frontend_protocols::common::metadata_upload::UniqueJsonValue;
