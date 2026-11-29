@@ -73,9 +73,8 @@ REQUIRED_PACKAGES = frozenset(
     }
 )
 
-# One package (or the shared-list expansion) per continuation line, as the
-# lists are written: `pkg \`, `pkg && \` or `pkg; \` on the last line before the
-# next command, or a bare `pkg` that ends the RUN.
+# One package (or the shared-list expansion) per continuation line, ending in
+# `\`, `&& \`, `; \`, or nothing when the package ends the RUN.
 _PACKAGE_LINE = re.compile(
     rf"^\s+({re.escape(SHARED_EXPANSION)}|[a-z0-9][a-z0-9.+-]*)"
     r"\s*(&&\s*|;\s*)?(\\)?\s*$"

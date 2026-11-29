@@ -1,13 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-#
-# Ubuntu packages that the runtime images bring up to the current patch release
-# with `apt-get install --only-upgrade`. The vLLM, SGLang, TensorRT-LLM,
-# frontend, and sidecar images bind-mount this file and pass its names to that
-# step after removing comments. Packages that only some images upgrade
-# (`libbrotli1`, `ca-certificates`) are written inline in those Dockerfiles.
-# tests/dependencies/test_os_upgrade_list.py checks every image's full list.
-# One package per line; `#` starts a comment.
+
+# Ubuntu packages every runtime image upgrades with `apt-get install --only-upgrade`;
+# image-specific ones stay inline in each Dockerfile. One package per line; `#` starts a comment.
 apt
 apt-utils
 dirmngr
