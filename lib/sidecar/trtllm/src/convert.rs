@@ -708,9 +708,9 @@ fn needs_stop_text(request: &PreprocessedRequest) -> bool {
 }
 
 /// Hidden stop IDs to remove when the engine confirms they ended generation.
-/// User stops still trim when only model stop text is retained.
+/// Requests retaining stop text leave trimming to the frontend tokenizer.
 fn retained_hidden_stop_ids(request: &PreprocessedRequest) -> BTreeSet<u32> {
-    if request.output_options.no_stop_trim == Some(true) {
+    if needs_stop_text(request) {
         return BTreeSet::new();
     }
     let visible = request
@@ -718,15 +718,9 @@ fn retained_hidden_stop_ids(request: &PreprocessedRequest) -> BTreeSet<u32> {
         .stop_token_ids_visible
         .as_deref()
         .unwrap_or_default();
-    let user = request
-        .stop_conditions
-        .stop_token_ids
-        .as_deref()
-        .unwrap_or_default();
-    let retain_model = request.output_options.retain_model_stop_token_text == Some(true);
     stop_token_ids(request)
         .into_iter()
-        .filter(|id| !visible.contains(id) && (!retain_model || user.contains(id)))
+        .filter(|id| !visible.contains(id))
         .collect()
 }
 
@@ -977,12 +971,19 @@ impl ResponseState {
         }
     }
 
-    pub(crate) fn prompt_tokens(&self) -> u32 {
-        self.prompt_tokens
-    }
-
     pub(crate) fn completion_tokens(&self) -> u32 {
         self.completion_tokens
+    }
+
+    pub(crate) fn cancelled(&mut self) -> Result<LLMEngineOutput, DynamoError> {
+        self.convert_finished(
+            pb::GenerationFinished {
+                output_index: Some(0),
+                reason: pb::FinishReason::Cancelled as i32,
+                ..Default::default()
+            },
+            None,
+        )
     }
 
     pub(crate) fn convert(

@@ -664,7 +664,11 @@ fn returned_stop_string_waits_for_terminal_usage() {
         assert_eq!(delta.token_ids, [5, 6]);
         assert!(delta.finish_reason.is_none());
         // Empty text-only events must not release the final token event.
-        assert!(state.convert(token_response(Vec::new())).unwrap().is_none());
+        let mut text_only = token_response(Vec::new());
+        if let Some(pb::generate_response::Event::Token(token)) = &mut text_only.event {
+            token.text = "text without token IDs".to_string();
+        }
+        assert!(state.convert(text_only).unwrap().is_none());
         let terminal = state
             .convert(pb::GenerateResponse {
                 event: Some(pb::generate_response::Event::Finished(
@@ -679,8 +683,8 @@ fn returned_stop_string_waits_for_terminal_usage() {
                 )),
                 usage: Some(pb::Usage {
                     prompt_tokens: 218,
-                    completion_tokens: 4,
-                    total_tokens: 222,
+                    completion_tokens: 6,
+                    total_tokens: 224,
                     cached_prompt_tokens: Some(217),
                     ..Default::default()
                 }),
@@ -696,7 +700,7 @@ fn returned_stop_string_waits_for_terminal_usage() {
             Some(StopReason::String("done".to_string()))
         );
         let usage = terminal.completion_usage.unwrap();
-        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (218, 4));
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (218, 6));
         assert_eq!(
             usage.prompt_tokens_details.unwrap().cached_tokens,
             Some(217)
@@ -704,15 +708,33 @@ fn returned_stop_string_waits_for_terminal_usage() {
     }
 }
 
-/// Model stop text is retained, but a user stop must still trim when the
-/// engine stops before the frontend's minimum token count.
 #[test]
-fn retaining_model_stop_text_still_trims_user_stops_below_min_tokens() {
-    for (user_stop, no_stop_trim, expected) in [
-        (false, None, vec![7]),
-        (true, None, Vec::new()),
-        (true, Some(true), vec![7]),
-    ] {
+fn cancellation_returns_buffered_tokens_with_their_logprobs_and_usage() {
+    let mut req = request();
+    req.output_options.no_stop_trim = Some(true);
+    let mut state = ResponseState::new(&req, AGG);
+    assert!(
+        state
+            .convert(token_response(vec![
+                logprob_token(5, -0.1),
+                logprob_token(6, -0.2)
+            ]))
+            .unwrap()
+            .is_none()
+    );
+    let terminal = state.cancelled().unwrap();
+    assert_eq!(terminal.token_ids, [5, 6]);
+    assert_eq!(terminal.log_probs.as_deref(), Some(&[-0.1, -0.2][..]));
+    assert_eq!(terminal.top_logprobs.as_ref().unwrap().len(), 2);
+    assert_eq!(terminal.finish_reason, Some(FinishReason::Cancelled));
+    assert_eq!(terminal.completion_usage.unwrap().completion_tokens, 2);
+}
+
+/// The frontend needs the matched ID to trim user stop text, including when
+/// the engine stops before its minimum token count.
+#[test]
+fn retaining_model_stop_text_passes_user_stops_to_the_frontend_below_min_tokens() {
+    for (user_stop, no_stop_trim) in [(false, None), (true, None), (true, Some(true))] {
         let mut req = request();
         req.stop_conditions.stop = None;
         req.stop_conditions.min_tokens = Some(8);
@@ -746,7 +768,7 @@ fn retaining_model_stop_text_still_trims_user_stops_below_min_tokens() {
             })
             .unwrap()
             .unwrap();
-        assert_eq!(terminal.token_ids, expected);
+        assert_eq!(terminal.token_ids, [7]);
         assert_eq!(terminal.completion_usage.unwrap().completion_tokens, 3);
     }
 }

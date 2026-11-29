@@ -464,7 +464,26 @@ impl
 
                     // Per-token text is read only with this chunk's logprobs (`create_logprobs`).
                     let needs_token_text = data.log_probs.is_some();
-                    let result = decoder.process_token_ids_with_token_text(&data.token_ids, needs_token_text).and_then(|mut result| {
+                    // Some engines stop on user conditions before their minimum.
+                    // Honor a confirmed terminal while trimming its returned text.
+                    let confirmed_user_stop = state.retain_model_stop_token_text
+                        && !state.no_stop_trim
+                        && data.finish_reason == Some(FinishReason::Stop)
+                        && match &data.stop_reason {
+                            Some(StopReason::Int(id)) => u32::try_from(*id)
+                                .ok()
+                                .is_some_and(|id| decoder.user_stop_ids.contains(&id)),
+                            Some(StopReason::String(text)) => decoder.hidden_stop_sequences.contains(text),
+                            None => false,
+                        };
+                    if confirmed_user_stop
+                        && decoder.generated_tokens.saturating_add(data.token_ids.len() as u32) <= decoder.min_tokens
+                    {
+                        decoder.min_tokens = 0;
+                    }
+                    let preserve_min_prefix = confirmed_user_stop
+                        && matches!(&data.stop_reason, Some(StopReason::String(_)));
+                    let result = decoder.process_token_ids_with_token_text(&data.token_ids, needs_token_text, preserve_min_prefix).and_then(|mut result| {
                         if result.stop_trigger.is_none() && data.finish_reason.is_some() {
                             let final_step = decoder.finish()?;
                             if let Some(text) = final_step.released_text {
@@ -987,12 +1006,40 @@ impl Decoder {
     /// In the future, this method may kick off async cpu/tokio tasks and or async cuda tasks to
     /// handle logits post-processing and/or other tasks.
     pub fn step(&mut self, token_id: TokenIdType) -> Result<StepResult> {
-        self.step_with_token_text(token_id, true)
+        self.step_with_token_text(token_id, true, false)
     }
 
     /// Like [`Self::step`], but leaves `StepResult::token` as `None` when `needs_token_text`
     /// is false.
     fn step_with_token_text(
+        &mut self,
+        token_id: TokenIdType,
+        needs_token_text: bool,
+        confirmed_user_stop: bool,
+    ) -> Result<StepResult> {
+        let older_text = if self.retain_model_stop_token_text
+            && !self.no_stop_trim
+            && !confirmed_user_stop
+            && self.min_tokens != 0
+            && self.generated_tokens == self.min_tokens
+        {
+            let text = self.flush_jailed();
+            self.jail.clear();
+            text
+        } else {
+            None
+        };
+        let mut result = self.step_with_token_text_inner(token_id, needs_token_text)?;
+        if let Some(mut text) = older_text {
+            if let Some(newer) = result.released_text.take() {
+                text.push_str(&newer);
+            }
+            result.released_text = Some(text);
+        }
+        Ok(result)
+    }
+
+    fn step_with_token_text_inner(
         &mut self,
         token_id: TokenIdType,
         needs_token_text: bool,
@@ -1054,6 +1101,13 @@ impl Decoder {
 
         // stop conditions to not apply until the minimum number of tokens have been generated
         if below_min_tokens {
+            if self.retain_model_stop_token_text && !self.no_stop_trim {
+                // Keep a partial user stop until the next event can confirm it
+                // ended generation, without stopping an ordinary below-minimum delta.
+                let mut result = self.process_decoded_text_with_stops(decoded_text, false)?;
+                result.token = selected_token;
+                return Ok(result);
+            }
             return Ok(StepResult {
                 token: selected_token,
                 ..StepResult::ok(decoded_text)
@@ -1103,6 +1157,14 @@ impl Decoder {
     }
 
     fn process_decoded_text(&mut self, decoded_text: Option<String>) -> Result<StepResult> {
+        self.process_decoded_text_with_stops(decoded_text, true)
+    }
+
+    fn process_decoded_text_with_stops(
+        &mut self,
+        decoded_text: Option<String>,
+        allow_stops: bool,
+    ) -> Result<StepResult> {
         // check stop sequences - the jail will always hold at least the largest stop sequence
         // if jail_max_bytes is 0, then there are no stop sequences
         if self.jail_max_bytes > 0
@@ -1116,6 +1178,9 @@ impl Decoder {
 
             // Check hidden stop sequences first (excluded from output)
             for seq in &self.hidden_stop_sequences {
+                if !allow_stops {
+                    break;
+                }
                 if let Some(offset) = galil_seiferas::gs_find(self.jail.as_bytes(), seq.as_bytes())
                 {
                     // return only new bytes after release_start .. offset (excluding stop sequence)
@@ -1136,6 +1201,9 @@ impl Decoder {
 
             // Check visible stop sequences (included in output)
             for seq in &self.visible_stop_sequences {
+                if !allow_stops {
+                    break;
+                }
                 if let Some(offset) = galil_seiferas::gs_find(self.jail.as_bytes(), seq.as_bytes())
                 {
                     // For visible stop sequences, include the stop string in the output
@@ -1156,12 +1224,32 @@ impl Decoder {
             // prefix of some hidden stop sequence -- a later token could complete it into a
             // full match. Everything else since the last release is now safe to hand back:
             // it cannot be part of a hidden stop sequence, complete or partial.
-            self.jailed_bytes = self.longest_hidden_prefix_suffix();
+            let prefix_start = if allow_stops {
+                0
+            } else {
+                // A complete stop ignored below the minimum stays visible,
+                // including any suffix that overlaps that completed match.
+                self.hidden_stop_sequences
+                    .iter()
+                    .filter_map(|seq| {
+                        self.jail
+                            .rfind(seq.as_str())
+                            .map(|offset| offset + seq.len())
+                    })
+                    .max()
+                    .unwrap_or(0)
+            };
+            self.jailed_bytes = self.longest_hidden_prefix_suffix(prefix_start);
             let release_end = self.jail.len() - self.jailed_bytes;
             let released = (release_end > release_start)
                 .then(|| self.jail[release_start..release_end].to_string());
 
-            Self::maybe_drain_to_max_bytes(&mut self.jail, self.jail_max_bytes);
+            if allow_stops {
+                Self::maybe_drain_to_max_bytes(&mut self.jail, self.jail_max_bytes);
+            } else {
+                // Released text must not become a newly eligible stop later.
+                self.jail.drain(..release_end);
+            }
             return Ok(StepResult::ok(released));
         }
 
@@ -1173,7 +1261,11 @@ impl Decoder {
         let tail = self.decode_stream.finish()?;
         self.pending_token_ids.clear();
         let mut result = if self.generated_tokens <= self.min_tokens {
-            StepResult::ok(tail)
+            if self.retain_model_stop_token_text && !self.no_stop_trim {
+                self.process_decoded_text_with_stops(tail, false)?
+            } else {
+                StepResult::ok(tail)
+            }
         } else {
             self.process_decoded_text(tail)?
         };
@@ -1215,8 +1307,8 @@ impl Decoder {
     /// considers byte offsets that land on a `jail` char boundary, so the result is always
     /// safe to slice with. Reuses `self.kmp_scratch`/`self.kmp_pi_scratch` across calls
     /// (one per decoded token) instead of allocating fresh buffers every step.
-    fn longest_hidden_prefix_suffix(&mut self) -> usize {
-        let jail_bytes = self.jail.as_bytes();
+    fn longest_hidden_prefix_suffix(&mut self, start: usize) -> usize {
+        let jail_bytes = &self.jail.as_bytes()[start..];
         let mut best = 0;
         for seq in &self.hidden_stop_sequences {
             let seq_bytes = seq.as_bytes();
@@ -1246,7 +1338,7 @@ impl Decoder {
 
             let mut k = *self.kmp_pi_scratch.last().unwrap_or(&0);
             while k > best {
-                if self.jail.is_char_boundary(jail_bytes.len() - k) {
+                if self.jail.is_char_boundary(self.jail.len() - k) {
                     best = k;
                     break;
                 }
@@ -1275,7 +1367,7 @@ impl Decoder {
     }
 
     pub fn process_token_ids(&mut self, token_ids: &[TokenIdType]) -> Result<SeqResult> {
-        self.process_token_ids_with_token_text(token_ids, true)
+        self.process_token_ids_with_token_text(token_ids, true, false)
     }
 
     /// Like [`Self::process_token_ids`], but every `tokens[i]` is `None` when
@@ -1284,6 +1376,7 @@ impl Decoder {
         &mut self,
         token_ids: &[TokenIdType],
         needs_token_text: bool,
+        confirmed_user_stop: bool,
     ) -> Result<SeqResult> {
         let mut text: Option<String> = None;
         let mut tokens = Vec::with_capacity(token_ids.len());
@@ -1293,7 +1386,7 @@ impl Decoder {
                 token,
                 released_text,
                 stop_trigger,
-            } = self.step_with_token_text(*token_id, needs_token_text)?;
+            } = self.step_with_token_text(*token_id, needs_token_text, confirmed_user_stop)?;
 
             // `text` accumulates the caller-visible content, which can lag behind and later
             // release more than one step's worth at once. `tokens[i]` always reports
@@ -2378,6 +2471,7 @@ mod tests {
                 match id {
                     1 => text.push_str("abc"),
                     2 => text.push_str("STOP"),
+                    3 => text.push_str("PED"),
                     other => anyhow::bail!("unexpected token id: {other}"),
                 }
             }
@@ -2402,6 +2496,186 @@ mod tests {
             .output_options(OutputOptions::default())
             .build()
             .expect("valid preprocessed request")
+    }
+
+    #[tokio::test]
+    async fn backend_trims_a_confirmed_user_stop_string_below_or_across_the_minimum() {
+        for (min_tokens, no_stop_trim, finish) in [
+            (8, false, FinishReason::Stop),
+            (2, false, FinishReason::Stop),
+            (8, false, FinishReason::Length),
+            (2, false, FinishReason::Length),
+            (8, true, FinishReason::Stop),
+        ] {
+            let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(JailingTokenizer);
+            let backend = Backend::from_tokenizer(Tokenizer::from(tokenizer));
+            let mut request = jailing_request(1);
+            request.stop_conditions.min_tokens = Some(min_tokens);
+            request.output_options.retain_model_stop_token_text = Some(true);
+            request.output_options.no_stop_trim = Some(no_stop_trim);
+            let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+                Arc::new(SyntheticSglangStopEngine {
+                    outputs: Some(vec![
+                        LLMEngineOutput {
+                            token_ids: vec![1, 2],
+                            ..Default::default()
+                        },
+                        LLMEngineOutput {
+                            token_ids: vec![3],
+                            stop_reason: (finish == FinishReason::Stop)
+                                .then(|| StopReason::String("STOPPED".to_string())),
+                            finish_reason: Some(finish.clone()),
+                            completion_usage: Some(dynamo_protocols::types::CompletionUsage {
+                                completion_tokens: 3,
+                                total_tokens: 3,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    ]),
+                });
+            let outputs: Vec<_> =
+                Operator::generate(backend.as_ref(), SingleIn::new(request), engine)
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await;
+            let text: String = outputs
+                .iter()
+                .map(|output| {
+                    output
+                        .data
+                        .as_ref()
+                        .expect("stop text is decoded without a protocol error")
+                        .text
+                        .as_deref()
+                        .unwrap_or_default()
+                })
+                .collect();
+            let expected = if finish == FinishReason::Stop && !no_stop_trim {
+                "abc"
+            } else {
+                "abcSTOPPED"
+            };
+            assert_eq!(
+                text, expected,
+                "minimum {min_tokens}, no_stop_trim {no_stop_trim}, finish {finish:?}"
+            );
+            let terminal = outputs.last().unwrap().data.as_ref().unwrap();
+            assert_eq!(terminal.finish_reason, Some(finish));
+            assert_eq!(
+                terminal
+                    .completion_usage
+                    .as_ref()
+                    .unwrap()
+                    .completion_tokens,
+                3
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_keeps_a_complete_ignored_stop_before_a_later_confirmed_stop() {
+        for unary in [false, true] {
+            let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(JailingTokenizer);
+            let backend = Backend::from_tokenizer(Tokenizer::from(tokenizer));
+            let mut request = jailing_request(1);
+            request.stop_conditions.stop = Some(vec!["abcabc".to_string()]);
+            request.stop_conditions.min_tokens = Some(2);
+            request.output_options.retain_model_stop_token_text = Some(true);
+            let mut engine_outputs = Vec::new();
+            if !unary {
+                engine_outputs.push(LLMEngineOutput {
+                    token_ids: vec![1, 1],
+                    ..Default::default()
+                });
+            }
+            engine_outputs.push(LLMEngineOutput {
+                token_ids: if unary { vec![1, 1, 1, 1] } else { vec![1, 1] },
+                stop_reason: Some(StopReason::String("abcabc".to_string())),
+                finish_reason: Some(FinishReason::Stop),
+                ..Default::default()
+            });
+            let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+                Arc::new(SyntheticSglangStopEngine {
+                    outputs: Some(engine_outputs),
+                });
+            let outputs: Vec<_> =
+                Operator::generate(backend.as_ref(), SingleIn::new(request), engine)
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await;
+            let text: String = outputs
+                .iter()
+                .map(|output| {
+                    output
+                        .data
+                        .as_ref()
+                        .unwrap()
+                        .text
+                        .as_deref()
+                        .unwrap_or_default()
+                })
+                .collect();
+            assert_eq!(text, "abcabc");
+            assert_eq!(
+                outputs.last().unwrap().data.as_ref().unwrap().finish_reason,
+                Some(FinishReason::Stop)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_trims_a_first_user_stop_id_while_retaining_model_stop_text() {
+        for min_tokens in [0, 8] {
+            for (user_stop, no_stop_trim) in [(false, false), (true, false), (true, true)] {
+                let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(JailingTokenizer);
+                let backend = Backend::from_tokenizer(Tokenizer::from(tokenizer));
+                let mut request = jailing_request(1);
+                request.stop_conditions.stop = None;
+                request.stop_conditions.min_tokens = Some(min_tokens);
+                request.stop_conditions.stop_token_ids_hidden = Some(vec![2]);
+                request.stop_conditions.stop_token_ids = user_stop.then_some(vec![2]);
+                request.output_options.retain_model_stop_token_text = Some(true);
+                request.output_options.no_stop_trim = Some(no_stop_trim);
+                let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+                    Arc::new(SyntheticSglangStopEngine {
+                        outputs: Some(vec![LLMEngineOutput {
+                            token_ids: vec![2],
+                            stop_reason: Some(StopReason::Int(2)),
+                            finish_reason: Some(FinishReason::Stop),
+                            completion_usage: Some(dynamo_protocols::types::CompletionUsage {
+                                completion_tokens: 1,
+                                total_tokens: 1,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }]),
+                    });
+                let mut stream =
+                    Operator::generate(backend.as_ref(), SingleIn::new(request), engine)
+                        .await
+                        .unwrap();
+                let terminal = stream
+                    .next()
+                    .await
+                    .unwrap()
+                    .data
+                    .expect("raw stop ID prevents a protocol error");
+                assert_eq!(
+                    terminal.text.as_deref().unwrap_or_default(),
+                    if user_stop && !no_stop_trim {
+                        ""
+                    } else {
+                        "STOP"
+                    }
+                );
+                assert_eq!(terminal.finish_reason, Some(FinishReason::Stop));
+                assert_eq!(terminal.completion_usage.unwrap().completion_tokens, 1);
+                assert!(stream.next().await.is_none());
+            }
+        }
     }
 
     /// Wraps an inner stream and flips a shared flag if it is ever polled again after
