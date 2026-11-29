@@ -231,6 +231,7 @@ core:
   - '!components/src/dynamo/artifacts/vllm/**'
   - '!tests/test_generate_kustomize_openapi.py'
   - '!tests/test_kustomize_matrix.py'
+  - '!tests/test_generated_output.py'
   - '!**/*.md'
   - '!**/*.rst'
   - '!**/*.txt'
@@ -262,6 +263,8 @@ operator:
   - 'components/src/dynamo/profiler/utils/dgdr_*'
   # The operator check also owns the Go/Python snapshot environment contract test.
   - 'components/src/dynamo/common/snapshot/**'
+  # hack/generate_aisimulate_schema.py (run by `make check`) writes through this helper.
+  - 'scripts/generated_output.py'
 
 snapshot:
   - 'deploy/checkpoint-placeholder/**'

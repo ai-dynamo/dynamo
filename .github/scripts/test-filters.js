@@ -176,8 +176,13 @@ const testCases = [
   },
   {
     file: 'scripts/generated_output.py',
-    expect: { core: false, examples: true, api_docs: true },
-    desc: 'shared generated-output helper triggers recipe check and API references'
+    expect: { core: false, examples: true, api_docs: true, operator: true },
+    desc: 'shared generated-output helper triggers recipe check, API references and the operator check'
+  },
+  {
+    file: 'tests/test_generated_output.py',
+    expect: { core: false, examples: true },
+    desc: 'shared generated-output helper test triggers recipe check without core'
   },
   {
     file: 'tests/test_kustomize_matrix.py',

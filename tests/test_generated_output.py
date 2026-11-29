@@ -57,17 +57,6 @@ def test_malformed_utf8_raises_when_strict_and_is_stale_otherwise(tmp_path: Path
     assert helper.is_current(path, TEXT, strict=False) is False
 
 
-def test_write_emits_lf_utf8_bytes_and_returns_the_count(tmp_path: Path):
-    helper = load_helper()
-    path = tmp_path / "out.txt"
-    path.write_bytes(TEXT.replace("\n", "\r\n").encode("utf-8"))
-
-    written = helper.write(path, TEXT)
-
-    assert path.read_bytes() == TEXT.encode("utf-8")
-    assert written == len(TEXT.encode("utf-8")) == len(TEXT) + 1
-
-
 def test_write_creates_parent_directories_only_when_asked(tmp_path: Path):
     helper = load_helper()
     path = tmp_path / "a" / "b" / "out.txt"
@@ -76,5 +65,7 @@ def test_write_creates_parent_directories_only_when_asked(tmp_path: Path):
         helper.write(path, TEXT)
     assert not path.parent.exists()
 
-    helper.write(path, TEXT, parents=True)
+    written = helper.write(path, TEXT, parents=True)
     assert path.read_bytes() == TEXT.encode("utf-8")
+    # A byte count, not a character count: TEXT has one two-byte character.
+    assert written == len(TEXT) + 1

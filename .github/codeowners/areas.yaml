@@ -1563,6 +1563,10 @@ shared:
   owners:
   - runtime
   - ops
+- glob: tests/test_generated_output.py
+  owners:
+  - runtime
+  - ops
 - glob: .github/workflows/pr-xpu.yaml
   owners:
   - xpu
