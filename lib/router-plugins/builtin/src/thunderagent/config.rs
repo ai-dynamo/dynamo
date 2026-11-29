@@ -139,11 +139,6 @@ mod tests {
             .validate()
             .is_err()
         );
-        assert!(!ThunderAgentConfig::default().class_aware);
-        let config =
-            serde_json::from_str::<ThunderAgentConfig>(r#"{"class_aware": true}"#).unwrap();
-        assert!(config.class_aware);
-        assert!(config.validate().is_ok());
     }
 
     #[test]

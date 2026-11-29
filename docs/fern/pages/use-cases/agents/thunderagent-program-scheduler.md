@@ -92,7 +92,7 @@ To see ledger changes, enable DEBUG for the `thunderagent` log target before sta
 export DYN_LOG='info,thunderagent=debug'
 ```
 
-Each lifecycle event that changes the ledger reports counts of active, paused, and marked-for-pause programs, turns in flight, and tracked requests. Events that change nothing are silent. With `class_aware: true`, a turn that pauses lower-class programs to take a seat logs `ThunderAgent paused lower-class programs for a higher-class turn`, with the turn's class rank, the worker, and the number of programs paused. A pause past `pause_threshold` does not log this line. Log snapshots use stored counts without scanning programs or requests, and log emission happens after releasing the ledger lock.
+Each lifecycle event that changes the ledger reports counts of active, paused, and marked-for-pause programs, turns in flight, and tracked requests. Events that change nothing are silent. With `class_aware: true`, a turn that pauses lower-class programs to take a seat logs `ThunderAgent paused lower-class programs for a higher-class turn`, with the turn's request ID and class rank, the worker, and the number of programs paused. A pause past `pause_threshold` does not log this line. Log snapshots use stored counts without scanning programs or requests, and log emission happens after releasing the ledger lock.
 
 ## Python Router Prototype
 

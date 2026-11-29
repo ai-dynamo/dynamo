@@ -254,15 +254,26 @@ impl DispatchGate for ThunderAgentGate {
             return;
         };
         let capacities = self.inner.capacities();
-        let changed = self.inner.state.lock().dispatched(
+        let class_rank = head.class_rank();
+        let (changed, paused) = self.inner.state.lock().dispatched(
             request_id,
             target,
-            Some(head.class_rank()),
+            Some(class_rank),
             &capacities,
             Instant::now(),
         );
         if changed {
             self.inner.notify();
+        }
+        if paused > 0 {
+            tracing::debug!(
+                target: "thunderagent",
+                request_id,
+                class_rank,
+                worker = ?target,
+                paused_programs = paused,
+                "ThunderAgent paused lower-class programs for a higher-class turn"
+            );
         }
     }
 

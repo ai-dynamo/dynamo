@@ -12,6 +12,9 @@
 //! - `recheck_1000_held_class_aware`: the same wake with `class_aware: true`. Every program and
 //!   head is of one class, so no head can take a seat and each held check also asks whether
 //!   pausing lower-class programs would make room.
+//! - `recheck_1000_held_mixed_class_aware`: the same, with held heads alternating between new
+//!   sessions and paused programs' next turns, as one class's lane heads do on a wake. Extra
+//!   turns displace programs from the full ranks first, so some programs are paused.
 //! - `check_held_retention_passed`: the same check once every program's retention deadline has
 //!   passed. Built on a paused clock so every program expires at once: the first check settles
 //!   them all, the rest size room from the settled charges.
@@ -244,6 +247,22 @@ impl Ledger {
         ledger
     }
 
+    /// Queues a next turn for each of `sessions` and returns those whose turn is held: the
+    /// paused programs, which no rank has room to resume.
+    fn hold_paused_turns(&mut self, sessions: impl Iterator<Item = usize>) -> Vec<usize> {
+        sessions
+            .filter(|&index| {
+                let id = format!("resume-{index}");
+                let session = session(index);
+                classify(self.classifier.as_mut(), &id, &session);
+                matches!(
+                    self.gate.check(&head(&id, &session)),
+                    DispatchDecision::Hold { .. }
+                )
+            })
+            .collect()
+    }
+
     /// One continuing turn of `session_index`: dispatched, then completed.
     fn turn(&mut self, session_index: usize) {
         let id = format!("turn-{}", self.next_request);
@@ -336,6 +355,34 @@ fn bench(c: &mut Criterion) {
             b.iter(|| {
                 for index in 0..HELD {
                     check_held(class_aware.gate.as_ref(), programs, index);
+                }
+            })
+        });
+
+        // Each extra turn of a new session overfills its rank, which pauses one program.
+        let mut mixed = Ledger::new(programs, workers, Fill::Exact, true);
+        let displaced = programs + HELD..programs + HELD + HELD / 2;
+        for index in displaced.clone() {
+            mixed.turn(index);
+        }
+        let paused_turns = mixed.hold_paused_turns((0..programs).chain(displaced));
+        assert!(!paused_turns.is_empty(), "extra turns must pause programs");
+        let session_0 = session(programs);
+        assert!(
+            matches!(
+                mixed.gate.check(&head("held-0", &session_0)),
+                DispatchDecision::Hold { .. }
+            ),
+            "the ranks stay full, so a new session is still held"
+        );
+        group.bench_function("recheck_1000_held_mixed_class_aware", |b| {
+            b.iter(|| {
+                for index in 0..HELD / 2 {
+                    check_held(mixed.gate.as_ref(), programs, index);
+                    let session_index = paused_turns[index % paused_turns.len()];
+                    let id = format!("resume-{session_index}");
+                    let session = session(session_index);
+                    criterion::black_box(mixed.gate.check(&head(&id, &session)));
                 }
             })
         });

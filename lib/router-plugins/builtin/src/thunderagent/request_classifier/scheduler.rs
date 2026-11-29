@@ -163,8 +163,9 @@ pub(crate) struct State {
     /// refused without walking the ranks, so a gate wake costs O(held lanes), not O(held
     /// lanes x ranks).
     room_cache: Option<RoomCache>,
-    /// With `class_aware`, the roomiest rank for a held head once lower-class idle programs
-    /// pause, for one head rank and ceiling, so a gate wake asks the ranks once per class.
+    /// With `class_aware`, the roomiest rank for a held head of one class once lower-class
+    /// idle programs pause, under both ceilings, so a gate wake walks the ranks once per
+    /// class whether its held heads are new or paused programs.
     preemption_cache: Option<PreemptionCache>,
 }
 
@@ -173,9 +174,11 @@ struct PreemptionCache {
     snapshot_id: u64,
     usage_version: u64,
     class_rank: usize,
-    resume: bool,
-    /// The roomiest rank and its room, if any rank is live.
-    best: Option<(usize, WorkerWithDpRank)>,
+    /// The room and roomiest rank under the full capacity, ties to the lowest worker id, if
+    /// any rank is live.
+    new_program: Option<(usize, Reverse<WorkerWithDpRank>)>,
+    /// The same under the resume ceiling.
+    resume: Option<(usize, Reverse<WorkerWithDpRank>)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -364,7 +367,8 @@ impl State {
     /// The host took `request_id` out of the queue for `target`. Commits the admission the last
     /// [`Self::check`] permitted, then rebalances; returns whether anything a held head could
     /// depend on changed: a program left or paused, resumed, or lost its rank. Taking room for
-    /// the dispatched turn frees nothing, so the common case does not wake the queue.
+    /// the dispatched turn frees nothing, so the common case does not wake the queue. Also
+    /// returns how many lower-class programs it paused to seat the turn.
     /// `class_rank` is the turn's policy-class rank, `None` when the gate never saw the turn.
     pub(crate) fn dispatched(
         &mut self,
@@ -373,12 +377,12 @@ impl State {
         class_rank: Option<usize>,
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
-    ) -> bool {
+    ) -> (bool, usize) {
         let Some(request) = self.requests.get(request_id) else {
-            return false;
+            return (false, 0);
         };
         if request.phase == RequestPhase::Dispatched {
-            return false;
+            return (false, 0);
         }
         let session_id = request.session_id.clone();
         let input_tokens = request.input_tokens;
@@ -393,15 +397,6 @@ impl State {
             }
             _ => 0,
         };
-        if preempted > 0 {
-            tracing::debug!(
-                target: "thunderagent",
-                class_rank,
-                worker = ?target,
-                paused_programs = preempted,
-                "ThunderAgent paused lower-class programs for a higher-class turn"
-            );
-        }
         let class_rank = class_rank.unwrap_or(0);
 
         // A final turn's program leaves now, so its rank has room a held head may take.
@@ -441,7 +436,10 @@ impl State {
             request.prior_program = prior;
             request.began_program = true;
         }
-        self.reconcile(capacities, now) || freed || preempted > 0
+        (
+            self.reconcile(capacities, now) || freed || preempted > 0,
+            preempted,
+        )
     }
 
     pub(crate) fn on_event(
@@ -459,7 +457,9 @@ impl State {
             {
                 // The host dispatched without asking the gate (a class that never queues):
                 // commit as if it had, with the worker it chose.
-                return self.dispatched(&request_id, Some(worker), None, capacities, now);
+                return self
+                    .dispatched(&request_id, Some(worker), None, capacities, now)
+                    .0;
             }
             ClassifyEvent::Sent { request_id, worker } => self.sent(&request_id, worker),
             ClassifyEvent::Completed {
@@ -693,47 +693,60 @@ impl State {
         capacities: &WorkerCapacitySnapshot,
         resume: bool,
     ) -> Option<WorkerWithDpRank> {
-        let ceiling = self.admission_ceiling(resume);
         if let Some(pin) = pinned {
             let capacity = capacities.capacity(pin)?;
-            let room = self.preemptible_room(pin, capacity, ceiling, class_rank);
+            let room =
+                self.preemptible_room(pin, capacity, self.admission_ceiling(resume), class_rank);
             return (capacities.is_live(pin) && room >= required).then_some(pin);
         }
         let cached = self.preemption_cache.filter(|cache| {
             cache.snapshot_id == capacities.id()
                 && cache.usage_version == self.usage_version
                 && cache.class_rank == class_rank
-                && cache.resume == resume
         });
-        let best = match cached {
-            Some(cache) => cache.best,
+        let cache = match cached {
+            Some(cache) => cache,
             None => {
-                let best = capacities
-                    .iter()
-                    .filter(|(worker, _)| capacities.is_live(*worker))
-                    .map(|(worker, capacity)| {
-                        (
-                            self.preemptible_room(worker, capacity, ceiling, class_rank),
-                            worker,
-                        )
-                    })
-                    .max_by_key(|(room, worker)| (*room, Reverse(*worker)));
-                self.preemption_cache = Some(PreemptionCache {
+                let resume_ceiling = self.admission_ceiling(true);
+                let mut cache = PreemptionCache {
                     snapshot_id: capacities.id(),
                     usage_version: self.usage_version,
                     class_rank,
-                    resume,
-                    best,
-                });
-                best
+                    new_program: None,
+                    resume: None,
+                };
+                for (worker, capacity) in capacities.iter() {
+                    if !capacities.is_live(worker) {
+                        continue;
+                    }
+                    // The preemptible charge does not depend on the ceiling, so one walk of the
+                    // rank's programs sizes both.
+                    let used = self.normal_usage.get(&worker).copied().unwrap_or(0);
+                    let preemptible = self.preemptible_charge(worker, class_rank);
+                    let room =
+                        |limit: usize| limit.saturating_add(preemptible).saturating_sub(used);
+                    cache.new_program = cache
+                        .new_program
+                        .max(Some((room(capacity), Reverse(worker))));
+                    cache.resume = cache.resume.max(Some((
+                        room(scale_tokens(capacity, resume_ceiling)),
+                        Reverse(worker),
+                    )));
+                }
+                self.preemption_cache = Some(cache);
+                cache
             }
         };
+        let best = if resume {
+            cache.resume
+        } else {
+            cache.new_program
+        };
         best.filter(|(room, _)| *room >= required)
-            .map(|(_, worker)| worker)
+            .map(|(_, Reverse(worker))| worker)
     }
 
-    /// Free room on `worker` under `ceiling`, plus the charges of its active, acting programs
-    /// not yet marked to pause whose class ranks below `class_rank` (a larger rank number).
+    /// Free room on `worker` under `ceiling`, plus [`Self::preemptible_charge`].
     fn preemptible_room(
         &self,
         worker: WorkerWithDpRank,
@@ -742,8 +755,15 @@ impl State {
         class_rank: usize,
     ) -> usize {
         let used = self.normal_usage.get(&worker).copied().unwrap_or(0);
-        let preemptible = self
-            .active_by_worker
+        scale_tokens(capacity, ceiling)
+            .saturating_add(self.preemptible_charge(worker, class_rank))
+            .saturating_sub(used)
+    }
+
+    /// The charges of `worker`'s active, acting programs not yet marked to pause whose class
+    /// ranks below `class_rank` (a larger rank number).
+    fn preemptible_charge(&self, worker: WorkerWithDpRank, class_rank: usize) -> usize {
+        self.active_by_worker
             .get(&worker)
             .into_iter()
             .flatten()
@@ -755,10 +775,7 @@ impl State {
             })
             .filter_map(|program| self.program_charge(program))
             .map(|(_, tokens)| tokens)
-            .fold(0usize, usize::saturating_add);
-        scale_tokens(capacity, ceiling)
-            .saturating_add(preemptible)
-            .saturating_sub(used)
+            .fold(0usize, usize::saturating_add)
     }
 
     /// Pauses idle programs of classes below `class_rank` on `target`, lowest class first, then
@@ -1455,9 +1472,9 @@ mod tests {
         worker: WorkerWithDpRank,
         caps: &WorkerCapacitySnapshot,
         now: Instant,
-    ) -> bool {
+    ) {
         register(state, request_id, session_id, tokens, now);
-        state.dispatched(request_id, Some(worker), Some(class_rank), caps, now)
+        state.dispatched(request_id, Some(worker), Some(class_rank), caps, now);
     }
 
     #[test]
@@ -1472,7 +1489,10 @@ mod tests {
         assert!(state.programs.is_empty());
 
         // Taking room for a new program frees nothing a held head could use.
-        assert!(!state.dispatched("a1", Some(worker(1)), Some(0), &caps, now));
+        assert_eq!(
+            state.dispatched("a1", Some(worker(1)), Some(0), &caps, now),
+            (false, 0)
+        );
         let program = &state.programs["a"];
         assert_eq!(program.lifecycle, ProgramLifecycle::Active);
         assert_eq!(program.assigned_worker, Some(worker(1)));
@@ -1856,7 +1876,10 @@ mod tests {
 
         // The commit pauses the smallest lower-class program, which is enough, and wakes the
         // queue.
-        assert!(state.dispatched("p1", Some(worker(1)), Some(0), &caps, now));
+        assert_eq!(
+            state.dispatched("p1", Some(worker(1)), Some(0), &caps, now),
+            (true, 1)
+        );
         assert_eq!(state.programs["l2"].lifecycle, ProgramLifecycle::Paused);
         assert_eq!(state.programs["l1"].lifecycle, ProgramLifecycle::Active);
         assert_eq!(state.programs["h"].lifecycle, ProgramLifecycle::Active);
@@ -1915,5 +1938,53 @@ mod tests {
         assert_eq!(state.programs["r"].lifecycle, ProgramLifecycle::Active);
         assert_eq!(state.programs["r"].status, ProgramStatus::Reasoning);
         assert_eq!(state.programs["g"].lifecycle, ProgramLifecycle::Active);
+    }
+
+    #[test]
+    fn class_aware_paused_program_resumes_by_pausing_idle_lower_class_programs() {
+        // Resume ceiling 0.8 of 1,000: 800.
+        let mut state = state(ThunderAgentConfig {
+            pause_threshold: 0.9,
+            pause_target: 0.7,
+            resume_hysteresis: 0.1,
+            class_aware: true,
+            ..config()
+        });
+        let caps = capacities(&[(1, 1_000)]);
+        let now = Instant::now();
+        // p of the first class is idle (charge 300) when b's turn of the second class takes
+        // the rank to 1,000: p is the only idle program, so it pauses.
+        dispatch(&mut state, "p1", "p", 200, 0, worker(1), &caps, now);
+        complete(&mut state, "p1", worker(1), 200, &caps, now);
+        dispatch(&mut state, "b1", "b", 600, 1, worker(1), &caps, now);
+        complete(&mut state, "b1", worker(1), 600, &caps, now);
+        assert_eq!(state.programs["p"].lifecycle, ProgramLifecycle::Paused);
+        assert_eq!(state.normal_usage[&worker(1)], 700);
+
+        // p resumes with 300 under the resume ceiling, 100 free, and n is new with 500 under
+        // the full capacity, 300 free. Both fit once b pauses; a head of b's class does not.
+        register(&mut state, "p2", "p", 200, now);
+        register(&mut state, "n1", "n", 400, now);
+        for _ in 0..2 {
+            assert_eq!(state.check("p2", 0, &caps, now), go(Some(worker(1))));
+            assert_eq!(state.check("n1", 0, &caps, now), go(Some(worker(1))));
+        }
+        // One walk of the ranks answers the class's new and paused heads.
+        let cache = state.preemption_cache.unwrap();
+        assert_eq!(cache.new_program, Some((1_000, Reverse(worker(1)))));
+        assert_eq!(cache.resume, Some((800, Reverse(worker(1)))));
+        assert!(matches!(
+            state.check("p2", 1, &caps, now),
+            DispatchDecision::Hold { .. }
+        ));
+
+        assert_eq!(
+            state.dispatched("p2", Some(worker(1)), Some(0), &caps, now),
+            (true, 1)
+        );
+        assert_eq!(state.programs["b"].lifecycle, ProgramLifecycle::Paused);
+        assert_eq!(state.programs["p"].lifecycle, ProgramLifecycle::Active);
+        assert_eq!(state.programs["p"].assigned_worker, Some(worker(1)));
+        assert_eq!(state.normal_usage[&worker(1)], 300);
     }
 }
