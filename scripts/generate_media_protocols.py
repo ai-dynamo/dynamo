@@ -232,7 +232,11 @@ def generate(out_dir: Path) -> None:
                 ],
                 check=True,
             )
-            shutil.copy(model, out_dir / model.name)
+            # The code generator writes text in the platform's newline
+            # style; writing bytes keeps the model LF, as --check expects.
+            generated_output.write(
+                out_dir / model.name, model.read_text(encoding="utf-8")
+            )
 
 
 def main() -> int:

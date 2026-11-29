@@ -66,7 +66,6 @@ NAV_YML = FERN_DIR / "index.yml"
 OVERVIEW_MDX = FERN_DIR / "pages" / "recipes" / "model-recipes" / "overview.mdx"
 STYLES_TSX = FERN_DIR / "components" / "RecipeStyles.tsx"
 
-# The shared generated-output helper lives in the repository's root scripts/.
 if str(FERN_DIR.parents[1] / "scripts") not in sys.path:
     sys.path.append(str(FERN_DIR.parents[1] / "scripts"))
 import generated_output  # noqa: E402

@@ -41,7 +41,6 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_FERN_ROOT = SCRIPT_DIR.parent
 REPO_ROOT = SCRIPT_DIR.parent.parent.parent
 
-# The shared generated-output helper lives in the repository's root scripts/.
 if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.append(str(REPO_ROOT / "scripts"))
 import generated_output  # noqa: E402

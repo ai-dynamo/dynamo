@@ -57,7 +57,6 @@ OUT = ROOT / "components" / "publisher-logos.generated.ts"
 SIZE = 48
 UA = "Mozilla/5.0"
 
-# The shared generated-output helper lives in the repository's root scripts/.
 if str(ROOT.parents[1] / "scripts") not in sys.path:
     sys.path.append(str(ROOT.parents[1] / "scripts"))
 import generated_output  # noqa: E402

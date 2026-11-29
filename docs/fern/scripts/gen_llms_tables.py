@@ -83,7 +83,6 @@ ASSETS_DIR = SCRIPT_DIR.parent / "assets"
 JSON_PATH = ASSETS_DIR / "releases.json"
 ATOM_PATH = ASSETS_DIR / "releases-atom.xml"
 
-# The shared generated-output helper lives in the repository's root scripts/.
 if str(SCRIPT_DIR.parents[2] / "scripts") not in sys.path:
     sys.path.append(str(SCRIPT_DIR.parents[2] / "scripts"))
 import generated_output  # noqa: E402

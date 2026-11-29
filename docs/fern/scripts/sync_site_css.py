@@ -25,7 +25,6 @@ BLOCK = re.compile(
     re.DOTALL,
 )
 
-# The shared generated-output helper lives in the repository's root scripts/.
 if str(ROOT.parents[1] / "scripts") not in sys.path:
     sys.path.append(str(ROOT.parents[1] / "scripts"))
 import generated_output  # noqa: E402
