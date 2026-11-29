@@ -1,7 +1,7 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Model Storage Overview
+title: Model Storage
 subtitle: Choose Kubernetes storage for model weights, compilation artifacts, and shared caches
 ---
 
@@ -39,3 +39,5 @@ Storage is especially important for large models and multi-node deployments. A s
 1. Pick the storage guide that matches your cloud provider.
 2. Create or verify the storage class and persistent volume claims.
 3. Follow [Shared Storage for Model Caching](../install-dynamo.md#shared-storage-for-model-caching) to connect the storage to a Dynamo deployment.
+
+To download each model once and serve it to every worker, or to stream weights from a running worker to new replicas, add Model Express: see [Deploy Model Express on Kubernetes](../../../developer-guide/knowledge-base/modular-components/model-express/deploy-model-express-kubernetes.mdx).

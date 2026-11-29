@@ -1,7 +1,7 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Installation Guide
+title: Install Dynamo on Kubernetes
 subtitle: Install accelerator support and the Dynamo Platform on Kubernetes.
 ---
 
