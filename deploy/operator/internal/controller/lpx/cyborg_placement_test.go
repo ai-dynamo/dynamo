@@ -348,16 +348,18 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 	bound, degraded := lpxv1alpha1.RequestPhaseBound, lpxv1alpha1.RequestPhaseDegraded
 
 	// The Cyborg PodClique of workload replica 0, with the placement label of its template.
-	clique := &grovev1alpha1.PodClique{Name: "pcs-0-lpx-0-cond", Namespace: "default", UID: "clique-uid", ResourceVersion: "1", Labels: map[string]string{
-		cyborgPlacementLabel: cyborgPlacementPerFabricPod,
-	}}
+	clique := &grovev1alpha1.PodClique{
+		Name: "pcs-0-lpx-0-cond", Namespace: "default", UID: "clique-uid", ResourceVersion: "1",
+		Labels:      map[string]string{cyborgPlacementLabel: cyborgPlacementPerFabricPod},
+		Annotations: map[string]string{lpxv1alpha1.PodRoleAnnotation: lpxv1alpha1.PodRoleCyborgWorker},
+	}
 	// A Pod that no Node has, with these scheduling gates.
 	gated := func(index int, gates ...corev1.PodSchedulingGate) *corev1.Pod {
 		pod := newTestCyborgPod(clique, index)
 		pod.Spec.SchedulingGates = gates
 		return pod
 	}
-	// A Pod that the scheduler bound before the controller pinned it.
+	// A Pod without a gate that the scheduler bound to node.
 	scheduled := func(index int, node string) *corev1.Pod {
 		pod := gated(index)
 		pod.Spec.NodeName = node
@@ -384,6 +386,8 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 	request := func(name string, phase lpxv1alpha1.RequestPhase, fabricPods ...string) *lpxv1alpha1.LPUPipelineRequest {
 		return newTestPlacedPipelineRequest(name, "pcs-0-lpx", 0, phase, fabricPods...)
 	}
+	changed := request("target", bound, "b")
+	changed.Generation++
 
 	for _, tc := range []struct {
 		name string
@@ -401,6 +405,8 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 		// wantGates are the scheduling gates of the first Pod that stays, when not nil.
 		wantGates    []corev1.PodSchedulingGate
 		wantCapacity int32
+		// wantErr is a part of the error of the pass, when not empty.
+		wantErr string
 	}{
 		{
 			name:     "in a provision, a Pod takes the fabric pod, the rank and the replica index of its Grove index, also before the Pods with lower indexes exist",
@@ -422,22 +428,11 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			want: []string{"0 a 0/0"}, wantGates: []corev1.PodSchedulingGate{quota}, wantCapacity: 1,
 		},
 		{
-			name:     "a Pod without the gate of its template is pinned while Grove's gate holds it",
-			replicas: 1, capacity: 1, nodes: nodes("a"),
-			pods: []*corev1.Pod{gated(0, grove)},
-			want: []string{"0 a 0/0"}, wantGates: []corev1.PodSchedulingGate{grove}, wantCapacity: 1,
-		},
-		{
-			name:     "a Pod without a gate gets no pin: Kubernetes accepts no node selector on it",
-			replicas: 1, capacity: 1, nodes: nodes("a"),
-			pods: []*corev1.Pod{gated(0)},
-			want: []string{"0 -"}, wantCapacity: 1,
-		},
-		{
-			name:     "a Pod that was scheduled before its pin keeps the position of its Node, and a Pod without a position is removed",
-			replicas: 1, capacity: 2, nodes: nodes("a", "b"),
-			pods: []*corev1.Pod{scheduled(0, "gpu-b"), scheduled(1, "gpu-b"), scheduled(2, "node-without-fabric-pod")},
-			want: []string{"0 b 0/0"}, wantCapacity: 2,
+			name:     "a Pod without the placement gate gets no placement, in whatever state, and does not stop the Pod after it: Grove must keep the gates of the template",
+			replicas: 1, capacity: 4, nodes: nodes("a", "b", "c", "d"),
+			pods: []*corev1.Pod{gated(0, grove), gated(1), scheduled(2, "gpu-c"), gated(3, placement)},
+			want: []string{"0 -", "1 -", "2 -", "3 d 0/3"}, wantCapacity: 4,
+			wantErr: "ai-dynamo/grove#1019",
 		},
 		{
 			name:     "only the fabric pods that the node selector of the PodClique can select get Pods",
@@ -510,11 +505,11 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			want:     []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 2,
 		},
 		{
-			name:     "while a lower capacity is pending, a scheduled Pod without a position stays for Grove's scale-in: Grove would replace it",
+			name:     "the plan of an earlier generation of a request selects no fabric pods",
 			replicas: 1, capacity: 2, nodes: nodes("a", "b"),
-			requests: []*lpxv1alpha1.LPUPipelineRequest{request("target", bound, "a")},
-			pods:     []*corev1.Pod{placed(0, "a", 0), scheduled(1, "gpu-b")},
-			want:     []string{"0 a 0/0", "1 -"}, wantCapacity: 1,
+			requests: []*lpxv1alpha1.LPUPipelineRequest{changed},
+			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0)},
+			want:     []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 2,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -547,7 +542,11 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			t.Log("When the controller reconciles the placement")
 			err := r.reconcileCyborgPlacement(ctx,
 				pcs, map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg}, map[string]*grovev1alpha1.PodClique{observed.Name: observed}, requests)
-			require.NoError(t, err)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
 
 			t.Log("Then the Pods and the capacity of the PodClique are these")
 			pods := listTestCyborgPods(t, ctx, r.Client, observed)
@@ -576,10 +575,10 @@ func TestLPXCyborgPlacementContinuesPastOnePodClique(t *testing.T) {
 	pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grovev1alpha1.PodCliqueScalingGroupConfig{{Name: "lpx", CliqueNames: []string{"cond"}}}
 	pcsg := &grovev1alpha1.PodCliqueScalingGroup{Name: "pcs-0-lpx", Namespace: "default"}
 	pcsg.Spec.Replicas = 2
-	placed := map[string]string{cyborgPlacementLabel: cyborgPlacementPerFabricPod}
-	unselectable := &grovev1alpha1.PodClique{Name: "pcs-0-lpx-0-cond", Namespace: "default", UID: "clique-0", ResourceVersion: "1", Labels: placed}
+	placed, role := map[string]string{cyborgPlacementLabel: cyborgPlacementPerFabricPod}, map[string]string{lpxv1alpha1.PodRoleAnnotation: lpxv1alpha1.PodRoleCyborgWorker}
+	unselectable := &grovev1alpha1.PodClique{Name: "pcs-0-lpx-0-cond", Namespace: "default", UID: "clique-0", ResourceVersion: "1", Labels: placed, Annotations: role}
 	unselectable.Spec.Replicas, unselectable.Spec.PodSpec.NodeSelector = 1, map[string]string{"pool": "wrong"}
-	selectable := &grovev1alpha1.PodClique{Name: "pcs-0-lpx-1-cond", Namespace: "default", UID: "clique-1", ResourceVersion: "1", Labels: placed}
+	selectable := &grovev1alpha1.PodClique{Name: "pcs-0-lpx-1-cond", Namespace: "default", UID: "clique-1", ResourceVersion: "1", Labels: placed, Annotations: role}
 	selectable.Spec.Replicas = 1
 	r := &graphReconciler{
 		Client: newLPXTestClient(t, unselectable, selectable, newTestReleasedCyborgPod(selectable, 0), newTestFabricPodNode("gpu-a", "a", "pool", "gpu")),
@@ -594,6 +593,41 @@ func TestLPXCyborgPlacementContinuesPastOnePodClique(t *testing.T) {
 	require.Equal(t, []string{"0 a 0/0"}, describeTestCyborgPods(listTestCyborgPods(t, ctx, r.Client, selectable)))
 }
 
+func TestLPXCyborgPlacementSelectsOnlyCyborgPodCliques(t *testing.T) {
+	ctx := t.Context()
+
+	t.Log("An operator before the placement let a user set the placement label on an Agent role, and on a Cyborg role with a different value")
+	pcs := &grovev1alpha1.PodCliqueSet{Name: "pcs", Namespace: "default"}
+	pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Spec: grovev1alpha1.PodCliqueSpec{Replicas: 1}}}
+	pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grovev1alpha1.PodCliqueScalingGroupConfig{{Name: "lpx", CliqueNames: []string{"cond"}}}
+	pcsg := &grovev1alpha1.PodCliqueScalingGroup{Name: "pcs-0-lpx", Namespace: "default"}
+	pcsg.Spec.Replicas = 2
+	agent := &grovev1alpha1.PodClique{
+		Name: "pcs-0-lpx-0-cond", Namespace: "default", UID: "clique-0", ResourceVersion: "1",
+		Labels:      map[string]string{cyborgPlacementLabel: cyborgPlacementPerFabricPod},
+		Annotations: map[string]string{lpxv1alpha1.PodRoleAnnotation: lpxv1alpha1.PodRoleAgent},
+	}
+	otherMode := &grovev1alpha1.PodClique{
+		Name: "pcs-0-lpx-1-cond", Namespace: "default", UID: "clique-1", ResourceVersion: "1",
+		Labels:      map[string]string{cyborgPlacementLabel: "false"},
+		Annotations: map[string]string{lpxv1alpha1.PodRoleAnnotation: lpxv1alpha1.PodRoleCyborgWorker},
+	}
+	agent.Spec.Replicas, otherMode.Spec.Replicas = 3, 3
+	r := &graphReconciler{
+		Client: newLPXTestClient(t, agent, otherMode, newTestReleasedCyborgPod(agent, 0), newTestReleasedCyborgPod(otherMode, 0), newTestFabricPodNode("gpu-a", "a")),
+		config: &configv1alpha1.OperatorConfiguration{},
+	}
+
+	t.Log("The placement changes no Pod and no capacity of these PodCliques")
+	require.NoError(t, r.reconcileCyborgPlacement(ctx, pcs,
+		map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg}, map[string]*grovev1alpha1.PodClique{agent.Name: agent, otherMode.Name: otherMode}, nil))
+	for _, clique := range []*grovev1alpha1.PodClique{agent, otherMode} {
+		require.Equal(t, []string{"0 -"}, describeTestCyborgPods(listTestCyborgPods(t, ctx, r.Client, clique)), clique.Name)
+		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(clique), clique))
+		require.Equal(t, int32(3), clique.Spec.Replicas, clique.Name)
+	}
+}
+
 func TestLPXCyborgPlacementDoesNotScaleFromAnOldObservation(t *testing.T) {
 	ctx := t.Context()
 
@@ -603,9 +637,11 @@ func TestLPXCyborgPlacementDoesNotScaleFromAnOldObservation(t *testing.T) {
 	pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grovev1alpha1.PodCliqueScalingGroupConfig{{Name: "lpx", CliqueNames: []string{"cond"}}}
 	pcsg := &grovev1alpha1.PodCliqueScalingGroup{Name: "pcs-0-lpx", Namespace: "default"}
 	pcsg.Spec.Replicas = 1
-	observed := &grovev1alpha1.PodClique{Name: "pcs-0-lpx-0-cond", Namespace: "default", UID: "clique-uid", ResourceVersion: "1", Labels: map[string]string{
-		cyborgPlacementLabel: cyborgPlacementPerFabricPod,
-	}}
+	observed := &grovev1alpha1.PodClique{
+		Name: "pcs-0-lpx-0-cond", Namespace: "default", UID: "clique-uid", ResourceVersion: "1",
+		Labels:      map[string]string{cyborgPlacementLabel: cyborgPlacementPerFabricPod},
+		Annotations: map[string]string{lpxv1alpha1.PodRoleAnnotation: lpxv1alpha1.PodRoleCyborgWorker},
+	}
 	observed.Spec.Replicas = 1
 	r := &graphReconciler{
 		Client: newLPXTestClient(t, observed.DeepCopy(), newTestFabricPodNode("gpu-a", "a"), newTestFabricPodNode("gpu-b", "b")),
@@ -617,10 +653,10 @@ func TestLPXCyborgPlacementDoesNotScaleFromAnOldObservation(t *testing.T) {
 	current.Labels = nil
 	require.NoError(t, r.Update(ctx, current))
 
-	t.Log("The placement does not scale the PodClique that it no longer owns, and reports no error: the new version starts a new pass")
+	t.Log("The placement does not scale the PodClique that it no longer owns, and the conflict starts a new pass")
 	err := r.reconcileCyborgPlacement(ctx, pcs,
 		map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg}, map[string]*grovev1alpha1.PodClique{observed.Name: observed}, nil)
-	require.NoError(t, err)
+	require.True(t, apierrors.IsConflict(err), "%v", err)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(current), current))
 	require.Equal(t, int32(1), current.Spec.Replicas)
 }
@@ -701,7 +737,6 @@ func newTestReleasedCyborgPod(clique *grovev1alpha1.PodClique, index int) *corev
 	return pod
 }
 
-// testCyborgPodSerial numbers the Pods that replaceTestCyborgPods creates.
 var testCyborgPodSerial atomic.Int64
 
 // replaceTestCyborgPods plays the part of Grove while clique has fewer live Pods
@@ -804,7 +839,6 @@ func testCyborgRanks(pods []*corev1.Pod) []string {
 	return ranks
 }
 
-// testCyborgFabricPods returns the recorded fabric pod of every Pod, in the given order.
 func testCyborgFabricPods(pods []*corev1.Pod) []string {
 	fabricPods := make([]string, 0, len(pods))
 	for _, pod := range pods {

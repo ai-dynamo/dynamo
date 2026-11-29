@@ -211,8 +211,10 @@ func podCliqueScalingGroupPredicate() predicate.Funcs {
 }
 
 // hasCyborgPlacement selects the Cyborg PodCliques, and their Pods, that this
-// controller places by fabric pod. Grove copies the label of the PodClique
-// template to the PodClique and to its Pods.
+// controller places by fabric pod. Grove copies the label and the annotations of
+// the PodClique template to the PodClique and to its Pods. A label that an
+// earlier operator version let a user set on a different role selects nothing.
 func hasCyborgPlacement(obj client.Object) bool {
-	return obj.GetLabels()[cyborgPlacementLabel] != ""
+	return obj.GetLabels()[cyborgPlacementLabel] == cyborgPlacementPerFabricPod &&
+		obj.GetAnnotations()[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleCyborgWorker
 }

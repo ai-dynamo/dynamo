@@ -30,7 +30,9 @@ const (
 	// cyborgPlacementAnnotation on the Pod template of a hybrid conductor role selects
 	// how this controller distributes the Cyborg Pods of the role. Its only mode,
 	// cyborgPlacementPerFabricPod, keeps the replica count of the role in each LPU
-	// fabric pod that holds LPUs of the workload replica.
+	// fabric pod that holds LPUs of the workload replica. The annotation is not in
+	// the user documentation: it needs a Grove that keeps the scheduling gates of a
+	// Pod template (ai-dynamo/grove#1019).
 	cyborgPlacementAnnotation   = "lpx.nvidia.com/cyborg-placement"
 	cyborgPlacementPerFabricPod = "per-fabric-pod"
 	// cyborgPlacementLabel is on the Cyborg PodCliques and Pods that this controller
@@ -38,7 +40,7 @@ const (
 	cyborgPlacementLabel = "lpx.nvidia.com/cyborg-placement"
 	// cyborgPlacementGate is the scheduling gate that holds a placed Cyborg Pod until
 	// its pin. It is in the Cyborg Pod template, and Grove must copy the gates of a
-	// template to the Pods that it creates.
+	// template to the Pods that it creates. A Pod without the gate gets no placement.
 	cyborgPlacementGate = "lpx.nvidia.com/fabric-pod-pending"
 	// fabricPodLabel is the Node label that names the LPU fabric pod of a Node.
 	fabricPodLabel = "network.topology.nvidia.com/lpu-fabric-pod"
@@ -132,7 +134,7 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 						continue
 					}
 				}
-				if err := r.placeCyborgPods(ctx, clique, fabricPods, template.Spec.Replicas, nodes.Items, dynamo.GroveScalingBlocked(pcs)); err != nil {
+				if err := r.placeCyborgPods(ctx, clique, fabricPods, template.Spec.Replicas, dynamo.GroveScalingBlocked(pcs)); err != nil {
 					errs = append(errs, err)
 				}
 			}
@@ -143,7 +145,7 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 
 // committedFabricPods returns the sorted fabric pods that hold the LPUs of one
 // workload replica. settled is false until every request of that replica is
-// Bound or Degraded on a committed NodeLocal plan.
+// Bound or Degraded on a committed NodeLocal plan for its current generation.
 func committedFabricPods(requests map[string]*lpxv1alpha1.LPUPipelineRequest, scalingGroup string, replica int32) (fabricPods []string, settled bool) {
 	selected := make(map[string]struct{})
 	for _, request := range requests {
@@ -153,9 +155,11 @@ func committedFabricPods(requests map[string]*lpxv1alpha1.LPUPipelineRequest, sc
 		}
 
 		// A plan that the scheduler has not realized, or is releasing, can still move.
+		// So can the plan of an earlier generation of the request.
 		status := request.Status
 		if !request.DeletionTimestamp.IsZero() || status == nil || status.Committed == nil || status.Committed.Plan.Placement.NodeLocal == nil ||
-			(status.Phase != lpxv1alpha1.RequestPhaseBound && status.Phase != lpxv1alpha1.RequestPhaseDegraded) {
+			(status.Phase != lpxv1alpha1.RequestPhaseBound && status.Phase != lpxv1alpha1.RequestPhaseDegraded) ||
+			!isPipelineRequestDeadlineExempt(request) {
 			return nil, false
 		}
 		for _, partition := range status.Committed.Plan.Placement.NodeLocal.PartitionSelections {
@@ -192,7 +196,7 @@ func eligibleFabricPods(nodes []metav1.PartialObjectMetadata, clique *grovev1alp
 // placeCyborgPods converges one owned Cyborg PodClique on replicas Pods in each of
 // the sorted fabricPods: it pins each new Pod to a fabric pod with an open
 // position, removes the Pods that have no position, and then sets the capacity.
-// nodes holds the metadata of the Nodes that have a fabric pod.
+// A step that fails for one Pod does not stop the steps for the other Pods.
 //
 //nolint:gocyclo // Keep the steps of one placement in order: positions, pins, removals, capacity.
 func (r *graphReconciler) placeCyborgPods(
@@ -200,7 +204,6 @@ func (r *graphReconciler) placeCyborgPods(
 	clique *grovev1alpha1.PodClique,
 	fabricPods []string,
 	replicas int32,
-	nodes []metav1.PartialObjectMetadata,
 	scalingBlocked bool,
 ) error {
 	logger := log.FromContext(ctx).WithValues("podClique", clique.Name)
@@ -274,51 +277,36 @@ func (r *graphReconciler) placeCyborgPods(
 		hold(fabricPod, rank, index)
 	}
 
+	var errs []error
 	for _, pod := range unplaced {
-		gated := slices.Contains(pod.Spec.SchedulingGates, corev1.PodSchedulingGate{Name: cyborgPlacementGate})
-		if !gated {
-			logger.Info("Cyborg Pod has no placement gate, so the scheduler can bind it before its pin; Grove must keep the scheduling gates of a Pod template",
-				"pod", pod.Name, "bound", pod.Spec.NodeName != "")
-		}
-
-		var fabricPod string
-		podIndex := number(pod, grovecommon.LabelPodCliquePodIndex)
 		switch {
-		// A Grove version that replaces the gates of the template can release a Pod
-		// before its pin. That Pod keeps the position that its Node gives it.
-		case pod.Spec.NodeName != "":
-			if node := slices.IndexFunc(nodes, func(node metav1.PartialObjectMetadata) bool { return node.Name == pod.Spec.NodeName }); node >= 0 {
-				fabricPod = nodes[node].Labels[fabricPodLabel]
-			}
-		// Kubernetes accepts a node selector only on a gated Pod.
-		case len(pod.Spec.SchedulingGates) == 0:
+		// Kubernetes accepts a gate only at Pod creation, and a node selector only on a
+		// gated Pod. A Grove that replaces the gates of the template thus makes Pods
+		// that nothing can place, and the placement has no substitute for the gate.
+		case !slices.Contains(pod.Spec.SchedulingGates, corev1.PodSchedulingGate{Name: cyborgPlacementGate}):
+			errs = append(errs, fmt.Errorf("place Cyborg Pod %q: it has no placement gate %s; Grove must keep the scheduling gates of a Pod template (ai-dynamo/grove#1019)",
+				pod.Name, cyborgPlacementGate))
 			continue
 		// Grove removes its gate with a list of the gates that stay, and Kubernetes
 		// refuses that write when a listed gate is gone. The placement gate leaves last.
-		case gated && slices.Contains(pod.Spec.SchedulingGates, corev1.PodSchedulingGate{Name: grovePodGangGate}):
+		case slices.Contains(pod.Spec.SchedulingGates, corev1.PodSchedulingGate{Name: grovePodGangGate}):
 			continue
+		}
+
 		// The Pod with Grove index i takes fabric pod number i / replicas, and
 		// otherwise the first fabric pod with an open position. A provision thus gives
 		// each Pod a position from its index alone, in whatever order the Pods appear.
-		default:
-			candidates := fabricPods
-			if block := podIndex / max(int(replicas), 1); block < len(fabricPods) {
-				candidates = append([]string{fabricPods[block]}, fabricPods...)
-			}
-			if candidate := slices.IndexFunc(candidates, func(fabricPod string) bool { return open[fabricPod] > 0 }); candidate >= 0 {
-				fabricPod = candidates[candidate]
-			}
+		// Grove's scale-in removes a Pod that finds no open position.
+		podIndex := number(pod, grovecommon.LabelPodCliquePodIndex)
+		candidates := fabricPods
+		if block := podIndex / max(int(replicas), 1); block < len(fabricPods) {
+			candidates = append([]string{fabricPods[block]}, fabricPods...)
 		}
-
-		// A bound Pod without a position holds a GPU that no placement uses. Grove's
-		// scale-in removes the other unplaced Pods. While a lower capacity is pending,
-		// Grove replaces each removed Pod, so a removal would start a loop.
-		if open[fabricPod] == 0 {
-			if pod.Spec.NodeName != "" && clique.Spec.Replicas <= capacity {
-				surplus = append(surplus, pod)
-			}
+		candidate := slices.IndexFunc(candidates, func(fabricPod string) bool { return open[fabricPod] > 0 })
+		if candidate < 0 {
 			continue
 		}
+		fabricPod := candidates[candidate]
 
 		// The Pod takes the rank and the replica index of its Grove index when they
 		// are free, and otherwise the lowest free rank and the lowest free replica
@@ -335,20 +323,23 @@ func (r *graphReconciler) placeCyborgPods(
 		// A refused pin keeps its position in this pass: the Pod has a version that
 		// this pass did not observe, and that version can already hold the position.
 		if err := r.pinCyborgPod(ctx, pod, fabricPod, rank, index); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 		hold(fabricPod, rank, index)
 	}
 
 	// Replica writes, and the removals that come before them, wait while Grove defers scaling.
 	if scalingBlocked {
-		return nil
+		return errors.Join(errs...)
 	}
 
-	// A pass can observe a Pod before the cache has its deletion mark, so a second removal is not an error.
+	// The removal is only for the Pod version that this pass classified. A pass can
+	// observe a Pod before the cache has its deletion mark, so a second removal is
+	// not an error.
 	for _, pod := range surplus {
-		if err := client.IgnoreNotFound(r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID})); err != nil {
-			return fmt.Errorf("delete Cyborg Pod %q outside its placement: %w", pod.Name, err)
+		if err := client.IgnoreNotFound(r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion})); err != nil {
+			errs = append(errs, fmt.Errorf("delete Cyborg Pod %q outside its placement: %w", pod.Name, err))
+			continue
 		}
 		logger.Info("Deleted surplus Cyborg Pod", "pod", pod.Name, "fabricPod", pod.Labels[cyborgFabricPodLabel], "node", pod.Spec.NodeName, "fabricPods", fabricPods)
 	}
@@ -360,26 +351,23 @@ func (r *graphReconciler) placeCyborgPods(
 	// that removes no Pod and finds the capacity of live Pods; Grove's scale-in then
 	// removes the Pods that it created, which have no Node.
 	if clique.Spec.Replicas == capacity || (clique.Spec.Replicas > capacity && (len(surplus) > 0 || live != clique.Spec.Replicas)) {
-		return nil
+		return errors.Join(errs...)
 	}
 
 	// Grove can replace this PodClique with one of the same name that the placement
-	// does not own. The resource version refuses a write from an old observation,
-	// and the next version of the PodClique starts a new pass.
-	switch err := updateScale(ctx, r.Client, clique, capacity); {
-	case apierrors.IsConflict(err), apierrors.IsNotFound(err):
-		return nil
-	case err != nil:
-		return fmt.Errorf("scale Cyborg PodClique %q: %w", clique.Name, err)
+	// does not own. The resource version refuses a write from an old observation.
+	// A conflict is an error: not every new version of a PodClique starts a pass.
+	if err := client.IgnoreNotFound(updateScale(ctx, r.Client, clique, capacity)); err != nil {
+		return errors.Join(append(errs, fmt.Errorf("scale Cyborg PodClique %q: %w", clique.Name, err))...)
 	}
 	logger.Info("Scaled Cyborg PodClique for its placement", "replicas", capacity, "fabricPods", fabricPods)
-	return nil
+	return errors.Join(errs...)
 }
 
-// pinCyborgPod records fabricPod, rank and index on the cached Pod. For an unbound
-// Pod, the same write sets the node selector and removes the placement gate: the
-// Pod is never schedulable without its pin, and its containers never start
-// without the labels. A conflict or a missing Pod is not an error, because the
+// pinCyborgPod records fabricPod, rank and index on the cached Pod that the
+// placement gate holds. The same write sets the node selector and removes the
+// placement gate: the Pod is never schedulable without its pin, and its
+// containers never start without the labels. A conflict or a missing Pod is not an error, because the
 // next version of the Pod starts a new pass. Every other refusal is permanent.
 func (r *graphReconciler) pinCyborgPod(ctx context.Context, pod *corev1.Pod, fabricPod string, rank, index int) error {
 	pinned := pod.DeepCopy()
@@ -389,15 +377,13 @@ func (r *graphReconciler) pinCyborgPod(ctx context.Context, pod *corev1.Pod, fab
 	pinned.Labels[cyborgFabricPodLabel] = fabricPod
 	pinned.Labels[cyborgFabricPodRankLabel] = strconv.Itoa(rank)
 	pinned.Labels[cyborgReplicaIndexLabel] = strconv.Itoa(index)
-	if pod.Spec.NodeName == "" {
-		if pinned.Spec.NodeSelector == nil {
-			pinned.Spec.NodeSelector = make(map[string]string)
-		}
-		pinned.Spec.NodeSelector[fabricPodLabel] = fabricPod
-		pinned.Spec.SchedulingGates = slices.DeleteFunc(pinned.Spec.SchedulingGates, func(gate corev1.PodSchedulingGate) bool {
-			return gate.Name == cyborgPlacementGate
-		})
+	if pinned.Spec.NodeSelector == nil {
+		pinned.Spec.NodeSelector = make(map[string]string)
 	}
+	pinned.Spec.NodeSelector[fabricPodLabel] = fabricPod
+	pinned.Spec.SchedulingGates = slices.DeleteFunc(pinned.Spec.SchedulingGates, func(gate corev1.PodSchedulingGate) bool {
+		return gate.Name == cyborgPlacementGate
+	})
 
 	// The cached Pod is a projection, so the write is a patch. A strategic merge
 	// patch removes one gate by name and keeps the gates of other owners, and the
@@ -405,7 +391,7 @@ func (r *graphReconciler) pinCyborgPod(ctx context.Context, pod *corev1.Pod, fab
 	err := r.Patch(ctx, pinned, client.StrategicMergeFrom(pod, client.MergeFromWithOptimisticLock{}))
 	switch {
 	case err == nil:
-		log.FromContext(ctx).Info("Placed Cyborg Pod in fabric pod", "pod", pod.Name, "fabricPod", fabricPod, "rank", rank, "replicaIndex", index, "bound", pod.Spec.NodeName != "")
+		log.FromContext(ctx).Info("Placed Cyborg Pod in fabric pod", "pod", pod.Name, "fabricPod", fabricPod, "rank", rank, "replicaIndex", index)
 		return nil
 	case apierrors.IsConflict(err), apierrors.IsNotFound(err):
 		return nil

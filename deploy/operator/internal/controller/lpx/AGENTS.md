@@ -45,10 +45,12 @@ SPDX-License-Identifier: Apache-2.0
 - Admission prevents removing LPX components or changing them to non-LPX.
   Deleting the DGD removes its LPXGD through owner garbage collection.
   A missing/deleting DGD or incomplete input handoff stops publication; it does
-  not authorize cleanup. A DGD UID mismatch is an error. Disabled integration
-  also leaves existing workloads intact. The Cyborg fabric-pod placement is the
-  exception: it reads only observed objects, so it continues to pin Pods, delete
-  surplus Pods and set the capacity of its PodCliques.
+  not authorize cleanup. A DGD UID mismatch is an error. The Cyborg fabric-pod
+  placement is the exception to a missing DGD or handoff: it reads only observed
+  objects, so it continues to pin Pods, delete surplus Pods and set the capacity
+  of its PodCliques.
+- Disabled integration leaves existing workloads intact and also stops the
+  Cyborg fabric-pod placement: no pass removes a placement gate.
 - Index LPRs by controlling PCS UID, validating the owner's API version and kind
   in the index. Do not add a PCS-name index or namespace-wide request scan.
 - PCS identity derives from the LPXGD UID and stays stable across input edits.
@@ -69,9 +71,10 @@ SPDX-License-Identifier: Apache-2.0
   Do not add ResourceClaim, ResourceClaimTemplate, or DeviceClass watches for it:
   the resolved count does not affect the rendered workload. Lookup failures use
   ordinary error retries, and DGD edits use the existing watch.
-- Cyborg fabric-pod placement is the only reader of Pods and Nodes. Its Pod
-  watch selects only Pods with the placement label, and it reads Node metadata
-  from the cache. Do not widen the Pod watch or add a complete Node cache.
+- Cyborg fabric-pod placement is the only reader of Nodes and the only cause
+  of a Pod watch. The watch selects only the Pods of placed Cyborg PodCliques,
+  and the placement reads Node metadata from the cache. Do not widen the Pod
+  watch or add a complete Node cache. Agent cleanup reads one Pod by name.
 - Do not add a Node watch or a Node event handler. A change of a Node label
   starts no pass. A placement reads the Node labels in its next pass, and only
   before the scheduler commits a plan; a committed placement does not change.
@@ -199,6 +202,11 @@ SPDX-License-Identifier: Apache-2.0
   the placement gate of its template, and only the placement removes it.
 - Set the placement label and the placement gate only on a Cyborg template
   whose Pods this controller pins. A gated Pod that no pass pins never runs.
+  Place a PodClique only when it has the exact label value and the Cyborg role.
+- Grove must copy the scheduling gates of a Pod template to its Pods
+  (ai-dynamo/grove#1019). Do not add a substitute for a Grove that does not:
+  report each Pod without the placement gate as an error, and do not pin it,
+  label it or delete it.
 - Remove the placement gate only in the write that sets the node selector, and
   only after Grove removed its own gate. Grove removes its gate with a list of
   the gates that stay, and Kubernetes refuses that write when a listed gate is
@@ -215,10 +223,16 @@ SPDX-License-Identifier: Apache-2.0
 - Delete surplus Pods before a lower capacity, and write that capacity only in
   a pass that removes no Pod and finds the capacity of live Pods. If Grove
   observes the lower capacity first, it selects the Pods to remove by itself.
-  While a lower capacity is pending, do not delete a Pod without a placement:
-  Grove creates it again.
+  Do not delete a Pod without a placement: Grove's scale-in removes it.
+- Do not hold the position or the numbers of a Pod that has a deletion mark. A
+  new Pod can take them while the old Pod stops.
 - Write the capacity with the observed resource version of the PodClique. Grove
   can replace a PodClique with one of the same name that has no placement label.
+  Return a conflict as an error: the PodClique watch drops some updates, so a
+  new version does not always start a pass. Delete a surplus Pod with its
+  observed UID and resource version.
+- A pin or a removal that fails for one Pod does not stop the other Pods of the
+  PodClique. Return the collected errors after the pass.
 - The placement needs a scheduler that places each pinned Pod by itself, such
   as the default scheduler. KAI schedules the PodClique as one gang and stops
   at a member that cannot run.
