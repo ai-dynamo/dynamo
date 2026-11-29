@@ -82,8 +82,6 @@ ENV GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=/etc/ssl/certs/ca-certificates.crt
 # the distro archives. --only-upgrade skips anything not already installed, so
 # no new packages are added; versions are left unpinned so a cache-busted
 # rebuild picks up the newest patch level (BuildKit reuses this layer otherwise).
-# The packages shared by every runtime image are in
-# container/deps/os-upgrade-packages.txt; image-specific ones follow it inline.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=bind,source=./container/deps/os-upgrade-packages.txt,target=/tmp/os-upgrade-packages.txt,readonly \
     apt-get update -y \

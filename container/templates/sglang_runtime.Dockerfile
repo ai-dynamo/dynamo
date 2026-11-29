@@ -32,8 +32,6 @@ ENV PATH=/usr/local/bin/etcd:$PATH
 # Install the TurboJPEG runtime used by frontend JPEG decoding and bring
 # base-image OS packages up to the current patch releases. --only-upgrade skips
 # anything not already installed while keeping both operations in one layer.
-# The packages shared by every runtime image are in
-# container/deps/os-upgrade-packages.txt; image-specific ones follow it inline.
 # libjemalloc2 lets CPython and C code opt into jemalloc via
 # LD_PRELOAD; it is not preloaded by default.
 RUN --mount=type=bind,source=./container/deps/os-upgrade-packages.txt,target=/tmp/os-upgrade-packages.txt,readonly \

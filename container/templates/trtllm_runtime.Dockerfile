@@ -145,8 +145,6 @@ ENV DYNAMO_HOME=/workspace \
 # - Upgrade already-installed OS packages to the current patch releases.
 #   --only-upgrade adds no packages; versions are unpinned so a cache-busted
 #   rebuild picks up the newest patch level.
-#   The shared packages are in container/deps/os-upgrade-packages.txt;
-#   ca-certificates and libbrotli1 follow it inline.
 #
 # - Restore Triton's default CUDA header/tool paths for SSH-launched ranks that
 #   lack the image ENV (GH-14864). Per-file links inside real directories, so
