@@ -11476,11 +11476,8 @@ pub(crate) mod tests {
         );
     }
 
-    // DIS-3579: GLM 5.2 `strict: false` tools. GLM's chat template writes non-string
-    // values with `tojson` and strings raw, so `-2500` under an integer-or-string
-    // schema is the integer. A quoted scalar under a schema with no string branch
-    // is coerced to the declared type. Legitimate strings, nulls and omitted keys
-    // are kept as written; the parser never adds a missing required key.
+    // GLM's template writes non-strings with `tojson` and strings raw, so `-2500` stays an
+    // integer; quoted scalars coerce without a string branch. Missing keys are never added.
     #[tokio::test]
     async fn glm47_strict_false_arguments_keep_schema_types() {
         let fuzz_amount = serde_json::json!({
