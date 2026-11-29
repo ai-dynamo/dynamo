@@ -12,8 +12,8 @@ image's build even after Ubuntu publishes a newer one.
 The lists differ on purpose: only TensorRT-LLM upgrades ca-certificates, and
 only the sidecar leaves out libbrotli1. So this checks every image's list
 against the independent floor below and those two differences, instead of
-comparing the lists with each other. A step that loses the mount or the
-expansion shrinks to its inline names and fails the floor.
+comparing the lists with each other. Every step must both bind-mount and
+expand the shared list, so a step that goes back to a literal list fails.
 
 `.dockerignore` keeps `container/**/*.Dockerfile` out of the image build
 contexts, so the template cases skip inside the images. The `os-upgrade-list`
@@ -90,8 +90,7 @@ def shared_packages(text: str) -> list[str]:
 def upgrade_list(text: str, shared: list[str]) -> list[str]:
     """Return the packages of the one `--only-upgrade` install in a Dockerfile.
 
-    The shared-list expansion counts only when the same RUN bind-mounts the
-    shared list.
+    The list must expand the shared list, and the same RUN must bind-mount it.
     """
     lines = text.splitlines()
     starts = [
@@ -108,6 +107,7 @@ def upgrade_list(text: str, shared: list[str]) -> list[str]:
     run = max(i for i in range(starts[0] + 1) if lines[i].startswith("RUN "))
     mounted = any(SHARED_MOUNT in line for line in lines[run : starts[0]])
     packages: list[str] = []
+    expanded = False
     for line in lines[starts[0] + 1 :]:
         match = _PACKAGE_LINE.match(line)
         if not match:
@@ -116,10 +116,13 @@ def upgrade_list(text: str, shared: list[str]) -> list[str]:
             packages.append(match.group(1))
         elif mounted:
             packages.extend(shared)
+            expanded = True
         else:
             raise AssertionError(f"expands the shared list without {SHARED_MOUNT}")
         if match.group(2) or not match.group(3):
             break
+    if not expanded:
+        raise AssertionError(f"does not expand {SHARED_LIST}")
     return packages
 
 
@@ -151,6 +154,8 @@ def test_a_list_can_end_with_a_semicolon() -> None:
     assert upgrade_list(text, ["gpg", "perl"]) == ["gpg", "perl", "apt", "zlib1g-dev"]
     with pytest.raises(AssertionError, match="without"):
         upgrade_list(text.replace(SHARED_MOUNT, "--mount=type=cache"), ["gpg"])
+    with pytest.raises(AssertionError, match="does not expand"):
+        upgrade_list(text.replace(SHARED_EXPANSION, "gpg"), ["gpg"])
 
 
 @pytest.mark.parametrize("path", DOCKERFILES)
