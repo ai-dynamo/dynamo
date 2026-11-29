@@ -174,35 +174,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # the distro archives. --only-upgrade skips anything not already installed, so
 # no new packages are added; versions are left unpinned so a cache-busted
 # rebuild picks up the newest patch level (BuildKit reuses this layer otherwise).
+# The packages shared by every runtime image are in
+# container/deps/os-upgrade-packages.txt; image-specific ones follow it inline.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=bind,source=./container/deps/os-upgrade-packages.txt,target=/tmp/os-upgrade-packages.txt,readonly \
     apt-get update -y \
     && apt-get install -y --no-install-recommends --only-upgrade \
-        apt \
-        apt-utils \
-        dirmngr \
-        gnupg \
-        gnupg-utils \
-        gnupg2 \
-        gpg \
-        gpg-agent \
-        gpgconf \
-        gpgsm \
-        gpgv \
-        keyboxd \
-        libapt-pkg6.0t64 \
-        libglib2.0-0t64 \
-        libgnutls30t64 \
-        libperl5.38t64 \
-        libssl3t64 \
-        openssh-client \
-        openssh-server \
-        openssh-sftp-server \
-        openssl \
-        perl \
-        perl-base \
-        perl-modules-5.38 \
-        zlib1g \
-        zlib1g-dev \
+        $(sed -e 's/#.*//' /tmp/os-upgrade-packages.txt) \
     && apt-get clean \
     && update-ca-certificates \
     && rm -rf /var/lib/apt/lists/*

@@ -428,11 +428,14 @@ sidecar:
   - 'Cargo.lock'
   # Compliance policy and baseline changes can fail the sidecar image build.
   - 'container/compliance/**'
+  # The OS package refresh step reads this list.
+  - 'container/deps/os-upgrade-packages.txt'
   - '!**/*.md'
   - '!**/*.rst'
 
 vllm:
   - 'container/deps/requirements.vllm.txt'
+  - 'container/deps/os-upgrade-packages.txt'
   - 'container/deps/vllm/**'
   - 'examples/backends/vllm/**'
   - 'components/src/dynamo/vllm/**'
@@ -444,6 +447,7 @@ vllm:
 
 sglang:
   - 'container/deps/sglang/**'
+  - 'container/deps/os-upgrade-packages.txt'
   - 'examples/backends/sglang/**'
   - 'components/src/dynamo/sglang*/**'
   - 'container/templates/sglang_*'
@@ -454,6 +458,7 @@ sglang:
 
 trtllm:
   - 'container/deps/requirements.trtllm.txt'
+  - 'container/deps/os-upgrade-packages.txt'
   - 'examples/backends/trtllm/**'
   - 'components/src/dynamo/trtllm/**'
   - 'container/templates/trtllm_*'

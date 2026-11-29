@@ -274,7 +274,7 @@ repos:
       pass_filenames: false
       always_run: true
     - id: os-upgrade-list
-      name: Check the OS package refresh lists carry the required packages
+      name: Check the shared OS package refresh list and its five callers
       entry: python3 tests/dependencies/test_os_upgrade_list.py
       language: python
       additional_dependencies: [pytest]
