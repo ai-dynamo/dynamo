@@ -427,16 +427,8 @@ impl AnthropicStreamConverter {
         }
     }
 
-    /// Close the thinking block if it is open, returning the `signature_delta`
-    /// and the `content_block_stop` in wire order. Callers serialize them.
-    ///
-    /// The engine doesn't produce Anthropic-style cryptographic signatures,
-    /// so we use "erased" (the standard placeholder per the Anthropic spec).
-    /// When `api_context` is available and the original request had
-    /// `thinking.thinking_type == "enabled"`, this is expected — the backend
-    /// simply doesn't generate real signatures. If/when the backend starts
-    /// returning real signatures, we can use the context to validate or
-    /// pass them through instead of hardcoding "erased".
+    /// Close an open thinking block, returning its `signature_delta` and `content_block_stop`.
+    /// The engine produces no real signatures, so this sends the spec's "erased" placeholder.
     fn close_thinking_block(&mut self) -> Option<[(&'static str, AnthropicStreamEvent); 2]> {
         if !self.thinking_block_started || self.thinking_block_closed {
             return None;
@@ -3301,9 +3293,8 @@ mod tests {
         );
     }
 
-    /// Each production path that closes a thinking block (before text, before a
-    /// tool call, at end of stream) sends one `signature_delta` that carries
-    /// `usage`, immediately before the thinking block's `content_block_stop`.
+    /// Each path that closes a thinking block sends one `signature_delta` carrying
+    /// `usage`, immediately before that block's `content_block_stop`.
     #[rstest::rstest]
     #[case::before_text(vec![reasoning_chunk("Hmm."), text_chunk("Hi.")])]
     #[case::before_tool_call(vec![
