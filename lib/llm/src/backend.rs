@@ -508,7 +508,7 @@ where
                         Some(StopReason::String(text)) => {
                             decoder.hidden_stop_sequences.contains(text)
                         }
-                        None => false,
+                        Some(StopReason::IntArray(_)) | None => false,
                     };
                 if confirmed_user_stop
                     && decoder
