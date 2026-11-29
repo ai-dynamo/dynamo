@@ -9,12 +9,8 @@
 //!
 //! - `check_held`: one gate check of a held head while no retention deadline has passed.
 //! - `recheck_1000_held`: what one gate wake costs the actor: a check per held lane.
-//! - `recheck_1000_held_class_aware`: the same wake with `class_aware: true`. Every program and
-//!   head is of one class, so no head can take a seat and each held check also asks whether
-//!   pausing lower-class programs would make room.
-//! - `recheck_1000_held_mixed_class_aware`: the same, with held heads alternating between new
-//!   sessions and paused programs' next turns, as one class's lane heads do on a wake. Extra
-//!   turns displace programs from the full ranks first, so some programs are paused.
+//! - `recheck_1000_held_class_aware`: the same wake with `class_aware: true`, all one class.
+//! - `recheck_1000_held_mixed_class_aware`: the same, held heads mixing new and paused programs.
 //! - `check_held_retention_passed`: the same check once every program's retention deadline has
 //!   passed. Built on a paused clock so every program expires at once: the first check settles
 //!   them all, the rest size room from the settled charges.

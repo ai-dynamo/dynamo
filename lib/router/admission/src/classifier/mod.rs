@@ -349,8 +349,8 @@ pub struct DispatchHead<'a> {
 }
 
 impl<'a> DispatchHead<'a> {
-    /// Builds a head view for a plugin's tests, with class rank `0`, no expected output length,
-    /// and no priority from the caller. [`Self::with_class_rank`] sets the rank. To set the rest, build the head from a described request with
+    /// Builds a test head view: class rank `0`, no expected output length and no caller priority.
+    /// To set the latter two, build the head from a described request with
     /// `SelectionCase::dispatch_head` in `dynamo_kv_router::plugins::testing`. The router
     /// builds each head from the queued request through `host::dispatch_head`.
     pub fn new(
@@ -408,9 +408,8 @@ impl<'a> DispatchHead<'a> {
         self.policy_class
     }
 
-    /// Position of [`Self::policy_class`] in the policy profile's class list, `0` for the
-    /// first. The queue itself prefers no class by it; a gate that ranks classes treats a
-    /// smaller rank as more important.
+    /// Position of [`Self::policy_class`] in the policy profile's class list, `0` for the first.
+    /// The queue prefers no class by it; a class-ranking gate treats smaller as more important.
     pub fn class_rank(&self) -> usize {
         self.class_rank
     }

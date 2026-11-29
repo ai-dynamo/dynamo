@@ -163,9 +163,8 @@ pub(crate) struct State {
     /// refused without walking the ranks, so a gate wake costs O(held lanes), not O(held
     /// lanes x ranks).
     room_cache: Option<RoomCache>,
-    /// With `class_aware`, the roomiest rank for a held head of one class once lower-class
-    /// idle programs pause, under both ceilings, so a gate wake walks the ranks once per
-    /// class whether its held heads are new or paused programs.
+    /// With `class_aware`, the roomiest rank per class once lower-class idle programs pause,
+    /// under both ceilings, so a gate wake walks the ranks once per class.
     preemption_cache: Option<PreemptionCache>,
 }
 
@@ -251,10 +250,10 @@ impl State {
         Ok(())
     }
 
-    /// Whether the queue head `request_id`, of policy-class rank `class_rank`, may dispatch
-    /// now, and where it should go. Settles the retention deadlines that have passed first,
-    /// once, so the charges it sizes room from are current; otherwise it changes nothing, and
-    /// the same question gets the same answer until the ledger changes.
+    /// Whether the queue head `request_id` may dispatch now, and where it should go. Settles
+    /// the retention deadlines that have passed first, once, so the charges it sizes room from
+    /// are current; otherwise it changes nothing, and the same question gets the same answer
+    /// until the ledger changes. `class_rank` is the head's policy-class rank.
     pub(crate) fn check(
         &mut self,
         request_id: &str,
@@ -367,9 +366,8 @@ impl State {
     /// The host took `request_id` out of the queue for `target`. Commits the admission the last
     /// [`Self::check`] permitted, then rebalances; returns whether anything a held head could
     /// depend on changed: a program left or paused, resumed, or lost its rank. Taking room for
-    /// the dispatched turn frees nothing, so the common case does not wake the queue. Also
-    /// returns how many lower-class programs it paused to seat the turn.
-    /// `class_rank` is the turn's policy-class rank, `None` when the gate never saw the turn.
+    /// the dispatched turn frees nothing, so the common case does not wake the queue.
+    /// Also returns how many lower-class programs it paused; `class_rank` is `None` if unseen.
     pub(crate) fn dispatched(
         &mut self,
         request_id: &str,
@@ -681,10 +679,8 @@ impl State {
         }
     }
 
-    /// The live rank where `required` tokens of a head of `class_rank` fit under the admission
-    /// ceiling once the rank's idle programs of lower classes pause: the roomiest, ties to the
-    /// lowest worker id; `pinned` restricts the choice to that rank. Equal and higher classes
-    /// and programs mid-turn are never counted. Changes nothing but its cache.
+    /// The roomiest live rank (ties to the lowest worker id) where `required` tokens fit once its
+    /// idle lower-class programs pause; `pinned` limits the choice. Changes only its cache.
     fn preemption_worker(
         &mut self,
         required: usize,
@@ -778,10 +774,8 @@ impl State {
             .fold(0usize, usize::saturating_add)
     }
 
-    /// Pauses idle programs of classes below `class_rank` on `target`, lowest class first, then
-    /// smallest footprint, until the new or paused program of `session_id` fits there under
-    /// its admission ceiling. Pauses nothing when it already fits, when its program is active,
-    /// or when pausing every such program would not make it fit. Returns how many it paused.
+    /// Pauses idle programs below `class_rank` on `target`, lowest class and smallest first, until
+    /// `session_id`'s program fits; none if it fits already or never could. Returns the count.
     fn preempt_for(
         &mut self,
         session_id: &str,
@@ -1801,8 +1795,8 @@ mod tests {
 
     #[test]
     fn class_aware_pauses_the_lowest_class_first() {
-        // Two idle programs share one rank: h of the first class (rank 0, 200 tokens) and l
-        // of the second (rank 1, 300 tokens). A third turn takes the rank past its threshold.
+        // h (rank 0, 200 tokens) and l (rank 1, 300 tokens) are idle on one rank;
+        // a third turn takes the rank past its threshold.
         let paused_after_overflow = |class_aware| {
             let mut state = state(ThunderAgentConfig {
                 pause_threshold: 0.9,
@@ -1961,8 +1955,8 @@ mod tests {
         assert_eq!(state.programs["p"].lifecycle, ProgramLifecycle::Paused);
         assert_eq!(state.normal_usage[&worker(1)], 700);
 
-        // p resumes with 300 under the resume ceiling, 100 free, and n is new with 500 under
-        // the full capacity, 300 free. Both fit once b pauses; a head of b's class does not.
+        // p resumes with 300 against 100 free under the resume ceiling; n is new with 500
+        // against 300 free. Both fit once b pauses; b's class does not.
         register(&mut state, "p2", "p", 200, now);
         register(&mut state, "n1", "n", 400, now);
         for _ in 0..2 {
