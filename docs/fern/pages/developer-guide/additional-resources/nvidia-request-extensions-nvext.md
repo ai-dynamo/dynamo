@@ -263,7 +263,7 @@ When the client requests response metadata via `extra_fields`, the response incl
 | Field | Requested Via | Description |
 |-------|---------------|-------------|
 | `worker_id` | `extra_fields: ["worker_id"]` | Prefill/decode worker IDs and data parallel ranks that processed the request. After a request migration, these name the workers of the latest attempt. |
-| `timing` | `extra_fields: ["timing"]` | Per-request timing information, returned on the final response. See [Timing Fields](#timing-fields). |
+| `timing` | `extra_fields: ["timing"]` | Per-request timing information, returned with each finishing choice. See [Timing Fields](#timing-fields). |
 | `routed_experts` | `extra_fields: ["routed_experts"]` | Backend-specific routed expert capture payload returned by compatible vLLM and SGLang engines. |
 | `engine_data` | `extra_fields: ["engine_data"]` | Opaque backend-provided engine metadata. |
 | `stop_reason` | `extra_fields: ["stop_reason"]` | Backend-specific matched stop condition, returned under `nvext` because it is not part of the OpenAI completions schema. Dynamo currently serves this as a response-level field for single-choice requests; supporting `n > 1` will require an indexed per-choice shape. |
@@ -275,7 +275,10 @@ When the client requests response metadata via `extra_fields`, the response incl
 
 ### Timing Fields
 
-Dynamo adds `nvext.timing` to the final response only. When streaming, this is the chunk that carries `finish_reason`.
+Dynamo adds `nvext.timing` only to a response that carries a `finish_reason`.
+When streaming, this is each chunk in which a choice finishes, not only the last chunk.
+With `n > 1`, choices can finish in different chunks, so a client must read every chunk with a `finish_reason` to see each timing object.
+Each timing object describes the whole request, measured when that chunk was built.
 Durations are in milliseconds.
 `request_received_ms` is always present.
 Dynamo leaves out any other field it did not measure for the request.
@@ -286,7 +289,7 @@ Dynamo leaves out any other field it did not measure for the request.
 | `prefill_wait_time_ms` | Time from request received to prefill start (queue time). |
 | `prefill_time_ms` | Time from prefill start to the first token. |
 | `ttft_ms` | Time to first token. |
-| `total_time_ms` | Total request time. |
+| `total_time_ms` | Time from request received until the choice in this response finished. |
 | `kv_hit_rate` | KV cache hit rate, from 0.0 to 1.0. |
 | `router_queue_depth` | Number of requests waiting in the router queue when the request was routed. |
 | `kv_transfer_estimated_latency_ms` | Upper-bound estimate of the KV cache transfer time. Disaggregated serving only. |
