@@ -1842,11 +1842,8 @@ impl QuicResponseClientPool {
         match self.connect(&key).await {
             Ok(connection) => {
                 entry.current.store(Some(connection.clone()));
-                tokio::spawn(retire_closed_client_bundle(
-                    Arc::downgrade(&entry),
-                    Arc::downgrade(&connection),
-                    connection.connections[0].clone(),
-                ));
+                let retirement = ClientBundleRetirement::new(&entry, &connection);
+                tokio::spawn(retirement.wait_for_close());
                 Ok(connection)
             }
             Err(error) => {
@@ -1979,18 +1976,36 @@ impl QuicResponseClientPool {
     }
 }
 
-async fn retire_closed_client_bundle(
+/// Retires this publication when its connection closes or its owning runtime
+/// drops the task. Construct it before spawning so cancellation before the
+/// first poll also releases the cached endpoints.
+struct ClientBundleRetirement {
     entry: Weak<ClientPoolEntry>,
     bundle: Weak<ClientConnectionBundle>,
     connection: quinn::Connection,
-) {
-    // Any lane failure closes every physical connection in the bundle. This
-    // also observes a failure that happened before the bundle was published.
-    connection.closed().await;
-    if let (Some(entry), Some(bundle)) = (entry.upgrade(), bundle.upgrade()) {
-        // A reconnect may already have published a replacement. Only release
-        // this generation's endpoint owners, without evicting its reconnect lock.
-        entry.current.compare_and_swap(&Some(bundle), None);
+}
+
+impl ClientBundleRetirement {
+    fn new(entry: &Arc<ClientPoolEntry>, bundle: &Arc<ClientConnectionBundle>) -> Self {
+        Self {
+            entry: Arc::downgrade(entry),
+            bundle: Arc::downgrade(bundle),
+            // A lane failure closes all the physical connections.
+            connection: bundle.connections[0].clone(),
+        }
+    }
+
+    async fn wait_for_close(self) {
+        self.connection.closed().await;
+    }
+}
+
+impl Drop for ClientBundleRetirement {
+    fn drop(&mut self) {
+        if let (Some(entry), Some(bundle)) = (self.entry.upgrade(), self.bundle.upgrade()) {
+            // A reconnect may already have published its replacement.
+            entry.current.compare_and_swap(&Some(bundle), None);
+        }
     }
 }
 
@@ -3145,12 +3160,9 @@ mod tests {
 
         let entry = Arc::new(ClientPoolEntry::new());
         entry.current.store(Some(bundle.clone()));
-        retire_closed_client_bundle(
-            Arc::downgrade(&entry),
-            Arc::downgrade(&bundle),
-            bundle.connections[0].clone(),
-        )
-        .await;
+        ClientBundleRetirement::new(&entry, &bundle)
+            .wait_for_close()
+            .await;
         assert!(entry.current.load().is_none());
         shutdown.cancel();
     }
@@ -3167,11 +3179,7 @@ mod tests {
         };
         let old = pool.connection(key.clone()).await.unwrap();
         let entry = pool.connections.get(&key).unwrap().clone();
-        let delayed_retirement = retire_closed_client_bundle(
-            Arc::downgrade(&entry),
-            Arc::downgrade(&old),
-            old.connections[0].clone(),
-        );
+        let delayed_retirement = ClientBundleRetirement::new(&entry, &old);
         old.connections[0].close(CLOSE_CODE_INVARIANT, b"old generation failed");
         tokio::time::timeout(Duration::from_secs(1), async {
             while old.is_healthy() {
@@ -3183,7 +3191,7 @@ mod tests {
 
         let replacement = pool.connection(key.clone()).await.unwrap();
         assert!(!Arc::ptr_eq(&old, &replacement));
-        delayed_retirement.await;
+        delayed_retirement.wait_for_close().await;
         let cached = entry.current.load_full().unwrap();
         assert!(Arc::ptr_eq(&cached, &replacement));
         let reused = pool.connection(key).await.unwrap();
@@ -3326,8 +3334,14 @@ mod tests {
             .find(|bundle| !Arc::ptr_eq(bundle, &first_bundle))
             .unwrap();
 
+        let first_endpoints = Arc::downgrade(&first_bundle._endpoints);
+        drop(first_bundle);
         drop((first, second));
         first_runtime.shutdown_timeout(Duration::from_secs(5));
+        assert!(
+            first_endpoints.upgrade().is_none(),
+            "an idle pool retained stopped runtime endpoints"
+        );
         assert!(second_bundle.is_healthy());
 
         pool.next_prune_ms.store(0, Ordering::Relaxed);
