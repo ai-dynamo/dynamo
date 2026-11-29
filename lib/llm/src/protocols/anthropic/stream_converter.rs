@@ -427,6 +427,50 @@ impl AnthropicStreamConverter {
         }
     }
 
+    /// Close the thinking block if it is open, returning the `signature_delta`
+    /// and the `content_block_stop` in wire order. Callers serialize them.
+    ///
+    /// The engine doesn't produce Anthropic-style cryptographic signatures,
+    /// so we use "erased" (the standard placeholder per the Anthropic spec).
+    /// When `api_context` is available and the original request had
+    /// `thinking.thinking_type == "enabled"`, this is expected — the backend
+    /// simply doesn't generate real signatures. If/when the backend starts
+    /// returning real signatures, we can use the context to validate or
+    /// pass them through instead of hardcoding "erased".
+    fn close_thinking_block(&mut self) -> Option<[(&'static str, AnthropicStreamEvent); 2]> {
+        if !self.thinking_block_started || self.thinking_block_closed {
+            return None;
+        }
+        self.thinking_block_closed = true;
+        Some([
+            (
+                "content_block_delta",
+                AnthropicStreamEvent::ContentBlockDelta {
+                    index: self.thinking_block_index,
+                    delta: AnthropicDelta::SignatureDelta {
+                        signature: "erased".to_string(),
+                    },
+                },
+            ),
+            (
+                "content_block_stop",
+                AnthropicStreamEvent::ContentBlockStop {
+                    index: self.thinking_block_index,
+                },
+            ),
+        ])
+    }
+
+    /// Close an open thinking block. The signature delta carries the usage
+    /// triple (`serialize_event`); the stop does not.
+    fn append_thinking_block_close(&mut self, events: &mut Vec<Result<Event, anyhow::Error>>) {
+        if let Some([(sig_type, sig_delta), (stop_type, block_stop)]) = self.close_thinking_block()
+        {
+            events.push(self.serialize_event(sig_type, &sig_delta));
+            events.push(make_sse_event(stop_type, &block_stop));
+        }
+    }
+
     fn record_usage(&mut self, usage: &CompletionUsage) {
         // Preserve the running output-token estimate if the backend reports a
         // lower value than we have already emitted. Backends that only send a
@@ -642,29 +686,7 @@ impl AnthropicStreamConverter {
                 .filter(|text| !text.is_empty())
             {
                 // Close thinking block before text starts (Anthropic spec: thinking → text → tool_use)
-                if self.thinking_block_started && !self.thinking_block_closed {
-                    self.thinking_block_closed = true;
-                    // Emit signature delta to close the thinking block.
-                    // The engine doesn't produce Anthropic-style cryptographic signatures,
-                    // so we use "erased" (the standard placeholder per the Anthropic spec).
-                    // When `api_context` is available and the original request had
-                    // `thinking.thinking_type == "enabled"`, this is expected — the backend
-                    // simply doesn't generate real signatures. If/when the backend starts
-                    // returning real signatures, we can use the context to validate or
-                    // pass them through instead of hardcoding "erased".
-                    let sig_delta = AnthropicStreamEvent::ContentBlockDelta {
-                        index: self.thinking_block_index,
-                        delta: AnthropicDelta::SignatureDelta {
-                            signature: "erased".to_string(),
-                        },
-                    };
-                    events.push(self.serialize_event("content_block_delta", &sig_delta));
-
-                    let block_stop = AnthropicStreamEvent::ContentBlockStop {
-                        index: self.thinking_block_index,
-                    };
-                    events.push(make_sse_event("content_block_stop", &block_stop));
-                }
+                self.append_thinking_block_close(events);
 
                 if self.text_block_closed || !self.tool_call_states.is_empty() {
                     // Text after a tool call streams after that call's block.
@@ -700,20 +722,7 @@ impl AnthropicStreamConverter {
             // Handle tool call deltas
             if let Some(tool_calls) = &delta.tool_calls {
                 // Close thinking block before tool blocks (if text never appeared)
-                if self.thinking_block_started && !self.thinking_block_closed {
-                    self.thinking_block_closed = true;
-                    let sig_delta = AnthropicStreamEvent::ContentBlockDelta {
-                        index: self.thinking_block_index,
-                        delta: AnthropicDelta::SignatureDelta {
-                            signature: "erased".to_string(),
-                        },
-                    };
-                    events.push(self.serialize_event("content_block_delta", &sig_delta));
-                    let block_stop = AnthropicStreamEvent::ContentBlockStop {
-                        index: self.thinking_block_index,
-                    };
-                    events.push(make_sse_event("content_block_stop", &block_stop));
-                }
+                self.append_thinking_block_close(events);
 
                 // Close the text block before opening any tool blocks.
                 // Anthropic streaming spec requires each block to be closed
@@ -780,20 +789,7 @@ impl AnthropicStreamConverter {
     /// Append the final events when the stream ends.
     pub fn append_end_events(&mut self, events: &mut Vec<Result<Event, anyhow::Error>>) {
         // Close thinking block if started and not already closed mid-stream
-        if self.thinking_block_started && !self.thinking_block_closed {
-            self.thinking_block_closed = true;
-            let sig_delta = AnthropicStreamEvent::ContentBlockDelta {
-                index: self.thinking_block_index,
-                delta: AnthropicDelta::SignatureDelta {
-                    signature: "erased".to_string(),
-                },
-            };
-            events.push(self.serialize_event("content_block_delta", &sig_delta));
-            let block_stop = AnthropicStreamEvent::ContentBlockStop {
-                index: self.thinking_block_index,
-            };
-            events.push(make_sse_event("content_block_stop", &block_stop));
-        }
+        self.append_thinking_block_close(events);
 
         // Close text block if started and not already closed mid-stream
         if self.text_block_started && !self.text_block_closed {
@@ -975,6 +971,13 @@ fn make_tagged_event(event_type: &str, event: &AnthropicStreamEvent) -> TaggedEv
 
 #[cfg(test)]
 impl AnthropicStreamConverter {
+    /// Like `append_thinking_block_close` but pushes tagged events.
+    fn append_thinking_block_close_tagged(&mut self, events: &mut Vec<TaggedEvent>) {
+        for (event_type, event) in self.close_thinking_block().into_iter().flatten() {
+            events.push(make_tagged_event(event_type, &event));
+        }
+    }
+
     /// Like `process_chunk` but returns tagged events for test assertions.
     fn process_chunk_tagged(
         &mut self,
@@ -1048,20 +1051,7 @@ impl AnthropicStreamConverter {
                 .filter(|text| !text.is_empty())
             {
                 // Close thinking block before text starts
-                if self.thinking_block_started && !self.thinking_block_closed {
-                    self.thinking_block_closed = true;
-                    let ev = AnthropicStreamEvent::ContentBlockDelta {
-                        index: self.thinking_block_index,
-                        delta: AnthropicDelta::SignatureDelta {
-                            signature: "erased".to_string(),
-                        },
-                    };
-                    events.push(make_tagged_event("content_block_delta", &ev));
-                    let ev = AnthropicStreamEvent::ContentBlockStop {
-                        index: self.thinking_block_index,
-                    };
-                    events.push(make_tagged_event("content_block_stop", &ev));
-                }
+                self.append_thinking_block_close_tagged(&mut events);
 
                 self.usage.output_tokens += 1;
                 if self.text_block_closed || !self.tool_call_states.is_empty() {
@@ -1094,20 +1084,7 @@ impl AnthropicStreamConverter {
 
             if let Some(tool_calls) = &delta.tool_calls {
                 // Close thinking block before tool blocks
-                if self.thinking_block_started && !self.thinking_block_closed {
-                    self.thinking_block_closed = true;
-                    let ev = AnthropicStreamEvent::ContentBlockDelta {
-                        index: self.thinking_block_index,
-                        delta: AnthropicDelta::SignatureDelta {
-                            signature: "erased".to_string(),
-                        },
-                    };
-                    events.push(make_tagged_event("content_block_delta", &ev));
-                    let ev = AnthropicStreamEvent::ContentBlockStop {
-                        index: self.thinking_block_index,
-                    };
-                    events.push(make_tagged_event("content_block_stop", &ev));
-                }
+                self.append_thinking_block_close_tagged(&mut events);
 
                 if self.text_block_started && !self.text_block_closed {
                     self.text_block_closed = true;
@@ -1140,20 +1117,7 @@ impl AnthropicStreamConverter {
         let mut events = Vec::new();
 
         // Close thinking block if not already closed
-        if self.thinking_block_started && !self.thinking_block_closed {
-            self.thinking_block_closed = true;
-            let ev = AnthropicStreamEvent::ContentBlockDelta {
-                index: self.thinking_block_index,
-                delta: AnthropicDelta::SignatureDelta {
-                    signature: "erased".to_string(),
-                },
-            };
-            events.push(make_tagged_event("content_block_delta", &ev));
-            let ev = AnthropicStreamEvent::ContentBlockStop {
-                index: self.thinking_block_index,
-            };
-            events.push(make_tagged_event("content_block_stop", &ev));
-        }
+        self.append_thinking_block_close_tagged(&mut events);
 
         if self.text_block_started && !self.text_block_closed {
             let ev = AnthropicStreamEvent::ContentBlockStop {
@@ -3335,6 +3299,51 @@ mod tests {
                 "message_stop"
             ]
         );
+    }
+
+    /// Each production path that closes a thinking block (before text, before a
+    /// tool call, at end of stream) sends one `signature_delta` that carries
+    /// `usage`, immediately before the thinking block's `content_block_stop`.
+    #[rstest::rstest]
+    #[case::before_text(vec![reasoning_chunk("Hmm."), text_chunk("Hi.")])]
+    #[case::before_tool_call(vec![
+        reasoning_chunk("Hmm."),
+        tool_call_chunk(0, Some("call-a"), Some("Bash"), Some(r#"{"command":"ls"}"#)),
+        finish_chunk(FinishReason::ToolCalls),
+    ])]
+    #[case::at_end_of_stream(vec![reasoning_chunk("Hmm.")])]
+    #[tokio::test]
+    async fn test_thinking_close_signature_carries_usage(
+        #[case] chunks: Vec<NvCreateChatCompletionStreamResponse>,
+    ) {
+        let mut conv = AnthropicStreamConverter::new("test-model".into(), 0);
+        let mut events = Vec::new();
+        for chunk in &chunks {
+            conv.append_chunk_events(chunk, &mut events);
+        }
+        conv.append_end_events(&mut events);
+        let values = sse_values(events).await;
+        assert_eq!(block_types(&values)[0], "thinking");
+
+        let signatures: Vec<usize> = values
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| value["delta"]["type"] == "signature_delta")
+            .map(|(position, _)| position)
+            .collect();
+        assert_eq!(signatures.len(), 1, "one signature_delta: {values:?}");
+        let signature = &values[signatures[0]];
+        assert_eq!(signature["type"], "content_block_delta");
+        assert_eq!(signature["index"], 0);
+        assert_eq!(
+            signature["delta"],
+            serde_json::json!({"type": "signature_delta", "signature": "erased"})
+        );
+        assert!(signature["usage"]["output_tokens"].is_u64(), "{signature}");
+        assert!(signature["usage"]["total_tokens"].is_u64(), "{signature}");
+        let stop = &values[signatures[0] + 1];
+        assert_eq!(stop["type"], "content_block_stop");
+        assert_eq!(stop["index"], 0);
     }
 
     /// Parallel tool calls flush as non-overlapping blocks at the finish signal.
