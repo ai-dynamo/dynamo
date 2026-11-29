@@ -7,10 +7,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use arc_swap::{ArcSwap, Guard};
-use dynamo_kv_router::plugins::prelude::SelectionConfig;
-
 use crate::math::WeightSet;
+use arc_swap::{ArcSwap, Guard};
 
 /// The values the request path reads. Immutable once published.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,13 +20,9 @@ pub struct Weights {
 }
 
 impl Weights {
-    pub fn baseline(config: &SelectionConfig) -> Self {
+    pub fn baseline(set: WeightSet) -> Self {
         Self {
-            set: WeightSet {
-                overlap_score_credit: config.overlap_score_credit,
-                prefill_load_scale: config.prefill_load_scale,
-                decode_active_request_weight: config.decode_active_request_weight,
-            },
+            set,
             imbalance: 0.0,
             split: 0.0,
         }

@@ -13,7 +13,7 @@ mod ticker;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dynamo_kv_router::plugins::prelude::*;
+use dynamo_kv_router::plugins::worker_selection::*;
 
 /// YAML `parameters:` for one policy instance. The cost reproduces the default policy's device-cache
 /// and load terms; with these defaults the weights stay at baseline under even load, so picks match the
@@ -219,22 +219,24 @@ impl Parameters {
             .map(|slots| f64::from(slots) * self.saturation_hold)
     }
 
-    /// The router configuration with any baseline overrides from the YAML applied.
-    pub(crate) fn effective_config(&self, config: &SelectionConfig) -> SelectionConfig {
-        let mut c = config.clone();
-        if let Some(v) = self.overlap_score_credit {
-            c.overlap_score_credit = v;
-        }
-        if let Some(v) = self.prefill_load_scale {
-            c.prefill_load_scale = v;
-        }
-        if let Some(v) = self.decode_active_request_weight {
-            c.decode_active_request_weight = v;
-        }
-        if let Some(v) = self.router_temperature {
-            c.router_temperature = v;
-        }
-        c
+    /// The baseline cost weights and temperature: the router configuration with any overrides
+    /// from the YAML applied.
+    pub(crate) fn baseline(&self, config: &SelectionConfig) -> (math::WeightSet, f64) {
+        (
+            math::WeightSet {
+                overlap_score_credit: self
+                    .overlap_score_credit
+                    .unwrap_or(config.overlap_score_credit()),
+                prefill_load_scale: self
+                    .prefill_load_scale
+                    .unwrap_or(config.prefill_load_scale()),
+                decode_active_request_weight: self
+                    .decode_active_request_weight
+                    .unwrap_or(config.decode_active_request_weight()),
+            },
+            self.router_temperature
+                .unwrap_or(config.router_temperature()),
+        )
     }
 }
 
@@ -251,25 +253,23 @@ fn provider(
         );
     }
 
-    Ok(Arc::new(
-        move |config: &SelectionConfig, worker_type, _partition| {
-            let config = &params.effective_config(config);
-            let shared = Arc::new(state::SharedState::new(state::Weights::baseline(config)));
-            let controller = controller::Controller::new(&params, state::Weights::baseline(config));
-            // No need to keep the handle: the task stops on its own once this policy is dropped.
-            let _ = ticker::start(Arc::clone(&shared), controller, params.interval());
-            WorkerSelectionPolicy::new(
-                config.clone(),
-                worker_type.as_str(),
-                vec![Box::new(scorer::AdaptiveScorer::new(
-                    Arc::clone(&shared),
-                    params.interval(),
-                    params.stale_after(),
-                ))],
-                Box::new(picker::AdaptivePicker::new(config.router_temperature)),
-            )
-        },
-    ))
+    Ok(Arc::new(move |context| {
+        let (set, temperature) = params.baseline(context.selection_config());
+        let baseline = state::Weights::baseline(set);
+        let shared = Arc::new(state::SharedState::new(baseline));
+        let controller = controller::Controller::new(&params, baseline);
+        // No need to keep the handle: the task stops on its own once this policy is dropped.
+        let _ = ticker::start(Arc::clone(&shared), controller, params.interval());
+        WorkerSelectionPolicy::new(
+            context.worker_type().as_str(),
+            vec![Box::new(scorer::AdaptiveScorer::new(
+                Arc::clone(&shared),
+                params.interval(),
+                params.stale_after(),
+            ))],
+            Box::new(picker::AdaptivePicker::new(temperature)),
+        )
+    }))
 }
 
 /// Register the `adaptive-imbalance` policy type.
@@ -283,9 +283,13 @@ pub fn register(
 mod tests {
     use std::collections::{HashMap, HashSet};
 
-    use dynamo_kv_router::plugins::prelude::*;
+    use dynamo_kv_router::plugins::worker_selection::*;
     use dynamo_scheduler::RouterConfigOverride;
-    use dynamo_scheduler::host::{WorkerSelectionInput, WorkerSelector};
+    use dynamo_scheduler::host::{
+        KvSchedulerError, OverlapSignals, RoutingConstraints, ScheduleMode, SchedulingRequest,
+        WorkerConfigLike, WorkerSelectionInput, WorkerSelector,
+    };
+    use dynamo_slot_tracker::WorkerLoadProjection;
 
     use super::*;
 
@@ -400,12 +404,12 @@ mod tests {
 
         let with_baseline = parse("overlap_score_credit: 0.5\nrouter_temperature: 0.2")
             .expect("baseline overrides are optional parameters");
-        let config = with_baseline.effective_config(&SelectionConfig::default());
-        assert_eq!(config.overlap_score_credit, 0.5);
-        assert_eq!(config.router_temperature, 0.2);
+        let (set, temperature) = with_baseline.baseline(&SelectionConfig::default());
+        assert_eq!(set.overlap_score_credit, 0.5);
+        assert_eq!(temperature, 0.2);
         assert_eq!(
-            config.prefill_load_scale,
-            SelectionConfig::default().prefill_load_scale,
+            set.prefill_load_scale,
+            SelectionConfig::default().prefill_load_scale(),
             "absent overrides inherit the router configuration"
         );
 
@@ -463,23 +467,32 @@ mod tests {
     /// Fixed picker seed, so sampled picks are the same on every run.
     const PICKER_SEED: u64 = 42;
 
+    /// The router's default baseline with `decode_active_request_weight` 1.0, so that a
+    /// worker's in-flight requests count in its cost, and the given temperature.
+    fn load_aware_baseline(temperature: f64) -> (math::WeightSet, f64) {
+        let (set, _) = Parameters {
+            decode_active_request_weight: Some(1.0),
+            ..Parameters::default()
+        }
+        .baseline(&SelectionConfig::default());
+        (set, temperature)
+    }
+
     /// The adaptive scorer and picker wired into a policy, plus the state they share.
     fn adaptive_policy(
-        config: SelectionConfig,
+        baseline: (math::WeightSet, f64),
         interval: Duration,
     ) -> (Arc<state::SharedState>, WorkerSelectionPolicy) {
-        adaptive_policy_with_view_ttl(config, interval, Parameters::default().stale_after())
+        adaptive_policy_with_view_ttl(baseline, interval, Parameters::default().stale_after())
     }
 
     fn adaptive_policy_with_view_ttl(
-        config: SelectionConfig,
+        (set, temperature): (math::WeightSet, f64),
         interval: Duration,
         view_ttl: Duration,
     ) -> (Arc<state::SharedState>, WorkerSelectionPolicy) {
-        let shared = Arc::new(state::SharedState::new(state::Weights::baseline(&config)));
-        let temperature = config.router_temperature;
+        let shared = Arc::new(state::SharedState::new(state::Weights::baseline(set)));
         let policy = WorkerSelectionPolicy::new(
-            config,
             "test",
             vec![Box::new(scorer::AdaptiveScorer::new(
                 Arc::clone(&shared),
@@ -499,15 +512,13 @@ mod tests {
             token_seq: None,
             isl_tokens: 16,
             lora_name: None,
-            expected_output_tokens: None,
+            caller_hints: Default::default(),
             affinity_target: None,
             pinned_worker: None,
             allowed_worker_ids: None,
             routing_constraints: RoutingConstraints::default(),
             router_config_override: None,
             track_prefill_tokens: true,
-            priority_jump: 0.0,
-            strict_priority: 0,
             policy_class: None,
             session_context: None,
             overlap: OverlapSignals::default(),
@@ -531,14 +542,8 @@ mod tests {
 
     #[test]
     fn selects_the_less_loaded_worker_and_publishes_load() {
-        let (shared, policy) = adaptive_policy(
-            SelectionConfig {
-                decode_active_request_weight: 1.0,
-                router_temperature: 0.0,
-                ..SelectionConfig::default()
-            },
-            Parameters::default().interval(),
-        );
+        let (shared, policy) =
+            adaptive_policy(load_aware_baseline(0.0), Parameters::default().interval());
 
         let workers = HashMap::from([(41, TestWorker), (29, TestWorker)]);
         let idle = WorkerWithDpRank::from_worker_id(29);
@@ -590,14 +595,8 @@ mod tests {
 
     #[test]
     fn preferred_taint_scales_the_cost_as_in_the_default_policy() {
-        let (_, policy) = adaptive_policy(
-            SelectionConfig {
-                decode_active_request_weight: 1.0,
-                router_temperature: 0.0,
-                ..SelectionConfig::default()
-            },
-            Parameters::default().interval(),
-        );
+        let (_, policy) =
+            adaptive_policy(load_aware_baseline(0.0), Parameters::default().interval());
 
         let workers = HashMap::from([
             (41, TaintedWorker(HashSet::new())),
@@ -626,14 +625,8 @@ mod tests {
 
     #[test]
     fn workers_without_a_load_projection_stay_out_of_the_load_sample() {
-        let (shared, policy) = adaptive_policy(
-            SelectionConfig {
-                decode_active_request_weight: 1.0,
-                router_temperature: 0.0,
-                ..SelectionConfig::default()
-            },
-            Parameters::default().interval(),
-        );
+        let (shared, policy) =
+            adaptive_policy(load_aware_baseline(0.0), Parameters::default().interval());
 
         let workers = HashMap::from([(7, TestWorker), (8, TestWorker), (9, TestWorker)]);
         let request = request_with_loads(&[
@@ -689,14 +682,7 @@ mod tests {
 
     #[test]
     fn load_sample_is_published_at_most_once_per_interval() {
-        let (shared, policy) = adaptive_policy(
-            SelectionConfig {
-                decode_active_request_weight: 1.0,
-                router_temperature: 0.0,
-                ..SelectionConfig::default()
-            },
-            Duration::from_secs(3600),
-        );
+        let (shared, policy) = adaptive_policy(load_aware_baseline(0.0), Duration::from_secs(3600));
         let workers = HashMap::from([(1, TestWorker), (2, TestWorker)]);
         let (a, b) = (
             WorkerWithDpRank::from_worker_id(1),
@@ -724,11 +710,7 @@ mod tests {
     #[test]
     fn single_worker_request_does_not_replace_a_pool_sample() {
         let (shared, policy) = adaptive_policy(
-            SelectionConfig {
-                decode_active_request_weight: 1.0,
-                router_temperature: 0.0,
-                ..SelectionConfig::default()
-            },
+            load_aware_baseline(0.0),
             // Zero interval: any request with a valid sample would publish.
             Duration::ZERO,
         );
@@ -786,11 +768,7 @@ mod tests {
     #[test]
     fn restricted_requests_do_not_replace_the_pool_sample() {
         let (shared, policy) = adaptive_policy(
-            SelectionConfig {
-                decode_active_request_weight: 1.0,
-                router_temperature: 0.0,
-                ..SelectionConfig::default()
-            },
+            load_aware_baseline(0.0),
             // Zero interval: any request with a valid sample would publish.
             Duration::ZERO,
         );
@@ -825,11 +803,7 @@ mod tests {
     #[test]
     fn a_smaller_pool_publishes_again_once_the_larger_view_expires() {
         let (shared, policy) = adaptive_policy_with_view_ttl(
-            SelectionConfig {
-                decode_active_request_weight: 1.0,
-                router_temperature: 0.0,
-                ..SelectionConfig::default()
-            },
+            load_aware_baseline(0.0),
             Duration::ZERO,
             Duration::from_millis(20),
         );
@@ -855,14 +829,8 @@ mod tests {
     fn per_request_temperature_override_wins_over_the_baseline_temperature() {
         // Baseline temperature 5 on normalized gaps 0, 0.5, 1 gives pick odds of roughly 37/33/30 %.
         // With PICKER_SEED the 20 sampled picks are fixed and include busier workers.
-        let (_shared, policy) = adaptive_policy(
-            SelectionConfig {
-                decode_active_request_weight: 1.0,
-                router_temperature: 5.0,
-                ..SelectionConfig::default()
-            },
-            Parameters::default().interval(),
-        );
+        let (_shared, policy) =
+            adaptive_policy(load_aware_baseline(5.0), Parameters::default().interval());
         let workers = HashMap::from([(1, TestWorker), (2, TestWorker), (3, TestWorker)]);
         let idle = WorkerWithDpRank::from_worker_id(1);
         let loads = [
@@ -894,8 +862,10 @@ mod tests {
     /// empty check is a fallback that this harness cannot reach.
     #[test]
     fn no_eligible_worker_is_an_error() {
-        let (_shared, policy) =
-            adaptive_policy(SelectionConfig::default(), Parameters::default().interval());
+        let (_shared, policy) = adaptive_policy(
+            Parameters::default().baseline(&SelectionConfig::default()),
+            Parameters::default().interval(),
+        );
         let workers: HashMap<u64, TestWorker> = HashMap::new();
         let request = request_with_loads(&[]);
         let result = policy.select_worker(WorkerSelectionInput::configured(

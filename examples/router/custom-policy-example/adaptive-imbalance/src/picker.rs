@@ -9,7 +9,7 @@
 //! The softmax copies the default picker's: plugin crates cannot use `DefaultWorkerPicker`, which
 //! `dynamo-kv-router` exports only to tests and benchmarks.
 
-use dynamo_kv_router::plugins::prelude::*;
+use dynamo_kv_router::plugins::worker_selection::*;
 use parking_lot::Mutex;
 
 pub struct AdaptivePicker {
@@ -57,10 +57,10 @@ impl AdaptivePicker {
 impl WorkerPicker for AdaptivePicker {
     fn pick(
         &self,
-        context: &WorkerSelectionContext<'_>,
+        request: &WorkerSelectionRequest<'_>,
         input: WorkerInputView<'_>,
     ) -> Result<usize, WorkerSelectionPolicyError> {
-        let temperature = context
+        let temperature = request
             .router_temperature_override()
             .unwrap_or(self.temperature);
         let mut scratch = self.scratch.lock();

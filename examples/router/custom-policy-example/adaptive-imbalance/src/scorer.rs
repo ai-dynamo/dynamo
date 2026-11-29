@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use dynamo_kv_router::plugins::prelude::*;
+use dynamo_kv_router::plugins::worker_selection::*;
 
 use crate::math::cost_for;
 use crate::state::SharedState;
@@ -97,14 +97,14 @@ impl WorkerScorer for AdaptiveScorer {
 
     fn score(
         &self,
-        context: &WorkerSelectionContext<'_>,
+        request: &WorkerSelectionRequest<'_>,
         candidates: WorkerCandidates<'_>,
         costs: &mut [f64],
     ) -> Result<(), WorkerSelectionPolicyError> {
         let weights = self.shared.weights();
-        let track_prefill = context.tracks_prefill_tokens();
-        let block_size = context.block_size() as f64;
-        let isl_tokens = context.isl_tokens();
+        let track_prefill = request.tracks_prefill_tokens();
+        let block_size = request.block_size() as f64;
+        let isl_tokens = request.info().isl_tokens();
         let mut observed = 0usize;
 
         for (candidate, cost) in candidates.iter().zip(costs) {
@@ -145,7 +145,7 @@ impl WorkerScorer for AdaptiveScorer {
         // A pinned request, a preview, one with fewer than two observed workers, or one restricted to part
         // of the pool says nothing about pool balance, so it neither publishes nor resets the interval
         // clock: the next representative request publishes instead.
-        if observed < 2 || context.pinned_worker().is_some() || context.is_preview() {
+        if observed < 2 || request.info().pinned_worker().is_some() || request.is_preview() {
             return Ok(());
         }
         let now = self.now_ns();

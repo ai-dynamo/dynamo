@@ -21,5 +21,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 dynamo-scheduler = { workspace = true }
+dynamo-slot-tracker = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "time", "test-util"] }
 serde_yaml = "0.9.34"
