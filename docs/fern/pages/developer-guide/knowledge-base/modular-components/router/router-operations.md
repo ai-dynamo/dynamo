@@ -93,40 +93,7 @@ The served service is request-plane only. Each serving router or frontend keeps 
 
 Approximate mode (`--no-router-kv-events`) is singleton-only for remote serving: only one `--serve-indexer` replica may exist for a given worker component. Event-driven mode allows multiple serving replicas behind the same worker component.
 
-```mermaid
-graph TD
-    subgraph "Workers"
-        W1["Worker 1"]
-        W2["Worker 2"]
-    end
-
-    subgraph "Event Plane"
-        EP["KV Events"]
-    end
-
-    subgraph "Serving Routers / Frontends"
-        S1["Router / Frontend A<br/>--serve-indexer"]
-        S2["Router / Frontend B<br/>--serve-indexer"]
-        I1["Local Indexer"]
-        I2["Local Indexer"]
-    end
-
-    subgraph "Request Plane"
-        RP["backend.kv_indexer_query"]
-    end
-
-    C["Consumer Router / Frontend<br/>--use-remote-indexer"]
-
-    W1 --> EP
-    W2 --> EP
-    EP --> S1
-    EP --> S2
-    S1 --> I1
-    S2 --> I2
-    C --> RP
-    RP --> S1
-    RP --> S2
-```
+![Backend workers publish KV events on the event plane. Two serving routers or frontends, started with --serve-indexer, subscribe and each keep a local KV indexer. They expose the kv_indexer_query endpoint on the worker component over the request plane. A consumer router or frontend started with --use-remote-indexer sends overlap queries to that endpoint, which any serving replica answers, instead of keeping its own indexer.](../../../../../assets/img/router-remote-indexer.svg)
 
 ## Additional Notes
 

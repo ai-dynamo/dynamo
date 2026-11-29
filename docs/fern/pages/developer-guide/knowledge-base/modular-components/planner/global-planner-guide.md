@@ -89,52 +89,7 @@ In the current implementation, the single-endpoint pattern is composed from mult
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    client["Client"]
-    prometheus["Prometheus<br/>per-pool router metrics"]
-    operator["Kubernetes operator<br/>DGD replica updates"]
-
-    subgraph control["Control DGD"]
-        frontend["Frontend<br/>single public endpoint"]
-        global_router["GlobalRouter<br/>selects a pool"]
-        global_planner["GlobalPlanner<br/>policy, budget, scale execution"]
-    end
-
-    subgraph prefill0["Prefill pool DGD: short prompts"]
-        prefill_router0["LocalRouter"] --> prefill_workers0["Prefill workers"]
-        prefill_planner0["Pool Planner"]
-    end
-
-    subgraph prefill1["Prefill pool DGD: long prompts"]
-        prefill_router1["LocalRouter"] --> prefill_workers1["Prefill workers"]
-        prefill_planner1["Pool Planner"]
-    end
-
-    subgraph decode0["Decode pool DGD"]
-        decode_router0["LocalRouter"] --> decode_workers0["Decode workers"]
-        decode_planner0["Pool Planner"]
-    end
-
-    prometheus -.-> prefill_planner0
-    prometheus -.-> prefill_planner1
-    prometheus -.-> decode_planner0
-
-    client --> frontend
-    frontend --> global_router
-    global_router --> prefill_router0
-    global_router --> prefill_router1
-    global_router --> decode_router0
-
-    prefill_planner0 -- scale request --> global_planner
-    prefill_planner1 -- scale request --> global_planner
-    decode_planner0 -- scale request --> global_planner
-
-    global_planner --> operator
-    operator --> prefill_workers0
-    operator --> prefill_workers1
-    operator --> decode_workers0
-```
+![A client sends a request to the Frontend in the control DGD, which passes it to the GlobalRouter. The GlobalRouter sends each request to one pool DGD: a prefill pool for short prompts, a prefill pool for long prompts, or a decode pool. In each pool, a local router sends the request to that pool's workers. Each pool's Planner reads the pool router's metrics through Prometheus and sends a scale request to the GlobalPlanner in the control DGD. The GlobalPlanner sends replica targets to orchestration, the Kubernetes operator, which updates the replicas of every pool DGD.](../../../../../assets/img/planner-global.svg)
 
 Read the diagram left to right for request traffic: clients call the control `Frontend`, `GlobalRouter` selects a private pool, and each pool's `LocalRouter` sends the request to workers. Read the dotted and lower paths for scaling: each pool-local `Planner` reads that pool's router metrics, sends a scale request to `GlobalPlanner`, and `GlobalPlanner` applies the Kubernetes replica changes centrally.
 

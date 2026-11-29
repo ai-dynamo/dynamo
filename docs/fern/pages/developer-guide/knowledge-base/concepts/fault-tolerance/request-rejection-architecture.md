@@ -8,8 +8,9 @@ subtitle: Worker-load event processing, busy-state aggregation, and overload err
 Dynamo implements request rejection (load shedding) in Frontend routing. The router avoids workers
 reported as busy and rejects requests when every eligible worker is busy.
 
-Frontend discovery uses first-wins admission for each model and target group. The first observed checksum
-cohort remains the incumbent; an incompatible newcomer is excluded by its individual worker ID and does
+Rejection also depends on which workers the frontend admits for a model. Workers whose model configurations
+match share a checksum and form a cohort. Frontend discovery uses first-wins admission for each model and
+target group: the first cohort the frontend observes remains the incumbent; an incompatible newcomer is excluded by its individual worker ID and does
 not remove or change the incumbent. If the incumbent cohort disappears, the next remaining cohort can
 become its successor after initialization. Each Frontend observes this lifecycle independently, so
 separate Frontends can choose different incumbents.

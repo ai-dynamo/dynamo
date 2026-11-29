@@ -14,7 +14,8 @@ The Planner is Dynamo's autoscaling controller. It supports two scaling modes: *
 
 The runtime planner is driven by `OrchestratorEngineAdapter`, which wraps the
 local scaling algorithms as builtin plugins and runs the same plugin pipeline
-used by external gRPC plugins.
+used by external gRPC plugins. To add your own plugin, see
+[Write a Planner Plugin](write-a-planner-plugin.mdx).
 
 1. **OBSERVE**: `NativePlannerBase` and the engine adapter collect worker
    counts, traffic metrics, and forward-pass metrics. Observations are exposed
@@ -38,7 +39,7 @@ still define the builtin plugin fire intervals. The base
 `scheduling.scale_interval_seconds` defaults to the greatest common divisor of
 those enabled intervals, so existing load and throughput fire times are preserved.
 
-![Planner plugin pipeline showing shared builtin state and OBSERVE, PREDICT, PROPOSE, RECONCILE, CONSTRAIN, and EXEC stages](../../../../../assets/img/planner-plugin-pipeline.png)
+![Each tick runs OBSERVE, which collects traffic, forward-pass metrics (FPM) and worker counts and records worker counts and FPM in the shared state. PREDICT turns traffic into predicted request count, ISL, OSL, KV hit rate and accept length. PROPOSE runs the throughput and load plugins in parallel: throughput reads and writes the throughput lower bound in the shared state; load reads perf models, worker inventory and the lower bound and proposes a plus or minus one step. RECONCILE merges the proposals from builtin and external plugins. CONSTRAIN applies the minimum replica counts and the GPU budget. EXECUTE returns scale_to targets, which the connector applies. The shared state, PlannerScalingState, holds worker inventory, perf models, runtime metadata, tick diagnostics and the throughput lower bound, and is private to the builtin plugins.](../../../../../assets/img/planner-plugin-pipeline.svg)
 
 ### Why Two Scaling Loops?
 
@@ -297,12 +298,11 @@ In aggregated mode (`mode: agg`), engines handle both prefill and decode via chu
 
 ## Retune (Experimental)
 
-> [!WARNING]
-> **Experimental.** With `retune.executor: local`, the default, retune runs only in
-> planner-in-the-loop offline replay, and a live Planner rejects it at startup. With
-> `executor: dgdr`, a live Planner on Kubernetes retunes three KV router knobs, and with scaling
-> its own Planner fields, through DGDR v1beta2 Requests; it is for development clusters only. See
-> [Planner Live Retune](../../../../kubernetes/auto-deployment/planner-live-retune.md).
+With `retune.executor: local`, the default, retune runs only in
+planner-in-the-loop offline replay, and a live Planner rejects it at startup. With
+`executor: dgdr`, a live Planner on Kubernetes retunes three KV router knobs, and with scaling
+its own Planner fields, through DGDR v1beta2 Requests; it is for development clusters only. See
+[Planner Live Retune](../../../../kubernetes/auto-deployment/planner-live-retune.md).
 
 Retune periodically replays the last window of recorded traffic against a grid of router and
 Planner parameters and applies the best point. The [Planner Guide](planner-guide.md#periodic-retune-experimental)
@@ -588,6 +588,10 @@ request trace, and its error names the AISimulate setting.
 - Adaptive adjustment interval based on observed scaling latency
 - Live retune of Planner parameters, with load or throughput scaling, and of the router knobs
   that a DGDR v1beta2 Request cannot express
+
+## Background
+
+Throughput-based scaling exists because real demand changes over time, so static provisioning is either over- or under-sized. Public production traces such as the [Azure Public Dataset](https://github.com/Azure/AzurePublicDataset) show this variation and are a common input for evaluating autoscaling policies.
 
 ## File Map
 

@@ -35,22 +35,7 @@ The leading Large Language Models (LLMs) today are auto-regressive and based off
 
 ### KV Cache Routing and Load Balancing
 
-```mermaid
-graph TD
-    T[Tokens] --> R[KV Aware Router]
-
-    R -.-> W1["Worker 1<br/>Cached: 2 blocks<br/>Prefill: 8 blks<br/>Decode: 10 blks"]
-    R ==>|Selected| W2["Worker 2<br/>Cached: 5 blocks<br/>Prefill: 5 blks<br/>Decode: 5 blks"]
-    R -.-> W3["Worker 3<br/>Cached: 8 blocks<br/>Prefill: 2 blks<br/>Decode: 9 blks"]
-
-    style T fill:#fff3e0,stroke:#333,color:#333
-    style R fill:#2e8b57,stroke:#333,color:#fff
-    style W1 fill:#f3e5f5,stroke:#333,color:#333
-    style W2 fill:#c8e6c9,stroke:#333,color:#333
-    style W3 fill:#f3e5f5,stroke:#333,color:#333
-
-    linkStyle 0,1,2,3 stroke:#8b4513,stroke-width:2px
-```
+![A request of 10 prompt blocks reaches the router, which scores three backend workers. Worker 1 has 2 blocks cached, so 8 prefill blocks plus 10 decode blocks cost 18. Worker 2 has 5 blocks cached, so 5 prefill plus 5 decode blocks cost 10. Worker 3 has 8 blocks cached, so 2 prefill plus 9 decode blocks cost 11. The router sends the request to worker 2, the lowest cost. Workers 1 and 3 are scored but not selected.](../../../../../assets/img/router-cost-example.svg)
 
 The router uses a cost function that combines cache-aware prefill cost, potential decode blocks, and an optional active-request cost.
 
@@ -185,39 +170,7 @@ By default, workers have local indexer enabled. Each worker maintains its own lo
 - **Best for**: Low-latency event delivery, multi-router deployments, and deployments without NATS (using the ZMQ event plane)
 - **Tradeoffs**: State persists on workers (not centralized); recovery depends on workers being available
 
-```mermaid
-graph TD
-    subgraph Engines
-        E1[Engine 1<br/>LocalKvIndexer]
-        E2[Engine 2<br/>LocalKvIndexer]
-        E3[Engine 3<br/>LocalKvIndexer]
-    end
-
-    subgraph "Event Plane (NATS / ZMQ)"
-        NC[KV Events Pub/Sub<br/>- Block created<br/>- Block removed]
-    end
-
-    subgraph "Router Replicas"
-        R1[Router 1<br/>KVIndexer]
-        R2[Router 2<br/>KVIndexer]
-    end
-
-    E1 -->|Publish Events| NC
-    E2 -->|Publish Events| NC
-    E3 -->|Publish Events| NC
-
-    NC -->|Subscribe| R1
-    NC -->|Subscribe| R2
-
-    style NC fill:#e1f5fe,stroke:#333,color:#333
-    style E1 fill:#f3e5f5,stroke:#333,color:#333
-    style E2 fill:#f3e5f5,stroke:#333,color:#333
-    style E3 fill:#f3e5f5,stroke:#333,color:#333
-    style R1 fill:#2e8b57,stroke:#333,color:#fff
-    style R2 fill:#2e8b57,stroke:#333,color:#fff
-
-    linkStyle 0,1,2,3,4 stroke:#2196f3,stroke-width:2px
-```
+![Three backend workers each keep a local KV indexer and publish KV events (block stored, removed, or cleared, each with an increasing event ID) on the event plane, which uses ZMQ by default or NATS. Each router replica subscribes and keeps its own KV indexer. When a router sees a gap in a worker's event IDs, or discovers a new worker, it queries that worker's local indexer and receives the missed events or a full dump.](../../../../../assets/img/router-kv-events-local-indexers.svg)
 
 **How gap detection works:**
 1. Each worker assigns monotonically increasing event IDs starting from 0
@@ -243,43 +196,7 @@ In addition to cached blocks, each router replica needs to track active blocks (
 
 This is managed locally in each router via a "slot manager". With `--router-replica-sync`, router replicas exchange lifecycle predictions through the configured Runtime event plane (ZMQ by default, with NATS Core available by configuration).
 
-```mermaid
-sequenceDiagram
-    participant C1 as Client 1
-    participant R1 as Router 1<br/>(Slot Manager)
-    participant R2 as Router 2<br/>(Slot Manager)
-    participant C2 as Client 2
-
-    Note over R1,R2: Router Replica Sync Enabled
-
-    C1->>R1: Request A
-    activate R1
-    R1->>R1: Predict blocks & route to worker
-    R1-->>R2: Sync: AddRequest(A)
-
-    C2->>R2: Request B
-    activate R2
-    R2->>R2: Predict blocks & route to worker
-    R2-->>R1: Sync: AddRequest(B)
-
-    R1->>R1: First token received<br/>(prefill complete)
-    R1-->>R2: Sync: MarkPrefillCompleted(A)
-    R1->>C1: Stream response
-
-    R2->>R2: First token received<br/>(prefill complete)
-    R2-->>R1: Sync: MarkPrefillCompleted(B)
-    R2->>C2: Stream response
-
-    R1->>R1: Response complete<br/>(free blocks)
-    R1-->>R2: Sync: Free(A)
-    deactivate R1
-
-    R2->>R2: Response complete<br/>(free blocks)
-    R2-->>R1: Sync: Free(B)
-    deactivate R2
-
-    Note over R1,R2: Both routers have a more complete,<br/>best-effort view of active blocks
-```
+![Client 1 sends request A to router 1, which routes it to a backend worker and sends AddRequest(A) to router 2. Client 2 sends request B to router 2, which routes it and sends AddRequest(B) to router 1. When the worker returns A's first token, router 1 sends MarkPrefillCompleted(A) to router 2 and streams the response to client 1. When A finishes, router 1 sends Free(A). Router 2 does the same for B. Sync events are best effort: each router gets a more complete view of active load, not an exact one.](../../../../../assets/img/router-replica-sync.svg)
 
 This dual-layer approach—worker-recoverable KV cache state and ephemeral, best-effort active-block synchronization across router replicas—balances cache reuse with current load without treating router lifecycle events as authoritative storage.
 

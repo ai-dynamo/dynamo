@@ -13,16 +13,7 @@ subtitle: Build Rust filters, scorers, and pickers for the Dynamo frontend or EP
 
 This feature replaces the worker-ranking part of Dynamo's routing pipeline. A `WorkerFilter` can exclude a host-eligible worker, a `WorkerScorer` assigns a finite cost to each remaining worker, Dynamo adds costs from all configured scorers, and a `WorkerPicker` chooses one row from the scored candidates. Filters run in declaration order. Each scorer receives all surviving workers in one call and writes one cost per worker. Rejecting every worker returns an error. Lower costs rank first by convention, but the picker can implement deterministic selection, sampling, tie-breaking, or policy-local state. Dynamo continues to own discovery, eligibility, score validation, accounting, and reservation.
 
-```mermaid
-flowchart LR
-    Request["Incoming request"] --> Eligibility["Dynamo eligibility filters"]
-    Eligibility --> Filters["WorkerFilter(s)<br/>keep or reject each worker"]
-    Filters --> Scorers["WorkerScorer(s)<br/>one cost per worker"]
-    Scorers --> Sum["Dynamo sums scorer costs"]
-    Sum --> Picker["WorkerPicker<br/>one candidate row"]
-    Picker --> Validate["Dynamo validates the row"]
-    Validate --> Reserve["Accounting and reservation"]
-```
+![An incoming request passes Dynamo's eligibility filters, then your WorkerFilter plugins, which keep or reject each worker, then your WorkerScorer plugins, which give each worker one cost. Dynamo sums the scorer costs. Your WorkerPicker chooses one candidate row. Dynamo validates the row, then handles accounting and reservation.](../../../../../assets/img/router-worker-selection-pipeline.svg)
 
 For multiple compile-checked policies, see the [custom policy examples](https://github.com/ai-dynamo/dynamo/tree/main/examples/router/custom-policy-example). Repository contributors who use a coding agent must also provide the [worker-selection API rules](https://github.com/ai-dynamo/dynamo/blob/main/lib/router/worker-selection/AGENTS.md).
 
@@ -399,17 +390,7 @@ HttpFrontend::default()
     .await?;
 ```
 
-```mermaid
-flowchart LR
-    Catalog["catalog::register"] --> Registry[RouterPluginRegistry]
-    Config[Router policy YAML] --> Registry
-    Registry -->|resolve_plugins| Bundle[RouterPlugins]
-    Bundle --> HTTP[HTTP discovery]
-    Bundle --> Python[Python KvRouter]
-    HTTP --> Build[Shared router construction]
-    Python --> Build
-    Build --> Selector[Per-router worker selector]
-```
+![Your policy crate registers its plugins with catalog::register, and the router policy YAML names them. Both feed the RouterPluginRegistry, which resolve_plugins turns into a RouterPlugins bundle. The HTTP frontend and the Python KvRouter both pass the bundle to shared router construction, which builds one worker selector per router.](../../../../../assets/img/router-plugin-registration.svg)
 
 Each worker policy is constructed once per routing partition. An empty bundle retains the default selector.
 
@@ -463,13 +444,7 @@ The [custom policy examples](https://github.com/ai-dynamo/dynamo/blob/main/examp
 
 Set `--router-session-affinity-mode soft` with a session-affinity TTL to let a custom policy influence an existing session binding. The current binding enters the normal selection pipeline as `affinity_target()`. The policy still receives the full host-eligible candidate set, subject to its own filters, and may select another worker. Dynamo rebinds the session after dispatch returns a response stream.
 
-```mermaid
-flowchart LR
-    Lookup["Session binding lookup"] --> Context["affinity_target()"]
-    Context --> Policy["Custom filter, score, and pick"]
-    Policy --> Dispatch["Dispatch selected worker"]
-    Dispatch --> Rebind["Commit selected worker as new binding"]
-```
+![The router looks up the session's binding and passes it to the policy as affinity_target(). Your filter, scorer, and picker may keep that worker or choose another. Dynamo dispatches the selected worker, and once a response stream starts it commits that worker as the session's new binding.](../../../../../assets/img/router-soft-affinity.svg)
 
 Match both fields when a policy wants to recognize the target. A target with `dp_rank: None` matches every rank on its worker; a populated rank matches only that worker-rank pair. The target can be absent from the candidate table when the worker is unavailable or a custom filter rejects it.
 

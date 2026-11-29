@@ -344,13 +344,12 @@ spec:
 
 ## Periodic Retune (Experimental)
 
-> [!WARNING]
-> **Experimental.** `retune.executor` selects where retune runs. With `local`, the default, it runs
-> only in offline simulation: `aisimulate predict --stack dynamo` and
-> `dynamo.replay.run_trace_replay`, and a live Planner rejects it at startup. With `dgdr`, a live
-> Planner on Kubernetes retunes three KV router knobs, and with scaling its own Planner fields,
-> through DGDR v1beta2 Requests; it is for development clusters only. See
-> [Planner Live Retune](../../../../kubernetes/auto-deployment/planner-live-retune.md).
+`retune.executor` selects where retune runs. With `local`, the default, it runs
+only in offline simulation: `aisimulate predict --stack dynamo` and
+`dynamo.replay.run_trace_replay`, and a live Planner rejects it at startup. With `dgdr`, a live
+Planner on Kubernetes retunes three KV router knobs, and with scaling its own Planner fields,
+through DGDR v1beta2 Requests; it is for development clusters only. See
+[Planner Live Retune](../../../../kubernetes/auto-deployment/planner-live-retune.md).
 
 Retune lets the Planner tune its own runtime parameters from the traffic it served. Every
 `retune.interval_seconds`, it takes the window of the request trace that just ended and replays it
@@ -449,6 +448,9 @@ In the current workflow, run profiling independently for each intended pool, the
 - [Planner overview](overview.md) — Why LLM inference needs a different autoscaler
 - [Planner Design](planner-design.md) — Architecture and algorithm internals
 - [Planner Examples](planner-examples.md) — Planner-specific configuration examples
+- [Verify and Monitor the Planner](verify-and-monitor-the-planner.mdx) - Check that scaling works, and the metrics to watch
+- [Troubleshoot the Planner](troubleshoot-the-planner.mdx) - Fixes for a Planner that does not scale as expected
+- [Write a Planner Plugin](write-a-planner-plugin.mdx) - Add your own logic to the plugin pipeline
 - [Simulate Planner Decisions with AISimulate](aisimulate-planner-replay.mdx) — Replay a trace through the Planner offline, including retune
 - [DGDR Templates](../../../../recipes/kubernetes-templates/dgdr.mdx) — DGDR YAML examples, sample configurations, advanced patterns
 - [Global Planner Guide](global-planner-guide.md) — Multi-DGD coordination, shared GPU budgets, single-endpoint multi-pool deployments

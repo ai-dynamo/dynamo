@@ -11,16 +11,7 @@ workflows consistent while allowing each signal to use its native collection mod
 
 ## Signal Paths
 
-```mermaid
-flowchart LR
-    P[Prometheus] -->|scrapes /metrics| D[Dynamo processes]
-    D -->|OTLP traces and logs| O[OpenTelemetry Collector]
-    O --> T[Tempo]
-    O --> L[Loki]
-    P --> G[Grafana]
-    T --> G
-    L --> G
-```
+![Each Dynamo process (frontend, workers, standalone routers) exposes Prometheus metrics on /metrics, and Prometheus scrapes them (pull). Dynamo processes push traces and logs as OTLP to an OpenTelemetry Collector, which sends traces to Tempo and logs to Loki. Grafana queries Prometheus, Tempo and Loki.](../../../../assets/img/concepts-observability-signal-paths.svg)
 
 Metrics use a pull model: each Dynamo process exposes Prometheus text format, and Prometheus scrapes
 the endpoint. The frontend exposes metrics on its HTTP port. Workers and standalone routers expose
@@ -34,14 +25,12 @@ collector can route the records to different backends, such as Tempo and Loki.
 
 The frontend creates the root `http-request` span for an incoming HTTP request. Dynamo propagates the
 trace context over its internal transports, and receiving components create child `handle_payload`
-spans. Disaggregated deployments can add routing and backend-specific spans between those layers.
+spans. The router adds a routing span around each dispatch: `kv_router.route_request` with
+`--router-mode kv`, or `router.route_request` otherwise. A disaggregated request has one for the
+prefill leg and one for the decode leg, and each worker's `handle_payload` span is a child of the
+routing span that reached it. Backends can add their own spans below that.
 
-```mermaid
-flowchart TD
-    H[http-request: frontend] --> R[prefill_routing: frontend]
-    H --> P[handle_payload: prefill worker]
-    H --> D[handle_payload: decode worker]
-```
+![The frontend creates the root http-request span. For each leg of a disaggregated request the frontend's router creates a routing span, kv_router.route_request with --router-mode kv or router.route_request otherwise, one for the prefill leg and one for the decode leg. The trace context travels with the request, and the prefill worker and the decode worker each create a handle_payload span as a child of the routing span that reached them.](../../../../assets/img/concepts-observability-trace-spans.svg)
 
 The exact child spans depend on the backend and deployment mode; users should treat span names as
 diagnostic structure rather than a stable public API.
@@ -62,18 +51,7 @@ Forward Pass Metrics (FPM) tracing branches from the Rust publication path after
 validated and normalized the backend payload. The branch is additive: the event-plane publisher
 continues independently of the local persistence consumer.
 
-```mermaid
-flowchart LR
-    B[vLLM or SGLang relay] --> P[Rust FPM publisher]
-    T[TensorRT-LLM or mocker direct publisher] --> P
-    P --> E[Event plane]
-    P --> Q[Bounded trace queue]
-    Q --> S{Capture mode}
-    S -->|sampled| C[Latest changed key per interval]
-    S -->|full| A[Every valid payload]
-    C --> W[Per-producer gzip JSONL writer]
-    A --> W
-```
+![vLLM and SGLang workers send forward pass metrics through a relay, and TensorRT-LLM and the mocker publish them directly; both reach the Rust FPM publisher, which validates and normalizes each payload. The publisher sends it to the event plane and, independently, to a bounded trace queue that drops records instead of blocking. The capture mode decides what is written: sampled keeps the latest changed record per key each interval, full keeps every valid payload. A per-producer writer stores the records as gzip JSONL.](../../../../assets/img/concepts-observability-fpm-persistence.svg)
 
 The trace queue is bounded and producer enqueueing is nonblocking. When persistence falls behind,
 Dynamo drops trace records instead of delaying inference or event-plane publication. `sampled` mode
@@ -90,16 +68,7 @@ Request tracing separates record creation from destination selection. The fronte
 `request_end` and optional `request_payload` rows, while a harness can inject tool events through
 ZMQ. Dynamo normalizes the rows before sending each one to every configured sink.
 
-```mermaid
-flowchart LR
-    F[Frontend request lifecycle] --> R[Request trace record]
-    H[Harness tool event over ZMQ] --> R
-    R --> X{Configured sinks}
-    X --> J[JSONL or JSONL.GZ]
-    X --> N[NATS]
-    X --> O[OTLP LogRecord]
-    X --> D[stderr]
-```
+![The frontend creates request_end and optional request_payload records from each request's lifecycle, and a harness can add tool events over ZMQ. Dynamo normalizes them into one request trace record and sends each record to every configured sink: files (JSONL or JSONL.GZ), NATS, an OTLP LogRecord, or stderr.](../../../../assets/img/concepts-observability-request-trace.svg)
 
 The OTLP request-trace sink uses the logs protocol and endpoint resolution rules but does not depend
 on the runtime log stream. Selecting `stderr` while configuring an OTLP endpoint does not export the
@@ -137,6 +106,7 @@ required.
 
 ## Related Documentation
 
+- [Observability Overview](observability/overview.mdx)
 - [Observe a Local Deployment](../../../cli/operations/observability.mdx)
 - [Observe a Local Deployment](../../../cli/operations/observability.mdx#check-deployment-health)
 - [Local Observability Stack Reference](../../../reference/observability/local-stack.mdx)
