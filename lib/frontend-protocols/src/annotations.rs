@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Annotation events the frontend's own stages exchange on the response stream. The
+//! preprocessor emits them and the HTTP service reads them; they are not sent to a worker.
+
 use std::time::Duration;
 
 use dynamo_runtime::protocols::annotated::Annotated;

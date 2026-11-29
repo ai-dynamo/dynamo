@@ -12812,7 +12812,7 @@ mod tests {
     /// does not.
     #[test]
     fn test_chunk_has_generated_tokens() {
-        use dynamo_frontend_protocols::common::metrics::LLMMetricAnnotation;
+        use dynamo_frontend_protocols::annotations::LLMMetricAnnotation;
 
         let with_chunk_tokens = |content: Option<&str>, chunk_tokens: usize| {
             let mut resp = make_delta(content, None, None, None, None, None, None, None);

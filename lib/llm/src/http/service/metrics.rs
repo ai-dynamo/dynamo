@@ -18,7 +18,7 @@ use std::{
 
 use crate::discovery::ModelManager;
 use dynamo_frontend_protocols::{
-    common::metrics::{ANNOTATION_LLM_METRICS, LLMMetricAnnotation},
+    annotations::{ANNOTATION_LLM_METRICS, LLMMetricAnnotation},
     openai::chat_completions::NvCreateChatCompletionStreamResponse,
 };
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
@@ -478,7 +478,7 @@ pub fn process_response_using_event_converter_and_observe_metrics<T: Serialize>(
     // ANNOTATION_PAYLOAD_USAGE is payload-only and must never reach the client SSE
     // stream (the payload DeltaAggregator consumed its usage upstream).
     if annotated.event.as_deref()
-        == Some(dynamo_frontend_protocols::common::metrics::ANNOTATION_PAYLOAD_USAGE)
+        == Some(dynamo_frontend_protocols::annotations::ANNOTATION_PAYLOAD_USAGE)
     {
         annotated.event = None;
         annotated.comment = None;
@@ -523,7 +523,7 @@ pub fn process_chat_response_using_event_converter_and_observe_metrics(
     // consumed its usage upstream, so strip the whole chunk; it must never
     // reach the client SSE stream.
     if annotated.event.as_deref()
-        == Some(dynamo_frontend_protocols::common::metrics::ANNOTATION_PAYLOAD_USAGE)
+        == Some(dynamo_frontend_protocols::annotations::ANNOTATION_PAYLOAD_USAGE)
     {
         annotated.event = None;
         annotated.comment = None;
@@ -757,7 +757,7 @@ mod tests {
     /// empty delta carrying `llm_metrics` must still count.
     #[test]
     fn test_empty_delta_with_metrics_is_still_counted() {
-        use dynamo_frontend_protocols::common::metrics::LLMMetricAnnotation;
+        use dynamo_frontend_protocols::annotations::LLMMetricAnnotation;
         use dynamo_protocols::types::{
             ChatChoiceStream, ChatCompletionStreamResponseDelta, CreateChatCompletionStreamResponse,
         };
@@ -901,7 +901,7 @@ mod tests {
 
     #[test]
     fn test_metrics_annotation_event_handling() {
-        use dynamo_frontend_protocols::common::metrics::LLMMetricAnnotation;
+        use dynamo_frontend_protocols::annotations::LLMMetricAnnotation;
         use dynamo_frontend_protocols::types::Annotated;
 
         let metrics = Arc::new(Metrics::new());
@@ -919,7 +919,7 @@ mod tests {
         > {
             id: None,
             data: None,
-            event: Some(dynamo_frontend_protocols::common::metrics::ANNOTATION_LLM_METRICS.to_string()),
+            event: Some(dynamo_frontend_protocols::annotations::ANNOTATION_LLM_METRICS.to_string()),
             comment: None,
             error: None,
         };
@@ -1014,8 +1014,8 @@ mod tests {
         //     DeltaAggregator already consumed its usage upstream).
         use axum::response::IntoResponse;
         use axum::response::sse::Sse;
-        use dynamo_frontend_protocols::common::metrics::ANNOTATION_PAYLOAD_USAGE;
-        use dynamo_frontend_protocols::common::metrics::LLMMetricAnnotation;
+        use dynamo_frontend_protocols::annotations::ANNOTATION_PAYLOAD_USAGE;
+        use dynamo_frontend_protocols::annotations::LLMMetricAnnotation;
         use dynamo_frontend_protocols::types::Annotated;
 
         let metrics = Arc::new(Metrics::new());
@@ -1053,9 +1053,7 @@ mod tests {
         let per_chunk = Annotated {
             id: None,
             data: Some(content),
-            event: Some(
-                dynamo_frontend_protocols::common::metrics::ANNOTATION_LLM_METRICS.to_string(),
-            ),
+            event: Some(dynamo_frontend_protocols::annotations::ANNOTATION_LLM_METRICS.to_string()),
             comment: metrics_comment.clone(),
             error: None,
         };
@@ -1154,7 +1152,7 @@ mod tests {
 
     #[test]
     fn test_chat_typed_metrics_fast_path_observes_without_annotation() {
-        use dynamo_frontend_protocols::common::metrics::LLMMetricAnnotation;
+        use dynamo_frontend_protocols::annotations::LLMMetricAnnotation;
 
         let metrics = Arc::new(Metrics::new());
         let registry = prometheus::Registry::new();
@@ -1310,7 +1308,7 @@ mod tests {
 
     #[test]
     fn test_chat_stream_typed_metrics_are_skipped_in_json() {
-        use dynamo_frontend_protocols::common::metrics::LLMMetricAnnotation;
+        use dynamo_frontend_protocols::annotations::LLMMetricAnnotation;
 
         let without_metrics = make_chat_stream_annotated("hello").data.unwrap();
         let mut with_metrics = without_metrics.clone();
@@ -1353,7 +1351,7 @@ mod tests {
 
     #[test]
     fn test_non_streaming_path_observes_cached_tokens() {
-        use dynamo_frontend_protocols::common::metrics::LLMMetricAnnotation;
+        use dynamo_frontend_protocols::annotations::LLMMetricAnnotation;
         use dynamo_frontend_protocols::types::Annotated;
 
         let metrics = Arc::new(Metrics::new());
@@ -1371,7 +1369,7 @@ mod tests {
         > {
             id: None,
             data: None,
-            event: Some(dynamo_frontend_protocols::common::metrics::ANNOTATION_LLM_METRICS.to_string()),
+            event: Some(dynamo_frontend_protocols::annotations::ANNOTATION_LLM_METRICS.to_string()),
             comment: None,
             error: None,
         };
@@ -1648,8 +1646,8 @@ mod tests {
         use crate::http::service::service_v2::BackendErrorCheck;
         use crate::preprocessor::OpenAIPreprocessor;
         use crate::request_trace::payload_stream::scan_aggregate_with_future;
+        use dynamo_frontend_protocols::annotations::ANNOTATION_PAYLOAD_USAGE;
         use dynamo_frontend_protocols::common::llm_backend::{BackendOutput, FinishReason};
-        use dynamo_frontend_protocols::common::metrics::ANNOTATION_PAYLOAD_USAGE;
         use dynamo_frontend_protocols::openai::ParsingOptions;
         use dynamo_frontend_protocols::openai::chat_completions::aggregator::ChatCompletionAggregator;
         use dynamo_frontend_protocols::openai::chat_completions::{

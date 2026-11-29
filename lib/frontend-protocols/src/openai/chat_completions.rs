@@ -399,7 +399,7 @@ pub struct NvCreateChatCompletionStreamResponse {
     /// client-facing OpenAI-compatible streams.
     #[serde(default, skip_serializing)]
     #[schema(ignore)]
-    pub llm_metrics: Option<crate::common::metrics::LLMMetricAnnotation>,
+    pub llm_metrics: Option<crate::annotations::LLMMetricAnnotation>,
     /// Internal transport evidence; the HTTP chat converter removes it before SSE serialization.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schema(ignore)]

@@ -26,7 +26,7 @@ across backends.
 
 */
 
-use dynamo_frontend_protocols::common::metrics::LLMMetricAnnotation;
+use dynamo_frontend_protocols::annotations::LLMMetricAnnotation;
 use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use dynamo_llm::preprocessor::OpenAIPreprocessor;
 use dynamo_protocols::types::{
@@ -1971,7 +1971,7 @@ mod tests {
             ..Default::default()
         });
         chunk.event =
-            Some(dynamo_frontend_protocols::common::metrics::ANNOTATION_PAYLOAD_USAGE.to_string());
+            Some(dynamo_frontend_protocols::annotations::ANNOTATION_PAYLOAD_USAGE.to_string());
         chunk
     }
 

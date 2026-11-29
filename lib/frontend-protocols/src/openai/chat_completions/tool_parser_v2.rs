@@ -1092,7 +1092,7 @@ mod tests {
             prompt_tokens_details: None,
             completion_tokens_details: None,
         });
-        data.llm_metrics = Some(crate::common::metrics::LLMMetricAnnotation {
+        data.llm_metrics = Some(crate::annotations::LLMMetricAnnotation {
             input_tokens: 10,
             output_tokens: 5,
             chunk_tokens: 0,
@@ -2083,11 +2083,10 @@ mod tests {
     async fn muse_packed_choice_fanout_keeps_source_metrics_on_reasoning() {
         let choice0 = format!("{MUSE_REASONING}{MUSE_ANSWER}");
         let mut source = two_choice_chunk(&choice0, MUSE_ANSWER, false);
-        source.data.as_mut().unwrap().llm_metrics =
-            Some(crate::common::metrics::LLMMetricAnnotation {
-                chunk_tokens: 6,
-                ..Default::default()
-            });
+        source.data.as_mut().unwrap().llm_metrics = Some(crate::annotations::LLMMetricAnnotation {
+            chunk_tokens: 6,
+            ..Default::default()
+        });
 
         let out = apply_unified_stream(
             stream::iter([source]),

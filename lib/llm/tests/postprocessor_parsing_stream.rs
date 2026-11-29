@@ -5502,7 +5502,7 @@ async fn postprocessor_parsing_stream_nemotron_v3_force_nonempty_delta_shape() {
 /// metrics of its own.
 #[tokio::test]
 async fn postprocessor_parsing_stream_nemotron_v3_force_nonempty_flush_drops_llm_metrics() {
-    use dynamo_frontend_protocols::common::metrics::LLMMetricAnnotation;
+    use dynamo_frontend_protocols::annotations::LLMMetricAnnotation;
 
     let preprocessor = build_preprocessor(Some("nemotron_v3"), None);
 

@@ -3,7 +3,7 @@
 
 use anyhow::Error;
 use async_stream::stream;
-use dynamo_frontend_protocols::common::metrics::LLMMetricAnnotation;
+use dynamo_frontend_protocols::annotations::LLMMetricAnnotation;
 use dynamo_frontend_protocols::{
     Annotated,
     openai::chat_completions::{

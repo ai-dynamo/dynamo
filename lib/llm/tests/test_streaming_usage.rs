@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use async_trait::async_trait;
+use dynamo_frontend_protocols::annotations::ANNOTATION_PAYLOAD_USAGE;
 use dynamo_frontend_protocols::common::llm_backend::{BackendOutput, FinishReason};
-use dynamo_frontend_protocols::common::metrics::ANNOTATION_PAYLOAD_USAGE;
 use dynamo_frontend_protocols::openai::ParsingOptions;
 use dynamo_frontend_protocols::openai::chat_completions::{
     DeltaGenerator, NvCreateChatCompletionRequest, aggregator::ChatCompletionAggregator,

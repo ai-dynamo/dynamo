@@ -121,10 +121,10 @@ use crate::preprocessor::prompt::{
 use dynamo_frontend_protocols::openai::common_ext::CommonExtProvider;
 use dynamo_renderer::{OAIChatLikeRequest, PromptFormatter, PromptInput, TextInput, TokenInput};
 
+use dynamo_frontend_protocols::annotations::{ANNOTATION_PAYLOAD_USAGE, LLMMetricAnnotation};
 use dynamo_frontend_protocols::common::llm_backend::{
     BackendOutput, EmbeddingsEngineOutput, PreprocessedRequest,
 };
-use dynamo_frontend_protocols::common::metrics::{ANNOTATION_PAYLOAD_USAGE, LLMMetricAnnotation};
 use dynamo_frontend_protocols::common::preprocessor::PreprocessedEmbeddingRequest;
 
 /// Takes the encoder's token buffer rather than copying it. The tokenizer cache and fastokens
@@ -10471,7 +10471,7 @@ mod extra_args_media_copy_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_frontend_protocols::common::metrics::ANNOTATION_LLM_METRICS;
+    use dynamo_frontend_protocols::annotations::ANNOTATION_LLM_METRICS;
     use dynamo_frontend_protocols::common::preprocessor::MultimodalData;
     use dynamo_frontend_protocols::common::{OutputOptions, SamplingOptions, StopConditions};
     use dynamo_frontend_protocols::{

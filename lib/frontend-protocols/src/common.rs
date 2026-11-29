@@ -59,7 +59,6 @@ pub mod decoded_media;
 mod guided_grammar;
 pub mod llm_backend;
 pub mod metadata_upload;
-pub mod metrics;
 pub mod postprocessor;
 pub mod preprocessor;
 pub mod timing;

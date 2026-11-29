@@ -7059,11 +7059,10 @@ mod tests {
     #[tokio::test]
     async fn qwen_fanout_keeps_source_metrics_on_reasoning() {
         let mut source = chunk("<think>reason</think>answer", false);
-        source.data.as_mut().unwrap().llm_metrics =
-            Some(crate::common::metrics::LLMMetricAnnotation {
-                chunk_tokens: 4,
-                ..Default::default()
-            });
+        source.data.as_mut().unwrap().llm_metrics = Some(crate::annotations::LLMMetricAnnotation {
+            chunk_tokens: 4,
+            ..Default::default()
+        });
 
         let responses = apply_stream(
             stream::iter([source]),
@@ -7107,7 +7106,7 @@ mod tests {
                 choice.delta.reasoning_content = Some(reasoning_text.to_string());
                 let source = reasoning.data.as_mut().unwrap();
                 source.nvext = Some(serde_json::json!({"source": "reasoning"}));
-                source.llm_metrics = Some(crate::common::metrics::LLMMetricAnnotation {
+                source.llm_metrics = Some(crate::annotations::LLMMetricAnnotation {
                     chunk_tokens: 7,
                     ..Default::default()
                 });
@@ -7217,7 +7216,7 @@ mod tests {
                 data.inner.choices[0].delta.content = None;
                 data.inner.choices[0].delta.reasoning_content = Some("same".to_string());
                 data.nvext = Some(serde_json::json!({"source": source_id}));
-                data.llm_metrics = Some(crate::common::metrics::LLMMetricAnnotation {
+                data.llm_metrics = Some(crate::annotations::LLMMetricAnnotation {
                     chunk_tokens: tokens,
                     ..Default::default()
                 });
@@ -7285,7 +7284,7 @@ mod tests {
         choice.delta.reasoning_content = Some("eof thought".to_string());
         let source = reasoning.data.as_mut().unwrap();
         source.nvext = Some(serde_json::json!({"source": "reasoning"}));
-        source.llm_metrics = Some(crate::common::metrics::LLMMetricAnnotation {
+        source.llm_metrics = Some(crate::annotations::LLMMetricAnnotation {
             chunk_tokens: 9,
             ..Default::default()
         });
@@ -7396,7 +7395,7 @@ mod tests {
         choice.delta.reasoning_content = Some("middle".to_string());
         let source = reasoning.data.as_mut().unwrap();
         source.nvext = Some(serde_json::json!({"source": "reasoning"}));
-        source.llm_metrics = Some(crate::common::metrics::LLMMetricAnnotation {
+        source.llm_metrics = Some(crate::annotations::LLMMetricAnnotation {
             chunk_tokens: 5,
             ..Default::default()
         });
@@ -10044,7 +10043,7 @@ mod tests {
             choice.delta.reasoning_content = Some("held thought".to_string());
             let source = reasoning.data.as_mut().unwrap();
             source.nvext = Some(serde_json::json!({"source": "reasoning"}));
-            source.llm_metrics = Some(crate::common::metrics::LLMMetricAnnotation {
+            source.llm_metrics = Some(crate::annotations::LLMMetricAnnotation {
                 chunk_tokens: 7,
                 ..Default::default()
             });
@@ -10191,7 +10190,7 @@ mod tests {
                 choice(1, None, Some(reasoning_one)),
             ];
             data.nvext = Some(serde_json::json!({"source": "reasoning"}));
-            data.llm_metrics = Some(crate::common::metrics::LLMMetricAnnotation {
+            data.llm_metrics = Some(crate::annotations::LLMMetricAnnotation {
                 chunk_tokens: 11,
                 ..Default::default()
             });
@@ -10617,7 +10616,7 @@ mod tests {
 
     #[tokio::test]
     async fn finished_choices_keep_other_choices_and_late_metadata() {
-        use crate::common::metrics::LLMMetricAnnotation;
+        use crate::annotations::LLMMetricAnnotation;
 
         let mut first = chunk("A", true);
         let mut active = empty_choice(1);
