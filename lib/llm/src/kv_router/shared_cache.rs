@@ -31,15 +31,20 @@ use crate::{
     local_model::runtime_config::ModelRuntimeConfig,
     utils::zmq::{connect_sub_socket, multipart_message},
 };
-use dynamo_kv_router::{
-    SessionPrefixIndexer, SessionResidencyOwner, SharedCacheBackend, SharedKvCache,
-    indexer::KvRouterError,
-    protocols::{ExternalSequenceBlockHash, SharedCacheHits, StorageTier, WorkerId},
+use dynamo_kv_events::residency::StorageTier;
+use dynamo_kv_hashing::ExternalSequenceBlockHash;
+use dynamo_kv_indexer::host::{
+    KvRouterError, SessionPrefixIndexer, SessionResidencyOwner, SharedCacheBackend,
 };
+use dynamo_router_protocol::worker::WorkerId;
+use dynamo_scheduler::host::SharedKvCache;
+use dynamo_worker_selection::host::SharedCacheHits;
 
 const SGLANG_HICACHE_MOONCAKE_RUNTIME_KEY: &str = "sglang_hicache_mooncake";
 const MOONCAKE_EVENT_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_MOONCAKE_INDEX_ENTRIES: usize = 1_000_000;
+/// SGLang's default HiCache `prefetch_threshold`, in tokens.
+const SGLANG_DEFAULT_PREFETCH_THRESHOLD: u32 = 256;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct SglangHicacheMooncakeConfig {
@@ -65,6 +70,10 @@ struct SglangHicacheMooncakeConfig {
     /// `hicache` (default) or `linker` for SGLang's direct external linker.
     #[serde(default)]
     key_layout: Option<String>,
+    /// Fewest tokens SGLang loads from Mooncake for one request; it skips shorter
+    /// hits. Absent from workers that predate it.
+    #[serde(default)]
+    prefetch_threshold: Option<u32>,
 }
 
 impl SglangHicacheMooncakeConfig {
@@ -93,6 +102,21 @@ impl SglangHicacheMooncakeConfig {
 
     fn tenant_id(&self) -> &str {
         tenant_or_default(&self.tenant_id)
+    }
+
+    /// Tokens SGLang must find in Mooncake before it loads any, or `None` for the linker
+    /// layout, which publishes no threshold.
+    fn effective_prefetch_threshold(&self) -> Option<u32> {
+        match self.key_layout() {
+            // Compatibility with workers before v1.8, which omit the field: assume
+            // SGLang's default. TODO(v1.10): remove when v1.7 leaves the N-2 window.
+            MooncakeKeyLayout::Hicache => Some(
+                self.prefetch_threshold
+                    .unwrap_or(SGLANG_DEFAULT_PREFETCH_THRESHOLD)
+                    .max(self.page_size),
+            ),
+            MooncakeKeyLayout::Linker => self.prefetch_threshold,
+        }
     }
 
     /// Prefix used for both physical keys and group IDs. Older workers publish only the
@@ -393,8 +417,15 @@ impl HicacheSharedKvCache {
 
         self.clear_on_layout_change(first);
 
+        // Credit a hit only if every worker would load it.
+        let mut resolved = first.clone();
+        resolved.prefetch_threshold = configs
+            .iter()
+            .filter_map(|(_, config)| config.effective_prefetch_threshold())
+            .max();
+
         if let Some(endpoint) = &self.frontend_kv_events_endpoint {
-            return Some((first.clone(), endpoint.clone()));
+            return Some((resolved, endpoint.clone()));
         }
 
         let mut endpoints = configs
@@ -408,7 +439,7 @@ impl HicacheSharedKvCache {
             );
             return None;
         }
-        Some((first.clone(), endpoint.to_string()))
+        Some((resolved, endpoint.to_string()))
     }
 
     #[cfg(test)]
@@ -789,7 +820,10 @@ impl SharedKvCache for HicacheSharedKvCache {
             })
             .collect::<Vec<_>>();
 
-        Ok(SharedCacheHits::from_hits(&page_hits))
+        let min_load_blocks = config
+            .prefetch_threshold
+            .map_or(0, |tokens| tokens.div_ceil(config.page_size));
+        Ok(SharedCacheHits::from_hits(&page_hits).with_min_load_blocks(min_load_blocks))
     }
 
     fn attach_session_prefix_index(&self, index: Arc<SessionPrefixIndexer>) {
@@ -945,7 +979,7 @@ mod tests {
     use std::{collections::HashMap, ops::Range};
 
     use super::*;
-    use dynamo_kv_router::protocols::WorkerWithDpRank;
+    use dynamo_router_protocol::worker::WorkerWithDpRank;
     use tokio::sync::watch;
 
     fn mooncake_config() -> SglangHicacheMooncakeConfig {
@@ -963,6 +997,7 @@ mod tests {
             key_prefix: None,
             kv_events_endpoint: Some("tcp://127.0.0.1:5557".to_string()),
             key_layout: None,
+            prefetch_threshold: None,
         }
     }
 
@@ -988,10 +1023,20 @@ mod tests {
         runtime_watch_with_config_and_sender(config).0
     }
 
-    async fn stale_group_verification_after_reconnect(restarted_sequence: u64) {
-        let config = mooncake_config();
+    fn verification_config() -> SglangHicacheMooncakeConfig {
+        SglangHicacheMooncakeConfig {
+            page_size: 256,
+            prefetch_threshold: Some(256),
+            ..mooncake_config()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_group_verification_rejects_reused_sequence_after_reconnect() {
+        let config = verification_config();
+        let page_size = config.page_size;
         let cache = HicacheSharedKvCache::new(runtime_watch_with_config(config.clone()));
-        let tokens = [1, 2, 3, 4];
+        let tokens: [u32; 256] = std::array::from_fn(|i| i as u32);
         let hash = logical_page_hashes(&tokens, config.page_size, config.is_eagle)
             .pop()
             .unwrap();
@@ -1003,6 +1048,7 @@ mod tests {
             event_type: "stored".to_string(),
             object_key: Some(object_key),
             tenant_id: "default".to_string(),
+            medium: Some("cpu".to_string()),
             group_id: Some(group_id.clone()),
             ..Default::default()
         };
@@ -1022,7 +1068,7 @@ mod tests {
         let query_cache = cache.clone();
         let runtime = tokio::runtime::Handle::current();
         let query = std::thread::spawn(move || {
-            runtime.block_on(query_cache.check_blocks(&tokens, 4, None))
+            runtime.block_on(query_cache.check_blocks(&tokens, page_size, None))
         });
         let reached_verification = entered_rx.recv_timeout(Duration::from_secs(5));
         if reached_verification.is_ok() {
@@ -1032,14 +1078,14 @@ mod tests {
             cache.apply_batch(
                 &tenant,
                 MooncakeKeyLayout::Hicache,
-                restarted_sequence,
+                1,
                 vec![stored(keys[0].clone())],
             );
         }
         let _ = release_tx.send(());
         let previous_hit = query.join().unwrap().unwrap();
         reached_verification.expect("query did not reach verification gate");
-        assert_eq!(previous_hit.total_hits, 1);
+        assert_eq!(previous_hit.loadable_beyond(0), 1);
         assert!(
             !cache
                 .present_keys
@@ -1047,10 +1093,10 @@ mod tests {
         );
         assert_eq!(
             cache
-                .check_blocks(&tokens, 4, None)
+                .check_blocks(&tokens, page_size, None)
                 .await
                 .unwrap()
-                .total_hits,
+                .loadable_beyond(0),
             0
         );
         assert!(
@@ -1063,15 +1109,15 @@ mod tests {
         cache.apply_batch(
             &tenant,
             MooncakeKeyLayout::Hicache,
-            restarted_sequence + 1,
+            2,
             keys.into_iter().skip(1).map(stored).collect(),
         );
         assert_eq!(
             cache
-                .check_blocks(&tokens, 4, None)
+                .check_blocks(&tokens, page_size, None)
                 .await
                 .unwrap()
-                .total_hits,
+                .loadable_beyond(0),
             1
         );
         assert!(
@@ -1083,15 +1129,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_group_verification_rejects_reused_sequence_after_reconnect() {
-        stale_group_verification_after_reconnect(1).await;
-    }
-
-    #[tokio::test]
     async fn test_group_verification_rejects_replacement_within_batch() {
-        let config = mooncake_config();
+        let config = verification_config();
+        let page_size = config.page_size;
         let cache = HicacheSharedKvCache::new(runtime_watch_with_config(config.clone()));
-        let tokens = [1, 2, 3, 4];
+        let tokens: [u32; 256] = std::array::from_fn(|i| i as u32);
         let hash = logical_page_hashes(&tokens, config.page_size, config.is_eagle)
             .pop()
             .unwrap();
@@ -1103,14 +1145,15 @@ mod tests {
             event_type: kind.to_string(),
             object_key: Some(key.to_string()),
             tenant_id: "default".to_string(),
+            medium: Some("cpu".to_string()),
             group_id: Some(group_id.clone()),
             ..Default::default()
         };
         cache.apply_batch(
             &tenant,
             MooncakeKeyLayout::Hicache,
-            0,
-            keys.iter().map(|key| event("stored", key)).collect(),
+            1,
+            vec![event("stored", &keys[1])],
         );
 
         let (stored_tx, stored_rx) = std::sync::mpsc::sync_channel(1);
@@ -1129,21 +1172,23 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap();
         }));
+        // K completes the page during this batch. By the last event only K exists.
         let batch = vec![
             event("stored", &keys[0]),
             event("removed", &keys[1]),
+            event("removed", &keys[0]),
             event("stored", &keys[0]),
         ];
         let publisher_cache = cache.clone();
         let publisher_tenant = Arc::clone(&tenant);
         let publisher = std::thread::spawn(move || {
-            publisher_cache.apply_batch(&publisher_tenant, MooncakeKeyLayout::Hicache, 1, batch)
+            publisher_cache.apply_batch(&publisher_tenant, MooncakeKeyLayout::Hicache, 2, batch)
         });
         let stored = stored_rx.recv_timeout(Duration::from_secs(5));
         let query_cache = cache.clone();
         let runtime = tokio::runtime::Handle::current();
         let query = std::thread::spawn(move || {
-            runtime.block_on(query_cache.check_blocks(&tokens, 4, None))
+            runtime.block_on(query_cache.check_blocks(&tokens, page_size, None))
         });
         let queried = queried_rx.recv_timeout(Duration::from_secs(5));
         let _ = continue_batch_tx.send(());
@@ -1153,7 +1198,7 @@ mod tests {
         stored.expect("publisher did not reach store gate");
         queried.expect("query did not reach verification gate");
         published.unwrap();
-        assert_eq!(previous_hit.total_hits, 1);
+        assert_eq!(previous_hit.loadable_beyond(0), 1);
         assert!(
             !cache
                 .present_keys
@@ -1161,25 +1206,25 @@ mod tests {
         );
         assert_eq!(
             cache
-                .check_blocks(&tokens, 4, None)
+                .check_blocks(&tokens, page_size, None)
                 .await
                 .unwrap()
-                .total_hits,
+                .loadable_beyond(0),
             0
         );
 
         cache.apply_batch(
             &tenant,
             MooncakeKeyLayout::Hicache,
-            2,
+            3,
             vec![event("stored", &keys[1])],
         );
         assert_eq!(
             cache
-                .check_blocks(&tokens, 4, None)
+                .check_blocks(&tokens, page_size, None)
                 .await
                 .unwrap()
-                .total_hits,
+                .loadable_beyond(0),
             1
         );
     }
@@ -1189,7 +1234,7 @@ mod tests {
             .check_blocks(&[1, 2, 3, 4], 4, None)
             .await
             .unwrap()
-            .total_hits
+            .total_hits()
     }
 
     #[test]
@@ -1266,7 +1311,7 @@ mod tests {
             .check_blocks(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None)
             .await
             .unwrap();
-        assert_eq!(hits.ranges, vec![Range { start: 0, end: 1 }]);
+        assert_eq!(hits.ranges(), vec![Range { start: 0, end: 1 }]);
 
         // Losing any component makes the page unrestorable.
         cache.apply_batch(
@@ -1279,7 +1324,7 @@ mod tests {
             .check_blocks(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None)
             .await
             .unwrap();
-        assert_eq!(hits.total_hits, 0);
+        assert_eq!(hits.total_hits(), 0);
     }
 
     #[test]
@@ -1674,7 +1719,7 @@ mod tests {
                 .check_blocks(&[1, 2, 3, 4], config.page_size, None)
                 .await
                 .unwrap()
-                .total_hits,
+                .total_hits(),
             1
         );
 
@@ -1691,7 +1736,7 @@ mod tests {
                 .check_blocks(&[1, 2, 3, 4], 4, None)
                 .await
                 .unwrap()
-                .total_hits,
+                .total_hits(),
             0
         );
         assert!(cache.present_keys.is_empty());
@@ -1736,8 +1781,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(hits.ranges, vec![Range { start: 0, end: 1 }]);
-        assert_eq!(hits.total_hits, 1);
+        assert_eq!(hits.ranges(), vec![Range { start: 0, end: 1 }]);
+        assert_eq!(hits.total_hits(), 1);
 
         cache.apply_batch(
             &"default".into(),
@@ -1755,7 +1800,71 @@ mod tests {
             .check_blocks(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None)
             .await
             .unwrap();
-        assert_eq!(hits.total_hits, 0);
+        assert_eq!(hits.total_hits(), 0);
+    }
+
+    #[test]
+    fn test_omitted_prefetch_threshold_assumes_sglang_default() {
+        assert_eq!(mooncake_config().effective_prefetch_threshold(), Some(256));
+        // SGLang never loads less than one page.
+        let tiny = SglangHicacheMooncakeConfig {
+            prefetch_threshold: Some(1),
+            ..mooncake_config()
+        };
+        assert_eq!(tiny.effective_prefetch_threshold(), Some(4));
+        let linker = SglangHicacheMooncakeConfig {
+            key_layout: Some("linker".to_string()),
+            ..mooncake_config()
+        };
+        assert_eq!(linker.effective_prefetch_threshold(), None);
+    }
+
+    #[tokio::test]
+    async fn test_check_blocks_skips_runs_below_strictest_prefetch_threshold() {
+        let runtime = |prefetch_threshold| {
+            let mut runtime_config = ModelRuntimeConfig::new();
+            runtime_config
+                .set_engine_specific(
+                    SGLANG_HICACHE_MOONCAKE_RUNTIME_KEY,
+                    SglangHicacheMooncakeConfig {
+                        prefetch_threshold,
+                        ..mooncake_config()
+                    },
+                )
+                .unwrap();
+            runtime_config
+        };
+        let (tx, runtime_configs) = watch::channel(HashMap::from([
+            (1, runtime(Some(5))),
+            (2, runtime(Some(4))),
+        ]));
+        let cache = HicacheSharedKvCache::new(runtime_configs);
+        let config = mooncake_config();
+        let tokens = [1, 2, 3, 4, 5, 6, 7, 8];
+        let hashes = logical_page_hashes(&tokens, config.page_size, false);
+        for (sequence, hash) in (1..).zip(&hashes) {
+            cache.apply_batch(
+                &"default".into(),
+                MooncakeKeyLayout::Hicache,
+                sequence,
+                stored_events(
+                    &expand_actual_query_keys(hash, &config),
+                    &sglang_group_id(hash, &config),
+                ),
+            );
+            let hits = cache.check_blocks(&tokens, 4, None).await.unwrap();
+            assert_eq!(hits.total_hits(), sequence as u32);
+            // One 4-token page is under the 5-token threshold; two pages clear it.
+            let expected = if sequence == 1 { 0 } else { 2 };
+            assert_eq!(hits.loadable_beyond(0), expected);
+        }
+
+        // A worker from an earlier release omits the field and uses SGLang's 256 tokens.
+        tx.send(HashMap::from([(1, runtime(Some(5))), (2, runtime(None))]))
+            .unwrap();
+        let hits = cache.check_blocks(&tokens, 4, None).await.unwrap();
+        assert_eq!(hits.total_hits(), 2);
+        assert_eq!(hits.loadable_beyond(0), 0);
     }
 
     fn stored_events(object_keys: &[String], group_id: &str) -> Vec<MooncakeObjectEvent> {
@@ -1908,7 +2017,7 @@ mod tests {
         );
 
         let hits = cache.check_blocks(&[1, 2, 3, 4], 4, None).await.unwrap();
-        assert_eq!(hits.total_hits, 1);
+        assert_eq!(hits.total_hits(), 1);
         assert!(
             cache
                 .group_states
@@ -1948,7 +2057,7 @@ mod tests {
         );
 
         let hits = cache.check_blocks(&[1, 2, 3, 4], 4, None).await.unwrap();
-        assert_eq!(hits.total_hits, 1);
+        assert_eq!(hits.total_hits(), 1);
         assert!(
             cache
                 .group_states
@@ -1970,7 +2079,7 @@ mod tests {
         );
         assert!(cache.group_states.is_empty());
         let hits = cache.check_blocks(&[1, 2, 3, 4], 4, None).await.unwrap();
-        assert_eq!(hits.total_hits, 0);
+        assert_eq!(hits.total_hits(), 0);
     }
 
     #[tokio::test]
@@ -2002,7 +2111,7 @@ mod tests {
                 .check_blocks(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None)
                 .await
                 .unwrap()
-                .total_hits,
+                .total_hits(),
             2
         );
 
@@ -2267,7 +2376,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(hits.ranges.is_empty());
-        assert_eq!(hits.total_hits, 0);
+        assert!(hits.ranges().is_empty());
+        assert_eq!(hits.total_hits(), 0);
     }
 }
