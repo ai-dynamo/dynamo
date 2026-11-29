@@ -25,6 +25,10 @@ pub struct ThunderAgentConfig {
     pub acting_decay_tau_seconds: f64,
     pub buffer_per_program: usize,
     pub max_tracked_requests: usize,
+    /// Rank programs by the policy class of their latest turn, its position in the policy
+    /// profile, first highest: pause lower classes first, and let a held turn of a higher class
+    /// pause idle programs of lower classes on one worker until it fits. Off by default.
+    pub class_aware: bool,
 }
 
 impl Default for ThunderAgentConfig {
@@ -39,6 +43,7 @@ impl Default for ThunderAgentConfig {
             acting_decay_tau_seconds: 1.0,
             buffer_per_program: 100,
             max_tracked_requests: 10_000,
+            class_aware: false,
         }
     }
 }
@@ -134,6 +139,11 @@ mod tests {
             .validate()
             .is_err()
         );
+        assert!(!ThunderAgentConfig::default().class_aware);
+        let config =
+            serde_json::from_str::<ThunderAgentConfig>(r#"{"class_aware": true}"#).unwrap();
+        assert!(config.class_aware);
+        assert!(config.validate().is_ok());
     }
 
     #[test]

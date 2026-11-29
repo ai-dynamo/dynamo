@@ -72,8 +72,11 @@ Set admission parameters under `request_classifier.parameters`. Leave worker-sel
 | `acting_decay_tau_seconds` | `1` | Acting-token decay half-life used for forced-dispatch placement. |
 | `buffer_per_program` | `100` | Token headroom reserved for each active program. |
 | `max_tracked_requests` | `10000` | Independent limits on tracked requests and retained programs. Requests fail classification at the request limit. At the program limit a new session evicts the idle program that has been acting longest, or runs untracked when every program is busy. |
+| `class_aware` | `false` | Rank programs by the policy class of their latest turn. Pauses take lower classes first, and a held turn of a higher class may pause idle programs of lower classes on one worker until it fits. Programs mid-turn are not paused. |
 
-The default hold timeout permits waits of roughly 30 minutes under pressure. Set client deadlines to match the workload's acceptable wait. A held turn still spends its policy class's waiting budget: a class with controlled delay rejects it at its due time, so give agentic traffic a class without a budget or with one longer than the hold timeout. Router policy classes and queues still apply to every turn; the gate only decides when a queued turn may leave.
+The default hold timeout permits waits of roughly 30 minutes under pressure. Set client deadlines to match the workload's acceptable wait. A held turn still spends its policy class's waiting budget: a class with controlled delay rejects it at its due time. By default the gate does not know about classes, so give agentic traffic a class without a budget or with one longer than the hold timeout. Router policy classes and queues still apply to every turn; the gate only decides when a queued turn may leave.
+
+With `class_aware: true`, a class ranks by its position in `policy_classes`, first highest. This is the one place where the order of the list matters; deficit round robin does not prefer a class by its position. When no worker has room for the first turn of a new or paused program, the gate looks for a worker where pausing idle programs of lower classes makes room. If it finds one, the turn goes there and the gate pauses those programs, lowest class first and smallest first, until the turn fits. Programs of the same or a higher class keep their seats, and so do programs mid-turn and programs on other workers than a pinned turn's pin. A higher class with a short controlled-delay budget can then get a seat before its deadline. Controlled delay still rejects a turn that finds no seat by then. The same order applies when a worker crosses `pause_threshold`: lower classes are paused first, then the smallest program within a class. A turn that the router admits without asking the gate counts as the first class, so it is never paused for a class.
 
 Program state is local to each frontend's router instance. This is not a cluster-wide admission budget; keep a session's turns on the same frontend when using multiple replicas. The native plugin has been exercised with aggregated vLLM workers. Standalone EPP and disaggregated deployment guidance are outside this example.
 
@@ -81,7 +84,7 @@ The native plugin's classifier and worker selector register together in Dynamo's
 
 ### Native Plugin Logs
 
-The plugin logs its hold timeout and tracking limit at INFO when admission is enabled.
+The plugin logs its hold timeout, tracking limit, and `class_aware` setting at INFO when admission is enabled.
 
 To see ledger changes, enable DEBUG for the `thunderagent` log target before starting the frontend:
 
@@ -89,7 +92,7 @@ To see ledger changes, enable DEBUG for the `thunderagent` log target before sta
 export DYN_LOG='info,thunderagent=debug'
 ```
 
-Each lifecycle event that changes the ledger reports counts of active, paused, and marked-for-pause programs, turns in flight, and tracked requests. Events that change nothing are silent. Log snapshots use stored counts without scanning programs or requests, and log emission happens after releasing the ledger lock.
+Each lifecycle event that changes the ledger reports counts of active, paused, and marked-for-pause programs, turns in flight, and tracked requests. Events that change nothing are silent. With `class_aware: true`, a turn that pauses lower-class programs to take a seat logs `ThunderAgent paused lower-class programs for a higher-class turn`, with the turn's class rank, the worker, and the number of programs paused. A pause past `pause_threshold` does not log this line. Log snapshots use stored counts without scanning programs or requests, and log emission happens after releasing the ledger lock.
 
 ## Python Router Prototype
 

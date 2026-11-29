@@ -10,6 +10,7 @@
 //! settle the ledger. Every path that can release a held head reports `true` so the caller can
 //! wake the queue, and a path that cannot reports `false` so it does not.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -43,6 +44,9 @@ pub(crate) struct Program {
     pub(crate) step_count: usize,
     marked_for_pause: bool,
     acting_since: Option<Instant>,
+    /// The policy-class rank of the program's latest dispatched turn (`DispatchHead::class_rank`),
+    /// `0` for a turn the gate never saw. Read only with `class_aware`.
+    class_rank: usize,
 }
 
 impl Program {
@@ -56,6 +60,7 @@ impl Program {
             step_count: 1,
             marked_for_pause: false,
             acting_since: None,
+            class_rank: 0,
         }
     }
 }
@@ -124,10 +129,14 @@ pub(crate) struct StateTelemetry {
     pub(crate) tracked_requests: usize,
 }
 
+/// A pause candidate's sort key: its class rank reversed, so the lowest class sorts first
+/// (always `0` without `class_aware`), then its footprint, then its session id.
+type PauseCandidate = (Reverse<usize>, usize, String);
+
 #[derive(Default)]
 struct PauseCandidates {
-    acting: Vec<(usize, String)>,
-    reasoning: Vec<(usize, String)>,
+    acting: Vec<PauseCandidate>,
+    reasoning: Vec<PauseCandidate>,
 }
 
 pub(crate) struct State {
@@ -154,6 +163,19 @@ pub(crate) struct State {
     /// refused without walking the ranks, so a gate wake costs O(held lanes), not O(held
     /// lanes x ranks).
     room_cache: Option<RoomCache>,
+    /// With `class_aware`, the roomiest rank for a held head once lower-class idle programs
+    /// pause, for one head rank and ceiling, so a gate wake asks the ranks once per class.
+    preemption_cache: Option<PreemptionCache>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PreemptionCache {
+    snapshot_id: u64,
+    usage_version: u64,
+    class_rank: usize,
+    resume: bool,
+    /// The roomiest rank and its room, if any rank is live.
+    best: Option<(usize, WorkerWithDpRank)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -182,6 +204,7 @@ impl State {
             capacity_snapshot_id: None,
             usage_version: 0,
             room_cache: None,
+            preemption_cache: None,
         }
     }
 
@@ -225,13 +248,14 @@ impl State {
         Ok(())
     }
 
-    /// Whether the queue head `request_id` may dispatch now, and where it should go. Settles
-    /// the retention deadlines that have passed first, once, so the charges it sizes room from
-    /// are current; otherwise it changes nothing, and the same question gets the same answer
-    /// until the ledger changes.
+    /// Whether the queue head `request_id`, of policy-class rank `class_rank`, may dispatch
+    /// now, and where it should go. Settles the retention deadlines that have passed first,
+    /// once, so the charges it sizes room from are current; otherwise it changes nothing, and
+    /// the same question gets the same answer until the ledger changes.
     pub(crate) fn check(
         &mut self,
         request_id: &str,
+        class_rank: usize,
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
     ) -> DispatchDecision {
@@ -305,11 +329,7 @@ impl State {
             // A new program fits wherever its first turn fits.
             None => (self.request_cost(input_tokens), false),
         };
-        let ceiling = if resume {
-            (self.config.pause_threshold - self.config.resume_hysteresis).max(0.0)
-        } else {
-            1.0
-        };
+        let ceiling = self.admission_ceiling(resume);
         let pinned_worker = request_pin;
         // Most held heads are refused here, from one cached number, without a rank walk.
         let may_fit = pinned_worker.is_some() || required <= self.largest_room(capacities, resume);
@@ -321,6 +341,14 @@ impl State {
                 ceiling,
                 &self.normal_usage,
             )
+        {
+            return go(Some(worker));
+        }
+        // With classes ranked, a head that fits once lower-class idle programs pause goes
+        // there; `dispatched` pauses them. Without that room it is held, or forced, as before.
+        if self.config.class_aware
+            && let Some(worker) =
+                self.preemption_worker(required, class_rank, pinned_worker, capacities, resume)
         {
             return go(Some(worker));
         }
@@ -337,10 +365,12 @@ impl State {
     /// [`Self::check`] permitted, then rebalances; returns whether anything a held head could
     /// depend on changed: a program left or paused, resumed, or lost its rank. Taking room for
     /// the dispatched turn frees nothing, so the common case does not wake the queue.
+    /// `class_rank` is the turn's policy-class rank, `None` when the gate never saw the turn.
     pub(crate) fn dispatched(
         &mut self,
         request_id: &str,
         target: Option<WorkerWithDpRank>,
+        class_rank: Option<usize>,
         capacities: &WorkerCapacitySnapshot,
         now: Instant,
     ) -> bool {
@@ -357,6 +387,22 @@ impl State {
         self.leave_queue(&session_id);
         self.in_flight
             .insert(session_id.clone(), request_id.to_owned());
+        let preempted = match (class_rank, target) {
+            (Some(class_rank), Some(target)) if self.config.class_aware && !session_final => {
+                self.preempt_for(&session_id, input_tokens, class_rank, target, capacities)
+            }
+            _ => 0,
+        };
+        if preempted > 0 {
+            tracing::debug!(
+                target: "thunderagent",
+                class_rank,
+                worker = ?target,
+                paused_programs = preempted,
+                "ThunderAgent paused lower-class programs for a higher-class turn"
+            );
+        }
+        let class_rank = class_rank.unwrap_or(0);
 
         // A final turn's program leaves now, so its rank has room a held head may take.
         let mut freed = false;
@@ -376,6 +422,7 @@ impl State {
                     program.request_progress = Some(progress);
                     program.step_count = program.step_count.saturating_add(1);
                     program.acting_since = None;
+                    program.class_rank = class_rank;
                     if let Some(target) = target {
                         program.assigned_worker = Some(target);
                     }
@@ -384,6 +431,7 @@ impl State {
                 let mut program = Program::new(input_tokens);
                 program.request_progress = Some(progress);
                 program.assigned_worker = target;
+                program.class_rank = class_rank;
                 self.insert_program(session_id.clone(), program);
             }
             prior
@@ -393,7 +441,7 @@ impl State {
             request.prior_program = prior;
             request.began_program = true;
         }
-        self.reconcile(capacities, now) || freed
+        self.reconcile(capacities, now) || freed || preempted > 0
     }
 
     pub(crate) fn on_event(
@@ -411,7 +459,7 @@ impl State {
             {
                 // The host dispatched without asking the gate (a class that never queues):
                 // commit as if it had, with the worker it chose.
-                return self.dispatched(&request_id, Some(worker), capacities, now);
+                return self.dispatched(&request_id, Some(worker), None, capacities, now);
             }
             ClassifyEvent::Sent { request_id, worker } => self.sent(&request_id, worker),
             ClassifyEvent::Completed {
@@ -621,6 +669,148 @@ impl State {
                 )
             })
             .map(|(worker, _)| worker)
+    }
+
+    /// The share of a rank's capacity a new program (`resume == false`) or a resuming one may
+    /// fill.
+    fn admission_ceiling(&self, resume: bool) -> f64 {
+        if resume {
+            (self.config.pause_threshold - self.config.resume_hysteresis).max(0.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// The live rank where `required` tokens of a head of `class_rank` fit under the admission
+    /// ceiling once the rank's idle programs of lower classes pause: the roomiest, ties to the
+    /// lowest worker id; `pinned` restricts the choice to that rank. Equal and higher classes
+    /// and programs mid-turn are never counted. Changes nothing but its cache.
+    fn preemption_worker(
+        &mut self,
+        required: usize,
+        class_rank: usize,
+        pinned: Option<WorkerWithDpRank>,
+        capacities: &WorkerCapacitySnapshot,
+        resume: bool,
+    ) -> Option<WorkerWithDpRank> {
+        let ceiling = self.admission_ceiling(resume);
+        if let Some(pin) = pinned {
+            let capacity = capacities.capacity(pin)?;
+            let room = self.preemptible_room(pin, capacity, ceiling, class_rank);
+            return (capacities.is_live(pin) && room >= required).then_some(pin);
+        }
+        let cached = self.preemption_cache.filter(|cache| {
+            cache.snapshot_id == capacities.id()
+                && cache.usage_version == self.usage_version
+                && cache.class_rank == class_rank
+                && cache.resume == resume
+        });
+        let best = match cached {
+            Some(cache) => cache.best,
+            None => {
+                let best = capacities
+                    .iter()
+                    .filter(|(worker, _)| capacities.is_live(*worker))
+                    .map(|(worker, capacity)| {
+                        (
+                            self.preemptible_room(worker, capacity, ceiling, class_rank),
+                            worker,
+                        )
+                    })
+                    .max_by_key(|(room, worker)| (*room, Reverse(*worker)));
+                self.preemption_cache = Some(PreemptionCache {
+                    snapshot_id: capacities.id(),
+                    usage_version: self.usage_version,
+                    class_rank,
+                    resume,
+                    best,
+                });
+                best
+            }
+        };
+        best.filter(|(room, _)| *room >= required)
+            .map(|(_, worker)| worker)
+    }
+
+    /// Free room on `worker` under `ceiling`, plus the charges of its active, acting programs
+    /// not yet marked to pause whose class ranks below `class_rank` (a larger rank number).
+    fn preemptible_room(
+        &self,
+        worker: WorkerWithDpRank,
+        capacity: usize,
+        ceiling: f64,
+        class_rank: usize,
+    ) -> usize {
+        let used = self.normal_usage.get(&worker).copied().unwrap_or(0);
+        let preemptible = self
+            .active_by_worker
+            .get(&worker)
+            .into_iter()
+            .flatten()
+            .map(|session_id| &self.programs[session_id])
+            .filter(|program| {
+                program.status == ProgramStatus::Acting
+                    && !program.marked_for_pause
+                    && program.class_rank > class_rank
+            })
+            .filter_map(|program| self.program_charge(program))
+            .map(|(_, tokens)| tokens)
+            .fold(0usize, usize::saturating_add);
+        scale_tokens(capacity, ceiling)
+            .saturating_add(preemptible)
+            .saturating_sub(used)
+    }
+
+    /// Pauses idle programs of classes below `class_rank` on `target`, lowest class first, then
+    /// smallest footprint, until the new or paused program of `session_id` fits there under
+    /// its admission ceiling. Pauses nothing when it already fits, when its program is active,
+    /// or when pausing every such program would not make it fit. Returns how many it paused.
+    fn preempt_for(
+        &mut self,
+        session_id: &str,
+        input_tokens: usize,
+        class_rank: usize,
+        target: WorkerWithDpRank,
+        capacities: &WorkerCapacitySnapshot,
+    ) -> usize {
+        let Some(capacity) = capacities.capacity(target) else {
+            return 0;
+        };
+        let (required, resume) = match self.programs.get(session_id) {
+            Some(program) if program.lifecycle == ProgramLifecycle::Active => return 0,
+            Some(program) => (self.buffered_program_tokens(program), true),
+            None => (self.request_cost(input_tokens), false),
+        };
+        let ceiling = self.admission_ceiling(resume);
+        let limit = scale_tokens(capacity, ceiling);
+        let mut used = self.normal_usage.get(&target).copied().unwrap_or(0);
+        let fits = |used: usize| {
+            limit
+                .checked_sub(used)
+                .is_some_and(|remaining| remaining >= required)
+        };
+        if fits(used) || self.preemptible_room(target, capacity, ceiling, class_rank) < required {
+            return 0;
+        }
+        let mut acting = self.pause_candidates(target).acting;
+        acting.retain(|(Reverse(rank), _, _)| *rank > class_rank);
+        acting.sort_unstable();
+        let mut paused = 0;
+        for (_, _, candidate) in acting {
+            if fits(used) {
+                break;
+            }
+            let charge = self
+                .programs
+                .get(&candidate)
+                .and_then(|program| self.program_charge(program))
+                .map_or(0, |(_, tokens)| tokens);
+            if self.pause_acting(&candidate) {
+                used = used.saturating_sub(charge);
+                paused += 1;
+            }
+        }
+        paused
     }
 
     fn program_charge(&self, program: &Program) -> Option<(WorkerWithDpRank, usize)> {
@@ -936,7 +1126,8 @@ impl State {
     }
 
     /// Pauses idle acting programs on ranks past the pause threshold until each rank is back at
-    /// its pause target, smallest footprint first, then marks the rank's reasoning programs to
+    /// its pause target, smallest footprint first (with `class_aware`, lowest class first and
+    /// smallest footprint within a class), then marks the rank's reasoning programs to
     /// pause when their turns end. Visits only the programs of the ranks over threshold.
     fn pause_until_safe(
         &mut self,
@@ -957,7 +1148,7 @@ impl State {
             acting.sort_unstable();
             reasoning.sort_unstable();
 
-            for (_, session_id) in acting {
+            for (_, _, session_id) in acting {
                 if usage.get(&worker).copied().unwrap_or(0) <= target {
                     break;
                 }
@@ -972,7 +1163,7 @@ impl State {
                 }
             }
             if usage.get(&worker).copied().unwrap_or(0) > target {
-                for (_, session_id) in reasoning {
+                for (_, _, session_id) in reasoning {
                     self.update_program(&session_id, |program| {
                         program.marked_for_pause = true;
                     });
@@ -983,7 +1174,8 @@ impl State {
         changed
     }
 
-    /// The rank's active programs not yet marked to pause, by status, with their footprints.
+    /// The rank's active programs not yet marked to pause, by status, with their pause order
+    /// keys.
     fn pause_candidates(&self, worker: WorkerWithDpRank) -> PauseCandidates {
         let mut candidates = PauseCandidates::default();
         for session_id in self.active_by_worker.get(&worker).into_iter().flatten() {
@@ -995,7 +1187,16 @@ impl State {
                 ProgramStatus::Acting => &mut candidates.acting,
                 ProgramStatus::Reasoning => &mut candidates.reasoning,
             };
-            group.push((current_token_total(program), session_id.clone()));
+            let class_rank = if self.config.class_aware {
+                program.class_rank
+            } else {
+                0
+            };
+            group.push((
+                Reverse(class_rank),
+                current_token_total(program),
+                session_id.clone(),
+            ));
         }
         candidates
     }
@@ -1242,19 +1443,36 @@ mod tests {
         );
     }
 
+    /// Registers `request_id` for `session_id` and commits it through the gate onto `worker`
+    /// as a turn of class rank `class_rank`, without asking `check`.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch(
+        state: &mut State,
+        request_id: &str,
+        session_id: &str,
+        tokens: usize,
+        class_rank: usize,
+        worker: WorkerWithDpRank,
+        caps: &WorkerCapacitySnapshot,
+        now: Instant,
+    ) -> bool {
+        register(state, request_id, session_id, tokens, now);
+        state.dispatched(request_id, Some(worker), Some(class_rank), caps, now)
+    }
+
     #[test]
     fn new_program_goes_to_the_least_used_rank_and_is_charged_on_dispatch() {
         let mut state = state(config());
         let caps = capacities(&[(1, 1_000), (2, 1_000)]);
         let now = Instant::now();
         register(&mut state, "a1", "a", 200, now);
-        assert_eq!(state.check("a1", &caps, now), go(Some(worker(1))));
+        assert_eq!(state.check("a1", 0, &caps, now), go(Some(worker(1))));
         // Asking again changes nothing.
-        assert_eq!(state.check("a1", &caps, now), go(Some(worker(1))));
+        assert_eq!(state.check("a1", 0, &caps, now), go(Some(worker(1))));
         assert!(state.programs.is_empty());
 
         // Taking room for a new program frees nothing a held head could use.
-        assert!(!state.dispatched("a1", Some(worker(1)), &caps, now));
+        assert!(!state.dispatched("a1", Some(worker(1)), Some(0), &caps, now));
         let program = &state.programs["a"];
         assert_eq!(program.lifecycle, ProgramLifecycle::Active);
         assert_eq!(program.assigned_worker, Some(worker(1)));
@@ -1272,7 +1490,7 @@ mod tests {
 
         // The next new session lands on the other rank.
         register(&mut state, "b1", "b", 200, now);
-        assert_eq!(state.check("b1", &caps, now), go(Some(worker(2))));
+        assert_eq!(state.check("b1", 0, &caps, now), go(Some(worker(2))));
     }
 
     #[test]
@@ -1281,36 +1499,36 @@ mod tests {
         let caps = capacities(&[(1, 400)]);
         let now = Instant::now();
         register(&mut state, "a1", "a", 200, now);
-        assert_eq!(state.check("a1", &caps, now), go(Some(worker(1))));
-        state.dispatched("a1", Some(worker(1)), &caps, now);
+        assert_eq!(state.check("a1", 0, &caps, now), go(Some(worker(1))));
+        state.dispatched("a1", Some(worker(1)), Some(0), &caps, now);
 
         // A second turn of the same session waits for the first with no timer: its terminal
         // event wakes the queue.
         register(&mut state, "a2", "a", 220, now);
         assert_eq!(
-            state.check("a2", &caps, now),
+            state.check("a2", 0, &caps, now),
             DispatchDecision::Hold { until: None }
         );
         // A new session that does not fit waits until the forced-dispatch time.
         register(&mut state, "b1", "b", 200, now);
         assert_eq!(
-            state.check("b1", &caps, now),
+            state.check("b1", 0, &caps, now),
             DispatchDecision::Hold {
                 until: Some(now + Duration::from_secs(60))
             }
         );
 
         complete(&mut state, "a1", worker(1), 220, &caps, now);
-        assert_eq!(state.check("a2", &caps, now), go(Some(worker(1))));
+        assert_eq!(state.check("a2", 0, &caps, now), go(Some(worker(1))));
         // Still no room for b: a holds 320 of 400.
         assert!(matches!(
-            state.check("b1", &caps, now),
+            state.check("b1", 0, &caps, now),
             DispatchDecision::Hold { .. }
         ));
 
         // Past the timeout b goes anyway, onto the rank with the most decayed room.
         let later = now + Duration::from_secs(60);
-        assert_eq!(state.check("b1", &caps, later), go(Some(worker(1))));
+        assert_eq!(state.check("b1", 0, &caps, later), go(Some(worker(1))));
     }
 
     #[test]
@@ -1322,7 +1540,7 @@ mod tests {
         let caps = capacities(&[(1, 400)]);
         let now = Instant::now();
         register(&mut state, "a1", "a", 200, now);
-        state.dispatched("a1", Some(worker(1)), &caps, now);
+        state.dispatched("a1", Some(worker(1)), Some(0), &caps, now);
         complete(&mut state, "a1", worker(1), 220, &caps, now);
         assert_eq!(state.normal_usage[&worker(1)], 320);
 
@@ -1332,7 +1550,7 @@ mod tests {
         register(&mut state, "b1", "b", 200, registered);
         let expiry = now + Duration::from_secs(30);
         assert_eq!(
-            state.check("b1", &caps, registered),
+            state.check("b1", 0, &caps, registered),
             DispatchDecision::Hold {
                 until: Some(expiry)
             }
@@ -1340,10 +1558,10 @@ mod tests {
 
         // With no event in between, the check itself settles the expired program, once, and
         // sizes room without it.
-        assert_eq!(state.check("b1", &caps, expiry), go(Some(worker(1))));
+        assert_eq!(state.check("b1", 0, &caps, expiry), go(Some(worker(1))));
         assert!(!state.programs.contains_key("a"));
         assert!(state.normal_usage.is_empty());
-        state.dispatched("b1", Some(worker(1)), &caps, expiry);
+        state.dispatched("b1", Some(worker(1)), Some(0), &caps, expiry);
         assert_eq!(state.normal_usage[&worker(1)], 300);
     }
 
@@ -1366,7 +1584,7 @@ mod tests {
         assert_eq!(state.normal_usage[&worker(1)], 300);
         register(&mut state, "a2", "a", 50, now);
         assert_eq!(
-            state.check("a2", &caps, now),
+            state.check("a2", 0, &caps, now),
             DispatchDecision::Hold { until: None }
         );
         complete(&mut state, "a1", worker(1), 220, &caps, now);
@@ -1404,11 +1622,11 @@ mod tests {
         let caps = capacities(&[(1, 1_000)]);
         let now = Instant::now();
         register(&mut state, "a1", "a", 400, now);
-        state.dispatched("a1", Some(worker(1)), &caps, now);
+        state.dispatched("a1", Some(worker(1)), Some(0), &caps, now);
         complete(&mut state, "a1", worker(1), 400, &caps, now);
         register(&mut state, "b1", "b", 300, now);
-        assert_eq!(state.check("b1", &caps, now), go(Some(worker(1))));
-        state.dispatched("b1", Some(worker(1)), &caps, now);
+        assert_eq!(state.check("b1", 0, &caps, now), go(Some(worker(1))));
+        state.dispatched("b1", Some(worker(1)), Some(0), &caps, now);
         // b's context grows past the threshold: 500 + 100 + 400 + 100 = 1,100 > 900.
         complete(&mut state, "b1", worker(1), 500, &caps, now);
 
@@ -1425,8 +1643,8 @@ mod tests {
                 now,
             )
             .unwrap();
-        assert_eq!(state.check("b2", &caps, now), go(Some(worker(1))));
-        state.dispatched("b2", Some(worker(1)), &caps, now);
+        assert_eq!(state.check("b2", 0, &caps, now), go(Some(worker(1))));
+        state.dispatched("b2", Some(worker(1)), Some(0), &caps, now);
         complete(&mut state, "b2", worker(1), 1, &caps, now);
         assert!(!state.programs.contains_key("b"));
         assert_eq!(state.programs["a"].lifecycle, ProgramLifecycle::Active);
@@ -1434,7 +1652,7 @@ mod tests {
 
         // a's next turn goes where it was resumed.
         register(&mut state, "a2", "a", 420, now);
-        assert_eq!(state.check("a2", &caps, now), go(Some(worker(1))));
+        assert_eq!(state.check("a2", 0, &caps, now), go(Some(worker(1))));
     }
 
     #[test]
@@ -1457,13 +1675,13 @@ mod tests {
         assert!(state.queued.is_empty());
 
         register(&mut state, "a2", "a", 200, now);
-        state.dispatched("a2", Some(worker(1)), &caps, now);
+        state.dispatched("a2", Some(worker(1)), Some(0), &caps, now);
         complete(&mut state, "a2", worker(1), 250, &caps, now);
         assert_eq!(state.programs["a"].step_count, 1);
 
         register(&mut state, "a3", "a", 300, now);
-        assert_eq!(state.check("a3", &caps, now), go(Some(worker(1))));
-        state.dispatched("a3", Some(worker(1)), &caps, now);
+        assert_eq!(state.check("a3", 0, &caps, now), go(Some(worker(1))));
+        state.dispatched("a3", Some(worker(1)), Some(0), &caps, now);
         assert_eq!(state.programs["a"].step_count, 2);
         state.on_event(
             ClassifyEvent::Aborted {
@@ -1486,10 +1704,10 @@ mod tests {
         let caps = capacities(&[(1, 1_000), (2, 350)]);
         let now = Instant::now();
         register(&mut state, "a1", "a", 200, now);
-        state.dispatched("a1", Some(worker(1)), &caps, now);
+        state.dispatched("a1", Some(worker(1)), Some(0), &caps, now);
         complete(&mut state, "a1", worker(1), 200, &caps, now);
         register(&mut state, "b1", "b", 200, now);
-        state.dispatched("b1", Some(worker(2)), &caps, now);
+        state.dispatched("b1", Some(worker(2)), Some(0), &caps, now);
         complete(&mut state, "b1", worker(2), 200, &caps, now);
 
         // a's next turn is pinned to rank 2, which holds b (300 of 350): no room for 300 more.
@@ -1507,12 +1725,12 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            state.check("a2", &caps, now),
+            state.check("a2", 0, &caps, now),
             DispatchDecision::Hold { until: Some(_) }
         ));
         // Past the timeout the pin is honored regardless.
         assert_eq!(
-            state.check("a2", &caps, now + Duration::from_secs(60)),
+            state.check("a2", 0, &caps, now + Duration::from_secs(60)),
             go(Some(worker(1)))
         );
     }
@@ -1523,8 +1741,8 @@ mod tests {
         let caps = WorkerCapacitySnapshot::default();
         let now = Instant::now();
         register(&mut state, "a1", "a", 200, now);
-        assert_eq!(state.check("a1", &caps, now), go(None));
-        state.dispatched("a1", None, &caps, now);
+        assert_eq!(state.check("a1", 0, &caps, now), go(None));
+        state.dispatched("a1", None, Some(0), &caps, now);
         assert_eq!(state.programs["a"].assigned_worker, None);
         assert!(state.normal_usage.is_empty());
     }
@@ -1538,15 +1756,15 @@ mod tests {
         let caps = capacities(&[(1, 10_000)]);
         let now = Instant::now();
         register(&mut state, "a1", "a", 100, now);
-        state.dispatched("a1", Some(worker(1)), &caps, now);
+        state.dispatched("a1", Some(worker(1)), Some(0), &caps, now);
         complete(&mut state, "a1", worker(1), 100, &caps, now);
         register(&mut state, "b1", "b", 100, now);
-        state.dispatched("b1", Some(worker(1)), &caps, now);
+        state.dispatched("b1", Some(worker(1)), Some(0), &caps, now);
 
         // b is in flight and cannot be evicted; a is idle and goes.
         register(&mut state, "c1", "c", 100, now);
-        assert_eq!(state.check("c1", &caps, now), go(Some(worker(1))));
-        state.dispatched("c1", Some(worker(1)), &caps, now);
+        assert_eq!(state.check("c1", 0, &caps, now), go(Some(worker(1))));
+        state.dispatched("c1", Some(worker(1)), Some(0), &caps, now);
         assert!(!state.programs.contains_key("a"));
         assert!(state.programs.contains_key("c"));
 
@@ -1559,5 +1777,143 @@ mod tests {
             Err(ThunderAgentError::RequestLimitExceeded { limit: 2 })
         ));
         assert_eq!(state.requests.len(), 2);
+    }
+
+    #[test]
+    fn class_aware_pauses_the_lowest_class_first() {
+        // Two idle programs share one rank: h of the first class (rank 0, 200 tokens) and l
+        // of the second (rank 1, 300 tokens). A third turn takes the rank past its threshold.
+        let paused_after_overflow = |class_aware| {
+            let mut state = state(ThunderAgentConfig {
+                pause_threshold: 0.9,
+                pause_target: 0.7,
+                resume_hysteresis: 0.1,
+                class_aware,
+                ..config()
+            });
+            let caps = capacities(&[(1, 1_000)]);
+            let now = Instant::now();
+            dispatch(&mut state, "h1", "h", 200, 0, worker(1), &caps, now);
+            complete(&mut state, "h1", worker(1), 200, &caps, now);
+            dispatch(&mut state, "l1", "l", 300, 1, worker(1), &caps, now);
+            complete(&mut state, "l1", worker(1), 300, &caps, now);
+            // 300 + 400 + 300 = 1,000 > 900; pausing stops at the 700 target.
+            dispatch(&mut state, "b1", "b", 200, 0, worker(1), &caps, now);
+            ["h", "l"]
+                .into_iter()
+                .filter(|session| state.programs[*session].lifecycle == ProgramLifecycle::Paused)
+                .collect::<Vec<_>>()
+        };
+        // By footprint alone, h goes; by class first, l goes, though it is larger.
+        assert_eq!(paused_after_overflow(false), ["h"]);
+        assert_eq!(paused_after_overflow(true), ["l"]);
+    }
+
+    #[test]
+    fn class_aware_head_pauses_idle_lower_class_programs_to_fit() {
+        let setup = |class_aware| {
+            // A threshold of 1.0 keeps the rebalance out of the way: only the gate pauses.
+            let mut state = state(ThunderAgentConfig {
+                pause_threshold: 1.0,
+                pause_target: 1.0,
+                resume_hysteresis: 0.0,
+                class_aware,
+                ..config()
+            });
+            let caps = capacities(&[(1, 1_000)]);
+            let now = Instant::now();
+            // Idle programs: l1 (rank 1, charge 400), l2 (rank 1, charge 300), h (rank 0,
+            // charge 200). 900 of 1,000 used.
+            for (id, session, tokens, rank) in [
+                ("l1-1", "l1", 300, 1),
+                ("l2-1", "l2", 200, 1),
+                ("h-1", "h", 100, 0),
+            ] {
+                dispatch(&mut state, id, session, tokens, rank, worker(1), &caps, now);
+                complete(&mut state, id, worker(1), tokens, &caps, now);
+            }
+            // A new session needs 400.
+            register(&mut state, "p1", "p", 300, now);
+            (state, caps, now)
+        };
+
+        let (mut state, caps, now) = setup(false);
+        assert!(matches!(
+            state.check("p1", 0, &caps, now),
+            DispatchDecision::Hold { .. }
+        ));
+
+        let (mut state, caps, now) = setup(true);
+        // A head of the same class as l1 and l2 may not take their room.
+        assert!(matches!(
+            state.check("p1", 1, &caps, now),
+            DispatchDecision::Hold { .. }
+        ));
+        // A head of the first class may: asking pauses nothing.
+        assert_eq!(state.check("p1", 0, &caps, now), go(Some(worker(1))));
+        assert_eq!(state.check("p1", 0, &caps, now), go(Some(worker(1))));
+        assert!(state.paused_programs.is_empty());
+
+        // The commit pauses the smallest lower-class program, which is enough, and wakes the
+        // queue.
+        assert!(state.dispatched("p1", Some(worker(1)), Some(0), &caps, now));
+        assert_eq!(state.programs["l2"].lifecycle, ProgramLifecycle::Paused);
+        assert_eq!(state.programs["l1"].lifecycle, ProgramLifecycle::Active);
+        assert_eq!(state.programs["h"].lifecycle, ProgramLifecycle::Active);
+        assert_eq!(state.normal_usage[&worker(1)], 1_000);
+    }
+
+    #[test]
+    fn class_aware_head_leaves_turns_in_flight_and_other_pins_alone() {
+        let mut state = state(ThunderAgentConfig {
+            pause_threshold: 1.0,
+            pause_target: 1.0,
+            resume_hysteresis: 0.0,
+            class_aware: true,
+            ..config()
+        });
+        let caps = capacities(&[(1, 1_000), (2, 1_000)]);
+        let now = Instant::now();
+        // Rank 1: r is mid-turn (charge 600) and a is idle (charge 200), 800 used. Rank 2:
+        // only g of the first class (charge 900).
+        dispatch(&mut state, "r1", "r", 500, 1, worker(1), &caps, now);
+        dispatch(&mut state, "a1", "a", 100, 1, worker(1), &caps, now);
+        complete(&mut state, "a1", worker(1), 100, &caps, now);
+        dispatch(&mut state, "g1", "g", 800, 0, worker(2), &caps, now);
+        complete(&mut state, "g1", worker(2), 800, &caps, now);
+
+        // x needs 450: rank 1 has 200 free plus a's 200, and r's turn does not count.
+        register(&mut state, "x1", "x", 350, now);
+        assert!(matches!(
+            state.check("x1", 0, &caps, now),
+            DispatchDecision::Hold { .. }
+        ));
+        // y needs 350, which a's room covers on rank 1; pinned to rank 2 it waits, since g is
+        // of its own class.
+        register(&mut state, "y1", "y", 250, now);
+        assert_eq!(state.check("y1", 0, &caps, now), go(Some(worker(1))));
+        state
+            .register(
+                RequestRegistration::new(
+                    "z1".into(),
+                    "z".into(),
+                    250,
+                    request_progress(250),
+                    false,
+                )
+                .with_pinned_worker(Some(worker(2))),
+                now,
+            )
+            .unwrap();
+        assert!(matches!(
+            state.check("z1", 0, &caps, now),
+            DispatchDecision::Hold { .. }
+        ));
+
+        state.dispatched("y1", Some(worker(1)), Some(0), &caps, now);
+        assert_eq!(state.programs["a"].lifecycle, ProgramLifecycle::Paused);
+        assert_eq!(state.programs["r"].lifecycle, ProgramLifecycle::Active);
+        assert_eq!(state.programs["r"].status, ProgramStatus::Reasoning);
+        assert_eq!(state.programs["g"].lifecycle, ProgramLifecycle::Active);
     }
 }

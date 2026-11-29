@@ -374,14 +374,15 @@ impl SelectionCase {
     }
 
     /// The view an experimental dispatch gate is shown of this case's request at the head of
-    /// the `policy_class` queue, queued now. It carries the facts the case sets: the request
+    /// the `policy_class` queue, queued now, with class rank `0` (chain
+    /// [`DispatchHead::with_class_rank`] for another). It carries the facts the case sets: the request
     /// ID, session, pinned worker, and the caller's expected output length and priorities.
     ///
     /// It returns [`DispatchHead`], a `plugins::experimental` type, so this method has the
     /// stability of the dispatch gate, which has no compatibility promise, and not of this
     /// module.
     pub fn dispatch_head<'a>(&'a self, policy_class: &'a str) -> DispatchHead<'a> {
-        dispatch_head_of(&self.request, policy_class, tokio::time::Instant::now())
+        dispatch_head_of(&self.request, policy_class, 0, tokio::time::Instant::now())
     }
 
     /// Run `policy` over this case and return the worker it picked.

@@ -344,12 +344,13 @@ pub trait RequestClassifier: Send + 'static {
 pub struct DispatchHead<'a> {
     info: RequestInfo<'a>,
     policy_class: &'a str,
+    class_rank: usize,
     queued_at: Instant,
 }
 
 impl<'a> DispatchHead<'a> {
-    /// Builds a head view for a plugin's tests, with no expected output length and no
-    /// priority from the caller. To set them, build the head from a described request with
+    /// Builds a head view for a plugin's tests, with class rank `0`, no expected output length,
+    /// and no priority from the caller. [`Self::with_class_rank`] sets the rank. To set the rest, build the head from a described request with
     /// `SelectionCase::dispatch_head` in `dynamo_kv_router::plugins::testing`. The router
     /// builds each head from the queued request through `host::dispatch_head`.
     pub fn new(
@@ -369,18 +370,27 @@ impl<'a> DispatchHead<'a> {
                 &CallerHints::NONE,
             ),
             policy_class,
+            class_rank: 0,
             queued_at,
         }
+    }
+
+    /// The same head with class rank `rank`, for a plugin's tests.
+    pub fn with_class_rank(mut self, rank: usize) -> Self {
+        self.class_rank = rank;
+        self
     }
 
     pub(crate) fn from_info(
         info: RequestInfo<'a>,
         policy_class: &'a str,
+        class_rank: usize,
         queued_at: Instant,
     ) -> Self {
         Self {
             info,
             policy_class,
+            class_rank,
             queued_at,
         }
     }
@@ -396,6 +406,13 @@ impl<'a> DispatchHead<'a> {
     /// Name of the policy class whose queue holds this head.
     pub fn policy_class(&self) -> &'a str {
         self.policy_class
+    }
+
+    /// Position of [`Self::policy_class`] in the policy profile's class list, `0` for the
+    /// first. The queue itself prefers no class by it; a gate that ranks classes treats a
+    /// smaller rank as more important.
+    pub fn class_rank(&self) -> usize {
+        self.class_rank
     }
 
     /// When the head entered the router queue, after classification.

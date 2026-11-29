@@ -121,24 +121,26 @@ struct QueuedRequest {
 }
 
 impl QueuedRequest {
-    fn dispatch_head<'a>(&'a self, policy_class: &'a str) -> DispatchHead<'a> {
-        dispatch_head_of(&self.request, policy_class, self.enqueue_at)
+    fn dispatch_head<'a>(&'a self, policy_class: &'a str, class_index: usize) -> DispatchHead<'a> {
+        dispatch_head_of(&self.request, policy_class, class_index, self.enqueue_at)
     }
 }
 
 /// The view a dispatch gate is shown of `request` at the head of the `policy_class` queue,
-/// queued at `queued_at`. The queue builds each head through it. `host` exports it for one
+/// the profile's class at `class_index`, queued at `queued_at`. The queue builds each head through it. `host` exports it for one
 /// caller outside this crate, the `plugins::testing` harness of `dynamo-kv-router`, so that
 /// a gate's test sees the head the queue builds; [`classify_inputs`] is exported for the
 /// same harness. A routing host builds no head.
 pub fn dispatch_head_of<'a>(
     request: &'a SchedulingRequest,
     policy_class: &'a str,
+    class_index: usize,
     queued_at: Instant,
 ) -> DispatchHead<'a> {
     dispatch_head(
         request_info_of(request, request.pinned_worker),
         policy_class,
+        class_index,
         queued_at,
     )
 }
@@ -160,10 +162,11 @@ fn unconstrained(request: &SchedulingRequest, exclusive: bool) -> bool {
 fn gate_allows(
     gate: &dyn DispatchGate,
     policy_class: &str,
+    class_index: usize,
     queued: &QueuedRequest,
     recheck_at: &Cell<Option<Instant>>,
 ) -> bool {
-    match gate.check(&queued.dispatch_head(policy_class)) {
+    match gate.check(&queued.dispatch_head(policy_class, class_index)) {
         DispatchDecision::Go { target } => {
             queued.gate_target.set(target);
             true
@@ -2516,7 +2519,13 @@ impl<
         class_room.resize(self.pending.class_count(), None);
         let dispatchable = self.pending.any_ready_head(|class_index, class, queued| {
             if let Some(gate) = gate
-                && !gate_allows(gate.as_ref(), &class.name, queued, &gate_recheck_at)
+                && !gate_allows(
+                    gate.as_ref(),
+                    &class.name,
+                    class_index,
+                    queued,
+                    &gate_recheck_at,
+                )
             {
                 return LaneCheck::Blocked(BlockReason::Gate);
             }
@@ -2673,7 +2682,7 @@ impl<
                 class_room.resize(self.pending.class_count(), None);
                 self.pending.extract_next(|class_index, class, queued| {
                     if let Some(gate) = gate
-                        && !gate_allows(gate, &class.name, queued, &gate_recheck_at)
+                        && !gate_allows(gate, &class.name, class_index, queued, &gate_recheck_at)
                     {
                         return LaneCheck::Blocked(BlockReason::Gate);
                     }
@@ -2822,7 +2831,7 @@ impl<
                 }
                 let policy_class = &self.profile.class(class_index).name;
                 gate.dispatched(
-                    &queued.dispatch_head(policy_class),
+                    &queued.dispatch_head(policy_class, class_index),
                     queued.request.pinned_worker.or(target),
                 );
             }
@@ -5436,15 +5445,20 @@ mod tests {
         ));
     }
 
-    /// A gate that holds every head without a deadline and counts how often it is asked.
+    /// A gate that holds every head without a deadline, counts how often it is asked, and
+    /// records each head's class and class rank.
     struct CountingHoldGate {
         checks: AtomicUsize,
+        classes: parking_lot::Mutex<HashSet<(String, usize)>>,
         recheck: OnceLock<DispatchRecheck>,
     }
 
     impl DispatchGate for CountingHoldGate {
-        fn check(&self, _head: &DispatchHead<'_>) -> DispatchDecision {
+        fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
             self.checks.fetch_add(1, Ordering::SeqCst);
+            self.classes
+                .lock()
+                .insert((head.policy_class().to_owned(), head.class_rank()));
             DispatchDecision::Hold { until: None }
         }
 
@@ -5455,20 +5469,27 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn capacity_change_does_not_re_ask_gate_held_lanes() {
-        let (queue, _slots) = make_queue(1, 16, 256, Some(0.0));
+        let (queue, _slots) = make_queue_with_profile(1, 16, 256, two_class_profile());
         let gate = Arc::new(CountingHoldGate {
             checks: AtomicUsize::new(0),
+            classes: parking_lot::Mutex::new(HashSet::new()),
             recheck: OnceLock::new(),
         });
         assert!(queue.install_dispatch_gate(Arc::clone(&gate) as Arc<dyn DispatchGate>));
-        for (request_id, session) in [("a1", "a"), ("b1", "b")] {
+        for (request_id, session, class) in [("a1", "a", "first"), ("b1", "b", "second")] {
             let (mut request, _rx) = make_request(request_id, 256);
             in_session(&mut request, session);
+            request.policy_class = Some(class.to_string());
             queue.enqueue_keyed_by_session_for_test(request).await;
         }
         assert_eq!(queue.pending_count(), 2);
         let held = gate.checks.load(Ordering::SeqCst);
         assert!(held >= 2, "each head was asked once on arrival");
+        // Each head carries its class's position in the profile.
+        assert_eq!(
+            *gate.classes.lock(),
+            HashSet::from([("first".to_string(), 0), ("second".to_string(), 1)])
+        );
 
         // A freed worker cannot release a head the gate holds: the gate is not asked again.
         queue.capacity_changed(Some(WorkerWithDpRank::new(0, 0)));
