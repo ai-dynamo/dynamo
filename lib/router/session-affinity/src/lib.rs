@@ -440,14 +440,25 @@ impl SessionAffinity {
         requested_target: Option<AffinityTarget>,
     ) -> Result<AcquireStep, AffinityError> {
         self.validate_session_id(session_id)?;
+        self.try_acquire_inner(session_id, requested_target, true)
+    }
+
+    /// A full table sweeps and retries only when `allow_reclaim` is set, and the
+    /// retry clears it, so one acquisition sweeps at most once.
+    fn try_acquire_inner(
+        &self,
+        session_id: &str,
+        requested_target: Option<AffinityTarget>,
+        allow_reclaim: bool,
+    ) -> Result<AcquireStep, AffinityError> {
         let now = self.inner.now();
         match self.inner.entries.entry(session_id.to_string()) {
             Entry::Vacant(entry) => {
                 if !self.inner.reserve_entry() {
                     // The sweep locks every shard, including the one this entry holds.
                     drop(entry);
-                    if self.inner.reclaim_expired_if_due(now) {
-                        return self.try_acquire(session_id, requested_target);
+                    if allow_reclaim && self.inner.reclaim_expired_if_due(now) {
+                        return self.try_acquire_inner(session_id, requested_target, false);
                     }
                     return Err(AffinityError::ResourceExhausted(
                         "session affinity entry limit reached".to_string(),
@@ -666,7 +677,8 @@ impl SessionAffinity {
         target: AffinityTarget,
         version: AffinityVersion,
     ) -> ReplicaApplyOutcome {
-        self.inner.apply_replica_update(session_id, target, version)
+        self.inner
+            .apply_replica_update(session_id, target, version, true)
     }
 
     fn validate_session_id(&self, session_id: &str) -> Result<(), AffinityError> {
@@ -748,16 +760,18 @@ impl Inner {
         self.entry_count.fetch_sub(removed, Ordering::Relaxed);
     }
 
-    /// Sweeps expired bindings unless one such sweep already ran within
-    /// `RECLAIM_INTERVAL`, so rejected requests and their retries do not each
-    /// scan the table. Returns whether it swept.
-    fn reclaim_expired_if_due(&self, now: Instant) -> bool {
+    /// Sweeps expired bindings unless a sweep already ran within
+    /// `RECLAIM_INTERVAL`, so rejected requests do not each scan the table.
+    /// `seen` is the caller's earlier clock reading; the sweep and the next
+    /// deadline use a fresh one. Returns whether it swept.
+    fn reclaim_expired_if_due(&self, seen: Instant) -> bool {
         let Ok(mut next) = self.next_reclaim.try_lock() else {
             return false;
         };
-        if now < *next {
+        if seen < *next {
             return false;
         }
+        let now = self.now();
         *next = now + RECLAIM_INTERVAL;
         drop(next);
         self.expire_idle(now);
@@ -800,6 +814,7 @@ impl Inner {
         session_id: String,
         target: AffinityTarget,
         version: AffinityVersion,
+        allow_reclaim: bool,
     ) -> ReplicaApplyOutcome {
         if session_id.len() > self.max_session_id_bytes {
             return ReplicaApplyOutcome::RejectedSessionId;
@@ -812,8 +827,8 @@ impl Inner {
                 if !self.reserve_entry() {
                     // The sweep locks every shard, including the one this entry holds.
                     let session_id = entry.into_key();
-                    if self.reclaim_expired_if_due(now) {
-                        return self.apply_replica_update(session_id, target, version);
+                    if allow_reclaim && self.reclaim_expired_if_due(now) {
+                        return self.apply_replica_update(session_id, target, version, false);
                     }
                     return ReplicaApplyOutcome::RejectedCapacity;
                 }
@@ -1343,6 +1358,22 @@ mod tests {
             table.try_acquire("t", None).unwrap(),
             AcquireStep::Held(Hold::Initialize(_))
         ));
+    }
+
+    /// A caller whose clock reading is old cannot set a sweep deadline that is
+    /// already due.
+    #[test]
+    fn stale_clock_reading_does_not_bring_the_next_sweep_forward() {
+        let epoch = Instant::now();
+        let table =
+            SessionAffinity::with_manual_clock(SessionAffinityConfig::new(TTL), epoch).unwrap();
+        table.advance_clock(epoch + Duration::from_secs(5)).unwrap();
+        assert!(table.inner.reclaim_expired_if_due(epoch));
+        assert!(
+            !table
+                .inner
+                .reclaim_expired_if_due(epoch + Duration::from_secs(5))
+        );
     }
 
     /// Aborts unblock initialization; invalidation fences old leases from a replacement binding.
