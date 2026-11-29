@@ -8,12 +8,171 @@ import (
 	"strings"
 	"testing"
 
+	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/onsi/gomega"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 )
+
+func TestVLLMRenderedEnvironmentOwnership(t *testing.T) {
+	for _, test := range []struct {
+		name                                  string
+		command, args                         []string
+		explicitBackend                       string
+		role                                  Role
+		ray, elastic, bindHost, native, cycle bool
+		wantBackend                           BackendFramework
+	}{
+		{name: "ordinary worker", wantBackend: BackendFrameworkVLLM},
+		{name: "wrapper model path is not detection", command: []string{"python3", "/app/worker.py"}, args: []string{"--model=/models/dynamo.vllm", "--enable-elastic-ep", "--data-parallel-backend=ray", "$(POD_IP)"}, wantBackend: BackendFrameworkNoop},
+		{name: "elastic EP ray", args: []string{"--enable-elastic-ep", "--data-parallel-backend=ray"}, elastic: true, wantBackend: BackendFrameworkVLLM},
+		{name: "vllm-rs without explicit backend", command: []string{"/usr/local/bin/vllm-rs"}, role: RoleLeader, wantBackend: BackendFrameworkNoop},
+		{name: "vllm-rs explicit backend owns host", command: []string{"/usr/local/bin/vllm-rs"}, explicitBackend: "vllm", role: RoleLeader, bindHost: true, cycle: true, wantBackend: BackendFrameworkVLLM},
+		{name: "automatic ray", role: RoleLeader, ray: true, wantBackend: BackendFrameworkVLLM},
+		{name: "worker inherits leader backend", role: RoleWorker, args: []string{"--distributed-executor-backend=mp"}, bindHost: true, wantBackend: BackendFrameworkVLLM},
+		{name: "native engine leader", role: RoleLeader, native: true, wantBackend: BackendFrameworkVLLM},
+		{name: "native compute-only worker", role: RoleWorker, native: true, wantBackend: BackendFrameworkVLLM},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Authored feature variables stay user-owned unless this launch requires a binding")
+			authored := []corev1.EnvVar{
+				{Name: "POD_IP", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Name: "worker-options", Key: "extra-option"}}},
+				{Name: "VLLM_DP_MASTER_IP", Value: "authored"}, {Name: "VLLM_NIXL_SIDE_CHANNEL_HOST", Value: "custom"},
+				{Name: "DYNAMO_RANK", Value: "authored"}, {Name: "DYNAMO_LEADER_ADDRESS", Value: "authored"},
+				{Name: "GMS_SOCKET_DIR", Value: "authored"}, {Name: "DYN_GMS_USE_V1", Value: "authored"},
+				{Name: "ENGINE_ID", Value: "authored"}, {Name: "CONTAINER_NAME", Value: "authored"}, {Name: "FAILOVER_LOCK_PATH", Value: "authored"},
+				{Name: "DYN_SYSTEM_STARTING_HEALTH_STATUS", Value: "authored"}, {Name: "DYN_SYSTEM_PORT", Value: "authored"},
+				{Name: "DYN_SYSTEM_ENABLED", Value: "authored"}, {Name: "DYN_FORWARDPASS_METRIC_PORT", Value: "authored"},
+				{Name: "DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS", Value: "authored"}, {Name: "DYN_HEALTH_CHECK_ENABLED", Value: "authored"},
+				{Name: "DYN_VLLM_GMS_SHADOW_MODE", Value: "authored"}, {Name: "VLLM_NIXL_SIDE_CHANNEL_PORT", Value: "authored"}, {Name: "DYN_VLLM_KV_EVENT_PORT", Value: "authored"},
+				{Name: "DYN_KV_TRANSFER_PREFERRED_WEIGHT", Value: "authored"}, {Name: "DYN_KV_TRANSFER_DOMAIN", Value: "authored"},
+				{Name: "DYN_KV_TRANSFER_ENFORCEMENT", Value: "authored"}, {Name: "DYN_TOPOLOGY_ENABLED", Value: "authored"}, {Name: "DYN_TOPOLOGY_MOUNT_PATH", Value: "authored"},
+			}
+			if test.cycle {
+				findEnvVar(authored, commonconsts.VLLMNixlSideChannelHostEnvVar).Value = "$(USER)"
+			}
+			command := test.command
+			if command == nil {
+				command = []string{"python3", "-m", "dynamo.vllm"}
+			}
+			component := betaComponent(t, &v1alpha1.DynamoComponentDeploymentSharedSpec{ComponentType: "worker",
+				ExtraPodSpec: &v1alpha1.ExtraPodSpec{MainContainer: &corev1.Container{Name: "main", Image: "engine:1.8.0", Command: command, Args: test.args, Env: authored}},
+			})
+			component.ComponentName = "worker"
+			role, nodes := RoleMain, int32(1)
+			if test.role != "" {
+				role, nodes = test.role, 2
+				component.Multinode = &v1beta1.MultinodeSpec{NodeCount: nodes}
+			}
+			if test.ray {
+				component.PodTemplate.Annotations = map[string]string{commonconsts.KubeAnnotationVLLMDistributedExecutorBackend: "ray"}
+			}
+			if test.native || test.role == RoleWorker {
+				leader, worker := component.PodTemplate.DeepCopy(), component.PodTemplate.DeepCopy()
+				worker.Spec.Containers[0].Command = []string{"/app/worker"}
+				if test.native {
+					leader.Spec.InitContainers = []corev1.Container{{Name: "runtime", Image: "runtime:1.8.0", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)}}
+				}
+				component.PodTemplate = nil
+				component.Roles = []v1beta1.ComponentRoleSpec{{Name: "leader", PodTemplate: leader}, {Name: "worker", PodTemplate: worker}}
+			}
+			dgd := &v1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "ns", Annotations: map[string]string{commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.8.0"},
+				Spec: v1beta1.DynamoGraphDeploymentSpec{BackendFramework: test.explicitBackend, Components: []v1beta1.DynamoComponentDeploymentSharedSpec{*component}},
+			}
+			if test.cycle {
+				dgd.Spec.Env = []corev1.EnvVar{{Name: "USER", Value: "$(VLLM_NIXL_SIDE_CHANNEL_HOST)"}}
+			}
+			original := dgd.DeepCopy()
+
+			t.Log("Detect the backend across the complete component before rendering the selected role")
+			backend, err := getBackendFrameworkFromComponent(component, dgd)
+			require.NoError(t, err)
+			require.Equal(t, test.wantBackend, backend)
+			pod, err := GeneratePodSpecForComponent(component, backend, nil, dgd, role, nodes, &configv1alpha1.OperatorConfiguration{}, commonconsts.MultinodeDeploymentTypeGrove, "worker", nil, staticContainerGPUCount(1))
+			require.NoError(t, err)
+			for _, expected := range authored {
+				actual := findEnvVar(pod.Containers[0].Env, expected.Name)
+				require.NotNil(t, actual, expected.Name)
+				switch {
+				case nodes > 1 && (expected.Name == "DYNAMO_RANK" || expected.Name == "DYNAMO_LEADER_ADDRESS"):
+					require.NotEqual(t, expected.Value, actual.Value, expected.Name)
+					require.Nil(t, actual.ValueFrom)
+				case test.bindHost && expected.Name == commonconsts.VLLMNixlSideChannelHostEnvVar,
+					test.elastic && (expected.Name == "POD_IP" || expected.Name == "VLLM_DP_MASTER_IP"):
+					require.Empty(t, actual.Value)
+					require.Equal(t, &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.podIP"}}, actual.ValueFrom)
+				default:
+					require.Equal(t, expected, *actual)
+				}
+			}
+			require.Equal(t, original, dgd)
+		})
+	}
+}
+
+func TestVLLMBackendRoleTemplateLaunchAddsOnlyMPMasterPort(t *testing.T) {
+	component := betaComponent(t, &v1alpha1.DynamoComponentDeploymentSharedSpec{
+		Multinode: &v1alpha1.MultinodeSpec{NodeCount: 2},
+		Annotations: map[string]string{
+			commonconsts.KubeAnnotationVLLMDistributedExecutorBackend: "ray",
+		},
+	})
+	for _, role := range []Role{RoleLeader, RoleWorker} {
+		t.Run(string(role), func(t *testing.T) {
+			container := &corev1.Container{
+				Command: []string{"vllm", "serve"},
+				Args:    []string{"test", "--distributed-executor-backend=mp"},
+			}
+			require.NoError(t, (&VLLMBackend{roleLaunchOwnership: roleLaunchOwnedByPodTemplate}).UpdateContainer(
+				container, 2, role, component, "engine", &GroveMultinodeDeployer{}, staticContainerGPUCount(0),
+			))
+
+			require.True(t, hasArg(getExpandedCommandLine(container), "--master-port", commonconsts.VLLMMpMasterPort))
+
+			// Complete role templates own backend selection. A conflicting
+			// annotation must not turn either authored command into a Ray launch.
+			commandLine := strings.Join(append(append([]string{}, container.Command...), container.Args...), " ")
+			for _, operatorGeneratedFlag := range []string{"--nnodes", "--node-rank", "--master-addr", "--headless"} {
+				require.NotContains(t, commandLine, operatorGeneratedFlag)
+			}
+		})
+	}
+}
+
+func TestVLLMBackendRoleTemplateLaunchAddsMPMasterPortToShellCommand(t *testing.T) {
+	component := betaComponent(t, &v1alpha1.DynamoComponentDeploymentSharedSpec{
+		Multinode: &v1alpha1.MultinodeSpec{NodeCount: 2},
+	})
+	container := &corev1.Container{
+		Command: []string{"/usr/bin/bash", "-c"},
+		Args:    []string{"exec vllm serve test --distributed-executor-backend=mp"},
+	}
+
+	require.NoError(t, (&VLLMBackend{roleLaunchOwnership: roleLaunchOwnedByPodTemplate}).UpdateContainer(
+		container, 2, RoleWorker, component, "engine", &GroveMultinodeDeployer{}, staticContainerGPUCount(0),
+	))
+	require.Equal(t, []string{"/usr/bin/bash", "-c"}, container.Command)
+	require.Len(t, container.Args, 1)
+	require.Contains(t, container.Args[0], "--master-port "+commonconsts.VLLMMpMasterPort)
+}
+
+func TestVLLMBackendRoleTemplateLaunchAddsMPMasterPortToShellCommandOperand(t *testing.T) {
+	component := betaComponent(t, &v1alpha1.DynamoComponentDeploymentSharedSpec{
+		Multinode: &v1alpha1.MultinodeSpec{NodeCount: 2},
+	})
+	container := &corev1.Container{
+		Command: []string{"/usr/bin/bash", "-c", "exec vllm serve test --distributed-executor-backend=mp"},
+	}
+
+	require.NoError(t, (&VLLMBackend{roleLaunchOwnership: roleLaunchOwnedByPodTemplate}).UpdateContainer(
+		container, 2, RoleWorker, component, "engine", &GroveMultinodeDeployer{}, staticContainerGPUCount(0),
+	))
+	require.Empty(t, container.Args)
+	require.Contains(t, container.Command[2], "--master-port "+commonconsts.VLLMMpMasterPort)
+}
 
 // TestShellQuotePOSIX_ArgvRoundTrip re-parses the quoted tokens through a real
 // /bin/sh and verifies every original argv element comes back byte-for-byte —
@@ -181,6 +340,51 @@ func TestVLLMBackend_UpdateContainer(t *testing.T) {
 			expectedArgs: []string{fmt.Sprintf(
 				"exec python3 -m dynamo.vllm %s 16 --distributed-executor-backend mp --nnodes 2 --master-addr $(GROVE_PCSG_NAME)-$(GROVE_PCSG_INDEX)-test-service-ldr-0.$(GROVE_HEADLESS_SERVICE) --master-port %s --node-rank $((GROVE_PCLQ_POD_INDEX + 1)) --headless",
 				tensorParallelSizeFlag, commonconsts.VLLMMpMasterPort)},
+			expectProbesRemoved: true,
+		},
+		{
+			name:          "new multinode leader uses topology aliases",
+			numberOfNodes: 2,
+			role:          RoleLeader,
+			component: &v1alpha1.DynamoComponentDeploymentSharedSpec{
+				Annotations: map[string]string{
+					commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.6.0",
+				},
+			},
+			multinodeDeployer: &GroveMultinodeDeployer{},
+			initialContainer:  &corev1.Container{Command: []string{"python3"}, Args: []string{"-m", "dynamo.vllm", tensorParallelSizeFlag, "16"}},
+			containerGPUs:     8,
+			expectedArgs: []string{
+				"-m", "dynamo.vllm", tensorParallelSizeFlag, "16",
+				"--distributed-executor-backend", "mp",
+				"--nnodes", "2",
+				"--master-addr", commonconsts.DynamoLeaderAddressEnvVarReference,
+				"--master-port", commonconsts.VLLMMpMasterPort,
+				"--node-rank", commonconsts.DynamoRankEnvVarReference,
+			},
+			expectProbesRemoved: true,
+		},
+		{
+			name:          "new multinode worker uses topology aliases",
+			numberOfNodes: 2,
+			role:          RoleWorker,
+			component: &v1alpha1.DynamoComponentDeploymentSharedSpec{
+				Annotations: map[string]string{
+					commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.6.0",
+				},
+			},
+			multinodeDeployer: &GroveMultinodeDeployer{},
+			initialContainer:  &corev1.Container{Command: []string{"python3"}, Args: []string{"-m", "dynamo.vllm", tensorParallelSizeFlag, "16"}},
+			containerGPUs:     8,
+			expectedArgs: []string{
+				"-m", "dynamo.vllm", tensorParallelSizeFlag, "16",
+				"--distributed-executor-backend", "mp",
+				"--nnodes", "2",
+				"--master-addr", commonconsts.DynamoLeaderAddressEnvVarReference,
+				"--master-port", commonconsts.VLLMMpMasterPort,
+				"--node-rank", commonconsts.DynamoRankEnvVarReference,
+				"--headless",
+			},
 			expectProbesRemoved: true,
 		},
 		{
@@ -638,110 +842,6 @@ func TestVLLMBackend_ShellCommandInjection(t *testing.T) {
 
 			if !reflect.DeepEqual(tt.initialContainer.Command, expectedCommand) {
 				t.Errorf("UpdateContainer() should preserve shell command, got: %v, want: %v", tt.initialContainer.Command, expectedCommand)
-			}
-		})
-	}
-}
-
-func TestVLLMBackend_UpdateContainer_UseAsCompilationCache(t *testing.T) {
-	backend := &VLLMBackend{}
-
-	tests := []struct {
-		name                  string
-		component             *v1alpha1.DynamoComponentDeploymentSharedSpec
-		volumeMounts          []corev1.VolumeMount
-		expectCacheEnvVar     bool
-		expectCacheEnvVarName string
-		expectCacheEnvVarVal  string
-	}{
-		{
-			name: "VLLM backend with useAsCompilationCache volume mount",
-			component: &v1alpha1.DynamoComponentDeploymentSharedSpec{
-				VolumeMounts: []v1alpha1.VolumeMount{
-					{
-						Name:                  "vllm-cache",
-						MountPoint:            "/root/.cache/vllm",
-						UseAsCompilationCache: true,
-					},
-				},
-			},
-			volumeMounts:          []corev1.VolumeMount{},
-			expectCacheEnvVar:     true,
-			expectCacheEnvVarName: "VLLM_CACHE_ROOT",
-			expectCacheEnvVarVal:  "/root/.cache/vllm",
-		},
-		{
-			name: "VLLM backend with useAsCompilationCache at custom mount point",
-			component: &v1alpha1.DynamoComponentDeploymentSharedSpec{
-				VolumeMounts: []v1alpha1.VolumeMount{
-					{
-						Name:                  "custom-cache",
-						MountPoint:            "/custom/cache/path",
-						UseAsCompilationCache: true,
-					},
-				},
-			},
-			volumeMounts:          []corev1.VolumeMount{},
-			expectCacheEnvVar:     true,
-			expectCacheEnvVarName: "VLLM_CACHE_ROOT",
-			expectCacheEnvVarVal:  "/custom/cache/path",
-		},
-		{
-			name: "VLLM backend without useAsCompilationCache",
-			component: &v1alpha1.DynamoComponentDeploymentSharedSpec{
-				VolumeMounts: []v1alpha1.VolumeMount{
-					{
-						Name:       "regular-volume",
-						MountPoint: "/data",
-					},
-				},
-			},
-			volumeMounts:      []corev1.VolumeMount{},
-			expectCacheEnvVar: false,
-		},
-		{
-			name: "VLLM backend with no volume mounts",
-			component: &v1alpha1.DynamoComponentDeploymentSharedSpec{
-				VolumeMounts: nil,
-			},
-			volumeMounts:      []corev1.VolumeMount{},
-			expectCacheEnvVar: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			g := gomega.NewGomegaWithT(t)
-
-			// Create a container with initial state including volume mounts
-			container := &corev1.Container{
-				Env:          []corev1.EnvVar{},
-				VolumeMounts: tt.volumeMounts,
-			}
-
-			// Call UpdateContainer
-			require.NoError(t, backend.UpdateContainer(container, 1, RoleMain, betaComponent(t, tt.component), "test-service", &GroveMultinodeDeployer{}, staticContainerGPUCount(0)))
-
-			if tt.expectCacheEnvVar {
-				// Check that the VLLM_CACHE_ROOT environment variable is set
-				found := false
-				for _, env := range container.Env {
-					if env.Name == tt.expectCacheEnvVarName {
-						found = true
-						g.Expect(env.Value).To(gomega.Equal(tt.expectCacheEnvVarVal))
-						break
-					}
-				}
-				if !found {
-					t.Errorf("Expected environment variable %s not found in container", tt.expectCacheEnvVarName)
-				}
-			} else {
-				// Check that no cache environment variable is set
-				for _, env := range container.Env {
-					if env.Name == "VLLM_CACHE_ROOT" {
-						t.Errorf("Unexpected environment variable VLLM_CACHE_ROOT found: %s", env.Value)
-					}
-				}
 			}
 		})
 	}

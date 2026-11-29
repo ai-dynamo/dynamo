@@ -19,6 +19,7 @@ package dynamo
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -47,14 +48,10 @@ func TestGmsWeightServerPodSpec(t *testing.T) {
 			Command: []string{"python3", "-m", "vllm.entrypoints.openai.api_server"},
 			Args:    []string{"--model", "meta-llama/Llama-3-8B"},
 			LivenessProbe: &corev1.Probe{
-				ProbeHandler: corev1.ProbeHandler{
-					HTTPGet: &corev1.HTTPGetAction{Path: "/health"},
-				},
+				HTTPGet: &corev1.HTTPGetAction{Path: "/health"},
 			},
 			ReadinessProbe: &corev1.Probe{
-				ProbeHandler: corev1.ProbeHandler{
-					HTTPGet: &corev1.HTTPGetAction{Path: "/ready"},
-				},
+				HTTPGet: &corev1.HTTPGetAction{Path: "/ready"},
 			},
 			Resources: corev1.ResourceRequirements{
 				Limits: corev1.ResourceList{
@@ -65,7 +62,7 @@ func TestGmsWeightServerPodSpec(t *testing.T) {
 		}},
 	}
 
-	result := gmsWeightServerPodSpec(base, 0, 8)
+	result := gmsWeightServerPodSpec(base, 0, 8, nil)
 
 	require.Len(t, result.Containers, 1)
 	c := result.Containers[0]
@@ -99,7 +96,7 @@ func TestGmsWeightServerPodSpec(t *testing.T) {
 
 func TestGmsWeightServerPodSpec_EmptyContainers(t *testing.T) {
 	base := &corev1.PodSpec{}
-	result := gmsWeightServerPodSpec(base, 0, 1)
+	result := gmsWeightServerPodSpec(base, 0, 1, nil)
 	assert.Empty(t, result.Containers)
 }
 
@@ -109,14 +106,14 @@ func TestGmsWeightServerPodSpec_SubPathExpr(t *testing.T) {
 	}
 
 	t.Run("rank 0", func(t *testing.T) {
-		result := gmsWeightServerPodSpec(base, 0, 4)
+		result := gmsWeightServerPodSpec(base, 0, 4, nil)
 		mount := findVolumeMount(result.Containers[0], gmsSharedMountPath)
 		require.NotNil(t, mount, "GMS container should mount shared volume")
 		assert.Equal(t, "$(GROVE_PCSG_NAME)-$(GROVE_PCSG_INDEX)/rank-0", mount.SubPathExpr)
 	})
 
 	t.Run("rank 3", func(t *testing.T) {
-		result := gmsWeightServerPodSpec(base, 3, 4)
+		result := gmsWeightServerPodSpec(base, 3, 4, nil)
 		mount := findVolumeMount(result.Containers[0], gmsSharedMountPath)
 		require.NotNil(t, mount, "GMS container should mount shared volume")
 		assert.Equal(t, "$(GROVE_PCSG_NAME)-$(GROVE_PCSG_INDEX)/rank-3", mount.SubPathExpr)
@@ -139,7 +136,7 @@ func TestAugmentEngineForGMS(t *testing.T) {
 		}},
 	}
 
-	augmentEngineForGMS(podSpec, 1, true)
+	augmentEngineForGMS(podSpec, 1, true, nil)
 	c := podSpec.Containers[0]
 
 	assert.True(t, hasEnvVar(c, "ENGINE_ID", ""), "ENGINE_ID should be set (via Downward API)")
@@ -197,7 +194,7 @@ func TestAugmentEngineForGMS_StandaloneDoesNotForceRestartNever(t *testing.T) {
 		}},
 	}
 
-	augmentEngineForGMS(podSpec, 0, false)
+	augmentEngineForGMS(podSpec, 0, false, nil)
 
 	assert.Equal(t, corev1.RestartPolicy(""), podSpec.RestartPolicy,
 		"standalone inter-pod GMS engine must not have RestartPolicy overridden; "+
@@ -211,7 +208,7 @@ func TestAugmentEngineForGMS_StandaloneDoesNotForceRestartNever(t *testing.T) {
 
 func TestAugmentEngineForGMS_EmptyContainers(t *testing.T) {
 	podSpec := &corev1.PodSpec{}
-	augmentEngineForGMS(podSpec, 0, true)
+	augmentEngineForGMS(podSpec, 0, true, nil)
 	assert.Empty(t, podSpec.Containers)
 }
 
@@ -252,7 +249,8 @@ func TestAddGPUToleration_Idempotent(t *testing.T) {
 	assert.Equal(t, 1, count, "toleration should be added only once")
 }
 
-func TestRemoveEnvVar(t *testing.T) {
+func TestEnvironmentOmitRepeatedNames(t *testing.T) {
+	t.Log("A legacy omission removes every repeated name without reordering survivors")
 	c := &corev1.Container{
 		Env: []corev1.EnvVar{
 			{Name: "A", Value: "1"},
@@ -262,7 +260,8 @@ func TestRemoveEnvVar(t *testing.T) {
 		},
 	}
 
-	removeEnvVar(c, "REMOVE_ME")
+	var environment *podEnvironment
+	environment.omit(c, "REMOVE_ME")
 	assert.Len(t, c.Env, 2)
 	assert.Equal(t, "A", c.Env[0].Name)
 	assert.Equal(t, "B", c.Env[1].Name)
@@ -428,7 +427,8 @@ func TestGmsResourceClaimTemplateConfigs_SingleNode(t *testing.T) {
 		{Name: "svc", Role: RoleMain, Rank: 0, Replicas: 2},
 	}
 
-	configs, err := gmsResourceClaimTemplateConfigs("worker", gmsSpec, resources, roles)
+	component := &v1beta1.DynamoComponentDeploymentSharedSpec{PodTemplate: podTemplateWithResources(resources)}
+	configs, err := gmsResourceClaimTemplateConfigs("worker", gmsSpec, component, roles)
 	require.NoError(t, err)
 
 	require.Len(t, configs, 1)
@@ -452,7 +452,8 @@ func TestGmsResourceClaimTemplateConfigs_Multinode(t *testing.T) {
 	}
 
 	t.Log("Build ResourceClaimTemplate configs from a mixed-case service name")
-	configs, err := gmsResourceClaimTemplateConfigs("decode", &v1beta1.GPUMemoryServiceSpec{}, resources, roles)
+	component := &v1beta1.DynamoComponentDeploymentSharedSpec{PodTemplate: podTemplateWithResources(resources)}
+	configs, err := gmsResourceClaimTemplateConfigs("decode", &v1beta1.GPUMemoryServiceSpec{}, component, roles)
 	require.NoError(t, err)
 
 	t.Log("Verify every rank has a normalized RFC 1123-compliant name")
@@ -471,6 +472,34 @@ func TestGmsResourceClaimTemplateConfigs_Multinode(t *testing.T) {
 	require.NotNil(t, req.Exactly)
 	assert.Equal(t, "gpu.nvidia.com", req.Exactly.DeviceClassName)
 	assert.Equal(t, int64(4), req.Exactly.Count)
+}
+
+func TestGmsResourceClaimTemplateConfigs_RoleSpecificGPUs(t *testing.T) {
+	leaderGPUs := corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceName(commonconsts.KubeResourceGPUNvidia): k8sresource.MustParse("8")}}
+	workerGPUs := corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceName(commonconsts.KubeResourceGPUNvidia): k8sresource.MustParse("4")}}
+	component := &v1beta1.DynamoComponentDeploymentSharedSpec{Roles: []v1beta1.ComponentRoleSpec{
+		{Name: v1beta1.ComponentRoleLeader, PodTemplate: podTemplateWithResources(leaderGPUs)},
+		{Name: v1beta1.ComponentRoleWorker, PodTemplate: podTemplateWithResources(workerGPUs)},
+	}}
+	roles := []ServiceRole{
+		{Name: "svc-gms-0", Role: RoleGMS, Rank: 0, Replicas: 1},
+		{Name: "svc-ldr", Role: RoleLeader, Rank: 0, Replicas: 1},
+		{Name: "svc-gms-1", Role: RoleGMS, Rank: 1, Replicas: 1},
+		{Name: "svc-wkr-1", Role: RoleWorker, Rank: 1, Replicas: 1},
+	}
+
+	configs, err := gmsResourceClaimTemplateConfigs("svc", &v1beta1.GPUMemoryServiceSpec{}, component, roles)
+	require.NoError(t, err)
+	require.Len(t, configs, 2)
+	assert.Equal(t, int64(8), configs[0].TemplateSpec.Spec.Devices.Requests[0].Exactly.Count)
+	assert.Equal(t, int64(4), configs[1].TemplateSpec.Spec.Devices.Requests[0].Exactly.Count)
+}
+
+func podTemplateWithResources(resources corev1.ResourceRequirements) *corev1.PodTemplateSpec {
+	return &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+		Name:      commonconsts.MainContainerName,
+		Resources: resources,
+	}}}}
 }
 
 func TestGmsResourceSharingEntries_SingleNode(t *testing.T) {
@@ -566,19 +595,13 @@ func intraPodFailoverPodSpec() corev1.PodSpec {
 					{Name: "system", ContainerPort: 9090, Protocol: corev1.ProtocolTCP},
 				},
 				StartupProbe: &corev1.Probe{
-					ProbeHandler: corev1.ProbeHandler{
-						HTTPGet: &corev1.HTTPGetAction{Path: "/health", Port: httpPort},
-					},
+					HTTPGet: &corev1.HTTPGetAction{Path: "/health", Port: httpPort},
 				},
 				LivenessProbe: &corev1.Probe{
-					ProbeHandler: corev1.ProbeHandler{
-						HTTPGet: &corev1.HTTPGetAction{Path: "/health", Port: httpPort},
-					},
+					HTTPGet: &corev1.HTTPGetAction{Path: "/health", Port: httpPort},
 				},
 				ReadinessProbe: &corev1.Probe{
-					ProbeHandler: corev1.ProbeHandler{
-						HTTPGet: &corev1.HTTPGetAction{Path: "/health", Port: httpPort},
-					},
+					HTTPGet: &corev1.HTTPGetAction{Path: "/health", Port: httpPort},
 				},
 				Resources: corev1.ResourceRequirements{
 					Claims: []corev1.ResourceClaim{{Name: dra.ClaimName}},
@@ -595,36 +618,81 @@ func intraPodFailoverPodSpec() corev1.PodSpec {
 	}
 }
 
-func TestBuildFailoverPod_TwoEnginesPlusSidecar(t *testing.T) {
+func TestBuildColdStartFailoverPod_TwoEnginesPlusSidecar(t *testing.T) {
+	t.Log("Keep an engine-prefixed sidecar separate from the two failover engines")
 	ps := intraPodFailoverPodSpec()
-	err := buildFailoverPod(&ps, 1, BackendFrameworkVLLM)
+	ps.Containers[1].Name = "engine-helper"
+	sidecar := ps.Containers[1].DeepCopy()
+	err := buildColdStartFailoverPod(&ps, 1, BackendFrameworkVLLM, nil)
 	require.NoError(t, err)
 
-	// 2 engines + 1 preserved sidecar
+	t.Log("Clone main and leave the sidecar untouched by legacy overrides")
 	assert.Len(t, ps.Containers, 3)
 	assert.Equal(t, "engine-0", ps.Containers[0].Name)
 	assert.Equal(t, "engine-1", ps.Containers[1].Name)
-	assert.Equal(t, "frontend-sidecar", ps.Containers[2].Name)
+	assert.Equal(t, sidecar, &ps.Containers[2])
 }
 
-func TestBuildFailoverPod_EmptyContainers(t *testing.T) {
+func TestBuildColdStartFailoverPod_EmptyContainers(t *testing.T) {
 	ps := corev1.PodSpec{}
-	err := buildFailoverPod(&ps, 1, BackendFrameworkVLLM)
+	err := buildColdStartFailoverPod(&ps, 1, BackendFrameworkVLLM, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "at least one container")
 }
 
-func TestBuildFailoverPod_RejectsNonVLLM(t *testing.T) {
+func TestBuildColdStartFailoverPod_RejectsSGLangColdStart(t *testing.T) {
 	ps := intraPodFailoverPodSpec()
-	err := buildFailoverPod(&ps, 1, BackendFrameworkSGLang)
+	err := buildColdStartFailoverPod(&ps, 1, BackendFrameworkSGLang, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "currently supported only for vLLM")
 }
 
-func TestBuildFailoverPod_EngineEnvVars(t *testing.T) {
+func TestBuildSnapshotFailoverPod_RejectsMultinodeWithoutMutation(t *testing.T) {
+	t.Log("Give the snapshot renderer a setup with multiple nodes")
+	ps := intraPodFailoverPodSpec()
+	original := ps.DeepCopy()
+
+	t.Log("Reject multiple nodes before cloning engine containers")
+	err := buildSnapshotFailoverPod(&ps, 2, BackendFrameworkVLLM, nil)
+	require.ErrorContains(t, err, "requires a single node setup")
+	assert.Equal(t, original, &ps)
+}
+
+func TestBuildSnapshotFailoverPod_Backends(t *testing.T) {
+	for _, backend := range []BackendFramework{BackendFrameworkVLLM, BackendFrameworkSGLang, BackendFrameworkTRTLLM} {
+		t.Run(string(backend), func(t *testing.T) {
+			t.Log("Render a snapshot engine pair with an inherited legacy shadow setting")
+			ps := intraPodFailoverPodSpec()
+			ps.Containers[0].Env = append(ps.Containers[0].Env, corev1.EnvVar{Name: "DYN_VLLM_GMS_SHADOW_MODE", Value: "true"})
+			ps.Containers[0].Args = []string{vllmMasterPortFlag, "29500"}
+			original := ps.DeepCopy()
+			err := buildSnapshotFailoverPod(&ps, 1, backend, nil)
+
+			if backend == BackendFrameworkTRTLLM {
+				t.Log("Reject TRT-LLM before changing the pod")
+				require.ErrorContains(t, err, "supports only vLLM and SGLang")
+				assert.Equal(t, original, &ps)
+				return
+			}
+
+			t.Log("Use shared identity and preserve captured ports without cold shadow overrides")
+			require.NoError(t, err)
+			require.Len(t, ps.Containers, 3)
+			for i := range failoverEngineCount {
+				assert.Equal(t, original.Containers[0].Args, ps.Containers[i].Args)
+				assert.Equal(t, strconv.Itoa(i), envToMap(ps.Containers[i].Env)["ENGINE_ID"])
+				assert.NotContains(t, envToMap(ps.Containers[i].Env), "DYN_VLLM_GMS_SHADOW_MODE")
+				assert.NotContains(t, envToMap(ps.Containers[i].Env), "VLLM_NIXL_SIDE_CHANNEL_PORT")
+			}
+			assert.Equal(t, original.Containers[1], ps.Containers[2])
+		})
+	}
+}
+
+func TestBuildColdStartFailoverPod_EngineEnvVars(t *testing.T) {
 	t.Log("Build the active-passive engine containers from a container-discovery base")
 	ps := intraPodFailoverPodSpec()
-	err := buildFailoverPod(&ps, 1, BackendFrameworkVLLM)
+	err := buildColdStartFailoverPod(&ps, 1, BackendFrameworkVLLM, nil)
 	require.NoError(t, err)
 
 	t.Log("Verify each engine keeps container discovery and receives its own container identity")
@@ -646,9 +714,58 @@ func TestBuildFailoverPod_EngineEnvVars(t *testing.T) {
 	}
 }
 
-func TestBuildFailoverPod_StaggeredPorts(t *testing.T) {
+func TestStaggerFlagValue(t *testing.T) {
+	const (
+		launch          = "exec python3 -m dynamo.vllm "
+		originalPortArg = "--master-port 29500"
+		shiftedPortArg  = "--master-port 29600"
+	)
+	tests := []struct {
+		name        string
+		args        []string
+		command     []string
+		wantArgs    []string
+		wantCommand []string
+	}{
+		{
+			name:     "separate args",
+			args:     []string{vllmMasterPortFlag, "29500"},
+			wantArgs: []string{vllmMasterPortFlag, "29600"},
+		},
+		{
+			name:     "shell args retain trailing flags",
+			args:     []string{launch + originalPortArg + " --model model"},
+			wantArgs: []string{launch + shiftedPortArg + " --model model"},
+		},
+		{
+			name:        "shell command",
+			command:     []string{"sh", "-c", launch + originalPortArg},
+			wantCommand: []string{"sh", "-c", launch + shiftedPortArg},
+		},
+		{
+			name:        "args take precedence over command",
+			args:        []string{launch + originalPortArg},
+			command:     []string{launch + "--master-port 30000"},
+			wantArgs:    []string{launch + shiftedPortArg},
+			wantCommand: []string{launch + "--master-port 30000"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Offset the cold engine's master port in its authored launch form")
+			container := &corev1.Container{Args: tt.args, Command: tt.command}
+			staggerFlagValue(container, vllmMasterPortFlag, vllmMasterPortStride)
+
+			t.Log("Preserve the launch form and update only the first selected port")
+			assert.Equal(t, tt.wantArgs, container.Args)
+			assert.Equal(t, tt.wantCommand, container.Command)
+		})
+	}
+}
+
+func TestBuildColdStartFailoverPod_StaggeredPorts(t *testing.T) {
 	ps := intraPodFailoverPodSpec()
-	err := buildFailoverPod(&ps, 1, BackendFrameworkVLLM)
+	err := buildColdStartFailoverPod(&ps, 1, BackendFrameworkVLLM, nil)
 	require.NoError(t, err)
 
 	for i := range 2 {
@@ -661,9 +778,9 @@ func TestBuildFailoverPod_StaggeredPorts(t *testing.T) {
 	}
 }
 
-func TestBuildFailoverPod_ProbesRetargetedToNamedPort(t *testing.T) {
+func TestBuildColdStartFailoverPod_ProbesRetargetedToNamedPort(t *testing.T) {
 	ps := intraPodFailoverPodSpec()
-	err := buildFailoverPod(&ps, 1, BackendFrameworkVLLM)
+	err := buildColdStartFailoverPod(&ps, 1, BackendFrameworkVLLM, nil)
 	require.NoError(t, err)
 
 	for i := range 2 {
@@ -681,9 +798,9 @@ func TestBuildFailoverPod_ProbesRetargetedToNamedPort(t *testing.T) {
 	}
 }
 
-func TestBuildFailoverPod_PreservesDRAClaim(t *testing.T) {
+func TestBuildColdStartFailoverPod_PreservesDRAClaim(t *testing.T) {
 	ps := intraPodFailoverPodSpec()
-	err := buildFailoverPod(&ps, 1, BackendFrameworkVLLM)
+	err := buildColdStartFailoverPod(&ps, 1, BackendFrameworkVLLM, nil)
 	require.NoError(t, err)
 
 	for i := range 2 {
@@ -693,9 +810,9 @@ func TestBuildFailoverPod_PreservesDRAClaim(t *testing.T) {
 	}
 }
 
-func TestBuildFailoverPod_PreservesDiscoveryBackend(t *testing.T) {
+func TestBuildColdStartFailoverPod_PreservesDiscoveryBackend(t *testing.T) {
 	ps := intraPodFailoverPodSpec()
-	err := buildFailoverPod(&ps, 1, BackendFrameworkVLLM)
+	err := buildColdStartFailoverPod(&ps, 1, BackendFrameworkVLLM, nil)
 	require.NoError(t, err)
 
 	for i := range 2 {
@@ -704,9 +821,9 @@ func TestBuildFailoverPod_PreservesDiscoveryBackend(t *testing.T) {
 	}
 }
 
-func TestBuildFailoverPod_MultinodeNNODES(t *testing.T) {
+func TestBuildColdStartFailoverPod_MultinodeNNODES(t *testing.T) {
 	ps := intraPodFailoverPodSpec()
-	err := buildFailoverPod(&ps, 4, BackendFrameworkVLLM)
+	err := buildColdStartFailoverPod(&ps, 4, BackendFrameworkVLLM, nil)
 	require.NoError(t, err)
 
 	for i := range 2 {
@@ -715,9 +832,82 @@ func TestBuildFailoverPod_MultinodeNNODES(t *testing.T) {
 	}
 }
 
-func TestBuildFailoverPod_SingleNodeNoNNODES(t *testing.T) {
+func TestBuildFailoverPod_SemanticEnvironment(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		ordered  bool
+		wantLast string
+	}{
+		{name: "semantic", ordered: true, wantLast: "USER_OVERRIDE"},
+		{name: "legacy", wantLast: "NNODES"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Build both engine containers with system and user environment entries")
+			podSpec := intraPodFailoverPodSpec()
+			defaults := podSpec.Containers[0].Env
+			user := []corev1.EnvVar{
+				{Name: "VLLM_NIXL_SIDE_CHANNEL_PORT", Value: "9999"},
+				{Name: "DYN_VLLM_KV_EVENT_PORT", Value: "9998"},
+				{Name: "ENGINE_ID", Value: "authored"}, {Name: "CONTAINER_NAME", Value: "authored"},
+				{Name: "FAILOVER_LOCK_PATH", Value: "authored"}, {Name: "DYN_SYSTEM_STARTING_HEALTH_STATUS", Value: "authored"},
+				{Name: "DYN_SYSTEM_PORT", Value: "authored"}, {Name: "DYN_SYSTEM_ENABLED", Value: "authored"},
+				{Name: "DYN_FORWARDPASS_METRIC_PORT", Value: "authored"}, {Name: "DYN_VLLM_GMS_SHADOW_MODE", Value: "authored"},
+				{Name: "DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS", Value: "authored"}, {Name: "DYN_HEALTH_CHECK_ENABLED", Value: "authored"},
+				{Name: "UNOWNED", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Name: "settings", Key: "value"}}},
+				{Name: "USER_REFERENCE", Value: "$(ENGINE_ID)-$(NNODES)"},
+				{Name: "USER_OVERRIDE", Value: "value"},
+			}
+			podSpec.Containers[0].Env = append(slices.Clone(defaults), user...)
+			var collector *podEnvironment
+			if tt.ordered {
+				collector = newPodEnvironment(map[string]string{commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.8.0"}, nil)
+				collector.register(&podSpec.Containers[0], "container.env", defaults, nil, user)
+			}
+			require.NoError(t, buildColdStartFailoverPod(&podSpec, 2, BackendFrameworkVLLM, collector))
+			require.NoError(t, collector.capture(&podSpec).Apply(&podSpec))
+
+			t.Log("Verify the selected ordering and both generated engine values")
+			for i := range 2 {
+				environment := podSpec.Containers[i].Env
+				require.Equal(t, tt.wantLast, environment[len(environment)-1].Name)
+				if tt.ordered {
+					require.Len(t, envVarsToMap(environment), len(environment))
+					values := envVarsToMap(environment)
+					require.Equal(t, strconv.Itoa(i), values["ENGINE_ID"])
+					require.Equal(t, fmt.Sprintf("engine-%d", i), values["CONTAINER_NAME"])
+					require.Equal(t, "/gms-intrapod-control/failover.lock", values["FAILOVER_LOCK_PATH"])
+					require.Equal(t, "notready", values["DYN_SYSTEM_STARTING_HEALTH_STATUS"])
+					require.Equal(t, "true", values["DYN_SYSTEM_ENABLED"])
+					require.Equal(t, "true", values["DYN_VLLM_GMS_SHADOW_MODE"])
+					require.Equal(t, strconv.Itoa(commonconsts.DynamoSystemPort+i), values["DYN_SYSTEM_PORT"])
+					require.Equal(t, strconv.Itoa(commonconsts.DynamoFPMBasePort+i), values["DYN_FORWARDPASS_METRIC_PORT"])
+					require.NotContains(t, values, "DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS")
+					require.NotContains(t, values, "DYN_HEALTH_CHECK_ENABLED")
+					require.Equal(t, findEnvVar(user, "UNOWNED"), findEnvVar(environment, "UNOWNED"))
+					require.Equal(t, strconv.Itoa(5600+i), envVarsToMap(environment)["VLLM_NIXL_SIDE_CHANNEL_PORT"])
+					require.Equal(t, strconv.Itoa(20080+i), envVarsToMap(environment)["DYN_VLLM_KV_EVENT_PORT"])
+					assert.Less(t, envIndex(t, environment, "ENGINE_ID"), envIndex(t, environment, "USER_REFERENCE"))
+					assert.Less(t, envIndex(t, environment, "NNODES"), envIndex(t, environment, "USER_REFERENCE"))
+				}
+			}
+		})
+	}
+}
+
+func envIndex(t *testing.T, environment []corev1.EnvVar, name string) int {
+	t.Helper()
+	for i, variable := range environment {
+		if variable.Name == name {
+			return i
+		}
+	}
+	t.Fatalf("environment variable %q was not rendered", name)
+	return 0
+}
+
+func TestBuildColdStartFailoverPod_SingleNodeNoNNODES(t *testing.T) {
 	ps := intraPodFailoverPodSpec()
-	err := buildFailoverPod(&ps, 1, BackendFrameworkVLLM)
+	err := buildColdStartFailoverPod(&ps, 1, BackendFrameworkVLLM, nil)
 	require.NoError(t, err)
 
 	for i := range 2 {

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import importlib.util
+import struct
 import sys
 import types
 from pathlib import Path
@@ -19,11 +20,25 @@ def stub_module(name: str, **attributes: object) -> types.ModuleType:
     return module
 
 
+def load_token_ids_module():
+    module_path = Path(__file__).parents[2] / "common" / "utils" / "token_ids.py"
+    spec = importlib.util.spec_from_file_location(
+        "dynamo.common.utils.token_ids", module_path
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def load_standalone_router_handler():
     placeholder_type = type("Placeholder", (), {})
     stubs = {
         "uvloop": stub_module("uvloop", run=lambda coroutine: coroutine),
         "dynamo": stub_module("dynamo"),
+        "dynamo.common": stub_module("dynamo.common"),
+        "dynamo.common.utils": stub_module("dynamo.common.utils"),
+        "dynamo.common.utils.token_ids": load_token_ids_module(),
         "dynamo.llm": stub_module(
             "dynamo.llm",
             AisPerfConfig=placeholder_type,
@@ -78,14 +93,19 @@ def handler_with_router():
 
 
 @pytest.mark.asyncio
-async def test_best_worker_id_forwards_cache_namespace() -> None:
+@pytest.mark.parametrize(
+    "token_ids", [[300, 1024], struct.pack("<2i", 300, 1024)], ids=["list", "packed"]
+)
+async def test_best_worker_id_forwards_token_ids_and_cache_namespace(
+    token_ids: list[int] | bytes,
+) -> None:
     handler, router = handler_with_router()
     router.best_worker.return_value = (7, 0, 3)
 
     results = [
         worker_id
         async for worker_id in handler.best_worker_id(
-            [1, 2, 3, 4],
+            token_ids,
             {"temperature": 0.0},
             cache_namespace="tenant-a",
         )
@@ -93,10 +113,21 @@ async def test_best_worker_id_forwards_cache_namespace() -> None:
 
     assert results == [7]
     router.best_worker.assert_awaited_once_with(
-        [1, 2, 3, 4],
+        [300, 1024],
         {"temperature": 0.0},
         cache_namespace="tenant-a",
     )
+
+
+@pytest.mark.asyncio
+async def test_best_worker_id_rejects_truncated_packed_token_ids() -> None:
+    handler, router = handler_with_router()
+    router.best_worker.return_value = (7, 0, 3)
+
+    with pytest.raises(ValueError, match="packed token_ids byte length 3"):
+        await anext(handler.best_worker_id(b"\x2c\x01\x00"))
+
+    router.best_worker.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -128,6 +159,7 @@ async def test_get_overlap_scores_forwards_cache_namespace() -> None:
 @pytest.mark.asyncio
 async def test_generate_forwards_request_and_response_fields() -> None:
     handler, router = handler_with_router()
+    context = object()
     worker_output = {
         "token_ids": [5],
         "output_type": "image",
@@ -147,12 +179,30 @@ async def test_generate_forwards_request_and_response_fields() -> None:
         "agent_context": {"session_id": "s"},
     }
 
-    results = [output async for output in handler.generate(request)]
+    results = [output async for output in handler.generate(request, context=context)]
 
     assert results == [worker_output]
-    (forwarded,), _ = router.generate_from_request.call_args
+    (forwarded,), kwargs = router.generate_from_request.call_args
+    assert kwargs == {"context": context}
     assert forwarded == {
         **request,
         "model": "unknown",
         "routing": {"dp_rank": 2},
     }
+
+
+@pytest.mark.asyncio
+async def test_generate_forwards_packed_token_ids_untouched() -> None:
+    handler, router = handler_with_router()
+
+    async def worker_stream():
+        yield {"token_ids": [5]}
+
+    router.generate_from_request.return_value = worker_stream()
+    packed = b"".join(i.to_bytes(4, "little") for i in (1, 2, 3, 4))
+
+    async for _ in handler.generate({"token_ids": packed}):
+        pass
+
+    (forwarded,), _ = router.generate_from_request.call_args
+    assert forwarded["token_ids"] is packed
