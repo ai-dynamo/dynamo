@@ -963,7 +963,6 @@ fn make_tagged_event(event_type: &str, event: &AnthropicStreamEvent) -> TaggedEv
 
 #[cfg(test)]
 impl AnthropicStreamConverter {
-    /// Like `append_thinking_block_close` but pushes tagged events.
     fn append_thinking_block_close_tagged(&mut self, events: &mut Vec<TaggedEvent>) {
         for (event_type, event) in self.close_thinking_block().into_iter().flatten() {
             events.push(make_tagged_event(event_type, &event));
