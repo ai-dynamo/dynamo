@@ -15,9 +15,12 @@ import pytest
 
 from benchmarks.multimodal.jsonl import generate_videos
 
-# Leave tests unmarked so bare `pytest benchmarks/...` passes under
-# benchmarks/pyproject.toml (--strict-markers without custom marker entries),
-# while repo-root collection applies pre_merge/gpu_0/defaulted via root conftest.py.
+pytestmark = [
+    pytest.mark.pre_merge,
+    pytest.mark.gpu_0,
+    pytest.mark.unit,
+    pytest.mark.parallel,
+]
 
 
 @dataclass(frozen=True)
@@ -93,22 +96,18 @@ class _CollectingWriter:
     """In-memory stand-in for ``imageio.v2`` writers so tests need no ffmpeg."""
 
     def __init__(self, keep_frames: bool) -> None:
-        """Initialize frame counters and optional frame storage."""
         self.keep_frames = keep_frames
         self.frame_count = 0
         self.frames: list[np.ndarray] = []
         self.last_frame: np.ndarray | None = None
 
     def __enter__(self) -> _CollectingWriter:
-        """Return self for context-manager protocol."""
         return self
 
     def __exit__(self, *_exc: object) -> None:
-        """No-op context-manager exit."""
         return None
 
     def append_data(self, frame: np.ndarray) -> None:
-        """Record frame count, latest frame, and optionally every frame."""
         self.frame_count += 1
         copied = frame.copy()
         self.last_frame = copied
