@@ -80,30 +80,21 @@ async fn wait_for_min_initial_workers(
 
     // Held workers count, as they do for a single worker above: a worker set's pipeline is
     // built while its workers are held, and they become routable when they are released.
-    let mut watcher = client.instance_dispatch_watcher();
-    loop {
-        let available = watcher.borrow_and_update().ids.len();
-        if available >= min_initial_workers {
-            return Ok(());
-        }
-
-        tokio::time::timeout(Duration::from_secs(120), watcher.changed())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "timed out waiting for {} initial workers for endpoint {}",
-                    min_initial_workers,
-                    client.endpoint.id()
-                )
-            })?
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "instance watcher closed before {} workers appeared for endpoint {}",
-                    min_initial_workers,
-                    client.endpoint.id()
-                )
-            })?;
-    }
+    //
+    // The wait has no deadline, like the single-worker wait: a worker can take longer to load
+    // its model than any fixed timeout, and this watch is silent until the instances change.
+    client
+        .instance_dispatch_watcher()
+        .wait_for(|instances| instances.ids.len() >= min_initial_workers)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "instance watcher closed before {} workers appeared for endpoint {}",
+                min_initial_workers,
+                client.endpoint.id()
+            )
+        })?;
+    Ok(())
 }
 
 fn router_client(
@@ -590,6 +581,45 @@ mod tests {
                 assert!(error.contains("DYN_PARSER_VERSION=1"), "{fixture}: {error}");
             }
         }
+    }
+
+    /// The wait for `DYN_ROUTER_MIN_INITIAL_WORKERS` workers has no deadline, so a pipeline
+    /// build that started with one worker is still waiting when a slow second one registers.
+    #[tokio::test]
+    async fn initial_worker_wait_outlasts_a_slow_second_worker() {
+        use dynamo_runtime::{Runtime, distributed::DistributedConfig};
+
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("initial-worker-wait")
+            .unwrap()
+            .component("workers")
+            .unwrap()
+            .endpoint("generate");
+        let client = endpoint.client().await.unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        let first_worker = client.wait_for_routable_instances().await.unwrap()[0].id();
+
+        tokio::time::pause();
+        let wait = tokio::spawn({
+            let client = client.clone();
+            async move { wait_for_min_initial_workers(&client, 2).await }
+        });
+        // The second worker takes three minutes to load its model. Time is paused, so the
+        // sleep runs every timer that is due in those three minutes.
+        tokio::time::sleep(Duration::from_secs(180)).await;
+        assert!(
+            !wait.is_finished(),
+            "the wait ended before the second worker registered"
+        );
+
+        client.override_discovered_instances(vec![first_worker, first_worker.wrapping_add(1)]);
+        wait.await.unwrap().unwrap();
+        tokio::time::resume();
+        runtime.shutdown();
     }
 
     #[tokio::test]

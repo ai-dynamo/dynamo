@@ -72,6 +72,10 @@ const OUTPUT_REPLAY_CONSUMER_RUNTIME_KEY: &str = "output_replay_consumer";
 
 /// Bounds the wait for a worker's trailing typed error after a terminal frame.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many times a request that names no worker drops a session binding to a held worker
+/// and reacquires the session before it fails. Each round after the first needs another
+/// request that names the held worker to bind the session in between.
+const HELD_REBIND_ATTEMPTS: usize = 3;
 
 pub(crate) struct PrefillDispatch<M> {
     pub(crate) metadata: M,
@@ -604,6 +608,43 @@ impl RoutingHost {
         }
     }
 
+    /// Return `operation` once its session is not bound to a held worker, dropping each such
+    /// binding and reacquiring the session.
+    ///
+    /// For a request that names no worker. One check is not enough: between the drop and the
+    /// reacquire, a request that names the held worker can bind the session to it again, and
+    /// that binding authorizes only the request that made it.
+    async fn rebind_off_held_worker<Reacquire, ReacquireFuture>(
+        &self,
+        mut operation: Hold,
+        reacquire: Reacquire,
+    ) -> Result<Hold, Error>
+    where
+        Reacquire: Fn() -> ReacquireFuture,
+        ReacquireFuture: Future<Output = Result<Hold, Error>>,
+    {
+        let bound_to_held_worker = |operation: &Hold| {
+            operation
+                .target()
+                .is_some_and(|target| self.inner.client.is_instance_held(target.worker_id))
+        };
+        for _ in 0..HELD_REBIND_ATTEMPTS {
+            if !bound_to_held_worker(&operation) {
+                return Ok(operation);
+            }
+            operation.invalidate();
+            operation = reacquire().await?;
+        }
+        if !bound_to_held_worker(&operation) {
+            return Ok(operation);
+        }
+        Err(DynamoError::builder()
+            .error_type(ErrorType::Unavailable)
+            .message("session affinity target is held out of routing")
+            .build()
+            .into())
+    }
+
     async fn select_with_session_affinity<T, Select, SelectionFuture>(
         &self,
         request: &SingleIn<PreprocessedRequest>,
@@ -629,14 +670,12 @@ impl RoutingHost {
             .unwrap_or(session_id);
         // A held worker takes only requests that name it, so a session binding to one is
         // stale. Dropping it here leaves a held exact target one possible source, the caller.
-        let bound_to_held_worker = |target: Option<u64>| {
-            explicit.is_none()
-                && target.is_some_and(|worker_id| self.inner.client.is_instance_held(worker_id))
-        };
         if is_query_only {
             let target = affinity
                 .query_target(&session_id, explicit)?
-                .filter(|target| !bound_to_held_worker(Some(target.worker_id)));
+                .filter(|target| {
+                    explicit.is_some() || !self.inner.client.is_instance_held(target.worker_id)
+                });
             return Ok((select(target).await?, None));
         }
 
@@ -676,9 +715,8 @@ impl RoutingHost {
             operation.invalidate();
             operation = reacquire().await?;
         }
-        if bound_to_held_worker(operation.target().map(|target| target.worker_id)) {
-            operation.invalidate();
-            operation = reacquire().await?;
+        if explicit.is_none() {
+            operation = self.rebind_off_held_worker(operation, &reacquire).await?;
         }
         let target = operation.target().map(from_table);
         match select(target).await {
@@ -690,7 +728,9 @@ impl RoutingHost {
                     && target.is_some_and(|target| !self.affinity_target_is_valid(target)) =>
             {
                 operation.invalidate();
-                let retry = reacquire().await?;
+                let retry = self
+                    .rebind_off_held_worker(reacquire().await?, &reacquire)
+                    .await?;
                 let selection = select(retry.target().map(from_table)).await?;
                 Ok((selection, Some(retry)))
             }

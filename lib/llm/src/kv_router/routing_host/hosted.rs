@@ -143,11 +143,31 @@ impl RoutingHost {
         let budget = CleanupBudget::default();
         let staged_kv = StagedKv::for_request(request.content());
         check_candidate_policy(request.content(), self.candidate_policy.is_some())?;
-        // A request that names its worker can reach a held one, so its candidates come from the
-        // dispatchable instances. Every other request sees only the routable ones.
-        let live_worker_ids = || match explicit {
+        // A held worker takes only the request that names it. That request's candidates come
+        // from the dispatchable instances, and the named worker is free unless it is overloaded
+        // itself: the free set that automatic routing reads leaves held workers out. Every
+        // other request sees only the routable instances.
+        let held_pin = explicit
+            .map(|pin| pin.worker_id)
+            .filter(|worker_id| self.inner.client.is_instance_held(*worker_id));
+        let live_worker_ids = || match held_pin {
             Some(_) => self.inner.client.instance_ids_dispatchable(),
             None => self.inner.client.instance_ids_avail(),
+        };
+        let free_worker_ids = || match held_pin {
+            Some(worker_id) => {
+                let overloaded = self
+                    .inner
+                    .client
+                    .overloaded_instance_ids()
+                    .is_some_and(|overloaded| overloaded.contains(&worker_id));
+                if overloaded {
+                    Vec::new()
+                } else {
+                    vec![worker_id]
+                }
+            }
+            None => self.inner.client.instance_ids_free(),
         };
         let candidate = self
             .candidate_policy
@@ -156,8 +176,9 @@ impl RoutingHost {
                 policy.select(
                     request.content(),
                     explicit.map(|pin| pin.worker_id),
+                    held_pin.is_some(),
                     &live_worker_ids,
-                    &|| self.inner.client.instance_ids_free(),
+                    &free_worker_ids,
                 )
             })
             .transpose()?
@@ -248,33 +269,9 @@ impl RoutingHost {
         // Stamped after selection, so a session-affinity wait counts too.
         request.stamp_elapsed_since_arrival();
         guard.begin_dispatch(&phase_label, request.content());
-        let dispatch_result = if is_direct && !has_affinity_session {
-            let target = target_constraint.expect("Direct routing requires an explicit target");
-            await_with_cleanup_policy(
-                request_context.as_ref(),
-                phase,
-                staged_kv,
-                "builtin.dispatch_direct",
-                &budget,
-                self.inner.direct_within_prepared(
-                    request,
-                    target.worker_id,
-                    None,
-                    |request, worker_id| {
-                        let occupancy = guard.retarget_worker(worker_id);
-                        let target = AffinityTarget::new(
-                            worker_id,
-                            target.dp_rank.filter(|_| worker_id == target.worker_id),
-                        );
-                        request.routing_mut().dp_rank = target.dp_rank;
-                        prepare(request, target).map(|metadata| (metadata, target, occupancy))
-                    },
-                ),
-            )
-            .await
-            .and_then(|result| result)
-            .map(|((metadata, target, occupancy), stream)| (metadata, target, occupancy, stream))
-        } else if let Some(target) = target_constraint {
+        // An exact target is dispatched to that worker or fails: a request that names its
+        // worker, in Direct mode too, is never answered by another one.
+        let dispatch_result = if let Some(target) = target_constraint {
             request.routing_mut().dp_rank = target.dp_rank;
             let metadata = match prepare(&mut request, target) {
                 Ok(metadata) => metadata,
@@ -391,7 +388,7 @@ impl RoutingHost {
                 transport_fallback = target.worker_id != initial_worker,
                 "Selected worker"
             );
-        } else if target_constraint.is_some() && (!is_direct || has_affinity_session) {
+        } else if target_constraint.is_some() {
             // `dispatch_exact` (session-affinity hits and explicit targets) logs nothing, while
             // the other non-occupancy paths log from `PushRouter`; keep one line per request.
             tracing::info!(

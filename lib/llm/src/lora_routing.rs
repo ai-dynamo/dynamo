@@ -147,6 +147,7 @@ impl HostedCandidatePolicy for LoraHostedPolicy {
         &self,
         request: &PreprocessedRequest,
         pin: Option<u64>,
+        pin_is_held: bool,
         live: &dyn Fn() -> Vec<u64>,
         free: &dyn Fn() -> Vec<u64>,
     ) -> Result<Option<CandidateSelection>, Error> {
@@ -171,7 +172,9 @@ impl HostedCandidatePolicy for LoraHostedPolicy {
         let constraints = routing
             .and_then(|routing| routing.routing_constraints.as_ref())
             .unwrap_or(&default_constraints);
-        let pin = pin.filter(|_| policy.requires_candidate_policy());
+        // Legacy LoRA selects by adapter placement and ignores a pin, except one that names a
+        // held worker: no other request reaches that worker, so it is the only candidate.
+        let pin = pin.filter(|_| policy.requires_candidate_policy() || pin_is_held);
         let candidates: Vec<u64> = if policy.requires_candidate_policy() {
             policy
                 .restrict_workers(
@@ -188,6 +191,12 @@ impl HostedCandidatePolicy for LoraHostedPolicy {
                 .unwrap_or_default()
                 .into_iter()
                 .collect()
+        } else if let Some(pin) = pin {
+            self.filter
+                .filter_worker_ids_for_lora_with_pin(Some(name), &live, Some(pin))
+                .into_iter()
+                .filter(|worker| *worker == pin)
+                .collect()
         } else {
             policy.candidates(
                 &self.filter,
@@ -200,7 +209,16 @@ impl HostedCandidatePolicy for LoraHostedPolicy {
         };
         drop(configs);
         if pin.is_some_and(|worker| !candidates.contains(&worker)) {
-            return Err(RequestPolicy::affinity_error().into());
+            if policy.requires_candidate_policy() {
+                return Err(RequestPolicy::affinity_error().into());
+            }
+            return Err(dynamo_runtime::error::DynamoError::builder()
+                .error_type(dynamo_runtime::error::ErrorType::InvalidArgument)
+                .message(format!(
+                    "Pinned worker cannot serve the LoRA adapter (lora={name})"
+                ))
+                .build()
+                .into());
         }
         let candidates = RequestPolicy::free_candidates(name, candidates, free)?;
         let worker = match pin {
@@ -565,6 +583,7 @@ mod tests {
             .select(
                 &request,
                 None,
+                false,
                 &|| panic!("base request must not collect live workers"),
                 &|| panic!("base request must not read free capacity"),
             )
@@ -621,7 +640,7 @@ mod tests {
             ..Default::default()
         });
         let selection = policy
-            .select(&request, None, &|| vec![1], &|| vec![1])
+            .select(&request, None, false, &|| vec![1], &|| vec![1])
             .unwrap()
             .unwrap();
         assert_eq!(selection.worker, 1);
