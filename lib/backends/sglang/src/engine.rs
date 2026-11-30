@@ -147,7 +147,6 @@ impl SglangEngine {
         options: SglangEngineOptions,
         discovery: EngineInfo,
     ) -> Result<(Self, WorkerConfig), DynamoError> {
-        options.validate()?;
         let SglangEngineOptions {
             endpoint,
             transport,
@@ -1133,11 +1132,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn encoder_routing_is_rejected_before_discovery() {
+    #[tokio::test]
+    async fn encoder_routing_is_rejected_before_discovery() {
         let mut options = options();
         options.worker.route_to_encoder = true;
-        let Err(error) = options.validate() else {
+        // Nothing answers at the fixture's endpoint, so reaching discovery
+        // would spend the startup deadline and fail as a connection error.
+        let Err(error) = SglangEngine::connect(options).await else {
             panic!("unsupported encoder routing must be rejected");
         };
         assert_eq!(
