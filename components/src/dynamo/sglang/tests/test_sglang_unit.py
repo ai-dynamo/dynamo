@@ -514,14 +514,16 @@ def _cpu_engine_when_no_accelerator(monkeypatch):
     if torch.cuda.is_available():
         yield
         return
-    from sglang.srt.utils import common as _sgl_common
+    # The package re-exports both probes from utils.common (0.5.23) and
+    # utils.device (1.0).
+    import sglang.srt.utils as _sgl_utils
 
     monkeypatch.setenv("SGLANG_USE_CPU_ENGINE", "1")
-    _sgl_common.is_cpu.cache_clear()
-    _sgl_common.get_device.cache_clear()
+    _sgl_utils.is_cpu.cache_clear()
+    _sgl_utils.get_device.cache_clear()
     yield
-    _sgl_common.is_cpu.cache_clear()
-    _sgl_common.get_device.cache_clear()
+    _sgl_utils.is_cpu.cache_clear()
+    _sgl_utils.get_device.cache_clear()
 
 
 @pytest.mark.parametrize(
