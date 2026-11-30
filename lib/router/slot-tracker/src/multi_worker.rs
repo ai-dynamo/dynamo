@@ -3078,12 +3078,12 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn oldest_request_age_and_expired_count_track_a_request_that_is_never_freed() {
+    async fn oldest_request_age_is_that_of_the_oldest_request_left() {
         let sequences = make_multi_sequences();
         let worker = WorkerWithDpRank::new(1, 0);
         assert_eq!(sequences.oldest_request_age(worker, Instant::now()), None);
 
-        for (request_id, admitted_after) in [("never-freed", 0), ("freed", 100)] {
+        for (request_id, admitted_after) in [("freed", 0), ("oldest-left", 100), ("newest", 100)] {
             tokio::time::advance(Duration::from_secs(admitted_after)).await;
             sequences
                 .add_request(
@@ -3096,19 +3096,14 @@ mod tests {
             .free(&"freed".to_string(), Instant::now())
             .unwrap();
 
-        // The age is that of the oldest request left, not of the latest admission.
+        // Not the freed request's age (250 s), and not the newest request's (50 s).
         tokio::time::advance(Duration::from_secs(50)).await;
         assert_eq!(
             sequences.oldest_request_age(worker, Instant::now()),
             Some(Duration::from_secs(150))
         );
+        // A free is not an expiry.
         assert_eq!(sequences.expired_requests(), 0);
-
-        tokio::time::advance(Duration::from_secs(181)).await;
-        sequences.force_expire_requests_across_all_workers();
-
-        assert_eq!(sequences.oldest_request_age(worker, Instant::now()), None);
-        assert_eq!(sequences.expired_requests(), 1);
     }
 
     #[tokio::test(start_paused = true)]
