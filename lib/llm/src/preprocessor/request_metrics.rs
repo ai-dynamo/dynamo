@@ -16,9 +16,8 @@ pub fn attach<T: Data>(metrics: &Arc<RequestMetrics>, context: &mut Context<T>) 
 }
 
 pub fn from_context<T: Data>(context: &Context<T>) -> Option<Arc<RequestMetrics>> {
-    context
-        .get_optional(REQUEST_METRICS_KEY)
-        .expect("request metrics have a fixed registry type")
+    // The key is private to this module, so a value of another type cannot be stored under it.
+    context.get_optional(REQUEST_METRICS_KEY).ok().flatten()
 }
 
 #[cfg(test)]
