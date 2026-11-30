@@ -36,10 +36,9 @@ use super::{
 use crate::protocols::openai::transcriptions::{
     NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest,
 };
-use dynamo_http_server::{
-    disconnect::create_connection_monitor,
-    metrics::{CancellationLabels, Endpoint, ErrorType, request_rejection_is_counted},
-    request::get_body_limit,
+use dynamo_http_server::{disconnect::create_connection_monitor, request::get_body_limit};
+use dynamo_metrics::request::{
+    CancellationLabels, Endpoint, ErrorType, request_rejection_is_counted,
 };
 
 #[derive(Default)]
