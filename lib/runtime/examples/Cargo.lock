@@ -796,8 +796,10 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 name = "dynamo-error"
 version = "1.8.0"
 dependencies = [
+ "http",
  "serde",
  "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
