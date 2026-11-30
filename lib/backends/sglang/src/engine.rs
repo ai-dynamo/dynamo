@@ -123,7 +123,7 @@ impl SglangEngineOptions {
         client::startup_deadline(self.transport.startup_deadline)?;
         if self.worker.route_to_encoder {
             return Err(client::invalid_argument(
-                "route-to-encoder is not supported by the SGLang engine",
+                "route-to-encoder is not supported by the SGLang sidecar",
             ));
         }
         Ok(())
@@ -174,7 +174,7 @@ impl SglangEngine {
             mode = ?disaggregation_mode,
             model = %discovery.model_path,
             listeners = discovery.table.len(),
-            "sglang engine bootstrapped native gRPC discovery"
+            "sglang sidecar bootstrapped native gRPC discovery"
         );
 
         let config = WorkerConfig {
