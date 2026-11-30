@@ -3860,14 +3860,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 self.engine_client.vllm_config, "activation_monitor_config", None
             )
             unsupported = None
-            if (
-                self.config.disaggregation_mode != DisaggregationMode.AGGREGATED
-                or engine_generate_input is not None
-                or sampling_params.n != 1
-            ):
-                unsupported = (
-                    "monitor_scores requires an aggregated token-mode request with n=1"
-                )
+            if engine_generate_input is not None or sampling_params.n != 1:
+                unsupported = "monitor_scores requires a token-mode request with n=1"
             elif not getattr(monitor_config, "sidecar", None):
                 unsupported = (
                     "monitor_scores requires a vLLM activation monitor sidecar"
@@ -4257,12 +4251,6 @@ class PrefillWorkerHandler(BaseWorkerHandler):
     async def generate(self, request, context):
         normalize_request_token_ids(request)
         # Use context ID for request tracking and correlation with decode phase
-        if _nvext_extra_field_requested(
-            request, "monitor_scores"
-        ) and not _nvext_extra_field_requested(request, "activation_scores"):
-            raise InvalidArgument(
-                "monitor_scores is unavailable on vLLM prefill workers"
-            )
         settings = _backend_metadata_upload_settings(request)
         if settings is not None and "kind" in settings:
             raise InvalidArgument(
