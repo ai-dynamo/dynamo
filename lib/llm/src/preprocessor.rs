@@ -61,6 +61,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use tracing::{self, Instrument};
 
+use crate::discovery::RuntimeConfigWatch;
 #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
 use crate::local_model::runtime_config::{
     ModelRuntimeConfig, SGLANG_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
@@ -709,6 +710,7 @@ fn build_llm_metric_annotation(
     mm_counts: MultimodalCounts,
     image_tokens: Option<usize>,
 ) -> LLMMetricAnnotation {
+    let workers = tracker.map(RequestTracker::workers).unwrap_or_default();
     LLMMetricAnnotation {
         input_tokens,
         output_tokens,
@@ -718,16 +720,12 @@ fn build_llm_metric_annotation(
         video_count: mm_counts.video,
         audio_count: mm_counts.audio,
         image_tokens,
-        prefill_worker_id: tracker.and_then(|t| t.prefill_worker_id()),
-        prefill_dp_rank: tracker.and_then(|t| t.prefill_dp_rank()),
-        prefill_worker_type: tracker
-            .and_then(|t| t.prefill_worker_type())
-            .map(String::from),
-        decode_worker_id: tracker.and_then(|t| t.decode_worker_id()),
-        decode_dp_rank: tracker.and_then(|t| t.decode_dp_rank()),
-        decode_worker_type: tracker
-            .and_then(|t| t.decode_worker_type())
-            .map(String::from),
+        prefill_worker_id: workers.prefill.id,
+        prefill_dp_rank: workers.prefill.dp_rank,
+        prefill_worker_type: workers.prefill.worker_type.map(String::from),
+        decode_worker_id: workers.decode.id,
+        decode_dp_rank: workers.decode.dp_rank,
+        decode_worker_type: workers.decode.worker_type.map(String::from),
         tokenize_latency: tracker.and_then(|t| t.tokenize_latency()),
         detokenize_total_latency: tracker.and_then(|t| t.detokenize_total_latency()),
         detokenize_count: tracker.map(|t| t.detokenize_count()),
@@ -2066,6 +2064,21 @@ struct PreprocessRequestOptions {
     preserve_omitted_max_tokens: bool,
 }
 
+struct ResponseGrammarContext {
+    require_reasoning: bool,
+    tracker: Option<Arc<RequestTracker>>,
+}
+
+impl Default for ResponseGrammarContext {
+    fn default() -> Self {
+        // Without a preprocessed request, a conditional gate may still be active.
+        Self {
+            require_reasoning: true,
+            tracker: None,
+        }
+    }
+}
+
 struct EmbeddingTokenizerState {
     model_card: ModelDeploymentCard,
     with_special_tokens: OnceLock<Arc<dyn Tokenizer>>,
@@ -2114,6 +2127,7 @@ impl EmbeddingTokenizerState {
 pub struct OpenAIPreprocessor {
     mdcsum: String,
     formatter: Arc<dyn OAIPromptFormatter>,
+    chat_pipeline: bool,
     tokenizer: Arc<dyn Tokenizer>,
     /// Present only for token-input embedding pipelines. The two tokenizer
     /// variants are initialized independently on demand.
@@ -2125,6 +2139,8 @@ pub struct OpenAIPreprocessor {
     lora_name: Option<String>,
     /// Per-model runtime configuration propagated to response generator (e.g., reasoning/tool parser)
     runtime_config: crate::local_model::runtime_config::ModelRuntimeConfig,
+    /// Resolve grammar timing against the selected worker during mixed-version serving.
+    runtime_configs: Option<RuntimeConfigWatch>,
     structural_tag_reasoning_boundary: structural_tag::ResolvedReasoningBoundary,
     /// KV cache block size published in the model deployment card.
     kv_cache_block_size: usize,
@@ -3030,6 +3046,7 @@ impl OpenAIPreprocessor {
             Some(embedding_tokenizers),
             None,
             false,
+            None,
         )
     }
 
@@ -3038,7 +3055,7 @@ impl OpenAIPreprocessor {
         tokenizer: crate::tokenizers::Tokenizer,
     ) -> Result<Arc<Self>> {
         let PromptFormatter::OAI(formatter) = PromptFormatter::no_op();
-        Self::new_with_parts_inner(mdc, formatter, tokenizer, None, None, false)
+        Self::new_with_parts_inner(mdc, formatter, tokenizer, None, None, false, None)
     }
 
     pub fn new_with_parts(
@@ -3063,18 +3080,43 @@ impl OpenAIPreprocessor {
             None,
             speculative_prefill_cancel,
             true,
+            None,
         )
     }
 
+    /// Build a discovered-worker pipeline with per-worker grammar timing metadata.
+    pub fn new_with_parts_and_runtime_configs(
+        mdc: ModelDeploymentCard,
+        formatter: Arc<dyn OAIPromptFormatter>,
+        tokenizer: crate::tokenizers::Tokenizer,
+        speculative_prefill_cancel: Option<CancellationToken>,
+        runtime_configs: RuntimeConfigWatch,
+    ) -> Result<Arc<Self>> {
+        Self::new_with_parts_inner(
+            mdc,
+            formatter,
+            tokenizer,
+            None,
+            speculative_prefill_cancel,
+            true,
+            Some(runtime_configs),
+        )
+    }
+
+    /// Assemble preprocessing state for the requested OpenAI surface.
+    ///
+    /// Embedding and completion constructors skip chat-parser validation while
+    /// preserving the deployment card's identity and decode defaults.
     fn new_with_parts_inner(
         mdc: ModelDeploymentCard,
         formatter: Arc<dyn OAIPromptFormatter>,
         tokenizer: crate::tokenizers::Tokenizer,
         embedding_tokenizers: Option<EmbeddingTokenizerState>,
         speculative_prefill_cancel: Option<CancellationToken>,
-        validate_chat_parsers: bool,
+        chat_pipeline: bool,
+        runtime_configs: Option<RuntimeConfigWatch>,
     ) -> Result<Arc<Self>> {
-        let validate_chat_parsers = validate_chat_parsers && mdc.model_type.supports_chat();
+        let validate_chat_parsers = chat_pipeline && mdc.model_type.supports_chat();
         use crate::protocols::openai::chat_completions::unified_parser;
 
         let mdcsum = mdc.mdcsum().to_string();
@@ -3485,6 +3527,7 @@ impl OpenAIPreprocessor {
 
         Ok(Arc::new(Self {
             formatter,
+            chat_pipeline,
             tokenizer,
             embedding_tokenizers,
             model_info,
@@ -3492,6 +3535,7 @@ impl OpenAIPreprocessor {
             mdcsum,
             lora_name,
             runtime_config,
+            runtime_configs,
             structural_tag_reasoning_boundary,
             kv_cache_block_size,
             tool_call_parser,
@@ -4287,21 +4331,22 @@ impl OpenAIPreprocessor {
                 .nvext()
                 .is_some_and(|ext| ext.use_raw_prompt.unwrap_or(false));
 
-            let formatted_prompt = if use_raw_prompt {
-                match request.raw_prompt() {
-                    Some(prompt) => RenderedPrompt::text(prompt),
-                    None => {
-                        tracing::warn!("Raw prompt requested but not available");
-                        self.formatter
-                            .render_prompt(request)
-                            .map_err(Self::map_prompt_render_error)?
-                    }
+            if use_raw_prompt {
+                if let Some(prompt) = request.raw_prompt() {
+                    return Ok(Some(RenderedPrompt::text(prompt)));
                 }
-            } else {
-                self.formatter
-                    .render_prompt(request)
-                    .map_err(Self::map_prompt_render_error)?
-            };
+                tracing::warn!("Raw prompt requested but not available");
+            }
+            let formatted_prompt = self
+                .formatter
+                .render_prompt(request)
+                .map_err(Self::map_prompt_render_error)?;
+            // Removing NUL after rendering can join text into a control token.
+            if self.chat_pipeline && formatted_prompt.as_str().contains('\0') {
+                return Err(invalid_argument_error(
+                    "Rendered chat prompt contains a NUL byte",
+                ));
+            }
             Ok(Some(formatted_prompt))
         } else {
             Ok(None)
@@ -5611,10 +5656,6 @@ impl OpenAIPreprocessor {
                                 );
                             }
 
-                            // Completions will use raw_prompt, no template.
-                            // K3 keeps control-token spans distinct from user text until
-                            // tokenization; all other renderers use the plain text path.
-
                             // If nvext.token_data is present, use the pre-computed tokens
                             // directly and skip tokenization.  This avoids redundant
                             // tokenization when an external component (e.g. the GAIE EPP
@@ -6077,6 +6118,41 @@ impl OpenAIPreprocessor {
         Ok(ToolProcessingRoute::LegacyJail(effective_tool_call_parser))
     }
 
+    /// Whether the worker contract proves that bare JSON starts in the answer phase.
+    ///
+    /// A request gate defers grammar activation only when `require_reasoning` is set.
+    /// Missing, malformed, or conflicting metadata is unknown and must keep parsing.
+    fn json_grammar_is_immediate(
+        config: &crate::local_model::runtime_config::ModelRuntimeConfig,
+        require_reasoning: bool,
+    ) -> bool {
+        use crate::local_model::runtime_config::{
+            TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+            TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+        };
+        let Ok(native_gate) = config
+            .get_engine_specific::<bool>(TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY)
+        else {
+            return false;
+        };
+        let Ok(request_gate) =
+            config.get_engine_specific::<bool>(TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY)
+        else {
+            return false;
+        };
+        match (native_gate, request_gate) {
+            (Some(false), None) => true,
+            (None, Some(gate)) => !gate || !require_reasoning,
+            // Older workers, invalid or conflicting contracts cannot prove that
+            // JSON-shaped output is an answer rather than reasoning.
+            _ => false,
+        }
+    }
+
+    /// Parse a standalone response stream without final preprocessing context.
+    ///
+    /// Conditional worker gates are treated as active. Discovered pipelines use
+    /// the internal entry point with their effective gate state and request tracker.
     pub fn postprocessor_parsing_stream<S>(
         &self,
         stream: S,
@@ -6104,9 +6180,17 @@ impl OpenAIPreprocessor {
             prompt_injected_reasoning.into(),
             guided_tool_constraint,
             tool_processing_route,
+            ResponseGrammarContext {
+                require_reasoning: true,
+                tracker: None,
+            },
         )
     }
 
+    /// Apply the selected parser route using final request and worker grammar timing.
+    ///
+    /// Resolve the decode worker after its first semantic chunk, then apply shared
+    /// response policies after either native JSON pass-through or parsing.
     fn postprocessor_parsing_stream_with_constraint<S>(
         &self,
         stream: S,
@@ -6114,6 +6198,7 @@ impl OpenAIPreprocessor {
         prompt_injected_reasoning: PromptReasoningPrefill,
         guided_tool_constraint: crate::protocols::openai::GuidedToolConstraint,
         tool_processing_route: ToolProcessingRoute,
+        grammar_context: ResponseGrammarContext,
     ) -> anyhow::Result<
         impl Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
     >
@@ -6121,6 +6206,10 @@ impl OpenAIPreprocessor {
         S: Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
     {
         use crate::protocols::openai::chat_completions::unified_parser;
+        let ResponseGrammarContext {
+            require_reasoning,
+            tracker,
+        } = grammar_context;
         let prompt_prefill = prompt_injected_reasoning;
         let prompt_injected_reasoning = prompt_prefill.for_route(&tool_processing_route);
         let uses_tool_call_structural_tag = guided_tool_constraint.uses_structural_tag();
@@ -6211,7 +6300,66 @@ impl OpenAIPreprocessor {
                         )
                 },
             );
-            let unified: Pin<Box<dyn Stream<Item = _> + Send>> =
+            let family = *family;
+            let tool_call_parsing_enabled = Self::tool_call_parsing_enabled(request);
+            // Some models emit native tool calls without a separate tool constraint.
+            let unified: Pin<Box<dyn Stream<Item = _> + Send>> = if policy.structured_response
+                && !tool_call_parsing_enabled
+                && matches!(
+                    guided_tool_constraint,
+                    crate::protocols::openai::GuidedToolConstraint::None
+                ) {
+                let runtime_configs = self.runtime_configs.clone();
+                // Only in-process, single-engine constructors have no worker watch.
+                let static_immediate = runtime_configs.is_none()
+                    && Self::json_grammar_is_immediate(&self.runtime_config, require_reasoning);
+                Box::pin(async_stream::stream! {
+                    let mut stream = Box::pin(stream);
+                    // Split routers report the actual worker on their first data
+                    // chunk. Forward leading metadata without waiting for output.
+                    let first = loop {
+                        let Some(chunk) = stream.next().await else { break None; };
+                        if chunk.is_error() {
+                            yield chunk;
+                            return;
+                        }
+                        let semantic = chunk.data.as_ref().is_some_and(|data| {
+                            data.inner.choices.iter().any(|choice| {
+                                choice.delta.content.is_some()
+                                    || choice.delta.reasoning_content.is_some()
+                                    || choice.delta.tool_calls.is_some()
+                                    || choice.finish_reason.is_some()
+                            })
+                        });
+                        if semantic { break Some(chunk); }
+                        yield chunk;
+                    };
+                    let immediate = runtime_configs.as_ref().map_or(static_immediate, |configs| {
+                        if configs.has_changed().is_err() { return false; }
+                        tracker.as_ref().and_then(|tracker| tracker.decode_worker_id())
+                            .and_then(|id| configs.borrow().get(&id).map(|config| {
+                                Self::json_grammar_is_immediate(config, require_reasoning)
+                            }))
+                            .unwrap_or(false)
+                    });
+                    let stream = stream::iter(first).chain(stream);
+                    let mut parsed: Pin<Box<dyn Stream<Item = _> + Send>> = if immediate {
+                        // A native grammar owns bare JSON from token zero. Model
+                        // parsers would reinterpret literal markers inside strings.
+                        Box::pin(stream)
+                    } else {
+                        Box::pin(unified_parser::apply_stream_with_policy(
+                            stream, tool_definitions, guided_tool_constraint, prefill,
+                            family, guided_tool_streaming, policy,
+                        ))
+                    };
+                    while let Some(chunk) = parsed.next().await {
+                        let terminal_error = chunk.is_error();
+                        yield chunk;
+                        if terminal_error { return; }
+                    }
+                })
+            } else {
                 Box::pin(unified_parser::apply_stream_with_policy(
                     stream,
                     tool_definitions,
@@ -6220,10 +6368,11 @@ impl OpenAIPreprocessor {
                     family,
                     guided_tool_streaming,
                     policy,
-                ));
+                ))
+            };
             return Ok(Self::apply_unified_response_policies(
                 unified,
-                Self::tool_call_parsing_enabled(request),
+                tool_call_parsing_enabled,
                 defer_reasoning_for_nonempty_content,
                 reasoning_disabled,
             ));
@@ -8977,7 +9126,8 @@ impl
 
         let reply_tracker = tracker.clone();
         // Attach the timing tracker to the request so downstream components can record metrics
-        common_request.tracker = tracker;
+        common_request.tracker = tracker.clone();
+        let require_reasoning = common_request.require_reasoning;
 
         // Capture media counts before `common_request` is moved into the context.
         let mm_counts = MultimodalCounts::from_preprocessed(&common_request);
@@ -9028,6 +9178,10 @@ impl
             prompt_injected_reasoning,
             guided_tool_constraint,
             tool_processing_route,
+            ResponseGrammarContext {
+                require_reasoning,
+                tracker,
+            },
         )?;
         // After tool-call parsing, which is what turns `stop` into `tool_calls`. The router
         // leaves its handle before `next.generate` returns, so one check here is enough.
@@ -9331,8 +9485,17 @@ mod token_data_tests {
         "model":{"type":"WordLevel","vocab":{"<unk>":0,"b":2},"unk_token":"<unk>"}}"#;
     /// Ids 0 and 1, and an added token that HF gives id 2.
     const ADDED_TOKEN_TOKENIZER: &str = r#"{"version":"1.0","added_tokens":[{"id":2,
-        "content":"<x>","special":true,"single_word":false,"lstrip":false,"rstrip":false,
+        "content":"<x>","special":false,"single_word":false,"lstrip":false,"rstrip":false,
         "normalized":false}],
+        "model":{"type":"WordLevel","vocab":{"<unk>":0,"a":1},"unk_token":"<unk>"}}"#;
+    /// A template that writes [`ADDED_TOKEN_TOKENIZER`]'s `<x>` before each message.
+    const ADDED_TOKEN_TEMPLATE: &str = "{% for m in messages %}<x>{{ m.content }}{% endfor %}";
+    /// Declared as in GLM-5.3, whose `tokenizer.json` alone lists them: the role
+    /// marker `<|user|>` is special (id 2), `<think>` is `special: false` (id 3).
+    const GLM_MARKERS_TOKENIZER: &str = r#"{"version":"1.0","added_tokens":[{"id":2,
+        "content":"<|user|>","special":true,"single_word":false,"lstrip":false,"rstrip":false,
+        "normalized":false},{"id":3,"content":"<think>","special":false,"single_word":false,
+        "lstrip":false,"rstrip":false,"normalized":false}],
         "model":{"type":"WordLevel","vocab":{"<unk>":0,"a":1},"unk_token":"<unk>"}}"#;
 
     /// TinyLlama's card with the given `config.json` and, if set, `tokenizer.json`.
@@ -9355,6 +9518,46 @@ mod token_data_tests {
             ));
         }
         (mdc, dir)
+    }
+
+    /// [`tinyllama_card`] with the given `tokenizer.json` and chat template.
+    fn tinyllama_card_with_template(
+        tokenizer: &str,
+        template: &str,
+    ) -> (ModelDeploymentCard, tempfile::TempDir) {
+        let (mut mdc, dir) = tinyllama_card(NO_VOCAB_SIZE, Some(tokenizer));
+        let path = dir.path().join("chat_template.jinja");
+        std::fs::write(&path, template).unwrap();
+        mdc.chat_template_file = Some(PromptFormatterArtifact::HfChatTemplateJinja {
+            is_custom: true,
+            file: CheckedFile::from_disk(&path).unwrap(),
+        });
+        (mdc, dir)
+    }
+
+    fn user_request(content: &str) -> NvCreateChatCompletionRequest {
+        serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": content}]
+        }))
+        .unwrap()
+    }
+
+    /// Token ids of the prompt `formatter` renders for `request`, encoded as the
+    /// preprocessor encodes it.
+    fn prompt_token_ids(
+        formatter: PromptFormatter,
+        mdc: &ModelDeploymentCard,
+        request: &NvCreateChatCompletionRequest,
+    ) -> Vec<u32> {
+        let PromptFormatter::OAI(formatter) = formatter;
+        let prompt = formatter.render_prompt(request).unwrap();
+        let tokenizer = mdc.tokenizer().unwrap();
+        let encoding = match prompt.encode_segments() {
+            Some(segments) => tokenizer.encode_segments(&segments),
+            None => tokenizer.encode(prompt.as_str()),
+        };
+        encoding.unwrap().token_ids().to_vec()
     }
 
     /// TinyLlama's tokenizer with the given `config.json`.
@@ -9472,6 +9675,131 @@ mod token_data_tests {
         let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
         assert_forwarded(&preprocessor, &[0, 2]).await;
         assert_rejected(&preprocessor, &[0, 3]).await;
+    }
+
+    #[test]
+    fn added_tokens_in_tokenizer_json_encode_as_ordinary_text() {
+        // Only tokenizer.json lists `<x>`, as `special: false` like DeepSeek-R1's
+        // `<｜User｜>`, and the template writes it. With the setting off, the
+        // prompt is one piece; with it on, the default, the user's `<x>` is text.
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, ADDED_TOKEN_TEMPLATE);
+        let request = user_request("a<x>");
+        let PromptFormatter::OAI(formatter) =
+            prompt::prompt_formatter_from_mdc_with(&mdc, false).unwrap();
+        assert!(
+            formatter
+                .render_prompt(&request)
+                .unwrap()
+                .segments()
+                .is_none()
+        );
+
+        let formatter = prompt::prompt_formatter_from_mdc_with(&mdc, true).unwrap();
+        // The template's `<x>` is id 2; the user's is unknown text, `<unk>` (0).
+        assert_eq!(prompt_token_ids(formatter, &mdc, &request), [2, 1, 0]);
+    }
+
+    #[test]
+    fn glm_markers_in_tokenizer_json_encode_as_ordinary_text() {
+        // As in GLM-5.3's template, `<|user|>` opens the user's turn and `<think>`
+        // opens the reply. The user's message spells both.
+        let (mdc, _dir) = tinyllama_card_with_template(
+            GLM_MARKERS_TOKENIZER,
+            "{% for m in messages %}<|user|>{{ m.content }}{% endfor %}<think>",
+        );
+        let request = user_request("a<|user|>a<think>");
+        // Setting off: the user's spellings are the added tokens too.
+        let formatter = prompt::prompt_formatter_from_mdc_with(&mdc, false).unwrap();
+        assert_eq!(
+            prompt_token_ids(formatter, &mdc, &request),
+            [2, 1, 2, 1, 3, 3]
+        );
+        // Setting on: only the template's are; the user's are unknown text, `<unk>` (0).
+        let formatter = prompt::prompt_formatter_from_mdc_with(&mdc, true).unwrap();
+        assert_eq!(
+            prompt_token_ids(formatter, &mdc, &request),
+            [2, 1, 0, 1, 0, 3]
+        );
+    }
+
+    #[test]
+    fn request_control_tokens_as_text_follows_the_variable() {
+        // The variable is read once per process, so each value gets a process of
+        // its own. Unset and blank values keep the user's `<x>` as text.
+        const CHILD: &str = "DYNAMO_REQUEST_CONTROL_TOKENS_AS_TEXT_CHILD";
+        let Ok(user_marker) = std::env::var(CHILD) else {
+            for (value, user_marker) in [
+                (None, "0"),
+                (Some(""), "0"),
+                (Some(" \t"), "0"),
+                (Some("0"), "2"),
+            ] {
+                let mut command = crate::test_utils::isolated_command(
+                    "preprocessor::token_data_tests::request_control_tokens_as_text_follows_the_variable",
+                );
+                command.env(CHILD, user_marker);
+                if let Some(value) = value {
+                    command.env(env_llm::DYN_REQUEST_CONTROL_TOKENS_AS_TEXT, value);
+                }
+                crate::test_utils::assert_isolated_success(&command.output().unwrap());
+            }
+            return;
+        };
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, ADDED_TOKEN_TEMPLATE);
+        let formatter = prompt::prompt_formatter_from_mdc(&mdc).unwrap();
+        assert_eq!(
+            prompt_token_ids(formatter, &mdc, &user_request("a<x>")),
+            [2, 1, user_marker.parse::<u32>().unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn rendered_chat_rejects_nul_before_tokenization() {
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, ADDED_TOKEN_TEMPLATE);
+        let PromptFormatter::OAI(formatter) =
+            prompt::prompt_formatter_from_mdc_with(&mdc, true).unwrap();
+        let tokenizer = mdc.tokenizer().unwrap();
+        let chat =
+            OpenAIPreprocessor::new_with_parts(mdc.clone(), formatter.clone(), tokenizer.clone())
+                .unwrap();
+
+        for (content, expected) in [("a", &[2, 1][..]), ("a<x>", &[2, 1, 0][..])] {
+            let (processed, _, _) = chat
+                .preprocess_request(&user_request(content), None)
+                .await
+                .unwrap();
+            assert_eq!(processed.token_ids.as_slice(), expected);
+        }
+
+        for (content, segmented) in [("<\0x>", false), ("<x>a\0", true)] {
+            let request = user_request(content);
+            let prompt = formatter.render_prompt(&request).unwrap();
+            assert_eq!(prompt.segments().is_some(), segmented);
+            let error = chat.preprocess_request(&request, None).await.unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<DynamoError>()
+                    .map(DynamoError::error_type),
+                Some(ErrorType::InvalidArgument),
+                "{error:#}"
+            );
+            assert!(format!("{error:#}").contains("NUL"));
+        }
+
+        let completions = OpenAIPreprocessor::new_for_completions(mdc, tokenizer).unwrap();
+        for use_raw_prompt in [false, true] {
+            let request: NvCreateCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "test-model",
+                "prompt": "<\0x>",
+                "nvext": {"use_raw_prompt": use_raw_prompt}
+            }))
+            .unwrap();
+            let (processed, _, _) = completions
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            assert_eq!(processed.token_ids.as_slice(), [2]);
+        }
     }
 
     fn completion(prompt: serde_json::Value) -> NvCreateCompletionRequest {
@@ -10459,6 +10787,7 @@ mod tests {
                             prefill.clone(),
                             constraint,
                             route,
+                            ResponseGrammarContext::default(),
                         )
                         .unwrap()
                         .collect::<Vec<_>>()
@@ -10727,6 +11056,7 @@ mod tests {
                 prefill,
                 constraint,
                 route,
+                ResponseGrammarContext::default(),
             )
             .unwrap()
             .collect::<Vec<_>>()
@@ -10971,6 +11301,7 @@ mod tests {
                         prefill,
                         constraint,
                         route,
+                        ResponseGrammarContext::default(),
                     )
                     .unwrap()
                     .collect::<Vec<_>>()
@@ -11210,6 +11541,7 @@ mod tests {
                                 preprocessor
                                     .tool_processing_route(&request, &constraint)
                                     .unwrap(),
+                                ResponseGrammarContext::default(),
                             )
                             .unwrap()
                             .collect::<Vec<_>>()
@@ -11284,6 +11616,7 @@ mod tests {
                     false.into(),
                     crate::protocols::openai::GuidedToolConstraint::None,
                     ToolProcessingRoute::Unified(unified_parser::KIMI_K2_UNIFIED_FAMILY),
+                    ResponseGrammarContext::default(),
                 )
                 .unwrap()
                 .collect::<Vec<_>>()
@@ -11530,6 +11863,7 @@ mod tests {
                         prefill.clone(),
                         crate::protocols::openai::GuidedToolConstraint::None,
                         ToolProcessingRoute::Unified("gemma4"),
+                        ResponseGrammarContext::default(),
                     )
                     .unwrap()
                     .collect::<Vec<_>>()
@@ -11642,6 +11976,7 @@ mod tests {
                     false.into(),
                     constraint,
                     route,
+                    ResponseGrammarContext::default(),
                 )?;
             Ok(ResponseStream::new(Box::pin(parsed), context.context()))
         }
@@ -13378,7 +13713,7 @@ mod tests {
             chunk
         }
         fn recorded(chunks: &[Annotated<NvCreateChatCompletionStreamResponse>]) -> Option<bool> {
-            let (progress, updater) = dynamo_admission::host::RequestProgress::new(0);
+            let (progress, updater) = dynamo_admission::host::request_progress(0);
             let tracker = RequestTracker::new();
             tracker.set_classifier_progress(updater);
             for chunk in chunks {
@@ -17021,7 +17356,7 @@ mod tests {
         ) -> Result<ManyOut<Annotated<BackendOutput>>, Error> {
             let (request, context) = request.transfer(());
             let tracker = request.tracker.clone().unwrap();
-            tracker.set_classifier_progress(dynamo_admission::host::RequestProgress::new(0).1);
+            tracker.set_classifier_progress(dynamo_admission::host::request_progress(0).1);
             let classifier_progress = self.classifier_progress.clone();
             let output = BackendOutput {
                 token_ids: vec![],
@@ -17074,7 +17409,7 @@ mod tests {
             "tool_choice": "auto",
         }))
         .unwrap();
-        let (progress, classifier_progress) = dynamo_admission::host::RequestProgress::new(0);
+        let (progress, classifier_progress) = dynamo_admission::host::request_progress(0);
         let next: Arc<
             dyn AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>,
         > = Arc::new(RepliesWith {
@@ -21488,6 +21823,417 @@ mod tests {
             image,
             video(2)
         ]));
+    }
+    /// Retain raw metadata types so malformed contracts reach the production validator.
+    fn glm_json_timing_config(
+        native_gate: Option<serde_json::Value>,
+        request_gate: Option<serde_json::Value>,
+    ) -> crate::local_model::runtime_config::ModelRuntimeConfig {
+        use crate::local_model::runtime_config::{
+            ModelRuntimeConfig, TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+            TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+        };
+        let mut config = ModelRuntimeConfig::new();
+        config.reasoning_parser = Some("glm45".into());
+        config.tool_call_parser = Some("glm47".into());
+        for (key, value) in [
+            (
+                TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+                native_gate,
+            ),
+            (
+                TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+                request_gate,
+            ),
+        ] {
+            if let Some(value) = value {
+                config.set_engine_specific(key, value).unwrap();
+            }
+        }
+        config
+    }
+
+    /// Build independently releasable payload and terminal chunks for ordering checks.
+    fn glm_json_chunk(
+        text: &str,
+        terminal: bool,
+    ) -> Annotated<NvCreateChatCompletionStreamResponse> {
+        let mut chunk = chat_stream_chunk(0, None);
+        let choice = &mut chunk.data.as_mut().unwrap().inner.choices[0];
+        choice.delta.content =
+            (!text.is_empty()).then(|| ChatCompletionMessageContent::Text(text.into()));
+        choice.finish_reason = terminal.then_some(FinishReason::Stop);
+        chunk
+    }
+
+    /// Workers sharing a model identity can advertise opposite grammar timing;
+    /// parser initialization must follow the actual decode worker.
+    #[tokio::test]
+    async fn glm_json_stream_uses_the_selected_worker_contract() {
+        use crate::protocols::common::timing::WORKER_TYPE_DECODE;
+        use crate::protocols::openai::GuidedToolConstraint;
+        use std::time::Duration;
+
+        let native_immediate = || glm_json_timing_config(Some(serde_json::json!(false)), None);
+        let native_deferred = || glm_json_timing_config(Some(serde_json::json!(true)), None);
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "return JSON"}],
+            "stream": true,
+            "response_format": {"type": "json_object"},
+            "chat_template_kwargs": {"enable_thinking": false},
+        }))
+        .unwrap();
+        enum Selection {
+            Config(Box<crate::local_model::runtime_config::ModelRuntimeConfig>),
+            MissingWorker,
+            MissingId,
+            MissingTracker,
+            ClosedWatch,
+        }
+        use Selection::*;
+        let with_config = |config| Config(Box::new(config));
+        // Each case specifies the actual worker contract, require_reasoning, and
+        // whether JSON may arrive before the reasoning boundary or terminal chunk.
+        let cases = [
+            (
+                "selected native immediate",
+                with_config(native_immediate()),
+                true,
+                true,
+            ),
+            (
+                "selected native deferred",
+                with_config(native_deferred()),
+                true,
+                false,
+            ),
+            ("selected worker absent", MissingWorker, true, false),
+            (
+                "selected metadata absent",
+                with_config(glm_json_timing_config(None, None)),
+                true,
+                false,
+            ),
+            (
+                "selected metadata malformed",
+                with_config(glm_json_timing_config(
+                    Some(serde_json::json!("false")),
+                    None,
+                )),
+                true,
+                false,
+            ),
+            (
+                "selected contracts conflict",
+                with_config(glm_json_timing_config(
+                    Some(serde_json::json!(false)),
+                    Some(serde_json::json!(true)),
+                )),
+                false,
+                false,
+            ),
+            ("watch closed", ClosedWatch, true, false),
+            ("worker id missing", MissingId, true, false),
+            ("tracker missing", MissingTracker, true, false),
+            (
+                "SGLang gate without reasoning",
+                with_config(glm_json_timing_config(None, Some(serde_json::json!(true)))),
+                false,
+                true,
+            ),
+            (
+                "SGLang gate with reasoning",
+                with_config(glm_json_timing_config(None, Some(serde_json::json!(true)))),
+                true,
+                false,
+            ),
+            (
+                "SGLang immediate",
+                with_config(glm_json_timing_config(None, Some(serde_json::json!(false)))),
+                true,
+                true,
+            ),
+        ];
+        for (name, selection, require_reasoning, immediate) in cases {
+            let closed = matches!(&selection, ClosedWatch);
+            let has_tracker = !matches!(&selection, MissingTracker);
+            let record_worker = !matches!(&selection, MissingId | MissingTracker);
+            let selected = match selection {
+                Config(config) => Some(*config),
+                MissingWorker => None,
+                _ => Some(native_immediate()),
+            };
+            let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
+            // The representative model card deliberately advertises the opposite
+            // timing, so using it for a discovered worker breaks either expectation.
+            preprocessor.runtime_config = if immediate {
+                native_deferred()
+            } else {
+                native_immediate()
+            };
+            preprocessor.tool_call_parser = Some("glm47".into());
+            let mut configs = HashMap::from([(7, preprocessor.runtime_config.clone())]);
+            if let Some(config) = selected {
+                configs.insert(42, config);
+            }
+            let (watch_tx, watch_rx) = tokio::sync::watch::channel(configs);
+            let _watch_tx = (!closed).then_some(watch_tx);
+            preprocessor.runtime_configs = Some(watch_rx);
+            let tracker = has_tracker.then(|| Arc::new(RequestTracker::new()));
+            let upstream_tracker = tracker.clone();
+            let (tx, rx) = futures::channel::mpsc::unbounded();
+            let input = rx.inspect(
+                move |chunk: &Annotated<NvCreateChatCompletionStreamResponse>| {
+                    let has_content = chunk.data.as_ref().is_some_and(|data| {
+                        data.inner
+                            .choices
+                            .iter()
+                            .any(|choice| choice.delta.content.is_some())
+                    });
+                    if record_worker
+                        && has_content
+                        && let Some(tracker) = &upstream_tracker
+                    {
+                        tracker.record_worker(42, None, WORKER_TYPE_DECODE);
+                    }
+                },
+            );
+            let output = preprocessor
+                .postprocessor_parsing_stream_with_constraint(
+                    input,
+                    &request,
+                    true.into(),
+                    GuidedToolConstraint::None,
+                    ToolProcessingRoute::Unified("glm47"),
+                    ResponseGrammarContext {
+                        require_reasoning,
+                        tracker,
+                    },
+                )
+                .unwrap();
+            tokio::pin!(output);
+            let mut observed = Vec::new();
+            // The worker is still unknown while processing this role-only chunk.
+            let mut role = chat_stream_chunk(0, Some(Role::Assistant));
+            role.data.as_mut().unwrap().inner.choices[0].delta.content = None;
+            tx.unbounded_send(role).unwrap();
+            let prefix = if immediate {
+                r#"{"answer":"hello"}"#
+            } else {
+                r#"{"plan":"check"}"#
+            };
+            tx.unbounded_send(glm_json_chunk(prefix, false)).unwrap();
+            if immediate {
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while gpt_oss_stream_text(&observed).0 != prefix {
+                        let chunk = output.next().await.expect("input remains open");
+                        if let Some(data) = &chunk.data {
+                            assert!(
+                                data.inner
+                                    .choices
+                                    .iter()
+                                    .all(|choice| choice.finish_reason.is_none()),
+                                "{name}"
+                            );
+                        }
+                        observed.push(chunk);
+                        let (content, reasoning) = gpt_oss_stream_text(&observed);
+                        assert!(prefix.starts_with(&content), "{name}: {content:?}");
+                        assert!(reasoning.is_empty(), "{name}: {reasoning:?}");
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{name}: JSON must arrive before the terminal chunk"));
+            } else {
+                let pending = tokio::time::timeout(Duration::from_millis(50), async {
+                    loop {
+                        observed.push(output.next().await.expect("input remains open"));
+                        assert!(
+                            gpt_oss_stream_text(&observed).0.is_empty(),
+                            "{name}: private JSON leaked before </think>"
+                        );
+                    }
+                })
+                .await;
+                assert!(pending.is_err(), "{name}: input must remain open");
+                tx.unbounded_send(glm_json_chunk(r#"</think>{"answer":"hello"}"#, false))
+                    .unwrap();
+            }
+            tx.unbounded_send(glm_json_chunk("", true)).unwrap();
+            drop(tx);
+            observed.extend(
+                tokio::time::timeout(Duration::from_secs(1), output.collect::<Vec<_>>())
+                    .await
+                    .expect("stream finishes after EOF"),
+            );
+            assert_eq!(
+                gpt_oss_stream_text(&observed),
+                (
+                    r#"{"answer":"hello"}"#.into(),
+                    if immediate {
+                        String::new()
+                    } else {
+                        prefix.into()
+                    }
+                ),
+                "{name}"
+            );
+            assert_eq!(
+                observed
+                    .iter()
+                    .filter_map(|chunk| chunk.data.as_ref())
+                    .flat_map(|data| &data.inner.choices)
+                    .filter_map(|choice| choice.finish_reason)
+                    .collect::<Vec<_>>(),
+                vec![FinishReason::Stop],
+                "{name}"
+            );
+        }
+    }
+
+    /// Prompt-prefilled reasoning can coexist with a disabled native gate when
+    /// only a tool selector is configured; use the final preprocessing decision.
+    #[tokio::test]
+    async fn glm_tool_only_json_uses_the_preprocessed_sglang_gate() {
+        use crate::protocols::openai::GuidedToolConstraint;
+        let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
+        preprocessor.runtime_config = glm_json_timing_config(None, Some(serde_json::json!(true)));
+        preprocessor.runtime_config.reasoning_parser = None;
+        preprocessor.tool_call_parser = Some("glm47".into());
+        preprocessor.formatter = test_prompt_formatter("<|assistant|><think>\n");
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "return JSON"}],
+            "stream": true,
+            "response_format": {"type": "json_object"},
+            "chat_template_kwargs": {"enable_thinking": false},
+        }))
+        .unwrap();
+        let (common, _, prefill) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        assert!(prefill.unified, "the rendered GLM reasoning prefix is open");
+        assert!(
+            !common.require_reasoning,
+            "no native reasoning parser is configured"
+        );
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let output = preprocessor
+            .postprocessor_parsing_stream_with_constraint(
+                rx,
+                &request,
+                prefill,
+                GuidedToolConstraint::None,
+                ToolProcessingRoute::Unified("glm47"),
+                ResponseGrammarContext {
+                    require_reasoning: common.require_reasoning,
+                    tracker: None,
+                },
+            )
+            .unwrap();
+        tokio::pin!(output);
+        let answer = r#"{"answer":"hello"}"#;
+        tx.unbounded_send(glm_json_chunk(answer, false)).unwrap();
+        let mut observed = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while gpt_oss_stream_text(&observed).0 != answer {
+                observed.push(output.next().await.expect("input remains open"));
+                assert!(gpt_oss_stream_text(&observed).1.is_empty());
+            }
+        })
+        .await
+        .expect("the actual preprocessed gate must allow early JSON");
+        tx.unbounded_send(glm_json_chunk("", true)).unwrap();
+        drop(tx);
+        observed.extend(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                output.collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            gpt_oss_stream_text(&observed),
+            (answer.into(), String::new())
+        );
+    }
+
+    /// Selecting a grammar policy must neither hold metadata behind the first
+    /// token nor expose queued content after a backend error.
+    #[tokio::test]
+    async fn glm_json_stream_forwards_leading_metadata_and_stops_at_errors() {
+        use crate::protocols::openai::GuidedToolConstraint;
+        use std::time::Duration;
+        for after_content in [false, true] {
+            let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
+            preprocessor.runtime_config =
+                glm_json_timing_config(Some(serde_json::json!(false)), None);
+            preprocessor.tool_call_parser = Some("glm47".into());
+            let request = serde_json::from_value(serde_json::json!({
+                "model": "test-model", "messages": [{"role": "user", "content": "JSON"}],
+                "response_format": {"type": "json_object"}, "stream": true
+            }))
+            .unwrap();
+            let (tx, rx) = futures::channel::mpsc::unbounded();
+            let output = preprocessor
+                .postprocessor_parsing_stream_with_constraint(
+                    rx,
+                    &request,
+                    true.into(),
+                    GuidedToolConstraint::None,
+                    ToolProcessingRoute::Unified("glm47"),
+                    ResponseGrammarContext {
+                        require_reasoning: true,
+                        tracker: None,
+                    },
+                )
+                .unwrap();
+            tokio::pin!(output);
+            let mut role = chat_stream_chunk(0, Some(Role::Assistant));
+            role.data.as_mut().unwrap().inner.choices[0].delta.content = None;
+            tx.unbounded_send(role).unwrap();
+            let role = tokio::time::timeout(Duration::from_secs(1), output.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                role.data.unwrap().inner.choices[0].delta.role,
+                Some(Role::Assistant)
+            );
+            tx.unbounded_send(Annotated::from_annotation("test", &42).unwrap())
+                .unwrap();
+            let annotation = tokio::time::timeout(Duration::from_secs(1), output.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(annotation.event.as_deref(), Some("test"));
+            if after_content {
+                tx.unbounded_send(glm_json_chunk("{}", false)).unwrap();
+                let chunk = tokio::time::timeout(Duration::from_secs(1), output.next())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(gpt_oss_stream_text(&[chunk]).0, "{}");
+            }
+            tx.unbounded_send(Annotated::from_error("worker failed"))
+                .unwrap();
+            tx.unbounded_send(glm_json_chunk("must not escape", false))
+                .unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(1), output.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(error.is_error());
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), output.next())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 }
 
