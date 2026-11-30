@@ -398,6 +398,7 @@ impl SlotTrackerRegistry {
                 potential_prefill_tokens: projection.active_prefill_tokens + new_isl_tokens,
                 potential_decode_blocks: projection.potential_decode_blocks(),
                 active_requests: projection.active_requests,
+                oldest_request_age_secs: None,
             })
             .collect())
     }

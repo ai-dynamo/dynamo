@@ -20,14 +20,25 @@ impl SelectionCore {
             {
                 continue;
             }
+            let mut worker_loads =
+                entry
+                    .scheduler
+                    .get_potential_loads(None, 0, Default::default(), false);
+            let ages = entry
+                .scheduler
+                .oldest_request_ages(tokio::time::Instant::now());
+            for load in &mut worker_loads {
+                load.oldest_request_age_secs = ages
+                    .get(&WorkerWithDpRank::new(load.worker_id, load.dp_rank))
+                    .map(|age| age.as_secs());
+            }
             loads.push(ModelLoadResponse {
                 model_name: entry.key.model_name.clone(),
                 routing_group: entry.key.routing_group.clone(),
-                loads: entry
-                    .scheduler
-                    .get_potential_loads(None, 0, Default::default(), false),
+                loads: worker_loads,
                 pending_count: entry.scheduler.pending_count(),
                 pending_isl_tokens: entry.scheduler.pending_isl_tokens(),
+                expired_requests: entry.scheduler.expired_requests(),
             });
         }
         loads.sort_by(|a, b| {

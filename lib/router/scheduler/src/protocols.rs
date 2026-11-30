@@ -154,6 +154,10 @@ pub struct PotentialLoad {
     pub potential_decode_blocks: usize,
     #[serde(default)]
     pub active_requests: usize,
+    /// Seconds since the oldest request still counted on this worker was admitted.
+    /// Set only by the load inspection endpoint, and only when the worker has a request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_request_age_secs: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -274,6 +278,7 @@ mod tests {
             potential_prefill_tokens: 16,
             potential_decode_blocks: 4,
             active_requests: 2,
+            oldest_request_age_secs: None,
         };
 
         assert_eq!(

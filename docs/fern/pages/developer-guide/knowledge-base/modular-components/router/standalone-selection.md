@@ -497,6 +497,84 @@ receiving selector's local decode-block accounting and accepts an optional
 They can occur at high frequency, and broadcasting them would consume
 disproportionate network bandwidth.
 
+## Lifecycle And Recovery Example
+
+This example follows one request through two selector replicas, then shows what a lost update looks like and how it clears. It needs no engine: the selector only accounts for load.
+
+Start two selectors that synchronize with each other:
+
+```bash
+.venv/bin/python -m dynamo.select_service --port 8092 \
+  --replica-sync-port 9092 --replica-sync-peers tcp://127.0.0.1:9093 &
+.venv/bin/python -m dynamo.select_service --port 8093 \
+  --replica-sync-port 9093 --replica-sync-peers tcp://127.0.0.1:9092 &
+```
+
+Register the same worker on both, as [Worker Registration](#worker-registration) requires:
+
+```bash
+for port in 8092 8093; do
+  curl -s -X POST localhost:$port/workers -H 'Content-Type: application/json' -d '{
+    "worker_id": 1, "model_name": "model", "endpoint": "http://worker:8000",
+    "block_size": 16, "kv_events_endpoints": {"0": "tcp://worker:5557"}}'
+done
+```
+
+Track one request on the first selector. Send the model request to the returned `endpoint` yourself, between the first and second call:
+
+```bash
+curl -s -X POST localhost:8092/select_and_reserve -H 'Content-Type: application/json' \
+  -d '{"selection_id": "req-1", "model_name": "model", "token_ids": [1, 2, 3, 4]}'
+curl -s -X POST localhost:8092/reservations/req-1/prefill_complete   # first token arrived
+curl -s -X DELETE localhost:8092/reservations/req-1                  # request finished
+```
+
+While the request is active, `GET /loads` on either selector counts it. After the `DELETE`, both return to zero:
+
+```json
+{"worker_id": 1, "dp_rank": 0, "potential_prefill_tokens": 4, "potential_decode_blocks": 0, "active_requests": 1, "oldest_request_age_secs": 1}
+```
+
+### When an update is lost
+
+Replica synchronization is best effort (see [Consistency Invariants](#consistency-invariants)). If the second selector misses the `DELETE`, because it was disconnected or restarted its subscription at that moment, it keeps counting the request and steers new selections away from that worker. `GET /ready` stays `200`, because readiness reports only that a worker is schedulable.
+
+`GET /loads` on the second selector shows the leftover request. Its age keeps growing while the first selector reports zero:
+
+```json
+[{"model_name": "model", "routing_group": "default",
+  "loads": [{"worker_id": 1, "dp_rank": 0, "potential_prefill_tokens": 0, "potential_decode_blocks": 0,
+             "active_requests": 1, "oldest_request_age_secs": 48}],
+  "pending_count": 0, "pending_isl_tokens": 0, "expired_requests": 0}]
+```
+
+The selector recovers in one of two ways:
+
+- **Expiry.** The selector removes any request older than `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` (default `300`), checking once a minute, and adds one to `expired_requests`. With the default, a leftover request clears five to six minutes after it was admitted.
+- **Repeat the `DELETE`.** `DELETE /reservations/{selection_id}` on the selector that holds the leftover request frees it at once. A `DELETE` for a request the selector no longer holds returns `404`, so a client that wants fast recovery can send the `DELETE` to every replica and ignore `404`.
+
+To monitor for lost updates, poll `GET /loads` on each replica:
+
+| Field | Where | Meaning |
+|---|---|---|
+| `oldest_request_age_secs` | Each worker row; absent when the worker has no active request | Seconds since the oldest request still counted on that worker was admitted. A value well above your longest real request means the load is left over. |
+| `expired_requests` | Each model and routing group | Requests removed by expiry since the selector started. Each one is a request whose `DELETE` never arrived, so a rising count means updates are being lost. |
+
+Set `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` above your longest expected request. Expiry measures age from admission, so a lower value also removes requests that are still running.
+
+### With an existing vLLM deployment or the full Dynamo runtime
+
+The selection service needs no other Dynamo component. What the caller must supply differs:
+
+| | Existing vLLM deployment with the selection service | Full Dynamo runtime (frontend with the built-in router) |
+|---|---|---|
+| KV cache events | vLLM publishes them over ZMQ natively; register each endpoint in `kv_events_endpoints` | Dynamo workers publish them; no registration step |
+| Worker catalog | You register workers with `POST /workers` on every replica | Workers are discovered automatically |
+| Forwarding the request | You send it to the selected `endpoint` | The frontend forwards it |
+| Request tracking | You call `prefill_complete` and `DELETE`; a lost or skipped `DELETE` leaves load until expiry | The router tracks the response stream and frees the request when the stream ends |
+| Tokenization | You send `token_ids`, or precomputed hashes | The frontend tokenizes |
+| Leftover load | Removed by absolute age from admission | Removed after the request has made no progress for the lease interval |
+
 ## Peer Planes
 
 The selector has two independent peer configurations:
@@ -567,7 +645,9 @@ replica-sync peers. They do not alter the HTTP indexer-recovery peers.
 ## Inspection APIs
 
 - `GET /loads` returns active-load snapshots, optionally filtered by
-  `model_name` and `routing_group`.
+  `model_name` and `routing_group`. Each worker row carries
+  `oldest_request_age_secs` and each partition carries `expired_requests`; see
+  [When an update is lost](#when-an-update-is-lost).
 - `POST /potential_loads` estimates worker load for a prompt without selection.
 - `POST /overlap_scores` returns per-worker/per-rank tiered overlap rows.
 - `GET /dump` returns the compatible indexer recovery snapshot.

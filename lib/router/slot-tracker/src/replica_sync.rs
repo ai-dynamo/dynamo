@@ -356,6 +356,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                     (outcome.expired_request_ids, load)
                 };
                 drop(table);
+                self.record_expired_requests(expired_request_ids.len());
                 self.request_index
                     .remove_requests(expired_request_ids.iter());
                 let prefilled_booking = (pending_event

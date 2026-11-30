@@ -1084,9 +1084,11 @@ mod tests {
                 potential_decode_blocks: blocks,
                 potential_prefill_tokens: tokens,
                 active_requests: 0,
+                oldest_request_age_secs: None,
             }],
             pending_count: 0,
             pending_isl_tokens: 0,
+            expired_requests: 0,
         };
         let group = SchedulerGroup::Standalone { scheduler_id: 9 };
         let mut batch = scheduler_load_batch(

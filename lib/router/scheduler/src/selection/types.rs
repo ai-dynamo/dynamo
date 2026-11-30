@@ -875,6 +875,8 @@ pub struct ModelLoadResponse {
     pub loads: Vec<PotentialLoad>,
     pub pending_count: usize,
     pub pending_isl_tokens: usize,
+    /// Reservations the expiry guard reclaimed because their free never arrived.
+    pub expired_requests: u64,
 }
 
 #[cfg(test)]
