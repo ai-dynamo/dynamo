@@ -6138,7 +6138,7 @@ mod tests {
             multiple_choices: false,
         };
         let chunks = vec![
-            chunk("{draft} thinking step 1", false),
+            chunk(r#"{"draft":true} thinking step 1"#, false),
             chunk(r#" step 2<|close|>think<|sep|>{"answer":42}"#, true),
         ];
         let out: Vec<_> = apply_stream_with_policy(
@@ -6158,7 +6158,7 @@ mod tests {
         assert!(first.inner.choices[0].finish_reason.is_none());
         assert_eq!(
             first.inner.choices[0].delta.reasoning_content.as_deref(),
-            Some("{draft} thinking step 1")
+            Some(r#"{"draft":true} thinking step 1"#)
         );
         assert!(first.inner.choices[0].delta.content.is_none());
 
@@ -6177,7 +6177,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(reasoning, "{draft} thinking step 1 step 2");
+        assert_eq!(reasoning, r#"{"draft":true} thinking step 1 step 2"#);
         assert_eq!(content, r#"{"answer":42}"#);
     }
 

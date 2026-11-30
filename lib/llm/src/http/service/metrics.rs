@@ -337,6 +337,20 @@ fn chat_finish_reason_str(reason: dynamo_protocols::types::FinishReason) -> &'st
     }
 }
 
+fn observe_chat_finish_reason(
+    data: &NvCreateChatCompletionStreamResponse,
+    response_collector: &mut ResponseMetricCollector,
+) {
+    if let Some(reason) = data
+        .inner
+        .choices
+        .iter()
+        .find_map(|choice| choice.finish_reason)
+    {
+        response_collector.observe_finish_reason(chat_finish_reason_str(reason));
+    }
+}
+
 /// Process streaming metrics for chat-derived responses.
 ///
 /// The typed metrics field is the hot path. Annotation parsing remains as a compatibility
@@ -347,14 +361,7 @@ pub fn process_chat_response_and_observe_metrics(
     http_queue_guard: &mut Option<HttpQueueGuard>,
 ) {
     if let Some(data) = annotated.data.as_ref() {
-        if let Some(reason) = data
-            .inner
-            .choices
-            .iter()
-            .find_map(|choice| choice.finish_reason)
-        {
-            response_collector.observe_finish_reason(chat_finish_reason_str(reason));
-        }
+        observe_chat_finish_reason(data, response_collector);
         if let Some(metrics) = data.llm_metrics.as_ref() {
             observe_llm_metrics(metrics, response_collector, http_queue_guard);
             return;
@@ -515,6 +522,9 @@ pub fn process_chat_response_using_event_converter_and_observe_metrics(
     reasoning_field: ReasoningField,
 ) -> Result<Option<Event>, axum::Error> {
     let mut annotated = annotated.0;
+    if let Some(data) = annotated.data.as_ref() {
+        observe_chat_finish_reason(data, response_collector);
+    }
     if let Some(data) = annotated.data.as_mut() {
         data.tool_call_completion.clear();
         data.model_eos.clear();
@@ -781,7 +791,7 @@ mod tests {
         let metrics = Arc::new(Metrics::new());
         let registry = prometheus::Registry::new();
         metrics.register(&registry).unwrap();
-        let inflight = metrics.create_inflight_guard(
+        let inflight = metrics.clone().create_inflight_guard(
             "test-model",
             Endpoint::ChatCompletions,
             true,
@@ -833,6 +843,60 @@ mod tests {
                 Some(expected)
             );
         }
+
+        // Also verify the streaming SSE event-converter entry point records finish_reason.
+        let inflight_stream = metrics.create_inflight_guard(
+            "test-model",
+            Endpoint::ChatCompletions,
+            true,
+            "req-finish-reason-stream",
+        );
+        let mut stream_collector = inflight_stream.response_collector();
+        let mut stream_queue_guard = None;
+        #[allow(deprecated)]
+        let stream_choice = ChatChoiceStream {
+            index: 0,
+            delta: ChatCompletionStreamResponseDelta {
+                role: None,
+                content: None,
+                tool_calls: None,
+                function_call: None,
+                refusal: None,
+                reasoning_content: None,
+            },
+            finish_reason: Some(FinishReason::Length),
+            logprobs: None,
+        };
+        let stream_data = NvCreateChatCompletionStreamResponse {
+            message_boundary: None,
+            inner: CreateChatCompletionStreamResponse {
+                id: "test-stream".to_string(),
+                choices: vec![stream_choice],
+                created: 0,
+                model: "test-model".to_string(),
+                system_fingerprint: None,
+                object: "chat.completion.chunk".to_string(),
+                usage: None,
+                service_tier: None,
+            },
+            nvext: None,
+            prompt_logprobs: None,
+            llm_metrics: None,
+            tool_call_completion: Vec::new(),
+            model_eos: Vec::new(),
+        };
+        let event = process_chat_response_using_event_converter_and_observe_metrics(
+            EventConverter::from(crate::types::Annotated::from_data(stream_data)),
+            &mut stream_collector,
+            &mut stream_queue_guard,
+            ReasoningField::ReasoningContent,
+        )
+        .expect("SSE conversion should succeed");
+        assert!(event.is_some());
+        assert_eq!(
+            inflight_stream.request_metrics().finish_reason().as_deref(),
+            Some("length")
+        );
     }
 
     #[test]
