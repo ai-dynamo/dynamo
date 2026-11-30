@@ -64,11 +64,11 @@ pub struct VllmEngineOptions {
     pub endpoint: GrpcEndpoint,
     pub transport: GrpcTransportConfig,
     /// Controller-routable vLLM HTTP base URL for RL compatibility operations.
-    pub vllm_http_endpoint: Option<HttpEndpoint>,
+    pub http_endpoint: Option<HttpEndpoint>,
     /// Total RL process world size, for vLLM versions that omit it from gRPC
     /// metadata. It includes tensor, pipeline, prefill-context, and data
     /// parallelism.
-    pub vllm_rl_world_size: Option<NonZeroU32>,
+    pub rl_world_size: Option<NonZeroU32>,
     /// An explicit structural-tag setting. When unset, structural tags are on
     /// for vLLM versions that compile them.
     pub structural_tag: Option<StructuralTagFlag>,
@@ -86,8 +86,8 @@ impl VllmEngineOptions {
         Self {
             endpoint,
             transport: GrpcTransportConfig::default(),
-            vllm_http_endpoint: None,
-            vllm_rl_world_size: None,
+            http_endpoint: None,
+            rl_world_size: None,
             structural_tag: None,
             worker: WorkerConfig::default(),
         }
@@ -103,12 +103,12 @@ impl VllmEngineOptions {
     }
 
     fn rl_admin_base_url(&self) -> Result<Option<RlAdminBaseUrl>, DynamoError> {
-        self.vllm_http_endpoint
+        self.http_endpoint
             .as_ref()
             .map(|endpoint| {
                 RlAdminBaseUrl::parse(endpoint.as_str()).map_err(|error| {
                     client::invalid_argument(format!(
-                        "invalid RL admin endpoint derived from --vllm-http-endpoint: {error}"
+                        "invalid RL admin endpoint derived from `http_endpoint`: {error}"
                     ))
                 })
             })
@@ -160,12 +160,12 @@ impl VllmEngine {
         options: VllmEngineOptions,
         model: DiscoveredModel,
     ) -> Result<(Self, WorkerConfig), DynamoError> {
-        let vllm_http_url = options.rl_admin_base_url()?;
+        let rl_admin_base_url = options.rl_admin_base_url()?;
         let VllmEngineOptions {
             endpoint,
             transport,
-            vllm_http_endpoint: _,
-            vllm_rl_world_size,
+            http_endpoint: _,
+            rl_world_size,
             structural_tag,
             worker,
         } = options;
@@ -206,7 +206,7 @@ impl VllmEngine {
             ),
             _ => {}
         }
-        let vllm_rl_world_size = vllm_rl_world_size.map(|world_size| world_size.get());
+        let rl_world_size = rl_world_size.map(|world_size| world_size.get());
         // vLLM does not report its role, so the caller's is used.
         let mode = worker.disaggregation_mode;
         if mode.is_encode() && !model.supports_multimodal {
@@ -217,7 +217,7 @@ impl VllmEngine {
         }
         let rl_metadata = worker
             .enable_rl
-            .then(|| model.rl_worker_metadata(vllm_http_url, vllm_rl_world_size))
+            .then(|| model.rl_worker_metadata(rl_admin_base_url, rl_world_size))
             .transpose()?;
         let mut engine = Self::new(endpoint, model.clone(), mode, transport);
         engine.engine_gates_reasoning =

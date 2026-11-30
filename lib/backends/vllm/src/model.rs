@@ -185,7 +185,7 @@ impl DiscoveredModel {
             None if parallelism.world_size == 0 => {
                 let world_size = configured_world_size.ok_or_else(|| {
                     client::invalid_argument(
-                        "--vllm-rl-world-size is required when vLLM omits engine world size from gRPC metadata",
+                        "`rl_world_size` is required when vLLM omits engine world size from gRPC metadata",
                     )
                 })?;
                 let expected_total_world_size = expected_minimum_world_size
@@ -195,7 +195,7 @@ impl DiscoveredModel {
                     })?;
                 if world_size % expected_total_world_size != 0 {
                     return Err(client::invalid_argument(
-                        "--vllm-rl-world-size must be divisible by TP * PP * DP",
+                        "`rl_world_size` must be divisible by TP * PP * DP",
                     ));
                 }
                 world_size

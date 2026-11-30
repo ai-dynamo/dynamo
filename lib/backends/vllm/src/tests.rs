@@ -738,10 +738,10 @@ async fn try_engine_from_options_with_world_size(
     world_size: Option<u32>,
 ) -> Result<(VllmEngine, dynamo_backend_common::WorkerConfig), dynamo_backend_common::DynamoError> {
     let mut options = options(endpoint);
-    options.vllm_http_endpoint = Some(
+    options.http_endpoint = Some(
         HttpEndpoint::parse(http_endpoint, "--vllm-http-endpoint").expect("valid HTTP endpoint"),
     );
-    options.vllm_rl_world_size =
+    options.rl_world_size =
         world_size.map(|world_size| NonZeroU32::new(world_size).expect("non-zero world size"));
     options.worker.enable_rl = true;
     options.transport = GrpcTransportConfig {
@@ -854,7 +854,7 @@ async fn rl_startup_requires_configured_v028_world_size() {
         Err(error) => error,
     };
 
-    assert!(error.to_string().contains("--vllm-rl-world-size"));
+    assert!(error.to_string().contains("`rl_world_size` is required"));
 }
 
 #[tokio::test]

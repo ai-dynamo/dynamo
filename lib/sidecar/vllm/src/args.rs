@@ -41,8 +41,8 @@ impl Args {
         VllmEngineOptions {
             endpoint: self.sidecar.grpc_endpoint,
             transport: self.sidecar.grpc.config(),
-            vllm_http_endpoint: self.vllm_http_endpoint,
-            vllm_rl_world_size: self.vllm_rl_world_size,
+            http_endpoint: self.vllm_http_endpoint,
+            rl_world_size: self.vllm_rl_world_size,
             structural_tag: common.dyn_structural_tag.clone(),
             worker: common.worker_config(),
         }
@@ -114,10 +114,10 @@ mod tests {
         assert_eq!(options.transport.retry_interval, Duration::from_secs(2));
         assert_eq!(options.transport.startup_deadline, Duration::from_secs(11));
         assert_eq!(
-            options.vllm_http_endpoint,
+            options.http_endpoint,
             Some(parse_http_endpoint("http://worker.example:8120").unwrap())
         );
-        assert_eq!(options.vllm_rl_world_size, NonZeroU32::new(4));
+        assert_eq!(options.rl_world_size, NonZeroU32::new(4));
         // An explicit `false`, which the engine must not turn back on.
         assert_eq!(options.structural_tag, Some(StructuralTagFlag(None)));
 
@@ -146,7 +146,7 @@ mod tests {
             .unwrap()
             .engine_options();
         assert_eq!(options.structural_tag, None);
-        assert_eq!(options.vllm_http_endpoint, None);
-        assert_eq!(options.vllm_rl_world_size, None);
+        assert_eq!(options.http_endpoint, None);
+        assert_eq!(options.rl_world_size, None);
     }
 }

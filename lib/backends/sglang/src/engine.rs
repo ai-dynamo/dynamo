@@ -714,7 +714,7 @@ fn resolve_bootstrap_host_with_local(
         .filter(|host| is_routable_host(host));
     from_endpoint.map(Some).ok_or_else(|| {
         client::invalid_argument(
-            "could not derive a routable prefill bootstrap host; set --bootstrap-host",
+            "could not derive a routable prefill bootstrap host; set `bootstrap_host`",
         )
     })
 }
@@ -1709,7 +1709,7 @@ mod tests {
             "127.0.0.1",
         )
         .unwrap_err();
-        assert!(error.to_string().contains("--bootstrap-host"));
+        assert!(error.to_string().contains("set `bootstrap_host`"));
     }
 
     #[test]
