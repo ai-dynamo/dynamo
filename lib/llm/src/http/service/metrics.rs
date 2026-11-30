@@ -30,7 +30,7 @@ use dynamo_metrics::request::{
     HttpQueueGuard, Metrics, Registry, ResponseMetricCollector, ServingLoadCollector,
 };
 
-const MODEL_READY_HELP: &str = "Whether the frontend can route at least one inference request for the model (1 = ready, 0 = not ready)";
+const MODEL_READY_HELP: &str = "Whether the frontend can route at least one inference request for the model to an automatically selected worker (1 = ready, 0 = not ready)";
 const FRONTEND_METRICS_START_TIME_HELP: &str =
     "Time when frontend metrics were first initialized in this process, in Unix seconds";
 
