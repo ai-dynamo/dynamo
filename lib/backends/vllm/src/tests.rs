@@ -854,7 +854,12 @@ async fn rl_startup_requires_configured_v028_world_size() {
         Err(error) => error,
     };
 
-    assert!(error.to_string().contains("`rl_world_size` is required"));
+    let message = error.to_string();
+    // The option field for a typed caller, and the flag for the sidecar's operator.
+    assert!(
+        message.contains("`rl_world_size` (`--vllm-rl-world-size` on the sidecar) is required"),
+        "{message}"
+    );
 }
 
 #[tokio::test]

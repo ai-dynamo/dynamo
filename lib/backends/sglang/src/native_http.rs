@@ -535,7 +535,7 @@ async fn next_response(
             })?
             .map_err(|error| match error {
                 LinesCodecError::MaxLineLengthExceeded => client::protocol_error(format!(
-                    "SGLang /generate event exceeded {max_event_bytes} bytes; raise --native-http-max-event-bytes (DYN_SGLANG_NATIVE_HTTP_MAX_EVENT_BYTES)"
+                    "SGLang /generate event exceeded {max_event_bytes} bytes; raise `native_http_max_event_bytes` (`--native-http-max-event-bytes` or `DYN_SGLANG_NATIVE_HTTP_MAX_EVENT_BYTES` on the sidecar)"
                 )),
                 error => client::stream_incomplete(format!("invalid SGLang /generate stream: {error}")),
             })?;

@@ -718,7 +718,7 @@ fn resolve_bootstrap_host_with_local(
         .filter(|host| is_routable_host(host));
     from_endpoint.map(Some).ok_or_else(|| {
         client::invalid_argument(
-            "could not derive a routable prefill bootstrap host; set `bootstrap_host`",
+            "could not derive a routable prefill bootstrap host; set `bootstrap_host` (`--bootstrap-host` on the sidecar)",
         )
     })
 }
@@ -1713,7 +1713,10 @@ mod tests {
             "127.0.0.1",
         )
         .unwrap_err();
-        assert!(error.to_string().contains("set `bootstrap_host`"));
+        let message = error.to_string();
+        // The option field for a typed caller, and the flag for the sidecar's operator.
+        assert!(message.contains("set `bootstrap_host`"), "{message}");
+        assert!(message.contains("`--bootstrap-host`"), "{message}");
     }
 
     #[test]

@@ -111,7 +111,7 @@ impl VllmEngineOptions {
             .map(|endpoint| {
                 RlAdminBaseUrl::parse(endpoint.as_str()).map_err(|error| {
                     client::invalid_argument(format!(
-                        "invalid RL admin endpoint derived from `http_endpoint`: {error}"
+                        "invalid RL admin endpoint derived from `http_endpoint` (`--vllm-http-endpoint` on the sidecar): {error}"
                     ))
                 })
             })
@@ -205,7 +205,7 @@ impl VllmEngine {
             // The frontend sends the gate only from its own reasoning parser.
             Some(parser) if !dynamo_reasoning_parser => tracing::warn!(
                 parser,
-                "vLLM runs a reasoning parser, but Dynamo has none, so per-request thinking settings never reach vLLM. vLLM then guesses from the prompt alone when reasoning ends before it applies tool-call and structured-output grammars, and the guess can be wrong. For models that don't emit think tags, such as Qwen3-Coder, the grammar may never apply and tool calls come back unconstrained. For models whose thinking mode depends on chat-template settings, the grammar can start too early and cut reasoning short. Set `--dyn-reasoning-parser` to this model's Dynamo reasoning parser, or, if the model doesn't reason, start vllm-rs with `--reasoning-parser none`"
+                "vLLM runs a reasoning parser, but Dynamo has none, so per-request thinking settings never reach vLLM. vLLM then guesses from the prompt alone when reasoning ends before it applies tool-call and structured-output grammars, and the guess can be wrong. For models that don't emit think tags, such as Qwen3-Coder, the grammar may never apply and tool calls come back unconstrained. For models whose thinking mode depends on chat-template settings, the grammar can start too early and cut reasoning short. Set `worker.reasoning_parser` (`--dyn-reasoning-parser` on the sidecar) to this model's Dynamo reasoning parser, or, if the model doesn't reason, start vllm-rs with `--reasoning-parser none`"
             ),
             _ => {}
         }
