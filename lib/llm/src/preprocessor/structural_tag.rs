@@ -52,7 +52,7 @@ struct StructuralTagBuildRequest<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ResolvedReasoningBoundary {
+pub(crate) enum ResolvedReasoningBoundary {
     StructuralTag,
     Backend,
 }
@@ -89,7 +89,7 @@ impl SelectedStructuralTagBuilder {
         v1::StructuralTagBuilder::for_parser(parser_name).map(Self::V1)
     }
 
-    pub(super) fn for_unified_parser(
+    pub(crate) fn for_unified_parser(
         tool_call_parser: Option<&str>,
         reasoning_parser: Option<&str>,
     ) -> Option<(&'static str, Self)> {
@@ -684,23 +684,10 @@ impl OpenAIPreprocessor {
         let explicit_config = self.runtime_config.structural_tag.as_ref();
 
         let config = explicit_config.cloned().unwrap_or_default();
-        let reasoning_boundary = if is_muse_spark_parser(parser_name) {
-            // Muse's backend reasoner may not leave reasoning until a tool has
-            // already been selected. The native grammar must own the entire
-            // generation to enforce required/named choice. Setting require_reasoning
-            // false below disables SGLang's per-request reasoning gate.
-            ResolvedReasoningBoundary::StructuralTag
-        } else if config.reasoning_boundary == StructuralTagReasoningBoundary::Auto
-            && preprocessed_request.require_reasoning
-            && self.structural_tag_reasoning_metadata(
-                TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
-            )
-        {
-            // SGLang consumes the prefix only for requests that activate its gate.
-            ResolvedReasoningBoundary::Backend
-        } else {
-            self.structural_tag_reasoning_boundary
-        };
+        let reasoning_boundary = self.effective_structural_tag_reasoning_boundary(
+            parser_name,
+            preprocessed_request.require_reasoning,
+        );
         let StructuralTagDecision::Required(builder) = structural_tag_decision(
             (parser_name, self.runtime_config.reasoning_parser.as_deref()),
             tool_choice,
@@ -792,6 +779,37 @@ impl OpenAIPreprocessor {
         Ok(applied)
     }
 
+    pub(super) fn effective_structural_tag_reasoning_boundary(
+        &self,
+        parser_name: Option<&str>,
+        require_reasoning: bool,
+    ) -> ResolvedReasoningBoundary {
+        let configured_boundary = self
+            .runtime_config
+            .structural_tag
+            .as_ref()
+            .map_or(StructuralTagReasoningBoundary::default(), |config| {
+                config.reasoning_boundary
+            });
+        if is_muse_spark_parser(parser_name) {
+            // Muse's backend reasoner may not leave reasoning until a tool has
+            // already been selected. The native grammar must own the entire
+            // generation to enforce required/named choice. Setting require_reasoning
+            // false below disables SGLang's per-request reasoning gate.
+            ResolvedReasoningBoundary::StructuralTag
+        } else if configured_boundary == StructuralTagReasoningBoundary::Auto
+            && require_reasoning
+            && self.structural_tag_reasoning_metadata(
+                TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+            )
+        {
+            // SGLang consumes the prefix only for requests that activate its gate.
+            ResolvedReasoningBoundary::Backend
+        } else {
+            self.structural_tag_reasoning_boundary
+        }
+    }
+
     fn structural_tag_reasoning_metadata(&self, key: &str) -> bool {
         match self.runtime_config.get_engine_specific::<bool>(key) {
             Ok(Some(excludes_reasoning)) => excludes_reasoning,
@@ -852,6 +870,37 @@ fn apply_structural_tag(
         .get_or_insert_default();
     guided_decoding.structural_tag = Some(structural_tag);
     Ok(true)
+}
+
+/// Whether the worker's backend defers structured-output grammars until after reasoning
+/// (vLLM's native reasoning exclusion, SGLang's per-request reasoning gate, or an
+/// explicit `structural_tag.reasoning_boundary=backend`).
+pub(crate) fn backend_defers_structured_output_reasoning(
+    runtime_config: &ModelRuntimeConfig,
+) -> bool {
+    let configured_boundary = runtime_config
+        .structural_tag
+        .as_ref()
+        .map_or(StructuralTagReasoningBoundary::default(), |config| {
+            config.reasoning_boundary
+        });
+    if configured_boundary == StructuralTagReasoningBoundary::Backend {
+        return true;
+    }
+    if runtime_config
+        .get_engine_specific::<bool>(TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    configured_boundary == StructuralTagReasoningBoundary::Auto
+        && runtime_config
+            .get_engine_specific::<bool>(TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or(false)
 }
 
 pub(super) fn validate_runtime_config(

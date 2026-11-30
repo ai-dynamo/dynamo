@@ -327,6 +327,16 @@ pub fn process_response_and_observe_metrics<T>(
     }
 }
 
+fn chat_finish_reason_str(reason: dynamo_protocols::types::FinishReason) -> &'static str {
+    match reason {
+        dynamo_protocols::types::FinishReason::Stop => "stop",
+        dynamo_protocols::types::FinishReason::Length => "length",
+        dynamo_protocols::types::FinishReason::ToolCalls => "tool_calls",
+        dynamo_protocols::types::FinishReason::ContentFilter => "content_filter",
+        dynamo_protocols::types::FinishReason::FunctionCall => "function_call",
+    }
+}
+
 /// Process streaming metrics for chat-derived responses.
 ///
 /// The typed metrics field is the hot path. Annotation parsing remains as a compatibility
@@ -336,15 +346,21 @@ pub fn process_chat_response_and_observe_metrics(
     response_collector: &mut ResponseMetricCollector,
     http_queue_guard: &mut Option<HttpQueueGuard>,
 ) {
-    if let Some(metrics) = annotated
-        .data
-        .as_ref()
-        .and_then(|data| data.llm_metrics.as_ref())
-    {
-        observe_llm_metrics(metrics, response_collector, http_queue_guard);
-    } else {
-        process_response_and_observe_metrics(annotated, response_collector, http_queue_guard);
+    if let Some(data) = annotated.data.as_ref() {
+        if let Some(reason) = data
+            .inner
+            .choices
+            .iter()
+            .find_map(|choice| choice.finish_reason)
+        {
+            response_collector.observe_finish_reason(chat_finish_reason_str(reason));
+        }
+        if let Some(metrics) = data.llm_metrics.as_ref() {
+            observe_llm_metrics(metrics, response_collector, http_queue_guard);
+            return;
+        }
     }
+    process_response_and_observe_metrics(annotated, response_collector, http_queue_guard);
 }
 
 /// Event converter wrapper for streaming responses
@@ -755,6 +771,70 @@ mod tests {
     /// force_nonempty_content deferral, both produce them), so it observes their
     /// metrics explicitly before discarding. This pins the helper it calls: an
     /// empty delta carrying `llm_metrics` must still count.
+    #[test]
+    fn test_chat_metrics_records_finish_reason_without_new_prometheus_series() {
+        use dynamo_protocols::types::{
+            ChatChoiceStream, ChatCompletionStreamResponseDelta,
+            CreateChatCompletionStreamResponse, FinishReason,
+        };
+
+        let metrics = Arc::new(Metrics::new());
+        let registry = prometheus::Registry::new();
+        metrics.register(&registry).unwrap();
+        let inflight = metrics.create_inflight_guard(
+            "test-model",
+            Endpoint::ChatCompletions,
+            true,
+            "req-finish-reason",
+        );
+        let mut collector = inflight.response_collector();
+        let mut queue_guard = None;
+
+        for (reason, expected) in [
+            (FinishReason::Length, "length"),
+            (FinishReason::Stop, "stop"),
+        ] {
+            #[allow(deprecated)]
+            let choice = ChatChoiceStream {
+                index: 0,
+                delta: ChatCompletionStreamResponseDelta {
+                    role: None,
+                    content: None,
+                    tool_calls: None,
+                    function_call: None,
+                    refusal: None,
+                    reasoning_content: None,
+                },
+                finish_reason: Some(reason),
+                logprobs: None,
+            };
+            let data = NvCreateChatCompletionStreamResponse {
+                message_boundary: None,
+                inner: CreateChatCompletionStreamResponse {
+                    id: "test".to_string(),
+                    choices: vec![choice],
+                    created: 0,
+                    model: "test-model".to_string(),
+                    system_fingerprint: None,
+                    object: "chat.completion.chunk".to_string(),
+                    usage: None,
+                    service_tier: None,
+                },
+                nvext: None,
+                prompt_logprobs: None,
+                llm_metrics: None,
+                tool_call_completion: Vec::new(),
+                model_eos: Vec::new(),
+            };
+            let annotated = crate::types::Annotated::from_data(data);
+            process_chat_response_and_observe_metrics(&annotated, &mut collector, &mut queue_guard);
+            assert_eq!(
+                inflight.request_metrics().finish_reason().as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
     #[test]
     fn test_empty_delta_with_metrics_is_still_counted() {
         use dynamo_frontend_protocols::annotations::LLMMetricAnnotation;

@@ -6119,10 +6119,66 @@ mod tests {
                 .structured_response
         );
         assert!(
+            !structured
+                .under(&GuidedToolConstraint::StructuralTag)
+                .structured_response
+        );
+        assert!(
             structured
                 .under(&GuidedToolConstraint::None)
                 .structured_response
         );
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_framed_structured_output_streams_reasoning_before_finish_reason() {
+        let policy = UnifiedRequestPolicy {
+            reasoning_disabled: false,
+            structured_response: true,
+            multiple_choices: false,
+        };
+        let chunks = vec![
+            chunk("{draft} thinking step 1", false),
+            chunk(r#" step 2<|close|>think<|sep|>{"answer":42}"#, true),
+        ];
+        let out: Vec<_> = apply_stream_with_policy(
+            futures::stream::iter(chunks),
+            None,
+            GuidedToolConstraint::StructuralTag,
+            UnifiedParserStartingState::Reasoning,
+            KIMI_K3_UNIFIED_FAMILY,
+            false,
+            policy,
+        )
+        .collect()
+        .await;
+
+        // First chunk must stream reasoning immediately rather than buffering until finish_reason.
+        let first = out[0].data.as_ref().expect("first chunk data");
+        assert!(first.inner.choices[0].finish_reason.is_none());
+        assert_eq!(
+            first.inner.choices[0].delta.reasoning_content.as_deref(),
+            Some("{draft} thinking step 1")
+        );
+        assert!(first.inner.choices[0].delta.content.is_none());
+
+        let reasoning: String = out
+            .iter()
+            .filter_map(|item| item.data.as_ref())
+            .flat_map(|data| &data.inner.choices)
+            .filter_map(|choice| choice.delta.reasoning_content.as_deref())
+            .collect();
+        let content: String = out
+            .iter()
+            .filter_map(|item| item.data.as_ref())
+            .flat_map(|data| &data.inner.choices)
+            .filter_map(|choice| match choice.delta.content.as_ref() {
+                Some(ChatCompletionMessageContent::Text(text)) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, "{draft} thinking step 1 step 2");
+        assert_eq!(content, r#"{"answer":42}"#);
     }
 
     #[test]
