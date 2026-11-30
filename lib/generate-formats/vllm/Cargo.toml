@@ -17,9 +17,12 @@ dynamo-kv-hashing = { workspace = true }
 tracing = { workspace = true }
 dynamo-llm = { workspace = true }
 anyhow = { workspace = true }
+dynamo-http-server = { workspace = true }
 dynamo-runtime = { workspace = true }
+dynamo-error = { workspace = true, features = ["http"] }
 axum = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = "0.22"
+xxhash-rust = { workspace = true }
 dynamo-protocols = { workspace = true }

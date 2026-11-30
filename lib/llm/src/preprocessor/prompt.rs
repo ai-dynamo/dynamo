@@ -260,7 +260,10 @@ impl OAIChatLikeRequest for NvCreateChatCompletionRequest {
         if let Some(tools) = self.declared_template_tools() {
             return may_be_fix_tool_schema(tools);
         }
-        let tools = self.inner.tools.as_ref()?;
+        let tools = self
+            .chat_template_tools
+            .as_deref()
+            .or(self.inner.tools.as_deref())?;
         // Custom tools use the function schema before template-specific repair.
         may_be_fix_tool_schema(
             serde_json::to_value(
@@ -402,6 +405,14 @@ impl MediaRequestExt for NvCreateCompletionRequest {
 /// HF `tokenizer_config.json` template (and any separate chat-template file)
 /// and builds via [`PromptFormatter::from_parts`].
 pub fn prompt_formatter_from_mdc(mdc: &ModelDeploymentCard) -> Result<PromptFormatter> {
+    prompt_formatter_from_mdc_with(mdc, *crate::frontend_config::REQUEST_CONTROL_TOKENS_AS_TEXT)
+}
+
+/// [`prompt_formatter_from_mdc`] with `DYN_REQUEST_CONTROL_TOKENS_AS_TEXT` given, not read.
+pub(crate) fn prompt_formatter_from_mdc_with(
+    mdc: &ModelDeploymentCard,
+    request_control_tokens_as_text: bool,
+) -> Result<PromptFormatter> {
     // Mistral checkpoints with a tekken.json tokenizer get Mistral's own renderer.
     // It builds each prompt exactly the way the mistral-common library does, which
     // is also what stock vLLM uses for these checkpoints by default.
@@ -477,6 +488,19 @@ pub fn prompt_formatter_from_mdc(mdc: &ModelDeploymentCard) -> Result<PromptForm
             let mut config: ChatTemplate = serde_json::from_str(&contents).inspect_err(|err| {
                 crate::log_json_err(&file.display().to_string(), &contents, err)
             })?;
+
+            // Some HF models (e.g. DeepSeek-R1) list their chat markers only in
+            // tokenizer.json, so pass its added tokens to the renderer as well.
+            if let Some(TokenizerKind::HfTokenizerJson(tokenizer_file)) = &mdc.tokenizer
+                && let Some(path) = tokenizer_file.path()
+            {
+                let tokenizer_json = std::fs::read_to_string(path)
+                    .with_context(|| format!("fs:read_to_string '{}'", path.display()))?;
+                config = config
+                    .with_tokenizer_json(&tokenizer_json)
+                    .with_context(|| format!("added_tokens in '{}'", path.display()))?;
+            }
+            config = config.with_request_control_tokens_as_text(request_control_tokens_as_text);
 
             // Some HF models (e.g. Llama-4-Maverick) store the chat template in a
             // separate file, or it may be a custom template provided via CLI flag.
@@ -757,6 +781,49 @@ fn truncate_rendered_prompt(prompt: RenderedPrompt, end: usize) -> RenderedPromp
 #[cfg(test)]
 mod tests {
     use super::normalize_tool_call_arguments;
+
+    #[test]
+    fn chat_allowed_tools_renders_catalog_and_constrains_generation_to_subset() {
+        use crate::protocols::openai::{
+            chat_completions::allowed_tools::AllowedToolsRequest, tools::get_json_schema_from_tools,
+        };
+        use dynamo_renderer::{ChatTemplate, ContextMixins, PromptFormatter};
+        use serde_json::json;
+
+        let template: ChatTemplate = serde_json::from_value(json!({
+            "chat_template": "{% for tool in tools %}{{ tool.function.name }} {% endfor %}"
+        }))
+        .unwrap();
+        let PromptFormatter::OAI(formatter) =
+            PromptFormatter::from_parts(template, ContextMixins::new(&[]), true).unwrap();
+        let wire: AllowedToolsRequest = serde_json::from_value(json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "Look it up"}],
+            "tools": [
+                {"type": "function", "function": {"name": "lookup"}},
+                {"type": "function", "function": {"name": "delete"}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "allowed_tools": {
+                "mode": "required", "tools": [{"type": "function", "function": {"name": "lookup"}}]
+            }}
+        }))
+        .unwrap();
+        let (request, _) = wire.normalize().unwrap();
+        assert_eq!(formatter.render(&request).unwrap().trim(), "lookup delete");
+        let schema = get_json_schema_from_tools(
+            request.inner.tool_choice.as_ref(),
+            request.inner.tools.as_deref(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let alternatives = schema["items"]["anyOf"].as_array().unwrap();
+        assert_eq!(alternatives.len(), 1);
+        assert_eq!(
+            alternatives[0]["properties"]["name"]["enum"],
+            json!(["lookup"])
+        );
+    }
 
     #[test]
     fn chat_tool_deferral_reaches_prompt_and_python_request() {

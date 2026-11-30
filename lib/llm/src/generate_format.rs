@@ -91,7 +91,7 @@ impl From<JsonRejection> for ClientError {
     fn from(error: JsonRejection) -> Self {
         // vLLM used Axum's extractor plus the OpenAI 422-to-400 middleware.
         if error.status() == StatusCode::UNPROCESSABLE_ENTITY {
-            crate::http::service::metrics::record_failure(
+            dynamo_http_server::metrics::record_failure(
                 &DynamoError::builder()
                     .class(dynamo_runtime::error::ErrorClass::InvalidRequest)
                     .build(),
@@ -125,6 +125,8 @@ pub struct Worker<'a> {
     pub kv_cache_block_size: u32,
     pub lora_name: Option<&'a str>,
     pub tower_connector_lora_enabled: bool,
+    /// The workers advertise `VLLM_GENERATE_CONTENT_PARTS_CAPABILITY`.
+    pub supports_content_parts: bool,
 }
 
 /// A started client request.

@@ -37,6 +37,7 @@ import torch
 from vllm import PoolingParams
 from vllm.config import ModelConfig
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
+from vllm.exceptions import VLLMClientError
 from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
 from vllm.lora.request import LoRARequest
 from vllm.outputs import RequestOutput
@@ -46,7 +47,7 @@ from vllm.sampling_params import (
     SamplingParams,
     StructuredOutputsParams,
 )
-from vllm.v1.engine.exceptions import EngineDeadError
+from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 
 from dynamo._core import Context
@@ -114,8 +115,10 @@ from .engine_generate import (
     adapt_engine_generate_request,
     publish_engine_generate_capability,
     publish_json_multimodal_capability,
+    response_mm_placeholders,
 )
 from .engine_monitor import VllmEngineMonitor
+from .errors import uuid_image_cache_miss_error, vllm_client_error_to_http_error
 from .lora_state import LoRAState
 from .multimodal_utils.custom_encoder import (
     AsyncVisionEncoder,
@@ -976,17 +979,18 @@ ResponseT = TypeVar("ResponseT")
 
 async def _translate_vllm_client_errors(
     generator: AsyncIterator[ResponseT],
+    request: dict[str, Any],
 ) -> AsyncIterator[ResponseT]:
     """Keep request-side vLLM errors client-visible on worker endpoints."""
-    from vllm.exceptions import VLLMClientError
-
-    from .errors import vllm_client_error_to_http_error
-
     try:
         async for chunk in generator:
             yield chunk
     except VLLMClientError as exc:
         raise vllm_client_error_to_http_error(exc) from exc
+    except (ValueError, EngineGenerateError) as exc:
+        if error := uuid_image_cache_miss_error(exc, request):
+            raise error from exc
+        raise
 
 
 def _as_exact_int(value: object) -> Optional[int]:
@@ -3561,7 +3565,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 # Token-in-token-out mode: internal protocol format
                 generator = self._generate_token_mode(request, context, request_id)
 
-            async for chunk in _translate_vllm_client_errors(generator):
+            async for chunk in _translate_vllm_client_errors(generator, request):
                 if first_token:
                     decode_timer.stop_interval()
                     first_token = False
@@ -3762,7 +3766,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             multi_modal_data = None
             mm_processor_kwargs = None
             pre_rendered = None
-        elif engine_generate_input is not None:
+        elif engine_generate_input is not None and not has_mm_data:
             multi_modal_data = None
             mm_processor_kwargs = None
             pre_rendered = engine_generate_input.prompt
@@ -3981,6 +3985,14 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     raise InvalidArgument(str(exc)) from None
                 raise
 
+        return_token_ids = (
+            engine_generate_input is not None and engine_generate_input.return_token_ids
+        )
+        if return_token_ids and prompt.get("multi_modal_data"):
+            # Expand the images to return their token positions in the prompt.
+            # This caches the images, so only do it once all checks passed.
+            (prompt,) = await self.engine_client.renderer.render_cmpl_async([prompt])
+
         with (
             closing(artifact_session) if artifact_session is not None else nullcontext()
         ):
@@ -4000,6 +4012,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     if want_engine_data
                     else None
                 )
+                response_placeholders = (
+                    response_mm_placeholders(prompt) if return_token_ids else None
+                )
                 accumulated_token_ids: dict[int, list[int]] = {}
                 accumulated_log_probs: dict[int, list[float]] = {}
                 try:
@@ -4017,7 +4032,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         # Transferred prefill KV counts as cached in vLLM, so a
                         # decode attempt's count would not be local reuse.
                         report_kv_cache_hit=kv_params is None,
-                        want_engine_data=want_engine_data,
+                        want_engine_data=want_engine_data or return_token_ids,
                         kv_hints=kv_hints,
                         artifact_session=artifact_session,
                         emit_routed_experts=(
@@ -4050,6 +4065,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                                 accumulated_token_ids,
                                 accumulated_log_probs,
                             )
+                        if response_placeholders is not None:
+                            tok.setdefault("engine_data", {})[
+                                "mm_placeholders"
+                            ] = response_placeholders
+                            response_placeholders = None
                         yield tok
                 except EngineDeadError as e:
                     logger.error(f"vLLM EngineDeadError: {e}")
@@ -4214,7 +4234,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         # Token-in-token-out mode: internal protocol format
         with time_and_log_code_section(f"[PREFILL] request: {request_id} generate"):
             generator = self._generate_token_mode(request, context, request_id)
-            async for chunk in _translate_vllm_client_errors(generator):
+            async for chunk in _translate_vllm_client_errors(generator, request):
                 yield chunk
 
     def _prefill_kv_protocol(
@@ -4796,7 +4816,7 @@ class EmbeddingWorkerHandler:
                 # Input vLLM rejects here (e.g. a conversation that renders
                 # to an empty prompt) is a client error, as with ``vllm serve``.
                 async for out in _translate_vllm_client_errors(
-                    self.engine_client.encode(**encode_kwargs)
+                    self.engine_client.encode(**encode_kwargs), request
                 ):
                     final_output = out
             if final_output is None:
