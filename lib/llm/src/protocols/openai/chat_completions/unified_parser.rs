@@ -4628,6 +4628,11 @@ pub(crate) mod tests {
     use futures::FutureExt;
     use futures::stream;
 
+    /// Opt into the parser's quote-aware compatibility policy. The setting is cached
+    /// per process, so tests that use it run in an isolated child.
+    pub(crate) const QUOTE_AWARE_PARSING_COMPAT: &[(&str, &str)] =
+        &[("DYNAMO_PARSERS_DISABLE_QUOTE_AWARE_PARSING", "0")];
+
     struct PartialCommitParser {
         recovered: String,
     }
@@ -11039,40 +11044,78 @@ pub(crate) mod tests {
         assert_eq!(parsed.text, "visible");
     }
 
-    #[tokio::test]
-    async fn unmatched_quote_does_not_hide_real_reasoning_close_at_any_stream_split() {
-        let raw = r#"<think>I considered "Paris.</think>The answer is Paris."#;
-        let batch =
-            parse_complete(QWEN3_UNIFIED_FAMILY, raw, &GuidedToolConstraint::None, &[]).unwrap();
-        assert_eq!(batch.reasoning, r#"I considered "Paris."#);
-        assert_eq!(batch.text, "The answer is Paris.");
-
-        for split in 0..=raw.len() {
-            let responses = apply_stream(
-                stream::iter([chunk(&raw[..split], false), chunk(&raw[split..], true)]),
+    async fn assert_stream_events_at_every_split(
+        family: &'static str,
+        raw: &str,
+        prefill: UnifiedParserStartingState,
+        expected: &[LogicalEvent],
+    ) {
+        for split in raw
+            .char_indices()
+            .map(|(offset, _)| offset)
+            .chain(std::iter::once(raw.len()))
+        {
+            let (first, second) = raw.split_at(split);
+            let output = apply_stream(
+                stream::iter([chunk(first, false), chunk(second, true)]),
                 None,
                 None,
                 false,
-                UnifiedParserStartingState::None,
-                QWEN3_UNIFIED_FAMILY,
+                prefill,
+                family,
             )
             .collect::<Vec<_>>()
             .await;
-            let choices = collect_choices(&responses);
-            let reasoning = choices
-                .iter()
-                .filter_map(|choice| choice.delta.reasoning_content.as_deref())
-                .collect::<String>();
-            let text = choices
-                .iter()
-                .filter_map(|choice| choice.delta.content.as_ref())
-                .filter_map(|content| match content {
-                    ChatCompletionMessageContent::Text(text) => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<String>();
-            assert_eq!(reasoning, batch.reasoning, "split {split}");
-            assert_eq!(text, batch.text, "split {split}");
+            assert_eq!(
+                logical_events(&output),
+                expected,
+                "{family} {prefill:?} split={split}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prose_quotes_do_not_hide_the_reasoning_close_at_any_stream_split() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::prose_quotes_do_not_hide_the_reasoning_close_at_any_stream_split"
+            ),
+            &[],
+        ) {
+            return;
+        }
+        for (family, reasoning, answer) in [
+            (
+                QWEN3_UNIFIED_FAMILY,
+                r#"I considered "Paris."#,
+                "The answer is Paris.",
+            ),
+            ("deepseek_v41", "I think `x", "Hello `y"),
+            (GLM47_UNIFIED_FAMILY, r#"analysis ""#, r#"{"claims":[]}"#),
+        ] {
+            let tail = format!("{reasoning}</think>{answer}");
+            let complete = format!("<think>{tail}");
+            let batch =
+                parse_complete(family, &complete, &GuidedToolConstraint::None, &[]).unwrap();
+            assert_eq!(batch.reasoning, reasoning, "{family}");
+            assert_eq!(batch.text, answer, "{family}");
+
+            for (raw, prefill) in [
+                (&complete, UnifiedParserStartingState::None),
+                (&tail, UnifiedParserStartingState::Reasoning),
+            ] {
+                assert_stream_events_at_every_split(
+                    family,
+                    raw,
+                    prefill,
+                    &[
+                        LogicalEvent::Reasoning(reasoning.into()),
+                        LogicalEvent::Text(answer.into()),
+                    ],
+                )
+                .await;
+            }
         }
     }
 
@@ -11132,6 +11175,14 @@ pub(crate) mod tests {
 
     #[test]
     fn quoted_marker_tool_arguments_preserve_completed_output_at_every_split() {
+        let test = concat!(
+            module_path!(),
+            "::quoted_marker_tool_arguments_preserve_completed_output_at_every_split"
+        );
+        if crate::test_utils::run_isolated(test, &[]) {
+            crate::test_utils::run_isolated(test, QUOTE_AWARE_PARSING_COMPAT);
+            return;
+        }
         assert_quoted_marker_tool_arguments(false);
     }
 
@@ -11330,8 +11381,42 @@ pub(crate) mod tests {
 
     // TODO: Cover literal native tool-call opener text separately from reasoning controls.
     #[tokio::test]
-    async fn quoted_control_markers_stay_visible_in_batch_and_streaming() {
-        assert_quoted_control_markers(true, true).await;
+    async fn quoted_reasoning_markers_follow_the_prompt_state_and_quote_policy() {
+        let test = concat!(
+            module_path!(),
+            "::quoted_reasoning_markers_follow_the_prompt_state_and_quote_policy"
+        );
+        if crate::test_utils::run_isolated(test, &[]) {
+            crate::test_utils::run_isolated(test, QUOTE_AWARE_PARSING_COMPAT);
+            return;
+        }
+        let quote_aware =
+            std::env::var("DYNAMO_PARSERS_DISABLE_QUOTE_AWARE_PARSING").as_deref() == Ok("0");
+        if quote_aware {
+            assert_quoted_control_markers(true, true).await;
+        }
+        let literal = r#"The literal "<think>inner</think>" stays visible."#;
+        let visible = [LogicalEvent::Text(literal.into())];
+        let structural = [
+            LogicalEvent::Text(r#"The literal ""#.into()),
+            LogicalEvent::Reasoning("inner".into()),
+            LogicalEvent::Text(r#"" stays visible."#.into()),
+        ];
+        for family in ["deepseek_v4", "deepseek_v41", QWEN3_UNIFIED_FAMILY] {
+            for (prefill, expected) in [
+                (UnifiedParserStartingState::Response, visible.as_slice()),
+                (
+                    UnifiedParserStartingState::None,
+                    if quote_aware {
+                        visible.as_slice()
+                    } else {
+                        structural.as_slice()
+                    },
+                ),
+            ] {
+                assert_stream_events_at_every_split(family, literal, prefill, expected).await;
+            }
+        }
     }
 
     #[tokio::test]
@@ -11342,6 +11427,15 @@ pub(crate) mod tests {
     // TODO: Cover literal native tool-call opener text in native-channel batch responses.
     #[tokio::test]
     async fn native_channel_quoted_control_markers_stay_visible_in_batch() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::native_channel_quoted_control_markers_stay_visible_in_batch"
+            ),
+            QUOTE_AWARE_PARSING_COMPAT,
+        ) {
+            return;
+        }
         assert_quoted_control_markers(false, true).await;
     }
 
@@ -13459,10 +13553,16 @@ pub(crate) mod tests {
 
     #[test]
     fn muse_prefilled_reasoning_does_not_treat_prose_as_a_header() {
-        for reasoning in [
-            "map x to=y before answering",
-            "literal \"<|message|>\" in a thought",
-        ] {
+        let check_quoted = !crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::muse_prefilled_reasoning_does_not_treat_prose_as_a_header"
+            ),
+            QUOTE_AWARE_PARSING_COMPAT,
+        );
+        for reasoning in std::iter::once("map x to=y before answering")
+            .chain(check_quoted.then_some(r#"literal "<|message|>" in a thought"#))
+        {
             let input =
                 format!("{reasoning}<|eom|><|start|>assistant to=user<|message|>answer<|eot|>");
             let result = parse_complete(
@@ -15132,6 +15232,13 @@ pub(crate) mod tests {
 
     #[test]
     fn malformed_guided_zero_call_native_channels_recover_for_every_family() {
+        let check_quoted = !crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::malformed_guided_zero_call_native_channels_recover_for_every_family"
+            ),
+            QUOTE_AWARE_PARSING_COMPAT,
+        );
         for (family, raw) in [
             ("deepseek_v4", "<think>private</think>answer"),
             ("deepseek_v41", "<think>private</think>answer"),
@@ -15170,6 +15277,10 @@ pub(crate) mod tests {
                     !contains_native_envelope(&quoted, family),
                     "{family} quoted control"
                 );
+                // Quoted prose shields native recovery only in the compatibility policy.
+                if !check_quoted {
+                    continue;
+                }
                 assert!(
                     parse_complete_with_policy(
                         family,
