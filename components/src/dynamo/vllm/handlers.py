@@ -2552,10 +2552,11 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         """
         try:
             try:
-                lora_name, lora_uri = require_lora_load_request(request)
+                load_request = require_lora_load_request(request)
             except RLAdminValidationError as e:
                 yield {"status": "error", "message": str(e)}
                 return
+            lora_name, lora_uri = load_request.lora_name, load_request.uri
 
             # Debug: Log the incoming request
             logger.debug(f"load_lora request keys: {list(request.keys())}")
@@ -2571,11 +2572,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     hot_swap_enabled = env_bool("DYN_LORA_HOTSWAP_ENABLED")
                     is_hot_swap = old_info is not None and hot_swap_enabled
                     old_engine_loaded = lora_name in self._engine_loaded_loras
-                    in_place = (
-                        is_hot_swap
-                        and old_engine_loaded
-                        and request.get("load_inplace", False)
-                    )
+                    in_place = is_hot_swap and load_request.load_inplace
 
                     if old_info is not None and not hot_swap_enabled:
                         logger.info(
@@ -2701,11 +2698,14 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                             }
                             return
 
-                    # Initial prefill registration is metadata-only. A hot
-                    # swap must still replace any lazily activated old adapter
-                    # atomically before the prefix cache is reset.
+                    # Initial prefill registration is metadata-only. A draining
+                    # hot swap must still replace any lazily activated old adapter
+                    # atomically before the prefix cache is reset. An in-place swap
+                    # reloads only an adapter the engine holds.
                     preload_into_engine = (
-                        self._preload_lora_into_engine() or is_hot_swap
+                        old_engine_loaded
+                        if in_place
+                        else self._preload_lora_into_engine() or is_hot_swap
                     )
                     if preload_into_engine:
                         try:
