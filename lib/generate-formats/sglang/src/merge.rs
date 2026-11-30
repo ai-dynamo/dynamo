@@ -25,8 +25,11 @@
 //! - `python/sglang/srt/managers/scheduler_components/batch_result_processor.py`
 //!   (`_maybe_collect_routed_experts`) and `disaggregation/prefill.py`: which
 //!   server reports which `routed_experts` rows (`sequence_final`).
-//! - `python/sglang/srt/sampling/sampling_params.py`: the `max_new_tokens`
-//!   default a migrated request continues from.
+//! - `python/sglang/srt/sampling/sampling_params.py` and `GenerateReqInput`:
+//!   fields whose engine state a retry cannot rebuild (`block_unless_default`).
+//! - `batch_result_processor._maybe_update_reasoning_tokens`: after a
+//!   migration inside a reasoning span, `reasoning_tokens` is a lower bound,
+//!   because a retry's think-start tag is in its prompt.
 //! - `rust/sglang-server/src/api_server/core/frame.rs`: `CoreOutput::meta_info`
 //!   (which frames carry input logprobs) and `append_delta` (the Rust server's
 //!   own unary join keeps the last non-empty input logprobs).
@@ -72,7 +75,9 @@ pub fn rules() -> Arc<RuleSet> {
 
 /// The client-facing half of the format; the default is SGLang's own body
 /// and response. Formats that only reshape what clients send and receive
-/// implement this and keep SGLang's joining, P/D, and migration.
+/// implement this and keep SGLang's joining, P/D, and migration. A codec
+/// that adds a `return_*` request flag classifies it in its [`RuleSet`]
+/// (`extend` or `with_request_flags`), or requests that set it do not migrate.
 pub trait ClientCodec: Send + Sync + 'static {
     /// Response field semantics; extend the native rules to add engine fields.
     fn rules(&self) -> Arc<RuleSet> {
@@ -219,7 +224,8 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
             input_tokens,
             validation,
             bind: Box::new(move |worker| {
-                let continuation = Continuation::new(&REQUEST_RULES, &body, worker.engine_info);
+                let continuation =
+                    Continuation::new(&REQUEST_RULES, &rules, &body, worker.engine_info);
                 let mut limits = limits?;
                 if let Ok(continuation) = &continuation {
                     // The canonical replay rebases these on a retry.
@@ -248,9 +254,13 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
                         PAYLOAD_KEY.to_owned(),
                         Value::Object(body),
                     )]))))
-                    // Hold decode output for prefill's even when unary: a retry after
-                    // a decode failure would lose a late prefill output.
-                    .annotations(prefill_annotations(prefill_need, true))
+                    // Hold decode output for prefill's even when unary if the request
+                    // can migrate: a retry after a decode failure would lose a late
+                    // prefill output.
+                    .annotations(prefill_annotations(
+                        prefill_need,
+                        stream || continuation.is_ok(),
+                    ))
                     .build()
                     .map_err(|error| ClientError::new(error.to_string()))?;
                 Ok(Bound {
@@ -332,10 +342,12 @@ impl<C: ClientCodec> GenerateExchange for Exchange<C> {
             self.assembler.set_prefill(response);
             return Ok(());
         }
-        self.delivered += response
-            .get("output_ids")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
+        if self.continuation.is_ok() {
+            self.delivered += response
+                .get("output_ids")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+        }
         // Workers submit a private SGLang request ID; the client sees its own.
         if let Some(meta) = response.get_mut("meta_info").and_then(Value::as_object_mut)
             && meta.contains_key("id")
@@ -373,13 +385,19 @@ impl<C: ClientCodec> GenerateExchange for Exchange<C> {
                 self.delivered
             ));
         }
-        let body = continuation.retry(
+        let body = request
+            .extra_args
+            .as_mut()
+            .and_then(|args| args.get_mut(PAYLOAD_KEY))
+            .and_then(Value::as_object_mut)
+            .ok_or("the request has no SGLang body")?;
+        continuation.retry(
             &REQUEST_RULES,
             &request.stop_conditions,
             self.assembler.prompt_delivered(),
+            body,
         )?;
         self.assembler.migrate(delivered_tokens as u64);
-        request.extra_args = Some(json!({ PAYLOAD_KEY: body }));
         Ok(())
     }
 

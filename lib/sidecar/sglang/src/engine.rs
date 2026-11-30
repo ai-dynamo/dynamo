@@ -369,15 +369,9 @@ impl LLMEngine for SglangSidecarEngine {
             config
                 .runtime_data
                 .insert("sglang_generate".into(), true.into());
-            // What the frontend's format needs to continue migrated requests.
-            let engine = started.first().map(|(_, info)| info);
             config.runtime_data.insert(
                 dynamo_llm::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY.into(),
-                serde_json::json!({
-                    "preferred_sampling_params":
-                        engine.and_then(|info| info.preferred_sampling_params.clone()),
-                    "skip_tokenizer_init": engine.map(|info| info.skip_tokenizer_init),
-                }),
+                generate_engine_info(started.first().map(|(_, info)| info)),
             );
         }
         let mut native_http = native_http.map(Vec::into_iter);
@@ -837,6 +831,23 @@ fn omitted_max_tokens_default(
 /// The node's one worker registration: the start listener's identity and
 /// limits, the least KV capacity of any listener, and DP ranks
 /// `[start_rank, start_rank + size)`.
+/// What the frontend's SGLang format needs to continue migrated requests.
+/// All listeners of a node share one engine launch, so one listener's
+/// settings describe them all.
+fn generate_engine_info(engine: Option<&EngineInfo>) -> serde_json::Value {
+    let preferred = engine
+        .and_then(|info| info.preferred_sampling_params.as_deref())
+        .filter(|json| !json.is_empty())
+        .map(|json| {
+            // An unparsable value stays a string, and the frontend refuses to migrate.
+            serde_json::from_str::<serde_json::Value>(json).unwrap_or_else(|_| json.into())
+        });
+    serde_json::json!({
+        "preferred_sampling_params": preferred,
+        "skip_tokenizer_init": engine.map(|info| info.skip_tokenizer_init),
+    })
+}
+
 fn build_engine_config(
     node: &NodeInfo,
     mode: DisaggregationMode,
@@ -998,6 +1009,34 @@ mod tests {
     /// The engine's view of discovery responses that `update` rewrites.
     fn discovery(update: impl FnOnce(&mut Reported)) -> EngineInfo {
         try_discovery(update).unwrap()
+    }
+
+    #[test]
+    fn generate_engine_info_advertises_the_launch_settings() {
+        let info = discovery(|reported| {
+            reported.model.preferred_sampling_params = Some(r#"{"max_new_tokens": 9}"#.into());
+            reported.server.skip_tokenizer_init = true;
+        });
+        assert_eq!(
+            super::generate_engine_info(Some(&info)),
+            json!({
+                "preferred_sampling_params": {"max_new_tokens": 9},
+                "skip_tokenizer_init": true,
+            })
+        );
+        for (raw, advertised) in [("", json!(null)), ("not json", json!("not json"))] {
+            let info = discovery(|reported| {
+                reported.model.preferred_sampling_params = Some(raw.into());
+            });
+            assert_eq!(
+                super::generate_engine_info(Some(&info))["preferred_sampling_params"],
+                advertised
+            );
+        }
+        assert_eq!(
+            super::generate_engine_info(None),
+            json!({"preferred_sampling_params": null, "skip_tokenizer_init": null})
+        );
     }
 
     fn args() -> Args {

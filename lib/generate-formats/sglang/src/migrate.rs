@@ -6,7 +6,8 @@
 //! A retry's prompt is the client's prompt followed by the delivered tokens,
 //! so its body asks only for the rest of the budget and stops recomputing
 //! prompt-side outputs the client already has. Requests whose engine state a
-//! retry cannot rebuild (penalties, seeds, grammars, sessions) do not migrate.
+//! retry cannot rebuild (penalties, seeds, grammars, sessions) do not migrate,
+//! and neither do requests whose budget only the engine knows.
 
 use std::collections::BTreeMap;
 
@@ -14,14 +15,11 @@ use dynamo_llm::protocols::common::StopConditions;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-/// SGLang's `SamplingParams.max_new_tokens` default.
-pub const DEFAULT_MAX_NEW_TOKENS: u32 = 128;
+use crate::response_merge::RuleSet;
 
-/// The request side of `merge_rules.json`.
+/// The `migration` section of `merge_rules.json`.
 #[derive(Deserialize)]
 pub(super) struct RequestRules {
-    prefill_request_flags: BTreeMap<String, Vec<Vec<String>>>,
-    other_request_flags: Vec<String>,
     migration: MigrationRules,
 }
 
@@ -31,6 +29,17 @@ struct MigrationRules {
     block_unless_default: BTreeMap<String, Value>,
     /// Top-level values a retry sets once the client has prompt-side outputs.
     retry_without_prompt_outputs: Map<String, Value>,
+}
+
+impl RequestRules {
+    /// The fields that block migration, as JSON pointers with their defaults.
+    #[cfg(any(test, feature = "testkit"))]
+    pub(crate) fn blocking(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.migration
+            .block_unless_default
+            .iter()
+            .map(|(pointer, default)| (pointer.as_str(), default))
+    }
 }
 
 fn is_default(value: &Value, default: &Value) -> bool {
@@ -43,82 +52,79 @@ fn is_default(value: &Value, default: &Value) -> bool {
     }
 }
 
-/// SGLang overlays request sampling fields onto the engine's preferred values.
-fn effective_request(body: &Map<String, Value>, engine_info: &Value) -> Result<Value, String> {
-    let preferred = match engine_info.get("preferred_sampling_params") {
-        Some(Value::String(json)) => serde_json::from_str(json)
-            .map_err(|error| format!("invalid preferred_sampling_params: {error}"))?,
-        other => other.cloned().unwrap_or(Value::Null),
-    };
-    let mut sampling = match preferred {
-        Value::Null => Map::new(),
-        Value::Object(sampling) => sampling,
-        _ => return Err("preferred_sampling_params is not an object".into()),
-    };
-    if let Some(overrides) = body.get("sampling_params").and_then(Value::as_object) {
-        sampling.extend(overrides.clone());
+/// The value SGLang uses for `pointer`: the request's sampling fields
+/// overlay the engine's preferred ones.
+fn effective<'a>(
+    body: &'a Map<String, Value>,
+    preferred: Option<&'a Map<String, Value>>,
+    pointer: &str,
+) -> Option<&'a Value> {
+    if let Some(key) = pointer.strip_prefix("/sampling_params/") {
+        return body
+            .get("sampling_params")
+            .and_then(Value::as_object)
+            .and_then(|sampling| sampling.get(key))
+            .or_else(|| preferred?.get(key));
     }
-    let mut request = body.clone();
-    request.insert("sampling_params".into(), Value::Object(sampling));
-    Ok(Value::Object(request))
+    let mut keys = pointer.split('/').skip(1);
+    let first = body.get(keys.next()?)?;
+    keys.try_fold(first, |value, key| value.get(key))
 }
 
-/// How later attempts continue one request.
+/// The remaining budgets of one request, for later attempts.
 pub(super) struct Continuation {
-    original: Map<String, Value>,
     max_new_tokens: u32,
     min_new_tokens: u32,
 }
 
 impl Continuation {
     /// `Err` says why a failed attempt cannot continue on another worker.
+    /// `flags` classifies the format's `return_*` request flags.
     pub(super) fn new(
         rules: &RequestRules,
+        flags: &RuleSet,
         body: &Map<String, Value>,
         engine_info: &Value,
     ) -> Result<Self, String> {
-        let request = effective_request(body, engine_info)?;
+        let Some(info) = engine_info.as_object() else {
+            return Err("the worker does not advertise its engine settings".into());
+        };
+        if info.get("skip_tokenizer_init") != Some(&Value::Bool(true)) {
+            return Err("the engine detokenizes, and text cannot continue across workers".into());
+        }
+        let preferred = match info.get("preferred_sampling_params") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(preferred)) => Some(preferred),
+            Some(_) => return Err("preferred_sampling_params is not an object".into()),
+        };
         if let Some(pointer) = rules
             .migration
             .block_unless_default
             .iter()
-            .find(|(p, default)| request.pointer(p).is_some_and(|v| !is_default(v, default)))
+            .find(|(p, default)| {
+                effective(body, preferred, p).is_some_and(|v| !is_default(v, default))
+            })
             .map(|(p, _)| p)
         {
             return Err(format!(
                 "`{pointer}` keeps engine state a retry cannot rebuild"
             ));
         }
-        let known: Vec<&String> = rules
-            .prefill_request_flags
-            .values()
-            .flatten()
-            .flatten()
-            .chain(&rules.other_request_flags)
-            .collect();
         if let Some(flag) = body
             .keys()
-            .find(|key| key.starts_with("return_") && !known.contains(key))
+            .find(|key| key.starts_with("return_") && !flags.classifies_request_flag(key))
         {
             return Err(format!("`{flag}` is not classified for migration"));
         }
-        if engine_info.get("skip_tokenizer_init") == Some(&Value::Bool(false)) {
-            return Err("the engine detokenizes, and text cannot continue across workers".into());
-        }
-        let sampling = &request["sampling_params"];
-        let max_new_tokens = match sampling.get("max_new_tokens") {
+        let max_new_tokens = match effective(body, preferred, "/sampling_params/max_new_tokens") {
             Some(value) => value
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
                 .ok_or("max_new_tokens has no finite migration budget")?,
-            None if engine_info.is_object() => DEFAULT_MAX_NEW_TOKENS,
-            None => {
-                return Err(
-                    "max_new_tokens is omitted and the worker does not report its default".into(),
-                );
-            }
+            // The default is a launch setting that only the engine knows.
+            None => return Err("max_new_tokens is omitted and the engine owns its default".into()),
         };
-        let min_new_tokens = match sampling.get("min_new_tokens") {
+        let min_new_tokens = match effective(body, preferred, "/sampling_params/min_new_tokens") {
             None | Some(Value::Null) => 0,
             Some(value) => value
                 .as_u64()
@@ -126,46 +132,45 @@ impl Continuation {
                 .ok_or("min_new_tokens is not a non-negative integer")?,
         };
         Ok(Self {
-            original: body.clone(),
             max_new_tokens,
             min_new_tokens,
         })
     }
 
     /// The effective `max_new_tokens` and `min_new_tokens`, including the
-    /// engine's defaults, as canonical stop conditions.
+    /// engine's preferred values, as canonical stop conditions.
     pub(super) fn budgets(&self) -> (Option<u32>, Option<u32>) {
         (Some(self.max_new_tokens), Some(self.min_new_tokens))
     }
 
-    /// The body for the canonical budgets `remaining` after a failed attempt,
-    /// rebuilt from the original so repeated migrations never compound.
+    /// Rewrite `body` for the canonical budgets `remaining` after a failed
+    /// attempt. Every write is absolute, so repeated migrations never compound.
     pub(super) fn retry(
         &self,
         rules: &RequestRules,
         remaining: &StopConditions,
         prompt_delivered: bool,
-    ) -> Result<Map<String, Value>, String> {
+        body: &mut Map<String, Value>,
+    ) -> Result<(), String> {
         let max_new_tokens = remaining
             .max_tokens
             .ok_or("the request has no canonical token budget")?;
-        let mut body = self.original.clone();
-        let sampling = body.entry("sampling_params").or_insert(Value::Null);
-        if !sampling.is_object() {
-            *sampling = Value::Object(Map::new());
-        }
-        let sampling = sampling
-            .as_object_mut()
-            .expect("sampling_params is an object");
+        let mut sampling = match body.remove("sampling_params") {
+            Some(Value::Object(sampling)) => sampling,
+            _ => Map::new(),
+        };
         sampling.insert("max_new_tokens".into(), max_new_tokens.into());
         sampling.insert(
             "min_new_tokens".into(),
             remaining.min_tokens.unwrap_or(0).into(),
         );
+        body.insert("sampling_params".into(), Value::Object(sampling));
         if prompt_delivered {
-            body.extend(rules.migration.retry_without_prompt_outputs.clone());
+            for (key, value) in &rules.migration.retry_without_prompt_outputs {
+                body.insert(key.clone(), value.clone());
+            }
         }
-        Ok(body)
+        Ok(())
     }
 }
 
@@ -174,6 +179,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::merge::REQUEST_RULES;
 
     /// The canonical budgets after `delivered` tokens, as the replay rebases them.
     fn rebased(continuation: &Continuation, delivered: u32) -> StopConditions {
@@ -185,121 +191,165 @@ mod tests {
         }
     }
 
+    fn info(preferred: Value) -> Value {
+        json!({"skip_tokenizer_init": true, "preferred_sampling_params": preferred})
+    }
+
     fn continuation(body: Value, engine_info: Value) -> Result<Continuation, String> {
         let body = body.as_object().unwrap();
-        Continuation::new(&super::super::REQUEST_RULES, body, &engine_info)
+        Continuation::new(&REQUEST_RULES, &crate::rules(), body, &engine_info)
     }
 
-    #[test]
-    fn stateful_requests_cannot_migrate() {
-        for field in [
-            json!({"sampling_params": {"frequency_penalty": 0.5}}),
-            json!({"sampling_params": {"sampling_seed": 7}}),
-            json!({"sampling_params": {"stop": ["x"]}}),
-            json!({"sampling_params": {}, "session_params": {"id": "s"}}),
-            json!({"sampling_params": {}, "return_future_thing": true}),
-        ] {
-            assert!(continuation(field, json!({})).is_err());
+    /// A value `default` does not count as.
+    fn non_default(default: &Value) -> Value {
+        match default {
+            Value::Bool(value) => json!(!value),
+            Value::Number(n) => json!(n.as_f64().unwrap() + 0.5),
+            _ => json!("set"),
         }
-        let defaults = json!({"sampling_params": {"frequency_penalty": 0, "stop": []},
-            "return_logprob": true, "return_routed_experts": true});
-        assert!(continuation(defaults, json!({})).is_ok());
-        let detokenizing = json!({"skip_tokenizer_init": false});
-        assert!(continuation(json!({"sampling_params": {}}), detokenizing).is_err());
     }
 
     #[test]
-    fn omitted_budgets_continue_from_the_engine_default() {
+    fn every_blocking_field_refuses_migration() {
+        let budget = json!({"max_new_tokens": 4});
+        for (pointer, default) in REQUEST_RULES.blocking() {
+            let value = non_default(default);
+            let key = &pointer[1..];
+            let mut body = json!({"sampling_params": budget});
+            let preferred = match key.strip_prefix("sampling_params/") {
+                Some(name) => {
+                    body["sampling_params"][name] = value.clone();
+                    Some(json!({ name: value }))
+                }
+                None => {
+                    body[key] = value;
+                    None
+                }
+            };
+            assert!(continuation(body, info(Value::Null)).is_err(), "{pointer}");
+            if let Some(preferred) = preferred {
+                let body = json!({"sampling_params": budget});
+                assert!(continuation(body, info(preferred)).is_err(), "{pointer}");
+            }
+        }
+    }
+
+    #[test]
+    fn stateful_or_unknown_requests_cannot_migrate() {
+        let budget = json!({"max_new_tokens": 4});
+        let future = json!({"sampling_params": budget, "return_future_thing": true});
+        assert!(continuation(future, info(Value::Null)).is_err());
+        let defaults = json!({"sampling_params": {"max_new_tokens": 4, "frequency_penalty": 0,
+            "stop": []}, "return_logprob": true, "return_routed_experts": true});
+        assert!(continuation(defaults.clone(), info(Value::Null)).is_ok());
+        for engine_info in [
+            Value::Null,
+            json!({}),
+            json!({"skip_tokenizer_init": false}),
+            json!({"skip_tokenizer_init": true, "preferred_sampling_params": "{}"}),
+        ] {
+            assert!(continuation(defaults.clone(), engine_info).is_err());
+        }
+    }
+
+    #[test]
+    fn a_codec_classifies_its_own_request_flags() {
+        let body = json!({"sampling_params": {"max_new_tokens": 4}, "return_codec_field": true});
+        let body = body.as_object().unwrap();
+        let rules = crate::rules()
+            .extend([], Default::default())
+            .with_request_flags(["return_codec_field".to_owned()]);
+        assert!(Continuation::new(&REQUEST_RULES, &rules, body, &info(Value::Null)).is_ok());
+        assert!(
+            Continuation::new(&REQUEST_RULES, &crate::rules(), body, &info(Value::Null)).is_err()
+        );
+    }
+
+    #[test]
+    fn omitted_budgets_continue_only_from_a_preferred_value() {
         let body = json!({"sampling_params": {}});
-        assert!(continuation(body.clone(), Value::Null).is_err());
-        let budget = |info| continuation(body.clone(), info).unwrap().max_new_tokens;
-        assert_eq!(budget(json!({})), DEFAULT_MAX_NEW_TOKENS);
-        let preferred = r#"{"max_new_tokens": 9}"#;
-        assert_eq!(budget(json!({"preferred_sampling_params": preferred})), 9);
+        assert!(continuation(body.clone(), info(Value::Null)).is_err());
+        let preferred = info(json!({"max_new_tokens": 9}));
+        assert_eq!(continuation(body, preferred).unwrap().max_new_tokens, 9);
     }
 
     #[test]
     fn preferred_settings_respect_explicit_overrides_and_retry_minimums() {
-        for preferred in [
-            json!({"frequency_penalty": 0.5, "max_new_tokens": 9, "min_new_tokens": 4}),
-            json!(r#"{"frequency_penalty":0.5,"max_new_tokens":9,"min_new_tokens":4}"#),
-        ] {
-            let info = json!({"preferred_sampling_params": preferred});
-            assert!(continuation(json!({}), info.clone()).is_err());
-            let policy = continuation(
-                json!({"sampling_params": {"frequency_penalty": 0}}),
-                info.clone(),
-            )
+        let info =
+            info(json!({"frequency_penalty": 0.5, "max_new_tokens": 9, "min_new_tokens": 4}));
+        assert!(continuation(json!({}), info.clone()).is_err());
+        let policy = continuation(
+            json!({"sampling_params": {"frequency_penalty": 0}}),
+            info.clone(),
+        )
+        .unwrap();
+        let mut retry = Map::new();
+        policy
+            .retry(&REQUEST_RULES, &rebased(&policy, 6), false, &mut retry)
             .unwrap();
-            let retry = policy
-                .retry(&super::super::REQUEST_RULES, &rebased(&policy, 6), false)
-                .unwrap();
-            assert_eq!(retry["sampling_params"]["max_new_tokens"], 3);
-            // Zero must override the engine's preferred minimum on the next attempt.
-            assert_eq!(retry["sampling_params"]["min_new_tokens"], 0);
-            let overridden = continuation(
-                json!({"sampling_params": {
-                    "frequency_penalty": null, "max_new_tokens": 6, "min_new_tokens": null,
-                }}),
-                info,
-            )
-            .unwrap();
-            assert_eq!(
-                (overridden.max_new_tokens, overridden.min_new_tokens),
-                (6, 0)
-            );
-        }
+        assert_eq!(retry["sampling_params"]["max_new_tokens"], 3);
+        // Zero must override the engine's preferred minimum on the next attempt.
+        assert_eq!(retry["sampling_params"]["min_new_tokens"], 0);
+        let overridden = continuation(
+            json!({"sampling_params": {
+                "frequency_penalty": null, "max_new_tokens": 6, "min_new_tokens": null,
+            }}),
+            info,
+        )
+        .unwrap();
+        assert_eq!(
+            (overridden.max_new_tokens, overridden.min_new_tokens),
+            (6, 0)
+        );
     }
 
     #[test]
-    fn unbounded_or_unknown_budgets_do_not_invent_a_finish() {
-        for (body, info) in [
+    fn unbounded_budgets_do_not_invent_a_finish() {
+        for (body, preferred) in [
             (
                 json!({"sampling_params": {"max_new_tokens": null}}),
-                json!({}),
+                Value::Null,
             ),
-            (
-                json!({}),
-                json!({"preferred_sampling_params": {"max_new_tokens": null}}),
-            ),
-            (json!({}), json!({"preferred_sampling_params": "invalid"})),
+            (json!({}), json!({"max_new_tokens": null})),
         ] {
-            assert!(continuation(body, info).is_err());
+            assert!(continuation(body, info(preferred)).is_err());
         }
     }
 
     #[test]
-    fn retries_rebuild_the_budget_from_the_original_body() {
+    fn retries_rewrite_absolute_budgets_in_place() {
         let body = json!({"logprob_start_len": 0,
-            "sampling_params": {"max_new_tokens": 10, "min_new_tokens": 4}});
-        let continuation = continuation(body, Value::Null).unwrap();
-        let rules = &super::super::REQUEST_RULES;
-        let first = continuation
-            .retry(rules, &rebased(&continuation, 3), false)
+            "sampling_params": {"max_new_tokens": 10, "min_new_tokens": 4, "temperature": 0.5}});
+        let continuation = continuation(body.clone(), info(Value::Null)).unwrap();
+        let rules = &*REQUEST_RULES;
+        let mut body = body.as_object().unwrap().clone();
+        continuation
+            .retry(rules, &rebased(&continuation, 3), false, &mut body)
             .unwrap();
         assert_eq!(
-            first["sampling_params"],
-            json!({"max_new_tokens": 7, "min_new_tokens": 1})
+            body["sampling_params"],
+            json!({"max_new_tokens": 7, "min_new_tokens": 1, "temperature": 0.5})
         );
-        assert_eq!(first["logprob_start_len"], 0);
-        let second = continuation
-            .retry(rules, &rebased(&continuation, 6), true)
+        assert_eq!(body["logprob_start_len"], 0);
+        continuation
+            .retry(rules, &rebased(&continuation, 6), true, &mut body)
             .unwrap();
-        assert_eq!(
-            second["sampling_params"],
-            json!({"max_new_tokens": 4, "min_new_tokens": 0})
-        );
+        let second = body.clone();
+        assert_eq!(second["sampling_params"]["max_new_tokens"], 4);
+        assert_eq!(second["sampling_params"]["min_new_tokens"], 0);
         assert_eq!(second["logprob_start_len"], -1);
-        let spent = continuation
-            .retry(rules, &rebased(&continuation, 10), true)
+        // A repeated migration at the same point gives the same body.
+        continuation
+            .retry(rules, &rebased(&continuation, 6), true, &mut body)
             .unwrap();
-        assert_eq!(
-            spent["sampling_params"],
-            json!({"max_new_tokens": 0, "min_new_tokens": 0})
-        );
+        assert_eq!(body, second);
+        continuation
+            .retry(rules, &rebased(&continuation, 10), true, &mut body)
+            .unwrap();
+        assert_eq!(body["sampling_params"]["max_new_tokens"], 0);
         assert!(
             continuation
-                .retry(rules, &StopConditions::default(), true)
+                .retry(rules, &StopConditions::default(), true, &mut body)
                 .is_err()
         );
     }

@@ -47,7 +47,8 @@ fn catalog_format_owns_client_shape_and_reuses_native_exchange() {
             default_request_id: "public",
         })
         .unwrap();
-    let mut bound = (opened.bind)(&crate::testkit::worker_with(&json!({}))).unwrap();
+    let mut bound =
+        (opened.bind)(&crate::testkit::worker_with(&crate::testkit::engine_info())).unwrap();
     assert_eq!(bound.request.token_ids.as_slice(), &[1]);
     assert!(bound.exchange.migration().is_ok());
     for (ids, finish) in [

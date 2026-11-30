@@ -13,7 +13,9 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 
-use crate::DEFAULT_MAX_NEW_TOKENS;
+/// SGLang's `SamplingParams.max_new_tokens` default.
+const DEFAULT_MAX_NEW_TOKENS: u64 = 128;
+
 /// Generated when a request asks for more tokens than the ground truth holds,
 /// so an over-long budget shows up as extra output.
 pub const FILLER_TOKEN: u32 = 0;
@@ -152,7 +154,7 @@ pub fn stream(
         .and_then(|s| s.get("max_new_tokens"))
         .and_then(Value::as_u64)
         .or(preferred)
-        .unwrap_or(DEFAULT_MAX_NEW_TOKENS.into()) as usize;
+        .unwrap_or(DEFAULT_MAX_NEW_TOKENS) as usize;
     let rid = body.get("rid").cloned().unwrap_or(Value::Null);
     let return_logprob = flag(body, "return_logprob");
     let start = int(body, "logprob_start_len").unwrap_or(-1);

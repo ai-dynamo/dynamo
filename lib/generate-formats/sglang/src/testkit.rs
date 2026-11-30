@@ -26,6 +26,12 @@ pub fn worker() -> Worker<'static> {
     worker_with(&Value::Null)
 }
 
+/// The engine settings an SGLang sidecar advertises, without preferred
+/// sampling values.
+pub fn engine_info() -> Value {
+    json!({"skip_tokenizer_init": true})
+}
+
 /// A worker set advertising `engine_info`.
 pub fn worker_with(engine_info: &Value) -> Worker<'_> {
     Worker {

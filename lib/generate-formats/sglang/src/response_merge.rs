@@ -10,7 +10,7 @@
 //! a format's table and [`Assembler`] applies it to one request. Joins move or
 //! swap values, so streaming copies no field per chunk.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -76,13 +76,24 @@ struct RulesFile {
     fields: BTreeMap<String, FieldClass>,
     #[serde(default)]
     prefill_request_flags: PrefillFlags,
+    /// `return_*` request flags that ask for no prefill output.
+    #[serde(default)]
+    other_request_flags: Vec<String>,
 }
+
+const CLASSES: usize = FieldClass::Attempt as usize + 1;
 
 /// One format's join table. Fields without a class keep the last value.
 pub struct RuleSet {
     fields: Vec<Field>,
-    cumulative: Vec<usize>,
+    /// Field indices by class.
+    by_class: [Vec<usize>; CLASSES],
     prefill_flags: PrefillFlags,
+    /// Every request flag the format classifies.
+    request_flags: BTreeSet<String>,
+    /// No snapshot field is nested in another, so a snapshot can move its
+    /// values out of a chunk.
+    disjoint_snapshots: bool,
 }
 
 impl RuleSet {
@@ -104,20 +115,45 @@ impl RuleSet {
                 }
             })
             .collect();
-        let cumulative = (0..fields.len())
-            .filter(|&i| fields[i].class == FieldClass::Cumulative)
+        let mut by_class: [Vec<usize>; CLASSES] = Default::default();
+        for (index, field) in fields.iter().enumerate() {
+            by_class[field.class as usize].push(index);
+        }
+        let snapshots: Vec<&Field> = fields
+            .iter()
+            .filter(|f| matches!(f.class, FieldClass::Prompt | FieldClass::FirstAttempt))
+            .collect();
+        let nests = |outer: &Field, inner: &Field| {
+            inner.parent.len() > outer.parent.len()
+                && inner.parent[..outer.parent.len()] == outer.parent[..]
+                && inner.parent[outer.parent.len()] == outer.key
+        };
+        let disjoint_snapshots = !snapshots.iter().enumerate().any(|(i, a)| {
+            snapshots[i + 1..]
+                .iter()
+                .any(|b| nests(a, b) || nests(b, a))
+        });
+        let request_flags = prefill_flags
+            .before_first
+            .iter()
+            .chain(&prefill_flags.before_last)
+            .flatten()
+            .cloned()
             .collect();
         Self {
             fields,
-            cumulative,
+            by_class,
             prefill_flags,
+            request_flags,
+            disjoint_snapshots,
         }
     }
 
     /// Parse `{"fields": {pointer: class}, "prefill_request_flags": {...}}`.
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
         let file: RulesFile = serde_json::from_str(json)?;
-        Ok(Self::new(file.fields, file.prefill_request_flags))
+        Ok(Self::new(file.fields, file.prefill_request_flags)
+            .with_request_flags(file.other_request_flags))
     }
 
     /// Add or override field classes, retaining the native request flags.
@@ -135,7 +171,18 @@ impl RuleSet {
         let mut prefill_flags = self.prefill_flags.clone();
         prefill_flags.before_first.extend(flags.before_first);
         prefill_flags.before_last.extend(flags.before_last);
-        Self::new(combined, prefill_flags)
+        Self::new(combined, prefill_flags).with_request_flags(self.request_flags.iter().cloned())
+    }
+
+    /// Classify request flags that ask for no prefill output, so requests
+    /// that set them can still migrate. Prefill flag groups are classified.
+    pub fn with_request_flags(mut self, flags: impl IntoIterator<Item = String>) -> Self {
+        self.request_flags.extend(flags);
+        self
+    }
+
+    pub(crate) fn classifies_request_flag(&self, flag: &str) -> bool {
+        self.request_flags.contains(flag)
     }
 
     pub fn fields(&self) -> impl Iterator<Item = (&str, FieldClass)> {
@@ -166,7 +213,9 @@ impl RuleSet {
     }
 
     fn of(&self, class: FieldClass) -> impl Iterator<Item = &Field> {
-        self.fields.iter().filter(move |f| f.class == class)
+        self.by_class[class as usize]
+            .iter()
+            .map(|&index| &self.fields[index])
     }
 
     /// Join the next streamed chunk onto the response so far.
@@ -256,18 +305,29 @@ impl RuleSet {
         }
     }
 
-    /// A copy of `from`'s values for one class. Taken once per request.
-    fn capture(&self, class: FieldClass, from: &Value) -> Option<Value> {
+    /// `from`'s values for one class, moved out when no snapshot field nests
+    /// in another. Taken once per request, from a value about to be dropped
+    /// or replaced.
+    fn capture(&self, class: FieldClass, from: &mut Value) -> Option<Value> {
         let mut captured = Value::Object(Map::new());
         let mut any = false;
         for field in self.of(class) {
-            let Some(value) = lookup(from, field) else {
+            let Some(parent) = object(from, &field.parent) else {
                 continue;
             };
-            object_or_insert(&mut captured, &field.parent)
-                .expect("captured parents are objects")
-                .insert(field.key.clone(), value.clone());
-            any = true;
+            let value = if self.disjoint_snapshots {
+                parent.remove(&field.key)
+            } else {
+                parent.get(&field.key).cloned()
+            };
+            let Some(value) = value else {
+                continue;
+            };
+            // `captured` holds only objects on these paths, so this is `Some`.
+            if let Some(target) = object_or_insert(&mut captured, &field.parent) {
+                target.insert(field.key.clone(), value);
+                any = true;
+            }
         }
         any.then_some(captured)
     }
@@ -290,7 +350,8 @@ impl RuleSet {
     }
 
     fn cumulative_values(&self, chunk: &Value, seen: &mut [Option<u64>]) {
-        for (slot, &index) in seen.iter_mut().zip(&self.cumulative) {
+        let cumulative = &self.by_class[FieldClass::Cumulative as usize];
+        for (slot, &index) in seen.iter_mut().zip(cumulative) {
             if let Some(n) = lookup(chunk, &self.fields[index]).and_then(Value::as_u64) {
                 *slot = Some(n);
             }
@@ -305,7 +366,8 @@ impl RuleSet {
                 *value = Value::from(n.saturating_add(offset));
             }
         };
-        for (&offset, &index) in offsets.iter().zip(&self.cumulative) {
+        let cumulative = &self.by_class[FieldClass::Cumulative as usize];
+        for (&offset, &index) in offsets.iter().zip(cumulative) {
             add(&self.fields[index], chunk, offset);
         }
         for field in self.of(FieldClass::OutputOffset) {
@@ -418,13 +480,16 @@ fn is_padded_base64(text: &str) -> bool {
 pub struct Assembler<C = Native> {
     codec: Arc<C>,
     rules: Arc<RuleSet>,
-    /// Keep what a retry needs from the first attempt.
-    capture: bool,
+    /// The request can migrate, so keep what a retry needs.
+    migratable: bool,
+    /// The first attempt's snapshots are taken.
+    captured: bool,
     prefill: Option<Value>,
     /// Prompt values from the first attempt, without P/D.
     prompt: Option<Value>,
     first: Option<Value>,
-    /// Earlier attempts' cumulative counts, and the current attempt's.
+    /// Earlier attempts' cumulative counts, and the current attempt's; empty
+    /// when the request cannot migrate.
     offsets: Vec<u64>,
     seen: Vec<Option<u64>>,
     /// Generated tokens delivered before the current attempt.
@@ -434,19 +499,24 @@ pub struct Assembler<C = Native> {
 }
 
 impl Assembler {
-    /// `capture` keeps the first attempt's prompt-side values for migration.
-    pub fn new(rules: Arc<RuleSet>, capture: bool) -> Self {
-        Self::with_codec(rules, capture, Arc::new(Native))
+    /// `migratable` keeps what a retry needs from the first attempt.
+    pub fn new(rules: Arc<RuleSet>, migratable: bool) -> Self {
+        Self::with_codec(rules, migratable, Arc::new(Native))
     }
 }
 
 impl<C: ClientCodec> Assembler<C> {
-    pub fn with_codec(rules: Arc<RuleSet>, capture: bool, codec: Arc<C>) -> Self {
-        let n = rules.cumulative.len();
+    pub fn with_codec(rules: Arc<RuleSet>, migratable: bool, codec: Arc<C>) -> Self {
+        let n = if migratable {
+            rules.by_class[FieldClass::Cumulative as usize].len()
+        } else {
+            0
+        };
         Self {
             codec,
             rules,
-            capture,
+            migratable,
+            captured: false,
             prefill: None,
             prompt: None,
             first: None,
@@ -468,20 +538,22 @@ impl<C: ClientCodec> Assembler<C> {
 
     /// Whether the client has prompt-side values a retry need not recompute.
     pub fn prompt_delivered(&self) -> bool {
-        self.prompt.is_some()
-            || self
-                .prefill
+        let has = |value: &Option<Value>| {
+            value
                 .as_ref()
-                .is_some_and(|p| self.rules.has(FieldClass::Prompt, p))
-    }
-
-    pub fn attempt(&self) -> u32 {
-        self.attempt
+                .is_some_and(|v| self.rules.has(FieldClass::Prompt, v))
+        };
+        self.prompt.is_some() || has(&self.prefill) || has(&self.joined)
     }
 
     /// End the current attempt after `delivered` generated tokens in total;
     /// later chunks continue it.
     pub fn migrate(&mut self, delivered: u64) {
+        // Unary: the response so far holds the first attempt's values.
+        if let Some(mut joined) = self.joined.take() {
+            self.capture_attempt(&mut joined);
+            self.joined = Some(joined);
+        }
         for (offset, seen) in self.offsets.iter_mut().zip(&mut self.seen) {
             *offset = offset.saturating_add(seen.take().unwrap_or(0));
         }
@@ -489,13 +561,13 @@ impl<C: ClientCodec> Assembler<C> {
         self.attempt += 1;
     }
 
-    fn capture_attempt(&mut self, chunk: &Value) {
-        // Until a token is delivered, a retry's prompt is the client's.
-        if self.capture && self.delivered == 0 {
-            if self.first.is_none() {
-                self.first = self.rules.capture(FieldClass::FirstAttempt, chunk);
-            }
-            if self.prompt.is_none() && self.prefill.is_none() {
+    /// Take the first attempt's snapshots, once. Until a token is delivered,
+    /// a retry's prompt is the client's, so its values serve as well.
+    fn capture_attempt(&mut self, chunk: &mut Value) {
+        if self.migratable && !self.captured && self.delivered == 0 {
+            self.captured = true;
+            self.first = self.rules.capture(FieldClass::FirstAttempt, chunk);
+            if self.prefill.is_none() {
                 self.prompt = self.rules.capture(FieldClass::Prompt, chunk);
             }
         }
@@ -525,17 +597,17 @@ impl<C: ClientCodec> Assembler<C> {
     /// attempts; the joined values are swapped back out afterwards.
     pub fn render<T>(&mut self, mut chunk: Value, render: impl FnOnce(&Value) -> T) -> T {
         self.rules.cumulative_values(&chunk, &mut self.seen);
-        self.capture_attempt(&chunk);
         self.apply(&mut chunk, false);
         let rendered = render(&chunk);
         self.apply(&mut chunk, true);
+        // The chunk is dropped next, so the snapshot can take its values.
+        self.capture_attempt(&mut chunk);
         rendered
     }
 
     /// Unary: join `chunk` onto the response so far.
     pub fn push(&mut self, chunk: Value) {
         self.rules.cumulative_values(&chunk, &mut self.seen);
-        self.capture_attempt(&chunk);
         match &mut self.joined {
             Some(joined) => self.rules.join_step(joined, chunk),
             None => self.joined = Some(chunk),
@@ -553,7 +625,8 @@ impl<C: ClientCodec> Assembler<C> {
 #[cfg(test)]
 mod tests {
     //! Joining, P/D, and migration are checked end to end by the
-    //! `testkit` laws; these pin the byte-level overlay.
+    //! `testkit` laws; these pin the byte-level overlay and edge cases of
+    //! migration snapshots and counters.
     use proptest::prelude::*;
     use serde_json::json;
 

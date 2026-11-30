@@ -23,42 +23,54 @@ use super::sim::Truth;
 use super::{ClientShape, NativeShape, RequestSpec};
 
 /// Request fields whose engine state a retry cannot rebuild, as
-/// `(in sampling_params, name, value)`.
-pub fn blocking_fields() -> Vec<(bool, &'static str, Value)> {
-    vec![
-        (true, "frequency_penalty", json!(0.5)),
-        (true, "repetition_penalty", json!(1.2)),
-        (true, "sampling_seed", json!(7)),
-        (true, "json_schema", json!("{}")),
-        (false, "session_params", json!({"id": "s"})),
-        (false, "return_hidden_states", json!(true)),
-        (false, "return_flat_raw_output_top_logprobs", json!(true)),
-        (false, "return_not_yet_classified", json!(true)),
-    ]
+/// `(in sampling_params, name, value)`: every field of the native rules'
+/// block list, and an unclassified flag.
+pub fn blocking_fields() -> Vec<(bool, String, Value)> {
+    let non_default = |name: &str, default: &Value| match (name, default) {
+        (_, Value::Bool(value)) => json!(!value),
+        (_, Value::Number(n)) => json!(n.as_f64().unwrap_or(0.0) + 0.5),
+        ("sampling_seed" | "max_thinking_tokens", _) => json!(7),
+        ("stop" | "stop_regex", _) => json!(["x"]),
+        ("custom_params" | "session_params", _) => json!({"id": "s"}),
+        _ => json!("{}"),
+    };
+    let mut fields: Vec<_> = crate::merge::REQUEST_RULES
+        .blocking()
+        .map(|(pointer, default)| {
+            let (sampling, name) = match pointer.strip_prefix("/sampling_params/") {
+                Some(name) => (true, name),
+                None => (false, &pointer[1..]),
+            };
+            (sampling, name.to_owned(), non_default(name, default))
+        })
+        .collect();
+    fields.push((false, "return_not_yet_classified".into(), json!(true)));
+    fields
 }
 
 fn budget(n: usize, stop: bool) -> BoxedStrategy<(Option<u32>, Value)> {
     let n = n as u32;
-    let preferred = move |max: u32| json!({"preferred_sampling_params": {"max_new_tokens": max}});
+    let preferred = move |max: u32| {
+        let mut info = super::engine_info();
+        info["preferred_sampling_params"] = json!({"max_new_tokens": max});
+        info
+    };
     if stop {
         prop_oneof![
-            (0u32..4).prop_map(move |extra| (Some(n + extra), Value::Null)),
-            Just((None, json!({}))),
+            (0u32..4).prop_map(move |extra| (Some(n + extra), super::engine_info())),
             (0u32..4).prop_map(move |extra| (None, preferred(n + extra))),
-            // Migration is blocked: the engine default is unknown.
-            Just((None, Value::Null)),
+            // Migration is blocked: only the engine knows its default.
+            Just((None, super::engine_info())),
+            // Migration is blocked: the worker advertises no engine settings.
+            (0u32..4).prop_map(move |extra| (Some(n + extra), Value::Null)),
         ]
         .boxed()
     } else {
         // A length finish means the budget is exactly the output.
         prop_oneof![
             Just((Some(n), Value::Null)),
-            Just((Some(n), json!({}))),
+            Just((Some(n), super::engine_info())),
             Just((None, preferred(n))),
-            Just((
-                None,
-                json!({"preferred_sampling_params": format!(r#"{{"max_new_tokens": {n}}}"#)})
-            )),
         ]
         .boxed()
     }
@@ -350,7 +362,21 @@ impl Harness {
                         "a migratable request failed: {}",
                         reason
                     );
-                    prop_assert!(base_chunks.starts_with(chunks));
+                    // A lost terminal leaves the last delivered chunk unfinished.
+                    let unfinished = |chunks: &[Value]| -> Vec<Value> {
+                        let mut chunks = chunks.to_vec();
+                        if scenario.lose_terminal
+                            && let Some(meta) = chunks
+                                .last_mut()
+                                .and_then(|c| c.get_mut("meta_info"))
+                                .and_then(Value::as_object_mut)
+                        {
+                            meta.remove("finish_reason");
+                        }
+                        chunks
+                    };
+                    let prefix = base_chunks.get(..chunks.len()).unwrap_or(&base_chunks);
+                    prop_assert_eq!(unfinished(prefix), unfinished(chunks));
                 }
                 Outcome::Delivered { chunks, unary } if scenario.lose_terminal => {
                     // The final attempt is a synthetic finish.
@@ -408,9 +434,10 @@ impl Harness {
                 let mut scenario = scenario;
                 if sampling && engine_default {
                     if !scenario.engine_info.is_object() {
-                        scenario.engine_info = json!({});
+                        scenario.engine_info = super::engine_info();
                     }
-                    scenario.engine_info["preferred_sampling_params"] = json!({name: value});
+                    scenario.engine_info["preferred_sampling_params"] =
+                        json!({ name.clone(): value });
                 } else {
                     let target = if sampling {
                         &mut scenario.request.extra_sampling
