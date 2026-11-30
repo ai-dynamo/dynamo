@@ -885,11 +885,21 @@ def _make_decode_handler(
         "monitor-only",
     ],
 )
+@pytest.mark.parametrize("mode", ["AGGREGATED", "DECODE"])
 async def test_engine_data_uses_effective_engine_prompt(
-    input_ids, engine_ids, fields, first_chunk_only, monkeypatch
+    input_ids,
+    engine_ids,
+    fields,
+    first_chunk_only,
+    mode,
+    prefill_probe_handler,
+    monkeypatch,
 ):
     monkeypatch.setenv("DYN_MONITOR_SCORES_OWNER", "replica-a")
-    handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
+    handler = _make_decode_handler(disaggregation_mode=mode)
+    handler.use_vllm_tokenizer = False
+    context = MagicMock()
+    context.id.return_value = "req-engine-prompt"
     request = {
         "id": "chatcmpl-public",
         "token_ids": input_ids,
@@ -898,6 +908,26 @@ async def test_engine_data_uses_effective_engine_prompt(
         "output_options": {"logprobs": 1},
     }
     request["extra_args"] = {"nvext": {"extra_fields": fields}}
+    kv_params = {"remote_block_ids": [4]}
+    if mode == "DECODE":
+        protocol = MagicMock(spec=mod.KvConnectorProtocol)
+        protocol.prefill_request_kv_transfer_params.return_value = {
+            "do_remote_decode": True
+        }
+        protocol.decode_request_kv_transfer_params.return_value = kv_params
+        with patch.object(mod, "make_kv_connector_protocol", return_value=protocol):
+            (handoff,) = [
+                chunk
+                async for chunk in prefill_probe_handler.generate(request, context)
+            ]
+        (
+            _,
+            sampling,
+            prefill_rid,
+        ) = prefill_probe_handler.engine_client.generate.call_args.args
+        assert prefill_rid == context.id()
+        assert sampling.max_tokens == 1
+        request["prefill_result"] = handoff
     handler._multimodal_request_processor.prepare_input = AsyncMock(
         return_value=PreparedMultimodalInput(
             request=request, multi_modal_data=None, mm_processor_kwargs=None
@@ -910,7 +940,9 @@ async def test_engine_data_uses_effective_engine_prompt(
     handler._abort_monitor = MagicMock(return_value=nullcontext())
 
     async def fake_generate(prompt, sampling_params, request_id, **kwargs):
-        assert request_id == "req-engine-prompt"
+        assert request_id == context.id()
+        if mode == "DECODE":
+            assert sampling_params.extra_args["kv_transfer_params"] == kv_params
         for i, token in enumerate([11, 12]):
             yield RequestOutput(
                 request_id="req-engine-prompt",
@@ -935,15 +967,11 @@ async def test_engine_data_uses_effective_engine_prompt(
         generate=fake_generate,
         tokenizer=None,
         vllm_config=SimpleNamespace(
-            activation_monitor_config=SimpleNamespace(sidecar="ipc:///scorer")
+            activation_monitor_config=SimpleNamespace(sidecar="ipc:///scorer"),
+            cache_config=SimpleNamespace(enable_prefix_caching=True),
         ),
     )
-    chunks = [
-        chunk
-        async for chunk in handler._generate_token_mode(
-            request, MagicMock(), "req-engine-prompt"
-        )
-    ]
+    chunks = [chunk async for chunk in handler.generate(request, context)]
     assert [chunk["token_ids"] for chunk in chunks] == [[11], [12]]
     if "monitor_scores" in fields:
         assert chunks[0]["engine_data"].pop("monitor_scores") == {
@@ -963,15 +991,14 @@ async def test_engine_data_uses_effective_engine_prompt(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("mode", "n", "sidecar", "error"),
+    ("n", "sidecar", "error"),
     [
-        ("AGGREGATED", 2, "ipc:///scorer", "n=1"),
-        ("AGGREGATED", 1, None, "sidecar"),
-        ("DECODE", 1, "ipc:///scorer", "aggregated"),
+        (2, "ipc:///scorer", "n=1"),
+        (1, None, "sidecar"),
     ],
 )
-async def test_monitor_scores_reject_unavailable_handle(mode, n, sidecar, error):
-    handler = _make_decode_handler(disaggregation_mode=mode)
+async def test_monitor_scores_reject_unavailable_handle(n, sidecar, error):
+    handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
     handler.engine_client = MagicMock()
     handler.engine_client.vllm_config.activation_monitor_config.sidecar = sidecar
     request = {

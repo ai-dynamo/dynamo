@@ -69,9 +69,10 @@ curl -G "$FRONTEND/v1/monitor_scores" -d owner=a -d rid=7e... -d scope=output -d
 Use `scope=input` for prompt scores, `stream=true` for SSE, and the scorer's cursor as `since` to resume.
 Set `DYN_MONITOR_SCORES_OWNER=a` on the worker and the same owner map (e.g.
 `DYN_MONITOR_SCORES_ENDPOINTS='{"a":"http://scorer-a:8001"}'`) on every frontend. Each name must
-resolve to one logical score store. All SGLang prefill and decode workers that can be paired must
-export to the same store. vLLM currently supports aggregated serving. Authorize score reads at
-your gateway and protect access logs. A missing handle or an expired record means scores are unavailable.
+resolve to one logical score store. An aggregated worker exports to its configured store. For
+disaggregated serving, each eligible prefill/decode pair must export to the same store using an
+engine with disaggregated scoring support. Authorize score reads at your gateway and protect
+access logs. A missing handle or an expired record means scores are unavailable.
 
 ### Header Overrides
 
