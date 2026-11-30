@@ -20,6 +20,8 @@ from _deps import HAS_GMS, HAS_TORCH
 if not HAS_GMS or not HAS_TORCH:
     pytest.skip("GMS and Torch are required", allow_module_level=True)
 
+pytest.importorskip("vllm.model_executor")
+
 import torch
 from gpu_memory_service.client.torch import allocator, module
 from gpu_memory_service.common.locks import GrantedLockType
@@ -29,8 +31,9 @@ from gpu_memory_service.integrations.vllm import model_loader
 pytestmark = [
     pytest.mark.pre_merge,
     pytest.mark.unit,
+    pytest.mark.vllm,
+    pytest.mark.core,
     pytest.mark.gpu_0,
-    pytest.mark.none,
 ]
 
 _ARENA_BYTES = 1 << 16
