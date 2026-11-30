@@ -29,6 +29,12 @@ Integrations with external RL frameworks are under development/testing and subje
 
 [Slime](https://github.com/THUDM/slime) is a reinforcement learning framework that uses Megatron-LM for training and SGLang for inference through KubeRay. The Dynamo integration with Slime lets Dynamo handle the inference and rollouts, which is served through a DynamoGraphDeployment.
 
+### System Overview
+
+KubeRay runs Slime and its Megatron-LM trainer in a Ray cluster. The Dynamo operator independently manages the frontend and SGLang inference Pods through a DynamoGraphDeployment. Rollout requests go through the frontend; engine control calls go directly to each SGLang engine, and weight updates pass through the shared volume.
+
+![System overview of Slime training on KubeRay and Dynamo-managed SGLang inference, showing rollout requests, direct engine control, shared-volume weight updates, and separate training and inference GPUs](../../../../assets/img/slime-dynamo-kuberay-system-design.svg)
+
 ### From the RL Loop to Slime + Dynamo
 
 <SlimeRLLoop />
