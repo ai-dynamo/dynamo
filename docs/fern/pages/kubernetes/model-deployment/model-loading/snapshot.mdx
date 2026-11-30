@@ -89,7 +89,7 @@ no separate Snapshot version is needed.
 ```bash
 helm upgrade --install dynamo-platform \
   "https://helm.ngc.nvidia.com/nvidia/ai-dynamo/charts/dynamo-platform-${RELEASE_VERSION}.tgz" \
-  --namespace "$PLATFORM_NAMESPACE" --create-namespace --reuse-values \
+  --namespace "$PLATFORM_NAMESPACE" --create-namespace --reset-then-reuse-values \
   --set global.snapshot.install=true \
   --set dynamo-operator.checkpoint.enabled=true \
   --set-string snapshot.storage.pvc.storageClass="$RWX_STORAGE_CLASS" \
@@ -104,7 +104,14 @@ kubectl get crd snapshotjobs.nvidia.com podsnapshots.nvidia.com
 ```
 
 For an existing platform release, use its name, namespace, and version.
-`--reuse-values` preserves its settings. The Snapshot chart creates an RWX
+`--reset-then-reuse-values`, which needs Helm v3.14 or later, preserves the
+settings you set and takes the chart defaults from the new version. Plain
+`--reuse-values` would carry over the previous chart's defaults, including
+Snapshot timeout keys that newer Snapshot charts refuse. If you set
+`snapshot.config.checkpoint.checkpointTimeoutSeconds` or
+`snapshot.config.restore.restoreTimeoutSeconds` yourself, rename them to
+`snapshot.config.checkpoint.timeoutSeconds` and
+`snapshot.config.restore.timeoutSeconds`. The Snapshot chart creates an RWX
 artifact PVC; use `snapshot.storage.pvc` values to customize its size or reuse an
 existing claim. See [Snapshot storage configuration](https://github.com/ai-dynamo/snapshot/blob/main/docs/operate/configure-storage.md).
 
