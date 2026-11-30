@@ -114,8 +114,8 @@ impl WorkerSelectionPolicyProviderError {
     }
 }
 
-/// A startup-only registry of worker-selection, request-classifier, and hint-policy plugins linked
-/// into an image.
+/// A startup-only registry of worker-selection and request-classifier plugins linked into an
+/// image.
 #[derive(Clone, Default)]
 pub struct RouterPluginRegistry {
     providers: HashMap<String, WorkerSelectionPolicyProvider>,
@@ -185,7 +185,7 @@ impl RouterPluginRegistry {
         self.request_classifiers.register(name, provider)
     }
 
-    /// Register a hint-policy type, a peer of worker-selection and request-classifier plugins,
+    /// Register a hint-policy type
     /// with its hosts: the worker-selection plugins it runs under by default.
     ///
     /// Any role may list the hint in its `worker_selection` entry's `hints`. A role whose entry
@@ -197,13 +197,22 @@ impl RouterPluginRegistry {
     /// Default hints are passive: the router starts no resources for what they read, and a non-KV
     /// routing mode skips them instead of failing, so they act only where the role's own
     /// configuration already provides their inputs.
-    pub fn register_hint_policy(
+    pub(crate) fn register_hint_policy(
         &mut self,
         name: impl Into<String>,
         provider: HintPolicyProvider,
         hosts: impl IntoIterator<Item = HintHost>,
     ) -> Result<(), HintPolicyRegistryError> {
         self.hint_policies.register(name, provider, hosts)
+    }
+
+    /// Register the hint policies Dynamo ships. `dynamo-router-policies` calls this from its
+    /// `register`, next to the `kvcr` worker-selection type they run under by default.
+    #[doc(hidden)]
+    pub fn register_builtin_hint_policies(
+        &mut self,
+    ) -> Result<(), super::RouterPluginRegistryError> {
+        Ok(super::hint_policy::register_builtin(self)?)
     }
 
     fn resolve_selections(
