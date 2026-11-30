@@ -369,10 +369,15 @@ impl RoutingInstances {
         if self.routable_ids == previous.routable_ids {
             self.routable_id_set = Arc::clone(&previous.routable_id_set);
         }
-        if self.held_ids.is_empty() {
-            self.dispatchable_id_set = Arc::clone(&self.routable_id_set);
-        } else if self.dispatchable_ids == previous.dispatchable_ids {
+        if self.dispatchable_ids == previous.dispatchable_ids {
             self.dispatchable_id_set = Arc::clone(&previous.dispatchable_id_set);
+            // Releasing the last hold changes the routable IDs into the dispatchable ones,
+            // which did not change: both views keep the set readers already hold.
+            if self.held_ids.is_empty() {
+                self.routable_id_set = Arc::clone(&self.dispatchable_id_set);
+            }
+        } else if self.held_ids.is_empty() {
+            self.dispatchable_id_set = Arc::clone(&self.routable_id_set);
         }
         self
     }
@@ -2555,6 +2560,12 @@ mod tests {
             .sharing_unchanged_sets(&unheld);
         assert_eq!(*held.available_ids().unwrap(), HashSet::from([1]));
         assert_eq!(*held.dispatchable_id_set().unwrap(), HashSet::from([1, 2]));
+        // Neither the hold nor the release changes the dispatchable IDs, so their set is
+        // one allocation throughout.
+        assert!(Arc::ptr_eq(
+            &held.dispatchable_id_set().unwrap(),
+            &unheld.dispatchable_id_set().unwrap()
+        ));
 
         // The sets are shared again after the release, and stay put across a no-op rebuild.
         let released = held
@@ -2563,6 +2574,10 @@ mod tests {
         assert!(Arc::ptr_eq(
             &released.available_ids().unwrap(),
             &released.dispatchable_id_set().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &released.dispatchable_id_set().unwrap(),
+            &held.dispatchable_id_set().unwrap()
         ));
         let rebuilt = released
             .reconcile_discovered(vec![1, 2], vec![])

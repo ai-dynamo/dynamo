@@ -364,10 +364,16 @@ pub struct ScheduleRequest {
     /// target as advisory context and may select another eligible worker.
     pub affinity_target: Option<WorkerAffinityTarget>,
     pub pinned_worker: Option<WorkerWithDpRank>,
-    /// The worker the caller named for this request. It grants nothing in the scheduler,
-    /// which steers by `pinned_worker` and `allowed_worker_ids`; a host's
-    /// [`WorkerAvailabilityProvider`] reads it to tell a caller's choice from a pin the host
-    /// derived itself (a route preview, a session binding).
+    /// The worker the caller named for this request.
+    ///
+    /// Set it only where the request's own caller chose the worker: a host that routes for
+    /// that caller, or a wire request that carries the caller's pin. Pass `None` everywhere
+    /// else, including for a worker the host pins itself (a route preview, a session
+    /// binding) and for any request built without a caller.
+    ///
+    /// The scheduler does not steer by it; `pinned_worker` and `allowed_worker_ids` do
+    /// that. A host's [`WorkerAvailabilityProvider`] reads it to admit a worker that only
+    /// a caller who names it may reach.
     pub named_worker: Option<WorkerId>,
     pub allowed_worker_ids: Option<HashSet<WorkerId>>,
     pub routing_constraints: RoutingConstraints,
@@ -405,7 +411,8 @@ pub struct SchedulingRequest {
     /// [`ScheduleRequest::affinity_target`].
     pub affinity_target: Option<WorkerAffinityTarget>,
     pub pinned_worker: Option<WorkerWithDpRank>,
-    /// See [`ScheduleRequest::named_worker`].
+    /// The worker the caller named, or `None`. See [`ScheduleRequest::named_worker`] for
+    /// who sets it.
     pub named_worker: Option<WorkerId>,
     pub allowed_worker_ids: Option<HashSet<WorkerId>>,
     pub routing_constraints: RoutingConstraints,
