@@ -4,6 +4,7 @@
 //! Shared Dynamo-to-AISimulate engine configuration boundary.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aisim_core::engine::{
     EngineConfig, EngineFactory, FittedIterationTiming, TimingModel, TimingModelConfig, WorkerType,
@@ -109,12 +110,17 @@ fn offline_replay_components(args: &MockerConfig) -> Result<EngineComponents> {
         components.args.dp_size,
     );
     if !missing.is_empty() {
-        tracing::info!(
-            role = role_name(role),
-            missing_stores = %missing.join(", "),
-            "the fitted AIS model lacks workload stores this role needs, so offline replay \
-             keeps callback pricing: a mixed pass is priced as a prefill plus a decode pass"
-        );
+        // A retune sweep sets up a replay per candidate and window; say it once
+        // at info, then at debug.
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        let missing = missing.join(", ");
+        let message = "the fitted AIS model lacks workload stores this role needs, \
+                       so offline replay keeps callback pricing";
+        if LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::debug!(role = role_name(role), missing_stores = %missing, "{message}");
+        } else {
+            tracing::info!(role = role_name(role), missing_stores = %missing, "{message}");
+        }
     } else {
         // The cause goes into the message itself: Python shows only the
         // outermost error of a chain.
@@ -140,23 +146,30 @@ fn offline_replay_components(args: &MockerConfig) -> Result<EngineComponents> {
     Ok(components)
 }
 
-/// The stores of [`iteration_stores`] that `model` has not made ready, by
-/// their AISimulate wire names, in readiness-report order.
+/// The stores of [`iteration_stores`] that `model` has not made ready, in
+/// readiness-report order, as AISimulate names them: the store and why it is
+/// not ready, e.g. `contains_locally_mixed (insufficient_data)`.
 fn missing_iteration_stores(
     model: &ForwardPassPerfModel,
     role: ForwardPassWorkerType,
     backend: &BackendKind,
     attention_dp: u32,
 ) -> Vec<String> {
+    fn wire_name(value: impl serde::Serialize + std::fmt::Debug) -> String {
+        match serde_json::to_value(&value) {
+            Ok(Value::String(name)) => name,
+            _ => format!("{value:?}"),
+        }
+    }
     let required = iteration_stores(role, backend, attention_dp);
     model
         .readiness_report()
         .stores
         .into_iter()
         .filter(|store| !store.ready && required.contains(&store.workload_kind))
-        .map(|store| match serde_json::to_value(store.workload_kind) {
-            Ok(Value::String(name)) => name,
-            _ => format!("{:?}", store.workload_kind),
+        .map(|store| match store.not_ready_reason {
+            Some(reason) => format!("{} ({})", wire_name(store.workload_kind), wire_name(reason)),
+            None => wire_name(store.workload_kind),
         })
         .collect()
 }
@@ -748,7 +761,7 @@ mod tests {
         assert!(missing_iteration_stores(&complete, aggregated, &BackendKind::Vllm, 1).is_empty());
         assert_eq!(
             missing_iteration_stores(&profiled, aggregated, &BackendKind::Vllm, 1),
-            ["contains_locally_mixed"]
+            ["contains_locally_mixed (untrained_forest_store)"]
         );
         // SGLang never computes prefill and decode in one pass.
         assert!(
@@ -757,7 +770,7 @@ mod tests {
         // Attention DP above one also needs cross-rank passes.
         assert_eq!(
             missing_iteration_stores(&complete, aggregated, &BackendKind::Vllm, 2),
-            ["cross_rank_aggregated"]
+            ["cross_rank_aggregated (untrained_forest_store)"]
         );
     }
 }
