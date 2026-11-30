@@ -58,6 +58,7 @@ use dynamo_admission::{PolicyQueue, QueueMetadata, QueueSnapshot};
 use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_indexer::ResidentBlockCountsHandle;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
+use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::PrefillLoadHint;
 pub use dynamo_slot_tracker::SchedulerBookingDescriptor;
 use dynamo_slot_tracker::host::BusyThresholdsHostExt;

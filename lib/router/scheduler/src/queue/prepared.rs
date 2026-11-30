@@ -22,9 +22,9 @@ use super::*;
 /// | Check | The caller read | The actor requires | Otherwise it |
 /// |---|---|---|---|
 /// | `TurnPrepared::drop_judged_load` | reject limits | no await since | builds load |
-/// | `TurnPrepared::take_for` | exclusive target | same turn, overlap, target | builds both |
+/// | `TurnPrepared::take_for` | | same turn, no refreshed overlap | builds rows and load |
 /// | `adopt_prepared_load` | limits, overlap, writes, table version | see there | builds load |
-/// | `adopt_prepared_rows` | generation, availability, overload | those and the configuration unchanged; no full rank that needs fresh rows | builds rows |
+/// | `adopt_prepared_rows` | generation, availability, overload, exclusive target | those and the configuration unchanged; no full rank that needs fresh rows | builds rows |
 /// | `select_with_policy` | the policy's inputs | same inputs, no filters | builds rows |
 ///
 /// "Builds load" is the actor projecting every rank itself. When preparation starts to read
@@ -35,6 +35,9 @@ pub(super) struct PreparedAdmission {
     workers_generation: u64,
     available_worker_ids: Option<Arc<WorkerIdSet>>,
     overloaded_worker_ids: Option<Arc<HashSet<WorkerId>>>,
+    /// The request's affinity target then. Under an exclusive selector the rows hold its
+    /// ranks alone, and the dispatch gate can replace it.
+    affinity_target: Option<WorkerAffinityTarget>,
     load: Option<PreparedLoad>,
 }
 
@@ -123,15 +126,14 @@ impl TurnPrepared {
         }
     }
 
-    /// The rows for a request leaving the queue, unless it arrived in an earlier turn or
-    /// `input_replaced`: a refresh replaced the overlap they were built from, or the dispatch
-    /// gate the exclusive affinity target.
+    /// The rows for a request leaving the queue, unless it arrived in an earlier turn or a
+    /// refresh replaced the overlap they were built from.
     pub(super) fn take_for(
         &mut self,
         enqueue_turn: u64,
-        input_replaced: bool,
+        refreshed: bool,
     ) -> Option<Box<PreparedAdmission>> {
-        if enqueue_turn == self.turn && !input_replaced {
+        if enqueue_turn == self.turn && !refreshed {
             self.prepared.take()
         } else {
             None
@@ -181,6 +183,7 @@ impl<
             workers_generation,
             available_worker_ids,
             overloaded_worker_ids,
+            affinity_target: request.affinity_target,
             load: Some(load),
         }))
     }
@@ -335,7 +338,8 @@ impl<
             && full_ranks_keep_rows
             && prepared.workers_generation == self.workers_generation.load(AtomicOrdering::Relaxed)
             && prepared.available_worker_ids.as_ref() == available_worker_ids
-            && prepared.overloaded_worker_ids.as_ref() == overloaded_worker_ids)
+            && prepared.overloaded_worker_ids.as_ref() == overloaded_worker_ids
+            && (!self.eligibility.exclusive || prepared.affinity_target == request.affinity_target))
             .then_some(prepared.candidates)
     }
 
