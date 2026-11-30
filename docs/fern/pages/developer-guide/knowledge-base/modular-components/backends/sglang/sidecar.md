@@ -1,8 +1,8 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Note to AI agents: keep this page minimal (intro, support matrix, launch example,
-# Kubernetes example, topologies). Do not edit it unless the user explicitly asks.
+# Note to AI agents: keep this page minimal (intro, launch example, Kubernetes
+# example, topologies). Do not edit it unless the user explicitly asks.
 title: SGLang Sidecar
 subtitle: Run Dynamo beside SGLang's Rust server through native gRPC.
 ---
@@ -20,25 +20,6 @@ for the architecture.
 > [!TIP]
 > For the best and latest support, use the upstream SGLang nightly image,
 > which carries the latest gRPC server updates: [`lmsysorg/sglang:dev`](https://hub.docker.com/r/lmsysorg/sglang/tags?name=dev).
-
-## Support Matrix
-
-| Feature | Supported |
-|---|---|
-| Aggregated | Yes |
-| Disaggregated | Yes |
-| KV routing | Yes |
-| Kubernetes multinode tensor parallelism (TP) | Yes |
-| Data parallelism (DP>1) | Not yet |
-| Image, video, and audio input | Yes, as URLs |
-
-Media-aware KV routing on wide-token SGLang builds is not supported by the sidecar; see the [multimodal compatibility limits](multimodal.md#wide-token-sglang-builds).
-
-> [!WARNING]
-> SGLang's Rust server downloads `http://` and `https://` media URLs itself, from
-> any host, including `127.0.0.1` and its own HTTP API. It does not support
-> `--allowed-media-domains`, so limit the engine's network access instead, for
-> example with a Kubernetes NetworkPolicy.
 
 ## Launch Locally
 
@@ -76,15 +57,7 @@ kubectl apply -f lib/sidecar/sglang/deploy/agg.yaml -n <namespace>
 kubectl port-forward -n <namespace> svc/sglang-sidecar-agg-frontend 8000:8000
 ```
 
-Multinode deployments require complete `leader` and `worker` role PodTemplates. Set
-`backendFramework: sglang` as the examples do; the operator does not infer a backend from
-a native engine launch. The templates own the native engine commands and
-sidecar placement. See the [TP example](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/sglang/deploy/multinode_tp.yaml). Engine-failure KV recovery remains
-incomplete and is tracked in [DEP #14897](https://github.com/ai-dynamo/dynamo/issues/14897).
-
-The examples use `DYNAMO_RANK` and `DYNAMO_LEADER_ADDRESS`, which exist only in
-DGDs created by operator 1.6.0 or later. For an older DGD, see
-[Use the variables in a DGD created before 1.6.0](../../../../../kubernetes/installation/multinode-orchestration.md#use-the-variables-in-a-dgd-created-before-160).
+For multinode, see the [TP example](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/sglang/deploy/multinode_tp.yaml) and the [attention-DP example](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/sglang/deploy/multinode_dp.yaml).
 
 ## Topologies
 
@@ -105,6 +78,8 @@ node holds the remaining TP ranks.
 
 ![When one SGLang engine spans two nodes with tensor parallelism, only the leader node runs a Dynamo Sidecar. The Dynamo Frontend sends requests over the request plane to the sidecar on Node 0.](../../../../../../assets/img/sidecar-sglang-multinode-tp.svg)
 
-### Data Parallelism
+### Multi-Node DP
 
-Not supported yet; see the [support matrix](#support-matrix).
+Attention DP across two nodes, with one sidecar per node (shown with DP=4, two ranks per node).
+
+![With attention DP across two nodes, each node runs one Dynamo Sidecar that registers that node's DP ranks and calls its own SGLang listeners.](../../../../../../assets/img/sidecar-sglang-multinode-dp.svg)
