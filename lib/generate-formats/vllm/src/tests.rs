@@ -13,6 +13,7 @@ fn routing_metadata(
         kv_cache_block_size,
         tower_connector_lora_enabled,
         lora_name,
+        supports_content_parts: true,
     }
 }
 
@@ -25,6 +26,47 @@ fn project(raw: &Value, worker: &Worker<'_>) -> PreprocessedRequest {
         worker,
     )
     .unwrap()
+}
+
+#[test]
+fn causal_scoring_request_survives_the_native_format_boundary() {
+    let native = dynamo_llm::protocols::systemone::causal_scoring_request(
+        &[1, 2, 3],
+        &[20, 10],
+        "request-cache-scope",
+    )
+    .unwrap();
+    let body = serde_json::to_vec(&native).unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    let opened = VllmFormat
+        .open(ClientRequest {
+            body: &body,
+            headers: &headers,
+            default_request_id: "scoring-request",
+        })
+        .unwrap();
+    opened.validation.unwrap();
+    let bound = (opened.bind)(&routing_metadata(16, false, None)).unwrap();
+    let request = bound.request;
+    assert_eq!(request.token_ids.as_slice(), &[1, 2, 3]);
+    assert_eq!(request.stop_conditions.max_tokens, Some(1));
+    let routing = request.routing.unwrap();
+    assert_eq!(routing.expected_output_tokens, Some(1));
+    assert_eq!(
+        routing.cache_namespace.as_deref(),
+        Some("request-cache-scope")
+    );
+    let envelope = &request.extra_args.unwrap()["vllm_tito"];
+    assert_eq!(
+        envelope["sampling_params"]["logprob_token_ids"],
+        json!([20, 10])
+    );
+    assert_eq!(envelope["sampling_params"]["max_tokens"], 1);
+    assert_eq!(envelope["cache_salt"], "request-cache-scope");
 }
 
 #[test]
@@ -623,4 +665,54 @@ fn generate_projects_training_text_controls() {
         Some(&serde_json::json!(-1))
     );
     assert_eq!(preprocessed.output_options.skip_special_tokens, Some(false));
+}
+
+#[test]
+fn content_parts_become_the_workers_multimodal_input() {
+    let screenshot = "data:image/png;base64,AAAA";
+    let raw = json!({
+        "token_ids": [1, 2, 3],
+        "sampling_params": {},
+        "content_parts": [
+            {"type": "image_url", "url": screenshot},
+            {"type": "image_url", "uuid": "seen-before"},
+            {"type": "image_url", "url": "https://example.com/a.png"},
+        ],
+        "return_token_ids": true,
+    });
+    let preprocessed = project(&raw, &routing_metadata(16, false, None));
+
+    let envelope = &preprocessed.extra_args.as_ref().unwrap()["vllm_tito"];
+    assert!(
+        envelope.get("content_parts").is_none(),
+        "media must reach the worker as multimodal input, not in the opaque envelope"
+    );
+    assert_eq!(envelope["return_token_ids"], json!(true));
+    assert_eq!(
+        serde_json::to_value(preprocessed.multi_modal_data.as_ref().unwrap()).unwrap(),
+        json!({"image_url": [
+            {"Url": screenshot},
+            {"UuidOnly": "seen-before"},
+            {"Url": "https://example.com/a.png"},
+        ]})
+    );
+    assert_eq!(
+        preprocessed.multi_modal_uuids,
+        Some(std::collections::HashMap::from([(
+            "image_url".to_string(),
+            vec![
+                data_url_identity(screenshot),
+                Some("seen-before".to_string()),
+                None,
+            ],
+        )]))
+    );
+
+    // Older workers would drop the media and answer without it.
+    let old_worker = Worker {
+        supports_content_parts: false,
+        ..routing_metadata(16, false, None)
+    };
+    let request = serde_json::from_value(raw).unwrap();
+    assert!(preprocessed_from_generate(request, "test-model", None, "id", &old_worker).is_err());
 }
