@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use dynamo_llm::http::service::service_v2::HttpService;
-use dynamo_llm::model_card::ModelDeploymentCard;
 use dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use dynamo_llm::protocols::{Annotated, codec::create_message_stream};
 use dynamo_metrics::request::Metrics;
+use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_runtime::CancellationToken;
 use dynamo_runtime::error::DynamoError;
 use futures::StreamExt;

@@ -16,6 +16,7 @@ dynamo-metrics = { workspace = true }
 tracing = { workspace = true }
 dynamo-protocols = { workspace = true }
 dynamo-llm = { workspace = true }
+dynamo-model-card = { workspace = true }
 dynamo-runtime = { workspace = true }
 dynamo-error = { workspace = true, features = ["http"] }
 axum = { workspace = true }
