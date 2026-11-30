@@ -72,7 +72,7 @@ macro_rules! generate {
                 let mut generator = request.response_generator(rid.clone());
                 generator.update_isl(1);
                 let handle = (*self.scorer.lock().unwrap() != Scorer::MissingHandle)
-                    .then(|| json!({"monitor_scores":{"owner":"decode","rid":rid}}));
+                    .then(|| json!({"monitor_scores_handle":{"owner":"decode","rid":rid}}));
                 let first = serde_json::from_value(json!({
                     "token_ids": [7,7], "tokens": ["ha","ha"], "text":"haha", "index":0,
                     "engine_data":handle
@@ -199,8 +199,13 @@ async fn aligns_inline_scores_on_chat_and_text_http_routes() -> Result<()> {
             (false, vec!["activation_scores"], Scorer::Ready),
             (true, vec!["activation_scores"], Scorer::Ready),
             (
+                false,
+                vec!["activation_scores", "monitor_scores_handle"],
+                Scorer::Ready,
+            ),
+            (
                 true,
-                vec!["activation_scores", "monitor_scores"],
+                vec!["activation_scores", "monitor_scores_handle"],
                 Scorer::Ready,
             ),
             (true, vec![], Scorer::Ready),
@@ -248,7 +253,7 @@ async fn aligns_inline_scores_on_chat_and_text_http_routes() -> Result<()> {
             for frame in &frames {
                 assert!(frame.get("error").is_none(), "{frame}");
                 let nv = &frame["nvext"];
-                received_handle |= nv["monitor_scores"]["owner"] == "decode";
+                received_handle |= nv["monitor_scores_handle"]["owner"] == "decode";
                 let choice = &frame["choices"][0];
                 let text = choice["text"].as_str().or_else(|| {
                     let message = &choice[if stream { "delta" } else { "message" }];
@@ -276,7 +281,7 @@ async fn aligns_inline_scores_on_chat_and_text_http_routes() -> Result<()> {
                     "{}"
                 }
             );
-            assert_eq!(received_handle, fields.contains(&"monitor_scores"));
+            assert_eq!(received_handle, fields.contains(&"monitor_scores_handle"));
             assert_eq!(position, if fields.is_empty() { 0 } else { 3 });
             assert_eq!(
                 fixture.queried.load(SeqCst),

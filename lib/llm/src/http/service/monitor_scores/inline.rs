@@ -61,7 +61,7 @@ impl ScoreConfig {
                 .extra_fields
                 .iter()
                 .flatten()
-                .any(|f| f == "monitor_scores"),
+                .any(|f| f == "monitor_scores_handle"),
             reader: None,
             position: 0,
         })
@@ -82,12 +82,12 @@ impl InlineScores {
             return;
         };
         if self.reader.is_none()
-            && let (Some(scorers), Some(handle)) = (&self.scorers, ext.get("monitor_scores"))
+            && let (Some(scorers), Some(handle)) = (&self.scorers, ext.get("monitor_scores_handle"))
         {
             self.reader = scorers.reader(handle);
         }
         if !self.return_handle {
-            ext.remove("monitor_scores");
+            ext.remove("monitor_scores_handle");
         }
         let Some(ids) = ext.get("completion_token_ids").and_then(Value::as_array) else {
             return;

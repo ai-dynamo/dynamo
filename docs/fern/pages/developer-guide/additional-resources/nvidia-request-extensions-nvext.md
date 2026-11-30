@@ -76,7 +76,7 @@ access logs. A missing handle or an expired record means scores are unavailable.
 
 To include output scores on the completion itself, request `"nvext":{"extra_fields":["activation_scores"]}`.
 For example, `"nvext":{"completion_token_ids":[42,42,19],"activation_scores":[{"cyber":[0.2]},null,{"cyber":[0.7]}]}`
-has one row per generated token, including repeated IDs. Request both fields to look up probe output names.
+has one row per generated token, including repeated IDs. Request both `activation_scores` and `monitor_scores_handle` to retrieve probe output names from the lookup route.
 Streaming waits per generated token chunk. A non-streaming response waits once after generation. Set `DYN_MONITOR_SCORES_WAIT_MS` on the frontend
 (default 50, maximum 5000). Unavailable scores are `null` and generation continues.
 
