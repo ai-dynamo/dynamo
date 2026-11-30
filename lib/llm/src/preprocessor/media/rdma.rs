@@ -16,8 +16,8 @@ use std::any::Any;
 use std::io::Write;
 use std::sync::{Arc, LazyLock};
 
-use super::decoders::DecodedMediaMetadata;
 use super::decoders::image::ImageLayout;
+use super::decoders::{DecodedMediaMetadata, ImageMetadata};
 #[cfg(feature = "media-ffmpeg")]
 use crate::protocols::common::decoded_media::DecodedVideoMetadata;
 use crate::protocols::common::decoded_media::{
@@ -99,8 +99,9 @@ impl RdmaMediaDataDescriptor {
 
     /// Canonical identity for one frontend-decoded video:
     /// `(modality, shape, dtype, decoded metadata, sampled RGB bytes)`.
-    /// Metadata is serialized from the typed object sent to the worker, so new
-    /// model-visible fields automatically participate in the identity.
+    /// Metadata is serialized from the typed loader metadata, so a new model-visible
+    /// field joins the identity. The conversion to the wire form destructures the same
+    /// struct, so that field cannot be left off the wire unnoticed.
     #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
     pub(crate) fn video_content_hash(&self) -> Result<u64> {
         self.video_metadata()?;
@@ -150,24 +151,33 @@ impl TryFrom<RdmaMediaDataDescriptor> for DecodedMediaDescriptor {
             content_hash,
             source_storage,
         } = descriptor;
-        let metadata = match tensor_info.metadata {
-            Some(DecodedMediaMetadata::Image(image)) => {
-                Some(WireMediaMetadata::Image(DecodedImageMetadata {
-                    format: image.format.as_ref().map(wire_variant_name).transpose()?,
-                    color_type: wire_variant_name(&image.color_type)?,
-                    layout: match image.layout {
-                        ImageLayout::HWC => DecodedImageLayout::HWC,
-                    },
-                }))
-            }
+        let MediaTensorInfo {
+            shape,
+            dtype,
+            metadata,
+        } = tensor_info;
+        let metadata = match metadata {
+            Some(DecodedMediaMetadata::Image(ImageMetadata {
+                format,
+                color_type,
+                layout,
+            })) => Some(WireMediaMetadata::Image(DecodedImageMetadata {
+                format: format.as_ref().map(wire_variant_name).transpose()?,
+                color_type: wire_variant_name(&color_type)?,
+                layout: match layout {
+                    ImageLayout::HWC => DecodedImageLayout::HWC,
+                },
+            })),
             #[cfg(feature = "media-ffmpeg")]
-            Some(DecodedMediaMetadata::Video(video)) => {
-                Some(WireMediaMetadata::Video(DecodedVideoMetadata {
-                    source_fps: video.source_fps,
-                    source_duration: video.source_duration,
-                    sampled_timestamps: video.sampled_timestamps,
-                }))
-            }
+            Some(DecodedMediaMetadata::Video(super::decoders::VideoMetadata {
+                source_fps,
+                source_duration,
+                sampled_timestamps,
+            })) => Some(WireMediaMetadata::Video(DecodedVideoMetadata {
+                source_fps,
+                source_duration,
+                sampled_timestamps,
+            })),
             None => None,
         };
         Ok(Self {
@@ -186,8 +196,8 @@ impl TryFrom<RdmaMediaDataDescriptor> for DecodedMediaDescriptor {
                 device_id: nixl_descriptor.device_id,
             },
             tensor_info: DecodedMediaTensorInfo {
-                shape: tensor_info.shape,
-                dtype: match tensor_info.dtype {
+                shape,
+                dtype: match dtype {
                     DataType::UINT8 => DecodedMediaDataType::UINT8,
                 },
                 metadata,
@@ -481,8 +491,8 @@ mod tests {
         );
     }
 
-    /// `MultimodalData::Decoded` used to carry `RdmaMediaDataDescriptor` itself. The wire
-    /// struct that replaced it must write the same bytes and read what the old form wrote.
+    /// The wire struct must serialize to the same bytes as the loader's descriptor and read
+    /// what it wrote.
     #[test]
     fn wire_descriptor_serializes_like_the_loader_descriptor() {
         use super::super::decoders::image::ImageLayout;

@@ -308,7 +308,7 @@ impl TryFrom<inference::ModelInferRequest> for NvCreateTensorRequest {
 
 /// Fills a tensor from KServe request contents. An extension trait because the tensor
 /// type belongs to the protocols while these conversions are the gRPC service's.
-trait KserveTensorContents {
+trait KserveTensorExt {
     #[allow(clippy::result_large_err)]
     fn set_data_from_tensor_contents(
         &mut self,
@@ -329,7 +329,7 @@ trait KserveTensorContents {
     fn raw_input_to_typed_tensor(&self, raw_input: &[u8]) -> Result<tensor::FlattenTensor, Status>;
 }
 
-impl KserveTensorContents for tensor::Tensor {
+impl KserveTensorExt for tensor::Tensor {
     #[allow(clippy::result_large_err)]
     fn set_data_from_tensor_contents(
         &mut self,

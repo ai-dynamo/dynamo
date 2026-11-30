@@ -32,7 +32,7 @@ use dynamo_runtime::config::{
 use serde_json::Value;
 
 /// Process-wide strict-schema policy, initialized before the HTTP service accepts requests.
-pub(crate) static DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION: LazyLock<bool> =
+pub static DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION: LazyLock<bool> =
     LazyLock::new(|| env_is_truthy(DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION));
 
 use super::{

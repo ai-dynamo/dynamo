@@ -806,6 +806,15 @@ mod tests {
             descriptor.source_storage.is_some(),
             "Source storage should be present"
         );
+        // The wire form must keep the registration alive until the worker has read the region.
+        let wire = crate::protocols::common::decoded_media::DecodedMediaDescriptor::try_from(
+            descriptor.clone(),
+        )
+        .unwrap();
+        assert!(
+            wire.source_storage.is_some(),
+            "The wire descriptor should hold the source storage"
+        );
         assert!(
             descriptor.source_storage.unwrap().is_registered(),
             "Source storage should be registered with NIXL"

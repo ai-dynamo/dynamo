@@ -58,7 +58,6 @@ pub struct DecodedImageMetadata {
     pub layout: DecodedImageLayout,
 }
 
-#[cfg(feature = "media-ffmpeg")]
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DecodedVideoMetadata {
     pub source_fps: f64,
@@ -69,7 +68,6 @@ pub struct DecodedVideoMetadata {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum DecodedMediaMetadata {
     Image(DecodedImageMetadata),
-    #[cfg(feature = "media-ffmpeg")]
     Video(DecodedVideoMetadata),
 }
 
@@ -109,5 +107,34 @@ impl DecodedMediaDescriptor {
     /// Canonical cache/routing key serialized on the descriptor.
     pub fn content_hash_key(&self) -> Option<&str> {
         self.content_hash.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The video variant is always part of the wire type, so a frontend built without
+    /// `media-ffmpeg` still reads and forwards what a video-decoding peer wrote.
+    #[test]
+    fn video_metadata_round_trips_without_the_decoder_feature() {
+        let json = serde_json::json!({
+            "nixl_metadata": "b64:eJwrSS0uAQAEXQHB",
+            "nixl_descriptor": {"addr": 1, "size": 24, "mem_type": "Dram", "device_id": 0},
+            "shape": [2, 1, 2, 3],
+            "dtype": "UINT8",
+            "metadata": {"Video": {
+                "source_fps": 24.0,
+                "source_duration": 10.0,
+                "sampled_timestamps": [0.0, 5.0],
+            }},
+            "content_hash": "fedcba9876543210",
+        });
+        let descriptor: DecodedMediaDescriptor = serde_json::from_value(json.clone()).unwrap();
+        assert!(matches!(
+            descriptor.tensor_info.metadata,
+            Some(DecodedMediaMetadata::Video(_))
+        ));
+        assert_eq!(serde_json::to_value(&descriptor).unwrap(), json);
     }
 }
