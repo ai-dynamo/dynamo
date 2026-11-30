@@ -5,7 +5,9 @@
 
 use std::num::NonZeroUsize;
 
-use dynamo_sglang::{DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES, SglangEngineOptions};
+use dynamo_sglang::{
+    BootstrapHostFallback, DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES, SglangEngineOptions,
+};
 use dynamo_sidecar_common::SidecarArgs;
 
 /// Parsed sidecar arguments.
@@ -44,6 +46,8 @@ impl Args {
             endpoint: self.sidecar.grpc_endpoint,
             transport: self.sidecar.grpc.config(),
             bootstrap_host: self.bootstrap_host,
+            // The sidecar runs beside SGLang, so its own address is SGLang's.
+            bootstrap_host_fallback: BootstrapHostFallback::LocalAddress,
             native_http_max_event_bytes: self.native_http_max_event_bytes,
             structural_tag: common.dyn_structural_tag.take(),
             worker: common.worker_config(),

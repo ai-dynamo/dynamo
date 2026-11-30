@@ -66,6 +66,19 @@ struct DiscoveredKvEventSource {
 pub const DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES: NonZeroUsize =
     NonZeroUsize::new(512 * 1024 * 1024).unwrap();
 
+/// The bootstrap host of a prefill engine when neither
+/// [`SglangEngineOptions::bootstrap_host`] nor SGLang names a routable one.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BootstrapHostFallback {
+    /// This process's routable address, then the endpoint's host when it is
+    /// routable. For a process that runs beside SGLang, as the sidecar does.
+    #[default]
+    LocalAddress,
+    /// The host `endpoint` dials. For a process on another host, whose own
+    /// address is not SGLang's.
+    EndpointHost,
+}
+
 /// What [`SglangEngine::connect`] needs beyond what SGLang reports about itself.
 #[derive(Clone, Debug)]
 pub struct SglangEngineOptions {
@@ -74,9 +87,9 @@ pub struct SglangEngineOptions {
     pub transport: GrpcTransportConfig,
     /// Reachable host that decode engines use to connect to a prefill engine's
     /// disaggregation bootstrap port. By default it is derived from SGLang's
-    /// concrete `host`, then `dist_init_addr`, then a routable local address.
-    /// Required when SGLang reports only loopback or wildcard addresses.
+    /// concrete `host`, then `dist_init_addr`, then `bootstrap_host_fallback`.
     pub bootstrap_host: Option<String>,
+    pub bootstrap_host_fallback: BootstrapHostFallback,
     /// Maximum size, in bytes, of one event line in SGLang's native
     /// `/generate` stream. Each in-flight request may buffer up to this much.
     pub native_http_max_event_bytes: NonZeroUsize,
@@ -97,6 +110,7 @@ impl SglangEngineOptions {
             endpoint,
             transport: GrpcTransportConfig::default(),
             bootstrap_host: None,
+            bootstrap_host_fallback: BootstrapHostFallback::default(),
             native_http_max_event_bytes: DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES,
             structural_tag: None,
             worker: WorkerConfig::default(),
@@ -138,13 +152,19 @@ impl SglangEngine {
             endpoint,
             transport,
             bootstrap_host,
+            bootstrap_host_fallback,
             native_http_max_event_bytes,
             structural_tag,
             worker,
         } = options;
         let disaggregation_mode = discovery.disaggregation_mode;
         let bootstrap_host = if disaggregation_mode.is_prefill() {
-            resolve_bootstrap_host(bootstrap_host.as_deref(), endpoint.as_str(), &discovery)?
+            resolve_bootstrap_host(
+                bootstrap_host.as_deref(),
+                bootstrap_host_fallback,
+                &endpoint,
+                &discovery,
+            )?
         } else {
             None
         };
@@ -639,11 +659,43 @@ pub(crate) fn discovery_bootstrap_port(discovery: &EngineInfo) -> Result<Option<
 
 fn resolve_bootstrap_host(
     explicit: Option<&str>,
-    endpoint: &str,
+    fallback: BootstrapHostFallback,
+    endpoint: &GrpcEndpoint,
     discovery: &EngineInfo,
 ) -> Result<Option<String>, DynamoError> {
-    let local_host = dynamo_runtime::utils::local_ip_for_advertise();
-    resolve_bootstrap_host_with_local(explicit, endpoint, discovery, &local_host)
+    match fallback {
+        BootstrapHostFallback::LocalAddress => {
+            let local_host = dynamo_runtime::utils::local_ip_for_advertise();
+            resolve_bootstrap_host_with_local(explicit, endpoint.as_str(), discovery, &local_host)
+        }
+        BootstrapHostFallback::EndpointHost => Ok(Some(
+            explicit_or_reported_bootstrap_host(explicit, discovery)
+                .unwrap_or_else(|| endpoint.authority_host().to_string()),
+        )),
+    }
+}
+
+/// The caller's bootstrap host, then a routable one SGLang reports: its
+/// `host`, then its `dist_init_addr`.
+fn explicit_or_reported_bootstrap_host(
+    explicit: Option<&str>,
+    discovery: &EngineInfo,
+) -> Option<String> {
+    if let Some(host) = explicit.filter(|host| !host.trim().is_empty()) {
+        return Some(host.trim().to_string());
+    }
+    let from_server = discovery
+        .host
+        .as_deref()
+        .filter(|host| is_routable_host(host));
+    if let Some(host) = from_server {
+        return Some(host.trim().to_string());
+    }
+    discovery
+        .dist_init_addr
+        .as_deref()
+        .and_then(host_from_address)
+        .filter(|host| is_routable_host(host))
 }
 
 fn resolve_bootstrap_host_with_local(
@@ -652,22 +704,7 @@ fn resolve_bootstrap_host_with_local(
     discovery: &EngineInfo,
     local_host: &str,
 ) -> Result<Option<String>, DynamoError> {
-    if let Some(host) = explicit.filter(|host| !host.trim().is_empty()) {
-        return Ok(Some(host.trim().to_string()));
-    }
-    let from_server = discovery
-        .host
-        .as_deref()
-        .filter(|host| is_routable_host(host));
-    if let Some(host) = from_server {
-        return Ok(Some(host.trim().to_string()));
-    }
-    let from_dist = discovery
-        .dist_init_addr
-        .as_deref()
-        .and_then(host_from_address)
-        .filter(|host| is_routable_host(host));
-    if let Some(host) = from_dist {
+    if let Some(host) = explicit_or_reported_bootstrap_host(explicit, discovery) {
         return Ok(Some(host));
     }
     if is_routable_host(local_host) {
@@ -888,10 +925,10 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        DisaggregationMode, DiscoveredKvEventSource, EngineConfig, EngineInfo, SglangEngine,
-        SglangEngineOptions, WORKER_GROUP_KEY, combined_token_limit, discovery_bootstrap_port,
-        lacks_draft_reserve, omitted_max_tokens_default, resolve_bootstrap_host_with_local,
-        sglang_eagle_enabled,
+        BootstrapHostFallback, DisaggregationMode, DiscoveredKvEventSource, EngineConfig,
+        EngineInfo, SglangEngine, SglangEngineOptions, WORKER_GROUP_KEY, combined_token_limit,
+        discovery_bootstrap_port, lacks_draft_reserve, omitted_max_tokens_default,
+        resolve_bootstrap_host, resolve_bootstrap_host_with_local, sglang_eagle_enabled,
     };
     use crate::discovery;
     use crate::node::node_of;
@@ -1636,6 +1673,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(host.as_deref(), Some("10.0.0.2"));
+    }
+
+    #[test]
+    fn endpoint_host_fallback_never_advertises_this_process() {
+        let dialed = GrpcEndpoint::parse("[fd00::7]:30001", "--grpc-endpoint").unwrap();
+        let host = |explicit: Option<&str>, info: EngineInfo| {
+            resolve_bootstrap_host(
+                explicit,
+                BootstrapHostFallback::EndpointHost,
+                &dialed,
+                &info,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        // The caller's host, then a routable one SGLang reports, as for the
+        // local-address fallback.
+        assert_eq!(
+            host(Some("prefill.example"), hosts("10.0.0.1", None)),
+            "prefill.example"
+        );
+        assert_eq!(host(None, hosts("10.0.0.1", None)), "10.0.0.1");
+        assert_eq!(host(None, hosts("", Some("10.0.0.2:20000"))), "10.0.0.2");
+        // Otherwise the dialed host, in the bracketed form an address needs.
+        assert_eq!(host(None, hosts("0.0.0.0", None)), "[fd00::7]");
     }
 
     #[test]
