@@ -231,10 +231,7 @@ mod test_metricsregistry_prefixes {
 #[cfg(feature = "integration")]
 mod test_metricsregistry_prometheus_fmt_outputs {
     use crate::distributed::distributed_test_utils::create_test_drt_async;
-    use crate::metrics::prometheus_names::name_prefix;
     use crate::metrics::*;
-    use prometheus::Counter;
-    use std::sync::Arc;
 
     #[tokio::test]
     async fn test_prometheusfactory_using_metrics_registry_trait() {
