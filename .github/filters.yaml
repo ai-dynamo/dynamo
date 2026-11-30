@@ -128,6 +128,7 @@ ignore:
   # The path-triggered protocol tooling workflow owns these CPU tooling tests.
   - 'scripts/protocol_compatibility/**'
   - 'dev/*'
+  - 'dev/cloud-agent/**'
   - '.github/scripts/**'
   - '.github/ISSUE_TEMPLATE/**'
   - '.github/pull_request_template.md'
