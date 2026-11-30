@@ -16,7 +16,7 @@ inputs:
   chart_version:
     description: 'github.com/ai-dynamo/snapshot chart version to install (pinned, never latest)'
     required: false
-    default: 0.2.0
+    default: 0.3.0
   storage_size:
     description: 'Snapshot-managed checkpoint PVC size'
     required: false
@@ -28,6 +28,9 @@ inputs:
     description: 'Checkpoint PVC name used by snapshot metadata'
     required: false
     default: snapshot-pvc
+  nri_host_namespace:
+    description: 'Host namespace the vCluster syncs its Pods into; limits the restore proxy to this installation'
+    required: true
 
 runs:
   using: "composite"
@@ -51,6 +54,7 @@ runs:
         STORAGE_SIZE: ${{ inputs.storage_size }}
         STORAGE_CLASS: ${{ inputs.storage_class }}
         STORAGE_PVC_NAME: ${{ inputs.storage_pvc_name }}
+        NRI_HOST_NAMESPACE: ${{ inputs.nri_host_namespace }}
         AGENT_CPU_REQUEST: 500m
         PAGEBROKER_CPU_REQUEST: '1'
       run: |
@@ -65,12 +69,18 @@ runs:
           echo "::error::storage_class input is required"
           exit 1
         fi
+        if [[ -z "${NRI_HOST_NAMESPACE}" ]]; then
+          echo "::error::nri_host_namespace input is required"
+          exit 1
+        fi
 
         # Install the externally published github.com/ai-dynamo/snapshot chart
         # at a pinned version, using its own default (pinned-to-chart-appVersion)
         # images. Snapshot watches the entire virtual cluster; the vCluster API
         # boundary, rather than a removed namespace-restriction mode, isolates
-        # this test installation from other checkpoint test environments.
+        # this test installation from other checkpoint test environments. The
+        # node agent's restore proxy hooks the host container runtime, below
+        # that boundary, so nriHostNamespace keeps it to this vCluster's Pods.
         if ! kubectl get storageclass "${STORAGE_CLASS}" >/dev/null; then
           echo "::error::RWX StorageClass ${STORAGE_CLASS} is not visible inside the vCluster"
           kubectl get storageclass -o wide
@@ -92,6 +102,7 @@ runs:
           --set-string storage.pvc.storageClass="${STORAGE_CLASS}" \
           --set pageBroker.resources.requests.cpu="${PAGEBROKER_CPU_REQUEST}" \
           --set daemonset.resources.requests.cpu="${AGENT_CPU_REQUEST}" \
+          --set-string daemonset.nriHostNamespace="${NRI_HOST_NAMESPACE}" \
           --debug
 
         kubectl wait --for=condition=Established \

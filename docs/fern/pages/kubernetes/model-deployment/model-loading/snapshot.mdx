@@ -274,6 +274,12 @@ In standby mode the function writes the destination Pod's restore context and
 replaces the process with `sleep infinity`, so nothing initializes before the
 checkpointed worker resumes. Otherwise it returns and the worker starts normally.
 
+On nodes where Snapshot runs its restore proxy (containerd 2.2 or newer with NRI
+enabled), the proxy replaces the container's command, so your module never
+starts in the restore Pod. The restored worker reads the destination Pod's
+environment from the proxy instead. Standby mode is what keeps restores working
+on nodes without the proxy, so keep the call.
+
 ### Configure the component
 
 Enable checkpointing and set the custom `command`; nothing else changes compared
