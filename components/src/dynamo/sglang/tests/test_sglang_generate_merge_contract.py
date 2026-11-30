@@ -37,9 +37,7 @@ RULES_PATH = (
     / "lib/backends/sglang/src/generate_format/merge_rules.json"
 )
 CATEGORIES = ("append", "take_prefill", "overlay_base64_prefix", "take_last")
-FIX = (
-    f"Classify it in {RULES_PATH.name} (see lib/backends/sglang/src/generate_format/merge.rs)."
-)
+FIX = f"Classify it in {RULES_PATH.name} (see lib/backends/sglang/src/generate_format/merge.rs)."
 
 
 @pytest.fixture(scope="module")
