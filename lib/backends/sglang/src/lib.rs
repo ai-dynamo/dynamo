@@ -9,8 +9,7 @@
 //! server (`SGLANG_RUST_SERVER=1`). Model identity, disaggregation role,
 //! parallelism, KV block sizing, and context length are discovered from the
 //! engine's gRPC metadata RPCs. [`SglangEngine::connect`] builds it from typed
-//! [`SglangEngineOptions`]; the SGLang sidecar hosts it in a Dynamo worker, and
-//! a frontend in direct mode hosts it in-process.
+//! [`SglangEngineOptions`]; the SGLang sidecar hosts it in a Dynamo worker.
 //!
 //! SGLang's Rust server runs one listener per data-parallel group leader. One
 //! engine serves every listener of its node and owns their DP ranks. A request
@@ -20,8 +19,7 @@
 //! [`generate_format`] is SGLang's native `/generate` format, Dynamo's default
 //! client-facing `/generate` format.
 //!
-//! The crate never depends on the SGLang engine. It uses `sglang-api-types`,
-//! `dynamo-backend-common`, `dynamo-llm`, `dynamo-runtime`, `tonic`, and tokio.
+//! The crate never depends on the SGLang engine.
 
 pub mod client;
 mod discovery;
