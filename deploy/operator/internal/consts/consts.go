@@ -147,6 +147,11 @@ const (
 	// RestoreCandidateTargetContainersAnnotation carries Dynamo's rendered
 	// restore destinations from workload reconciliation to Pod admission.
 	RestoreCandidateTargetContainersAnnotation = "nvidia.com/dynamo-restore-target-containers"
+	// RestoreStandbyEnv tells Dynamo worker entrypoints in a restore Pod to
+	// record the restore context and sleep until the node agent restores the
+	// checkpointed worker. Nodes running Snapshot's restore proxy never start
+	// the entrypoint, but nodes without NRI v0.10 still need it.
+	RestoreStandbyEnv = "SNAPSHOT_RESTORE_STANDBY"
 
 	KubeLabelValueFalse = "false"
 	KubeLabelValueTrue  = "true"
