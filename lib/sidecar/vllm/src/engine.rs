@@ -49,8 +49,9 @@ pub struct VllmSidecarEngine {
     lost: CancellationToken,
     lost_reason: Arc<std::sync::OnceLock<String>>,
     /// vLLM's reasoning parser decides when Dynamo's tool grammars apply, so
-    /// they exclude the reasoning phase; set by `from_discovered`.
-    engine_gates_reasoning: bool,
+    /// they exclude the reasoning phase; set by `from_discovered`. `None` when
+    /// the server predates vllm-proto 0.6 and its reasoning parser is unknown.
+    engine_gates_reasoning: Option<bool>,
 }
 
 fn cancelled(state: &ResponseState) -> LLMEngineOutput {
@@ -80,7 +81,7 @@ impl VllmSidecarEngine {
             cancel: CancellationToken::new(),
             lost: CancellationToken::new(),
             lost_reason: Arc::default(),
-            engine_gates_reasoning: false,
+            engine_gates_reasoning: None,
         }
     }
 
@@ -244,8 +245,9 @@ impl VllmSidecarEngine {
             .then(|| model.rl_worker_metadata(vllm_http_url, vllm_rl_world_size))
             .transpose()?;
         let mut engine = Self::new(endpoint, model.clone(), mode, transport);
-        engine.engine_gates_reasoning =
-            model.reports_proto_0_6() && model.reasoning_parser().is_some();
+        engine.engine_gates_reasoning = model
+            .reports_proto_0_6()
+            .then(|| model.reasoning_parser().is_some());
         // TODO: Remove this version check and default to `true` once the sidecar drops vLLM < 0.33.
         let structural_tag = args
             .sidecar
@@ -812,12 +814,14 @@ impl LLMEngine for VllmSidecarEngine {
         let observed = DiscoveredModel::from_proto(model, server)?;
         self.model.ensure_startup_compatible(&observed)?;
         let mut engine_config = observed.engine_config(!self.mode.is_encode())?;
-        if self.engine_gates_reasoning {
-            // vLLM applies the tool grammar after reasoning ends, so the
+        if let Some(gates) = self.engine_gates_reasoning {
+            // `true`: vLLM applies the tool grammar after reasoning ends, so the
             // frontend must not include a second reasoning phase in it.
+            // `false`: no reasoning parser, so the grammar applies from the first
+            // token. Older servers publish nothing, leaving grammar timing unknown.
             engine_config.runtime_data.insert(
                 dynamo_llm::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY.to_string(),
-                Value::Bool(true),
+                Value::Bool(gates),
             );
         }
         let routing_image_token_id =
@@ -1663,15 +1667,15 @@ mod tests {
             (
                 &["--dyn-tool-call-parser", "qwen3_coder"][..],
                 server_info(),
-                Ok(true),
+                Ok(Some(true)),
             ),
             (
                 &["--dyn-reasoning-parser", "qwen3"][..],
                 server_info(),
-                Ok(true),
+                Ok(Some(true)),
             ),
-            (&[][..], server_info(), Ok(true)),
-            (&[][..], old_server, Ok(false)),
+            (&[][..], server_info(), Ok(Some(true))),
+            (&[][..], old_server, Ok(None)),
         ] {
             let args = Args::try_parse_from(
                 ["sidecar", "--grpc-endpoint", "127.0.0.1:12345"]
@@ -1743,7 +1747,7 @@ mod tests {
         .unwrap();
         let model = DiscoveredModel::from_proto(info, server).unwrap();
         let (engine, config) = VllmSidecarEngine::from_discovered(args, model, None).unwrap();
-        assert!(!engine.engine_gates_reasoning);
+        assert_eq!(engine.engine_gates_reasoning, None);
         assert_eq!(config.reasoning_parser.as_deref(), Some("qwen3"));
     }
 

@@ -1162,7 +1162,8 @@ async fn proto_0_5_controls_require_a_server_reporting_proto_0_6() {
 }
 
 // Regression: the frontend must leave reasoning out of tool grammars only when
-// vLLM's reasoning parser gates them, which needs a vllm-proto 0.6 server.
+// vLLM's reasoning parser gates them, which needs a vllm-proto 0.6 server. A 0.6
+// server without a parser publishes `false`; older servers publish nothing.
 #[tokio::test]
 async fn excludes_reasoning_policy_follows_engine_gating() {
     let mut old_server = server_info();
@@ -1170,9 +1171,10 @@ async fn excludes_reasoning_policy_follows_engine_gating() {
     let mut no_parser = model_info();
     no_parser.reasoning_parser.clear();
     for (model, server, published) in [
-        (model_info(), server_info(), true),
-        (no_parser, server_info(), false),
-        (model_info(), old_server, false),
+        (model_info(), server_info(), Some(true)),
+        (no_parser.clone(), server_info(), Some(false)),
+        (model_info(), old_server.clone(), None),
+        (no_parser, old_server, None),
     ] {
         let service = FakeVllm::default();
         *service.model_info_override.lock().await = Some(model);
@@ -1195,7 +1197,7 @@ async fn excludes_reasoning_policy_follows_engine_gating() {
             config.runtime_data.get(
                 dynamo_llm::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY
             ),
-            published.then_some(&json!(true))
+            published.map(|gates| json!(gates)).as_ref()
         );
         engine.cleanup().await.expect("cleanup");
     }

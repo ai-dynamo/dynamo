@@ -888,11 +888,12 @@ impl ProcessFixture for Fixture {
                 reject_total_overflow: true,
             })
         );
-        assert!(
-            !card
-                .runtime_config
-                .runtime_data
-                .contains_key(TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY)
+        // The mock engine reports no reasoning parser.
+        assert_eq!(
+            card.runtime_config
+                .get_engine_specific::<bool>(TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY)
+                .unwrap(),
+            Some(false)
         );
         assert_eq!(
             card.runtime_config.runtime_data.get("grpc_service"),

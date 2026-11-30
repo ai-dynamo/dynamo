@@ -797,8 +797,15 @@ fn lacks_draft_reserve(discovery: &EngineInfo) -> bool {
 }
 
 /// SGLang holds a request's grammar until its reasoning parser sees the end of thinking.
-fn sglang_gates_reasoning(discovery: &EngineInfo) -> bool {
-    discovery.reasoning_parser.is_some() && !discovery.skip_tokenizer_init
+/// `Some(false)` when the engine runs no reasoning parser, so the grammar applies from
+/// the first token. `None` when a parser is set but `skip_tokenizer_init` leaves the
+/// gate unconfirmed.
+fn sglang_gates_reasoning(discovery: &EngineInfo) -> Option<bool> {
+    match (&discovery.reasoning_parser, discovery.skip_tokenizer_init) {
+        (None, _) => Some(false),
+        (Some(_), false) => Some(true),
+        (Some(_), true) => None,
+    }
 }
 
 /// SGLang rejects token overflow unless `allow_auto_truncate` is set.
@@ -865,10 +872,10 @@ fn build_engine_config(
             serde_json::json!({"total_tokens": total_tokens}),
         );
     }
-    if sglang_gates_reasoning(discovery) {
+    if let Some(gates) = sglang_gates_reasoning(discovery) {
         runtime_data.insert(
             TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY.to_string(),
-            Value::Bool(true),
+            Value::Bool(gates),
         );
     }
     if let Some(token_budget) = sglang_token_budget(discovery) {
@@ -1506,13 +1513,16 @@ mod tests {
             .runtime_data
             .remove("tool_call_structural_tag_reasoning_gate")
         };
-        assert_eq!(gate(Some("kimi_k2"), false), Some(json!(true)));
-        for (parser, skip_tokenizer_init) in
-            [(None, false), (Some(""), false), (Some("kimi_k2"), true)]
-        {
+        for (parser, skip_tokenizer_init, published) in [
+            (Some("kimi_k2"), false, Some(json!(true))),
+            (None, false, Some(json!(false))),
+            (Some(""), false, Some(json!(false))),
+            (None, true, Some(json!(false))),
+            (Some("kimi_k2"), true, None),
+        ] {
             assert_eq!(
                 gate(parser, skip_tokenizer_init),
-                None,
+                published,
                 "{parser:?} {skip_tokenizer_init}"
             );
         }
