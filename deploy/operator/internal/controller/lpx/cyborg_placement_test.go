@@ -382,11 +382,11 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 		}
 		return nodes
 	}
-	// The requests of workload replica 0, each with a committed plan in fabricPods.
-	request := func(name string, phase lpxv1alpha1.RequestPhase, fabricPods ...string) *lpxv1alpha1.LPUPipelineRequest {
-		return newTestPlacedPipelineRequest(name, "pcs-0-lpx", 0, phase, fabricPods...)
+	// The request of workload replica 0, with a committed plan in fabricPods. A hybrid workload has one model.
+	request := func(phase lpxv1alpha1.RequestPhase, fabricPods ...string) *lpxv1alpha1.LPUPipelineRequest {
+		return newTestPlacedPipelineRequest("default", "pcs-0-lpx", 0, phase, fabricPods...)
 	}
-	changed := request("target", bound, "b")
+	changed := request(bound, "b")
 	changed.Generation++
 
 	for _, tc := range []struct {
@@ -455,7 +455,7 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 		{
 			name:     "a refused removal does not stop the removal of the next Pod",
 			replicas: 1, capacity: 3, nodes: nodes("a", "b", "c"),
-			requests: []*lpxv1alpha1.LPUPipelineRequest{request("target", bound, "b")},
+			requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "b")},
 			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), placed(2, "c", 0)}, denied: []int{0},
 			want: []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 3,
 			wantErr: "delete Cyborg Pod", wantErrPods: []int{0},
@@ -469,51 +469,51 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			want:         []string{"0 a 0/0", "1 -"}, wantCapacity: 1,
 		},
 		{
-			name:     "one model without a bound plan keeps the provision in every fabric pod",
+			name:     "a request without a bound plan keeps the provision in every fabric pod",
 			replicas: 1, capacity: 3, nodes: nodes("a", "b", "c"),
-			requests: []*lpxv1alpha1.LPUPipelineRequest{request("draft", bound, "b"), request("target", lpxv1alpha1.RequestPhaseBinding, "b")},
+			requests: []*lpxv1alpha1.LPUPipelineRequest{request(lpxv1alpha1.RequestPhaseBinding, "b")},
 			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), placed(2, "c", 0)},
 			want:     []string{"0 a 0/0", "1 b 0/1", "2 c 0/2"}, wantCapacity: 3,
 		},
 		{
-			name:     "when every request is Bound or Degraded, only the fabric pods of the plans keep their Pods; the capacity waits until Grove has observed the removals",
+			name:     "when the request is Degraded, only the fabric pods of its plan keep their Pods; the capacity waits until Grove has observed the removals",
 			replicas: 1, capacity: 3, nodes: nodes("a", "b", "c"),
-			requests: []*lpxv1alpha1.LPUPipelineRequest{request("draft", bound, "b"), request("target", degraded, "b")},
+			requests: []*lpxv1alpha1.LPUPipelineRequest{request(degraded, "b")},
 			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), placed(2, "c", 0)},
 			want:     []string{"1 b 0/1"}, wantCapacity: 3,
 		},
 		{
 			name:     "the capacity follows when Grove has created a Pod for each removed one",
 			replicas: 1, capacity: 3, nodes: nodes("a", "b", "c"),
-			requests: []*lpxv1alpha1.LPUPipelineRequest{request("target", bound, "b")},
+			requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "b")},
 			pods:     []*corev1.Pod{gated(0, placement), placed(1, "b", 0), gated(2, placement)},
 			want:     []string{"0 -", "1 b 0/1", "2 -"}, wantCapacity: 1,
 		},
 		{
 			name:     "a replacement Pod takes the rank that its fabric pod lost, and the lowest free replica index of that rank",
 			replicas: 2, capacity: 4, nodes: nodes("a", "b", "c", "d"),
-			requests: []*lpxv1alpha1.LPUPipelineRequest{request("target", bound, "b", "d")},
+			requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "b", "d")},
 			pods:     []*corev1.Pod{gated(0, placement), placed(2, "b", 0), placed(3, "b", 1), placed(6, "d", 0)},
 			want:     []string{"0 d 1/1", "2 b 0/2", "3 b 1/3", "6 d 0/6"}, wantCapacity: 4,
 		},
 		{
 			name:     "a scale-in keeps the Pod with the lower rank in each fabric pod",
 			replicas: 1, capacity: 4, nodes: nodes("a", "b", "c", "d"),
-			requests: []*lpxv1alpha1.LPUPipelineRequest{request("target", bound, "b", "d")},
+			requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "b", "d")},
 			pods:     []*corev1.Pod{placed(2, "b", 0), placed(3, "b", 1), placed(6, "d", 0), placed(7, "d", 1)},
 			want:     []string{"2 b 0/2", "6 d 0/6"}, wantCapacity: 4,
 		},
 		{
 			name:     "a scale-in does not keep a rank that is not below the new count: the new Pod takes rank 0",
 			replicas: 1, capacity: 2, nodes: nodes("a", "b"),
-			requests: []*lpxv1alpha1.LPUPipelineRequest{request("target", bound, "b")},
+			requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "b")},
 			pods:     []*corev1.Pod{gated(2, placement), placed(3, "b", 1)},
 			want:     []string{"2 b 0/2"}, wantCapacity: 2,
 		},
 		{
 			name:     "a scale-out does not keep a replica index that is not congruent to its rank",
 			replicas: 2, capacity: 2, nodes: nodes("a", "b"),
-			requests: []*lpxv1alpha1.LPUPipelineRequest{request("target", bound, "b")},
+			requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "b")},
 			pods:     []*corev1.Pod{gated(0, placement), placed(1, "b", 0)},
 			want:     []string{"0 b 0/0"}, wantCapacity: 2,
 		},
@@ -526,7 +526,7 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 		{
 			name:     "during a Coherent update the pin continues, and the removals and the capacity wait",
 			replicas: 1, capacity: 2, nodes: nodes("a", "b"), coherentUpdate: true,
-			requests: []*lpxv1alpha1.LPUPipelineRequest{request("target", bound, "a")},
+			requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "a")},
 			pods:     []*corev1.Pod{gated(0, placement), placed(1, "b", 0)},
 			want:     []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 2,
 		},
@@ -741,7 +741,6 @@ func newTestPlacedPipelineRequest(name, scalingGroup string, replica int64, phas
 	}
 }
 
-// newTestFabricPodNode returns a Node in fabricPod with the additional label pairs.
 func newTestFabricPodNode(name, fabricPod string, labels ...string) *corev1.Node {
 	node := &corev1.Node{Name: name, Labels: map[string]string{fabricPodLabel: fabricPod}}
 	for index := 0; index+1 < len(labels); index += 2 {
@@ -778,7 +777,6 @@ func newTestCyborgPod(clique *grovev1alpha1.PodClique, index int) *corev1.Pod {
 	return pod
 }
 
-// newTestReleasedCyborgPod returns the Pod of newTestCyborgPod after Grove removed its scheduling gate.
 func newTestReleasedCyborgPod(clique *grovev1alpha1.PodClique, index int) *corev1.Pod {
 	pod := newTestCyborgPod(clique, index)
 	pod.Spec.SchedulingGates = slices.DeleteFunc(pod.Spec.SchedulingGates, func(gate corev1.PodSchedulingGate) bool { return gate.Name == grovePodGangGate })
