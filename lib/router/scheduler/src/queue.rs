@@ -9,7 +9,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -54,7 +54,7 @@ use dynamo_admission::{
     DispatchHead, DispatchRecheck, LaneCheck, LaneKey, RecheckScope,
 };
 use dynamo_admission::{PolicyClassConfig, PolicyProfile};
-use dynamo_admission::{PolicyQueue, QueueMetadata, QueueSnapshot};
+use dynamo_admission::{PolicyQueue, QueueMetadata, QueueSnapshot, SharedQueueStats};
 use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_indexer::ResidentBlockCountsHandle;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
@@ -101,36 +101,13 @@ const ADMISSION_CHANNEL_CAPACITY: usize = 32;
 /// A taken batch has freed its channel slots, so its rows add to those the capacity bounds.
 const ADMISSION_BATCH: usize = 8;
 
+/// What the actor received and rejected for one class. What is parked in the class's queue
+/// is counted by the queue itself; see `SchedulerQueue::pending_stats`.
 #[derive(Default)]
 struct ClassQueueCounters {
-    pending_count: AtomicUsize,
-    pending_isl_tokens: AtomicUsize,
-    pending_cached_tokens: AtomicUsize,
     received_total: AtomicU64,
     rejected_due_time_passed_total: AtomicU64,
     rejected_queue_size_exceeded_total: AtomicU64,
-}
-
-impl ClassQueueCounters {
-    fn add(&self, snapshot: QueueSnapshot) {
-        self.pending_count.fetch_add(1, AtomicOrdering::Relaxed);
-        self.pending_isl_tokens
-            .fetch_add(snapshot.raw_isl_tokens, AtomicOrdering::Relaxed);
-        self.pending_cached_tokens
-            .fetch_add(snapshot.cached_tokens, AtomicOrdering::Relaxed);
-    }
-
-    fn sub(&self, snapshot: QueueSnapshot) {
-        debug_assert!(self.pending_count.load(AtomicOrdering::Relaxed) > 0);
-        debug_assert!(
-            self.pending_isl_tokens.load(AtomicOrdering::Relaxed) >= snapshot.raw_isl_tokens
-        );
-        self.pending_count.fetch_sub(1, AtomicOrdering::Relaxed);
-        self.pending_isl_tokens
-            .fetch_sub(snapshot.raw_isl_tokens, AtomicOrdering::Relaxed);
-        self.pending_cached_tokens
-            .fetch_sub(snapshot.cached_tokens, AtomicOrdering::Relaxed);
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -624,9 +601,10 @@ pub struct SchedulerQueue<
     cleanup: Arc<AdmissionCleanup>,
     capacity_updates: Option<Arc<CapacityUpdates>>,
     direct_release: DirectBookingRelease,
-    /// Per class, what is parked in the pending queue and what was received and rejected.
-    /// The actor counts after a push and after a pop; reads are `Relaxed` loads.
+    /// Per class, what the actor received and rejected.
     class_counters: Arc<Vec<ClassQueueCounters>>,
+    /// Per class, what is parked in the pending queue, published by the queue itself.
+    pending_stats: Box<[Arc<SharedQueueStats>]>,
     workers_with_configs: watch::Receiver<HashMap<WorkerId, C>>,
     workers_generation: Arc<AtomicU64>,
     candidate_preparer: Arc<ArcSwapOption<CandidatePreparer>>,
@@ -722,6 +700,7 @@ impl<
     ) -> Self {
         let profile = Arc::new(profile);
         let pending = PolicyQueue::with_class_budget_expiry(&profile);
+        let pending_stats = pending.shared_stats();
         let queueing_enabled = profile
             .classes()
             .iter()
@@ -846,6 +825,7 @@ impl<
             capacity_updates,
             direct_release,
             class_counters,
+            pending_stats,
             workers_with_configs,
             workers_generation,
             candidate_preparer,
@@ -1242,26 +1222,27 @@ impl<
 
     /// Number of requests currently parked in the pending queue (lock-free).
     pub fn pending_count(&self) -> usize {
-        self.class_counters
+        self.pending_stats
             .iter()
-            .map(|counters| counters.pending_count.load(AtomicOrdering::Relaxed))
+            .map(|stats| stats.requests())
             .sum()
     }
 
     /// Sum of `isl_tokens` for requests currently parked in the pending queue (lock-free).
     pub fn pending_isl_tokens(&self) -> usize {
-        self.class_counters
+        self.pending_stats
             .iter()
-            .map(|counters| counters.pending_isl_tokens.load(AtomicOrdering::Relaxed))
+            .map(|stats| stats.raw_isl_tokens())
             .sum()
     }
 
     pub fn class_queue_stats(&self, class_index: usize) -> Option<ClassQueueStats> {
         let counters = self.class_counters.get(class_index)?;
+        let pending = self.pending_stats.get(class_index)?.load();
         Some(ClassQueueStats {
-            pending_count: counters.pending_count.load(AtomicOrdering::Relaxed),
-            pending_isl_tokens: counters.pending_isl_tokens.load(AtomicOrdering::Relaxed),
-            pending_cached_tokens: counters.pending_cached_tokens.load(AtomicOrdering::Relaxed),
+            pending_count: pending.requests,
+            pending_isl_tokens: pending.raw_isl_tokens,
+            pending_cached_tokens: pending.cached_tokens,
             received_total: counters.received_total.load(AtomicOrdering::Relaxed),
             rejected_due_time_passed_total: counters
                 .rejected_due_time_passed_total
@@ -2750,9 +2731,12 @@ mod tests {
                     Err(oneshot::error::TryRecvError::Empty)
                 ));
             }
-            assert_eq!(queue.pending_count(), 3);
+            assert_eq!(actor.pending.pending_count(), 3);
             let (commands, rx) = mpsc::channel(1);
             actor.commands = CommandInbox::new(rx);
+            // The spawned actor owns its queue; its published stats stay readable here.
+            let pending = actor.pending.shared_stats();
+            let pending_count = || pending.iter().map(|stats| stats.requests()).sum::<usize>();
             let task = tokio::spawn(actor.run());
             tokio::task::yield_now().await;
 
@@ -2791,13 +2775,13 @@ mod tests {
                     ordinary_rx.try_recv(),
                     Ok(Err(KvSchedulerError::NoEndpoints))
                 ));
-                assert_eq!(queue.pending_count(), 1);
+                assert_eq!(pending_count(), 1);
             } else {
                 assert!(matches!(
                     ordinary_rx.try_recv(),
                     Err(oneshot::error::TryRecvError::Empty)
                 ));
-                assert_eq!(queue.pending_count(), 2);
+                assert_eq!(pending_count(), 2);
             }
 
             drop(commands);
@@ -2879,7 +2863,7 @@ mod tests {
             plain_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        assert_eq!(queue.pending_count(), 1);
+        assert_eq!(actor.pending.pending_count(), 1);
 
         slots
             .free(&"older-soft".to_owned(), Instant::now())
@@ -2887,7 +2871,7 @@ mod tests {
         updates.record(Some(a));
         actor.handle_capacity_updates(false).await;
         assert_eq!(plain_rx.try_recv().unwrap().unwrap().best_worker, a);
-        assert_eq!(queue.pending_count(), 0);
+        assert_eq!(actor.pending.pending_count(), 0);
         slots
             .free(&"later-plain".to_owned(), Instant::now())
             .unwrap();
@@ -4058,7 +4042,7 @@ mod tests {
             actor.handle_update(None, None).await;
             assert_eq!(older_rx.try_recv().unwrap().unwrap().best_worker, worker);
             assert!(later_rx.try_recv().is_err());
-            assert_eq!(queue.pending_count(), 1);
+            assert_eq!(actor.pending.pending_count(), 1);
 
             slots
                 .free(&"older-pinned".to_owned(), Instant::now())
@@ -7586,7 +7570,7 @@ mod tests {
         tokio::time::advance(Duration::from_millis(90)).await;
         let (queued, _accepted_rx) = enqueue_into_actor(&queue, &mut actor, "accepted", None);
         assert!(queued);
-        assert_eq!(queue.pending_count(), 1);
+        assert_eq!(actor.pending.pending_count(), 1);
         assert_eq!(class_outcomes(&queue, 0), (5, 2, 1));
         slots.free(&"active".to_string(), decay_now()).unwrap();
     }
@@ -8259,7 +8243,7 @@ mod tests {
                 WorkerWithDpRank::new(1, 0),
                 "{case}"
             );
-            assert_eq!((queue.pending_count(), queue.pending_isl_tokens()), (0, 0));
+            assert_eq!(actor.pending.pending_count(), 0);
             assert_eq!(actor.due_times(), [None, None], "{case}");
             let outcomes = match case {
                 "arrival-expired" => (4, 2, 0),
@@ -8375,7 +8359,7 @@ mod tests {
                     arrival_rx.try_recv(),
                     Err(oneshot::error::TryRecvError::Empty)
                 ));
-                assert_eq!(queue.pending_count(), 1);
+                assert_eq!(actor.pending.pending_count(), 1);
                 free_requests(&slots, &["successor"]);
                 actor.handle_update(None, Some(RecheckScope::All)).await;
                 assert_eq!(arrival_rx.try_recv().unwrap().unwrap().best_worker, worker);
@@ -8385,7 +8369,7 @@ mod tests {
                     arrival_rx.try_recv(),
                     Ok(Err(KvSchedulerError::QueueRejected(_)))
                 ));
-                assert_eq!(queue.pending_count(), 0);
+                assert_eq!(actor.pending.pending_count(), 0);
                 free_requests(&slots, &["successor"]);
             }
             slots.assert_completely_drained(decay_now());
@@ -8469,17 +8453,9 @@ mod tests {
                     "{case}"
                 );
             }
-            assert_eq!(
-                (queue.pending_count(), queue.pending_isl_tokens()),
-                (1, 16),
-                "{case}"
-            );
-            let stats = queue.class_queue_stats(0).unwrap();
-            assert_eq!(
-                (stats.pending_count, stats.pending_isl_tokens),
-                (1, 16),
-                "{case}"
-            );
+            assert_eq!(actor.pending.pending_count(), 1, "{case}");
+            let stats = actor.pending.class_stats(0);
+            assert_eq!((stats.requests, stats.raw_isl_tokens), (1, 16), "{case}");
             assert_eq!(actor.due_times(), [None, None], "{case}");
             let due_time_passed = if case == "caller-left" { 1 } else { 2 };
             assert_eq!(class_outcomes(&queue, 0), (4, due_time_passed, 0), "{case}");
@@ -8492,7 +8468,7 @@ mod tests {
                 WorkerWithDpRank::new(1, 0),
                 "{case}"
             );
-            assert_eq!((queue.pending_count(), queue.pending_isl_tokens()), (0, 0));
+            assert_eq!(actor.pending.pending_count(), 0);
             if let Some(mut overdue_rx) = overdue_rx {
                 assert!(matches!(
                     overdue_rx.try_recv(),
@@ -8727,7 +8703,7 @@ mod tests {
             limited_rx.try_recv(),
             Ok(Err(KvSchedulerError::QueueRejected(_)))
         ));
-        assert_eq!(queue.pending_count(), 0);
+        assert_eq!(actor.pending.pending_count(), 0);
         assert_eq!(class_outcomes(&queue, 0), (4, 1, 2));
         assert_eq!(class_outcomes(&queue, 1), (1, 1, 0));
 
@@ -8831,10 +8807,10 @@ mod tests {
             live_queued_rx.try_recv(),
             Ok(Err(KvSchedulerError::DeadlineExceeded))
         ));
-        assert_eq!(queue.pending_count(), 0);
+        assert_eq!(actor.pending.pending_count(), 0);
         assert_eq!(class_outcomes(&queue, 0), (7, 2, 1));
         actor.drain_cleanup();
-        assert_eq!(queue.pending_count(), 0);
+        assert_eq!(actor.pending.pending_count(), 0);
         assert_eq!(class_outcomes(&queue, 0), (7, 2, 1));
         slots.free(&"active".to_string(), decay_now()).unwrap();
         slots.assert_completely_drained(decay_now());

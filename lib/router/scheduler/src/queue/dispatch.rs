@@ -270,9 +270,7 @@ impl<
             let Some((mut candidate, charge)) = extracted else {
                 break;
             };
-            let snapshot = candidate.snapshot();
             let class_index = candidate.class_index();
-            self.class_counters[class_index].sub(snapshot);
             let queued = candidate.payload_mut();
             let mut refreshed = false;
             let mut released = false;

@@ -385,7 +385,7 @@ impl<
         }
         if !unmanaged_request_ids.is_empty() {
             for class_index in 0..self.profile.classes().len() {
-                let (removed, class_head_removed) =
+                let (_, class_head_removed) =
                     self.pending.take_if_in_class(class_index, |queued| {
                         queued
                             .request
@@ -394,9 +394,6 @@ impl<
                             .is_some_and(|request_id| unmanaged_request_ids.contains(request_id))
                     });
                 removed_ready_head |= class_head_removed;
-                for entry in removed {
-                    self.class_counters[class_index].sub(entry.snapshot());
-                }
             }
         }
         made_ready || (removed_ready_head && self.has_dispatchable_ready_head())

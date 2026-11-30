@@ -69,9 +69,7 @@ impl<
         }
         self.drain_cleanup();
 
-        let class_counters = Arc::clone(&self.class_counters);
         for entry in self.pending.drain() {
-            class_counters[entry.class_index()].sub(entry.snapshot());
             let mut request = entry.into_payload().request;
             request.respond(Err(KvSchedulerError::SubscriberShutdown));
         }

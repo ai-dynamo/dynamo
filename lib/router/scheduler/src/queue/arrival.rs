@@ -50,7 +50,6 @@ impl<
             attempt_tx,
             lifecycle_transfer,
         };
-        let snapshot = queue_metadata.snapshot;
         let class = self.profile.class(class_index);
         let mut limits_now = decay_now;
         // With zero discovered workers every per-worker limit scales to zero and
@@ -134,7 +133,6 @@ impl<
         if let Some(transfer) = lifecycle_transfer {
             transfer.arm_pending();
         }
-        self.class_counters[class_index].add(snapshot);
         true
     }
 
@@ -145,7 +143,7 @@ impl<
     /// the class meanwhile, so this ends.
     ///
     /// A refused arrival is answered and counted here, or dropped uncounted when its receiver is
-    /// already closed. The caller counts a queued arrival as pending.
+    /// already closed.
     fn insert_arrival(
         &mut self,
         queue_metadata: QueueMetadata,
@@ -249,7 +247,6 @@ impl<
         let expired = self.pending.take_expired(class_index, now);
         let removed = !expired.is_empty();
         for entry in expired {
-            self.class_counters[class_index].sub(entry.snapshot());
             let mut request = entry.into_payload().request;
             self.reject_due_time_passed(class_index, &mut request);
         }
