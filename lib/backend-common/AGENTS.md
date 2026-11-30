@@ -281,27 +281,22 @@ dep just to read these fields off `PreprocessedRequest`.
 
 ## Adding a New Engine
 
-1. Create a new Rust crate depending on `dynamo-backend-common`. Place
-   it under `lib/backends/<backend>/`, beside `dynamo-sglang` and
-   `dynamo-vllm`. Do **not** place Rust crates under
-   `components/src/dynamo/` — that tree is the Python package
-   namespace.
-2. In `src/<backend>_engine.rs`: `struct YourEngine; impl LLMEngine for YourEngine`.
-   Plus an inherent `impl YourEngine { pub fn from_args(argv) -> Result<(Self, WorkerConfig), DynamoError> }`.
-   Take typed options instead (`connect(options)`, as `dynamo-sglang` and `dynamo-vllm` do) when a caller other than a command line builds the engine. `CommonArgs::worker_config()` gives the `WorkerConfig` the common flags describe, and `DisaggregationMode::registration_component()` the component the role registers under.
-3. Implement `start`, `generate`, `cleanup` (required) and `abort` (optional).
-4. Create `src/main.rs`:
-   ```rust
-   use std::sync::Arc;
-   mod your_engine;
+The engine is a library crate. Its command line and `main.rs` are a separate binary crate. `dynamo-sglang` and `dynamo-vllm`, with their sidecars in `lib/sidecar/`, are the reference.
 
+1. Create the engine as a library crate depending on `dynamo-backend-common`, under `lib/backends/<backend>/`, beside `dynamo-sglang` and `dynamo-vllm`. Do **not** place Rust crates under `components/src/dynamo/` — that tree is the Python package namespace.
+2. In `src/engine.rs`: `struct YourEngine; impl LLMEngine for YourEngine`, plus an inherent constructor that takes typed options: `impl YourEngine { pub async fn connect(options: YourEngineOptions) -> Result<(Self, WorkerConfig), DynamoError> }`. The options carry the caller's base `WorkerConfig`, and `connect` fills in what the engine reports; `DisaggregationMode::registration_component()` gives the component the role registers under. The crate does not parse a command line or use `clap` (see [`lib/backends/AGENTS.md`](../backends/AGENTS.md)).
+3. Implement `start`, `generate`, `cleanup` (required) and `abort` (optional).
+4. Put the command line and `src/main.rs` in a separate binary crate: `lib/sidecar/<backend>/` for an engine that runs behind a sidecar. Its `Args` flatten `SidecarArgs`, and an `engine_options()` method maps them to the engine's options; `CommonArgs::worker_config()` gives the `WorkerConfig` that the common flags describe. `main` hands the runtime settings and the `connect` future to the shared sidecar runner:
+   ```rust
    fn main() -> anyhow::Result<()> {
-       let (engine, config) = your_engine::YourEngine::from_args(None)?;
-       dynamo_backend_common::run(Arc::new(engine), config)
+       let options = <Args as clap::Parser>::parse().engine_options();
+       dynamo_sidecar_common::run((
+           options.worker.runtime.clone(),
+           YourEngine::connect(options),
+       ))
    }
    ```
-5. Use `engine.rs` from `lib/backend-common/examples/mocker/`
-   as a template.
+5. Use `engine.rs` from `lib/backend-common/examples/mocker/` as a template for the `LLMEngine` implementation. That example is one self-contained binary, so it parses its own arguments in `from_args(argv)` and its `main.rs` calls `dynamo_backend_common::run(Arc::new(engine), config)`.
 6. Run the conformance test kit (see Testing below) against your engine.
 
 ## Error Handling
