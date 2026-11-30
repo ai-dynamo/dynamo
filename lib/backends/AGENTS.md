@@ -16,4 +16,4 @@ The engine is the code that translates between Dynamo and the engine's native AP
 
 - **Engine changes go here, not in the sidecar crate.** A caller builds the engine with `connect(options)`. A new engine setting is a field of the crate's options type. Its sidecar flag goes in `lib/sidecar/<engine>/src/args.rs`, and `engine_options()` maps it.
 - **Follow the sidecar guide.** [`lib/sidecar/AGENTS.md`](../sidecar/AGENTS.md) has the rules for engine code and for unit, integration and end-to-end tests. Integration tests stay in `lib/sidecar/testkit/tests/`.
-- **Do not use `clap` or depend on a sidecar crate.** The options are typed so that a caller other than the sidecar can build the engine.
+- **Do not use `clap` or depend on an engine's sidecar crate (`dynamo-<engine>-sidecar`).** `dynamo-sidecar-common` is the shared transport and is fine. The options are typed so that a caller other than the sidecar can build the engine.
