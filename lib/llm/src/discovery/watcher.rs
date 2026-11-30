@@ -4909,6 +4909,47 @@ request_classifier:
                 .await
                 .is_err()
         );
+
+        // The open streams of named requests count toward the load of their worker. With
+        // four open on worker 7, least-loaded selection sends automatic requests to worker 8.
+        client.override_discovered_instances_with_held(vec![7, 8], vec![]);
+        let least_loaded = NamedWorkerEngine(
+            PushRouter::from_client_with_options(
+                client.clone(),
+                RouterMode::LeastLoaded,
+                PushRouterOptions {
+                    dispatch: Some(destinations.clone()),
+                    ..crate::kv_router::plugins::push_router_options()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        destinations.0.lock().unwrap().clear();
+        let mut open = Vec::new();
+        for (nvext, streams) in [
+            (serde_json::json!({"backend_instance_id": 7}), 4),
+            (serde_json::json!({}), 3),
+        ] {
+            for _ in 0..streams {
+                open.push(least_loaded.generate(request(nvext.clone())).await.unwrap());
+            }
+        }
+        assert_eq!(*destinations.0.lock().unwrap(), [7, 7, 7, 7, 8, 8, 8]);
+        drop(open);
+
+        // A worker that fault detection has removed from routing takes no request, named or
+        // not.
+        client.report_instance_down(7);
+        destinations.0.lock().unwrap().clear();
+        assert!(
+            engine
+                .generate(request(serde_json::json!({"backend_instance_id": 7})))
+                .await
+                .is_err()
+        );
+        assert!(destinations.0.lock().unwrap().is_empty());
+        assert_eq!(sent(serde_json::json!({})).await, [8; 4]);
         runtime.shutdown();
     }
 }
