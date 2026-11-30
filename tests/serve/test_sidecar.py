@@ -7,12 +7,12 @@ import importlib.util
 import json
 import os
 import pathlib
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
 import pytest
-import yaml
 from huggingface_hub import snapshot_download
 
+from dynamo.common.utils.install_media_decoders import VALIDATED_SPECS
 from tests.router.helper import generate_random_suffix
 from tests.serve.common import (
     WORKSPACE_DIR,
@@ -29,8 +29,10 @@ from tests.utils.engine_metrics import (
 from tests.utils.engine_process import EngineConfig
 from tests.utils.gpu_args import map_cuda_visible_devices
 from tests.utils.multimodal import (
+    make_sidecar_audio_payload,
     make_sidecar_image_identity_payload,
-    make_sidecar_media_payload,
+    make_sidecar_image_payload,
+    make_sidecar_video_payload,
 )
 from tests.utils.payload_builder import (
     chat_logprobs_and_structured_output_payloads,
@@ -203,8 +205,6 @@ class SidecarConfig(EngineConfig):
     port_env: dict[str, tuple[int, DynamoPortRange]] = field(default_factory=dict)
     # Upload the test LoRA adapter to MinIO before launch.
     needs_minio_lora: bool = False
-    runtime_transports: tuple[str, str, str | None] = ("etcd", "nats", None)
-    model_revision: str | None = None
 
 
 def _on_first_gpu(*names: str) -> dict[str, tuple[int, ...]]:
@@ -215,56 +215,7 @@ def _on_first_gpu(*names: str) -> dict[str, tuple[int, ...]]:
 # has not been profiled for the sidecar launch path. Add one once measured, to
 # admit these into the parallel stage alongside the equivalent dynamo.{backend}
 # scenarios in tests/serve/test_{vllm,sglang,trtllm}.py.
-_MEDIA_MODELS = {
-    "vision": ("Qwen/Qwen3-VL-2B-Instruct", "89644892e4d85e24eaac8bacfd4f463576704203"),
-    "audio": ("openai/whisper-tiny", "169d4a4341b33bc18d8881c4b69c2e104e1cc0af"),
-}
-
-
 sidecar_configs = {
-    **{
-        f"trtllm_{name}": SidecarConfig(
-            name=f"trtllm_{name}",
-            directory=trtllm_sidecar_dir,
-            script_name="agg.sh",
-            marks=[
-                pytest.mark.trtllm,
-                pytest.mark.gpu_1,
-                pytest.mark.nightly,
-                pytest.mark.multimodal,
-                *(
-                    []
-                    if scenario == "audio"
-                    else [pytest.mark.requested_trtllm_kv_tokens(2048)]
-                ),
-                pytest.mark.model(model, revision=revision),
-                pytest.mark.timeout(1200),
-            ],
-            model=model,
-            model_revision=revision,
-            timeout=1000,
-            runtime_transports=("file", "tcp", "zmq"),
-            health_check_workers=True,
-            health_check_worker_count=1,
-            env={
-                **TRTLLM_MULTI_ENGINE_ENV,
-                "DYN_REQUEST_PLANE": "tcp",
-                "DYN_EVENT_PLANE": "zmq",
-                "TRTLLM_TEST_MEDIA": scenario,
-                "TRTLLM_CONTEXT_LENGTH": "1500" if scenario == "audio" else "2048",
-            },
-            request_payloads=[make_sidecar_media_payload(scenario)],
-        )
-        for name, scenario in (
-            ("image", "image"),
-            ("video", "video"),
-            ("audio", "audio"),
-            ("image_routing", "image-routing"),
-        )
-        for model, revision in [
-            _MEDIA_MODELS["audio" if scenario == "audio" else "vision"]
-        ]
-    },
     "vllm_aggregated": SidecarConfig(
         name="vllm_aggregated",
         directory=vllm_sidecar_dir,
@@ -728,71 +679,13 @@ sidecar_configs = {
 }
 
 
-def _prepare_media_config(config, request, tmp_path, ports):
-    scenario = config.env["TRTLLM_TEST_MEDIA"]
-    options = {
-        "max_batch_size": 1,
-        "max_num_tokens": 2048,
-        "kv_cache_config": {"max_tokens": 2048, "free_gpu_memory_fraction": 0.15},
-    }
-    env = dict(config.env)
-    if scenario == "audio":
-        options = yaml.safe_load(
-            pathlib.Path(trtllm_sidecar_dir, "launch/whisper.yaml").read_text()
-        )
-        template = tmp_path / "transcribe.jinja"
-        template.write_text("<|startoftranscript|><|en|><|transcribe|><|notimestamps|>")
-        env.update(
-            DYN_CUSTOM_JINJA_TEMPLATE=str(template),
-            DYN_MIGRATION_LIMIT="0",
-            TRTLLM_DISABLE_GUIDED_DECODING="1",
-        )
-    elif scenario == "image-routing":
-        # Native SM100/103 FMHA lacks BF16 paged-context kernels for 64-token pages.
-        options["attn_backend"] = "FLASHINFER"
-        options["kv_cache_config"].update(
-            {
-                "tokens_per_block": KV_ROUTING_BLOCK_SIZE,
-                "use_kv_cache_manager_v2": True,
-                "enable_block_reuse": True,
-                "kv_cache_event_hash_algo": "v1_block_key",
-                "kv_events_config": {
-                    "enable_kv_cache_events": True,
-                    "publisher": "zmq",
-                    "endpoint": f"tcp://127.0.0.1:{ports.kv_event_ports[0]}",
-                },
-            }
-        )
-        env.update(
-            DYN_ROUTER_MODE="kv",
-            DYN_ROUTER_USE_KV_EVENTS="true",
-            DYN_ROUTER_MIN_INITIAL_WORKERS="1",
-            DYN_ROUTER_TEMPERATURE="0",
-            TRTLLM_MEDIA_ALLOW_PRIVATE_URLS="1",
-            DYN_MM_ALLOW_INTERNAL="1",
-        )
-    path = tmp_path / "native-media.json"
-    path.write_text(json.dumps(options))
-    env["AGG_ENGINE_ARGS"] = str(path)
-    model_path = snapshot_download(
-        config.model, revision=config.model_revision, local_files_only=True
-    )
-    payload = make_sidecar_media_payload(scenario)
-    if scenario == "image-routing":
-        payload = make_sidecar_image_identity_payload(
-            request.getfixturevalue("httpserver")
-        )
-        payload.cache_block_size = KV_ROUTING_BLOCK_SIZE
-    return replace(config, model=model_path, env=env, request_payloads=[payload])
-
-
-@pytest.fixture
-def sidecar_config_test(
-    request, monkeypatch, discovery_backend, dynamo_dynamic_ports, tmp_path
-):
+@pytest.fixture(params=params_with_model_mark(sidecar_configs))
+def sidecar_config_test(request, monkeypatch, discovery_backend):
     config = sidecar_configs[request.param]
-    if "TRTLLM_TEST_MEDIA" in config.env:
-        config = _prepare_media_config(config, request, tmp_path, dynamo_dynamic_ports)
+    return _configure_sidecar(config, request, monkeypatch, discovery_backend)
+
+
+def _configure_sidecar(config, request, monkeypatch, discovery_backend):
     monkeypatch.setenv("MODEL", config.model)
     monkeypatch.setenv("DYN_DISCOVERY_BACKEND", discovery_backend)
     monkeypatch.setenv("DYN_NAMESPACE", f"sidecar-{generate_random_suffix()}")
@@ -815,33 +708,11 @@ def sidecar_config_test(
     return config
 
 
+@pytest.mark.core
 @pytest.mark.sidecar
 @pytest.mark.e2e
 @pytest.mark.engine_ports
 @pytest.mark.parametrize("num_system_ports", [4], indirect=True)
-@pytest.mark.parametrize(
-    ("sidecar_config_test", "discovery_backend", "request_plane", "event_plane"),
-    [
-        pytest.param(
-            *case.values,
-            *sidecar_configs[case.values[0]].runtime_transports,
-            marks=[
-                *case.marks,
-                *(
-                    []
-                    if any(
-                        mark.name in {"multimodal", "router", "fault_tolerance", "core"}
-                        for mark in case.marks
-                    )
-                    else [pytest.mark.core]
-                ),
-            ],
-            id=case.values[0],
-        )
-        for case in params_with_model_mark(sidecar_configs)
-    ],
-    indirect=True,
-)
 def test_serve_deployment(
     sidecar_config_test,
     request,
@@ -859,3 +730,207 @@ def test_serve_deployment(
         request,
         ports=dynamo_dynamic_ports,
     )
+
+
+_TRTLLM_VISION_MODEL = "Qwen/Qwen3-VL-2B-Instruct"
+_TRTLLM_VISION_REVISION = "89644892e4d85e24eaac8bacfd4f463576704203"
+_TRTLLM_AUDIO_MODEL = "openai/whisper-tiny"
+_TRTLLM_AUDIO_REVISION = "169d4a4341b33bc18d8881c4b69c2e104e1cc0af"
+
+
+@pytest.fixture
+def trtllm_vision_model(predownload_models):
+    return snapshot_download(
+        _TRTLLM_VISION_MODEL, revision=_TRTLLM_VISION_REVISION, local_files_only=True
+    )
+
+
+@pytest.fixture
+def trtllm_image_video_config(tmp_path, trtllm_vision_model):
+    engine_args = tmp_path / "vision.json"
+    engine_args.write_text(
+        json.dumps(
+            {
+                "max_batch_size": 1,
+                "max_num_tokens": 2048,
+                "kv_cache_config": {
+                    "max_tokens": 2048,
+                    "free_gpu_memory_fraction": 0.15,
+                },
+            }
+        )
+    )
+    return SidecarConfig(
+        name="trtllm_image_video",
+        directory=trtllm_sidecar_dir,
+        script_name="agg.sh",
+        marks=[],
+        model=trtllm_vision_model,
+        timeout=1000,
+        health_check_workers=True,
+        health_check_worker_count=1,
+        env={
+            **TRTLLM_MULTI_ENGINE_ENV,
+            "AGG_ENGINE_ARGS": str(engine_args),
+            "TRTLLM_CONTEXT_LENGTH": "2048",
+            "DYN_REQUEST_PLANE": "tcp",
+            "DYN_EVENT_PLANE": "zmq",
+            "DYN_TEST_ONLY_PIP_INSTALL": VALIDATED_SPECS["opencv-python-headless"],
+        },
+        request_payloads=[make_sidecar_image_payload(), make_sidecar_video_payload()],
+    )
+
+
+@pytest.fixture
+def trtllm_image_routing_config(
+    tmp_path, trtllm_vision_model, dynamo_dynamic_ports, httpserver
+):
+    engine_args = tmp_path / "image-routing.json"
+    engine_args.write_text(
+        json.dumps(
+            {
+                "max_batch_size": 1,
+                "max_num_tokens": 2048,
+                # Native BF16 paged-context kernels do not support 64-token pages on SM100/103.
+                "attn_backend": "FLASHINFER",
+                "kv_cache_config": {
+                    "max_tokens": 2048,
+                    "free_gpu_memory_fraction": 0.15,
+                    "tokens_per_block": KV_ROUTING_BLOCK_SIZE,
+                    "use_kv_cache_manager_v2": True,
+                    "enable_block_reuse": True,
+                    "kv_cache_event_hash_algo": "v1_block_key",
+                    "kv_events_config": {
+                        "enable_kv_cache_events": True,
+                        "publisher": "zmq",
+                        "endpoint": f"tcp://127.0.0.1:{dynamo_dynamic_ports.kv_event_ports[0]}",
+                    },
+                },
+            }
+        )
+    )
+    payload = make_sidecar_image_identity_payload(httpserver)
+    payload.cache_block_size = KV_ROUTING_BLOCK_SIZE
+    return SidecarConfig(
+        name="trtllm_image_routing",
+        directory=trtllm_sidecar_dir,
+        script_name="agg.sh",
+        marks=[],
+        model=trtllm_vision_model,
+        timeout=1000,
+        health_check_workers=True,
+        health_check_worker_count=1,
+        env={
+            **TRTLLM_MULTI_ENGINE_ENV,
+            "AGG_ENGINE_ARGS": str(engine_args),
+            "TRTLLM_CONTEXT_LENGTH": "2048",
+            "DYN_REQUEST_PLANE": "tcp",
+            "DYN_EVENT_PLANE": "zmq",
+            "DYN_ROUTER_MODE": "kv",
+            "DYN_ROUTER_USE_KV_EVENTS": "true",
+            "DYN_ROUTER_MIN_INITIAL_WORKERS": "1",
+            "DYN_ROUTER_TEMPERATURE": "0",
+            "TRTLLM_MEDIA_ALLOW_PRIVATE_URLS": "1",
+            "DYN_MM_ALLOW_INTERNAL": "1",
+        },
+        request_payloads=[payload],
+    )
+
+
+@pytest.fixture
+def trtllm_audio_config(tmp_path, predownload_models):
+    template = tmp_path / "transcribe.jinja"
+    template.write_text("<|startoftranscript|><|en|><|transcribe|><|notimestamps|>")
+    return SidecarConfig(
+        name="trtllm_audio",
+        directory=trtllm_sidecar_dir,
+        script_name="agg.sh",
+        marks=[],
+        model=snapshot_download(
+            _TRTLLM_AUDIO_MODEL, revision=_TRTLLM_AUDIO_REVISION, local_files_only=True
+        ),
+        timeout=1000,
+        health_check_workers=True,
+        health_check_worker_count=1,
+        env={
+            **TRTLLM_MULTI_ENGINE_ENV,
+            "AGG_ENGINE_ARGS": str(
+                pathlib.Path(trtllm_sidecar_dir, "launch/whisper.yaml")
+            ),
+            "TRTLLM_CONTEXT_LENGTH": "1500",
+            "DYN_REQUEST_PLANE": "tcp",
+            "DYN_EVENT_PLANE": "zmq",
+            "DYN_CUSTOM_JINJA_TEMPLATE": str(template),
+            "DYN_MIGRATION_LIMIT": "0",
+            "TRTLLM_DISABLE_GUIDED_DECODING": "1",
+        },
+        request_payloads=[make_sidecar_audio_payload()],
+    )
+
+
+@pytest.fixture
+def trtllm_media_config(request):
+    return request.getfixturevalue(request.param)
+
+
+# Sequential until peak VRAM for these sidecar deployments has been profiled.
+@pytest.mark.trtllm
+@pytest.mark.multimodal
+@pytest.mark.gpu_1
+@pytest.mark.nightly
+@pytest.mark.sidecar
+@pytest.mark.e2e
+@pytest.mark.engine_ports
+@pytest.mark.timeout(1200)
+@pytest.mark.parametrize("num_system_ports", [4], indirect=True)
+@pytest.mark.parametrize(
+    ("discovery_backend", "request_plane", "event_plane"),
+    [("file", "tcp", "zmq")],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "trtllm_media_config",
+    [
+        pytest.param(
+            "trtllm_image_video_config",
+            marks=[
+                pytest.mark.model(
+                    _TRTLLM_VISION_MODEL, revision=_TRTLLM_VISION_REVISION
+                ),
+                pytest.mark.requested_trtllm_kv_tokens(2048),
+            ],
+            id="image_video",
+        ),
+        pytest.param(
+            "trtllm_image_routing_config",
+            marks=[
+                pytest.mark.model(
+                    _TRTLLM_VISION_MODEL, revision=_TRTLLM_VISION_REVISION
+                ),
+                pytest.mark.requested_trtllm_kv_tokens(2048),
+            ],
+            id="image_routing",
+        ),
+        pytest.param(
+            "trtllm_audio_config",
+            marks=[
+                pytest.mark.model(_TRTLLM_AUDIO_MODEL, revision=_TRTLLM_AUDIO_REVISION)
+            ],
+            id="audio",
+        ),
+    ],
+    indirect=True,
+)
+def test_trtllm_media(
+    trtllm_media_config,
+    request,
+    monkeypatch,
+    discovery_backend,
+    runtime_services_dynamic_ports,
+    dynamo_dynamic_ports,
+    num_system_ports,
+):
+    config = _configure_sidecar(
+        trtllm_media_config, request, monkeypatch, discovery_backend
+    )
+    run_serve_deployment(config, request, ports=dynamo_dynamic_ports)

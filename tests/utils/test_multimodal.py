@@ -20,7 +20,8 @@ from tests.utils.multimodal import (
     UuidPassthroughChatPayload,
     make_mixed_image_video_payload,
     make_qwen35_custom_encoder_multi_image_payload,
-    make_sidecar_media_payload,
+    make_sidecar_image_payload,
+    make_sidecar_image_routing_payload,
 )
 
 pytestmark = [
@@ -133,7 +134,7 @@ def _sidecar_image_response(content: str, cached: int, hit_rate: float) -> Mock:
 def test_image_content_retry_preserves_first_cache_observation(
     monkeypatch, retry_iteration, failed_content
 ) -> None:
-    payload = make_sidecar_media_payload("image-routing")
+    payload = make_sidecar_image_routing_payload()
     assert payload.body["seed"] == 0
     assert payload.max_attempts == 3
     monkeypatch.setattr(payload, "_wait_for_complete_prompt", Mock())
@@ -166,8 +167,10 @@ def test_image_content_retry_preserves_first_cache_observation(
 def test_sidecar_usage_and_cache_failures_are_not_content_retries(
     invalid, monkeypatch
 ) -> None:
-    payload = make_sidecar_media_payload(
-        "image" if invalid == "media_usage" else "image-routing"
+    payload = (
+        make_sidecar_image_payload()
+        if invalid == "media_usage"
+        else make_sidecar_image_routing_payload()
     )
     payload.body_for_iteration(0)
     process = object.__new__(EngineProcess)

@@ -9,7 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Optional, Type
+from typing import Any, Callable, Optional, Type, TypeVar
 from urllib.request import urlopen
 
 import pytest
@@ -27,11 +27,14 @@ from tests.serve.conftest import (
 from tests.utils.engine_process import EngineConfig
 from tests.utils.payload_builder import chat_payload
 from tests.utils.payloads import (
+    AudioAccuracyPayload,
     BasePayload,
     CachedTokensChatPayload,
     ChatPayload,
+    ImageAccuracyPayload,
     ImageCacheIdentityPayload,
     MediaAccuracyPayload,
+    VideoAccuracyPayload,
 )
 
 # Same triangle clip the http fixtures use (see tests/serve/conftest.py), so the
@@ -64,44 +67,45 @@ _SIDECAR_AUDIO_SHA256 = (
 )
 
 
-def _sidecar_media_source(media: str) -> str:
-    if media == "image":
-        return "data:image/png;base64," + _SIDECAR_IMAGE
-    if media == "video":
-        data = LOCAL_VIDEO_TEST_PATH.read_bytes()
-        expected, mime = _SIDECAR_VIDEO_SHA256, "video/mp4"
-    else:
-        with urlopen(_SIDECAR_AUDIO_URL, timeout=30) as response:
-            data = response.read(1024 * 1024 + 1)
-        expected, mime = _SIDECAR_AUDIO_SHA256, "audio/wav"
-    assert hashlib.sha256(data).hexdigest() == expected, f"{media} fixture changed"
+def _sidecar_image_source(_iteration: int) -> str:
+    return "data:image/png;base64," + _SIDECAR_IMAGE
+
+
+def _checked_media_uri(data: bytes, expected: str, mime: str) -> str:
+    assert hashlib.sha256(data).hexdigest() == expected, f"{mime} fixture changed"
     return f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
 
 
-def make_sidecar_media_payload(media: str) -> MediaAccuracyPayload:
-    """Pinned media accuracy/usage through HTTP; source loading occurs at execution."""
-    routing = media == "image-routing"
-    kind = "image" if routing else media
-    prompt = {
-        "image": "Name the colors from left to right.",
-        "video": "Describe the shape and its motion in this video.",
-        "audio": "",
-    }[kind]
-    if routing:
-        prompt = (
-            "Inspect the image carefully and answer only with the two colors in order. "
-            * 8
-            + prompt
-        )
-    part_type = {"image": "image_url", "video": "video_url", "audio": "audio_url"}[kind]
-    initial_source = {
-        "image": "data:image/png;base64," + _SIDECAR_IMAGE,
-        "video": LOCAL_VIDEO_TEST_URI,
-        "audio": _SIDECAR_AUDIO_URL,
-    }[kind]
+def _sidecar_video_source(_iteration: int) -> str:
+    return _checked_media_uri(
+        LOCAL_VIDEO_TEST_PATH.read_bytes(), _SIDECAR_VIDEO_SHA256, "video/mp4"
+    )
+
+
+def _sidecar_audio_source(_iteration: int) -> str:
+    with urlopen(_SIDECAR_AUDIO_URL, timeout=30) as response:
+        data = response.read(1024 * 1024 + 1)
+    return _checked_media_uri(data, _SIDECAR_AUDIO_SHA256, "audio/wav")
+
+
+_MediaPayload = TypeVar("_MediaPayload", bound=MediaAccuracyPayload)
+
+
+def _sidecar_payload(
+    payload_type: type[_MediaPayload],
+    prompt: str,
+    source: Callable[[int], str],
+    initial_source: str,
+    *,
+    max_tokens: int | None = 64,
+    repeat_count: int = 1,
+) -> _MediaPayload:
     payload = chat_payload(
         [
-            {"type": part_type, part_type: {"url": initial_source}},
+            {
+                "type": payload_type.media_part,
+                payload_type.media_part: {"url": initial_source},
+            },
             {"type": "text", "text": prompt},
         ],
         expected_response=[],
@@ -111,21 +115,58 @@ def make_sidecar_media_payload(media: str) -> MediaAccuracyPayload:
             "nvext": {"extra_fields": ["prompt_token_ids", "worker_id", "timing"]},
         },
     )
-    if kind == "image" and not routing:
+    if max_tokens is None:
         payload.body.pop("max_tokens")
     else:
-        payload.body["max_tokens"] = 96 if kind == "audio" else 64
-    cls = ImageCacheIdentityPayload if routing else MediaAccuracyPayload
-    return cls(
+        payload.body["max_tokens"] = max_tokens
+    return payload_type(
         body=payload.body,
         expected_response=[],
         expected_log=[],
-        media=kind,
-        media_source=lambda _iteration: _sidecar_media_source(kind),
-        repeat_count=4 if routing else 1,
+        media_source=source,
+        repeat_count=repeat_count,
         timeout=120,
-        # GPU content variability: https://github.com/ai-dynamo/dynamo/pull/19288.
         max_attempts=3,
+    )
+
+
+def make_sidecar_image_payload() -> ImageAccuracyPayload:
+    return _sidecar_payload(
+        ImageAccuracyPayload,
+        "Name the colors from left to right.",
+        _sidecar_image_source,
+        _sidecar_image_source(0),
+        max_tokens=None,
+    )
+
+
+def make_sidecar_video_payload() -> VideoAccuracyPayload:
+    return _sidecar_payload(
+        VideoAccuracyPayload,
+        "Describe the shape and its motion in this video.",
+        _sidecar_video_source,
+        LOCAL_VIDEO_TEST_URI,
+    )
+
+
+def make_sidecar_audio_payload() -> AudioAccuracyPayload:
+    return _sidecar_payload(
+        AudioAccuracyPayload,
+        "",
+        _sidecar_audio_source,
+        _SIDECAR_AUDIO_URL,
+        max_tokens=96,
+    )
+
+
+def make_sidecar_image_routing_payload() -> ImageCacheIdentityPayload:
+    return _sidecar_payload(
+        ImageCacheIdentityPayload,
+        "Inspect the image carefully and answer only with the two colors in order. " * 8
+        + "Name the colors from left to right.",
+        _sidecar_image_source,
+        _sidecar_image_source(0),
+        repeat_count=4,
     )
 
 
@@ -777,7 +818,7 @@ def make_multimodal_configs(
 
 def make_sidecar_image_identity_payload(server) -> ImageCacheIdentityPayload:
     """Keep the URL identity stable while replacing the pixels on the last request."""
-    payload = make_sidecar_media_payload("image-routing")
+    payload = make_sidecar_image_routing_payload()
     encoded = base64.b64decode(payload.media_source(0).split(",", 1)[1])
     image = Image.open(BytesIO(encoded)).convert("RGB")
     alias, changed = BytesIO(), BytesIO()
