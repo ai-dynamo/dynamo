@@ -381,14 +381,7 @@ fn observe_llm_metrics(
         metrics.detokenize_total_latency,
         metrics.detokenize_count,
     );
-    response_collector.set_worker_info_from_parts(
-        metrics.prefill_worker_id,
-        metrics.prefill_dp_rank,
-        metrics.prefill_worker_type.as_deref(),
-        metrics.decode_worker_id,
-        metrics.decode_dp_rank,
-        metrics.decode_worker_type.as_deref(),
-    );
+    response_collector.set_worker_ids(metrics.prefill_worker_id, metrics.decode_worker_id);
 
     if response_collector.is_first_token()
         && metrics.chunk_tokens > 0
@@ -1163,13 +1156,6 @@ mod tests {
             output_tokens: 20,
             chunk_tokens: 5,
             cached_tokens: Some(15),
-            // Unique to this test: the per-worker gauges it reads are process-global.
-            prefill_worker_id: Some(7011),
-            prefill_dp_rank: Some(1),
-            prefill_worker_type: Some(WORKER_TYPE_PREFILL.to_string()),
-            decode_worker_id: Some(7022),
-            decode_dp_rank: Some(2),
-            decode_worker_type: Some(WORKER_TYPE_DECODE.to_string()),
             tokenize_latency: Some(Duration::from_millis(8)),
             detokenize_total_latency: Some(Duration::from_micros(100)),
             detokenize_count: Some(2),
@@ -1207,21 +1193,6 @@ mod tests {
             http_queue_guard.is_none(),
             "first positive chunk should release HTTP queue guard"
         );
-        // The first chunk attributes TTFT and its input tokens to the prefill worker.
-        // With the prefill and decode fields crossed, these two series stay at 0.
-        let prefill_labels = &["7011", "1", WORKER_TYPE_PREFILL];
-        assert!(
-            WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE
-                .with_label_values(prefill_labels)
-                .get()
-                > 0.0
-        );
-        assert_eq!(
-            WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE
-                .with_label_values(prefill_labels)
-                .get(),
-            10
-        );
         let event = result
             .unwrap()
             .expect("typed metrics data chunk should still produce an SSE event");
@@ -1233,8 +1204,7 @@ mod tests {
         assert!(json.get("tool_call_completion").is_none());
         assert!(json.get("model_eos").is_none());
 
-        // The second chunk attributes inter-token latency to the decode worker. Look for
-        // the series: `with_label_values` would create it, and the latency can be tiny.
+        // A second chunk records inter-token latency.
         let mut second = make_chat_stream_annotated("again");
         second.data.as_mut().unwrap().llm_metrics = Some(LLMMetricAnnotation {
             input_tokens: 10,
@@ -1249,27 +1219,6 @@ mod tests {
             ReasoningField::default(),
         )
         .unwrap();
-        let decode_labels = [
-            ("worker_id", "7022"),
-            ("dp_rank", "2"),
-            ("worker_type", WORKER_TYPE_DECODE),
-        ];
-        assert!(
-            WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE
-                .collect()
-                .iter()
-                .flat_map(|family| family.get_metric())
-                .any(|metric| {
-                    decode_labels.iter().all(|(name, value)| {
-                        metric
-                            .get_label()
-                            .iter()
-                            .any(|label| label.name() == *name && label.value() == *value)
-                    })
-                }),
-            "inter-token latency should be labelled with the decode worker"
-        );
-
         drop(collector);
 
         let metric_families = registry.gather();

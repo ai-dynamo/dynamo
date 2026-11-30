@@ -216,16 +216,6 @@ class frontend_service:
     # Active requests booked per worker, labeled by request phase
     # Gauge metric split into `prefill` (not yet marked prefill-complete) and `decode`
     WORKER_ACTIVE_REQUESTS = "worker_active_requests"
-    # Last observed time to first token per worker (in seconds)
-    # Gauge metric tracking the most recent TTFT for each worker
-    WORKER_LAST_TIME_TO_FIRST_TOKEN_SECONDS = "worker_last_time_to_first_token_seconds"
-    # Last observed input sequence tokens per worker
-    # Gauge metric tracking the input token count from the same request as WORKER_LAST_TIME_TO_FIRST_TOKEN_SECONDS
-    # Updated atomically with TTFT to correlate latency with input size
-    WORKER_LAST_INPUT_SEQUENCE_TOKENS = "worker_last_input_sequence_tokens"
-    # Last observed inter-token latency per worker (in seconds)
-    # Gauge metric tracking the most recent ITL for each worker
-    WORKER_LAST_INTER_TOKEN_LATENCY_SECONDS = "worker_last_inter_token_latency_seconds"
     # Number of requests pending in the router's scheduler queue (gauge per worker_type)
     ROUTER_QUEUE_PENDING_REQUESTS = "router_queue_pending_requests"
     # Number of replicas allocated for a LoRA adapter (gauge per LoRA)

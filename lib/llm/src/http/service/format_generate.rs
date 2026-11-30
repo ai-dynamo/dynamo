@@ -183,7 +183,7 @@ impl GenerateMetricCollector {
         }
     }
 
-    /// Copy routed worker labels once, after the tracker has populated them.
+    /// Copy the routed worker IDs once, after the tracker has populated them.
     fn observe_worker_info(&mut self) {
         if self.worker_info_observed {
             return;
@@ -192,14 +192,8 @@ impl GenerateMetricCollector {
         let Some(worker) = self.tracker.get_worker_info() else {
             return;
         };
-        self.response.set_worker_info(
-            worker.prefill_worker_id,
-            worker.prefill_dp_rank,
-            self.tracker.prefill_worker_type().map(String::from),
-            worker.decode_worker_id,
-            worker.decode_dp_rank,
-            self.tracker.decode_worker_type().map(String::from),
-        );
+        self.response
+            .set_worker_ids(worker.prefill_worker_id, worker.decode_worker_id);
         self.worker_info_observed = true;
     }
 
