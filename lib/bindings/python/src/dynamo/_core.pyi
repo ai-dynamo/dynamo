@@ -921,7 +921,12 @@ class SelectionService:
     def loads(
         self, *, model_name: Optional[str] = None, routing_group: Optional[str] = None
     ) -> JsonLike:
-        """Current per-model active load (pending counts + per-worker potential loads)."""
+        """Current per-model active load (pending counts + per-worker potential loads).
+
+        Each model entry also has `expired_requests`, the requests removed by expiry
+        since the service started. A worker row with an active request also has
+        `oldest_request_age_secs`.
+        """
         ...
 
     async def potential_loads(self, request: JsonLike) -> JsonLike:

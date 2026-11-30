@@ -1088,6 +1088,10 @@ impl SelectionService {
     }
 
     /// Current per-model active load (pending counts + per-worker potential loads).
+    ///
+    /// Each model entry also has `expired_requests`, the requests removed by expiry since
+    /// the service started. A worker row with an active request also has
+    /// `oldest_request_age_secs`.
     #[pyo3(signature = (*, model_name = None, routing_group = None))]
     fn loads(
         &self,
