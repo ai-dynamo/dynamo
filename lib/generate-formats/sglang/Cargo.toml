@@ -12,6 +12,7 @@ repository.workspace = true
 description = "SGLang client format for Dynamo /generate"
 
 [dependencies]
+dynamo-metrics = { workspace = true }
 tracing = { workspace = true }
 dynamo-protocols = { workspace = true }
 dynamo-llm = { workspace = true }
