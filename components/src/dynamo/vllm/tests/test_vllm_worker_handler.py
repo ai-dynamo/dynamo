@@ -864,27 +864,40 @@ def _make_decode_handler(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("input_ids", "engine_ids", "opted_in", "first_chunk_only"),
+    ("input_ids", "engine_ids", "fields", "first_chunk_only"),
     [
-        ([1, 99, 2], [1, 99, 99, 99, 2], True, False),
-        ([1, 99, 2], [1, 99, 99, 99, 2], True, True),
-        ([1, 99, 99, 99, 2], [1, 99, 99, 99, 2], True, False),
-        ([1, 99, 2], [1, 99, 99, 99, 2], False, False),
+        ([1, 99, 2], [1, 99, 99, 99, 2], ["engine_data"], False),
+        ([1, 99, 2], [1, 99, 99, 99, 2], ["engine_data"], True),
+        (
+            [1, 99, 99, 99, 2],
+            [1, 99, 99, 99, 2],
+            ["engine_data", "monitor_scores"],
+            False,
+        ),
+        ([1, 99, 2], [1, 99, 99, 99, 2], [], False),
+        ([1, 99, 2], [1, 99, 99, 99, 2], ["monitor_scores"], False),
     ],
-    ids=["engine-expands", "first-chunk-prompt", "already-expanded", "opt-out"],
+    ids=[
+        "engine-expands",
+        "first-chunk-prompt",
+        "already-expanded",
+        "opt-out",
+        "monitor-only",
+    ],
 )
 async def test_engine_data_uses_effective_engine_prompt(
-    input_ids, engine_ids, opted_in, first_chunk_only
+    input_ids, engine_ids, fields, first_chunk_only, monkeypatch
 ):
+    monkeypatch.setenv("DYN_MONITOR_SCORES_OWNER", "replica-a")
     handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
     request = {
+        "id": "chatcmpl-public",
         "token_ids": input_ids,
         "sampling_options": {},
         "stop_conditions": {"max_tokens": 2},
         "output_options": {"logprobs": 1},
     }
-    if opted_in:
-        request["nvext"] = {"extra_fields": ["engine_data"]}
+    request["extra_args"] = {"nvext": {"extra_fields": fields}}
     handler._multimodal_request_processor.prepare_input = AsyncMock(
         return_value=PreparedMultimodalInput(
             request=request, multi_modal_data=None, mm_processor_kwargs=None
@@ -896,7 +909,8 @@ async def test_engine_data_uses_effective_engine_prompt(
     handler._resolve_lora_request = MagicMock(return_value=None)
     handler._abort_monitor = MagicMock(return_value=nullcontext())
 
-    async def fake_generate(*args, **kwargs):
+    async def fake_generate(prompt, sampling_params, request_id, **kwargs):
+        assert request_id == "req-engine-prompt"
         for i, token in enumerate([11, 12]):
             yield RequestOutput(
                 request_id="req-engine-prompt",
@@ -917,7 +931,13 @@ async def test_engine_data_uses_effective_engine_prompt(
                 finished=bool(i),
             )
 
-    handler.engine_client = SimpleNamespace(generate=fake_generate, tokenizer=None)
+    handler.engine_client = SimpleNamespace(
+        generate=fake_generate,
+        tokenizer=None,
+        vllm_config=SimpleNamespace(
+            activation_monitor_config=SimpleNamespace(sidecar="ipc:///scorer")
+        ),
+    )
     chunks = [
         chunk
         async for chunk in handler._generate_token_mode(
@@ -925,14 +945,43 @@ async def test_engine_data_uses_effective_engine_prompt(
         )
     ]
     assert [chunk["token_ids"] for chunk in chunks] == [[11], [12]]
-    assert "engine_data" not in chunks[0]
-    if opted_in:
+    if "monitor_scores" in fields:
+        assert chunks[0]["engine_data"].pop("monitor_scores") == {
+            "owner": "replica-a",
+            "rid": "req-engine-prompt",
+        }
+    assert "monitor_scores" not in chunks[-1].get("engine_data", {})
+    assert not chunks[0].get("engine_data")
+    if "engine_data" in fields:
         metadata = chunks[-1]["engine_data"]
         assert metadata["prompt_token_ids"] == engine_ids
         assert metadata["completion_token_ids"] == [11, 12]
         assert metadata["completion_logprobs"] == pytest.approx([-0.1, -0.2])
     else:
-        assert "engine_data" not in chunks[-1]
+        assert "completion_token_ids" not in chunks[-1].get("engine_data", {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "n", "sidecar", "error"),
+    [
+        ("AGGREGATED", 2, "ipc:///scorer", "n=1"),
+        ("AGGREGATED", 1, None, "sidecar"),
+        ("DECODE", 1, "ipc:///scorer", "aggregated"),
+    ],
+)
+async def test_monitor_scores_reject_unavailable_handle(mode, n, sidecar, error):
+    handler = _make_decode_handler(disaggregation_mode=mode)
+    handler.engine_client = MagicMock()
+    handler.engine_client.vllm_config.activation_monitor_config.sidecar = sidecar
+    request = {
+        "token_ids": [1],
+        "sampling_options": {"n": n},
+        "nvext": {"extra_fields": ["monitor_scores"]},
+    }
+    with pytest.raises(mod.InvalidArgument, match=error):
+        await anext(handler._generate_token_mode(request, MagicMock(), "req-1"))
+    handler.engine_client.generate.assert_not_called()
 
 
 @pytest.mark.asyncio

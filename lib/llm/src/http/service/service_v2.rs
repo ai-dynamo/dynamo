@@ -1460,6 +1460,14 @@ impl HttpServiceConfigBuilder {
                 state.cancel_token().clone(),
             )?);
         }
+        if let Some(endpoints) = std::env::var_os(env_llm::DYN_MONITOR_SCORES_ENDPOINTS) {
+            system_routes.push(super::monitor_scores::router(
+                endpoints
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("DYN_MONITOR_SCORES_ENDPOINTS must be UTF-8"))?,
+                state.cancel_token().clone(),
+            )?);
+        }
         let mut system_router = axum::Router::new();
         for (route_docs, route) in system_routes {
             append_route_docs(&mut all_docs, &mut seen_route_docs, route_docs)?;

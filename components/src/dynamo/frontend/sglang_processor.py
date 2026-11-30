@@ -1014,6 +1014,8 @@ class SglangProcessor:
         post_proc_total_ms = 0.0
         created_ts = int(time.time())
         stream_interval = self.stream_interval
+        include_monitor_scores = nvext_extra_field_requested(request, "monitor_scores")
+        monitor_scores = None
         prompt_logprobs = PromptLogprobsAccumulator(request)
         logprobs_count = _request_logprobs_count(request)
         include_completion_ids = nvext_extra_field_requested(
@@ -1058,7 +1060,7 @@ class SglangProcessor:
                 nonlocal pending_token_ids
                 nonlocal pending_log_probs
                 nonlocal pending_top_logprobs
-                nonlocal completion_ids
+                nonlocal completion_ids, monitor_scores
                 nonlocal latest_usage
                 nonlocal first_chunk
                 nonlocal post_proc_total_ms
@@ -1137,6 +1139,9 @@ class SglangProcessor:
                         completion_ids = []
                     if include_prompt_ids and (finish_reason or post.locally_finished):
                         response_nvext["prompt_token_ids"] = tokens
+                    if monitor_scores is not None:
+                        response_nvext["monitor_scores"] = monitor_scores
+                        monitor_scores = None
                     if response_nvext:
                         dynamo_out["nvext"] = response_nvext
 
@@ -1230,6 +1235,11 @@ class SglangProcessor:
                     break
                 finish_reason = _map_finish_reason(raw_finish_reason)
                 backend_finished = raw_finish_reason is not None
+                if include_monitor_scores:
+                    monitor_scores = (engine_response.get("engine_data") or {}).get(
+                        "monitor_scores"
+                    )
+                    include_monitor_scores = monitor_scores is None
                 prompt_logprobs.update(engine_response)
                 if usage := engine_response.get("completion_usage"):
                     update_usage_metadata(latest_usage, usage)

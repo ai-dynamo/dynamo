@@ -23,6 +23,7 @@ mod batch_proxy;
 mod decision_lifecycle;
 mod image_edits;
 pub mod metadata;
+mod monitor_scores;
 mod openai;
 mod transcriptions;
 
