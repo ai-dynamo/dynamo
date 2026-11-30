@@ -279,7 +279,8 @@ where
             Retry::Again(reason) => reason,
         };
         let now = Instant::now();
-        let retry_at = now + retry_interval;
+        // A retry the clock cannot represent is past any deadline.
+        let retry_at = now.checked_add(retry_interval).unwrap_or(deadline);
         if retry_at >= deadline {
             return Err(timed_out(reason));
         }
@@ -878,6 +879,28 @@ mod tests {
         let error = super::retry_unavailable::<(), _>(
             interval,
             Instant::now() + Duration::from_millis(50),
+            || async move { Err(unbound()) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::CannotConnect)
+        );
+        assert!(
+            error.to_string().contains("within the startup deadline"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retry_interval_past_the_clocks_range_ends_the_wait() {
+        // `now + Duration::MAX` overflows. The wait ends as it does for any
+        // retry that would start after the deadline.
+        let unbound = || status_to_dynamo("GetServerInfo", tonic::Status::unavailable("unbound"));
+        let error = super::retry_unavailable::<(), _>(
+            Duration::MAX,
+            Instant::now() + Duration::from_secs(60),
             || async move { Err(unbound()) },
         )
         .await
