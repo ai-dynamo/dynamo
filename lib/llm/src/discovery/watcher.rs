@@ -206,7 +206,8 @@ const GENERATE_MIGRATION_LIMIT: u32 = 0;
 ///
 /// `PushRouter::generate` selects a worker by router mode and does not read the request, so
 /// another worker of the set could answer a request that names its worker. A request that
-/// names a worker goes to that worker or fails, as it does through the routing host.
+/// names a worker goes to that worker or fails, as it does through the routing host: the
+/// worker must be dispatchable, and the request is booked against it until its stream ends.
 struct NamedWorkerEngine<Req, Resp>(PushRouter<Req, Resp>)
 where
     Req: Data + Serialize,
@@ -220,7 +221,11 @@ where
 {
     async fn generate(&self, request: SingleIn<Req>) -> Result<ManyOut<Resp>, Error> {
         match NamedWorkers::from_nvext(request.nvext()).worker {
-            Some(worker_id) => self.0.dispatch_exact(request, worker_id).await,
+            Some(worker_id) => self
+                .0
+                .select_and_dispatch_exact(request, Some(worker_id), |_, _| Ok(()))
+                .await
+                .map(|((), stream)| stream),
             None => self.0.generate(request).await,
         }
     }

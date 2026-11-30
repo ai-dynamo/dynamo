@@ -192,36 +192,27 @@ type WorkerSetMap = HashMap<String, Arc<WorkerSet>>;
 pub struct NamedWorkers {
     /// The decode or aggregated worker: `decode_worker_id`, else `backend_instance_id`.
     pub worker: Option<u64>,
-    /// The prefill worker: `prefill_worker_id`, else `backend_instance_id`.
+    /// The prefill worker: `prefill_worker_id`. The generic `backend_instance_id` names no
+    /// prefill worker. The worker header sets it on every request that names a decode
+    /// worker, and the prefill router reads `prefill_worker_id` alone when it decides
+    /// whether a request has a preselected prefill worker.
     pub prefill: Option<u64>,
 }
 
 impl NamedWorkers {
-    /// The worker of each phase, resolved as the routing host resolves it: the ID of the
-    /// phase, else the generic `backend_instance_id`. See
-    /// [`crate::session_affinity::explicit_target`].
-    fn resolve(backend: Option<u64>, decode: Option<u64>, prefill: Option<u64>) -> Self {
-        Self {
-            worker: decode.or(backend),
-            prefill: prefill.or(backend),
-        }
-    }
-
     /// The workers `nvext` names, once the frontend has merged the routing headers into it.
     pub fn from_nvext(nvext: Option<&crate::protocols::common::extensions::NvExt>) -> Self {
         let Some(nvext) = nvext else {
             return Self::default();
         };
-        Self::resolve(
-            nvext.backend_instance_id,
-            nvext.decode_worker_id,
-            nvext.prefill_worker_id,
-        )
+        Self {
+            worker: nvext.decode_worker_id.or(nvext.backend_instance_id),
+            prefill: nvext.prefill_worker_id,
+        }
     }
 
     /// The workers a request names before the frontend has merged the routing headers into
-    /// its `nvext`. Headers win, as they do in that merge, where the worker header replaces
-    /// both `decode_worker_id` and `backend_instance_id`. Names nothing when client `nvext`
+    /// its `nvext`. Headers win, as they do in that merge. Names nothing when client `nvext`
     /// is disabled.
     pub fn from_request(
         nvext: Option<&crate::protocols::common::extensions::NvExt>,
@@ -231,23 +222,29 @@ impl NamedWorkers {
         if !nvext_enabled {
             return Self::default();
         }
+        let body = Self::from_nvext(nvext);
         let (worker, prefill) = crate::protocols::common::extensions::worker_id_headers(headers);
-        Self::resolve(
-            worker.or(nvext.and_then(|nvext| nvext.backend_instance_id)),
-            worker.or(nvext.and_then(|nvext| nvext.decode_worker_id)),
-            prefill.or(nvext.and_then(|nvext| nvext.prefill_worker_id)),
-        )
+        Self {
+            worker: worker.or(body.worker),
+            prefill: prefill.or(body.prefill),
+        }
     }
 
     fn is_empty(&self) -> bool {
         self.worker.is_none() && self.prefill.is_none()
     }
 
+    /// Whether the request names a worker of `worker_set` for the role of that set: a
+    /// Prefill WorkerSet by the prefill worker, any other by the decode or aggregated
+    /// worker. An instance ID belongs to a runtime, and one runtime can serve both roles, so
+    /// the ID alone does not say which role the request names.
     fn names(&self, worker_set: &WorkerSet) -> bool {
-        self.worker
-            .into_iter()
-            .chain(self.prefill)
-            .any(|worker_id| worker_set.has_dispatchable_worker(worker_id))
+        let named = if is_prefill_set(worker_set) {
+            self.prefill
+        } else {
+            self.worker
+        };
+        named.is_some_and(|worker_id| worker_set.has_dispatchable_worker(worker_id))
     }
 
     /// How many workers of `worker_set` this request can use: the routable ones, and the
@@ -262,9 +259,14 @@ impl NamedWorkers {
     }
 }
 
+fn is_prefill_set(worker_set: &WorkerSet) -> bool {
+    worker_set.card().effective_worker_type() == crate::worker_type::WorkerType::Prefill
+}
+
 /// How a request that names workers is served. See [`Model::resolve_named`].
 enum NamedSelection<'a> {
-    /// No WorkerSet owns a worker the request names, so the request is selected as any other.
+    /// The request names no prefill worker, and no WorkerSet owns the decode or aggregated
+    /// worker it names, so the request is selected as any other.
     Unowned,
     /// The WorkerSets that serve the request. Empty when the WorkerSets that own the named
     /// workers cannot serve it.
@@ -667,7 +669,9 @@ impl Model {
     ///
     /// A request that names a worker some WorkerSet owns is served by that worker's namespace
     /// or not at all: another namespace that is ready does not make the request servable. A
-    /// request that names no worker, or one that no WorkerSet owns, is ready as any other.
+    /// request that names a prefill worker that no WorkerSet owns is not servable either. A
+    /// request that names no worker, or a decode or aggregated worker that no WorkerSet
+    /// owns, is ready as any other.
     pub fn has_ready_workers_for(&self, named: NamedWorkers) -> bool {
         if named.is_empty() {
             return self.has_ready_workers();
@@ -680,63 +684,81 @@ impl Model {
 
     /// Find the WorkerSets that serve a request that names `named`.
     ///
-    /// One pass over the WorkerSets finds the owners of the named workers. Readiness is then
-    /// evaluated in the owners' namespace alone, with the held workers of the named
-    /// WorkerSets counted. See [`NamedWorkers::usable_workers`].
+    /// One pass over the WorkerSets finds the owners of the named workers. An instance ID
+    /// belongs to a runtime, so several WorkerSets can own one worker, one for each endpoint
+    /// that the runtime serves. All of them stay candidates, and the engine lookup chooses
+    /// the ones with the requested endpoint.
     ///
-    /// The WorkerSet that owns the named decode or aggregated worker serves the request. A
-    /// request that names only a prefill worker is served by the WorkerSets of that
-    /// namespace whose prefill hop is bound to the owning Prefill WorkerSet. A named prefill
-    /// worker always needs such a hop: an aggregated pipeline, or a decode pipeline whose
-    /// prefill target topology reconciliation has cleared, answers without the prefill
-    /// worker and is not a candidate.
+    /// Readiness is evaluated in the owners' namespaces alone, with the held workers of the
+    /// named WorkerSets counted. See [`NamedWorkers::usable_workers`]. The WorkerSets that
+    /// own the named decode or aggregated worker serve the request. A request that names
+    /// only a prefill worker is served by any WorkerSet of that worker's namespace.
+    ///
+    /// Either way, a request that names a prefill worker is served only through a prefill
+    /// hop that is bound to a WorkerSet that owns that worker. An aggregated pipeline, and a
+    /// decode pipeline whose prefill target topology reconciliation has cleared, answer
+    /// without the prefill worker. Neither is a candidate, and neither is a pipeline of any
+    /// kind when no WorkerSet owns the named prefill worker.
     fn resolve_named<'a>(
         &self,
         worker_sets: &'a WorkerSetMap,
         named: NamedWorkers,
     ) -> NamedSelection<'a> {
-        let mut serving_owner = None;
-        let mut prefill_owner = None;
+        let mut serving_owners = Vec::new();
+        let mut prefill_owners = Vec::new();
         for ws in worker_sets.values().map(Arc::as_ref) {
-            let owns =
-                |worker_id: Option<u64>| worker_id.is_some_and(|id| ws.has_dispatchable_worker(id));
-            if ws.card().effective_worker_type() == crate::worker_type::WorkerType::Prefill {
-                if prefill_owner.is_none() && owns(named.prefill) {
-                    prefill_owner = Some(ws);
-                }
-            } else if serving_owner.is_none() && owns(named.worker) {
-                serving_owner = Some(ws);
+            if !named.names(ws) {
+                continue;
+            }
+            if is_prefill_set(ws) {
+                prefill_owners.push(ws);
+            } else {
+                serving_owners.push(ws);
             }
         }
-        let Some(owner) = serving_owner.or(prefill_owner) else {
-            return NamedSelection::Unowned;
+        if named.prefill.is_some() && prefill_owners.is_empty() {
+            return NamedSelection::Owned(Vec::new());
+        }
+        let owners = if serving_owners.is_empty() {
+            &prefill_owners
+        } else {
+            &serving_owners
         };
-
-        // A decode worker and a prefill worker of two namespaces are not one pipeline.
-        let namespace = owner.namespace();
-        if prefill_owner.is_some_and(|prefill| prefill.namespace() != namespace) {
-            return NamedSelection::Owned(Vec::new());
+        let mut namespaces: Vec<&str> = owners.iter().map(|ws| ws.namespace()).collect();
+        if namespaces.is_empty() {
+            return NamedSelection::Unowned;
         }
-        let in_namespace = Self::sets_in_namespace(worker_sets, namespace);
-        if !self
-            .evaluate_namespace_counting(&in_namespace, |ws| named.usable_workers(ws))
-            .ready
-        {
-            return NamedSelection::Owned(Vec::new());
-        }
+        namespaces.sort_unstable();
+        namespaces.dedup();
 
-        let reaches_prefill =
-            |ws: &WorkerSet| prefill_owner.is_none_or(|prefill| ws.prefill_hop_targets(prefill));
-        NamedSelection::Owned(match serving_owner {
-            Some(ws) => Some(ws)
-                .filter(|ws| reaches_prefill(ws))
-                .into_iter()
-                .collect(),
-            None => in_namespace
-                .into_iter()
-                .filter(|ws| reaches_prefill(ws))
-                .collect(),
-        })
+        let mut serving = Vec::new();
+        for namespace in namespaces {
+            let in_namespace = Self::sets_in_namespace(worker_sets, namespace);
+            if !self
+                .evaluate_namespace_counting(&in_namespace, |ws| named.usable_workers(ws))
+                .ready
+            {
+                continue;
+            }
+            // A decode worker and a prefill worker of two namespaces are not one pipeline.
+            let reaches_prefill = |ws: &WorkerSet| {
+                named.prefill.is_none()
+                    || prefill_owners.iter().any(|prefill| {
+                        prefill.namespace() == namespace && ws.prefill_hop_targets(prefill)
+                    })
+            };
+            let candidates = if serving_owners.is_empty() {
+                in_namespace
+            } else {
+                serving_owners
+                    .iter()
+                    .copied()
+                    .filter(|ws| ws.namespace() == namespace)
+                    .collect()
+            };
+            serving.extend(candidates.into_iter().filter(|ws| reaches_prefill(ws)));
+        }
+        NamedSelection::Owned(serving)
     }
 
     /// Structured per-namespace worker readiness for this model — the data
@@ -1280,8 +1302,8 @@ impl Model {
     /// A request that names a worker some WorkerSet owns is served by the WorkerSets
     /// [`Self::resolve_named`] finds, with the held workers of a named WorkerSet counted, or
     /// by none: it never falls back to a WorkerSet that cannot reach the named worker. A
-    /// request that names no worker, or one that no WorkerSet owns, is selected as usual. The
-    /// routing host then rejects a name it does not know.
+    /// request that names no worker, or a decode or aggregated worker that no WorkerSet
+    /// owns, is selected as usual. The routing host then rejects a name it does not know.
     fn select_worker_set_for<T, F>(&self, named: NamedWorkers, extract: F) -> Option<T>
     where
         F: Fn(&WorkerSet) -> Option<T>,
@@ -3491,21 +3513,24 @@ mod tests {
             assert_eq!(model.select_worker_set_for(one_named, namespace_of), None);
         }
 
-        // Naming both reaches the pair. So does the generic worker ID next to the decode
-        // one, because the routing host uses it for the prefill phase.
-        let generic_prefill =
+        // Naming both reaches the pair.
+        assert!(model.has_ready_workers_for(DECODE_AND_PREFILL));
+        assert_eq!(
+            model
+                .select_worker_set_for(DECODE_AND_PREFILL, namespace_of)
+                .as_deref(),
+            Some("new")
+        );
+        // The generic worker ID next to the decode one names no prefill worker, so the held
+        // prefill worker is left to automatic selection.
+        let generic =
             NamedWorkers::from_nvext(Some(&crate::protocols::common::extensions::NvExt {
                 decode_worker_id: Some(7),
                 backend_instance_id: Some(8),
                 ..Default::default()
             }));
-        for both in [DECODE_AND_PREFILL, generic_prefill] {
-            assert!(model.has_ready_workers_for(both));
-            assert_eq!(
-                model.select_worker_set_for(both, namespace_of).as_deref(),
-                Some("new")
-            );
-        }
+        assert_eq!(generic, named(7));
+        assert!(!model.has_ready_workers_for(generic));
 
         // With the decode worker released, naming the held prefill worker is enough, and
         // the request is served by the namespace's decode WorkerSet.
@@ -3663,6 +3688,157 @@ mod tests {
         runtime.shutdown();
     }
 
+    /// A request that names a prefill worker is refused when no WorkerSet owns that worker,
+    /// for example once the worker has left. An aggregated worker named next to it would
+    /// answer alone, and so would any ready aggregated WorkerSet.
+    #[tokio::test]
+    async fn a_named_prefill_worker_that_no_worker_set_owns_is_refused() {
+        let (runtime, component) = topology_component("named-prefill-gone").await;
+        let model = Model::new("llama".to_string());
+        let (aggregated, _aggregated_routable, _aggregated_dispatch) =
+            ws_with_held("a", WorkerType::Aggregated, vec![], vec![], vec![7]);
+        let (mut decode, _decode_routable, _decode_dispatch) = ws_with_held(
+            "b",
+            WorkerType::Decode,
+            vec![vec![WorkerType::Prefill]],
+            vec![1],
+            vec![],
+        );
+        let (mut prefill, _prefill_routable, prefill_dispatch) = ws_with_held_keyed(
+            "b",
+            "mdc-b-prefill",
+            WorkerType::Prefill,
+            vec![vec![WorkerType::Decode]],
+            vec![],
+            vec![8],
+        );
+        let _hop = bind_prefill_hop(&mut decode, &mut prefill, component.endpoint("prefill"));
+        model.add_worker_set("a".to_string(), aggregated);
+        model.add_worker_set("b".to_string(), decode);
+        model.add_worker_set("b:prefill".to_string(), prefill);
+
+        // Worker 8 is owned, in another namespace than worker 7.
+        assert!(!model.has_ready_workers_for(DECODE_AND_PREFILL));
+
+        // Worker 8 leaves and its WorkerSet stays registered. The request is still refused.
+        prefill_dispatch
+            .send(dynamo_runtime::component::DispatchableInstances::default())
+            .unwrap();
+        for unreachable in [DECODE_AND_PREFILL, PREFILL_ONLY] {
+            assert!(!model.has_ready_workers_for(unreachable));
+            assert_eq!(model.select_worker_set_for(unreachable, namespace_of), None);
+            assert!(matches!(
+                model.get_chat_engine_with_parsing(unreachable),
+                Err(ModelManagerError::ModelUnavailable(_))
+            ));
+        }
+
+        // A request that names only the aggregated worker is served, by either field.
+        let generic =
+            NamedWorkers::from_nvext(Some(&crate::protocols::common::extensions::NvExt {
+                backend_instance_id: Some(7),
+                ..Default::default()
+            }));
+        assert_eq!(generic, named(7));
+        assert_eq!(
+            model
+                .select_worker_set_for(generic, namespace_of)
+                .as_deref(),
+            Some("a")
+        );
+        runtime.shutdown();
+    }
+
+    /// An instance ID belongs to a runtime, so the WorkerSets of two endpoints of one runtime
+    /// own the same worker. A request that names it is served by the one that has the
+    /// requested endpoint, whichever the search meets first.
+    #[test]
+    fn a_named_worker_is_served_by_the_worker_set_with_the_requested_endpoint() {
+        let only = |mdcsum: &'static str| {
+            move |ws: &WorkerSet| (ws.mdcsum() == mdcsum).then(|| mdcsum.to_string())
+        };
+        // The search order follows the map's hash seed, which differs from model to model.
+        for _ in 0..32 {
+            let model = Model::new("llama".to_string());
+            let (chat, _chat_routable, _chat_dispatch) = ws_with_held_keyed(
+                "ns",
+                "chat",
+                WorkerType::Aggregated,
+                vec![],
+                vec![],
+                vec![7],
+            );
+            let (completions, _completions_routable, _completions_dispatch) = ws_with_held_keyed(
+                "ns",
+                "completions",
+                WorkerType::Aggregated,
+                vec![],
+                vec![],
+                vec![7],
+            );
+            model.add_worker_set("ns:chat".to_string(), chat);
+            model.add_worker_set("ns:completions".to_string(), completions);
+
+            assert!(model.has_ready_workers_for(named(7)));
+            for endpoint in ["chat", "completions"] {
+                assert_eq!(
+                    model
+                        .select_worker_set_for(named(7), only(endpoint))
+                        .as_deref(),
+                    Some(endpoint)
+                );
+            }
+        }
+    }
+
+    /// A decode and a prefill endpoint of one runtime share an instance ID. Naming the worker
+    /// for one phase does not count its held workers for the other phase, which is selected
+    /// automatically.
+    #[tokio::test]
+    async fn a_held_worker_counts_only_for_the_phase_the_request_names() {
+        let (runtime, component) = topology_component("named-phase").await;
+        let model = Model::new("llama".to_string());
+        let (mut decode, _decode_routable, _decode_dispatch) = ws_with_held(
+            "new",
+            WorkerType::Decode,
+            vec![vec![WorkerType::Prefill]],
+            vec![],
+            vec![7],
+        );
+        let (mut prefill, _prefill_routable, _prefill_dispatch) = ws_with_held_keyed(
+            "new",
+            "mdc-new-prefill",
+            WorkerType::Prefill,
+            vec![vec![WorkerType::Decode]],
+            vec![],
+            vec![7],
+        );
+        let _hop = bind_prefill_hop(&mut decode, &mut prefill, component.endpoint("prefill"));
+        model.add_worker_set("new".to_string(), decode);
+        model.add_worker_set("new:prefill".to_string(), prefill);
+
+        let prefill_only = NamedWorkers {
+            worker: None,
+            prefill: Some(7),
+        };
+        for one_phase in [named(7), prefill_only] {
+            assert!(!model.has_ready_workers_for(one_phase));
+            assert_eq!(model.select_worker_set_for(one_phase, namespace_of), None);
+        }
+        let both_phases = NamedWorkers {
+            worker: Some(7),
+            prefill: Some(7),
+        };
+        assert!(model.has_ready_workers_for(both_phases));
+        assert_eq!(
+            model
+                .select_worker_set_for(both_phases, namespace_of)
+                .as_deref(),
+            Some("new")
+        );
+        runtime.shutdown();
+    }
+
     #[test]
     fn named_workers_follow_the_routing_header_merge() {
         use crate::protocols::common::extensions::{
@@ -3676,8 +3852,7 @@ mod tests {
             prefill_worker_id: Some(3),
             ..Default::default()
         };
-        // The worker of a phase wins over the generic backend instance, as it does when
-        // routing.
+        // The decode worker wins over the generic backend instance, as it does when routing.
         assert_eq!(
             NamedWorkers::from_nvext(Some(&nvext)),
             NamedWorkers {
@@ -3685,19 +3860,13 @@ mod tests {
                 prefill: Some(3),
             }
         );
-        // The generic backend instance names the worker of each phase that has no ID of its
-        // own.
+        // The generic backend instance names the decode or aggregated worker. It names no
+        // prefill worker, even next to a decode worker ID.
         let backend_only = NvExt {
             backend_instance_id: Some(1),
             ..Default::default()
         };
-        assert_eq!(
-            NamedWorkers::from_nvext(Some(&backend_only)),
-            NamedWorkers {
-                worker: Some(1),
-                prefill: Some(1),
-            }
-        );
+        assert_eq!(NamedWorkers::from_nvext(Some(&backend_only)), named(1));
         let decode_and_backend = NvExt {
             backend_instance_id: Some(8),
             decode_worker_id: Some(7),
@@ -3705,15 +3874,11 @@ mod tests {
         };
         assert_eq!(
             NamedWorkers::from_nvext(Some(&decode_and_backend)),
-            NamedWorkers {
-                worker: Some(7),
-                prefill: Some(8),
-            }
+            named(7)
         );
         assert!(NamedWorkers::from_nvext(None).is_empty());
 
-        // Headers override the body. The worker header replaces the generic ID too, so it
-        // names the prefill worker unless the request names one.
+        // Headers override the body. The worker header names no prefill worker either.
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(HEADER_WORKER_INSTANCE_ID, "7".parse().unwrap());
         assert_eq!(
@@ -3725,10 +3890,7 @@ mod tests {
         );
         assert_eq!(
             NamedWorkers::from_request(Some(&backend_only), &headers, true),
-            NamedWorkers {
-                worker: Some(7),
-                prefill: Some(7),
-            }
+            named(7)
         );
         let worker_header = headers.clone();
         headers.insert(HEADER_PREFILL_INSTANCE_ID, "8".parse().unwrap());

@@ -1783,7 +1783,8 @@ mod tests {
         request.nvext = Some(serde_json::json!({
             "token_data": vec![42u32; 1024],
             "decode_worker_id": 7,
-            "backend_instance_id": 8,
+            "prefill_worker_id": 8,
+            "backend_instance_id": 9,
         }));
         let named = NamedWorkers {
             worker: Some(7),
@@ -1809,7 +1810,7 @@ mod tests {
             named_workers(&request, &worker_header, true),
             NamedWorkers {
                 worker: Some(9),
-                prefill: Some(9),
+                prefill: Some(8),
             }
         );
 

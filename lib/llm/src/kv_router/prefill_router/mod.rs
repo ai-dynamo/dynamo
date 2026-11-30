@@ -199,6 +199,20 @@ fn prefill_activation_pending_error(model_name: &str, namespace: &str) -> anyhow
         .into()
 }
 
+/// Build the retryable error for a request that names a prefill worker and reaches a router
+/// with no prefill target. Engine selection checks the target first, and topology
+/// reconciliation can clear it before the request arrives here.
+fn prefill_target_missing_error(model_name: &str, namespace: &str) -> anyhow::Error {
+    DynamoError::builder()
+        .class(ErrorClass::WorkerUnavailable)
+        .message(format!(
+            "prefill routing for model {model_name} in namespace {namespace} has no target for \
+             the prefill worker that the request names"
+        ))
+        .build()
+        .into()
+}
+
 fn extract_bootstrap_info(params: &serde_json::Value) -> Option<BootstrapInfo> {
     let bootstrap_host = params.get("bootstrap_host")?.as_str()?.to_string();
     let bootstrap_port = u16::try_from(params.get("bootstrap_port")?.as_u64()?).ok()?;
@@ -478,6 +492,20 @@ impl
                          forwarding it to decode without a prefill hop"
                     );
                     return Err(prefill_activation_pending_error(
+                        &self.model_name,
+                        &self.namespace,
+                    ));
+                }
+                // The decode backend would answer without the prefill worker that the
+                // request names.
+                ActivationSnapshot::Untargeted
+                    if !query_only
+                        && req
+                            .routing
+                            .as_ref()
+                            .is_some_and(|routing| routing.prefill_worker_id.is_some()) =>
+                {
+                    return Err(prefill_target_missing_error(
                         &self.model_name,
                         &self.namespace,
                     ));
@@ -1158,6 +1186,43 @@ mod tests {
             .generate(SingleIn::new(inference_request()), host.clone())
             .await
             .expect("a deactivated router passes through");
+        assert_eq!(host.requests.load(Ordering::Relaxed), 1);
+    }
+
+    /// Engine selection checks that the prefill hop targets the named prefill worker's
+    /// WorkerSet, and topology reconciliation can clear the target before the request
+    /// reaches this router. The decode backend would then answer without that worker.
+    #[tokio::test]
+    async fn cleared_target_refuses_a_request_that_names_a_prefill_worker() {
+        let router = fresh_decode_router();
+        mark_target_pending(&router);
+        router.set_target(None);
+        assert!(matches!(
+            router.activation_snapshot(),
+            ActivationSnapshot::Untargeted
+        ));
+
+        let host = Arc::new(CountingDecodeHost::default());
+        let mut request = inference_request();
+        request.routing_mut().prefill_worker_id = Some(8);
+        let error = router
+            .generate(SingleIn::new(request), host.clone())
+            .await
+            .expect_err("decode must not answer for the named prefill worker");
+        assert!(
+            match_error_chain(error.as_ref(), &[ErrorType::WorkerUnavailable], &[]),
+            "expected WorkerUnavailable so the error maps to a retryable 503, got: {error}"
+        );
+        assert!(crate::migration::is_migratable(error.as_ref()));
+        assert_eq!(host.requests.load(Ordering::Relaxed), 0);
+
+        // The generic worker ID names no prefill worker, so the request passes through.
+        let mut request = inference_request();
+        request.routing_mut().backend_instance_id = Some(7);
+        router
+            .generate(SingleIn::new(request), host.clone())
+            .await
+            .expect("a request with no named prefill worker passes through");
         assert_eq!(host.requests.load(Ordering::Relaxed), 1);
     }
 
