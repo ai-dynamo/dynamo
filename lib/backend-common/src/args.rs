@@ -124,10 +124,19 @@ pub struct StructuralTagFlag(pub Option<StructuralTagConfig>);
 impl CommonArgs {
     /// The flag's value, or the always-on policy when unset and `on_by_default`.
     pub fn structural_tag(&self, on_by_default: bool) -> Option<StructuralTagConfig> {
-        match &self.dyn_structural_tag {
-            Some(StructuralTagFlag(config)) => config.clone(),
-            None => on_by_default.then(always_on),
-        }
+        resolve_structural_tag(self.dyn_structural_tag.as_ref(), on_by_default)
+    }
+}
+
+/// An explicit structural-tag flag's value, or the always-on policy when there
+/// is no flag and `on_by_default`.
+pub fn resolve_structural_tag(
+    flag: Option<&StructuralTagFlag>,
+    on_by_default: bool,
+) -> Option<StructuralTagConfig> {
+    match flag {
+        Some(StructuralTagFlag(config)) => config.clone(),
+        None => on_by_default.then(always_on),
     }
 }
 

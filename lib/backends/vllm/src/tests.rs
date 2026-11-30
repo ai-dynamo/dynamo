@@ -6,7 +6,7 @@ use tonic_v14 as tonic;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -20,7 +20,7 @@ use dynamo_runtime::discovery::{DiscoveryInstance, DiscoveryQuery, DiscoverySpec
 use dynamo_runtime::distributed::DistributedConfig;
 use dynamo_runtime::traits::DistributedRuntimeProvider;
 use dynamo_runtime::{DistributedRuntime, Runtime};
-use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
+use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use futures::{Stream, StreamExt};
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -30,7 +30,7 @@ use tonic::{Request, Response, Status};
 use tonic_health::ServingStatus as HealthServingStatus;
 
 use crate::client::{CONTROL_SERVICE, INFERENCE_SERVICE, VllmClient};
-use crate::engine::VllmSidecarEngine;
+use crate::engine::{VllmEngine, VllmEngineOptions};
 use crate::model::DiscoveredModel;
 use crate::proto as pb;
 use crate::test_fixtures::*;
@@ -652,7 +652,7 @@ fn engine(
     mode: DisaggregationMode,
     connections: usize,
     model: pb::ModelInfo,
-) -> VllmSidecarEngine {
+) -> VllmEngine {
     engine_with_server_info(endpoint, mode, connections, model, server_info())
 }
 
@@ -662,12 +662,12 @@ fn engine_with_server_info(
     connections: usize,
     model: pb::ModelInfo,
     server: pb::ServerInfo,
-) -> VllmSidecarEngine {
+) -> VllmEngine {
     let transport = GrpcTransportConfig {
         connections: NonZeroUsize::new(connections).expect("non-zero connection count"),
         ..Default::default()
     };
-    VllmSidecarEngine::new(
+    VllmEngine::new(
         GrpcEndpoint::parse(endpoint, "--grpc-endpoint").expect("valid test endpoint"),
         DiscoveredModel::from_proto(model, server).expect("valid discovery"),
         mode,
@@ -712,56 +712,49 @@ async fn runtime_endpoint_with_config(
     endpoint
 }
 
-async fn engine_from_args(
-    endpoint: &str,
-) -> (VllmSidecarEngine, dynamo_backend_common::WorkerConfig) {
-    try_engine_from_args(endpoint, "http://worker:8120")
+/// Options for the vLLM gRPC server at `endpoint`, with default settings.
+fn options(endpoint: &str) -> VllmEngineOptions {
+    VllmEngineOptions::new(
+        GrpcEndpoint::parse(endpoint, "--grpc-endpoint").expect("valid test endpoint"),
+    )
+}
+
+async fn engine_from_options(endpoint: &str) -> (VllmEngine, dynamo_backend_common::WorkerConfig) {
+    try_engine_from_options(endpoint, "http://worker:8120")
         .await
         .expect("bootstrap discovery")
 }
 
-async fn try_engine_from_args(
+async fn try_engine_from_options(
     endpoint: &str,
     http_endpoint: &str,
-) -> Result<
-    (VllmSidecarEngine, dynamo_backend_common::WorkerConfig),
-    dynamo_backend_common::DynamoError,
-> {
-    try_engine_from_args_with_world_size(endpoint, http_endpoint, None).await
+) -> Result<(VllmEngine, dynamo_backend_common::WorkerConfig), dynamo_backend_common::DynamoError> {
+    try_engine_from_options_with_world_size(endpoint, http_endpoint, None).await
 }
 
-async fn try_engine_from_args_with_world_size(
+async fn try_engine_from_options_with_world_size(
     endpoint: &str,
     http_endpoint: &str,
     world_size: Option<u32>,
-) -> Result<
-    (VllmSidecarEngine, dynamo_backend_common::WorkerConfig),
-    dynamo_backend_common::DynamoError,
-> {
-    let mut argv = vec![
-        "dynamo-vllm-sidecar".to_string(),
-        "--grpc-endpoint".to_string(),
-        endpoint.to_string(),
-        "--vllm-http-endpoint".to_string(),
-        http_endpoint.to_string(),
-        "--enable-rl".to_string(),
-        "--grpc-connections".to_string(),
-        "2".to_string(),
-        "--grpc-startup-deadline-secs".to_string(),
-        "5".to_string(),
-        "--grpc-connect-attempt-timeout-secs".to_string(),
-        "1".to_string(),
-    ];
-    if let Some(world_size) = world_size {
-        argv.extend(["--vllm-rl-world-size".to_string(), world_size.to_string()]);
-    }
-    tokio::task::spawn_blocking(move || VllmSidecarEngine::from_args(Some(argv)))
-        .await
-        .expect("bootstrap task")
+) -> Result<(VllmEngine, dynamo_backend_common::WorkerConfig), dynamo_backend_common::DynamoError> {
+    let mut options = options(endpoint);
+    options.vllm_http_endpoint = Some(
+        HttpEndpoint::parse(http_endpoint, "--vllm-http-endpoint").expect("valid HTTP endpoint"),
+    );
+    options.vllm_rl_world_size =
+        world_size.map(|world_size| NonZeroU32::new(world_size).expect("non-zero world size"));
+    options.worker.enable_rl = true;
+    options.transport = GrpcTransportConfig {
+        connections: NonZeroUsize::new(2).unwrap(),
+        startup_deadline: std::time::Duration::from_secs(5),
+        connect_attempt_timeout: std::time::Duration::from_secs(1),
+        ..Default::default()
+    };
+    VllmEngine::connect(options).await
 }
 
 async fn collect(
-    engine: &VllmSidecarEngine,
+    engine: &VllmEngine,
     request: PreprocessedRequest,
 ) -> Vec<dynamo_backend_common::LLMEngineOutput> {
     collect_result(engine, request)
@@ -770,7 +763,7 @@ async fn collect(
 }
 
 async fn collect_result(
-    engine: &VllmSidecarEngine,
+    engine: &VllmEngine,
     request: PreprocessedRequest,
 ) -> Result<Vec<dynamo_backend_common::LLMEngineOutput>, dynamo_backend_common::DynamoError> {
     let context = dynamo_backend_common::testing::mock_context();
@@ -785,7 +778,7 @@ async fn collect_result(
 #[tokio::test]
 async fn startup_rejects_model_identity_change_after_bootstrap() {
     let server = FakeServer::start(FakeVllm::default()).await;
-    let (engine, _) = engine_from_args(&server.endpoint).await;
+    let (engine, _) = engine_from_options(&server.endpoint).await;
 
     let mut changed = model_info();
     changed.served_model_name = "changed-served-model".to_string();
@@ -807,7 +800,7 @@ async fn rl_startup_uses_configured_v028_world_size() {
     let grpc = FakeServer::start(service).await;
 
     let (_, worker) =
-        try_engine_from_args_with_world_size(&grpc.endpoint, "http://worker:8120", Some(8))
+        try_engine_from_options_with_world_size(&grpc.endpoint, "http://worker:8120", Some(8))
             .await
             .expect("configured vLLM 0.28 world size should allow RL discovery");
 
@@ -828,7 +821,7 @@ async fn rl_startup_prefers_authoritative_grpc_world_size() {
     let grpc = FakeServer::start(FakeVllm::default()).await;
 
     let (_, worker) =
-        try_engine_from_args_with_world_size(&grpc.endpoint, "http://worker:8120", Some(8))
+        try_engine_from_options_with_world_size(&grpc.endpoint, "http://worker:8120", Some(8))
             .await
             .expect("nonzero gRPC world size should remain authoritative");
 
@@ -856,7 +849,7 @@ async fn rl_startup_requires_configured_v028_world_size() {
     *service.server_info_override.lock().await = Some(legacy_server);
     let grpc = FakeServer::start(service).await;
 
-    let error = match try_engine_from_args(&grpc.endpoint, "http://worker:8120").await {
+    let error = match try_engine_from_options(&grpc.endpoint, "http://worker:8120").await {
         Ok(_) => panic!("missing configured vLLM 0.28 world size must fail"),
         Err(error) => error,
     };
@@ -876,13 +869,16 @@ async fn rl_startup_rejects_incompatible_configured_v028_world_size() {
     *service.server_info_override.lock().await = Some(legacy_server);
     let grpc = FakeServer::start(service).await;
 
-    let error =
-        match try_engine_from_args_with_world_size(&grpc.endpoint, "http://worker:8120", Some(7))
-            .await
-        {
-            Ok(_) => panic!("configured world size must match the discovered topology"),
-            Err(error) => error,
-        };
+    let error = match try_engine_from_options_with_world_size(
+        &grpc.endpoint,
+        "http://worker:8120",
+        Some(7),
+    )
+    .await
+    {
+        Ok(_) => panic!("configured world size must match the discovered topology"),
+        Err(error) => error,
+    };
 
     assert_eq!(
         error.error_type(),
@@ -896,34 +892,11 @@ async fn rl_startup_rejects_incompatible_configured_v028_world_size() {
 }
 
 #[tokio::test]
-async fn rl_startup_rejects_zero_configured_world_size() {
-    let error = match try_engine_from_args_with_world_size(
-        "http://127.0.0.1:1",
-        "http://worker:8120",
-        Some(0),
-    )
-    .await
-    {
-        Ok(_) => panic!("configured world size must be positive"),
-        Err(error) => error,
-    };
-
-    assert!(error.to_string().contains("--vllm-rl-world-size"));
-}
-
-#[tokio::test]
 async fn encode_startup_rejects_non_multimodal_engine() {
     let server = FakeServer::start(FakeVllm::default()).await;
-    let argv = vec![
-        "dynamo-vllm-sidecar".to_string(),
-        "--grpc-endpoint".to_string(),
-        server.endpoint.clone(),
-        "--disaggregation-mode".to_string(),
-        "encode".to_string(),
-    ];
-    let result = tokio::task::spawn_blocking(move || VllmSidecarEngine::from_args(Some(argv)))
-        .await
-        .expect("bootstrap task");
+    let mut options = options(&server.endpoint);
+    options.worker.disaggregation_mode = DisaggregationMode::Encode;
+    let result = VllmEngine::connect(options).await;
     let error = result.err().expect("text-only Encode startup must fail");
     assert!(
         error
@@ -935,7 +908,7 @@ async fn encode_startup_rejects_non_multimodal_engine() {
 #[tokio::test]
 async fn aggregated_generation_converts_request_stream_and_usage() {
     let server = FakeServer::start(FakeVllm::default()).await;
-    let (engine, worker) = engine_from_args(&server.endpoint).await;
+    let (engine, worker) = engine_from_options(&server.endpoint).await;
     assert_eq!(worker.model_name, "model-source");
     assert_eq!(worker.served_model_name.as_deref(), Some("served-model"));
     assert!(worker.reasoning_parser.is_none());
@@ -1014,10 +987,7 @@ async fn aggregated_generation_converts_request_stream_and_usage() {
     );
 }
 
-async fn started_engine(
-    model: pb::ModelInfo,
-    server: pb::ServerInfo,
-) -> (FakeServer, VllmSidecarEngine) {
+async fn started_engine(model: pb::ModelInfo, server: pb::ServerInfo) -> (FakeServer, VllmEngine) {
     let fake = FakeServer::start(FakeVllm::default()).await;
     *fake.service.model_info_override.lock().await = Some(model.clone());
     *fake.service.server_info_override.lock().await = Some(server.clone());
@@ -1178,18 +1148,11 @@ async fn excludes_reasoning_policy_follows_engine_gating() {
         *service.model_info_override.lock().await = Some(model);
         *service.server_info_override.lock().await = Some(server);
         let fake = FakeServer::start(service).await;
-        let argv = vec![
-            "dynamo-vllm-sidecar".to_string(),
-            "--grpc-endpoint".to_string(),
-            fake.endpoint.clone(),
-            "--grpc-startup-deadline-secs".to_string(),
-            "5".to_string(),
-        ];
-        let (engine, _) =
-            tokio::task::spawn_blocking(move || VllmSidecarEngine::from_args(Some(argv)))
-                .await
-                .expect("bootstrap task")
-                .expect("bootstrap discovery");
+        let mut options = options(&fake.endpoint);
+        options.transport.startup_deadline = std::time::Duration::from_secs(5);
+        let (engine, _) = VllmEngine::connect(options)
+            .await
+            .expect("bootstrap discovery");
         let config = engine.start(0).await.expect("start");
         assert_eq!(
             config.runtime_data.get(
@@ -1214,7 +1177,7 @@ async fn hybrid_discovery_routes_and_tracks_only_local_absolute_dp_ranks() {
     *service.server_info_override.lock().await = Some(info);
     *service.kv_ranks_override.lock().await = Some(vec![4, 5, 6, 7]);
     let server = FakeServer::start(service).await;
-    let (engine, worker) = engine_from_args(&server.endpoint).await;
+    let (engine, worker) = engine_from_options(&server.endpoint).await;
     assert_eq!(
         worker.rl_metadata,
         Some(
@@ -1498,7 +1461,7 @@ async fn mixed_multimodal_media_is_forwarded_with_image_uuid_only() {
     let discovered = multimodal_model_info();
     *service.model_info_override.lock().await = Some(discovered.clone());
     let server = FakeServer::start(service).await;
-    let (aggregate, _) = engine_from_args(&server.endpoint).await;
+    let (aggregate, _) = engine_from_options(&server.endpoint).await;
     aggregate.start(0).await.expect("start");
 
     let mut multimodal_request = request();
@@ -1825,7 +1788,7 @@ async fn encode_terminal_without_encoder_cache_metadata_is_rejected() {
     );
 }
 
-fn lora_engine(endpoint: &str) -> VllmSidecarEngine {
+fn lora_engine(endpoint: &str) -> VllmEngine {
     engine(endpoint, DisaggregationMode::Aggregated, 1, model_info()).with_lora_enabled(true)
 }
 
@@ -1843,18 +1806,14 @@ fn load_body(name: &str, dir: &tempfile::TempDir) -> serde_json::Value {
     })
 }
 
-async fn load(
-    engine: &VllmSidecarEngine,
-    name: &str,
-    dir: &tempfile::TempDir,
-) -> serde_json::Value {
+async fn load(engine: &VllmEngine, name: &str, dir: &tempfile::TempDir) -> serde_json::Value {
     engine
         .engine_update("load_lora".to_string(), load_body(name, dir))
         .await
         .expect("load_lora envelope")
 }
 
-async fn unload(engine: &VllmSidecarEngine, name: &str) -> serde_json::Value {
+async fn unload(engine: &VllmEngine, name: &str) -> serde_json::Value {
     engine
         .engine_update("unload_lora".to_string(), json!({"lora_name": name}))
         .await
@@ -1887,11 +1846,7 @@ async fn lora_siblings(endpoint: &dynamo_runtime::component::Endpoint) -> Vec<St
 async fn started_lora_engine(
     service: FakeVllm,
     namespace: &str,
-) -> (
-    FakeServer,
-    VllmSidecarEngine,
-    dynamo_runtime::component::Endpoint,
-) {
+) -> (FakeServer, VllmEngine, dynamo_runtime::component::Endpoint) {
     let server = FakeServer::start(service).await;
     let engine = lora_engine(&server.endpoint);
     engine.start(0).await.expect("start");
@@ -2413,10 +2368,7 @@ fn generate_context() -> GenerateContext {
     GenerateContext::new(dynamo_backend_common::testing::mock_context(), None)
 }
 
-async fn generate_error(
-    engine: &VllmSidecarEngine,
-    name: &str,
-) -> dynamo_backend_common::DynamoError {
+async fn generate_error(engine: &VllmEngine, name: &str) -> dynamo_backend_common::DynamoError {
     match engine
         .generate(request_selecting(name), generate_context())
         .await
@@ -2520,7 +2472,7 @@ async fn multimodal_kv_sources_carry_the_resolved_image_token() {
     discovered.supports_multimodal = true;
     *service.model_info_override.lock().await = Some(discovered);
     let server = FakeServer::start(service).await;
-    let (engine, _) = engine_from_args(&server.endpoint).await;
+    let (engine, _) = engine_from_options(&server.endpoint).await;
     engine.start(0).await.expect("start");
 
     let sources = engine.kv_event_sources().await.expect("KV event sources");
@@ -2549,7 +2501,7 @@ async fn unresolved_multimodal_routing_token_falls_back_without_source_metadata(
     discovered.supports_multimodal = true;
     *service.model_info_override.lock().await = Some(discovered);
     let server = FakeServer::start(service).await;
-    let (engine, _) = engine_from_args(&server.endpoint).await;
+    let (engine, _) = engine_from_options(&server.endpoint).await;
 
     engine.start(0).await.expect("start without routing token");
     let sources = engine.kv_event_sources().await.expect("KV event sources");
@@ -2622,30 +2574,18 @@ async fn component_honors_config_for_aggregated_but_fixes_disagg_roles() {
     let discovered = multimodal_model_info();
     *service.model_info_override.lock().await = Some(discovered);
     let server = FakeServer::start(service).await;
-    for (extra, expected_component, expected_route_to_encoder) in [
-        (Vec::<&str>::new(), "custom", false),
-        (vec!["--route-to-encoder"], "custom", true),
-        (
-            vec!["--disaggregation-mode", "prefill", "--route-to-encoder"],
-            "prefill",
-            true,
-        ),
-        (vec!["--disaggregation-mode", "decode"], "backend", false),
-        (vec!["--disaggregation-mode", "encode"], "encode", false),
+    for (mode, route_to_encoder, expected_component, expected_route_to_encoder) in [
+        (DisaggregationMode::Aggregated, false, "custom", false),
+        (DisaggregationMode::Aggregated, true, "custom", true),
+        (DisaggregationMode::Prefill, true, "prefill", true),
+        (DisaggregationMode::Decode, false, "backend", false),
+        (DisaggregationMode::Encode, false, "encode", false),
     ] {
-        let mut argv = vec![
-            "dynamo-vllm-sidecar".to_string(),
-            "--grpc-endpoint".to_string(),
-            server.endpoint.clone(),
-            "--component".to_string(),
-            "custom".to_string(),
-        ];
-        argv.extend(extra.into_iter().map(str::to_string));
-        let config = tokio::task::spawn_blocking(move || VllmSidecarEngine::from_args(Some(argv)))
-            .await
-            .expect("bootstrap task")
-            .expect("from_args")
-            .1;
+        let mut options = options(&server.endpoint);
+        options.worker.component = "custom".to_string();
+        options.worker.disaggregation_mode = mode;
+        options.worker.route_to_encoder = route_to_encoder;
+        let config = VllmEngine::connect(options).await.expect("connect").1;
         assert_eq!(config.component, expected_component);
         assert_eq!(config.route_to_encoder, expected_route_to_encoder);
     }

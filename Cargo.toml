@@ -37,7 +37,7 @@ members = [
     "lib/router-plugins/builtin",
     "lib/generate-format-catalog",
     "lib/backends/sglang",
-    "lib/generate-formats/vllm",
+    "lib/backends/vllm",
     "examples/router/custom-policy-example/soft-pin-repin",
     "examples/router/custom-policy-example/simple-filter-score-pick",
     "examples/router/custom-policy-example/catalog",
@@ -88,7 +88,7 @@ dynamo-global-discovery-client = { path = "lib/global-discovery-client", version
 dynamo-llm = { path = "lib/llm", version = "1.8.0", default-features = false }
 dynamo-lora = { path = "lib/lora", version = "1.8.0" }
 dynamo-sglang = { path = "lib/backends/sglang", version = "1.8.0" }
-dynamo-vllm-generate = { path = "lib/generate-formats/vllm", version = "1.8.0" }
+dynamo-vllm = { path = "lib/backends/vllm", version = "1.8.0" }
 dynamo-rl = { path = "lib/rl", version = "1.8.0" }
 dynamo-tokenizers = { version = "=4.3.1" }
 dynamo-renderer = { version = "=10.4.3" }

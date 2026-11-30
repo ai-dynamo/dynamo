@@ -4,25 +4,24 @@
 use tonic_v14 as tonic;
 
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use dynamo_backend_common::args::{StructuralTagFlag, resolve_structural_tag};
 use dynamo_backend_common::{
     AsyncEngineContext, DisaggregationMode, DynamoError, GenerateContext, KvEventSource, LLMEngine,
-    LLMEngineOutput, LLMEngineOutputExt, RlAdminBaseUrl, RuntimeConfig, WorkerConfig,
+    LLMEngineOutput, LLMEngineOutputExt, ModelInput, RlAdminBaseUrl, WorkerConfig,
 };
 use dynamo_llm::lora::{LoRADownloader, lora_serving_enabled};
 use dynamo_runtime::component::Endpoint;
-use dynamo_sidecar_common::{
-    EngineBootstrapResult, GrpcEndpoint, GrpcTransportConfig, SidecarStartupError,
-};
+use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use futures::stream::BoxStream;
 use serde_json::{Map, Value, json};
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::args::Args;
 use crate::client::{self, CONTROL_SERVICE, INFERENCE_SERVICE, VllmClient};
 use crate::convert::{
     ResponseState, build_generate_request, consume_reasoning_parser_args, data_parallel_rank,
@@ -32,7 +31,7 @@ use crate::lora::{self, build_downloader, parse_load_lora, parse_lora_name, reso
 use crate::model::DiscoveredModel;
 use crate::proto as pb;
 
-pub struct VllmSidecarEngine {
+pub struct VllmEngine {
     endpoint: GrpcEndpoint,
     model: DiscoveredModel,
     mode: DisaggregationMode,
@@ -58,7 +57,65 @@ fn cancelled(state: &ResponseState) -> LLMEngineOutput {
         .with_usage(state.completion_usage(state.reported_completion_tokens(), None))
 }
 
-impl VllmSidecarEngine {
+/// What [`VllmEngine::connect`] needs beyond what vLLM reports about itself.
+#[derive(Clone, Debug)]
+pub struct VllmEngineOptions {
+    /// vLLM's native gRPC server.
+    pub endpoint: GrpcEndpoint,
+    pub transport: GrpcTransportConfig,
+    /// Controller-routable vLLM HTTP base URL for RL compatibility operations.
+    pub vllm_http_endpoint: Option<HttpEndpoint>,
+    /// Total RL process world size, for vLLM versions that omit it from gRPC
+    /// metadata. It includes tensor, pipeline, prefill-context, and data
+    /// parallelism.
+    pub vllm_rl_world_size: Option<NonZeroU32>,
+    /// An explicit structural-tag setting. When unset, structural tags are on
+    /// for vLLM versions that compile them.
+    pub structural_tag: Option<StructuralTagFlag>,
+    /// The caller's worker settings, including its disaggregation role, which
+    /// vLLM does not report. [`VllmEngine::connect`] fills in the model and
+    /// served name that vLLM reports.
+    pub worker: WorkerConfig,
+}
+
+impl VllmEngineOptions {
+    /// Options for vLLM's gRPC server at `endpoint`, with default transport and
+    /// worker settings.
+    pub fn new(endpoint: GrpcEndpoint) -> Self {
+        Self {
+            endpoint,
+            transport: GrpcTransportConfig::default(),
+            vllm_http_endpoint: None,
+            vllm_rl_world_size: None,
+            structural_tag: None,
+            worker: WorkerConfig::default(),
+        }
+    }
+
+    /// Reject settings this engine cannot serve, before contacting vLLM.
+    pub fn validate(&self) -> Result<(), DynamoError> {
+        // Reject overflow before runtime connections, but start the actual
+        // engine deadline only when discovery starts.
+        client::startup_deadline(self.transport.startup_deadline)?;
+        self.rl_admin_base_url()?;
+        Ok(())
+    }
+
+    fn rl_admin_base_url(&self) -> Result<Option<RlAdminBaseUrl>, DynamoError> {
+        self.vllm_http_endpoint
+            .as_ref()
+            .map(|endpoint| {
+                RlAdminBaseUrl::parse(endpoint.as_str()).map_err(|error| {
+                    client::invalid_argument(format!(
+                        "invalid RL admin endpoint derived from --vllm-http-endpoint: {error}"
+                    ))
+                })
+            })
+            .transpose()
+    }
+}
+
+impl VllmEngine {
     pub(crate) fn new(
         endpoint: GrpcEndpoint,
         model: DiscoveredModel,
@@ -84,116 +141,35 @@ impl VllmSidecarEngine {
         }
     }
 
-    /// Parse arguments and synchronously discover the vLLM model.
-    ///
-    /// Call this before `dynamo_backend_common::run`. Async callers must use
-    /// `spawn_blocking` or a dedicated thread because discovery uses
-    /// `Runtime::block_on`.
-    pub fn from_args(argv: Option<Vec<String>>) -> Result<(Self, WorkerConfig), DynamoError> {
-        match argv {
-            Some(argv) => Self::try_from_args(argv).map_err(SidecarStartupError::into_dynamo),
-            None => Self::from_parsed(<Args as clap::Parser>::parse()),
-        }
-    }
-
-    /// Parse injected arguments while retaining Clap's structured exit error.
-    ///
-    /// Embedded callers use this to distinguish help and version output from
-    /// Dynamo startup failures without changing `from_args`'s error contract.
-    pub fn try_from_args(argv: Vec<String>) -> Result<(Self, WorkerConfig), SidecarStartupError> {
-        let args = <Args as clap::Parser>::try_parse_from(argv)?;
-        Self::from_parsed(args).map_err(Into::into)
-    }
-
-    /// Parse CLI arguments without connecting; discovery runs after probe startup.
-    pub fn from_cli() -> Result<
-        (
-            RuntimeConfig,
-            impl std::future::Future<Output = EngineBootstrapResult<Self>>,
-        ),
-        DynamoError,
-    > {
-        let args = <Args as clap::Parser>::parse();
-        let vllm_http_url = Self::validate_args(&args)?;
-        Ok((
-            args.sidecar.common.runtime.clone(),
-            Self::from_parsed_async(args, vllm_http_url, false),
-        ))
-    }
-
-    /// Parse embedded launcher arguments now, then discover metadata after the
-    /// shared sidecar runner has started probes and connected the runtime.
-    pub fn try_from_args_async(
-        argv: Vec<String>,
-    ) -> Result<
-        (
-            RuntimeConfig,
-            impl std::future::Future<Output = EngineBootstrapResult<Self>>,
-        ),
-        SidecarStartupError,
-    > {
-        let args = <Args as clap::Parser>::try_parse_from(argv)?;
-        let vllm_http_url = Self::validate_args(&args)?;
-        Ok((
-            args.sidecar.common.runtime.clone(),
-            Self::from_parsed_async(args, vllm_http_url, false),
-        ))
-    }
-
-    fn from_parsed(args: Args) -> Result<(Self, WorkerConfig), DynamoError> {
-        let vllm_http_url = Self::validate_args(&args)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| client::engine_shutdown(format!("bootstrap runtime: {error}")))?;
-        runtime.block_on(Self::from_parsed_async(args, vllm_http_url, true))
-    }
-
-    fn validate_args(args: &Args) -> Result<Option<RlAdminBaseUrl>, DynamoError> {
-        // Reject overflow before runtime connections, but start the actual
-        // engine deadline only when the bootstrap future is polled.
-        client::startup_deadline(args.sidecar.grpc.config().startup_deadline)?;
-        args.vllm_http_endpoint
-            .as_ref()
-            .map(|endpoint| {
-                RlAdminBaseUrl::parse(endpoint.as_str()).map_err(|error| {
-                    client::invalid_argument(format!(
-                        "invalid RL admin endpoint derived from --vllm-http-endpoint: {error}"
-                    ))
-                })
-            })
-            .transpose()
-    }
-
-    async fn from_parsed_async(
-        args: Args,
-        vllm_http_url: Option<RlAdminBaseUrl>,
-        bootstrap: bool,
-    ) -> Result<(Self, WorkerConfig), DynamoError> {
-        let endpoint = &args.sidecar.grpc_endpoint;
-        let transport = args.sidecar.grpc.config();
+    /// Ask vLLM what it serves, then build the engine and the worker
+    /// configuration that serves it. Waits for vLLM to answer, up to
+    /// `transport.startup_deadline`.
+    pub async fn connect(options: VllmEngineOptions) -> Result<(Self, WorkerConfig), DynamoError> {
+        options.validate()?;
+        let endpoint = &options.endpoint;
+        let transport = options.transport;
         let bootstrap_deadline = client::startup_deadline(transport.startup_deadline)?;
-        if bootstrap {
-            eprintln!(
-                "Discovering vLLM model metadata from {endpoint}; startup deadline: {:?}",
-                transport.startup_deadline
-            );
-        } else {
-            tracing::info!(%endpoint, startup_deadline = ?transport.startup_deadline,
-                "Discovering vLLM model metadata");
-        }
-        let model = bootstrap_discover(endpoint, transport, bootstrap_deadline, bootstrap).await?;
-        Self::from_discovered(args, model, vllm_http_url)
+        tracing::info!(%endpoint, startup_deadline = ?transport.startup_deadline,
+            "Discovering vLLM model metadata");
+        let model = bootstrap_discover(endpoint, transport, bootstrap_deadline, false).await?;
+        Self::from_discovered(options, model)
     }
 
     fn from_discovered(
-        args: Args,
+        options: VllmEngineOptions,
         model: DiscoveredModel,
-        vllm_http_url: Option<RlAdminBaseUrl>,
     ) -> Result<(Self, WorkerConfig), DynamoError> {
-        let dynamo_reasoning_parser = args.sidecar.common.dyn_reasoning_parser.is_some();
-        let dynamo_parsers =
-            dynamo_reasoning_parser || args.sidecar.common.dyn_tool_call_parser.is_some();
+        let vllm_http_url = options.rl_admin_base_url()?;
+        let VllmEngineOptions {
+            endpoint,
+            transport,
+            vllm_http_endpoint: _,
+            vllm_rl_world_size,
+            structural_tag,
+            worker,
+        } = options;
+        let dynamo_reasoning_parser = worker.reasoning_parser.is_some();
+        let dynamo_parsers = dynamo_reasoning_parser || worker.tool_call_parser.is_some();
         let proto_version = match model.proto_version() {
             "" => "unreported",
             version => version,
@@ -229,56 +205,40 @@ impl VllmSidecarEngine {
             ),
             _ => {}
         }
-        let endpoint = args.sidecar.grpc_endpoint;
-        let enable_rl = args.sidecar.common.enable_rl;
-        let vllm_rl_world_size = args.vllm_rl_world_size.map(|world_size| world_size.get());
-        let transport = args.sidecar.grpc.config();
-        let mode = args.sidecar.common.disaggregation_mode;
+        let vllm_rl_world_size = vllm_rl_world_size.map(|world_size| world_size.get());
+        // vLLM does not report its role, so the caller's is used.
+        let mode = worker.disaggregation_mode;
         if mode.is_encode() && !model.supports_multimodal {
             return Err(client::invalid_argument(format!(
                 "encode mode requires a multimodal engine; `{}` does not advertise multimodal support",
                 model.served_name
             )));
         }
-        let rl_metadata = enable_rl
+        let rl_metadata = worker
+            .enable_rl
             .then(|| model.rl_worker_metadata(vllm_http_url, vllm_rl_world_size))
             .transpose()?;
         let mut engine = Self::new(endpoint, model.clone(), mode, transport);
         engine.engine_gates_reasoning =
             model.reports_proto_0_6() && model.reasoning_parser().is_some();
         // TODO: Remove this version check and default to `true` once the sidecar drops vLLM < 0.33.
-        let structural_tag = args
-            .sidecar
-            .common
-            .structural_tag(model.compiles_structural_tags());
+        let structural_tag =
+            resolve_structural_tag(structural_tag.as_ref(), model.compiles_structural_tags());
         let config = WorkerConfig {
-            runtime: args.sidecar.common.runtime,
-            namespace: args.sidecar.common.namespace,
             // Disaggregated workers register under fixed role components so the
             // frontend can route the disaggregated handoff; aggregated keeps the
             // operator-configured component (`--component` / `DYN_COMPONENT`).
             component: match mode {
-                DisaggregationMode::Aggregated => args.sidecar.common.component,
+                DisaggregationMode::Aggregated => worker.component,
                 _ => mode.discovery_component().to_string(),
             },
-            endpoint: args.sidecar.common.endpoint,
-            endpoint_types: args.sidecar.common.endpoint_types,
-            custom_jinja_template: args.sidecar.common.custom_jinja_template,
             model_name: model.source.clone(),
             served_model_name: Some(model.served_name.clone()),
-            tool_call_parser: args.sidecar.common.dyn_tool_call_parser,
-            reasoning_parser: args.sidecar.common.dyn_reasoning_parser,
+            model_input: ModelInput::Tokens,
             structural_tag,
-            exclude_tools_when_tool_choice_none: args
-                .sidecar
-                .common
-                .exclude_tools_when_tool_choice_none,
             enable_kv_routing: !mode.is_encode(),
-            disaggregation_mode: mode,
-            route_to_encoder: args.sidecar.common.route_to_encoder,
-            enable_rl,
             rl_metadata,
-            ..Default::default()
+            ..worker
         };
         Ok((engine, config))
     }
@@ -784,7 +744,7 @@ impl VllmSidecarEngine {
 }
 
 #[async_trait]
-impl LLMEngine for VllmSidecarEngine {
+impl LLMEngine for VllmEngine {
     async fn start(
         &self,
         _worker_id: u64,
@@ -1572,33 +1532,32 @@ mod tests {
     use super::*;
     use crate::test_fixtures::{minimal_request, model_info, server_info};
 
-    use clap::Parser;
     use dynamo_backend_common::{BackendError, ErrorType};
+    use dynamo_llm::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
 
-    fn args(mode: &str) -> Args {
-        Args::try_parse_from([
-            "sidecar",
-            "--grpc-endpoint",
-            "127.0.0.1:12345",
-            "--namespace",
-            "test-namespace",
-            "--component",
-            "configured-component",
-            "--endpoint",
-            "tokens",
-            "--disaggregation-mode",
-            mode,
-            "--custom-jinja-template",
-            "local-template.jinja",
-        ])
-        .unwrap()
+    /// Options with only the gRPC endpoint set.
+    fn base_options() -> VllmEngineOptions {
+        VllmEngineOptions::new(GrpcEndpoint::parse("127.0.0.1:12345", "--grpc-endpoint").unwrap())
     }
 
-    fn worker(mode: &str) -> (VllmSidecarEngine, WorkerConfig) {
+    fn options(mode: &str) -> VllmEngineOptions {
+        let mut options = base_options();
+        options.worker = WorkerConfig {
+            namespace: "test-namespace".into(),
+            component: "configured-component".into(),
+            endpoint: "tokens".into(),
+            disaggregation_mode: mode.parse().unwrap(),
+            custom_jinja_template: Some("local-template.jinja".into()),
+            ..WorkerConfig::default()
+        };
+        options
+    }
+
+    fn worker(mode: &str) -> (VllmEngine, WorkerConfig) {
         let mut info = model_info();
         info.supports_multimodal = true;
         let model = DiscoveredModel::from_proto(info, server_info()).unwrap();
-        VllmSidecarEngine::from_discovered(args(mode), model, None).unwrap()
+        VllmEngine::from_discovered(options(mode), model).unwrap()
     }
 
     #[test]
@@ -1625,20 +1584,13 @@ mod tests {
 
     #[test]
     fn worker_advertises_configured_parsers() {
-        let args = Args::try_parse_from([
-            "sidecar",
-            "--grpc-endpoint",
-            "127.0.0.1:12345",
-            "--dyn-tool-call-parser",
-            "qwen3_coder",
-            "--dyn-reasoning-parser",
-            "qwen3",
-        ])
-        .unwrap();
-        let vllm_http_url = VllmSidecarEngine::validate_args(&args).unwrap();
+        let mut options = base_options();
+        options.worker.tool_call_parser = Some("qwen3_coder".into());
+        options.worker.reasoning_parser = Some("qwen3".into());
+        options.validate().unwrap();
         // Native parser names differ from the explicit Dynamo configuration.
         let model = DiscoveredModel::from_proto(model_info(), server_info()).unwrap();
-        let (_, config) = VllmSidecarEngine::from_discovered(args, model, vllm_http_url).unwrap();
+        let (_, config) = VllmEngine::from_discovered(options, model).unwrap();
         assert_eq!(config.tool_call_parser.as_deref(), Some("qwen3_coder"));
         assert_eq!(config.reasoning_parser.as_deref(), Some("qwen3"));
     }
@@ -1648,42 +1600,29 @@ mod tests {
         let mut old_server = server_info();
         old_server.proto_version.clear();
         // The fixture engine runs vLLM's `deepseek_r1` reasoning parser.
+        // (Dynamo reasoning parser, Dynamo tool-call parser)
         for (dyn_flags, server, expected) in [
             (
-                &["--dyn-reasoning-parser", "qwen3"][..],
+                (Some("qwen3"), None),
                 old_server.clone(),
                 Err("predates 0.6.0"),
             ),
             (
-                &["--dyn-tool-call-parser", "qwen3_coder"][..],
+                (None, Some("qwen3_coder")),
                 old_server.clone(),
                 Err("predates 0.6.0"),
             ),
             // Without a Dynamo reasoning parser, startup only warns.
-            (
-                &["--dyn-tool-call-parser", "qwen3_coder"][..],
-                server_info(),
-                Ok(true),
-            ),
-            (
-                &["--dyn-reasoning-parser", "qwen3"][..],
-                server_info(),
-                Ok(true),
-            ),
-            (&[][..], server_info(), Ok(true)),
-            (&[][..], old_server, Ok(false)),
+            ((None, Some("qwen3_coder")), server_info(), Ok(true)),
+            ((Some("qwen3"), None), server_info(), Ok(true)),
+            ((None, None), server_info(), Ok(true)),
+            ((None, None), old_server, Ok(false)),
         ] {
-            let args = Args::try_parse_from(
-                ["sidecar", "--grpc-endpoint", "127.0.0.1:12345"]
-                    .iter()
-                    .chain(dyn_flags),
-            )
-            .unwrap();
+            let mut options = base_options();
+            options.worker.reasoning_parser = dyn_flags.0.map(str::to_string);
+            options.worker.tool_call_parser = dyn_flags.1.map(str::to_string);
             let model = DiscoveredModel::from_proto(model_info(), server).unwrap();
-            match (
-                VllmSidecarEngine::from_discovered(args, model, None),
-                expected,
-            ) {
+            match (VllmEngine::from_discovered(options, model), expected) {
                 (Ok((engine, _)), Ok(gates)) => assert_eq!(engine.engine_gates_reasoning, gates),
                 (Err(error), Err(expected)) => {
                     assert!(
@@ -1701,24 +1640,30 @@ mod tests {
 
     #[test]
     fn structural_tags_default_on_from_vllm_0_33() {
+        let always_on = StructuralTagConfig {
+            scope: StructuralTagScope::Always,
+            ..Default::default()
+        };
+        // `--dyn-structural-tag` is `StructuralTagFlag(Some(always_on))`;
+        // `--dyn-structural-tag false` is `StructuralTagFlag(None)`.
         for (flags, engine_version, expected) in [
-            (&[][..], "0.33.0", true),
-            (&[][..], "0.33.0rc1.dev649+gc3fd4ff44", true),
-            (&[][..], "0.32.0", false),
-            (&[][..], "", false),
-            (&["--dyn-structural-tag"][..], "0.32.0", true),
-            (&["--dyn-structural-tag", "false"][..], "0.33.0", false),
+            (None, "0.33.0", true),
+            (None, "0.33.0rc1.dev649+gc3fd4ff44", true),
+            (None, "0.32.0", false),
+            (None, "", false),
+            (
+                Some(StructuralTagFlag(Some(always_on.clone()))),
+                "0.32.0",
+                true,
+            ),
+            (Some(StructuralTagFlag(None)), "0.33.0", false),
         ] {
-            let args = Args::try_parse_from(
-                ["sidecar", "--grpc-endpoint", "127.0.0.1:12345"]
-                    .iter()
-                    .chain(flags),
-            )
-            .unwrap();
+            let mut options = base_options();
+            options.structural_tag = flags.clone();
             let mut server = server_info();
             server.engine_version = engine_version.to_string();
             let model = DiscoveredModel::from_proto(model_info(), server).unwrap();
-            let (_, config) = VllmSidecarEngine::from_discovered(args, model, None).unwrap();
+            let (_, config) = VllmEngine::from_discovered(options, model).unwrap();
             assert_eq!(
                 config.structural_tag.is_some(),
                 expected,
@@ -1733,16 +1678,10 @@ mod tests {
         server.proto_version.clear();
         let mut info = model_info();
         info.reasoning_parser.clear();
-        let args = Args::try_parse_from([
-            "sidecar",
-            "--grpc-endpoint",
-            "127.0.0.1:12345",
-            "--dyn-reasoning-parser",
-            "qwen3",
-        ])
-        .unwrap();
+        let mut options = base_options();
+        options.worker.reasoning_parser = Some("qwen3".into());
         let model = DiscoveredModel::from_proto(info, server).unwrap();
-        let (engine, config) = VllmSidecarEngine::from_discovered(args, model, None).unwrap();
+        let (engine, config) = VllmEngine::from_discovered(options, model).unwrap();
         assert!(!engine.engine_gates_reasoning);
         assert_eq!(config.reasoning_parser.as_deref(), Some("qwen3"));
     }
@@ -1750,7 +1689,7 @@ mod tests {
     #[test]
     fn encode_requires_multimodal_model() {
         let model = DiscoveredModel::from_proto(model_info(), server_info()).unwrap();
-        let error = VllmSidecarEngine::from_discovered(args("encode"), model, None)
+        let error = VllmEngine::from_discovered(options("encode"), model)
             .err()
             .expect("encode requires media");
         assert!(error.to_string().contains("requires a multimodal engine"));
@@ -1775,8 +1714,7 @@ mod tests {
                 }
             }
             let model = DiscoveredModel::from_proto(model_info(), server).unwrap();
-            let (engine, _) =
-                VllmSidecarEngine::from_discovered(args("aggregated"), model, None).unwrap();
+            let (engine, _) = VllmEngine::from_discovered(options("aggregated"), model).unwrap();
             let supported = flags == Some((true, true));
             assert_eq!(
                 engine

@@ -2652,7 +2652,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-runtime",
  "dynamo-sglang",
- "dynamo-vllm-generate",
+ "dynamo-vllm",
  "futures",
  "prometheus",
  "serde_json",
@@ -3677,6 +3677,7 @@ dependencies = [
  "dynamo-sidecar-common",
  "dynamo-trtllm-mocker",
  "dynamo-trtllm-sidecar",
+ "dynamo-vllm",
  "dynamo-vllm-mocker",
  "dynamo-vllm-sidecar",
  "futures",
@@ -3867,12 +3868,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "dynamo-vllm-generate"
+name = "dynamo-vllm"
 version = "1.8.0"
 dependencies = [
  "anyhow",
+ "async-stream",
+ "async-trait",
  "axum 0.8.4",
  "base64 0.22.1",
+ "dynamo-backend-common",
  "dynamo-error",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
@@ -3880,9 +3884,20 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-protocols 10.0.1",
  "dynamo-runtime",
+ "dynamo-sidecar-common",
+ "futures",
+ "pep440_rs",
+ "prost-types 0.14.3",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic 0.14.6",
+ "tonic-health 0.14.6",
  "tracing",
+ "vllm-proto",
  "xxhash-rust",
 ]
 
@@ -3901,7 +3916,7 @@ dependencies = [
  "dynamo-mocker",
  "dynamo-runtime",
  "dynamo-sidecar-common",
- "dynamo-vllm-sidecar",
+ "dynamo-vllm",
  "futures",
  "prost-types 0.14.3",
  "serde_json",
@@ -3920,29 +3935,14 @@ name = "dynamo-vllm-sidecar"
 version = "1.8.0"
 dependencies = [
  "anyhow",
- "async-stream",
- "async-trait",
- "base64 0.22.1",
  "clap",
  "dynamo-backend-common",
- "dynamo-llm",
- "dynamo-runtime",
  "dynamo-sidecar-common",
- "dynamo-vllm-generate",
- "futures",
- "pep440_rs",
- "prost-types 0.14.3",
+ "dynamo-vllm",
  "reqwest 0.12.28",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-stream",
- "tokio-util",
- "tonic 0.14.6",
- "tonic-health 0.14.6",
- "tracing",
- "vllm-proto",
 ]
 
 [[package]]

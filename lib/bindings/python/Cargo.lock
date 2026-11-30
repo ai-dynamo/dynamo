@@ -2218,7 +2218,7 @@ dependencies = [
  "anyhow",
  "dynamo-llm",
  "dynamo-sglang",
- "dynamo-vllm-generate",
+ "dynamo-vllm",
 ]
 
 [[package]]
@@ -3138,36 +3138,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "dynamo-vllm-generate"
+name = "dynamo-vllm"
 version = "1.8.0"
 dependencies = [
  "anyhow",
+ "async-stream",
+ "async-trait",
  "axum",
  "base64 0.22.1",
+ "dynamo-backend-common",
  "dynamo-error",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
  "dynamo-llm",
  "dynamo-metrics",
  "dynamo-protocols 10.0.1",
- "dynamo-runtime",
- "serde",
- "serde_json",
- "tracing",
- "xxhash-rust",
-]
-
-[[package]]
-name = "dynamo-vllm-sidecar"
-version = "1.8.0"
-dependencies = [
- "anyhow",
- "async-stream",
- "async-trait",
- "base64 0.22.1",
- "clap",
- "dynamo-backend-common",
- "dynamo-llm",
  "dynamo-runtime",
  "dynamo-sidecar-common",
  "futures",
@@ -3181,6 +3166,19 @@ dependencies = [
  "tonic-health 0.14.6",
  "tracing",
  "vllm-proto",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "dynamo-vllm-sidecar"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dynamo-backend-common",
+ "dynamo-sidecar-common",
+ "dynamo-vllm",
+ "tokio",
 ]
 
 [[package]]

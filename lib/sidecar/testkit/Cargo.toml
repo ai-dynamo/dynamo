@@ -26,6 +26,7 @@ dynamo-backend-common = { workspace = true, features = ["testing"] }
 dynamo-mocker = { workspace = true }
 dynamo-vllm-mocker = { path = "../../mocker/servers/vllm" }
 dynamo-sglang-mocker = { path = "../../mocker/servers/sglang" }
+dynamo-vllm = { workspace = true }
 dynamo-vllm-sidecar = { path = "../vllm" }
 dynamo-sglang = { workspace = true }
 dynamo-sglang-sidecar = { path = "../sglang" }

@@ -708,7 +708,7 @@ async fn lpx_teardown_terminates_handlers_with_clients_alive() {
 #[tokio::test]
 async fn vllm_malformed_terminal_fails_then_recovers() {
     bounded("malformed terminal and recovery", async {
-        use dynamo_vllm_sidecar::proto as pb;
+        use dynamo_vllm::proto as pb;
         let control = Controller::<vllm_fixture::Adapter>::default();
         let mut fixture =
             vllm_fixture::Fixture::start(control.clone(), FixtureConfig::default()).await;
@@ -1321,7 +1321,7 @@ async fn sglang_http_cancellation_and_drop_abort_only_the_target() {
 #[tokio::test]
 async fn vllm_generation_controls_preserve_values_over_grpc() {
     bounded("vLLM engine generation controls", async {
-        use dynamo_vllm_sidecar::{VllmSidecarEngine, proto as pb};
+        use dynamo_vllm::proto as pb;
         use serde_json::json;
         let controller = Controller::<vllm_fixture::Adapter>::default();
         let mut fixture =
@@ -1329,7 +1329,7 @@ async fn vllm_generation_controls_preserve_values_over_grpc() {
         fixture.set_reasoning_parser("deepseek_r1");
         let endpoint = fixture.server.endpoint();
         let (engine, _) = tokio::task::spawn_blocking(move || {
-            VllmSidecarEngine::try_from_args(vec![
+            dynamo_vllm_sidecar::engine_from_args(vec![
                 "sidecar".into(),
                 "--grpc-endpoint".into(),
                 endpoint,
@@ -1548,7 +1548,7 @@ async fn sglang_http_decode_cancellation_waits_for_transfer() {
 #[tokio::test]
 async fn vllm_visible_stop_tokens_preserve_tool_delimiters() {
     bounded("visible tool delimiter", async {
-        use dynamo_vllm_sidecar::proto as pb;
+        use dynamo_vllm::proto as pb;
         let control = Controller::<vllm_fixture::Adapter>::default();
         let mut fixture =
             vllm_fixture::Fixture::start(control.clone(), FixtureConfig::default()).await;

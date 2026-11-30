@@ -15,7 +15,7 @@ description = "Default build-time /generate format catalog for Dynamo"
 dynamo-llm = { workspace = true }
 anyhow = { workspace = true }
 dynamo-sglang = { workspace = true }
-dynamo-vllm-generate = { workspace = true }
+dynamo-vllm = { workspace = true }
 
 [dev-dependencies]
 dynamo-metrics = { workspace = true }

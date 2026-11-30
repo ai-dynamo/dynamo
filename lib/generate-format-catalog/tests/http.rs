@@ -211,7 +211,7 @@ async fn vllm_format_preserves_binding_terminal_status_and_wire_shape() {
             StatusCode::INTERNAL_SERVER_ERROR,
         ),
     ] {
-        let format: SharedFormat = Arc::new(dynamo_vllm_generate::VllmFormat);
+        let format: SharedFormat = Arc::new(dynamo_vllm::generate_format::VllmFormat);
         let mut headers = HeaderMap::new();
         headers.insert("content-type", "application/json".parse().unwrap());
         headers.insert("x-request-id", "header-id".parse().unwrap());
@@ -457,7 +457,7 @@ async fn format_request_id_is_correlation_only() {
             "header-id",
         ),
         (
-            Arc::new(dynamo_vllm_generate::VllmFormat) as SharedFormat,
+            Arc::new(dynamo_vllm::generate_format::VllmFormat) as SharedFormat,
             serde_json::json!({"token_ids": [1], "sampling_params": {}, "request_id": "body-id"}),
             "client-id",
         ),
@@ -520,7 +520,7 @@ async fn concurrent_requests_sharing_a_client_id_get_their_own_output() {
             None,
         ),
         (
-            Arc::new(dynamo_vllm_generate::VllmFormat) as SharedFormat,
+            Arc::new(dynamo_vllm::generate_format::VllmFormat) as SharedFormat,
             serde_json::json!({"sampling_params": {}}),
             Some("shared-id"),
         ),
