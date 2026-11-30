@@ -205,8 +205,9 @@ SPDX-License-Identifier: Apache-2.0
   Place a PodClique only when it has the exact label value and the Cyborg role.
 - Grove must copy the scheduling gates of a Pod template to its Pods
   (ai-dynamo/grove#1019). Do not add a substitute for a Grove that does not:
-  report each Pod without the placement gate as an error, and do not pin it,
-  label it or delete it.
+  report each unplaced Pod without the placement gate as an error, and do not
+  pin it, label it or delete it. A pass with an error does not change the
+  capacity.
 - Remove the placement gate only in the write that sets the node selector, and
   only after Grove removed its own gate. Grove removes its gate with a list of
   the gates that stay, and Kubernetes refuses that write when a listed gate is

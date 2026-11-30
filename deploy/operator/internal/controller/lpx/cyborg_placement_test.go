@@ -405,8 +405,12 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 		// wantGates are the scheduling gates of the first Pod that stays, when not nil.
 		wantGates    []corev1.PodSchedulingGate
 		wantCapacity int32
+		// denied are the Pods, as positions in pods, whose pin or removal the API server refuses.
+		denied []int
 		// wantErr is a part of the error of the pass, when not empty.
 		wantErr string
+		// wantErrPods are the Pods, as positions in pods, that the error names.
+		wantErrPods []int
 	}{
 		{
 			name:     "in a provision, a Pod takes the fabric pod, the rank and the replica index of its Grove index, also before the Pods with lower indexes exist",
@@ -432,7 +436,29 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			replicas: 1, capacity: 4, nodes: nodes("a", "b", "c", "d"),
 			pods: []*corev1.Pod{gated(0, grove), gated(1), scheduled(2, "gpu-c"), gated(3, placement)},
 			want: []string{"0 -", "1 -", "2 -", "3 d 0/3"}, wantCapacity: 4,
-			wantErr: "ai-dynamo/grove#1019",
+			wantErr: "ai-dynamo/grove#1019", wantErrPods: []int{0, 1, 2},
+		},
+		{
+			name:     "a Pod without the placement gate holds the capacity: a Grove that drops the gate would create more Pods that nothing can place",
+			replicas: 1, capacity: 1, nodes: nodes("a", "b", "c"),
+			pods: []*corev1.Pod{gated(0)},
+			want: []string{"0 -"}, wantCapacity: 1,
+			wantErr: "ai-dynamo/grove#1019", wantErrPods: []int{0},
+		},
+		{
+			name:     "a refused pin does not stop the pin of the next Pod, and holds the capacity: a scale-in could remove the Pod that the next pass places",
+			replicas: 1, capacity: 3, nodes: nodes("a", "b"),
+			pods: []*corev1.Pod{gated(0, placement), gated(1, placement), gated(2, placement)}, denied: []int{0},
+			want: []string{"0 -", "1 b 0/1", "2 -"}, wantCapacity: 3,
+			wantErr: "place Cyborg Pod", wantErrPods: []int{0},
+		},
+		{
+			name:     "a refused removal does not stop the removal of the next Pod",
+			replicas: 1, capacity: 3, nodes: nodes("a", "b", "c"),
+			requests: []*lpxv1alpha1.LPUPipelineRequest{request("target", bound, "b")},
+			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), placed(2, "c", 0)}, denied: []int{0},
+			want: []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 3,
+			wantErr: "delete Cyborg Pod", wantErrPods: []int{0},
 		},
 		{
 			name:     "only the fabric pods that the node selector of the PodClique can select get Pods",
@@ -537,7 +563,26 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			for _, request := range tc.requests {
 				requests[request.Name] = request
 			}
-			r := &graphReconciler{Client: newLPXTestClient(t, objects...), config: &configv1alpha1.OperatorConfiguration{}}
+			refuse := func(object client.Object) error {
+				if slices.ContainsFunc(tc.denied, func(position int) bool { return tc.pods[position].Name == object.GetName() }) {
+					return apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, object.GetName(), fmt.Errorf("denied"))
+				}
+				return nil
+			}
+			r := &graphReconciler{config: &configv1alpha1.OperatorConfiguration{}, Client: interceptor.NewClient(newLPXTestClient(t, objects...), interceptor.Funcs{
+				Patch: func(ctx context.Context, delegated client.WithWatch, object client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if err := refuse(object); err != nil {
+						return err
+					}
+					return delegated.Patch(ctx, object, patch, opts...)
+				},
+				Delete: func(ctx context.Context, delegated client.WithWatch, object client.Object, opts ...client.DeleteOption) error {
+					if err := refuse(object); err != nil {
+						return err
+					}
+					return delegated.Delete(ctx, object, opts...)
+				},
+			})}
 
 			t.Log("When the controller reconciles the placement")
 			err := r.reconcileCyborgPlacement(ctx,
@@ -546,6 +591,9 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, tc.wantErr)
+			}
+			for _, position := range tc.wantErrPods {
+				require.ErrorContains(t, err, tc.pods[position].Name)
 			}
 
 			t.Log("Then the Pods and the capacity of the PodClique are these")

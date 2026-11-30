@@ -333,11 +333,12 @@ func (r *graphReconciler) placeCyborgPods(
 		return errors.Join(errs...)
 	}
 
-	// The removal is only for the Pod version that this pass classified. A pass can
-	// observe a Pod before the cache has its deletion mark, so a second removal is
-	// not an error.
+	// The removal is only for the Pod version that this pass classified. A conflict
+	// or a missing Pod is not an error, because the next version of the Pod starts a
+	// new pass: a pass can observe a Pod before the cache has its deletion mark.
 	for _, pod := range surplus {
-		if err := client.IgnoreNotFound(r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion})); err != nil {
+		err := r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion})
+		if err != nil && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("delete Cyborg Pod %q outside its placement: %w", pod.Name, err))
 			continue
 		}
@@ -350,7 +351,11 @@ func (r *graphReconciler) placeCyborgPods(
 	// one only after it observed the removal. So lower the capacity only in a pass
 	// that removes no Pod and finds the capacity of live Pods; Grove's scale-in then
 	// removes the Pods that it created, which have no Node.
-	if clique.Spec.Replicas == capacity || (clique.Spec.Replicas > capacity && (len(surplus) > 0 || live != clique.Spec.Replicas)) {
+	//
+	// A pass with an error does not change the capacity. A lower capacity can
+	// remove a Pod that the next pass places, and a higher capacity for a Grove
+	// that does not keep the placement gate makes more Pods that nothing can place.
+	if len(errs) > 0 || clique.Spec.Replicas == capacity || (clique.Spec.Replicas > capacity && (len(surplus) > 0 || live != clique.Spec.Replicas)) {
 		return errors.Join(errs...)
 	}
 
@@ -358,10 +363,10 @@ func (r *graphReconciler) placeCyborgPods(
 	// does not own. The resource version refuses a write from an old observation.
 	// A conflict is an error: not every new version of a PodClique starts a pass.
 	if err := client.IgnoreNotFound(updateScale(ctx, r.Client, clique, capacity)); err != nil {
-		return errors.Join(append(errs, fmt.Errorf("scale Cyborg PodClique %q: %w", clique.Name, err))...)
+		return fmt.Errorf("scale Cyborg PodClique %q: %w", clique.Name, err)
 	}
 	logger.Info("Scaled Cyborg PodClique for its placement", "replicas", capacity, "fabricPods", fabricPods)
-	return errors.Join(errs...)
+	return nil
 }
 
 // pinCyborgPod records fabricPod, rank and index on the cached Pod that the
