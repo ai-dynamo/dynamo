@@ -721,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn long_chain_release_is_iterative() {
+    fn a_long_prompt_is_one_node() {
         const DEPTH: usize = 65_536;
         let sequence = (1..=DEPTH as u64).collect::<Vec<_>>();
         let mut tracker = BlockTracker::default();

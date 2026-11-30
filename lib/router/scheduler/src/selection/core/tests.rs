@@ -4816,7 +4816,7 @@ mod hint_policies {
     }
 
     #[tokio::test]
-    async fn bookings_compose_policies_in_order_and_previews_never_run_them() {
+    async fn a_booking_runs_its_hint_policy_once_and_a_preview_never_does() {
         let recorder = Recorder::new();
         let (core, _entry, tokens) = hint_policy_fixture(
             hints(vec![("record", recorder.clone())]),
