@@ -3375,6 +3375,7 @@ class TestRoutedEnginePath:
     async def test_prompt_logprobs_survive_buffered_output(
         self, vllm_processor_module, count, include_nvext
     ):
+        handle = {"owner": "shard-b", "rid": "worker-id"}
         payload = [None, {"17": {"logprob": -0.25, "rank": 1}}]
         processor = _make_processor(
             vllm_processor_module,
@@ -3382,7 +3383,10 @@ class TestRoutedEnginePath:
                 [
                     {
                         "token_ids": [101],
-                        "engine_data": {"prompt_logprobs": payload},
+                        "engine_data": {
+                            "prompt_logprobs": payload,
+                            "monitor_scores": handle,
+                        },
                     },
                     {"token_ids": [], "finish_reason": "stop"},
                 ]
@@ -3415,7 +3419,7 @@ class TestRoutedEnginePath:
         if count is not None:
             request["prompt_logprobs"] = count
         if include_nvext:
-            request["nvext"] = {"extra_fields": ["prompt_logprobs"]}
+            request["nvext"] = {"extra_fields": ["prompt_logprobs", "monitor_scores"]}
         preproc = _base_preproc()
         chunks = [
             item["data"]
@@ -3434,6 +3438,9 @@ class TestRoutedEnginePath:
         ]
 
         assert len(chunks) == 1
+        assert chunks[0].get("nvext", {}).get("monitor_scores") == (
+            handle if include_nvext else None
+        )
         assert chunks[0].get("prompt_logprobs") == (
             payload if count is not None else None
         )

@@ -3185,9 +3185,15 @@ async def test_disagg_parallel_sampling_rejected_before_handoff(handler_type, pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode,n", [(DisaggregationMode.AGGREGATED, 2), (DisaggregationMode.DECODE, 1)]
+    "mode,n,scores",
+    [
+        (DisaggregationMode.AGGREGATED, 2, False),
+        (DisaggregationMode.DECODE, 1, False),
+        (DisaggregationMode.AGGREGATED, 1, True),
+        (DisaggregationMode.DECODE, 1, True),
+    ],
 )
-async def test_supported_sampling_reaches_engine(mode, n):
+async def test_supported_sampling_reaches_engine(mode, n, scores, monkeypatch):
     """Allow aggregated parallel sampling and disaggregated single sampling."""
     handler = _new_decode_handler()
     handler.serving_mode = mode
@@ -3225,11 +3231,60 @@ async def test_supported_sampling_reaches_engine(mode, n):
         },
     }
 
+    if scores:
+        monkeypatch.setenv("DYN_MONITOR_SCORES_OWNER", "scorer-a")
+        handler.config.server_args.activation_monitor_sidecar_probes = [
+            {"name": "probe"}
+        ]
+        request["extra_args"] = {"nvext": {"extra_fields": ["monitor_scores"]}}
+        request["agent_context"] = {"session_id": "test-session"}
+        if mode == DisaggregationMode.AGGREGATED:
+            chunks[:0] = [
+                {"output_ids": ids, "meta_info": {"finish_reason": None}}
+                for ids in ([], [41])
+            ]
+        else:
+            chunks[0]["output_ids"] = []  # A terminal frame can be the only output.
     outputs = [output async for output in handler.generate(request, context)]
 
-    assert [output["index"] for output in outputs] == list(range(n))
-    assert handler.engine.async_generate.await_args.kwargs["sampling_params"]["n"] == n
-    assert all(output["finish_reason"] for output in outputs)
+    kwargs = handler.engine.async_generate.await_args.kwargs
+    handles = [out.get("engine_data", {}).get("monitor_scores") for out in outputs]
+    if scores:
+        assert [out["token_ids"] for out in outputs] == (
+            [[41], [42]] if mode == DisaggregationMode.AGGREGATED else [[]]
+        )
+        assert kwargs["session_id"] == "test-session"
+        assert kwargs["rid"] not in (kwargs["session_id"], context.id())
+        assert handles.pop(0) == {"owner": "scorer-a", "rid": kwargs["rid"]}
+    assert all(handle is None for handle in handles)
+    assert [out["index"] for out in outputs if out.get("finish_reason")] == list(
+        range(n)
+    )
+    assert kwargs["sampling_params"]["n"] == n
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra,text_mode",
+    [
+        ({"sampling_options": {"n": 2}}, False),
+        ({"extra_args": {"sglang_tito": {}}}, False),
+        ({}, True),
+        ({}, False),  # This worker has no sidecar.
+    ],
+)
+async def test_monitor_scores_rejected_before_engine_dispatch(
+    extra, text_mode, abort_context, monkeypatch
+):
+    handler = _new_decode_handler(use_sglang_tokenizer=text_mode)
+    if extra or text_mode:
+        monkeypatch.setenv("DYN_MONITOR_SCORES_OWNER", "scorer-a")
+        handler.config.server_args.activation_monitor_sidecar_probes = [
+            {"name": "probe"}
+        ]
+    request = {"nvext": {"extra_fields": ["monitor_scores"]}, **extra}
+    with pytest.raises(InvalidArgument, match="monitor_scores requires"):
+        await anext(handler.generate(request, abort_context))
 
 
 @pytest.mark.asyncio

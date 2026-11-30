@@ -5623,9 +5623,12 @@ pub fn validate_response_unsupported_fields(
         .as_ref()
         .and_then(|nvext| nvext.extra_fields.as_ref())
         .and_then(|fields| {
-            fields
-                .iter()
-                .find(|field| matches!(field.as_str(), "completion_token_ids" | "prompt_logprobs"))
+            fields.iter().find(|field| {
+                matches!(
+                    field.as_str(),
+                    "completion_token_ids" | "prompt_logprobs" | "monitor_scores"
+                )
+            })
         })
     {
         return Some(ErrorMessage::not_implemented_error(format!(
@@ -9821,7 +9824,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_validate_unsupported_fields_rejects_rl_nvext_fields() {
-        for field in ["completion_token_ids", "prompt_logprobs"] {
+        for field in ["completion_token_ids", "prompt_logprobs", "monitor_scores"] {
             for stream in [false, true] {
                 let mut request = make_base_request();
                 request.inner.stream = Some(stream);

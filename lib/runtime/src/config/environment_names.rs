@@ -304,6 +304,9 @@ pub mod llm {
     /// Maximum batch file transfer lifetime, including response consumption (default 600 seconds).
     pub const DYN_BATCH_FILE_TRANSFER_TIMEOUT_SECS: &str = "DYN_BATCH_FILE_TRANSFER_TIMEOUT_SECS";
 
+    /// Map from worker score owner names to private HTTP(S) scorer origins.
+    pub const DYN_MONITOR_SCORES_ENDPOINTS: &str = "DYN_MONITOR_SCORES_ENDPOINTS";
+
     /// Listen backlog of the frontend HTTP/HTTPS socket (default 4096).
     pub const DYN_HTTP_LISTEN_BACKLOG: &str = "DYN_HTTP_LISTEN_BACKLOG";
 
@@ -1188,6 +1191,7 @@ mod tests {
             llm::DYN_BATCH_UPLOAD_BODY_LIMIT_MB,
             llm::DYN_BATCH_MAX_FILE_TRANSFERS,
             llm::DYN_BATCH_FILE_TRANSFER_TIMEOUT_SECS,
+            llm::DYN_MONITOR_SCORES_ENDPOINTS,
             llm::DYN_HTTP_LISTEN_BACKLOG,
             llm::DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS,
             llm::DYN_HTTP_WRITE_IDLE_TIMEOUT_SECS,

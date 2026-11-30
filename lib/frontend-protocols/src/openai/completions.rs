@@ -19,7 +19,7 @@ use super::{
 };
 use crate::nvext::{
     NvExt, NvExtProvider, validate_completion_token_ids_single_choice,
-    validate_metadata_upload_single_choice, validate_metadata_upload_stop_strings,
+    validate_metadata_upload_stop_strings, validate_single_choice_delivery,
 };
 
 mod aggregator;
@@ -624,7 +624,7 @@ impl NvCreateCompletionRequest {
             get_prompt_batch_size(&self.inner.prompt) * self.inner.n.unwrap_or(1) as usize,
             self.nvext.as_ref(),
         )?;
-        validate_metadata_upload_single_choice(
+        validate_single_choice_delivery(
             get_prompt_batch_size(&self.inner.prompt)
                 * self
                     .inner

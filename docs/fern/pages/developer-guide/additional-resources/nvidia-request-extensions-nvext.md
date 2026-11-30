@@ -37,7 +37,7 @@ Include `nvext` as a top-level field alongside standard OpenAI-compatible fields
 | `token_data` | `u32[]` | `None` | Preprocessor | Pre-tokenized prompt tokens. When present, the frontend skips tokenization. |
 | `max_thinking_tokens` | `u32` | `None` | Backend | Maximum thinking tokens allowed (passed through to backends). |
 | `cache_salt` | `string` | `None` | Router / supported backends | Namespaces Dynamo KV routing. Supported backends also isolate backend KV-cache reuse; see [Backend support](#backend-support). This is the recommended cache-isolation input. |
-| `extra_fields` | `string[]` | `None` | Response builder | Fields to include in the response `nvext`. Supported: `"worker_id"`, `"timing"`, `"routed_experts"`, `"engine_data"`, `"stop_reason"`, `"detailed_finish_reason"`, `"prompt_token_ids"`, `"completion_token_ids"`, `"prompt_logprobs"`. |
+| `extra_fields` | `string[]` | `None` | Response builder | Fields to include in the response `nvext`. Supported: `"worker_id"`, `"timing"`, `"monitor_scores"`, `"routed_experts"`, `"engine_data"`, `"stop_reason"`, `"detailed_finish_reason"`, `"prompt_token_ids"`, `"completion_token_ids"`, `"prompt_logprobs"`. |
 | `metadata_upload` | object | `None` | SGLang backend | Uploads final cumulative SGLang `meta_info` out of band. The object accepts one required `url` field. Requires an RL-enabled SGLang worker. |
 | `prefill_worker_id` | `u64` | `None` | Router | Routes the request to a specific prefill worker (disaggregated serving). |
 | `decode_worker_id` | `u64` | `None` | Router | Routes the request to a specific decode worker (disaggregated serving). |
@@ -55,6 +55,23 @@ Related root-level Dynamo output option:
 token IDs, pass integer IDs in the normal `stop` array, for example
 `"stop": [576]`. Strings such as `"token_id:576"` remain literal string stop
 sequences and are not parsed as token IDs.
+
+### Activation monitor scores
+
+For single-choice, frontend-tokenized chat or text completions on a sidecar-enabled worker,
+request `"nvext":{"extra_fields":["monitor_scores"]}`. The response includes a lookup handle,
+for example `"nvext":{"monitor_scores":{"owner":"a","rid":"7e..."}}`. Read it from any configured frontend:
+
+```sh
+curl -G "$FRONTEND/v1/monitor_scores" -d owner=a -d rid=7e... -d scope=output -d since=0
+```
+
+Use `scope=input` for prompt scores, `stream=true` for SSE, and the scorer's cursor as `since` to resume.
+Set `DYN_MONITOR_SCORES_OWNER=a` on the worker and the same owner map (e.g.
+`DYN_MONITOR_SCORES_ENDPOINTS='{"a":"http://scorer-a:8001"}'`) on every frontend. Each name must
+resolve to one logical score store. All SGLang prefill and decode workers that can be paired must
+export to the same store. vLLM currently supports aggregated serving. Authorize score reads at
+your gateway and protect access logs. A missing handle or an expired record means scores are unavailable.
 
 ### Header Overrides
 

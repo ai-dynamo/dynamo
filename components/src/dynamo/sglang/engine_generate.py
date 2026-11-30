@@ -25,7 +25,7 @@ _MEDIA_FIELDS = ("image_data", "audio_data", "video_data")
 
 
 def new_sglang_request_id() -> str:
-    """Return an unguessable fixed-width ID used only inside SGLang."""
+    """Return an unguessable fixed-width ID for one SGLang engine request."""
     return uuid4().hex
 
 

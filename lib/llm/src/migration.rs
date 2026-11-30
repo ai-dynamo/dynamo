@@ -123,13 +123,22 @@ fn is_migration_eligible(reason: &ErrorReason) -> bool {
     )
 }
 
-fn has_generation_artifact(request: &PreprocessedRequest) -> bool {
-    request
+fn has_attempt_local_delivery(request: &PreprocessedRequest) -> bool {
+    let Some(nvext) = request
         .extra_args
         .as_ref()
-        .and_then(|extra| extra.pointer("/nvext/metadata_upload/kind"))
+        .and_then(|extra| extra.get("nvext"))
+    else {
+        return false;
+    };
+    nvext
+        .pointer("/metadata_upload/kind")
         .and_then(serde_json::Value::as_str)
         == Some("generation_artifact")
+        || nvext
+            .get("extra_fields")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|fields| fields.iter().any(|f| f == "monitor_scores"))
 }
 
 fn migratable_error_in_chain<'a>(err: &'a (dyn StdError + 'static)) -> Option<&'a DynamoError> {
@@ -579,10 +588,10 @@ where
             }
             retries_left = 0;
         }
-        if has_generation_artifact(&preprocessed_request) {
+        if has_attempt_local_delivery(&preprocessed_request) {
             if retries_left > 0 {
                 tracing::warn!(
-                    "Generation-artifact request: migration disabled because capture state cannot be replayed"
+                    "Migration disabled because capture state belongs to the original worker"
                 );
             }
             retries_left = 0;
@@ -1545,7 +1554,10 @@ mod tests {
         let mut legacy = create_mock_request(1);
         legacy.extra_args =
             Some(serde_json::json!({"nvext": {"metadata_upload": {"url": "s3://bucket/key"}}}));
-        assert!(!has_generation_artifact(&legacy));
+        assert!(!has_attempt_local_delivery(&legacy));
+        legacy.extra_args =
+            Some(serde_json::json!({"nvext": {"extra_fields": ["monitor_scores"]}}));
+        assert!(has_attempt_local_delivery(&legacy));
     }
 
     // Helper to create mock LLM engine output
