@@ -2328,6 +2328,11 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         message = str(error).lower()
         return "not loaded" in message or "not found" in message
 
+    def _max_cpu_loras(self) -> int:
+        """Return how many adapters vLLM caches before evicting one."""
+        engine_args = self.config.engine_args
+        return getattr(engine_args, "max_cpu_loras", None) or engine_args.max_loras
+
     def _get_lora_lock(self, lora_name: str) -> asyncio.Lock:
         """Get/create the per-LoRA lock without eagerly allocating a new lock each call."""
         return self._lora_state.get_lock(lora_name)
@@ -2586,13 +2591,41 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         }
                         return
 
-                    lora_capacity = getattr(self, "_lora_capacity", None)
+                    # vLLM reloads an evicted adapter from the running request's path,
+                    # which is still the old one: swap only if nothing can be evicted.
+                    if in_place:
+                        async with self._lora_capacity_guard:
+                            max_cpu_loras = self._max_cpu_loras()
+                            fits_in_cache = (
+                                len(self._lora_state.loaded_loras) <= max_cpu_loras
+                            )
+                            if fits_in_cache:
+                                self._lora_state.mark_stale_path_requests(lora_name)
+                        if not fits_in_cache:
+                            yield {
+                                "status": "error",
+                                "message": (
+                                    "load_inplace requires every LoRA adapter to fit "
+                                    f"in vLLM's CPU LoRA cache (--max-cpu-loras {max_cpu_loras})"
+                                ),
+                                "lora_name": lora_name,
+                            }
+                            return
+
                     # Guard capacity check: serialize new adapter loads to prevent two
                     # concurrent loads from both observing capacity below limit and proceeding.
-                    if lora_capacity is not None and old_info is None:
+                    if old_info is None:
                         async with self._lora_capacity_guard:
-                            # Re-check under lock in case another load slipped in
-                            if len(self._lora_state.loaded_loras) >= lora_capacity:
+                            lora_capacity = getattr(self, "_lora_capacity", None)
+                            if (
+                                lora_capacity is None
+                                and self._lora_state.has_stale_path_requests()
+                            ):
+                                lora_capacity = self._max_cpu_loras()
+                            if (
+                                lora_capacity is not None
+                                and len(self._lora_state.loaded_loras) >= lora_capacity
+                            ):
                                 yield {
                                     "status": "error",
                                     "message": (

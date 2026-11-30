@@ -70,6 +70,7 @@ def _make_prefill_handler():
     handler._served_model_aliases = ("llama2-7b-alias",)
     handler._lora_state = LoRAState()
     handler._engine_loaded_loras = set()
+    handler._lora_capacity_guard = asyncio.Lock()
     handler._pause_lock = asyncio.Lock()
     handler._paused = False
     return handler
@@ -297,6 +298,74 @@ async def test_failed_load_inplace_restores_previous_adapter(monkeypatch):
     assert restored.lora_path == "/cache/old"
     assert handler._lora_state.loaded_loras["adapterA"].path == "/cache/old"
     assert "adapterA" in handler._engine_loaded_loras
+
+
+@pytest.mark.asyncio
+async def test_load_inplace_rejected_when_adapters_exceed_cpu_cache(monkeypatch):
+    handler = _make_prefill_handler()
+    handler.config.disaggregation_mode = DisaggregationMode.AGGREGATED
+    handler.config.engine_args.max_cpu_loras = 1
+    handler._lora_state.loaded_loras = {
+        "adapterA": LoRAInfo(id=123, path="/cache/old"),
+        "adapterB": LoRAInfo(id=456, path="/cache/b"),
+    }
+    handler._engine_loaded_loras = {"adapterA", "adapterB"}
+    monkeypatch.setenv("DYN_LORA_HOTSWAP_ENABLED", "true")
+
+    results = [
+        result
+        async for result in handler.load_lora(
+            {
+                "lora_name": "adapterA",
+                "source": {"uri": "file:///adapter"},
+                "load_inplace": True,
+            }
+        )
+    ]
+
+    assert results[-1]["status"] == "error"
+    assert "--max-cpu-loras 1" in results[-1]["message"]
+    handler.engine_client.add_lora.assert_not_awaited()
+    assert handler._lora_state.loaded_loras["adapterA"].path == "/cache/old"
+
+
+@pytest.mark.asyncio
+async def test_new_lora_rejected_past_cpu_cache_while_stale_path_requests_run(
+    monkeypatch,
+):
+    handler = _make_prefill_handler()
+    handler.config.disaggregation_mode = DisaggregationMode.AGGREGATED
+    handler.config.engine_args.max_cpu_loras = 1
+    handler._lora_state.loaded_loras = {"adapterA": LoRAInfo(id=123, path="/cache/old")}
+    handler._engine_loaded_loras = {"adapterA"}
+    handler._lora_state.begin_request("adapterA")
+    manager = SimpleNamespace(
+        download_lora=AsyncMock(
+            return_value={"status": "success", "local_path": "/cache/new"}
+        )
+    )
+    monkeypatch.setenv("DYN_LORA_HOTSWAP_ENABLED", "true")
+    monkeypatch.setattr(handlers_mod, "get_lora_manager", lambda: manager)
+    monkeypatch.setattr(handlers_mod, "register_model", AsyncMock())
+
+    async def load(request):
+        return [result async for result in handler.load_lora(request)]
+
+    swap = await load(
+        {
+            "lora_name": "adapterA",
+            "source": {"uri": "file:///adapter"},
+            "load_inplace": True,
+        }
+    )
+    assert swap[-1]["status"] == "success"
+
+    new_adapter = {"lora_name": "adapterB", "source": {"uri": "file:///b"}}
+    assert (await load(new_adapter))[-1]["status"] == "error"
+    assert "adapterB" not in handler._lora_state.loaded_loras
+
+    handler._lora_state.end_request("adapterA")
+    assert (await load(new_adapter))[-1]["status"] == "success"
 
 
 @pytest.mark.asyncio

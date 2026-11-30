@@ -412,6 +412,8 @@ Loading a name that is already loaded keeps the current adapter. Set `DYN_LORA_H
 
 RL trainers that update the adapter every step under live traffic can add `"load_inplace": true` to the load request. The weights are then replaced right away, under the same LoRA ID: in-flight requests continue on the new weights, and the prefix cache is kept, so send a per-version `cache_salt` with each request to keep cached prefixes from mixing versions. This is supported on vLLM workers.
 
+Requests already running keep the previous checkpoint path, and vLLM reloads the adapter from it if it evicts the adapter from its CPU LoRA cache. An in-place swap therefore requires every adapter on the worker to fit in that cache (`--max-cpu-loras`, which defaults to `--max-loras`). Until the requests that were running at the swap finish, loading a new adapter past that limit fails.
+
 ## KV Cache-Aware LoRA Routing
 
 This section describes the validated vLLM path. KV-aware routing with SGLang LoRA remains experimental because the combined path is not end-to-end validated.
