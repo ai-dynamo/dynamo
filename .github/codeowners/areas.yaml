@@ -23,6 +23,7 @@ areas:
   - lib/llm/src/grpc/service.rs
   - lib/llm/src/grpc/service/
   - lib/http-server/
+  - lib/metrics/src/load.rs
   - lib/llm/src/http.rs
   - lib/llm/src/http/
   - lib/llm/src/http/service.rs
@@ -139,6 +140,7 @@ areas:
   path_globs:
   - components/src/dynamo/triton/**
   - docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/triton/
+  - lib/sidecar/triton/
 - label: sidecar
   github_team: '@ai-dynamo/dynamo-sidecar-codeowners'
   path_globs:
@@ -284,7 +286,7 @@ areas:
   - dev/docker-observability.yml
   - dev/observability/
   - lib/llm/src/telemetry/
-  - lib/runtime/src/metrics.rs
+  - lib/metrics/
   - lib/runtime/src/metrics/
 - label: fault-tolerance
   github_team: '@ai-dynamo/dynamo-fault-tolerance-codeowners'
@@ -822,6 +824,10 @@ shared:
   - runtime
   - agents
   - observability
+- glob: lib/metrics/src/frontend_perf.rs
+  owners:
+  - observability
+  - frontend
 - glob: lib/runtime/src/health_check.rs
   owners:
   - runtime
@@ -830,10 +836,6 @@ shared:
   owners:
   - runtime
   - observability
-- glob: lib/runtime/src/metrics/frontend_perf.rs
-  owners:
-  - observability
-  - frontend
 - glob: lib/runtime/src/system_health.rs
   owners:
   - runtime
@@ -1087,7 +1089,11 @@ shared:
   owners:
   - frontend
   - observability
-- glob: lib/http-server/src/metrics.rs
+- glob: lib/metrics/src/request.rs
+  owners:
+  - frontend
+  - observability
+- glob: lib/http-server/src/scrape.rs
   owners:
   - frontend
   - observability
@@ -1216,6 +1222,10 @@ shared:
 - glob: lib/sidecar/testkit/
   owners:
   - runtime
+  - sidecar
+- glob: lib/sidecar/triton/
+  owners:
+  - backend-triton
   - sidecar
 - glob: lib/sidecar/trtllm/
   owners:
