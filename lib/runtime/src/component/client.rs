@@ -925,6 +925,12 @@ impl Client {
         self.routing_instances.load().is_unready(instance_id)
     }
 
+    /// The sorted IDs the latest discovery snapshot marks as held: one snapshot for a caller
+    /// that checks many instances, where [`Self::is_instance_held`] reads one per call.
+    pub fn held_instance_ids(&self) -> Arc<[u64]> {
+        Arc::clone(&self.routing_instances.snapshot().held_ids)
+    }
+
     /// Routable instance ids excluding those currently flagged overloaded — the set used
     /// for load-aware (random / round-robin) worker selection.
     pub fn instance_ids_free(&self) -> Vec<u64> {
@@ -2799,7 +2805,8 @@ mod tests {
         .expect("the unready instance was not published as dispatchable");
 
         assert!(client.is_instance_discovered(worker_id));
-        assert!(client.is_instance_unready(worker_id));
+        assert!(client.is_instance_held(worker_id));
+        assert_eq!(*client.held_instance_ids(), [worker_id]);
         assert_eq!(client.instance_ids_dispatchable(), vec![worker_id]);
         assert!(client.instance_ids_avail().is_empty());
         assert!(client.instance_ids_free().is_empty());
@@ -2868,7 +2875,8 @@ mod tests {
         );
         assert_eq!(client.instance_ids_avail(), vec![1, 2]);
         assert_eq!(client.instance_ids_free(), vec![1, 2]);
-        assert!(!client.is_instance_unready(2));
+        assert!(!client.is_instance_held(2));
+        assert!(client.held_instance_ids().is_empty());
 
         rt.shutdown();
     }

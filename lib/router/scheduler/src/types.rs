@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arc_swap::ArcSwapOption;
 use dynamo_tokens::SequenceHash;
@@ -48,29 +49,42 @@ pub type WorkerIdSet = FxHashSet<WorkerId>;
 /// built per request (a LoRA filter) is converted per request.
 pub(crate) struct AvailableWorkerIds {
     provider: WorkerAvailabilityProvider,
-    /// The last source set and its conversion. Holding the source keeps its address from
-    /// being reused, so a pointer match means the same set.
-    last: ArcSwapOption<(Arc<HashSet<WorkerId>>, Arc<WorkerIdSet>)>,
+    /// The last two source sets and their conversions. Holding a source keeps its address
+    /// from being reused, so a pointer match means the same set. Two, because a provider
+    /// can give one request a wider set (a held worker, to the request that names it)
+    /// between requests that share the usual one.
+    recent: [ArcSwapOption<(Arc<HashSet<WorkerId>>, Arc<WorkerIdSet>)>; 2],
+    /// Index into `recent` of the entry used last. A new set replaces the other entry.
+    last_used: AtomicUsize,
 }
 
 impl AvailableWorkerIds {
     pub(crate) fn new(provider: WorkerAvailabilityProvider) -> Self {
         Self {
             provider,
-            last: ArcSwapOption::empty(),
+            recent: [ArcSwapOption::empty(), ArcSwapOption::empty()],
+            last_used: AtomicUsize::new(0),
         }
     }
 
     pub(crate) fn get(&self, request: &SchedulingRequest) -> Option<Arc<WorkerIdSet>> {
         let source = (self.provider)(request)?;
-        if let Some(last) = self.last.load().as_deref()
-            && Arc::ptr_eq(&last.0, &source)
-        {
-            return Some(Arc::clone(&last.1));
+        // Concurrent callers can race on `last_used`; the cost is one extra conversion.
+        let last_used = self.last_used.load(Ordering::Relaxed);
+        for index in [last_used, last_used ^ 1] {
+            if let Some(entry) = self.recent[index].load().as_deref()
+                && Arc::ptr_eq(&entry.0, &source)
+            {
+                if index != last_used {
+                    self.last_used.store(index, Ordering::Relaxed);
+                }
+                return Some(Arc::clone(&entry.1));
+            }
         }
         let converted = Arc::new(source.iter().copied().collect::<WorkerIdSet>());
-        self.last
-            .store(Some(Arc::new((source, Arc::clone(&converted)))));
+        let index = last_used ^ 1;
+        self.recent[index].store(Some(Arc::new((source, Arc::clone(&converted)))));
+        self.last_used.store(index, Ordering::Relaxed);
         Some(converted)
     }
 }
@@ -347,6 +361,11 @@ pub struct ScheduleRequest {
     /// target as advisory context and may select another eligible worker.
     pub affinity_target: Option<WorkerAffinityTarget>,
     pub pinned_worker: Option<WorkerWithDpRank>,
+    /// The worker the caller named for this request. It grants nothing in the scheduler,
+    /// which steers by `pinned_worker` and `allowed_worker_ids`; a host's
+    /// [`WorkerAvailabilityProvider`] reads it to tell a caller's choice from a pin the host
+    /// derived itself (a route preview, a session binding).
+    pub named_worker: Option<WorkerId>,
     pub allowed_worker_ids: Option<HashSet<WorkerId>>,
     pub routing_constraints: RoutingConstraints,
     pub router_config_override: Option<RouterConfigOverride>,
@@ -383,6 +402,8 @@ pub struct SchedulingRequest {
     /// [`ScheduleRequest::affinity_target`].
     pub affinity_target: Option<WorkerAffinityTarget>,
     pub pinned_worker: Option<WorkerWithDpRank>,
+    /// See [`ScheduleRequest::named_worker`].
+    pub named_worker: Option<WorkerId>,
     pub allowed_worker_ids: Option<HashSet<WorkerId>>,
     pub routing_constraints: RoutingConstraints,
     pub router_config_override: Option<RouterConfigOverride>,
@@ -646,6 +667,7 @@ mod tests {
             caller_hints: Default::default(),
             affinity_target: None,
             pinned_worker: None,
+            named_worker: None,
             allowed_worker_ids: None,
             routing_constraints: RoutingConstraints::default(),
             router_config_override: None,
@@ -722,5 +744,45 @@ mod tests {
 
         source.store(None);
         assert!(ids.get(&request).is_none());
+    }
+
+    #[test]
+    fn available_worker_ids_keep_the_shared_set_across_a_wider_one() {
+        let routable = Arc::new(HashSet::from([1]));
+        let dispatchable = Arc::new(HashSet::from([1, 2]));
+        let sets = Arc::new(ArcSwapOption::from_pointee((
+            Arc::clone(&routable),
+            Arc::clone(&dispatchable),
+        )));
+        let ids = AvailableWorkerIds::new({
+            let sets = Arc::clone(&sets);
+            Arc::new(move |request: &SchedulingRequest| {
+                let sets = sets.load_full()?;
+                Some(match request.named_worker {
+                    Some(_) => Arc::clone(&sets.1),
+                    None => Arc::clone(&sets.0),
+                })
+            })
+        });
+        let ordinary = request_with_decode_load(16, None, 0, 0, WorkerWithDpRank::new(1, 0));
+        let mut probe = request_with_decode_load(16, None, 0, 0, WorkerWithDpRank::new(2, 0));
+        probe.named_worker = Some(2);
+
+        let shared = ids.get(&ordinary).unwrap();
+        let wider = ids.get(&probe).unwrap();
+        assert_eq!(*wider, WorkerIdSet::from_iter([1, 2]));
+        for _ in 0..3 {
+            assert!(Arc::ptr_eq(&shared, &ids.get(&ordinary).unwrap()));
+            assert!(Arc::ptr_eq(&wider, &ids.get(&probe).unwrap()));
+        }
+
+        // A new set replaces the entry that was not used last: here the wider one.
+        let shared = ids.get(&ordinary).unwrap();
+        sets.store(Some(Arc::new((
+            Arc::clone(&routable),
+            Arc::new(HashSet::from([1, 2, 3])),
+        ))));
+        assert_eq!(*ids.get(&probe).unwrap(), WorkerIdSet::from_iter([1, 2, 3]));
+        assert!(Arc::ptr_eq(&shared, &ids.get(&ordinary).unwrap()));
     }
 }

@@ -3182,6 +3182,28 @@ async fn kv_reaches_a_held_worker_only_through_a_caller_pin() {
                     selection.worker.worker_id, READY,
                     "{phase:?} {label} query={is_query_only}"
                 );
+
+                // A caller that names the worker keeps it through a session bound to it.
+                // Under a worker-only binding the scheduler chooses the rank, so no pin
+                // carries the caller's choice to admission.
+                let session =
+                    SessionAffinityId::new(format!("named-{field}-{label}-{is_query_only}"));
+                bind_affinity_target(&router, &session, target).await;
+                let mut named = request();
+                named.routing =
+                    Some(serde_json::from_value(serde_json::json!({field: HELD})).unwrap());
+                let mut named = Context::new(named);
+                named.insert(SESSION_AFFINITY_CONTEXT_KEY, session);
+                let (selection, _hold) = router
+                    .select_with_affinity(&named, phase, is_query_only, &budget)
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("{phase:?} {label} query={is_query_only}: {error:#}")
+                    });
+                assert_eq!(
+                    selection.worker.worker_id, HELD,
+                    "{phase:?} {label} query={is_query_only}"
+                );
             }
         }
     }
@@ -3208,6 +3230,51 @@ async fn kv_reaches_a_held_worker_only_through_a_caller_pin() {
         selected.contains(&HELD),
         "the released worker took no automatic request"
     );
+
+    drop(router);
+    runtime.shutdown();
+}
+
+/// A route preview pins its worker for the booking that follows. That pin is the router's
+/// own choice, so a worker held after the preview takes the booking only when the caller
+/// named it.
+#[tokio::test]
+#[serial_test::serial]
+async fn kv_preview_reaches_a_worker_held_since_only_for_a_caller_that_names_it() {
+    let (router, dispatch, worker, runtime) =
+        router_with_recorded_dispatch("kv-preview-then-hold").await;
+
+    for is_named in [false, true] {
+        router
+            .inner
+            .client
+            .override_discovered_instances_with_held(vec![worker], vec![]);
+        let mut input = request();
+        if is_named {
+            input.routing_mut().decode_worker_id = Some(worker);
+        }
+        let input = Context::new(input);
+        let preview = router
+            .preview_kv_route(&input, RequestPhase::Decode)
+            .await
+            .unwrap();
+        assert_eq!(preview.signals.worker.worker_id, worker);
+
+        router
+            .inner
+            .client
+            .override_discovered_instances_with_held(vec![worker], vec![worker]);
+        let plan = router.plan_kv_route_from_preview(&input, preview).await;
+        assert_eq!(plan.is_ok(), is_named, "named={is_named}");
+        if let Ok(plan) = plan {
+            router.dispatch_kv_plan(input, plan).await.unwrap();
+        }
+        assert_eq!(
+            *dispatch.worker_ids.lock().unwrap(),
+            if is_named { vec![worker] } else { vec![] },
+            "named={is_named}"
+        );
+    }
 
     drop(router);
     runtime.shutdown();
@@ -4150,27 +4217,49 @@ impl RequestClassifier for PausingClassifier {
     }
 }
 
-#[tokio::test]
-#[serial_test::serial]
-async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
+/// A KV router over runtime-LoRA workers that all advertise the `custom` resolver, with a
+/// dispatch recorder and a request for a runtime adapter. The gate starts paused.
+struct RuntimeLoraRouter {
+    router: Arc<RoutingHost>,
+    dispatch: Arc<PendingThenCompletedDispatch>,
+    workers: Vec<u64>,
+    /// The runtime config every worker starts with.
+    capable: ModelRuntimeConfig,
+    configs_tx: watch::Sender<HashMap<u64, ModelRuntimeConfig>>,
+    gate: Arc<PausingGate>,
+    input: PreprocessedRequest,
+    runtime: Runtime,
+}
+
+/// `is_registered` gives the router one worker behind a live endpoint, so a dispatch reaches
+/// the recorder. Otherwise the workers are 101 and 202, with no endpoint behind either.
+async fn runtime_lora_router(namespace: &str, is_registered: bool) -> RuntimeLoraRouter {
     let runtime = Runtime::from_current().unwrap();
     let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
         .await
         .unwrap();
     let endpoint = distributed
-        .namespace("queued-runtime-lora".to_string())
+        .namespace(namespace.to_string())
         .unwrap()
         .component("workers".to_string())
         .unwrap()
         .endpoint("generate".to_string());
-    let monitor = tokio_util::sync::CancellationToken::new();
-    let client = endpoint
-        .client_with_cancellation(monitor.clone())
-        .await
-        .unwrap();
-    monitor.cancel();
-    client.override_discovered_instances(vec![101, 202]);
-    client.override_instance_avail(vec![101, 202]);
+    let (client, workers) = if is_registered {
+        let client = endpoint.client().await.unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        let worker = client.wait_for_instances().await.unwrap()[0].id();
+        (client, vec![worker])
+    } else {
+        let monitor = tokio_util::sync::CancellationToken::new();
+        let client = endpoint
+            .client_with_cancellation(monitor.clone())
+            .await
+            .unwrap();
+        monitor.cancel();
+        client.override_discovered_instances(vec![101, 202]);
+        client.override_instance_avail(vec![101, 202]);
+        (client, vec![101, 202])
+    };
     let mut capable = ModelRuntimeConfig::default();
     capable.taints.insert("dynamo.runtime-lora/v2".into());
     capable
@@ -4182,13 +4271,16 @@ async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
     capable
         .set_engine_specific("runtime_lora_schemes", vec!["custom"])
         .unwrap();
-    let initial = HashMap::from([(101, capable.clone()), (202, capable.clone())]);
-    let (configs_tx, configs_rx) = watch::channel(initial.clone());
+    let initial = workers
+        .iter()
+        .map(|worker| (*worker, capable.clone()))
+        .collect::<HashMap<_, _>>();
+    let (configs_tx, configs_rx) = watch::channel(initial);
     let tracker = LoraStateTracker::new();
-    for worker in [101, 202] {
+    for worker in &workers {
         tracker.handle_mdc_addition(
-            WorkerWithDpRank::new(worker, 0),
-            &dynamo_lora::LoraInfo {
+            WorkerWithDpRank::new(*worker, 0),
+            &crate::lora::LoraInfo {
                 name: "adapter".into(),
                 max_gpu_lora_count: Some(2),
             },
@@ -4198,7 +4290,6 @@ async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
     // The request waits in the queue at the gate, so the class must queue for the gate to be
     // asked; a hold is announced on `checked`, and `resume` lets the head go.
     let gate = PausingGate::paused();
-    let checked = Arc::clone(&gate.checked);
     let chooser = temp_env::async_with_vars(
         [
             ("DYN_LORA_ENABLED", Some("true")),
@@ -4241,11 +4332,13 @@ async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
             .await
             .unwrap(),
     );
-    router
-        .inner
-        .client
-        .override_discovered_instances(vec![101, 202]);
-    router.inner.client.override_instance_avail(vec![101, 202]);
+    if !is_registered {
+        router
+            .inner
+            .client
+            .override_discovered_instances(workers.clone());
+        router.inner.client.override_instance_avail(workers.clone());
+    }
     let mut input = request();
     input.routing = Some(RoutingHints {
         lora_name: Some(dynamo_lora::runtime::adapter_key(
@@ -4259,6 +4352,33 @@ async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
         lora_resolution_version: Some(2),
         ..Default::default()
     });
+    RuntimeLoraRouter {
+        router,
+        dispatch,
+        workers,
+        capable,
+        configs_tx,
+        gate,
+        input,
+        runtime,
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
+    let RuntimeLoraRouter {
+        router,
+        dispatch,
+        capable,
+        configs_tx,
+        gate,
+        input,
+        runtime,
+        ..
+    } = runtime_lora_router("queued-runtime-lora", false).await;
+    let initial = HashMap::from([(101, capable.clone()), (202, capable.clone())]);
+    let checked = Arc::clone(&gate.checked);
 
     for field in [
         "supports_runtime_lora_resolution",
@@ -7320,4 +7440,113 @@ worker_selection:
         &[WorkerType::Prefill, WorkerType::Decode, WorkerType::Encode],
     )
     .unwrap();
+}
+
+/// A held worker is live for a runtime-LoRA check only when the caller names it. One that
+/// advertises another resolver would otherwise fail the resolver check for the workers in
+/// service, at placement and again at the recheck after selection.
+#[tokio::test]
+#[serial_test::serial]
+async fn runtime_lora_counts_a_held_worker_only_for_the_caller_that_names_it() {
+    let RuntimeLoraRouter {
+        router,
+        capable,
+        configs_tx,
+        gate,
+        input,
+        runtime,
+        ..
+    } = runtime_lora_router("held-runtime-lora-resolver", false).await;
+    gate.resume();
+    router
+        .inner
+        .client
+        .override_discovered_instances_with_held(vec![101, 202], vec![202]);
+    let preview = |pin: Option<u64>| {
+        let mut input = input.clone();
+        input.routing_mut().backend_instance_id = pin;
+        let router = router.clone();
+        async move {
+            router
+                .preview_kv_route(&Context::new(input), RequestPhase::Aggregated)
+                .await
+                .map(|preview| preview.signals.worker.worker_id)
+        }
+    };
+
+    for (pin, expected) in [(None, 101), (Some(101), 101), (Some(202), 202)] {
+        assert_eq!(preview(pin).await.unwrap(), expected, "pin={pin:?}");
+    }
+
+    let mut other = capable.clone();
+    other
+        .set_engine_specific("runtime_lora_schemes", vec!["different"])
+        .unwrap();
+    configs_tx
+        .send(HashMap::from([(101, capable), (202, other)]))
+        .unwrap();
+    for pin in [None, Some(101)] {
+        let selected = preview(pin)
+            .await
+            .unwrap_or_else(|error| panic!("pin={pin:?}: {error:#}"));
+        assert_eq!(selected, 101, "pin={pin:?}");
+    }
+
+    drop(router);
+    runtime.shutdown();
+}
+
+/// The recheck before the send applies the hold as well: a worker held after the booking
+/// receives the request only when the caller named it.
+#[tokio::test]
+#[serial_test::serial]
+async fn runtime_lora_recheck_refuses_a_worker_held_after_booking() {
+    let RuntimeLoraRouter {
+        router,
+        dispatch,
+        workers,
+        gate,
+        input,
+        runtime,
+        ..
+    } = runtime_lora_router("held-runtime-lora-after-booking", true).await;
+    gate.resume();
+    let worker = workers[0];
+
+    for is_named in [false, true] {
+        router
+            .inner
+            .client
+            .override_discovered_instances_with_held(vec![worker], vec![]);
+        let mut input = input.clone();
+        if is_named {
+            input.routing_mut().backend_instance_id = Some(worker);
+        }
+        let input = Context::new(input);
+        let plan = router
+            .plan_kv_route(
+                &input,
+                RequestPhase::Aggregated,
+                None,
+                CleanupBudget::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan.worker().worker_id, worker);
+
+        router
+            .inner
+            .client
+            .override_discovered_instances_with_held(vec![worker], vec![worker]);
+        let response = router.dispatch_kv_plan(input, plan).await;
+        assert_eq!(response.is_ok(), is_named, "named={is_named}");
+        assert_eq!(
+            *dispatch.worker_ids.lock().unwrap(),
+            if is_named { vec![worker] } else { vec![] },
+            "named={is_named}"
+        );
+    }
+
+    drop(router);
+    runtime.shutdown();
 }
