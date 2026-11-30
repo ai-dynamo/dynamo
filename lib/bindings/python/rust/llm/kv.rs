@@ -1097,7 +1097,7 @@ impl SelectionService {
     ) -> PyResult<Py<PyAny>> {
         let loads = self
             .inner
-            .loads(model_name.as_deref(), routing_group.as_deref());
+            .inspect_loads(model_name.as_deref(), routing_group.as_deref());
         pythonize(py, &loads).map(|o| o.unbind()).map_err(to_pyerr)
     }
 

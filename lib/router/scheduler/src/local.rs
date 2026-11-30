@@ -858,7 +858,6 @@ where
                     .unwrap_or(isl_tokens),
                 potential_decode_blocks,
                 active_requests: active_requests.get(&worker).copied().unwrap_or(0),
-                oldest_request_age_secs: None,
             });
         }
 
@@ -869,9 +868,10 @@ where
         self.slots.get_active_lora_counts()
     }
 
-    /// Age of the oldest request still counted on each worker that has one.
-    pub fn oldest_request_ages(&self, now: Instant) -> HashMap<WorkerWithDpRank, Duration> {
-        self.slots.oldest_request_ages(now)
+    /// Age of the oldest request still counted on `worker`, if it has one. Scans that
+    /// worker's active requests, so it is for inspection, not the selection path.
+    pub fn oldest_request_age(&self, worker: WorkerWithDpRank, now: Instant) -> Option<Duration> {
+        self.slots.oldest_request_age(worker, now)
     }
 
     /// Requests the expiry guard has reclaimed since this scheduler started.
@@ -2207,7 +2207,6 @@ mod tests {
                 potential_prefill_tokens: prefill_tokens.get(worker).copied().unwrap_or(128),
                 potential_decode_blocks: decode_blocks.get(worker).copied().unwrap_or(0),
                 active_requests: 0,
-                oldest_request_age_secs: None,
             })
             .collect();
         expected.sort_by_key(|load| (load.worker_id, load.dp_rank));

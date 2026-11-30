@@ -875,8 +875,30 @@ pub struct ModelLoadResponse {
     pub loads: Vec<PotentialLoad>,
     pub pending_count: usize,
     pub pending_isl_tokens: usize,
+}
+
+/// One model and routing group of the load inspection response (`GET /loads`): what
+/// [`ModelLoadResponse`] reports, plus the two fields that show leftover load.
+#[derive(Debug, Serialize)]
+pub struct ModelLoadInspection {
+    pub model_name: String,
+    pub routing_group: String,
+    pub loads: Vec<WorkerLoadInspection>,
+    pub pending_count: usize,
+    pub pending_isl_tokens: usize,
     /// Reservations the expiry guard reclaimed because their free never arrived.
     pub expired_requests: u64,
+}
+
+/// One worker row of [`ModelLoadInspection`].
+#[derive(Debug, Serialize)]
+pub struct WorkerLoadInspection {
+    #[serde(flatten)]
+    pub load: PotentialLoad,
+    /// Seconds since the oldest request still counted on this worker was admitted. Absent
+    /// when the worker has no active request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oldest_request_age_secs: Option<u64>,
 }
 
 #[cfg(test)]

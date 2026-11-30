@@ -20,31 +20,69 @@ impl SelectionCore {
             {
                 continue;
             }
-            let mut worker_loads =
-                entry
-                    .scheduler
-                    .get_potential_loads(None, 0, Default::default(), false);
-            let ages = entry
-                .scheduler
-                .oldest_request_ages(tokio::time::Instant::now());
-            for load in &mut worker_loads {
-                load.oldest_request_age_secs = ages
-                    .get(&WorkerWithDpRank::new(load.worker_id, load.dp_rank))
-                    .map(|age| age.as_secs());
-            }
             loads.push(ModelLoadResponse {
                 model_name: entry.key.model_name.clone(),
                 routing_group: entry.key.routing_group.clone(),
-                loads: worker_loads,
+                loads: entry
+                    .scheduler
+                    .get_potential_loads(None, 0, Default::default(), false),
                 pending_count: entry.scheduler.pending_count(),
                 pending_isl_tokens: entry.scheduler.pending_isl_tokens(),
-                expired_requests: entry.scheduler.expired_requests(),
             });
         }
         loads.sort_by(|a, b| {
             (&a.model_name, &a.routing_group).cmp(&(&b.model_name, &b.routing_group))
         });
         loads
+    }
+
+    /// [`Self::loads`] for an inspection endpoint: adds each worker's oldest request age and
+    /// the partition's expired-request count.
+    ///
+    /// The age scans the active requests of every worker that has one, under that worker's
+    /// lock. Call this to answer an inspection request, not from a periodic publisher.
+    pub fn inspect_loads(
+        &self,
+        model_name: Option<&str>,
+        routing_group: Option<&str>,
+    ) -> Vec<ModelLoadInspection> {
+        let now = tokio::time::Instant::now();
+        let mut partitions: Vec<_> = self
+            .initialized_entries()
+            .into_iter()
+            .filter(|entry| {
+                model_name.is_none_or(|model_name| entry.key.model_name == model_name)
+                    && routing_group
+                        .is_none_or(|routing_group| entry.key.routing_group == routing_group)
+            })
+            .map(|entry| {
+                let loads = entry
+                    .scheduler
+                    .get_potential_loads(None, 0, Default::default(), false)
+                    .into_iter()
+                    .map(|load| WorkerLoadInspection {
+                        // A worker with no request has no age: skip its lock.
+                        oldest_request_age_secs: (load.active_requests > 0)
+                            .then(|| WorkerWithDpRank::new(load.worker_id, load.dp_rank))
+                            .and_then(|worker| entry.scheduler.oldest_request_age(worker, now))
+                            .map(|age| age.as_secs()),
+                        load,
+                    })
+                    .collect();
+                ModelLoadInspection {
+                    model_name: entry.key.model_name.clone(),
+                    routing_group: entry.key.routing_group.clone(),
+                    loads,
+                    pending_count: entry.scheduler.pending_count(),
+                    pending_isl_tokens: entry.scheduler.pending_isl_tokens(),
+                    expired_requests: entry.scheduler.expired_requests(),
+                }
+            })
+            .collect();
+        partitions.sort_by(|a, b| {
+            (&a.model_name, &a.routing_group).cmp(&(&b.model_name, &b.routing_group))
+        });
+        partitions
     }
 
     pub async fn potential_loads(

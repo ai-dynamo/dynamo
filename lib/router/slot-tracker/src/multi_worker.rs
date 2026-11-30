@@ -1503,19 +1503,20 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         self.prompt_registry.active_request_counts()
     }
 
-    /// Age of the oldest request still counted on each worker that has one.
+    /// Age of the oldest request still counted on `worker`, if it has one.
     ///
-    /// Scans every active request; for inspection endpoints, not the selection path.
-    pub fn oldest_request_ages(&self, now: Instant) -> HashMap<WorkerWithDpRank, Duration> {
+    /// Scans that worker's active requests under its lock: for inspection endpoints, not the
+    /// selection path or a periodic publisher.
+    pub fn oldest_request_age(&self, worker: WorkerWithDpRank, now: Instant) -> Option<Duration> {
         let table = self.workers.read();
-        table
+        let &index = table.index.get(&worker)?;
+        let started_at = table
             .slots
-            .iter()
-            .filter_map(|slot| {
-                let started_at = slot.sequences.read().oldest_request_started_at()?;
-                Some((slot.worker, now.saturating_duration_since(started_at)))
-            })
-            .collect()
+            .get(index)?
+            .sequences
+            .read()
+            .oldest_request_started_at()?;
+        Some(now.saturating_duration_since(started_at))
     }
 
     /// Requests the expiry guard has reclaimed since this tracker started.
@@ -3077,7 +3078,7 @@ mod tests {
     async fn oldest_request_age_and_expired_count_report_a_missed_free() {
         let sequences = make_multi_sequences();
         let worker = WorkerWithDpRank::new(1, 0);
-        assert!(sequences.oldest_request_ages(Instant::now()).is_empty());
+        assert_eq!(sequences.oldest_request_age(worker, Instant::now()), None);
 
         for (request_id, admitted_after) in [("missed-free", 0), ("freed", 100)] {
             tokio::time::advance(Duration::from_secs(admitted_after)).await;
@@ -3095,15 +3096,15 @@ mod tests {
         // The age is that of the oldest request left, not of the latest admission.
         tokio::time::advance(Duration::from_secs(50)).await;
         assert_eq!(
-            sequences.oldest_request_ages(Instant::now()),
-            HashMap::from([(worker, Duration::from_secs(150))])
+            sequences.oldest_request_age(worker, Instant::now()),
+            Some(Duration::from_secs(150))
         );
         assert_eq!(sequences.expired_requests(), 0);
 
         tokio::time::advance(Duration::from_secs(181)).await;
         sequences.force_expire_requests_across_all_workers();
 
-        assert!(sequences.oldest_request_ages(Instant::now()).is_empty());
+        assert_eq!(sequences.oldest_request_age(worker, Instant::now()), None);
         assert_eq!(sequences.expired_requests(), 1);
     }
 

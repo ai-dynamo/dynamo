@@ -218,7 +218,7 @@ async fn ready(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn loads(State(state): State<Arc<AppState>>, Query(params): Query<FilterQuery>) -> Response {
-    Json(state.service.loads(
+    Json(state.service.inspect_loads(
         params.model_name.as_deref(),
         params.routing_group.as_deref(),
     ))
