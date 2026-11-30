@@ -59,6 +59,7 @@ use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_indexer::ResidentBlockCountsHandle;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_slot_tracker::PrefillLoadHint;
+pub use dynamo_slot_tracker::SchedulerBookingDescriptor;
 use dynamo_slot_tracker::host::BusyThresholdsHostExt;
 use dynamo_slot_tracker::{
     ActiveSequencesMultiWorker, SequenceError, SequencePublisher, SequenceRequest,
@@ -563,8 +564,6 @@ impl RuntimePolicyControl {
             .map_err(|_| RuntimePolicyError::Unavailable)?
     }
 }
-
-pub use dynamo_slot_tracker::SchedulerBookingDescriptor;
 
 /// The actor's end of the admission channel. Commands leave the channel a batch at a time
 /// and are handed out in arrival order.
