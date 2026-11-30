@@ -3,12 +3,11 @@
 
 //! Metrics of the runtime.
 //!
-//! The registry, the metric names, the typed helpers and the frontend pipeline instruments live
-//! in `dynamo-metrics` and are re-exported here by name. The request metrics and the load frames
-//! are not: take them from `dynamo_metrics`. The environment names are reachable through
-//! `crate::config::environment_names::llm::metrics`, which takes its values from that crate.
-//! This module adds what needs the runtime: the transport and Tokio instruments and the OTLP
-//! exporter.
+//! The `pub use` below is the part of `dynamo-metrics` that is also reachable as
+//! `dynamo_runtime::metrics`; take the rest of that crate from `dynamo_metrics`. The environment
+//! names are reachable through `crate::config::environment_names::llm::metrics`, which takes its
+//! values from that crate. This module adds what needs the runtime: the transport and Tokio
+//! instruments and the OTLP exporter.
 
 pub use dynamo_metrics::{
     AttachedPrometheusRegistry, CollectedFamilies, MetricOptions, Metrics, MetricsHierarchy,
