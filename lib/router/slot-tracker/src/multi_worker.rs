@@ -3078,12 +3078,12 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn oldest_request_age_and_expired_count_report_a_missed_free() {
+    async fn oldest_request_age_and_expired_count_track_a_request_that_is_never_freed() {
         let sequences = make_multi_sequences();
         let worker = WorkerWithDpRank::new(1, 0);
         assert_eq!(sequences.oldest_request_age(worker, Instant::now()), None);
 
-        for (request_id, admitted_after) in [("missed-free", 0), ("freed", 100)] {
+        for (request_id, admitted_after) in [("never-freed", 0), ("freed", 100)] {
             tokio::time::advance(Duration::from_secs(admitted_after)).await;
             sequences
                 .add_request(
@@ -3109,6 +3109,41 @@ mod tests {
 
         assert_eq!(sequences.oldest_request_age(worker, Instant::now()), None);
         assert_eq!(sequences.expired_requests(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_expiry_path_counts_the_requests_it_removes() {
+        type Sequences = ActiveSequencesMultiWorker<RecordingPublisher>;
+        type Expire = fn(&Sequences, WorkerWithDpRank);
+        let worker = WorkerWithDpRank::new(1, 0);
+        let paths: [(&str, Expire); 3] = [
+            ("sweep", |sequences, _| {
+                sequences.force_expire_requests_across_all_workers()
+            }),
+            ("local add", |sequences, worker| {
+                sequences
+                    .add_request(unloaded_sequence_request("next", worker), Instant::now())
+                    .unwrap();
+            }),
+            ("replica add", |sequences, worker| {
+                sequences.apply_replica_batch(vec![replica_add("next", worker, vec![1, 2, 3])])
+            }),
+        ];
+        for (path, expire) in paths {
+            let (sequences, _) = make_recording_sequences(HashMap::from([(1, (0, 1))]));
+            sequences
+                .add_request(
+                    unloaded_sequence_request("never-freed", worker),
+                    Instant::now(),
+                )
+                .unwrap();
+            tokio::time::advance(Duration::from_secs(331)).await;
+
+            expire(&sequences, worker);
+
+            assert_eq!(sequences.expired_requests(), 1, "{path}");
+            assert_eq!(sequences.request_worker("never-freed"), None, "{path}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

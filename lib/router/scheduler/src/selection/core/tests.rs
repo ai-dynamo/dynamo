@@ -3952,6 +3952,33 @@ async fn host_lease_manager_owns_expiry() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn inspect_loads_reports_oldest_request_age_and_expired_requests() {
+    let core = core_with_host(SelectionHost::default());
+    core.upsert_worker(worker(1)).await.unwrap();
+    let inspect = || {
+        let partition = core.inspect_loads(Some("model"), Some("default")).remove(0);
+        (
+            partition.loads[0].load.active_requests,
+            partition.loads[0].oldest_request_age_secs,
+            partition.expired_requests,
+        )
+    };
+    assert_eq!(inspect(), (0, None, 0));
+
+    core.select_and_reserve(reserve_request("never-freed"))
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(40)).await;
+    assert_eq!(inspect(), (1, Some(40), 0));
+
+    // The periodic sweep removes the request once it is past the expiry age.
+    tokio::task::yield_now().await;
+    tokio::time::advance(active_request_expiry_duration() * 3).await;
+    tokio::task::yield_now().await;
+    assert_eq!(inspect(), (0, None, 1));
+}
+
 #[tokio::test]
 async fn catalog_updates_commit_in_order_without_exposing_candidates() {
     struct PausedUpdate {
