@@ -60,6 +60,23 @@ def _inject_reasoning_content(messages: list) -> None:
         msg.pop("reasoning_content", None)
 
 
+# apply_chat_template arguments that are the worker's to set, not the
+# request's. Everything else in chat_template_kwargs reaches the template.
+_CHAT_TEMPLATE_CALL_KWARGS = frozenset(
+    {
+        "tokenize",
+        "return_dict",
+        "add_generation_prompt",
+        "padding",
+        "truncation",
+        "max_length",
+        "return_tensors",
+        "return_assistant_tokens_mask",
+        "tokenizer_kwargs",
+    }
+)
+
+
 def _chat_template_token_ids(rendered: Any) -> list[int]:
     """Normalize ``apply_chat_template(tokenize=True)`` output to ``list[int]``.
 
@@ -111,9 +128,12 @@ class InputParamManager:
                     extra_kwargs.update(request["chat_template_kwargs"])
                 if "chat_template_args" in request:
                     extra_kwargs.update(request["chat_template_args"])
-                # Strip keys that are already set explicitly to avoid
-                # TypeError: got multiple values for keyword argument.
-                for reserved in ("tokenize", "return_dict", "add_generation_prompt"):
+                # Keep template variables (enable_thinking, ...) and drop the
+                # keys that steer apply_chat_template itself: the ones set
+                # below would raise "multiple values for keyword argument",
+                # and with tokenize=True the tokenizer settings would let a
+                # request truncate or pad the prompt the engine sees.
+                for reserved in _CHAT_TEMPLATE_CALL_KWARGS:
                     extra_kwargs.pop(reserved, None)
 
                 # Inject reasoning_content as <think> blocks into content,

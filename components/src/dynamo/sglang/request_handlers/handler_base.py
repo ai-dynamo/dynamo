@@ -1032,6 +1032,17 @@ class BaseWorkerHandler(
             "prompt" if isinstance(request_input, str) else "input_ids": request_input
         }
 
+    async def _get_input_param_async(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """``_get_input_param`` with chat rendering kept off the event loop.
+
+        With the SGLang tokenizer the chat template is rendered and encoded
+        here, which takes tens of milliseconds for a long prompt; token-id
+        requests only reshape a list and stay on the loop.
+        """
+        if getattr(self, "use_sglang_tokenizer", False):
+            return await asyncio.to_thread(self._get_input_param, request)
+        return self._get_input_param(request)
+
     @staticmethod
     def _resolve_max_input_token_id(engine: sgl.Engine) -> Optional[int]:
         """Resolve the largest token ID accepted by the model embedding table."""

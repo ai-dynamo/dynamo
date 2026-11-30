@@ -106,6 +106,35 @@ def test_caller_cannot_override_tokenize_or_return_dict():
     assert isinstance(ids, list)
 
 
+def test_tokenizer_settings_in_chat_template_kwargs_are_dropped():
+    """With tokenize=True, request kwargs must not truncate or pad the prompt."""
+    tokenizer = _BosTemplateTokenizer()
+    request = _request(
+        chat_template_kwargs={
+            "truncation": True,
+            "max_length": 8,
+            "padding": "max_length",
+            "return_tensors": "pt",
+            "return_assistant_tokens_mask": True,
+            "tokenizer_kwargs": {"add_special_tokens": True},
+            "enable_thinking": False,
+        }
+    )
+    InputParamManager(tokenizer).get_input_param(request, use_tokenizer=True)
+
+    (kwargs,) = tokenizer.calls
+    assert kwargs["enable_thinking"] is False
+    for key in (
+        "truncation",
+        "max_length",
+        "padding",
+        "return_tensors",
+        "return_assistant_tokens_mask",
+        "tokenizer_kwargs",
+    ):
+        assert key not in kwargs
+
+
 def test_batch_encoding_return_is_unwrapped_to_ids():
     """A tokenizer that ignores return_dict=False still yields plain ids."""
 

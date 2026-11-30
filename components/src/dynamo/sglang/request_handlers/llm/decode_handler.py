@@ -808,7 +808,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             self._first_token_source.bind(context, routing.get("dp_rank"))
         _raise_if_conditional_disagg_bypass(request)
         sglang_request_id = new_sglang_request_id()
-        input_param = self._get_input_param(request)
+        input_param = await self._get_input_param_async(request)
         _validate_stop_token_ids(self, request)
         priority = (request.get("routing") or {}).get("priority")
         native_payload = native_generate_payload(request)

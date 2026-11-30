@@ -4065,9 +4065,10 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
     async def _generate_text_mode(self, request, context, request_id):
         """Generate text using OpenAI-compatible format (text-in-text-out)."""
-        # Get text input using InputParamManager
-        input_data = self.input_param_manager.get_input_param(
-            request, use_tokenizer=True
+        # Render and tokenize off the event loop: a long chat prompt takes
+        # tens of milliseconds to encode and would stall every other request.
+        input_data = await asyncio.to_thread(
+            self.input_param_manager.get_input_param, request, use_tokenizer=True
         )
 
         # Build prompt for vLLM

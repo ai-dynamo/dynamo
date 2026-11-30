@@ -84,7 +84,7 @@ class DiffusionWorkerHandler(DecodeWorkerHandler):
         reject_unconsumed_media(request, consumes_media=False)
 
         # Get input parameters (tokens or text)
-        input_param = self._get_input_param(request)
+        input_param = await self._get_input_param_async(request)
         _validate_stop_token_ids(self, request)
 
         # Build sampling parameters

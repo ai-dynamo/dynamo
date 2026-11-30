@@ -341,6 +341,34 @@ def test_chat_from_the_sglang_tokenizer_is_vocabulary_checked():
         handler._get_input_param(request)
 
 
+@pytest.mark.asyncio
+async def test_chat_rendering_runs_off_the_event_loop():
+    """With the SGLang tokenizer the render+encode call is offloaded to a thread."""
+    import threading
+
+    loop_thread = threading.get_ident()
+
+    class _ThreadRecordingTokenizer(_ChatTokenizer):
+        def apply_chat_template(self, messages, **kwargs):
+            self.thread = threading.get_ident()
+            return super().apply_chat_template(messages, **kwargs)
+
+    tokenizer = _ThreadRecordingTokenizer()
+    handler = _decode_handler(tokenizer=tokenizer)
+    request = {"messages": [{"role": "user", "content": "hi"}]}
+
+    assert await handler._get_input_param_async(request) == {"input_ids": [1, 7, 9]}
+    assert tokenizer.thread != loop_thread
+
+
+@pytest.mark.asyncio
+async def test_token_ids_stay_on_the_event_loop():
+    handler = _decode_handler()
+    request = _token_request([1, 2])
+
+    assert await handler._get_input_param_async(request) == {"input_ids": [1, 2]}
+
+
 class _EmbeddingEngine:
     def __init__(self):
         self.requests = []
