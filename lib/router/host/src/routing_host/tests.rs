@@ -731,7 +731,7 @@ async fn runtime_lora_pin_is_rechecked_after_transport_fallback() {
     });
     let select = || {
         policy
-            .select(&input, None, &|| vec![101, 202], &|| vec![101, 202])
+            .select(&input, None, false, &|| vec![101, 202], &|| vec![101, 202])
             .unwrap()
             .unwrap()
     };
@@ -750,9 +750,13 @@ async fn runtime_lora_pin_is_rechecked_after_transport_fallback() {
         .unwrap();
     for pinned_worker in [101, 202] {
         let selected = policy
-            .select(&input, Some(pinned_worker), &|| vec![101, 202], &|| {
-                vec![101, 202]
-            })
+            .select(
+                &input,
+                Some(pinned_worker),
+                false,
+                &|| vec![101, 202],
+                &|| vec![101, 202],
+            )
             .unwrap()
             .unwrap();
         assert_eq!(selected.worker, pinned_worker);
@@ -1235,6 +1239,320 @@ async fn builtin_policies_reach_a_held_worker_only_through_an_explicit_target() 
             dispatch.worker_ids.lock().unwrap()[dispatched..].contains(&HELD),
             "{case}: the released worker took no automatic request"
         );
+        drop(host);
+    }
+    runtime.shutdown();
+}
+
+/// A client over two synthetic workers, `HELD_WORKER` held and `READY_WORKER` ready, and the
+/// sender of its live instance source.
+async fn client_with_a_held_and_a_ready_worker(
+    endpoint: &dynamo_runtime::component::Endpoint,
+) -> (Client, watch::Sender<Vec<Instance>>) {
+    let mut client = endpoint.client().await.unwrap();
+    tokio::task::yield_now().await;
+    let id = endpoint.id();
+    let instances: Vec<_> = [HELD_WORKER, READY_WORKER]
+        .into_iter()
+        .map(|instance_id| Instance {
+            namespace: id.namespace.clone(),
+            component: id.component.clone(),
+            endpoint: id.name.clone(),
+            instance_id,
+            transport: dynamo_runtime::component::TransportType::Nats(format!(
+                "{}.{instance_id}",
+                id.name
+            )),
+            device_type: None,
+            request_plane_codec: None,
+            held: instance_id == HELD_WORKER,
+        })
+        .collect();
+    let (source_tx, source_rx) = watch::channel(instances);
+    client.instance_source = Arc::new(source_rx);
+    client.override_discovered_instances_with_held(
+        vec![HELD_WORKER, READY_WORKER],
+        vec![HELD_WORKER],
+    );
+    (client, source_tx)
+}
+
+const HELD_WORKER: u64 = 101;
+const READY_WORKER: u64 = 202;
+
+/// A request that names its worker in Direct mode is dispatched to that worker or fails. A
+/// controller that probes a held worker must not see another worker's answer.
+#[tokio::test]
+#[serial_test::serial]
+async fn direct_request_for_a_vanished_worker_is_not_answered_by_another() {
+    let runtime = Runtime::from_current().unwrap();
+    let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let endpoint = distributed
+        .namespace("direct-named-worker")
+        .unwrap()
+        .component("workers")
+        .unwrap()
+        .endpoint("generate");
+    let (client, source_tx) = client_with_a_held_and_a_ready_worker(&endpoint).await;
+    let load_context = test_load_context(&client).await;
+    let dispatch = Arc::new(CompletedBuiltinDispatch::default());
+    let host = RoutingHost::builder(client, RouterMode::Direct)
+        .load_context(load_context)
+        .dispatch(dispatch.clone() as LlmDispatch)
+        .build()
+        .await
+        .unwrap();
+    let named = || {
+        let mut content = request();
+        content.routing_mut().backend_instance_id = Some(HELD_WORKER);
+        Context::new(content)
+    };
+
+    let mut stream = host.generate(named()).await.unwrap();
+    while stream.next().await.is_some() {}
+    assert_eq!(
+        dispatch.worker_ids.lock().unwrap().as_slice(),
+        &[HELD_WORKER]
+    );
+
+    // The held worker leaves discovery after the request named it. The ready worker is free.
+    let ready = source_tx
+        .borrow()
+        .iter()
+        .filter(|instance| instance.instance_id == READY_WORKER)
+        .cloned()
+        .collect();
+    source_tx.send(ready).unwrap();
+    let error = match host.generate(named()).await {
+        Err(error) => error,
+        Ok(_) => panic!("another worker answered a request that named the held worker"),
+    };
+    assert!(match_error_chain(
+        error.as_ref(),
+        &[ErrorType::CannotConnect],
+        &[]
+    ));
+    assert_eq!(
+        dispatch.worker_ids.lock().unwrap().as_slice(),
+        &[HELD_WORKER]
+    );
+
+    drop(host);
+    runtime.shutdown();
+}
+
+/// A request that names no worker never uses a session binding to a held worker, including a
+/// binding that a request naming that worker makes while this one reacquires the session.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_session_bound_to_a_held_worker_again_is_dropped_again() {
+    let runtime = Runtime::from_current().unwrap();
+    let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let endpoint = distributed
+        .namespace("held-worker-rebind")
+        .unwrap()
+        .component("workers")
+        .unwrap()
+        .endpoint("generate");
+    let (client, _source_tx) = client_with_a_held_and_a_ready_worker(&endpoint).await;
+    let load_context = test_load_context(&client).await;
+    let (host, affinity) = builtin_host_with_affinity(
+        client,
+        RouterMode::RoundRobin,
+        Arc::new(CompletedBuiltinDispatch::default()),
+        load_context,
+        crate::session_affinity::SessionAffinityMode::Hard,
+    )
+    .await;
+    let session_id = SessionAffinityId::new("bound-to-held-again");
+    let held = AffinityTarget::worker(HELD_WORKER);
+
+    // `rebinds` requests that name the held worker each bind the session to it just before
+    // this request reacquires the session.
+    let reacquire_after = |rebinds: usize| {
+        let remaining = std::sync::atomic::AtomicUsize::new(rebinds);
+        let (host, affinity, session_id) = (&host, &affinity, &session_id);
+        move || {
+            let rebind = remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+            async move {
+                if rebind {
+                    bind_affinity_target(host, session_id, held).await;
+                }
+                affinity.acquire(session_id, None).await
+            }
+        }
+    };
+
+    bind_affinity_target(&host, &session_id, held).await;
+    let bound = affinity.acquire(&session_id, None).await.unwrap();
+    assert_eq!(bound.target().map(from_table), Some(held));
+    let operation = host
+        .rebind_off_held_worker(bound, reacquire_after(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        operation.target(),
+        None,
+        "the request must select a worker itself"
+    );
+    drop(operation);
+
+    // The session is bound to the held worker every time: the request fails, and it leaves
+    // the binding to the requests that made it.
+    bind_affinity_target(&host, &session_id, held).await;
+    let bound = affinity.acquire(&session_id, None).await.unwrap();
+    let error = match host
+        .rebind_off_held_worker(bound, reacquire_after(usize::MAX))
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("a binding to a held worker was used"),
+    };
+    assert!(match_error_chain(
+        error.as_ref(),
+        &[ErrorType::Unavailable],
+        &[]
+    ));
+    assert_eq!(
+        affinity.query_target(&session_id, None).unwrap(),
+        Some(held)
+    );
+
+    drop(host);
+    runtime.shutdown();
+}
+
+/// LoRA selection keeps a held worker as the only candidate of the request that names it, in
+/// legacy and in runtime LoRA, and reads that worker's own overload state.
+#[tokio::test]
+#[serial_test::serial]
+async fn lora_request_naming_a_held_worker_reaches_only_that_worker() {
+    let runtime = Runtime::from_current().unwrap();
+    let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let component = distributed
+        .namespace("lora-held-worker")
+        .unwrap()
+        .component("workers")
+        .unwrap();
+
+    let mut config = ModelRuntimeConfig::default();
+    config.taints.insert("dynamo.runtime-lora/v2".into());
+    config
+        .set_engine_specific("supports_runtime_lora_resolution", true)
+        .unwrap();
+    config
+        .set_engine_specific("runtime_lora_protocol_versions", vec![2_u32])
+        .unwrap();
+    config
+        .set_engine_specific("runtime_lora_schemes", vec!["custom"])
+        .unwrap();
+    let runtime_adapter = crate::lora::runtime::adapter_key("test", "custom:///opaque");
+    let runtime_hints = RoutingHints {
+        lora_name: Some(runtime_adapter.clone()),
+        base_model_name: Some("test".into()),
+        lora_source_uri: Some(crate::lora::runtime::RuntimeLoraSourceUri::new(
+            "custom:///opaque".into(),
+        )),
+        lora_resolution_version: Some(crate::lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION),
+        ..Default::default()
+    };
+    let legacy_hints = RoutingHints {
+        lora_name: Some("adapter".into()),
+        ..Default::default()
+    };
+
+    for (case, hints, is_runtime) in [
+        ("legacy", legacy_hints, false),
+        ("runtime", runtime_hints, true),
+    ] {
+        let endpoint = component.endpoint(case);
+        let (client, _source_tx) = client_with_a_held_and_a_ready_worker(&endpoint).await;
+        let load_context = test_load_context(&client).await;
+        let tracker = LoraStateTracker::new();
+        for worker in [HELD_WORKER, READY_WORKER] {
+            tracker.handle_mdc_addition(
+                WorkerWithDpRank::new(worker, 0),
+                &crate::lora::LoraInfo {
+                    name: runtime_adapter.clone(),
+                    max_gpu_lora_count: Some(2),
+                },
+            );
+        }
+        let (_configs_tx, configs_rx) = watch::channel(HashMap::from([
+            (HELD_WORKER, config.clone()),
+            (READY_WORKER, config.clone()),
+        ]));
+        let policy = crate::lora_routing::LoraHostedPolicy::hosted(
+            Arc::new(LoraFilter::new(LoraRoutingTable::new(), tracker)),
+            Arc::new(LoadEstimator::new()),
+            RouterMode::RoundRobin,
+            is_runtime.then_some(configs_rx),
+        )
+        .unwrap();
+        let dispatch = Arc::new(CompletedBuiltinDispatch::default());
+        let host = RoutingHost::builder(client.clone(), RouterMode::RoundRobin)
+            .load_context(load_context)
+            .candidate_policy(Some(policy))
+            .dispatch(dispatch.clone() as LlmDispatch)
+            .build()
+            .await
+            .unwrap();
+        let lora_request = |worker: Option<u64>| {
+            let mut content = request();
+            content.routing = Some(RoutingHints {
+                backend_instance_id: worker,
+                ..hints.clone()
+            });
+            Context::new(content)
+        };
+
+        // A request that names no worker never lands on the held worker.
+        for _ in 0..4 {
+            let mut stream = host.generate(lora_request(None)).await.unwrap();
+            while stream.next().await.is_some() {}
+        }
+        assert_eq!(
+            dispatch.worker_ids.lock().unwrap().as_slice(),
+            &[READY_WORKER; 4],
+            "{case}"
+        );
+
+        // A request that names the held worker reaches it every time.
+        for _ in 0..4 {
+            let mut stream = host
+                .generate(lora_request(Some(HELD_WORKER)))
+                .await
+                .unwrap();
+            while stream.next().await.is_some() {}
+        }
+        assert_eq!(
+            dispatch.worker_ids.lock().unwrap()[4..],
+            [HELD_WORKER; 4],
+            "{case}"
+        );
+
+        // The held worker is overloaded and the ready worker is free: the request fails as
+        // overloaded and no worker takes it.
+        client.set_overloaded_instances(&[HELD_WORKER]);
+        let error = match host.generate(lora_request(Some(HELD_WORKER))).await {
+            Err(error) => error,
+            Ok(_) => panic!("{case}: an overloaded held worker was bypassed"),
+        };
+        assert!(
+            match_error_chain(error.as_ref(), &[ErrorType::ResourceExhausted], &[]),
+            "{case}: {error:#}"
+        );
+        assert_eq!(dispatch.worker_ids.lock().unwrap().len(), 8, "{case}");
         drop(host);
     }
     runtime.shutdown();

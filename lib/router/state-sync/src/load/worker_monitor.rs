@@ -851,7 +851,9 @@ impl WorkerLoadMonitor for KvWorkerMonitor {
             }
         };
 
-        let mut instances_rx = self.client.instance_avail_watcher();
+        // The dispatchable instances, not the routable ones: a held worker stays registered
+        // and takes requests that name it, so its load state and reports are kept.
+        let mut instances_rx = self.client.instance_dispatch_watcher();
         let mut scheduler_load_rx = self
             .scheduler_load_rx
             .lock()
@@ -881,7 +883,8 @@ impl WorkerLoadMonitor for KvWorkerMonitor {
             let _started_guard = StartedGuard(started);
             let mut kv_metrics_rx = kv_metrics_rx;
             let mut runtime_configs_rx = runtime_configs_rx;
-            let mut known_workers: HashSet<u64> = instances_rx.borrow().iter().copied().collect();
+            let mut known_workers: HashSet<u64> =
+                instances_rx.borrow().ids.iter().copied().collect();
 
             let mut known_worker_dp_ranks: HashMap<u64, std::collections::HashSet<u32>> =
                 HashMap::new();
@@ -1179,7 +1182,7 @@ impl WorkerLoadMonitor for KvWorkerMonitor {
                             break;
                         }
                         let current_instances: std::collections::HashSet<u64> =
-                            instances_rx.borrow_and_update().iter().copied().collect();
+                            instances_rx.borrow_and_update().ids.iter().copied().collect();
 
                         let removed_workers: Vec<u64> = known_workers
                             .difference(&current_instances)
@@ -1889,6 +1892,66 @@ mod tests {
 
         assert_eq!(client.overloaded_instance_ids(), None);
         assert!(!client.overload_reconciliation_needed());
+        rt.shutdown();
+    }
+
+    /// A hold is not a removal: the worker stays registered and takes requests that name
+    /// it, so the monitor keeps its overload state. A worker that fault detection inhibits
+    /// is still dropped.
+    #[tokio::test]
+    async fn a_held_worker_keeps_its_overload_state() {
+        use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+
+        const HELD: u64 = 1;
+        const INHIBITED: u64 = 2;
+
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let client = drt
+            .namespace("test_held_worker_overload_state".to_string())
+            .unwrap()
+            .component("test_component".to_string())
+            .unwrap()
+            .endpoint("decode".to_string())
+            .client()
+            .await
+            .unwrap();
+        // Let the client's first reconciliation run before the test sets the instances.
+        tokio::task::yield_now().await;
+        client.override_discovered_instances_with_held(vec![HELD, INHIBITED], vec![]);
+        let _load_context = crate::kv_router::RoutingLoadContext::start(
+            client.clone(),
+            crate::kv_router::RouterLoadSource::Aggregated,
+            LoadThresholdHandle::new(Default::default()),
+            &drt.child_token(),
+            None,
+        )
+        .await
+        .unwrap();
+        // Let the monitor task record both workers before either changes.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        client.set_overloaded_instances(&[HELD, INHIBITED]);
+
+        client.override_discovered_instances_with_held(vec![HELD, INHIBITED], vec![HELD]);
+        // The monitor compares each instance snapshot with the last one it saw, so once it
+        // has dropped the inhibited worker it has also seen the hold.
+        client.report_instance_down(INHIBITED);
+        let expected = Some(Arc::new(HashSet::from([HELD])));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while client.overloaded_instance_ids() != expected {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "overloaded instances are {:?}, expected the held worker only",
+                client.overloaded_instance_ids()
+            )
+        });
+
         rt.shutdown();
     }
 

@@ -51,30 +51,21 @@ async fn wait_for_min_initial_workers(
 
     // Held workers count, as they do for a single worker above: a worker set's pipeline is
     // built while its workers are held, and they become routable when they are released.
-    let mut watcher = client.instance_dispatch_watcher();
-    loop {
-        let available = watcher.borrow_and_update().ids.len();
-        if available >= min_initial_workers {
-            return Ok(());
-        }
-
-        tokio::time::timeout(Duration::from_secs(120), watcher.changed())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "timed out waiting for {} initial workers for endpoint {}",
-                    min_initial_workers,
-                    client.endpoint.id()
-                )
-            })?
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "instance watcher closed before {} workers appeared for endpoint {}",
-                    min_initial_workers,
-                    client.endpoint.id()
-                )
-            })?;
-    }
+    //
+    // The wait has no deadline, like the single-worker wait: a worker can take longer to load
+    // its model than any fixed timeout, and this watch is silent until the instances change.
+    client
+        .instance_dispatch_watcher()
+        .wait_for(|instances| instances.ids.len() >= min_initial_workers)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "instance watcher closed before {} workers appeared for endpoint {}",
+                min_initial_workers,
+                client.endpoint.id()
+            )
+        })?;
+    Ok(())
 }
 
 fn router_client(
@@ -598,5 +589,168 @@ mod tests {
                 assert!(error.contains("DYN_PARSER_VERSION=1"), "{fixture}: {error}");
             }
         }
+    }
+
+    /// The wait for `DYN_ROUTER_MIN_INITIAL_WORKERS` workers has no deadline, so a pipeline
+    /// build that started with one worker is still waiting when a slow second one registers.
+    #[tokio::test]
+    async fn initial_worker_wait_outlasts_a_slow_second_worker() {
+        use dynamo_runtime::{Runtime, distributed::DistributedConfig};
+
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("initial-worker-wait")
+            .unwrap()
+            .component("workers")
+            .unwrap()
+            .endpoint("generate");
+        let client = endpoint.client().await.unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        let first_worker = client.wait_for_routable_instances().await.unwrap()[0].id();
+
+        tokio::time::pause();
+        let wait = tokio::spawn({
+            let client = client.clone();
+            async move { wait_for_min_initial_workers(&client, 2).await }
+        });
+        // The second worker takes three minutes to load its model. Time is paused, so the
+        // sleep runs every timer that is due in those three minutes.
+        tokio::time::sleep(Duration::from_secs(180)).await;
+        assert!(
+            !wait.is_finished(),
+            "the wait ended before the second worker registered"
+        );
+
+        client.override_discovered_instances(vec![first_worker, first_worker.wrapping_add(1)]);
+        wait.await.unwrap().unwrap();
+        tokio::time::resume();
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn invalid_runtime_lora_configuration_fails_before_waiting_for_workers() {
+        // Invalid process-wide flags must not affect concurrent frontend startup tests.
+        const TEST: &str = concat!(
+            module_path!(),
+            "::invalid_runtime_lora_configuration_fails_before_waiting_for_workers"
+        );
+        let test_name = TEST.split_once("::").unwrap().1;
+        if std::env::var("DYNAMO_INVALID_LORA_CONFIG_TEST").as_deref() != Ok(test_name) {
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", test_name, "--nocapture"])
+                .env("DYNAMO_INVALID_LORA_CONFIG_TEST", test_name)
+                .env("DYN_LORA_ENABLED", "false")
+                .env("DYN_LORA_RUNTIME_LOAD_ENABLED", "true")
+                .env("DYN_ROUTER_MIN_INITIAL_WORKERS", "1")
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(30), child.output())
+                .await
+                .expect("invalid configuration subprocess must finish within its deadline")
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let runtime = dynamo_runtime::Runtime::from_current().unwrap();
+        let distributed = DistributedRuntime::new(
+            runtime.clone(),
+            dynamo_runtime::distributed::DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let client = distributed
+            .namespace("invalid-runtime-lora".to_string())
+            .unwrap()
+            .component("workers")
+            .unwrap()
+            .endpoint("generate")
+            .client()
+            .await
+            .unwrap();
+        let load_context = RoutingLoadContext::start(
+            client.clone(),
+            dynamo_state_sync::load::RouterLoadSource::Aggregated,
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
+            &distributed.child_token(),
+            None,
+        )
+        .await
+        .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_millis(100),
+            build_preprocessed_routing(
+                &client,
+                Arc::new(ModelManager::new()),
+                RouterMode::RoundRobin,
+                load_context,
+                None,
+                None,
+                None,
+                false,
+                None,
+            ),
+        )
+        .await
+        .expect("invalid configuration must fail before the worker wait");
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("requires DYN_LORA_ENABLED")
+        );
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn test_validate_router_mode_for_lora() {
+        use RouterMode::*;
+        let all = [
+            Direct,
+            KV,
+            Random,
+            RoundRobin,
+            LeastLoaded,
+            DeviceAwareWeighted,
+        ];
+
+        // LoRA disabled: every mode is allowed (the unmodified routing path).
+        for m in all {
+            assert!(
+                validate_router_mode_for_lora(m, false, false).is_ok(),
+                "{m:?} must be allowed when LoRA serving is disabled"
+            );
+        }
+
+        // LoRA enabled: only the LoRA-aware modes are accepted.
+        for m in [KV, Random, RoundRobin] {
+            assert!(
+                validate_router_mode_for_lora(m, true, false).is_ok(),
+                "{m:?} must be supported for LoRA-aware routing"
+            );
+        }
+
+        // LoRA enabled: Direct + the advanced load-based modes are rejected with a clear error.
+        for m in [Direct, LeastLoaded, DeviceAwareWeighted] {
+            let err = validate_router_mode_for_lora(m, true, false)
+                .expect_err("must reject unsupported LoRA router mode")
+                .to_string();
+            assert!(
+                err.contains("not supported with router mode"),
+                "{m:?} rejection must explain the unsupported mode, got: {err}"
+            );
+        }
+
+        let err = validate_router_mode_for_lora(Random, true, true)
+            .expect_err("must reject session affinity with LoRA-aware non-KV routing");
+        assert!(err.to_string().contains("session affinity"));
     }
 }

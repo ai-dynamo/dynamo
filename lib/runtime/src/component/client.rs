@@ -153,13 +153,16 @@ impl DispatchableInstances {
 /// - `dispatchable` is `discovered` minus the instances local fault detection inhibited.
 /// - `routable` is `dispatchable` minus the held instances. Automatic routing selects from it.
 /// - `free` is `routable` minus the overloaded instances.
+///
+/// The instance lists are shared slices: they change only with discovery or fault detection,
+/// so a rebuild that changes only overload state reuses them.
 #[derive(Clone, Debug)]
 pub(crate) struct RoutingInstances {
-    discovered_ids: Vec<u64>,
+    discovered_ids: Arc<[u64]>,
     /// Discovered instances that are held out of automatic routing.
-    held_ids: Vec<u64>,
-    dispatchable_ids: Vec<u64>,
-    routable_ids: Vec<u64>,
+    held_ids: Arc<[u64]>,
+    dispatchable_ids: Arc<[u64]>,
+    routable_ids: Arc<[u64]>,
     monitor_overloaded_ids: HashSet<u64>,
     request_overload_deadlines: HashMap<u64, Instant>,
     next_request_overload_expiry: Option<Instant>,
@@ -207,17 +210,17 @@ impl RoutingInstances {
         held_ids.dedup();
         held_ids.retain(|id| discovered_ids.binary_search(id).is_ok());
         let routable_ids = Self::derive_routable_ids(&dispatchable_ids, &held_ids);
-        let mut overloaded_ids = monitor_overloaded_ids.clone();
+        let overloaded_ids =
+            Self::effective_overloaded_ids(&monitor_overloaded_ids, &request_overload_deadlines);
         let next_request_overload_expiry = request_overload_deadlines.values().min().copied();
-        overloaded_ids.extend(request_overload_deadlines.keys().copied());
         let free_ids = Self::derive_free_ids(&routable_ids, &overloaded_ids);
         let routable_id_set = Arc::new(routable_ids.iter().copied().collect());
         let dispatchable_id_set = Arc::new(dispatchable_ids.iter().copied().collect());
         Self {
-            discovered_ids,
-            held_ids,
-            dispatchable_ids,
-            routable_ids,
+            discovered_ids: discovered_ids.into(),
+            held_ids: held_ids.into(),
+            dispatchable_ids: dispatchable_ids.into(),
+            routable_ids: routable_ids.into(),
             monitor_overloaded_ids,
             request_overload_deadlines,
             next_request_overload_expiry,
@@ -230,27 +233,38 @@ impl RoutingInstances {
     }
 
     /// This snapshot with new overload state and the same instances.
+    ///
+    /// Overload changes on the request path, so this shares the instance lists and ID sets
+    /// and recomputes only the overloaded and free IDs.
     fn with_overload(
         &self,
         monitor_overloaded_ids: HashSet<u64>,
         request_overload_deadlines: HashMap<u64, Instant>,
     ) -> Self {
-        Self::from_parts(
-            self.discovered_ids.clone(),
-            self.dispatchable_ids.clone(),
-            self.held_ids.clone(),
+        let overloaded_ids =
+            Self::effective_overloaded_ids(&monitor_overloaded_ids, &request_overload_deadlines);
+        Self {
+            discovered_ids: Arc::clone(&self.discovered_ids),
+            held_ids: Arc::clone(&self.held_ids),
+            dispatchable_ids: Arc::clone(&self.dispatchable_ids),
+            routable_ids: Arc::clone(&self.routable_ids),
+            next_request_overload_expiry: request_overload_deadlines.values().min().copied(),
+            free_ids: Self::derive_free_ids(&self.routable_ids, &overloaded_ids),
             monitor_overloaded_ids,
             request_overload_deadlines,
-            self.availability_initialized,
-        )
+            overloaded_ids: Arc::new(overloaded_ids),
+            routable_id_set: Arc::clone(&self.routable_id_set),
+            dispatchable_id_set: Arc::clone(&self.dispatchable_id_set),
+            availability_initialized: self.availability_initialized,
+        }
     }
 
     /// This snapshot with a new dispatchable set and the same discovery and overload state.
     fn with_dispatchable(&self, dispatchable_ids: Vec<u64>) -> Self {
         Self::from_parts(
-            self.discovered_ids.clone(),
+            self.discovered_ids.to_vec(),
             dispatchable_ids,
-            self.held_ids.clone(),
+            self.held_ids.to_vec(),
             self.monitor_overloaded_ids.clone(),
             self.request_overload_deadlines.clone(),
             self.availability_initialized,
@@ -292,7 +306,7 @@ impl RoutingInstances {
                 .copied()
                 .filter(|id| self.dispatchable_ids.binary_search(id).is_ok())
                 .collect(),
-            ids: self.dispatchable_ids.clone(),
+            ids: self.dispatchable_ids.to_vec(),
         }
     }
 
@@ -411,6 +425,16 @@ impl RoutingInstances {
         let mut request_overload_deadlines = self.request_overload_deadlines.clone();
         request_overload_deadlines.retain(|id, _| !removed_ids.contains(id));
         self.with_overload(monitor_overloaded_ids, request_overload_deadlines)
+    }
+
+    /// The monitor-reported and the request-path overloaded IDs, combined.
+    fn effective_overloaded_ids(
+        monitor_overloaded_ids: &HashSet<u64>,
+        request_overload_deadlines: &HashMap<u64, Instant>,
+    ) -> HashSet<u64> {
+        let mut overloaded_ids = monitor_overloaded_ids.clone();
+        overloaded_ids.extend(request_overload_deadlines.keys().copied());
+        overloaded_ids
     }
 
     fn derive_routable_ids(dispatchable_ids: &[u64], held_ids: &[u64]) -> Vec<u64> {
@@ -1856,6 +1880,43 @@ mod tests {
 
         state.report_instance_down(3);
         assert_eq!(*state.available_ids().unwrap(), HashSet::from([1, 2]));
+    }
+
+    #[test]
+    fn overload_updates_share_the_instance_lists() {
+        let instances = RoutingInstances::new(vec![1, 2, 3], vec![2]);
+        let now = Instant::now();
+        let rebuilds = [
+            instances.set_overloaded(HashSet::from([1])),
+            instances.mark_overloaded_until(3, now + Duration::from_secs(60)),
+            instances.clear_expired_request_overloads(now),
+            instances.clear_overloaded_for_removed(&HashSet::from([1])),
+        ];
+        for rebuilt in &rebuilds {
+            assert!(Arc::ptr_eq(
+                &instances.discovered_ids,
+                &rebuilt.discovered_ids
+            ));
+            assert!(Arc::ptr_eq(&instances.held_ids, &rebuilt.held_ids));
+            assert!(Arc::ptr_eq(
+                &instances.dispatchable_ids,
+                &rebuilt.dispatchable_ids
+            ));
+            assert!(Arc::ptr_eq(&instances.routable_ids, &rebuilt.routable_ids));
+            assert!(Arc::ptr_eq(
+                &instances.routable_id_set,
+                &rebuilt.routable_id_set
+            ));
+            assert!(Arc::ptr_eq(
+                &instances.dispatchable_id_set,
+                &rebuilt.dispatchable_id_set
+            ));
+        }
+
+        // The free IDs still follow the new overload state.
+        assert_eq!(rebuilds[0].free_ids(), &[3]);
+        assert_eq!(rebuilds[1].free_ids(), &[1]);
+        assert_eq!(rebuilds[2].free_ids(), &[1, 3]);
     }
 
     #[tokio::test(start_paused = true)]
