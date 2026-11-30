@@ -54,8 +54,7 @@ def test_vllm_runtime_includes_working_frontend_video_decoder(tmp_path: Path):
 
 
 def test_frontend_media_config_applies_exif_orientation():
-    # SGLang and TRT-LLM build a bare MediaDecoder and rely on this default:
-    # their own encoded-image loaders do not apply EXIF.
+    # SGLang and TRT-LLM build a bare MediaDecoder and rely on this default.
     assert MediaDecoder().apply_exif_orientation is False
 
     # The multimodal_utils package imports vLLM, which runtime-only images lack.

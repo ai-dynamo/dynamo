@@ -23,7 +23,8 @@ def create_frontend_media_config(
     media_decoder = MediaDecoder()
     media_decoder.enable_image(build_frontend_image_decoder_options())
     # vLLM's own image loader applies EXIF orientation, and the worker receives
-    # decoded pixels with no metadata, so the frontend must rotate to match.
+    # decoded pixels with no metadata, so the frontend rotates supported EXIF
+    # tags (no XMP or PNG eXIf after IDAT; see MediaDecoder.apply_exif_orientation).
     media_decoder.apply_exif_orientation = True
     enable_frontend_video_decoding(media_decoder)
 

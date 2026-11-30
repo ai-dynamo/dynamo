@@ -2269,9 +2269,6 @@ class MediaDecoder:
 
     def __init__(self) -> None: ...
     def enable_image(self, decoder_options: Dict[str, Any]) -> None: ...
-    def enable_video(self, decoder_options: Dict[str, Any]) -> None:
-        """Only present when the binding is built with the `media-ffmpeg` feature."""
-        ...
 
 
 class MediaFetcher:

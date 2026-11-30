@@ -39,7 +39,9 @@ impl MediaDecoder {
     }
 
     /// Rotate images by their EXIF orientation tag. Off by default; turn it on only for
-    /// backends whose own image loader applies EXIF, so both paths see the same pixels.
+    /// backends whose own image loader applies EXIF. No XMP or PNG eXIf after IDAT;
+    /// files with multiple EXIF segments are not guaranteed to match Pillow.
+    /// Restart frontends after all workers publish the new setting.
     #[getter]
     fn apply_exif_orientation(&self) -> bool {
         self.inner.apply_exif_orientation

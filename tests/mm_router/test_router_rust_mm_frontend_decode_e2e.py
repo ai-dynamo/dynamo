@@ -368,39 +368,46 @@ def http_video_server_with_alias() -> Generator[dict[str, str], None, None]:
 
 @pytest.mark.post_merge
 @pytest.mark.timeout(300)
+@pytest.mark.parametrize(
+    "image_keys",
+    [
+        pytest.param(("primary", "alias"), id="identical_bytes"),
+        pytest.param(("exif_upright", "exif_tagged"), id="exif_orientation"),
+    ],
+)
 def test_frontend_decode_content_hash_collides_across_urls(
     start_frontend_decode_services,
     predownload_models,
     http_image_server_with_alias,
+    image_keys,
 ):
-    """The headline frontend-decode contract: two distinct URLs serving
-    the same image bytes must produce the same `mm_hash` (content-addressed
-    via xxh3 over decoded RGB), so the second request hits the warm worker.
-
-    If the decoded branch ever regresses to URL-string hashing, this test
-    will see only text-prefix overlap (overlap_2 ≈ 1 like overlap_1) and
-    fail. That is exactly the regression we want this gate to catch.
-    """
+    """Distinct URLs with the same decoded pixels share a content hash and KV
+    cache. Cover both identical bytes and an upright/EXIF-tagged pair, which
+    requires the frontend to rotate before hashing."""
     frontend_port, router_proc = start_frontend_decode_services
-    primary_url = http_image_server_with_alias["primary"]
-    alias_url = http_image_server_with_alias["alias"]
+    first_key, second_key = image_keys
 
     overlap_1, total_1, _ = _send(
-        frontend_port, router_proc, _build_payload([primary_url]), "fed_primary"
+        frontend_port,
+        router_proc,
+        _build_payload([http_image_server_with_alias[first_key]]),
+        f"fed_{first_key}",
     )
     overlap_2, total_2, data_2 = _send(
-        frontend_port, router_proc, _build_payload([alias_url]), "fed_alias"
+        frontend_port,
+        router_proc,
+        _build_payload([http_image_server_with_alias[second_key]]),
+        f"fed_{second_key}",
     )
 
     assert (
         total_1 > 1 and total_2 > 1
     ), f"expected non-trivial total blocks for MM request, got {total_1}, {total_2}"
     assert overlap_2 > overlap_1 + 1, (
-        f"frontend-decode mm_hash must be content-addressed: distinct URLs "
-        f"serving the same image bytes should collide on the routing key. "
-        f"Got primary={overlap_1}/{total_1}, alias={overlap_2}/{total_2}. "
-        f"If overlap_2 ≈ overlap_1, the decoded branch is hashing the URL "
-        f"instead of the bytes."
+        f"images with the same decoded pixels should share the routing key. "
+        f"Got {first_key}={overlap_1}/{total_1}, "
+        f"{second_key}={overlap_2}/{total_2}. "
+        f"Check content hashing and EXIF rotation if overlap does not increase."
     )
 
     cached_2 = (data_2.get("usage", {}).get("prompt_tokens_details") or {}).get(
@@ -408,54 +415,7 @@ def test_frontend_decode_content_hash_collides_across_urls(
     )
     prompt_tokens_2 = data_2.get("usage", {}).get("prompt_tokens", 0)
     assert cached_2 is not None and cached_2 > prompt_tokens_2 // 2, (
-        f"expected high vLLM cached_tokens on warm alias request "
-        f"(content hash should match the worker's KV cache key), got "
-        f"cached={cached_2}, prompt_tokens={prompt_tokens_2}"
-    )
-
-
-@pytest.mark.post_merge
-@pytest.mark.timeout(300)
-def test_frontend_decode_applies_exif_orientation(
-    start_frontend_decode_services,
-    predownload_models,
-    http_image_server_with_alias,
-):
-    """vLLM's own loader applies EXIF orientation, so the vLLM worker's card
-    turns it on for frontend decoding. An EXIF-tagged image must then decode
-    to the same pixels as the upright image, share its content hash, and reuse
-    its KV cache. Without the rotation the shape and pixels differ, and the
-    tagged request sees only text-prefix overlap."""
-    frontend_port, router_proc = start_frontend_decode_services
-
-    overlap_1, total_1, _ = _send(
-        frontend_port,
-        router_proc,
-        _build_payload([http_image_server_with_alias["exif_upright"]]),
-        "fed_exif_upright",
-    )
-    overlap_2, total_2, data_2 = _send(
-        frontend_port,
-        router_proc,
-        _build_payload([http_image_server_with_alias["exif_tagged"]]),
-        "fed_exif_tagged",
-    )
-
-    assert (
-        total_1 > 1 and total_2 > 1
-    ), f"expected non-trivial total blocks for MM request, got {total_1}, {total_2}"
-    assert overlap_2 > overlap_1 + 1, (
-        f"an EXIF-tagged image should decode to the same pixels as the upright "
-        f"image. Got upright={overlap_1}/{total_1}, tagged={overlap_2}/{total_2}. "
-        f"If overlap_2 ≈ overlap_1, the frontend did not apply EXIF orientation."
-    )
-
-    cached_2 = (data_2.get("usage", {}).get("prompt_tokens_details") or {}).get(
-        "cached_tokens"
-    )
-    prompt_tokens_2 = data_2.get("usage", {}).get("prompt_tokens", 0)
-    assert cached_2 is not None and cached_2 > prompt_tokens_2 // 2, (
-        f"expected high vLLM cached_tokens on the EXIF-tagged request, got "
+        f"expected high vLLM cached_tokens on warm {second_key} request, got "
         f"cached={cached_2}, prompt_tokens={prompt_tokens_2}"
     )
 
