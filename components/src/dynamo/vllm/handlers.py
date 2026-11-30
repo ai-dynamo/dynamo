@@ -2364,6 +2364,69 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         engine_args = self.config.engine_args
         return getattr(engine_args, "max_cpu_loras", None) or engine_args.max_loras
 
+    async def _swap_lora_in_place(
+        self, lora_name: str, lora_uri: str, old_info: LoRAInfo
+    ) -> dict[str, Any]:
+        """Replace a loaded adapter's weights under its in-flight requests.
+
+        Keeps the prefix cache: vLLM keys it by checkpoint path, and callers
+        salt the KV router's cache per version.
+        """
+        # vLLM reloads an evicted adapter from the running request's path,
+        # which is still the old one: swap only if nothing can be evicted.
+        async with self._lora_capacity_guard:
+            max_cpu_loras = self._max_cpu_loras()
+            if len(self._lora_state.loaded_loras) > max_cpu_loras:
+                return {
+                    "status": "error",
+                    "message": (
+                        "load_inplace requires every LoRA adapter to fit "
+                        f"in vLLM's CPU LoRA cache (--max-cpu-loras {max_cpu_loras})"
+                    ),
+                    "lora_name": lora_name,
+                }
+            self._lora_state.mark_stale_path_requests(lora_name)
+
+        logger.info(f"Downloading LoRA adapter: {lora_name} from {lora_uri}")
+        path_ok, lora_path_or_error = await self._resolve_lora_source_path(lora_uri)
+        if not path_ok:
+            return {"status": "error", "message": lora_path_or_error}
+        lora_path = lora_path_or_error
+        lora_id = lora_name_to_id(lora_name)
+
+        # A metadata-only prefill registration has no engine weights to replace.
+        if lora_name in self._engine_loaded_loras:
+            try:
+                async with self._pause_lock:
+                    await self.engine_client.add_lora(
+                        LoRARequest(
+                            lora_name=lora_name,
+                            lora_int_id=lora_id,
+                            lora_path=lora_path,
+                            load_inplace=True,
+                        )
+                    )
+            except Exception as e:
+                await self._restore_lora(lora_name, old_info, in_place=True)
+                return {
+                    "status": "error",
+                    "message": f"Failed to add LoRA '{lora_name}': {e}",
+                    "lora_name": lora_name,
+                }
+
+        self._lora_state.loaded_loras[lora_name] = LoRAInfo(id=lora_id, path=lora_path)
+        logger.info(
+            f"Successfully hot-swapped LoRA adapter in place: {lora_name} "
+            f"with ID {lora_id}"
+        )
+        return {
+            "status": "success",
+            "message": f"LoRA adapter '{lora_name}' hot-swapped successfully",
+            "lora_name": lora_name,
+            "lora_id": lora_id,
+            "hot_swap": True,
+        }
+
     def _get_lora_lock(self, lora_name: str) -> asyncio.Lock:
         """Get/create the per-LoRA lock without eagerly allocating a new lock each call."""
         return self._lora_state.get_lock(lora_name)
@@ -2603,7 +2666,6 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     hot_swap_enabled = env_bool("DYN_LORA_HOTSWAP_ENABLED")
                     is_hot_swap = old_info is not None and hot_swap_enabled
                     old_engine_loaded = lora_name in self._engine_loaded_loras
-                    in_place = is_hot_swap and load_request.load_inplace
 
                     if old_info is not None and not hot_swap_enabled:
                         logger.info(
@@ -2619,26 +2681,11 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         }
                         return
 
-                    # vLLM reloads an evicted adapter from the running request's path,
-                    # which is still the old one: swap only if nothing can be evicted.
-                    if in_place:
-                        async with self._lora_capacity_guard:
-                            max_cpu_loras = self._max_cpu_loras()
-                            fits_in_cache = (
-                                len(self._lora_state.loaded_loras) <= max_cpu_loras
-                            )
-                            if fits_in_cache:
-                                self._lora_state.mark_stale_path_requests(lora_name)
-                        if not fits_in_cache:
-                            yield {
-                                "status": "error",
-                                "message": (
-                                    "load_inplace requires every LoRA adapter to fit "
-                                    f"in vLLM's CPU LoRA cache (--max-cpu-loras {max_cpu_loras})"
-                                ),
-                                "lora_name": lora_name,
-                            }
-                            return
+                    if old_info is not None and load_request.load_inplace:
+                        yield await self._swap_lora_in_place(
+                            lora_name, lora_uri, old_info
+                        )
+                        return
 
                     # Guard capacity check: serialize new adapter loads to prevent two
                     # concurrent loads from both observing capacity below limit and proceeding.
@@ -2690,12 +2737,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     # Generate deterministic ID from lora_name before using it
                     lora_id = lora_name_to_id(lora_name)
 
-                    if (
-                        is_hot_swap
-                        and old_info is not None
-                        and old_engine_loaded
-                        and not in_place
-                    ):
+                    if is_hot_swap and old_info is not None and old_engine_loaded:
                         try:
                             async with self._pause_lock:
                                 if getattr(
@@ -2729,14 +2771,11 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                             }
                             return
 
-                    # Initial prefill registration is metadata-only. A draining
-                    # hot swap must still replace any lazily activated old adapter
-                    # atomically before the prefix cache is reset. An in-place swap
-                    # reloads only an adapter the engine holds.
+                    # Initial prefill registration is metadata-only. A hot
+                    # swap must still replace any lazily activated old adapter
+                    # atomically before the prefix cache is reset.
                     preload_into_engine = (
-                        old_engine_loaded
-                        if in_place
-                        else self._preload_lora_into_engine() or is_hot_swap
+                        self._preload_lora_into_engine() or is_hot_swap
                     )
                     if preload_into_engine:
                         try:
@@ -2746,7 +2785,6 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                                         lora_name=lora_name,
                                         lora_int_id=lora_id,
                                         lora_path=lora_path,
-                                        load_inplace=in_place,
                                     )
                                 )
                             self._engine_loaded_loras.add(lora_name)
@@ -2756,7 +2794,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                                 and old_info is not None
                                 and old_engine_loaded
                             ):
-                                await self._restore_lora(lora_name, old_info, in_place)
+                                await self._restore_lora(
+                                    lora_name, old_info, in_place=False
+                                )
                             else:
                                 # For new loads that weren't hot-swap, clean up reservation
                                 if capacity_reserved:
@@ -2778,7 +2818,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         f"LoRA adapter: {lora_name} with ID {lora_id}"
                     )
 
-                    if is_hot_swap and not in_place:
+                    if is_hot_swap:
                         try:
                             async with self._pause_lock:
                                 await self.engine_client.reset_prefix_cache()

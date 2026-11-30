@@ -432,7 +432,7 @@ The weights are then replaced right away, under the same LoRA ID: in-flight requ
 }
 ```
 
-Requests already running keep the previous checkpoint path, and vLLM reloads the adapter from it if it evicts the adapter from its CPU LoRA cache. An in-place swap therefore requires every adapter on the worker to fit in that cache (`--max-cpu-loras`, which defaults to `--max-loras`). Until the requests that were running at the swap finish, loading a new adapter past that limit fails.
+Requests already running keep the previous checkpoint path, and vLLM reloads the adapter from it if it evicts the adapter from its CPU LoRA cache. An in-place swap therefore requires every adapter on the worker to fit in that cache (`--max-cpu-loras`, which defaults to `--max-loras`). After the swap, loading a new adapter past that limit fails until the adapter has no requests in flight.
 
 ## KV Cache-Aware LoRA Routing
 
