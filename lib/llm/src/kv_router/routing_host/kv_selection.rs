@@ -107,15 +107,40 @@ struct BestMatchArgs<'a> {
     needs_uncached_prefill: bool,
     affinity_target: Option<WorkerAffinityTarget>,
     pinned_worker: Option<WorkerWithDpRank>,
+    named_worker: Option<WorkerId>,
     allowed_worker_ids: Option<HashSet<WorkerId>>,
     routing_constraints: RoutingConstraints,
     admission: FindBestMatchAdmission,
 }
 
 impl RoutingHost {
+    /// The workers a policy check counts as live: the routable ones, plus the held worker
+    /// the caller names for this phase. Every other held worker stays out, so one that
+    /// advertises a different resolver cannot fail the check for the workers in service.
+    fn policy_live_workers(&self, named_worker: Option<WorkerId>) -> HashSet<WorkerId> {
+        let client = &self.inner.client;
+        let mut live = client
+            .instance_ids_avail()
+            .into_iter()
+            .collect::<HashSet<_>>();
+        // Dispatchable and not routable is held.
+        if let Some(worker_id) = named_worker
+            && !live.contains(&worker_id)
+            && client
+                .dispatchable_instance_ids()
+                .is_some_and(|dispatchable| dispatchable.contains(&worker_id))
+        {
+            live.insert(worker_id);
+        }
+        live
+    }
+
+    /// Recheck the selected `worker` against the request's policy. A worker that became
+    /// held after selection passes only when the caller names it for `phase`.
     pub(super) fn check_current_kv_candidate(
         &self,
         request: &PreprocessedRequest,
+        phase: RequestPhase,
         worker: u64,
     ) -> Result<(), Error> {
         if !crate::routing_policy::execution_requirements(request).policy_required {
@@ -130,13 +155,8 @@ impl RoutingHost {
             .routing
             .as_ref()
             .ok_or_else(dynamo_lora::policy::RequestPolicy::capability_error)?;
-        // `worker` is already selected, and only a request that names it selects a held one.
-        let live = self
-            .inner
-            .client
-            .instance_ids_dispatchable()
-            .into_iter()
-            .collect();
+        let named_worker = pinned_worker_hint(phase, Some(routing)).map(|(worker_id, _)| worker_id);
+        let live = self.policy_live_workers(named_worker);
         let workers = self.kv_router().workers_with_configs.borrow();
         let default_constraints = RoutingConstraints::default();
         policy.check_current(
@@ -172,6 +192,7 @@ impl RoutingHost {
                 args.expected_output_tokens,
                 args.affinity_target,
                 args.pinned_worker,
+                args.named_worker,
                 args.allowed_worker_ids,
                 args.routing_constraints,
                 args.admission,
@@ -225,6 +246,9 @@ impl RoutingHost {
         let _nvtx_select = dynamo_nvtx_keyed_range!("route.select_worker", nvtx_key);
         let routing = request.routing.as_ref();
         let explicit_pin = pinned_worker_hint(phase, routing);
+        // Kept apart from the pin: the pin below is cleared for a worker-only session
+        // binding and set from a route preview, and neither changes what the caller named.
+        let named_worker = explicit_pin.map(|(worker_id, _)| worker_id);
         let lora_name = routing.and_then(|routing| routing.lora_name.clone());
         let cache_namespace = routing.and_then(|routing| routing.cache_namespace.clone());
         let priority_jump = routing
@@ -245,13 +269,7 @@ impl RoutingHost {
             && let Some(policy) = self.kv_router().admission_policy.as_ref()
         {
             let workers = self.kv_router().workers_with_configs.borrow();
-            // Only a request that names its worker may be placed on a held one.
-            let live = match explicit_pin {
-                Some(_) => self.inner.client.instance_ids_dispatchable(),
-                None => self.inner.client.instance_ids_avail(),
-            }
-            .into_iter()
-            .collect();
+            let live = self.policy_live_workers(named_worker);
             let pins = explicit_pin
                 .map(|(worker, _)| worker)
                 .into_iter()
@@ -275,12 +293,14 @@ impl RoutingHost {
             let workers = self.kv_router().workers_with_configs.borrow();
             let eligible =
                 allowed_worker_ids.get_or_insert_with(|| workers.keys().copied().collect());
+            // One snapshot of the held workers for the whole filter.
+            let held = self.inner.client.held_instance_ids();
             eligible.retain(|worker_id| {
                 workers.get(worker_id).is_some_and(|config| {
                     routing_constraints.is_compatible_with_worker_taints(&config.taints)
                 }) && !migration_excluded_worker_ids.contains(worker_id)
                     // A held worker is no migration target: the retry names no worker.
-                    && !self.inner.client.is_instance_held(*worker_id)
+                    && held.binary_search(worker_id).is_err()
             });
             if eligible.is_empty()
                 && let Some(error) = request
@@ -379,6 +399,7 @@ impl RoutingHost {
                     affinity_target: affinity_target
                         .map(|target| WorkerAffinityTarget::new(target.worker_id, target.dp_rank)),
                     pinned_worker: None,
+                    named_worker,
                     allowed_worker_ids,
                     routing_constraints: routing_constraints.clone(),
                     admission,
@@ -449,6 +470,7 @@ impl RoutingHost {
             needs_uncached_prefill,
             affinity_target: pin_is_affinity_only.then(|| pinned_worker.into()),
             pinned_worker: Some(pinned_worker),
+            named_worker,
             allowed_worker_ids,
             routing_constraints,
             admission,

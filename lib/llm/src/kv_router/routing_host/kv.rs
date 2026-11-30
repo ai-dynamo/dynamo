@@ -62,7 +62,7 @@ impl RoutingHost {
         )
         .await??;
         if let SelectionOutcome::Routed(selection) = &outcome {
-            self.check_current_kv_candidate(request, selection.worker.worker_id)?;
+            self.check_current_kv_candidate(request, phase, selection.worker.worker_id)?;
         }
         Ok(outcome)
     }
@@ -525,7 +525,7 @@ impl RoutingHost {
         let staged_kv = StagedKv::for_request(request.content());
         let phase_label = phase.to_string();
         let worker = selection.worker;
-        if let Err(error) = self.check_current_kv_candidate(&request, worker.worker_id) {
+        if let Err(error) = self.check_current_kv_candidate(&request, phase, worker.worker_id) {
             guard.abort(Some(error.as_ref())).await;
             return Err(error);
         }

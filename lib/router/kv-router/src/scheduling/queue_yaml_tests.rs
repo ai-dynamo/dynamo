@@ -171,6 +171,7 @@ fn make_request(
         session_context: None,
         affinity_target: None,
         pinned_worker: None,
+        named_worker: None,
         allowed_worker_ids: None,
         routing_constraints: dynamo_scheduler::RoutingConstraints::default(),
         shared_cache_hits: None,

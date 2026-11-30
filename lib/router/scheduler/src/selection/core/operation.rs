@@ -42,6 +42,9 @@ pub struct SelectionOperation<'a> {
     pub session: SessionBinding,
     pub affinity_target: Option<WorkerAffinityTarget>,
     pub pinned_worker: Option<WorkerWithDpRank>,
+    /// The worker the caller named, kept apart from `pinned_worker` because a host also
+    /// pins workers the caller never named (a route preview, a session binding).
+    pub named_worker: Option<WorkerId>,
     pub allowed_worker_ids: Option<HashSet<WorkerId>>,
     pub routing_constraints: RoutingConstraints,
     pub admission: SelectionAdmission,
