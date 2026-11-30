@@ -44,6 +44,9 @@ pub use dynamo_worker_selection::WorkerSelectionPolicyError;
 /// every admission.
 pub type WorkerIdSet = FxHashSet<WorkerId>;
 
+/// A provider's source set and its conversion.
+type ConvertedWorkerIds = (Arc<HashSet<WorkerId>>, Arc<WorkerIdSet>);
+
 /// A [`WorkerAvailabilityProvider`] whose sets are converted to [`WorkerIdSet`]s once per
 /// set. The frontend's provider returns the same `Arc` until membership changes; a set
 /// built per request (a LoRA filter) is converted per request.
@@ -53,7 +56,7 @@ pub(crate) struct AvailableWorkerIds {
     /// from being reused, so a pointer match means the same set. Two, because a provider
     /// can give one request a wider set (a held worker, to the request that names it)
     /// between requests that share the usual one.
-    recent: [ArcSwapOption<(Arc<HashSet<WorkerId>>, Arc<WorkerIdSet>)>; 2],
+    recent: [ArcSwapOption<ConvertedWorkerIds>; 2],
     /// Index into `recent` of the entry used last. A new set replaces the other entry.
     last_used: AtomicUsize,
 }
