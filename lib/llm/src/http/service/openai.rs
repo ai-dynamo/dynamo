@@ -101,10 +101,8 @@ use crate::protocols::openai::{
 use crate::protocols::unified::UnifiedRequest;
 use crate::request_template::{RequestTemplate, resolve_request_model};
 use crate::types::Annotated;
-use dynamo_http_server::{
-    disconnect::{ConnectionHandle, create_connection_monitor},
-    metrics::{CancellationLabels, Endpoint, ErrorType},
-};
+use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
+use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType};
 use dynamo_protocols::types::ChatCompletionMessageContent;
 use dynamo_protocols::types::ChatCompletionMessageToolCallChunk;
 use dynamo_protocols::types::ChatCompletionStreamResponseDelta;
@@ -367,7 +365,7 @@ pub(super) fn record_local_failure(class: ErrorClass) {
     if class == ErrorClass::Cancelled {
         return;
     }
-    dynamo_http_server::metrics::record_failure(&DynamoError::builder().class(class).build());
+    dynamo_metrics::request::record_failure(&DynamoError::builder().class(class).build());
 }
 
 fn sanitized_error_class(error: SanitizedError) -> ErrorClass {
@@ -541,7 +539,7 @@ fn responses_error_code(status_code: StatusCode) -> ResponseErrorCode {
 }
 
 fn stream_error_type(error: &dynamo_runtime::error::DynamoError) -> ErrorType {
-    use dynamo_http_server::metrics::{
+    use dynamo_metrics::request::{
         request_was_cancelled, request_was_rejected, request_was_timed_out, request_was_unavailable,
     };
 
@@ -922,7 +920,7 @@ impl ErrorMessage {
         };
 
         if record_failure {
-            dynamo_http_server::metrics::record_failure(error);
+            dynamo_metrics::request::record_failure(error);
         }
 
         if matches!(
@@ -991,14 +989,13 @@ impl ErrorMessage {
             );
         }
 
-        if let Some(error) = dynamo_http_server::metrics::queue_deadline_error(err.as_ref()) {
-            dynamo_http_server::metrics::record_failure(error);
+        if let Some(error) = dynamo_metrics::request::queue_deadline_error(err.as_ref()) {
+            dynamo_metrics::request::record_failure(error);
             let code = StatusCode::TOO_MANY_REQUESTS;
             return (
                 code,
                 Json(ErrorMessage {
-                    message: dynamo_http_server::metrics::REQUEST_DEADLINE_EXCEEDED_MESSAGE
-                        .to_string(),
+                    message: dynamo_metrics::request::REQUEST_DEADLINE_EXCEEDED_MESSAGE.to_string(),
                     error_type: map_error_code_to_error_type(code),
                     code: code.as_u16(),
                     details: None,
@@ -1008,7 +1005,7 @@ impl ErrorMessage {
             );
         }
 
-        if dynamo_http_server::metrics::request_was_cancelled(err.as_ref()) {
+        if dynamo_metrics::request::request_was_cancelled(err.as_ref()) {
             return ErrorMessage::sanitized_with_details(
                 SanitizedError::Cancelled,
                 format!("{err:#}"),
@@ -1024,7 +1021,7 @@ impl ErrorMessage {
         }
 
         // Check for ResourceExhausted anywhere in the error chain → HTTP 529
-        if dynamo_http_server::metrics::request_was_rejected(err.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(err.as_ref()) {
             return ErrorMessage::sanitized_with_details(
                 SanitizedError::Overloaded,
                 format!("{err:#}"),
@@ -1032,7 +1029,7 @@ impl ErrorMessage {
         }
 
         // No backend workers are currently routable → HTTP 503.
-        if dynamo_http_server::metrics::request_was_unavailable(err.as_ref()) {
+        if dynamo_metrics::request::request_was_unavailable(err.as_ref()) {
             return ErrorMessage::sanitized_with_details(
                 SanitizedError::Unavailable,
                 format!("{err:#}"),
@@ -1433,7 +1430,8 @@ async fn completions(
     // Validate stream_options is only used when streaming (NVBug 5662680)
     validate_completion_stream_options(&request)?;
 
-    validate_completion_fields_generic(&request)?;
+    let max_logprobs = request_max_logprobs(&state, &request.inner.model, request.inner.logprobs);
+    validate_completion_fields_generic(&request, max_logprobs)?;
 
     // Detect batch prompts
     let batch_size = get_prompt_batch_size(&request.inner.prompt);
@@ -1501,7 +1499,7 @@ async fn completions_single(
     drop(nvtx_lookup);
 
     let mut response_collector = inflight_guard.response_collector();
-    inflight_guard.request_metrics().attach_to(&mut request);
+    crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     // prepare to process any annotations
     let annotations = request.annotations();
@@ -1510,10 +1508,10 @@ async fn completions_single(
     // Covers preprocessing, routing and the wire handoff to the worker.
     let nvtx_generate = dynamo_nvtx_range!("frontend.http.completions.generate");
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&model, dynamo_http_server::metrics::Endpoint::Completions);
+                .inc_rejection(&model, dynamo_metrics::request::Endpoint::Completions);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate completions");
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
@@ -1848,18 +1846,19 @@ async fn completions_batch(
         );
         copy_context_metadata(&request, &mut single_request_context);
         // The preprocessor adds each prompt's tokens to the one tracked request.
-        inflight_guard
-            .request_metrics()
-            .attach_to(&mut single_request_context);
+        crate::preprocessor::request_metrics::attach(
+            inflight_guard.request_metrics(),
+            &mut single_request_context,
+        );
 
         // Generate stream for this prompt. One range per prompt: each covers that
         // prompt's preprocessing, routing and wire handoff.
         let nvtx_generate = dynamo_nvtx_range!("frontend.http.completions.generate");
         let stream = engine.generate(single_request_context).await.map_err(|e| {
-            if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+            if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
                 state
                     .metrics_clone()
-                    .inc_rejection(&model, dynamo_http_server::metrics::Endpoint::Completions);
+                    .inc_rejection(&model, dynamo_metrics::request::Endpoint::Completions);
             }
             let err_response = ErrorMessage::from_anyhow(e, "Failed to generate completions");
             inflight_guard.mark_error(extract_error_type_from_response(&err_response));
@@ -2109,15 +2108,14 @@ async fn embeddings(
     let mut response_collector = inflight.response_collector();
     let model_name = model.to_string();
 
-    inflight.request_metrics().attach_to(&mut request);
+    crate::preprocessor::request_metrics::attach(inflight.request_metrics(), &mut request);
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
-            state.metrics_clone().inc_rejection(
-                &model_name,
-                dynamo_http_server::metrics::Endpoint::Embeddings,
-            );
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+            state
+                .metrics_clone()
+                .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Embeddings);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate embeddings");
         inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -2256,10 +2254,10 @@ async fn classify(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&model_name, dynamo_http_server::metrics::Endpoint::Classify);
+                .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Classify);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate classification");
         inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -2342,7 +2340,7 @@ async fn rerank(
     let mut response_collector = inflight.response_collector();
     let model_name = model.to_string();
     let stream = engine.generate(request).await.map_err(|error| {
-        if dynamo_http_server::metrics::request_was_rejected(error.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(error.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model_name, Endpoint::Rerank);
@@ -2622,10 +2620,10 @@ async fn pooling(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&model_name, dynamo_http_server::metrics::Endpoint::Pooling);
+                .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Pooling);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate pooling output");
         inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -3234,11 +3232,11 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
         let overloaded = event
             .error
             .as_ref()
-            .is_some_and(|error| dynamo_http_server::metrics::request_was_rejected(error));
+            .is_some_and(|error| dynamo_metrics::request::request_was_rejected(error));
         let metric_error_type = event
             .error
             .as_ref()
-            .filter(|error| dynamo_http_server::metrics::request_was_timed_out(*error))
+            .filter(|error| dynamo_metrics::request::request_was_timed_out(*error))
             .map(|_| ErrorType::ResponseTimeout);
 
         // Parse the status-bearing node's own message. The diagnostic string
@@ -3542,7 +3540,7 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
             && let Some(error) = &semantic
             && error.class().normalized() == sanitized_error_class(variant)
         {
-            dynamo_http_server::metrics::record_failure(error);
+            dynamo_metrics::request::record_failure(error);
             render_record_failure = false;
         }
         return ErrorMessage::sanitized_with_details_recording(
@@ -4378,7 +4376,8 @@ async fn chat_completions(
     );
 
     // Handle Rest of Validation Errors
-    if let Err(err_response) = validate_chat_completion_fields_generic(&request) {
+    let max_top_logprobs = request_max_logprobs(&state, &model, request.inner.top_logprobs);
+    if let Err(err_response) = validate_chat_completion_fields_generic(&request, max_top_logprobs) {
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
@@ -4431,7 +4430,7 @@ async fn chat_completions(
         request_stream_can_defer_all_output(&parsing_options, request.chat_template_args.as_ref());
 
     let mut response_collector = inflight_guard.response_collector();
-    inflight_guard.request_metrics().attach_to(&mut request);
+    crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     let annotations = request.annotations();
 
@@ -4440,11 +4439,10 @@ async fn chat_completions(
     // between the validated request and a live response stream.
     let nvtx_generate = dynamo_nvtx_range!("frontend.http.chat.generate");
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
-            state.metrics_clone().inc_rejection(
-                &model,
-                dynamo_http_server::metrics::Endpoint::ChatCompletions,
-            );
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+            state
+                .metrics_clone()
+                .inc_rejection(&model, dynamo_metrics::request::Endpoint::ChatCompletions);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate completions");
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
@@ -4859,25 +4857,45 @@ fn validate_request_fields_generic<R: ValidateRequest>(
     request: &R,
     request_kind: &str,
 ) -> Result<(), ErrorResponse> {
-    request.validate().map_err(|e| {
-        if find_invalid_argument_in_chain(e.as_ref()).is_some() {
-            return ErrorMessage::from_anyhow(e, &format!("Invalid {request_kind} request"));
-        }
-        ErrorMessage::from_http_error(
-            ErrorClass::InvalidRequest,
-            HttpError {
-                code: 400,
-                message: VALIDATION_PREFIX.to_string() + &e.to_string(),
-            },
-        )
-    })
+    request
+        .validate()
+        .map_err(|e| validation_error_response(e, request_kind))
+}
+
+/// Maps a request-validation failure to an OpenAI-compatible error response,
+/// as described on [`validate_request_fields_generic`].
+fn validation_error_response(e: anyhow::Error, request_kind: &str) -> ErrorResponse {
+    if find_invalid_argument_in_chain(e.as_ref()).is_some() {
+        return ErrorMessage::from_anyhow(e, &format!("Invalid {request_kind} request"));
+    }
+    ErrorMessage::from_http_error(
+        ErrorClass::InvalidRequest,
+        HttpError {
+            code: 400,
+            message: VALIDATION_PREFIX.to_string() + &e.to_string(),
+        },
+    )
+}
+
+/// The log-probability limit of the model serving a request that asks for
+/// `requested` entries: what the model's workers publish as `max_logprobs`,
+/// or the OpenAI limit. A request that asks for none skips the model lookup.
+fn request_max_logprobs(state: &service_v2::State, model: &str, requested: Option<u8>) -> u8 {
+    match requested {
+        Some(count) if count > 0 => state.manager().max_logprobs(model),
+        _ => crate::protocols::openai::validate::MAX_TOP_LOGPROBS,
+    }
 }
 
 /// Validates a chat completion request and returns an error response if validation fails.
+/// `max_top_logprobs` is the serving model's limit for `top_logprobs`.
 pub fn validate_chat_completion_fields_generic(
     request: &NvCreateChatCompletionRequest,
+    max_top_logprobs: u8,
 ) -> Result<(), ErrorResponse> {
-    validate_request_fields_generic(request, "chat completion")
+    request
+        .validate_with_max_top_logprobs(max_top_logprobs)
+        .map_err(|e| validation_error_response(e, "chat completion"))
 }
 
 /// Validates that stream_options is only used when stream=true for completions (NVBug 5662680)
@@ -4900,10 +4918,14 @@ pub fn validate_completion_stream_options(
 }
 
 /// Validates a completion request and returns an error response if validation fails.
+/// `max_logprobs` is the serving model's limit for `logprobs`.
 pub fn validate_completion_fields_generic(
     request: &NvCreateCompletionRequest,
+    max_logprobs: u8,
 ) -> Result<(), ErrorResponse> {
-    validate_request_fields_generic(request, "completion")
+    request
+        .validate_with_max_logprobs(max_logprobs)
+        .map_err(|e| validation_error_response(e, "completion"))
 }
 
 /// OpenAI Responses input-token counting handler.
@@ -5086,6 +5108,14 @@ async fn responses(
         return Err(err_response);
     }
 
+    // A `top_logprobs` above the model's limit is lowered to it, not refused.
+    // Done here so the chat request and the echoed response field agree.
+    let max_top_logprobs = request_max_logprobs(&state, &model, request.inner.top_logprobs);
+    request.inner.top_logprobs = request
+        .inner
+        .top_logprobs
+        .map(|count| count.min(max_top_logprobs));
+
     // Extract request parameters before into_parts() consumes the request.
     // These are echoed back in the Response object per the OpenAI spec.
     let loaded_tools: Vec<_> =
@@ -5163,7 +5193,7 @@ async fn responses(
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
-    if let Err(error) = chat_request.validate() {
+    if let Err(error) = chat_request.validate_with_max_top_logprobs(max_top_logprobs) {
         let err_response = ErrorMessage::from_anyhow(
             invalid_argument(error.to_string()).into(),
             "Invalid responses request",
@@ -5250,16 +5280,16 @@ async fn responses(
         request_stream_can_defer_all_output(&parsing_options, request.chat_template_args.as_ref());
 
     let mut response_collector = inflight_guard.response_collector();
-    inflight_guard.request_metrics().attach_to(&mut request);
+    crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     tracing::trace!("Issuing generate call for responses");
 
     // issue the generate call on the engine
     let engine_stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&model, dynamo_http_server::metrics::Endpoint::Responses);
+                .inc_rejection(&model, dynamo_metrics::request::Endpoint::Responses);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate completions");
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
@@ -6151,10 +6181,10 @@ async fn images_with_request(
     // a single response below.
     let stream = engine.generate(request).await.map_err(|e| {
         connection_handle.disarm();
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&metric_model, dynamo_http_server::metrics::Endpoint::Images);
+                .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Images);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate images");
         inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -6284,10 +6314,10 @@ async fn videos(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&metric_model, dynamo_http_server::metrics::Endpoint::Videos);
+                .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Videos);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate videos");
         inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -6412,10 +6442,10 @@ async fn video_stream(
     let mut response_collector = inflight.response_collector();
 
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&metric_model, dynamo_http_server::metrics::Endpoint::Videos);
+                .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Videos);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to start video stream");
         inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -6707,10 +6737,10 @@ async fn audio_speech(
     let ctx = request.context();
     inflight.mark_error(ErrorType::Cancelled);
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&metric_model, dynamo_http_server::metrics::Endpoint::Audios);
+                .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Audios);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate audio");
         inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -6945,6 +6975,7 @@ mod tests {
     use crate::protocols::openai::completions::NvCreateCompletionRequest;
     use crate::protocols::openai::pooling::{PoolingData, PoolingUsage};
     use crate::protocols::openai::responses::NvCreateResponse;
+    use crate::protocols::openai::validate::{MAX_LOGPROBS, MAX_TOP_LOGPROBS};
     use dynamo_protocols::types::responses::{CreateResponse, Input, PromptConfig};
     use dynamo_protocols::types::{
         ChatCompletionRequestMessage, ChatCompletionRequestUserMessage,
@@ -8255,7 +8286,7 @@ mod tests {
         // same rejected overload whether it is the whole worker's or one DP
         // rank's.
         use dynamo_runtime::pipeline::network::StreamPrologueError;
-        use dynamo_runtime::pipeline::network::egress::addressed_router::testing::pre_stream_failure_error;
+        use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
 
         let delivered_refusal = |error_type: ErrorType| -> anyhow::Error {
             let refusal = DynamoError::builder()
@@ -8273,7 +8304,7 @@ mod tests {
         ] {
             let err = delivered_refusal(error_type);
             assert!(
-                dynamo_http_server::metrics::request_was_rejected(err.as_ref()),
+                dynamo_metrics::request::request_was_rejected(err.as_ref()),
                 "{error_type:?}"
             );
             let response = ErrorMessage::from_anyhow(err, BACKUP_ERROR_MESSAGE);
@@ -8451,7 +8482,7 @@ mod tests {
 
         // The legacy shape has no capacity signal, so the overload override does
         // not engage.
-        assert!(!dynamo_http_server::metrics::request_was_rejected(
+        assert!(!dynamo_metrics::request::request_was_rejected(
             event.error.as_ref().expect("error is set")
         ));
 
@@ -8902,7 +8933,7 @@ mod tests {
             .message("internal deadline detail")
             .build()
             .into();
-        assert!(!dynamo_http_server::metrics::request_was_rejected(
+        assert!(!dynamo_metrics::request::request_was_rejected(
             error.as_ref()
         ));
 
@@ -9307,7 +9338,7 @@ mod tests {
     fn test_pre_stream_refusal_surfaces_as_400() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
         use dynamo_runtime::pipeline::network::StreamPrologueError;
-        use dynamo_runtime::pipeline::network::egress::addressed_router::testing::pre_stream_failure_error;
+        use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
 
         let prologue_error = StreamPrologueError::new(
             "Generate Error: multimodal input is not supported by this backend",
@@ -9332,7 +9363,7 @@ mod tests {
     fn test_pre_stream_refusal_does_not_parse_python_error_envelope() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
         use dynamo_runtime::pipeline::network::StreamPrologueError;
-        use dynamo_runtime::pipeline::network::egress::addressed_router::testing::pre_stream_failure_error;
+        use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
 
         let refuse = |message: &str| {
             let prologue = StreamPrologueError::new(
@@ -9373,7 +9404,7 @@ mod tests {
     fn test_pre_stream_refusal_ignores_envelope_cancellation_status() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynErrorType};
         use dynamo_runtime::pipeline::network::StreamPrologueError;
-        use dynamo_runtime::pipeline::network::egress::addressed_router::testing::pre_stream_failure_error;
+        use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
 
         let envelope = serde_json::json!({
             "message": "Context id abc-123 stopped at /opt/dynamo/worker.py:42",
@@ -9412,7 +9443,7 @@ mod tests {
     fn test_pre_stream_refusal_classifies_metrics_from_the_semantic_class() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynErrorType};
         use dynamo_runtime::pipeline::network::StreamPrologueError;
-        use dynamo_runtime::pipeline::network::egress::addressed_router::testing::pre_stream_failure_error;
+        use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
 
         let refuse = |message: String| {
             let prologue = StreamPrologueError::new(
@@ -9450,7 +9481,7 @@ mod tests {
     fn test_pre_stream_connect_failure_uses_semantic_class() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
         use dynamo_runtime::pipeline::network::StreamPrologueError;
-        use dynamo_runtime::pipeline::network::egress::addressed_router::testing::pre_stream_failure_error;
+        use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
 
         // The worker died rather than refused: typed, but not a request problem.
         let engine_shutdown = StreamPrologueError::new(
@@ -9899,7 +9930,7 @@ mod tests {
             unsupported_fields: Default::default(),
         };
 
-        let result = validate_completion_fields_generic(&request);
+        let result = validate_completion_fields_generic(&request, MAX_LOGPROBS);
         assert!(result.is_err());
         if let Err(error_response) = result {
             assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
@@ -9924,7 +9955,7 @@ mod tests {
             return_tokens_as_token_ids: None,
             unsupported_fields: Default::default(),
         };
-        let result = validate_completion_fields_generic(&request);
+        let result = validate_completion_fields_generic(&request, MAX_LOGPROBS);
         assert!(result.is_err());
         if let Err(error_response) = result {
             assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
@@ -9949,7 +9980,7 @@ mod tests {
             return_tokens_as_token_ids: None,
             unsupported_fields: Default::default(),
         };
-        let result = validate_completion_fields_generic(&request);
+        let result = validate_completion_fields_generic(&request, MAX_LOGPROBS);
         assert!(result.is_err());
         if let Err(error_response) = result {
             assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
@@ -9974,7 +10005,7 @@ mod tests {
             return_tokens_as_token_ids: None,
             unsupported_fields: Default::default(),
         };
-        let result = validate_completion_fields_generic(&request);
+        let result = validate_completion_fields_generic(&request, MAX_LOGPROBS);
         assert!(result.is_err());
         if let Err(error_response) = result {
             assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
@@ -10001,7 +10032,7 @@ mod tests {
             return_tokens_as_token_ids: None,
             unsupported_fields: Default::default(),
         };
-        let result = validate_completion_fields_generic(&request);
+        let result = validate_completion_fields_generic(&request, MAX_LOGPROBS);
         assert!(result.is_err());
         if let Err(error_response) = result {
             assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
@@ -10025,7 +10056,7 @@ mod tests {
             return_tokens_as_token_ids: None,
             unsupported_fields: Default::default(),
         };
-        let result = validate_completion_fields_generic(&request);
+        let result = validate_completion_fields_generic(&request, MAX_LOGPROBS);
         assert!(result.is_err());
         if let Err(error_response) = result {
             assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
@@ -10059,7 +10090,7 @@ mod tests {
             unsupported_fields: Default::default(),
         };
 
-        let result = validate_completion_fields_generic(&request);
+        let result = validate_completion_fields_generic(&request, MAX_LOGPROBS);
         assert!(result.is_ok());
 
         // Verify metadata is accessible
@@ -10095,7 +10126,7 @@ mod tests {
             unsupported_fields: Default::default(),
         };
 
-        let result = validate_chat_completion_fields_generic(&request);
+        let result = validate_chat_completion_fields_generic(&request, MAX_TOP_LOGPROBS);
         assert!(result.is_err());
         if let Err(error_response) = result {
             assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
@@ -10130,7 +10161,7 @@ mod tests {
             thinking_token_budget: None,
             unsupported_fields: Default::default(),
         };
-        let result = validate_chat_completion_fields_generic(&request);
+        let result = validate_chat_completion_fields_generic(&request, MAX_TOP_LOGPROBS);
         assert!(result.is_err());
         if let Err(error_response) = result {
             assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
@@ -10165,7 +10196,7 @@ mod tests {
             thinking_token_budget: None,
             unsupported_fields: Default::default(),
         };
-        let result = validate_chat_completion_fields_generic(&request);
+        let result = validate_chat_completion_fields_generic(&request, MAX_TOP_LOGPROBS);
         assert!(result.is_err());
         if let Err(error_response) = result {
             assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
@@ -10200,7 +10231,7 @@ mod tests {
             thinking_token_budget: None,
             unsupported_fields: Default::default(),
         };
-        let result = validate_chat_completion_fields_generic(&request);
+        let result = validate_chat_completion_fields_generic(&request, MAX_TOP_LOGPROBS);
         assert!(result.is_err());
         if let Err(error_response) = result {
             assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
@@ -10237,7 +10268,7 @@ mod tests {
             thinking_token_budget: None,
             unsupported_fields: Default::default(),
         };
-        let result = validate_chat_completion_fields_generic(&request);
+        let result = validate_chat_completion_fields_generic(&request, MAX_TOP_LOGPROBS);
         assert!(result.is_err());
         if let Err(error_response) = result {
             assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
@@ -10272,7 +10303,7 @@ mod tests {
             thinking_token_budget: None,
             unsupported_fields: Default::default(),
         };
-        let result = validate_chat_completion_fields_generic(&request);
+        let result = validate_chat_completion_fields_generic(&request, MAX_TOP_LOGPROBS);
         assert!(result.is_err());
         if let Err(error_response) = result {
             assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
@@ -10305,7 +10336,7 @@ mod tests {
         assert!(request.unsupported_fields.contains_key("documents"));
         assert!(request.unsupported_fields.contains_key("chat_template"));
 
-        let result = validate_chat_completion_fields_generic(&request);
+        let result = validate_chat_completion_fields_generic(&request, MAX_TOP_LOGPROBS);
         assert!(result.is_err());
         if let Err(error_response) = result {
             assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
@@ -10338,7 +10369,7 @@ mod tests {
         );
         assert!(request.unsupported_fields.contains_key("response_format"));
 
-        let result = validate_completion_fields_generic(&request);
+        let result = validate_completion_fields_generic(&request, MAX_LOGPROBS);
         assert!(result.is_err());
         if let Err(error_response) = result {
             assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
