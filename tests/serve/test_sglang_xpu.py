@@ -64,8 +64,6 @@ def clear_stale_fpm_env(monkeypatch):
 # SGLang test configurations
 sglang_configs = {
     "aggregated": SGLangConfig(
-        # Uses xpu/agg_xpu.sh (with metrics enabled) for testing standard
-        # aggregated deployment with metrics collection
         name="aggregated_xpu",
         directory=sglang_dir,
         script_name="xpu/agg_xpu.sh",
@@ -171,10 +169,7 @@ sglang_configs = {
             # Verifies dynamo+backend can serve a model that ships NO chat
             # template, via the completions endpoint. The model is NOT
             # incidental: it must be a base model without a chat template.
-            # TinyLlama-1.1B (intermediate base checkpoint) is a small Llama-
-            # family base without a chat template (replaces deepseek-llm-7b-base,
-            # 7B) -- keeps the coverage, cuts VRAM. TinyLlama-1.1B-Chat is
-            # already used in the router e2e suite.
+            # TinyLlama-1.1B keeps that coverage within the XPU memory budget.
             # Profiled on an Arc Pro B70 at the 2048-token KV cap below.
             pytest.mark.profiled_vram_gib(3.5),  # ~3.5 GiB peak
             pytest.mark.requested_sglang_kv_tokens(
