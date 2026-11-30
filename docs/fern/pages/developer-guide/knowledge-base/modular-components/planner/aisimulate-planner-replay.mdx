@@ -1,8 +1,8 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Simulate Planner Decisions with AISimulate
-sidebar-title: Simulate Planner Decisions (AISimulate)
+title: Simulate Planner Decisions with AISim
+sidebar-title: Simulate Planner Decisions with AISim
 subtitle: Replay a trace through the Planner offline to compare topologies, scaling settings, startup delays, and experimental retune
 ---
 
@@ -470,12 +470,10 @@ searches from the point it applied. To predict what an active Planner does, repl
 
 ## Simulate Retune (Experimental)
 
-<Warning>
-**Experimental.** This section covers replay retune, `retune.executor: local` (the default), which
+This section covers replay retune, `retune.executor: local` (the default), which
 runs only in offline simulation; a live Planner rejects it at startup. To retune a live deployment
 on Kubernetes, which uses `executor: dgdr` and is for development clusters only, see
 [Planner Live Retune](../../../../kubernetes/auto-deployment/planner-live-retune.md).
-</Warning>
 
 Retune makes the Planner retune its router and Planner runtime parameters from the traffic of the
 last window. For the concept and the two scenarios, see

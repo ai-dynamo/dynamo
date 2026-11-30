@@ -11,7 +11,7 @@ This page does not list:
 
 - Inference engine metrics (`vllm:*`, `sglang:*`, `trtllm_*`) that the engine itself defines. See [Engine Metrics](#engine-metrics).
 - Kubernetes operator metrics. See [Operator Metrics](operator-metrics.mdx).
-- NIXL transfer metrics, which NIXL serves on its own port. See the [NIXL telemetry documentation](https://github.com/ai-dynamo/nixl/blob/main/docs/telemetry.md).
+- NIXL transfer metrics, which NIXL serves on its own port. See the [NIXL telemetry documentation](https://docs.nvidia.com/nixl/user-guide/telemetry-guide/).
 - Velo metrics (`velo_*`), which the Velo library defines. Dynamo processes expose them when `DYN_RESPONSE_PLANE=velo`. See the [Velo metrics reference](https://github.com/ai-dynamo/velo/blob/main/docs/src/appendix/metrics.md).
 - KVBM metrics, including the block-pool metrics in the `kvbm-logical` crate. KVBM was removed in v1.8.0; see the documentation for v1.7 and earlier.
 
@@ -828,9 +828,9 @@ Backend workers also expose their inference engine's own metrics at `/metrics` o
 
 | Engine | Prefix | Enabled by | Engine reference | Dynamo guide |
 |--------|--------|------------|------------------|--------------|
-| vLLM | `vllm:`, plus `lmcache:` with LMCache | Always on; `python -m dynamo.vllm` ignores `--disable-log-stats` | [vLLM Production Metrics](https://docs.vllm.ai/en/stable/usage/metrics/) | [vLLM Observability](../../developer-guide/knowledge-base/modular-components/backends/vllm/observability.md) |
-| SGLang | `sglang:` | `--enable-metrics` | [SGLang Production Metrics](https://docs.sglang.io/docs/references/production_metrics) | [SGLang Observability](../../developer-guide/knowledge-base/modular-components/backends/sglang/observability.md) |
-| TensorRT-LLM | `trtllm_` | `--publish-metrics`; per-request metrics also need `--publish-per-request-metrics` | [TensorRT-LLM metrics collector](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/metrics/collector.py) | [TensorRT-LLM Observability](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/observability.md) |
+| vLLM | `vllm:`, plus `lmcache:` with LMCache | Always on; `python -m dynamo.vllm` ignores `--disable-log-stats` | [vLLM Production Metrics](https://docs.vllm.ai/en/stable/usage/metrics/) | [vLLM Observability](../../developer-guide/knowledge-base/modular-components/backends/observability.mdx) |
+| SGLang | `sglang:` | `--enable-metrics` | [SGLang Production Metrics](https://docs.sglang.io/docs/references/production_metrics) | [SGLang Observability](../../developer-guide/knowledge-base/modular-components/backends/observability.mdx) |
+| TensorRT-LLM | `trtllm_` | `--publish-metrics`; per-request metrics also need `--publish-per-request-metrics` | [TensorRT-LLM metrics collector](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/metrics/collector.py) | [TensorRT-LLM Observability](../../developer-guide/knowledge-base/modular-components/backends/observability.mdx) |
 
 Some `trtllm_*` metrics are computed by Dynamo, not by TensorRT-LLM; see [TensorRT-LLM Metrics Computed by Dynamo](#tensorrt-llm-metrics-computed-by-dynamo). To compare equivalent metrics across engines, see [Metrics Comparison](metrics-comparison.md).
 

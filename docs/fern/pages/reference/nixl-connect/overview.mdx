@@ -93,7 +93,7 @@ flowchart LR
 
 ### Multimodal Example
 
-In the case of the [Dynamo Multimodal Disaggregated Example](../../developer-guide/knowledge-base/modular-components/backends/vllm/multimodal.md):
+In the case of the [Dynamo Multimodal Disaggregated Example](../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx):
 
  1. The HTTP frontend accepts a text prompt and a URL to an image.
 

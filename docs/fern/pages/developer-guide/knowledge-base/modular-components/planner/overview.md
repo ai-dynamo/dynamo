@@ -5,6 +5,8 @@ title: Planner
 subtitle: Autoscaler that adjusts prefill and decode replicas using engine performance models and traffic prediction to meet TTFT and ITL SLAs.
 ---
 
+The Planner adds and removes prefill and decode workers so a deployment meets its Time To First Token (TTFT) and Inter-Token Latency (ITL) targets as traffic changes. This page explains why it works differently from a general-purpose autoscaler, what it supports, and where to go next to deploy, tune, or extend it.
+
 ## Why LLM Inference Needs a Different Autoscaler
 
 Scaling a traditional web service is straightforward: watch CPU or request rate, add replicas when load is high, remove them when it's low. Tools like HPA and KEDA work well for this because the relationship between load and latency is roughly linear — twice the requests means roughly twice the CPU, so a simple threshold policy keeps response times stable.
@@ -17,6 +19,10 @@ LLM inference breaks these assumptions:
 - **Scaling decisions are expensive.** Spinning up a GPU worker takes minutes, not seconds. Overscaling wastes GPU-hours at cloud prices; underscaling violates SLAs. The autoscaler needs to predict demand, not just react to it.
 
 The Dynamo **Planner** is an autoscaler purpose-built for these constraints. It understands engine profiling data, tracks per-worker GPU utilization, predicts traffic patterns, and makes scaling decisions that directly target TTFT and ITL SLAs — not proxy metrics.
+
+## Use It With Dynamo or On Its Own
+
+The Planner works only with Dynamo: it reads metrics that the Dynamo frontend and workers emit. It consumes frontend metrics from Prometheus, forward pass metrics from the event plane, and your TTFT and ITL targets, and produces replica targets for each worker pool. On Kubernetes the Dynamo Operator applies them; outside Kubernetes, the virtual connector hands them to your own tooling. For how the Planner fits with the other components, see [How Components Connect](../../concepts/system-architecture/how-components-connect.md) and [Control Loops](../../concepts/system-architecture/control-loops.md).
 
 ## Feature Matrix
 
@@ -158,9 +164,9 @@ Load-based scaling has the following known limitations. Throughput-based scaling
 
 **Requires ForwardPassMetrics (FPM).** Load-based scaling uses per-engine per-iteration metrics delivered via the Dynamo event plane (ForwardPassMetrics). The KV Router is **not** required for load-based scaling. FPM availability by backend:
 
-- **vLLM** — supported. Automatically enabled when the engine uses `InstrumentedScheduler` and `DYN_FORWARDPASS_METRIC_PORT` is set.
-- **TensorRT-LLM** — supported, including attention-DP. Enabled with `--fpm-trace`, `DYN_FORWARDPASS_METRIC_PORT` or `--publish-metrics`, each of which also turns on the engine's `enable_iter_perf_stats`; `--publish-kv-events` does not enable it. Dynamo publishes one FPM channel per attention-DP rank and disables FPM emission if the runtime schema is missing required fields.
-- **SGLang** — supported. Enabled when `DYN_FORWARDPASS_METRIC_PORT` is set; requires the upstream FPM module, which ships in the SGLang runtime as of `sglang==0.5.13.post1` (SGLang >= v0.5.13). See the [SGLang FPM section](../backends/sglang/observability.md#forward-pass-metrics-fpm).
+- **vLLM**: supported. Automatically enabled when the engine uses `InstrumentedScheduler` and `DYN_FORWARDPASS_METRIC_PORT` is set.
+- **TensorRT-LLM**: supported, including attention-DP. Enabled with `--fpm-trace`, `DYN_FORWARDPASS_METRIC_PORT` or `--publish-metrics`, each of which also turns on the engine's `enable_iter_perf_stats`; `--publish-kv-events` does not enable it. Dynamo publishes one FPM channel per attention-DP rank and disables FPM emission if the runtime schema is missing required fields.
+- **SGLang**: supported. Enabled when `DYN_FORWARDPASS_METRIC_PORT` is set; requires the upstream FPM module, which ships in the SGLang runtime as of `sglang==0.5.13.post1` (SGLang >= v0.5.13). See the [SGLang FPM section](../backends/observability.mdx#forward-pass-metrics-fpm).
 
 FPM delivery alone does not establish decode scaling support: KV-utilization
 decisions also require the worker's KV capacity metadata. TensorRT-LLM
@@ -170,6 +176,8 @@ decode scaling path. When the scaling decision reports `missing_engine_metadata`
 is set. The decision logs identify the missing capacity metadata.
 
 ### General
+
+**Sidecar engines.** The Planner scales workers that run in process (`dynamo.vllm`, `dynamo.sglang`, `dynamo.trtllm`). [Sidecar engines](../../concepts/system-architecture/sidecar-backends.mdx) do not support the Planner yet.
 
 **In-flight requests during scale-down.** When the Planner scales down a worker, the worker is terminated without waiting for in-flight requests to complete. Requests that were mid-prefill on the terminated worker will fail. In disaggregated deployments, this can also affect decode workers that were waiting on KV cache transfers from the terminated prefill worker. **Workaround:** For an aggregated deployment, set `min_endpoint`. For a disaggregated deployment, set `min_endpoint` to apply the same floor to prefill and decode, or set `prefill_min_endpoint` and `decode_min_endpoint` when the components need different floors. For a single-component deployment, set the active role's field; when that field is unset, `min_endpoint` supplies the active role. With `optimization_target: sla`, a lower `load_scaling_down_sensitivity` value reduces model-based scale-down events; the endpoint floors are what keep capacity on an idle pool.
 
@@ -181,9 +189,15 @@ is set. The decision logs identify the missing capacity metadata.
 | [Planner Guide](planner-guide.md) | Deployment, configuration, integration |
 | [Planner Design](planner-design.md) | Architecture and algorithm internals |
 | [Planner Examples](planner-examples.md) | Planner-specific configuration examples |
+| [Verify and Monitor the Planner](verify-and-monitor-the-planner.mdx) | Check that the Planner sees your workers and scales them; metrics and decision reasons |
+| [Troubleshoot the Planner](troubleshoot-the-planner.mdx) | Symptoms and fixes when the Planner does not scale, or scales at the wrong load |
+| [Write a Planner Plugin](write-a-planner-plugin.mdx) | Add your own forecast, proposal or limit as a gRPC plugin |
 | [Simulate Planner Decisions with AISimulate](aisimulate-planner-replay.mdx) | Replay a trace through the Planner offline, including the experimental retune |
 | [DGDR Templates](../../../../recipes/kubernetes-templates/dgdr.mdx) | DGDR YAML examples, sample configurations, advanced patterns |
 | [Global Planner Guide](global-planner-guide.md) | Multi-DGD coordination, shared GPU budgets, single-endpoint multi-pool deployments |
+| [Tune the Planner](../../../../kubernetes/auto-deployment/dynamo-planner.mdx) (Deployment tab) | Pick the optimization target and scaling knobs for a Kubernetes deployment, and validate the choice |
+| [Planner Live Retune](../../../../kubernetes/auto-deployment/planner-live-retune.md) (Deployment tab) | Let the Planner tune the KV router and its own scaling parameters on a running deployment |
+| [Example: Planner Goodput-per-GPU Sweep](../ai-simulate-experimental/sweeper-experimental/planner-goodput-per-gpu-sweep.md) (Simulation) | A simulated search over Planner policies |
 
 ## Configuration Reference
 

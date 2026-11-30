@@ -31,7 +31,7 @@ refused by default. See [Media URL Policy](#media-url-policy).
 The vLLM and TensorRT-LLM launchers below start the worker with
 `--enable-multimodal`. The SGLang aggregated launcher (`agg_vision.sh`) does not
 pass it, while the SGLang disaggregated launchers do. See
-[SGLang Multimodal](../../developer-guide/knowledge-base/modular-components/backends/sglang/multimodal.md)
+[SGLang Multimodal](../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx)
 for the flags each worker role needs.
 
 Run the commands from the root of a Dynamo repository checkout. Each launcher
@@ -47,7 +47,7 @@ starts a frontend on port 8000 and one aggregated worker on GPU 0.
 
     The launcher defaults to `Qwen/Qwen3-VL-30B-A3B-Instruct-FP8` when `--model`
     is omitted. For XPU devices, use `launch/xpu/agg_multimodal_xpu.sh`. See
-    [vLLM Multimodal](../../developer-guide/knowledge-base/modular-components/backends/vllm/multimodal.md)
+    [vLLM Multimodal](../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx)
     for disaggregated layouts, LoRA adapters, and supported models.
   </Tab>
   <Tab title="SGLang" language="sglang">
@@ -57,7 +57,7 @@ starts a frontend on port 8000 and one aggregated worker on GPU 0.
     bash examples/backends/sglang/launch/agg_vision.sh --model-path Qwen/Qwen3-VL-2B-Instruct
     ```
 
-    See [SGLang Multimodal](../../developer-guide/knowledge-base/modular-components/backends/sglang/multimodal.md)
+    See [SGLang Multimodal](../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx)
     for disaggregated layouts and supported models.
   </Tab>
   <Tab title="TensorRT-LLM" language="trtllm">
@@ -70,7 +70,7 @@ starts a frontend on port 8000 and one aggregated worker on GPU 0.
     The launcher serves `Qwen/Qwen2-VL-7B-Instruct` with the engine
     configuration in `examples/backends/trtllm/engine_configs/qwen2-vl-7b-instruct/agg.yaml`.
     Set `"model": "Qwen/Qwen2-VL-7B-Instruct"` in the request below. See
-    [TensorRT-LLM Multimodal](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/multimodal.md)
+    [TensorRT-LLM Multimodal](../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx)
     for Llama 4, disaggregated layouts, and pre-computed embeddings.
   </Tab>
 </Tabs>

@@ -121,6 +121,11 @@ const RSM_CSS = `
 @media (max-width: 640px) {
     .dynref-rsm-cudas { margin-left: 0; }
 }
+
+.dynref-rsm-scroll {
+    max-width: 100%;
+    overflow-x: auto;
+}
 `;
 
 
@@ -352,7 +357,10 @@ function ReleaseMeta({ block }: { block: ReleaseBlock }) {
 }
 
 function MinorLineTable({ group }: { group: MinorGroup }) {
+  // The wrapper scrolls the seven-column table on narrow screens instead of
+  // letting it widen the whole page.
   return (
+    <div className="dynref-rsm-scroll">
     <table>
       <thead>
         <tr>
@@ -390,6 +398,7 @@ function MinorLineTable({ group }: { group: MinorGroup }) {
         })}
       </tbody>
     </table>
+    </div>
   );
 }
 

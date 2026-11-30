@@ -13,12 +13,33 @@ We recommend using the [latest stable release](https://github.com/ai-dynamo/dyna
 
 Dynamo SGLang integrates [SGLang](https://github.com/sgl-project/sglang) engines into Dynamo's distributed runtime, enabling disaggregated serving, KV-aware routing, and request cancellation while maintaining full compatibility with SGLang's native engine arguments. It supports LLM inference, embedding models, multimodal vision models, and diffusion-based generation (LLM, image, video).
 
-## Experimental Sidecar
+## Features in Dynamo
 
-The experimental sidecar path runs the Dynamo worker outside SGLang and
+Each feature page covers every engine; open its SGLang tab. For every flag Dynamo adds, see the [Reference Guide](reference-guide.md).
+
+| Feature | What it gives you | Page |
+| --- | --- | --- |
+| Disaggregation | Prefill and decode on separate workers | [Disaggregation](../disaggregation.mdx) |
+| Multimodal | Image and video inputs | [Multimodal](../multimodal.mdx) |
+| Speculative decoding | Draft models through the engine's own support | [Speculative Decoding](../../../../additional-resources/speculative-decoding/overview.mdx) |
+| KV cache offloading | Keep KV cache in host memory or storage | [Engine KV Cache Offloading](../kv-cache-offloading.mdx) |
+| Observability | Dynamo worker metrics next to the engine's own | [Engine Observability](../observability.mdx) |
+
+Guides that apply only to SGLang:
+
+| Feature | What it gives you | Page |
+| --- | --- | --- |
+| Chat processor | SGLang's tokenizer, chat templates, and parsers in the frontend, in place of the default preprocessor | [Chat Processor](chat-processor.md) |
+| Agents | Priority scheduling and session control for multi-turn agentic serving | [Agents on SGLang](agents-on-sglang.md) |
+
+Which features combine with which is in the [Feature Support Matrix](#feature-support-matrix) below.
+
+## Run as a Sidecar
+
+**Experimental.** The sidecar path runs the Dynamo worker outside SGLang and
 connects to SGLang's Rust server (`SGLANG_RUST_SERVER=1`) over native gRPC. It
 keeps SGLang's argument surface while separating Dynamo and engine dependencies. See
-[SGLang Sidecar](sidecar.md) for current readiness and launch examples.
+[In-Process and Sidecar Engines](../../../concepts/system-architecture/sidecar-backends.mdx) for current readiness and launch examples.
 
 ## Prerequisites
 
@@ -133,12 +154,12 @@ pip install -e .
 | [**Disaggregated Serving**](../../../concepts/system-architecture/disaggregated-serving.md) | ✅ | Prefill/decode separation with NIXL KV transfer |
 | [**KV-Aware Routing**](../../router/overview.md) | ✅ | |
 | [**SLA-Based Planner**](../../planner/planner-guide.md) | ✅ | |
-| [**Multimodal Support**](multimodal.md) | ✅ | Image via EPD, E/PD, E/P/D patterns |
+| [**Multimodal Support**](../multimodal.mdx) | ✅ | Image and video via EPD, EP/D, E/PD, and E/P/D patterns |
 | [**Diffusion Models**](../../../../../use-cases/diffusion/workflows/text-to-image.md) | ✅ | LLM diffusion, image, and video generation |
 | [**Request Cancellation**](../../../concepts/fault-tolerance/request-cancellation-architecture.md) | ✅ | Aggregated full; disaggregated decode-only |
 | [**LoRA**](../../../../../cli/operations/lora-adapters.md) | 🚧 | **Experimental.** Dynamic loading and aggregated serving are validated; unloading is implemented but not end-to-end tested; disaggregated serving is not end-to-end validated |
 | [**Graceful Shutdown**](../../../../../kubernetes/fault-tolerance/graceful-shutdown.md) | ✅ | Discovery unregister + grace period |
-| [**Observability**](observability.md) | ✅ | Metrics, tracing, and Grafana dashboards |
+| [**Observability**](../observability.mdx) | ✅ | Metrics, tracing, and Grafana dashboards |
 
 ## Feature Interactions
 
@@ -159,11 +180,11 @@ SGLang is optimized for high-throughput serving with fast primitives, providing 
 | **Speculative Decoding** | ✅ | ✅ | — | — | ✅ | — | 🚧 | ✅ | — |
 
 > **Notes:**
-> 1. **Multimodal + KV-Aware Routing**: Media-aware routing requires compatible SGLang cache identities. Builds without hash-forwarding support and [wide-token SGLang builds](multimodal.md#wide-token-sglang-builds) use text-prefix routing. Requests still run with this routing fallback. See [SGLang Multimodal KV Routing](multimodal.md#multimodal-kv-routing) for build requirements and supported models.
-> 2. **Multimodal Patterns**: Supports simple Aggregated **EPD**, **E/PD**, and **E/P/D** patterns. Traditional Disagg **EP/D** is not supported. ([Source](multimodal.md))
+> 1. **Multimodal + KV-Aware Routing**: Media-aware routing requires compatible SGLang cache identities. Builds without hash-forwarding support and [wide-token SGLang builds](../multimodal.mdx#wide-token-sglang-builds) use text-prefix routing. Requests still run with this routing fallback. See [SGLang Multimodal KV Routing](../multimodal.mdx#multimodal-kv-routing) for build requirements and supported models.
+> 2. **Multimodal Patterns**: Supports aggregated **EPD**, native disaggregated **EP/D** (prefill encodes, decode reprocesses the media metadata), and encode-worker **E/PD** and **E/P/D** patterns. ([Source](../multimodal.mdx))
 > 3. **Request Cancellation**: Cancellation during the remote prefill phase is not supported in disaggregated mode. ([Source](../../../concepts/fault-tolerance/request-cancellation-architecture.md))
 > 4. **LoRA**: Dynamic adapter loading, discovery, and aggregated inference have pre-merge end-to-end coverage. Unloading is implemented but not exercised by an end-to-end test. Prefill/decode registration has unit coverage, but disaggregated LoRA and feature pairings such as KV-aware routing have not been validated end to end. ([Source](../../../../../cli/operations/lora-adapters.md))
-> 5. **Speculative Decoding**: EAGLE3 support documented. ([Source](../../../../additional-resources/speculative-decoding/speculative-decoding-with-sglang.md))
+> 5. **Speculative Decoding**: EAGLE3 support documented. ([Source](../../../../additional-resources/speculative-decoding/overview.mdx))
 
 ## Quick Start
 
@@ -227,7 +248,7 @@ You can deploy SGLang with Dynamo on Kubernetes using a `DynamoGraphDeployment`.
 
 - **[Reference Guide](reference-guide.md)**: Worker types, architecture, and configuration
 - **[Examples](../../../../../recipes/cli-templates/sglang.mdx)**: Local deployment launch scripts
-- **[Disaggregation](disaggregation.md)**: P/D architecture and KV transfer details
+- **[Disaggregation](../disaggregation.mdx)**: P/D architecture and KV transfer details
 - **Diffusion**: [image](../../../../../use-cases/diffusion/workflows/text-to-image.md), [video](../../../../../use-cases/diffusion/workflows/text-to-video.md), and [language](../../../../../use-cases/diffusion/workflows/text-to-text-llm-diffusion.md) diffusion models
-- **[Observability](observability.md)**: Metrics, tracing, and Grafana dashboards
+- **[Observability](../observability.mdx)**: Metrics, tracing, and Grafana dashboards
 - **[Deploying SGLang with Dynamo on Kubernetes](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends/sglang/deploy)**: Kubernetes deployment guide

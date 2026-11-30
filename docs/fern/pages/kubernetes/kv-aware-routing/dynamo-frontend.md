@@ -34,7 +34,7 @@ spec:
           - kv
 ```
 
-That alone gives you cache-aware routing using load signals. To make routing decisions from real cache contents, complete the next step.
+That alone turns on the KV router, but until workers publish KV events it has no cache contents to use and routes by load only. To route by what each worker has cached, complete the next step.
 
 </Step>
 

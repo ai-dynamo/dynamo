@@ -1,10 +1,11 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Kubernetes User Guide
-sidebar-title: Introduction
+title: Getting Started on Kubernetes
 subtitle: Install, deploy, and operate Dynamo on Kubernetes
 ---
+
+This guide takes you from an empty Kubernetes cluster to a running Dynamo model, then adds features one at a time. Start with the quickstart below, or jump to the step you need.
 
 <Note>
 This page covers the **Kubernetes** path. To run Dynamo directly on a workstation or virtual machine without Kubernetes, see the [Local Guide](../../cli/getting-started/introduction.mdx).
@@ -109,11 +110,14 @@ This page covers the **Kubernetes** path. To run Dynamo directly on a workstatio
       <Card title="Model Deployment Overview" icon="regular circle-info" href="../model-deployment/introduction.mdx">
         Choose a deployment workflow and learn the core Kubernetes resources.
       </Card>
-      <Card title="Sidecar Backends (Experimental)" icon="regular server" href="../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.md">
+      <Card title="Sidecar Engines" icon="regular server" href="../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx">
         Run Dynamo beside a stock inference engine and find backend-specific deployment examples.
       </Card>
       <Card title="Deploy with DGD" icon="regular cloud-arrow-up" href="../model-deployment/deploy-with-dgd.md">
         Define and apply a DynamoGraphDeployment.
+      </Card>
+      <Card title="Deploy with a Sidecar Engine" icon="regular server" href="../model-deployment/deploy-with-a-sidecar-engine.mdx">
+        Run a stock vLLM, SGLang, or TensorRT-LLM server with a Dynamo sidecar.
       </Card>
       <Card title="Using the Dynamo Frontend" icon="regular route" href="../kv-aware-routing/dynamo-frontend.md">
         Route requests according to cached prompt prefixes.

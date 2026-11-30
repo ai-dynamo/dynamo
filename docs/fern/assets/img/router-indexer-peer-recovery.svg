@@ -1,0 +1,95 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 564" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">Standalone indexer peer recovery</title>
+<desc id="dyo-desc">A new indexer replica B starts with peers configured. It connects its ZMQ SUB sockets to the workers and buffers their events (step 1), waits one second so the peer&#x27;s tree has moved past that point, then requests GET /dump from healthy replica A (step 2). A returns a radix tree snapshot with block sizes (step 3). B applies the dump (step 4), then unblocks its listeners and applies the buffered events (step 5). B is then ready to serve queries.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:23.8px;font-weight:700;}
+.dyo .t-gtitle{font-size:23.8px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:21.4px;font-weight:700;}
+.dyo .t-gname{font-size:21.4px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:20.2px;}
+.dyo .t-sub{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:19.0px;}
+.dyo .t-italic{font-size:19.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:19.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:19.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:19.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<g transform="scale(0.840000)">
+<rect x="36" y="30" width="293.333" height="86" class="dyo-gbox"/>
+<text x="182.667" y="64.5" text-anchor="middle" class="t-gname">REPLICA B</text>
+<text x="182.667" y="96.5" text-anchor="middle" class="t-sub">New</text>
+<polyline points="182.667,116 182.667,662" class="dyo-lifeline"/>
+<rect x="353.333" y="30" width="293.333" height="86" class="dyo-gbox"/>
+<text x="500" y="64.5" text-anchor="middle" class="t-gname">REPLICA A</text>
+<text x="500" y="96.5" text-anchor="middle" class="t-sub">Healthy</text>
+<polyline points="500,116 500,662" class="dyo-lifeline"/>
+<rect x="670.667" y="30" width="293.333" height="86" class="dyo-nbox"/>
+<text x="817.333" y="64.5" text-anchor="middle" class="t-name">WORKERS</text>
+<text x="817.333" y="96.5" text-anchor="middle" class="t-sub">ZMQ PUB</text>
+<polyline points="817.333,116 817.333,662" class="dyo-lifeline"/>
+<polyline points="186.667,190 811.333,190" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="286.19" cy="173" r="17.8571" class="dyo-step"/>
+<text x="286.19" y="180.143" text-anchor="middle" class="t-step">1</text>
+<text x="508" y="180" text-anchor="middle" class="t-label-strong">Connect ZMQ SUB sockets, buffer events</text>
+<rect x="42.6667" y="218" width="914.667" height="56" rx="4" class="dyo-notebox"/>
+<text x="500" y="252" text-anchor="middle" class="t-small">Wait 1 s so the peer&#x27;s tree moves past the connection point</text>
+<polyline points="186.667,328 494,328" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="273.905" cy="311" r="17.8571" class="dyo-step"/>
+<text x="273.905" y="318.143" text-anchor="middle" class="t-step">2</text>
+<text x="349.333" y="318" text-anchor="middle" class="t-label-strong">GET /dump</text>
+<polyline points="496,390 188.667,390" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="152.762" cy="373" r="17.8571" class="dyo-step"/>
+<text x="152.762" y="380.143" text-anchor="middle" class="t-step">3</text>
+<text x="349.333" y="380" text-anchor="middle" class="t-label-strong">Radix tree snapshot + block sizes</text>
+<polyline points="186.667,426 234.667,426 234.667,462 190.667,462" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="262.667" cy="444" r="17.8571" class="dyo-step"/>
+<text x="262.667" y="451.143" text-anchor="middle" class="t-step">4</text>
+<text x="284.667" y="451" text-anchor="start" class="t-label-strong">Apply the dump</text>
+<polyline points="186.667,510 234.667,510 234.667,546 190.667,546" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<circle cx="262.667" cy="528" r="17.8571" class="dyo-step"/>
+<text x="262.667" y="535.143" text-anchor="middle" class="t-step">5</text>
+<text x="284.667" y="535" text-anchor="start" class="t-label-strong">Unblock listeners, apply buffered events</text>
+<rect x="42.6667" y="586" width="280" height="56" rx="4" class="dyo-notebox"/>
+<text x="182.667" y="620" text-anchor="middle" class="t-small">Ready to serve queries</text>
+</g>
+</svg>

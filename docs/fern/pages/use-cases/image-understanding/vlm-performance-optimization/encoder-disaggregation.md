@@ -94,7 +94,7 @@ Where the encoder runs is a separate choice from whether it is disaggregated:
   </Tab>
 </Tabs>
 
-See the backend-specific documentation ([vLLM](../../../developer-guide/knowledge-base/modular-components/backends/vllm/multimodal.md), [TRT-LLM](../../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/multimodal.md), [SGLang](../../../developer-guide/knowledge-base/modular-components/backends/sglang/multimodal.md)) for full configuration details and component flags.
+See the backend-specific documentation ([vLLM](../../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx), [TRT-LLM](../../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx), [SGLang](../../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx)) for full configuration details and component flags.
 
 ## Support Matrix
 

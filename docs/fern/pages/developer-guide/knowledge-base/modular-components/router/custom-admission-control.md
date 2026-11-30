@@ -16,20 +16,7 @@ The built-in [ThunderAgent plugin](../../../../use-cases/agents/thunderagent-pro
 
 Dynamo calls `classify` before queueing a request. It runs synchronously: return `Ok(request)` to queue it, with its policy class, queue deadline, scheduling cost, preferred worker set, or backend priority, or return an error to reject it. A classifier that must wait for something returns a dispatch gate, which Dynamo asks about each queue head before it dispatches.
 
-```mermaid
-flowchart TD
-    Request["Incoming request"] --> Classify
-    subgraph Plugin["RequestClassifier"]
-        Classify["classify(request)"]
-        Classify -->|Queue| Settings["Set policy class, deadline,<br/>cost, worker preference"]
-        Classify -->|Reject| Error["Return an error"]
-    end
-    Settings -->|"Ok(request)"| Queue["Dynamo scheduling queue"]
-    Queue -->|"Each head, each dispatch"| Gate["DispatchGate (optional)"]
-    Gate -->|Go| Select["Worker selection and dispatch"]
-    Gate -->|Hold| Queue
-    Error --> Client["Error response to client"]
-```
+![An incoming request goes to your RequestClassifier plugin. Its classify function either rejects the request, which returns an error to the client, or queues it with any policy class, queue deadline, scheduling cost, preferred workers, or backend priority it sets. Dynamo puts the request in its scheduling queue. Before dispatching each queue head, Dynamo asks the optional dispatch gate. Go sends the request to worker selection and dispatch. Hold keeps it queued until the gate calls notify, the worker set changes, or the hold deadline passes.](../../../../../assets/img/router-admission-control-flow.svg)
 
 A classifier can work with either built-in or [custom worker selection](custom-worker-selection.mdx). Dynamo enforces worker eligibility, hard pins, and reservations.
 
@@ -306,8 +293,7 @@ Use a class name from the [router policy configuration](configuration-and-tuning
 
 ### Hold Queued Requests With a Dispatch Gate
 
-> [!NOTE]
-> The dispatch gate is experimental. `DispatchGate`, `DispatchDecision`, `DispatchHead`, and `DispatchRecheck` are in `plugins::experimental::dispatch_gate` and may change or be removed in any release while ThunderAgent is their only in-tree user. Classifying requests without a gate uses only `plugins::request_classifier`.
+The dispatch gate is experimental. `DispatchGate`, `DispatchDecision`, `DispatchHead`, and `DispatchRecheck` are in `plugins::experimental::dispatch_gate` and may change or be removed in any release while ThunderAgent is their only in-tree user. Classifying requests without a gate uses only `plugins::request_classifier`.
 
 Implement `DispatchGate` and return it from `dispatch_gate`. In `classify`, give every request the gate may hold a lane key, so a hold blocks only that lane. Dynamo queues every request at once and asks the gate about each queue head before it dispatches:
 

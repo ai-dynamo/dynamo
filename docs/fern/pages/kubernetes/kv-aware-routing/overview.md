@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: KV-Aware Routing on Kubernetes
-sidebar-title: Overview
 subtitle: Choose where Dynamo makes cache-aware worker-selection decisions in a Kubernetes deployment.
 ---
 
-Dynamo supports two KV-aware request-routing topologies on Kubernetes. They use the same routing
+Dynamo supports two KV-aware request-routing topologies on Kubernetes: the Dynamo Frontend selects the
+worker, or a Kubernetes Gateway selects it through the Gateway API Inference Extension (GAIE) and a
+Dynamo Endpoint Picker Plugin (EPP). The Gateway topology works with Dynamo workers or with vanilla vLLM
+pods, so the table below has three rows. Both topologies use the same routing
 concepts but place worker selection in different components. Choose based on how your platform accepts
 and governs traffic, not because one topology uses a different KV-routing algorithm.
 

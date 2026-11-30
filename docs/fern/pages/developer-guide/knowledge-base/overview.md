@@ -1,206 +1,94 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Overall Architecture
-subtitle: Architecture and components of the Dynamo inference runtime
+title: How Dynamo Works
+subtitle: Serve inference at scale at the Pareto frontier. Run the whole system, or use the parts you need.
+sidebar-title: Overview
+layout: overview
 ---
 
-Dynamo is a distributed inference runtime for generative AI systems that must operate at high throughput, low latency, and high reliability under changing traffic conditions. It is backend-agnostic (SGLang, TRT-LLM, vLLM, and others) and is built around three cooperating concerns:
-
-- A fast **request path** for token generation
-- A responsive **control path** for scaling and placement
-- A resilient **state path** for KV reuse and failure recovery
-
-This document presents Dynamo as an architecture, not a feature list: what each plane owns, how requests move, how the system adapts, and how it remains correct under failure.
-
-## Design Goals
-
-Dynamo is designed to satisfy the following goals simultaneously:
-
-1. **Latency stability**: keep TTFT and ITL predictable under bursty and mixed-length traffic.
-2. **GPU efficiency**: disaggregate prefill and decode so each can scale independently.
-3. **Compute reuse**: minimize KV recomputation through KV-aware routing and cache lifecycle management.
-4. **Operational resilience**: treat worker crashes, restarts, and overload as normal operating events.
-5. **Deployment portability**: support Kubernetes-native control paths and non-Kubernetes runtime modes.
-
-## Why This Architecture Exists
-
-Modern LLM serving hits recurring bottlenecks:
-
-- **Prefill/decode imbalance** leaves GPUs underutilized when traffic mix shifts ([DistServe](https://arxiv.org/abs/2401.09670)).
-- **KV recomputation** increases TTFT and wastes compute when routing ignores cache overlap ([DeepSeek](https://arxiv.org/abs/2501.12948)).
-- **Memory pressure** from long contexts and concurrency exceeds HBM capacity without KV cache offloading ([Mooncake](https://kvcache-ai.github.io/Mooncake/design/mooncake-store.html), [FlexKV](https://github.com/taco-project/FlexKV), and [LMCache](https://lmcache.ai/)).
-- **Dynamic demand** breaks static provisioning assumptions ([AzureTrace](https://github.com/Azure/AzurePublicDataset)).
-- **Real-world failures** (pod restart, partition, hot-spot overload) require first-class recovery behavior.
-
-Dynamo addresses these constraints by separating serving, control, and state propagation into explicit planes and control loops.
-
-## Architecture Overview
-
-![Dynamo architecture showing the request, control, storage, and event planes](../../../assets/img/dynamo-architecture.svg "Dynamo Architecture")
-
-## System Model
-
-### Backend Execution Modes
-
-Dynamo supports two ways to connect an inference engine to the request plane:
-
-- An **integrated backend** runs the Dynamo worker and inference engine in the
-  same process.
-- An **experimental sidecar backend** runs a stock inference engine server
-  beside a CPU-only Dynamo sidecar. The request plane calls the engine's native
-  gRPC API directly, while discovery and events flow through the sidecar.
-
-The sidecar mode preserves the engine's native serve interface and separates
-engine dependencies from Dynamo, but it does not yet match the integrated
-backends' feature coverage. See [Sidecar Backends](concepts/system-architecture/sidecar-backends.md) for the
-architecture and current readiness.
-
-### Request Plane (critical data path)
-
-The request plane is responsible for request/response execution:
-
-- **Frontend** accepts and normalizes requests.
-- **Router** selects workers based on load and KV overlap.
-- **Prefill workers** compute prompt KV state.
-- **Decode workers** generate output tokens.
-
-This path is optimized for low overhead and continuous token streaming.
-
-### Control Plane (adaptation and orchestration path)
-
-The control plane is responsible for desired-state management:
-
-- **Planner** computes scaling targets from live metrics.
-- **Dynamo Operator** reconciles Kubernetes resources from Dynamo CRDs.
-- **Discovery + Endpoints/CRD** establish liveness and discoverability.
-- **Grove/KAI Scheduler path** provides topology-aware placement and grouped scaling in multinode Kubernetes deployments.
-- **Model Express** is an optional model-management endpoint when configured.
-
-This path is optimized for correctness and convergence to target capacity.
-
-### Storage & Events Plane (state propagation path)
-
-The storage/events plane is responsible for cache state visibility and movement:
-
-- **KV Events** publish cache lifecycle transitions.
-- **Backend offloading connectors** move reusable KV blocks across GPU, host, and storage tiers.
-- **NIXL** performs high-speed KV/data transfer across workers and memory domains.
-
-This path is optimized for cache reuse and cross-worker handoff efficiency.
-
-## End-to-End Request Narrative (Disaggregated Mode)
-
-1. Client sends request to **Frontend**.
-2. Frontend validates/preprocesses and forwards to **Router**.
-3. Router chooses a **Prefill worker**.
-4. Prefill computes KV and returns transfer metadata.
-5. Router chooses a **Decode worker**.
-6. Decode receives KV state (typically via **NIXL** transfer path).
-7. Decode streams tokens back through Frontend.
-8. **KV Events** update cache visibility for future routing decisions.
-9. The selected backend can offload or recall KV blocks based on pressure and reuse potential.
-
-For request flow, runtime, discovery, and transport details, see [Architecture](concepts/system-architecture/architecture.md).
-
-## Control Loops
-
-### Serving Loop
-
-Maintains low-latency request execution across frontend, router, prefill, and decode workers.
-
-### Planning Loop
-
-Maintains capacity alignment with demand:
-
-- Planner consumes runtime metrics.
-- Planner computes prefill/decode targets.
-- Connector layer applies targets to runtime resources.
-
-Planner supports throughput-based and load-based strategies. See [Planner Design](modular-components/planner/planner-design.md).
-
-### Resilience Loop
-
-Maintains system continuity under failure:
-
-- Health checks detect unhealthy workers.
-- Discovery liveness removes stale endpoints.
-- Graceful shutdown drains in-flight work.
-- Request migration/cancellation controls in-flight behavior.
-- Load shedding prevents cascading collapse under overload.
-
-See [Fault Tolerance](../../kubernetes/fault-tolerance/introduction.md).
-
-## Kubernetes-Native Realization (CRD + Grove)
-
-In Kubernetes deployments, the same architecture maps to declarative resources:
-
-- Dynamo Operator reconciles `DynamoGraphDeployment`.
-- Discoverability is derived from `DynamoWorkerMetadata` + EndpointSlices.
-- Grove-backed multinode deployments model worker groups as `PodCliqueSet` and `PodClique`.
-- Independent prefill/decode elasticity is represented via `PodCliqueScalingGroup` with separate `replicas` and `min` targets.
-
-The diagram labels such as `PodClique A/B`, `ScalingGroup "Prefill"`, `ScalingGroup "Decode"`, and `(replicas, min)` represent this grouped scaling model.
-
-## Request Routing Topologies
-
-The request plane can be exposed in two ways:
-
-- **Dynamo-native Frontend routing** -- the Dynamo Frontend is the request entry point and the integrated Dynamo Router selects workers using KV-aware scoring.
-- **Gateway API routing with GAIE** -- a Kubernetes [Gateway API Inference Extension](https://github.com/kubernetes-sigs/gateway-api-inference-extension) gateway calls the Dynamo Endpoint Picker Plugin (EPP), then forwards to the selected worker's Frontend sidecar in `--router-mode direct`.
-
-Both topologies share the same control plane, event plane, and backend integrations; only the request entry point and routing boundary differ. See [Using GAIE with Dynamo](../../kubernetes/kv-aware-routing/gateway-api.mdx) for the component and request-flow details.
-
-## Fault Tolerance Architecture
-
-Fault tolerance is embedded across layers:
-
-| Layer | Mechanism | Practical effect |
-|------|-----------|------------------|
-| Request | Migration, cancellation | In-flight work can continue or terminate intentionally |
-| Worker | Health checks, graceful shutdown, endpoint draining | Failed/terminating workers stop taking new traffic safely |
-| System | Request rejection/load shedding | Prevents overload from propagating across workers |
-| Infrastructure | Discovery lease expiry, event-path recovery | Stale membership is removed and traffic reroutes |
-
-This model assumes failures are routine, not exceptional.
-
-## Performance Rationale
-
-### KV-Aware Routing
-
-Routing with cache overlap + load signals reduces prefill recomputation and improves latency.
-For an external production case study, see [How Baseten achieved 2x faster inference with NVIDIA Dynamo](https://www.baseten.co/blog/how-baseten-achieved-2x-faster-inference-with-nvidia-dynamo/#how-baseten-uses-nvidia-dynamo).
-
-![Two bar charts comparing Random routing and Dynamo with KV aware routing for Time To First Token (3x faster with Dynamo) and Avg request latency (2x faster with Dynamo).](../../../assets/img/kv-routing.png)
-
-*Tested with 100K requests to R1 using R1 Distilled Llama 70B FP8 on 2 H100 nodes. Avg 4K ISL / 800 OSL.*
-
-### NIXL Data Transfer
-
-NIXL reduces KV handoff cost in distributed serving by optimizing cross-worker transfer behavior across heterogeneous memory.
-
-## Implementation Model
-
-- **Rust** for performance-sensitive runtime components.
-- **Python** for backend integration and extensibility.
-- Modular subsystem boundaries so routing, planning, memory, and transport can evolve independently.
-
-## Related Documentation
-
-- [Architecture](concepts/system-architecture/architecture.md)
-- [Router Design](modular-components/router/router-design.md)
-- [Planner Design](modular-components/planner/planner-design.md)
-- [Simulation](concepts/simulation/dynosim-architecture.md)
-- [Fault Tolerance](../../kubernetes/fault-tolerance/introduction.md)
-- [Multinode Orchestration](../../kubernetes/installation/multinode-orchestration.md)
-
-## Acknowledgements
-
-Dynamo is informed by prior open-source work from:
-
-- vLLM
-- SGLang
-- DistServe
-- Mooncake
-- AIBrix
-- BentoML
+import { DynamoOverview } from "@/components/DynamoOverview";
+
+Dynamo is an open-source project for serving inference at scale at the Pareto frontier: the most throughput for a given latency target. It covers every layer between your accelerators and your users.
+
+You can use Dynamo in two ways:
+
+- **Run the whole system.** The parts work together, on one machine or a Kubernetes cluster. We recommend this path.
+- **Take the parts you need.** Several parts, such as the router, NIXL, Model Express, and the simulators, also work without the rest of Dynamo. Each section's overview says whether and how.
+
+| | Run the whole system | Take one part |
+| --- | --- | --- |
+| What you get | Routing, KV cache reuse, disaggregation, autoscaling, and fault handling that work together | One capability in front of or beside what you already run |
+| What you adopt | Dynamo workers, the frontend, and discovery; on Kubernetes, the Dynamo Operator | Only that part and what its overview lists |
+| Choose it when | You are deploying a model to serve at scale | You already run inference servers and need one specific capability |
+
+## The System
+
+<DynamoOverview />
+
+Select a box in the diagram to open that part's section.
+
+A request enters through the **Frontend**. The **Router** sends it to the worker with the best mix of low load and reusable KV cache. **Inference engines** (vLLM, SGLang, TensorRT-LLM, or your own) run the model, in process or as a sidecar. **KV Cache Management** reuses KV cache across accelerator memory, host memory, and storage, **NIXL** moves it between accelerators and nodes, and **Model Loading and Fast Startup** gets new workers serving quickly. The **Planner** adds and removes workers to meet your Time To First Token (TTFT) and Inter-Token Latency (ITL) targets, and **Orchestration** runs them on Kubernetes with the Dynamo Operator and Grove, the scheduler that places a multi-pod deployment as one unit. Before you deploy, **Simulation** finds a configuration that fits your workload and hardware.
+
+You do not have to make every choice yourself: on Kubernetes, a [DynamoGraphDeploymentRequest (DGDR)](../../kubernetes/auto-deployment/auto-deploy-with-dgdr.md) takes your model, workload, and latency targets and generates the deployment, including the engine.
+
+## The Parts
+
+Each card opens a section of this tab, in sidebar order.
+
+<CardGroup cols={2}>
+  <Card title="Concepts" icon="lightbulb" href="concepts/overview.md">
+    The ideas the parts share: the life of a request, control loops, and the runtime planes.
+  </Card>
+  <Card title="Frontend" icon="door-open" href="modular-components/frontend/overview.md">
+    The OpenAI-compatible HTTP entry point: preprocessing, tokenization, and tool-call and reasoning parsing.
+  </Card>
+  <Card title="Router" icon="route" href="modular-components/router/overview.md">
+    How a worker is chosen for each request, and how to configure, extend, and run the router.
+  </Card>
+  <Card title="Engines" icon="server" href="modular-components/backends/overview.md">
+    Run vLLM, SGLang, TensorRT-LLM, or your own engine, in process or as a sidecar, with disaggregation, multimodal, and speculative decoding.
+  </Card>
+  <Card title="KV Cache Management" icon="memory" href="kv-offload/overview.md">
+    Reuse KV cache across accelerator memory, host memory, and storage, and fetch it from other workers.
+  </Card>
+  <Card title="NIXL" icon="right-left" href="modular-components/nixl/overview.mdx">
+    The transfer library that moves KV blocks and other data between workers.
+  </Card>
+  <Card title="Model Loading and Fast Startup" icon="download" href="modular-components/model-express/fast-startup-overview.mdx">
+    Download the model once, load weights faster, and restore initialized workers with Model Express, GPU Memory Service, and Dynamo Snapshot.
+  </Card>
+  <Card title="Planner and Profiler" icon="chart-line" href="modular-components/planner-and-profiler.md">
+    Profile engine performance, then scale prefill and decode workers to meet TTFT and ITL targets.
+  </Card>
+  <Card title="Orchestration" icon="sitemap" href="modular-components/orchestration/overview.mdx">
+    How the Dynamo Operator and Grove place and scale workers on Kubernetes.
+  </Card>
+  <Card title="Simulation" icon="flask" href="concepts/simulation/overview.md">
+    Simulate a deployment and sweep configurations without GPUs.
+  </Card>
+  <Card title="Fault Tolerance" icon="shield-halved" href="concepts/fault-tolerance/overview.md">
+    How Dynamo keeps serving through worker failures, shutdowns, disconnects, and overload.
+  </Card>
+  <Card title="Observability" icon="chart-line" href="concepts/observability/overview.mdx">
+    What each process reports and how to use metrics, logs, and traces.
+  </Card>
+  <Card title="Advanced" icon="code" href="concepts/system-architecture/advanced-overview.md">
+    How the components connect, and where to extend each part, including bringing your own engine.
+  </Card>
+</CardGroup>
+
+To run observability and fault handling on a deployment, see [Observability](../../kubernetes/operations/observability.mdx) and [Fault Tolerance](../../kubernetes/fault-tolerance/introduction.md) in Operations. To simulate with DynoSim directly, see [DynoSim](../../cli/operations/simulation-with-dynosim/overview.md).
+
+## Deploy It
+
+To run the whole system, start in the Deployment tab. It takes you from an empty cluster, or one machine, to a running model, and then adds features such as KV-aware routing, disaggregated serving, and KV cache offloading one at a time.
+
+<CardGroup cols={2}>
+  <Card title="Deploy on Kubernetes" icon="rocket" href="../../kubernetes/getting-started/quickstart.mdx">
+    Install the platform and serve a model on a Kubernetes cluster.
+  </Card>
+  <Card title="Run locally" icon="laptop" href="../../cli/getting-started/quickstart.mdx">
+    Run Dynamo on one machine, with or without containers.
+  </Card>
+</CardGroup>

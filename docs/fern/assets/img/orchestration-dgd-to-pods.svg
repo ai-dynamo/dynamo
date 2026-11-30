@@ -1,0 +1,113 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 700" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">How a DynamoGraphDeployment becomes pods</title>
+<desc id="dyo-desc">Your DynamoGraphDeployment lists a frontend with 1 replica, a decode worker with 2 replicas, and a prefill worker with 1 replica that spans 2 nodes. The Dynamo Operator reads it and creates one Grove PodCliqueSet. Inside it, the frontend and decode components each become a PodClique, with 1 and 2 pods. The multinode prefill component becomes a PodCliqueScalingGroup with a leader PodClique, prefill-ldr, and a worker PodClique, prefill-wkr, of 1 pod each. Grove reads the PodCliqueSet, creates the pods and groups them into PodGangs. KAI Scheduler receives each PodGang and binds its pods to GPU nodes only when the whole gang fits.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:22.9px;font-weight:700;}
+.dyo .t-gtitle{font-size:22.9px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:20.6px;font-weight:700;}
+.dyo .t-gname{font-size:20.6px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:19.4px;}
+.dyo .t-sub{font-size:18.3px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:18.3px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:18.3px;}
+.dyo .t-italic{font-size:18.3px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:18.3px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:18.3px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:18.3px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:18.3px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<g transform="scale(0.875000)">
+<rect x="20" y="30" width="360" height="170" class="dyo-nbox"/>
+<text x="200" y="82.5" text-anchor="middle" class="t-title">YOUR DGD</text>
+<text x="200" y="113.5" text-anchor="middle" class="t-sub">frontend · replicas 1</text>
+<text x="200" y="138.5" text-anchor="middle" class="t-sub">decode · replicas 2</text>
+<text x="200" y="163.5" text-anchor="middle" class="t-sub">prefill · nodeCount 2</text>
+<rect x="580" y="55" width="360" height="120" class="dyo-gbox"/>
+<text x="760" y="107.5" text-anchor="middle" class="t-gtitle">DYNAMO OPERATOR</text>
+<text x="760" y="138.5" text-anchor="middle" class="t-sub">Renders one PodCliqueSet</text>
+<polyline points="380,115 576,115" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="478" y="105" text-anchor="middle" class="t-label-strong">Desired state</text>
+<rect x="20" y="270" width="920" height="300" rx="6" class="dyo-group"/>
+<text x="36" y="298" text-anchor="start" class="t-section">PODCLIQUESET</text>
+<rect x="45" y="345" width="240" height="110" class="dyo-pool"/>
+<text x="165" y="391.7" text-anchor="middle" class="t-name">frontend</text>
+<text x="165" y="422.7" text-anchor="middle" class="t-sub">PodClique · 1 pod</text>
+<rect x="310" y="345" width="240" height="110" class="dyo-pool"/>
+<text x="430" y="391.7" text-anchor="middle" class="t-name">decode</text>
+<text x="430" y="422.7" text-anchor="middle" class="t-sub">PodClique · 2 pods</text>
+<rect x="575" y="315" width="345" height="235" class="dyo-pool"/>
+<text x="747.5" y="351.571" text-anchor="middle" class="t-name">prefill</text>
+<text x="747.5" y="382.571" text-anchor="middle" class="t-sub">PodCliqueScalingGroup</text>
+<rect x="595" y="410" width="150" height="110" class="dyo-pool"/>
+<text x="670" y="456.7" text-anchor="middle" class="t-name">prefill-ldr</text>
+<text x="670" y="487.7" text-anchor="middle" class="t-sub">1 pod</text>
+<rect x="755" y="410" width="150" height="110" class="dyo-pool"/>
+<text x="830" y="456.7" text-anchor="middle" class="t-name">prefill-wkr</text>
+<text x="830" y="487.7" text-anchor="middle" class="t-sub">1 pod</text>
+<polyline points="760,175 760,266" class="dyo-green" marker-end="url(#ah-green)"/>
+<text x="772" y="230" text-anchor="start" class="t-label">Creates</text>
+<rect x="20" y="640" width="250" height="120" class="dyo-gbox"/>
+<text x="145" y="680" text-anchor="middle" class="t-gtitle">GROVE</text>
+<text x="145" y="711" text-anchor="middle" class="t-sub">Creates pods</text>
+<text x="145" y="736" text-anchor="middle" class="t-sub">and PodGangs</text>
+<polyline points="145,570 145,636" class="dyo-solid" marker-end="url(#ah-solid)"/>
+<text x="157" y="610" text-anchor="start" class="t-label-strong">Spec</text>
+<rect x="390" y="640" width="260" height="120" class="dyo-nbox"/>
+<text x="520" y="680" text-anchor="middle" class="t-title">KAI SCHEDULER</text>
+<text x="520" y="711" text-anchor="middle" class="t-sub">Binds a gang only</text>
+<text x="520" y="736" text-anchor="middle" class="t-sub">when all of it fits</text>
+<polyline points="270,700 386,700" class="dyo-dash" marker-end="url(#ah-dash)"/>
+<text x="328" y="688" text-anchor="middle" class="t-label">PodGang</text>
+<rect x="740" y="640" width="200" height="120" class="dyo-nbox"/>
+<text x="840" y="678.857" text-anchor="middle" class="t-title">GPU NODES</text>
+<rect x="769" y="714" width="22" height="22" class="dyo-chip"/>
+<rect x="775" y="720" width="10" height="10" class="dyo-chip-core"/>
+<rect x="809" y="714" width="22" height="22" class="dyo-chip"/>
+<rect x="815" y="720" width="10" height="10" class="dyo-chip-core"/>
+<rect x="849" y="714" width="22" height="22" class="dyo-chip"/>
+<rect x="855" y="720" width="10" height="10" class="dyo-chip-core"/>
+<rect x="889" y="714" width="22" height="22" class="dyo-chip"/>
+<rect x="895" y="720" width="10" height="10" class="dyo-chip-core"/>
+<polyline points="650,700 736,700" class="dyo-green" marker-end="url(#ah-green)"/>
+<text x="693" y="688" text-anchor="middle" class="t-label">Binds</text>
+<text x="20" y="790" text-anchor="start" class="t-small">Green: Dynamo. Neutral: your manifest and the cluster.</text>
+</g>
+</svg>
