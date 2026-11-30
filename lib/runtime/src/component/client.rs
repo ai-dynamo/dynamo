@@ -2567,7 +2567,6 @@ mod tests {
             &unheld.dispatchable_id_set().unwrap()
         ));
 
-        // The sets are shared again after the release, and stay put across a no-op rebuild.
         let released = held
             .reconcile_discovered(vec![1, 2], vec![])
             .sharing_unchanged_sets(&held);

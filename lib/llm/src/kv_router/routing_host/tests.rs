@@ -2999,7 +2999,6 @@ async fn kv_reaches_a_held_worker_only_through_a_caller_pin() {
         ("decode_worker_id", RequestPhase::Decode),
         ("prefill_worker_id", RequestPhase::Prefill),
     ] {
-        // Automatic selection never lands on the held worker.
         for _ in 0..16 {
             let (selection, _) = router
                 .select_with_affinity(&Context::new(request()), phase, true, &budget)
@@ -3008,7 +3007,6 @@ async fn kv_reaches_a_held_worker_only_through_a_caller_pin() {
             assert_eq!(selection.worker.worker_id, READY, "{phase:?}");
         }
 
-        // The caller's pin for this phase reaches it.
         let mut pinned = request();
         pinned.routing = Some(serde_json::from_value(serde_json::json!({field: HELD})).unwrap());
         let (selection, _) = router
@@ -3064,7 +3062,6 @@ async fn kv_reaches_a_held_worker_only_through_a_caller_pin() {
         }
     }
 
-    // Once released, the worker is an ordinary candidate.
     router
         .inner
         .client
