@@ -51,6 +51,17 @@ impl PrefillRouter {
             return Ok(None);
         }
 
+        let (routing_token_ids, block_mm_infos) = request.block_mm_routing_info();
+        if self.conditional_disagg_media_requires_prefill
+            && block_mm_infos.is_none()
+            && request
+                .multi_modal_data
+                .as_ref()
+                .is_some_and(|media| media.values().any(|items| !items.is_empty()))
+        {
+            return Ok(None);
+        }
+
         let Some(decode_host) = self.decode_routing_host.get() else {
             tracing::debug!(
                 request_id,
@@ -59,7 +70,6 @@ impl PrefillRouter {
             return Ok(None);
         };
 
-        let (routing_token_ids, _) = request.block_mm_routing_info();
         if routing_token_ids.is_empty() {
             return Ok(None);
         }

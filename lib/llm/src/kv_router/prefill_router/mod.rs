@@ -280,6 +280,7 @@ pub struct PrefillRouter {
 
     session_affinity_mode: SessionAffinityMode,
     conditional_disagg_policy: Box<dyn ConditionalDisaggPolicy>,
+    conditional_disagg_media_requires_prefill: bool,
     /// Resolved once at construction: dedicated threshold if set, otherwise
     /// `router_queue_threshold`. `None` means the prefill-load condition is disabled.
     conditional_disagg_prefill_busy_threshold: Option<f64>,
@@ -932,7 +933,7 @@ mod tests {
 
     use crate::protocols::common::{
         FinishReason,
-        preprocessor::{PreprocessedRequest, RoutingHints},
+        preprocessor::{MmRoutingInfo, MultimodalData, PreprocessedRequest, RoutingHints},
         timing::{RequestTracker, RoutingData},
     };
 
@@ -1504,8 +1505,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn generate_forwards_bypass_marker_only_to_opted_in_clients() {
+    async fn conditional_test_host() -> (
+        dynamo_runtime::Runtime,
+        Arc<RoutingHost>,
+        Arc<RecordingDecodeDispatch>,
+    ) {
         use crate::kv_router::LlmDispatch;
         use crate::{kv_router::KvRouter, local_model::runtime_config::ModelRuntimeConfig};
         use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
@@ -1558,6 +1562,55 @@ mod tests {
                 .await
                 .unwrap(),
         );
+        (runtime, host, dispatch)
+    }
+
+    #[tokio::test]
+    async fn media_requires_prefill_controls_conditional_bypass() {
+        let (runtime, host, _dispatch) = conditional_test_host().await;
+        for (enabled, has_media, metadata, expect_bypass) in [
+            (false, true, false, true),
+            (true, true, false, false),
+            (true, false, false, true),
+            (true, true, true, true),
+        ] {
+            let media_router = active_conditional_router_with(KvRouterConfig {
+                conditional_disagg_enabled: true,
+                conditional_disagg_media_requires_prefill: enabled,
+                conditional_disagg_eff_isl_ratio_threshold: 2.0,
+                ..Default::default()
+            });
+            assert!(media_router.decode_routing_host.set(host.clone()).is_ok());
+            let mut request = query_only_request();
+            request.annotations.clear();
+            if metadata {
+                request.mm_routing_info = Some(MmRoutingInfo {
+                    routing_token_ids: request.token_ids.to_vec(),
+                    block_mm_infos: vec![None],
+                    ..Default::default()
+                });
+            }
+            if has_media {
+                request.multi_modal_data = Some(HashMap::from([(
+                    "image_url".to_string(),
+                    vec![MultimodalData::RawUrl(
+                        "https://example.org/image.png".into(),
+                    )],
+                )]));
+            }
+            let decision = media_router
+                .plan_conditional_disagg_decode(&SingleIn::new(request), "media-routing")
+                .await
+                .unwrap();
+            assert_eq!(decision.is_some(), expect_bypass);
+        }
+        drop(host);
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn generate_forwards_bypass_marker_only_to_opted_in_clients() {
+        let (runtime, host, dispatch) = conditional_test_host().await;
         // No KV events in this test, so nothing is cached and the net-new ratio is
         // 1.0; a ratio threshold above 1.0 makes the ISL policy bypass every request.
         let router = active_conditional_router_with(KvRouterConfig {
