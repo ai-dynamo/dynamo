@@ -711,7 +711,6 @@ impl ModelWatcher {
             } else {
                 None
             };
-
             let chat_runtime_configs = if tokenizer.is_some() && needs_local_chat_pipeline {
                 Some(chat_runtime_configs_or_unknown(
                     self.manager
@@ -729,6 +728,14 @@ impl ModelWatcher {
                 card.model_type.supports_chat() && self.chat_engine_factory.is_some();
             let needs_generate_pipeline = needs_systemone_preprocessor
                 || supports_enabled_engine_generate(card, &self.generate_engine_capabilities);
+            if needs_generate_pipeline {
+                worker_set.generate_output_parsing = tokenizer.as_ref().map(|tokenizer| {
+                    Arc::new(super::model::GenerateOutputParsing::new(
+                        tokenizer.clone(),
+                        card,
+                    ))
+                });
+            }
             let needs_preprocessed_routing =
                 needs_factory_chat_pipeline || tokenizer.is_some() || needs_generate_pipeline;
 

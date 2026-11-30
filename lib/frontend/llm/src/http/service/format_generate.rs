@@ -47,6 +47,10 @@ use dynamo_http_server::request::get_body_limit;
 use dynamo_metrics::request::{
     CancellationLabels, ErrorType, HttpQueueGuard, ResponseMetricCollector,
 };
+use dynamo_telemetry::request_trace::{
+    GenerateOutputParsers, RequestEndTraceState, build_request_end_trace_state,
+    wrap_engine_output_request_end_stream,
+};
 
 pub(super) const DEFAULT_PATH: &str = "/generate";
 
@@ -238,17 +242,9 @@ impl GenerateMetricCollector {
 
         self.observe_worker_info();
 
-        let cached_tokens = output
-            .completion_usage
-            .as_ref()
-            // RetryManager rebases usage onto the client's prompt. Ignore
-            // any usage that still doesn't match this logical
-            // request and let the RequestTracker fallback run on drop.
-            .filter(|usage| usage.prompt_tokens as usize == self.input_tokens)
-            .and_then(|usage| usage.prompt_tokens_details.as_ref())
-            .and_then(|details| details.cached_tokens)
-            .map(|tokens| tokens as usize);
-        self.response.observe_cached_tokens(cached_tokens);
+        // RetryManager rebases usage onto the logical request's prompt.
+        self.response
+            .observe_cached_tokens(output.cached_tokens_for_prompt(self.input_tokens));
 
         // RetryManager appends delivered tokens to the retried request and only
         // yields newly generated deltas, so this remains exact across migration.
@@ -433,6 +429,12 @@ async fn handler(
             Ok(context) => context,
             Err(response) => return reject(adapt_openai_error(format, response)),
         };
+    let trace_state = build_request_end_trace_state(
+        &context,
+        &context.tracker,
+        &context,
+        selection.kv_cache_block_size as usize,
+    );
     let cancellation_labels = CancellationLabels {
         model: state.manager().metric_model_for(&model).to_string(),
         endpoint: dynamo_metrics::request::Endpoint::Generate.to_string(),
@@ -448,6 +450,15 @@ async fn handler(
     let dispatch = Dispatch {
         inflight_guard,
         collector,
+        output_parsers: trace_state.as_ref().and_then(|_| {
+            let parsing = selection.output_parsing.as_deref()?;
+            GenerateOutputParsers::new(
+                Some(parsing.tokenizer.clone()),
+                parsing.reasoning_parser.clone(),
+                parsing.tool_call_parser.clone(),
+            )
+        }),
+        trace_state,
         request_id,
         model,
         state: state.clone(),
@@ -522,6 +533,8 @@ fn events(
 struct Dispatch {
     inflight_guard: dynamo_metrics::request::InflightGuard,
     collector: GenerateMetricCollector,
+    trace_state: Option<RequestEndTraceState>,
+    output_parsers: Option<GenerateOutputParsers>,
     request_id: String,
     model: String,
     state: Arc<service_v2::State>,
@@ -540,6 +553,8 @@ impl Dispatch {
         let Self {
             mut inflight_guard,
             mut collector,
+            trace_state,
+            output_parsers,
             request_id,
             model,
             state,
@@ -594,6 +609,8 @@ impl Dispatch {
             collector.observe(&mut item);
             item
         });
+        let stream =
+            wrap_engine_output_request_end_stream(Box::pin(stream), trace_state, output_parsers);
         if !streaming {
             let fold = async {
                 pin_mut!(stream);

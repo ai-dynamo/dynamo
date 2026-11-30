@@ -74,7 +74,8 @@ fn filter_calls_to_forced_tool_name(
     matched
 }
 
-async fn parse_complete_tool_output(
+/// Parse a complete response with the chat tool-call parser.
+pub async fn parse_complete_tool_output(
     content: &str,
     parser: &str,
     constraint: &crate::openai::GuidedToolConstraint,

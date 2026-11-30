@@ -228,6 +228,7 @@ pub struct WorkerSet {
 
     /// Validated capabilities of the deployment revision used to build this set.
     decision_profile: Option<(DecisionExecution, dynamo_decisions::Capabilities)>,
+    pub(crate) generate_output_parsing: Option<Arc<super::model::GenerateOutputParsing>>,
 
     /// Cached tokenizer and prompt formatter for the System One API.
     pub(crate) systemone_preprocessor: Option<Arc<OpenAIPreprocessor>>,
@@ -304,6 +305,7 @@ impl WorkerSet {
             decision_profile,
             systemone_preprocessor: None,
             image_routing: None,
+            generate_output_parsing: None,
             load_context: None,
             load_thresholds: None,
             prefill_router: None,
@@ -741,6 +743,12 @@ impl WorkerSet {
     pub(crate) fn adapter_view(&self, mut card: ModelDeploymentCard) -> Self {
         self.native_parser_overrides
             .apply_parser_names(&mut card.runtime_config);
+        let generate_output_parsing = self.generate_output_parsing.as_ref().map(|parsing| {
+            Arc::new(super::model::GenerateOutputParsing::new(
+                parsing.tokenizer.clone(),
+                &card,
+            ))
+        });
         let lora_name = card
             .lora
             .as_ref()
@@ -785,6 +793,7 @@ impl WorkerSet {
             decision_profile,
             systemone_preprocessor: None,
             image_routing: None,
+            generate_output_parsing,
             load_context: self.load_context.clone(),
             load_thresholds: self.load_thresholds.clone(),
             prefill_router: self.prefill_router.clone(),
