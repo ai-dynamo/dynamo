@@ -74,6 +74,7 @@ dynamo-parsers = { version = "=11.0.11" }
 dynamo-backend-common = { path = "../../backend-common" }
 dynamo-sidecar-common = { path = "../../sidecar/common" }
 # default-features = false: sidecar defaults (mm-routing, jemalloc) must not reach the wheel.
+dynamo-sglang = { path = "../../backends/sglang" }
 dynamo-sglang-sidecar = { path = "../../sidecar/sglang", default-features = false }
 dynamo-trtllm-sidecar = { path = "../../sidecar/trtllm", default-features = false }
 dynamo-vllm-sidecar = { path = "../../sidecar/vllm", default-features = false }
