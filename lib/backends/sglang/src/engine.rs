@@ -178,7 +178,9 @@ impl SglangEngine {
         );
 
         let config = WorkerConfig {
-            component: disaggregation_mode.component(worker.component),
+            component: disaggregation_mode
+                .registration_component(&worker.component)
+                .to_string(),
             disaggregation_mode,
             model_name: discovery.tokenizer_path.clone(),
             served_model_name: discovery.served_model_name.clone(),

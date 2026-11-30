@@ -519,7 +519,11 @@ impl DirectEngineHost {
         card.worker_type = Some(worker_type);
         card.needs = needs;
 
-        let component = self.spec.mode.component(config.component.clone());
+        let component = self
+            .spec
+            .mode
+            .registration_component(&config.component)
+            .to_string();
         let endpoint = DiscoveryInstance::Endpoint(Instance {
             namespace: config.namespace.clone(),
             component: component.clone(),

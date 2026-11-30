@@ -258,7 +258,7 @@ impl TrtllmSidecarEngine {
         let structural_tag = args.sidecar.common.structural_tag(false);
         let base = args.sidecar.common.worker_config();
         let config = WorkerConfig {
-            component: mode.component(base.component.clone()),
+            component: mode.registration_component(&base.component).to_string(),
             model_name: model.source.clone(),
             served_model_name: None,
             structural_tag,

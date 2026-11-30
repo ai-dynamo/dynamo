@@ -226,7 +226,7 @@ impl VllmEngine {
         let structural_tag =
             resolve_structural_tag(structural_tag.as_ref(), model.compiles_structural_tags());
         let config = WorkerConfig {
-            component: mode.component(worker.component),
+            component: mode.registration_component(&worker.component).to_string(),
             model_name: model.source.clone(),
             served_model_name: Some(model.served_name.clone()),
             model_input: ModelInput::Tokens,

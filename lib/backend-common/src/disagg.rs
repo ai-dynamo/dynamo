@@ -73,10 +73,10 @@ impl DisaggregationMode {
     /// The component a worker in this role registers under. An aggregated
     /// worker keeps `configured`; each disaggregated role registers under its
     /// own fixed component, which is how the frontend finds each pool.
-    pub fn component(&self, configured: String) -> String {
+    pub fn registration_component<'a>(&self, configured: &'a str) -> &'a str {
         match self {
             Self::Aggregated => configured,
-            role => role.discovery_component().to_string(),
+            role => role.discovery_component(),
         }
     }
 
@@ -184,9 +184,8 @@ mod tests {
 
     #[test]
     fn only_an_aggregated_worker_keeps_its_configured_component() {
-        let configured = || "custom".to_string();
         assert_eq!(
-            DisaggregationMode::Aggregated.component(configured()),
+            DisaggregationMode::Aggregated.registration_component("custom"),
             "custom"
         );
         for role in [
@@ -194,7 +193,10 @@ mod tests {
             DisaggregationMode::Decode,
             DisaggregationMode::Encode,
         ] {
-            assert_eq!(role.component(configured()), role.discovery_component());
+            assert_eq!(
+                role.registration_component("custom"),
+                role.discovery_component()
+            );
         }
     }
 

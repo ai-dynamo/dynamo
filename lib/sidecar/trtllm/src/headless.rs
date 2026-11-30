@@ -64,7 +64,7 @@ pub(crate) async fn relay(
         let common = &args.sidecar.common;
         let component = common
             .disaggregation_mode
-            .component(common.component.clone());
+            .registration_component(&common.component);
         let endpoint = drt
             .namespace(&common.namespace)?
             .component(component)?

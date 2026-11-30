@@ -201,7 +201,7 @@ impl DiscoveredEngine {
         WorkerConfig {
             // LPX serves aggregated and decode only (prefill and encode are
             // rejected at startup).
-            component: mode.component(base.component.clone()),
+            component: mode.registration_component(&base.component).to_string(),
             model_name: args.model_path,
             served_model_name: None,
             // An explicit Dynamo parser wins over the one the engine advertises.
