@@ -3772,6 +3772,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-triton-mocker"
+version = "1.8.0"
+dependencies = [
+ "async-trait",
+ "dynamo-llm",
+ "futures",
+ "tokio",
+ "tokio-stream",
+ "tonic 0.13.1",
+]
+
+[[package]]
 name = "dynamo-triton-sidecar"
 version = "1.8.0"
 dependencies = [
@@ -3785,6 +3797,7 @@ dependencies = [
  "dynamo-protocols 10.0.1",
  "dynamo-runtime",
  "dynamo-sidecar-common",
+ "dynamo-triton-mocker",
  "futures",
  "prost 0.13.5",
  "prost-reflect",
@@ -3795,7 +3808,6 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
- "tokio-stream",
  "tokio-util",
  "tonic 0.13.1",
  "tracing",
