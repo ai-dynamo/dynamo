@@ -163,6 +163,7 @@ impl<
         let workers_generation = self.workers_generation.load(AtomicOrdering::Acquire);
         let (mut candidates, available_worker_ids, overloaded_worker_ids) = self.eligibility.with(
             request,
+            request.affinity_target,
             &self.workers_with_configs,
             &FullRankCounts::default(),
             true,
