@@ -73,11 +73,10 @@ pub struct DirectEngineSpec {
 /// (its role, model and parsers).
 ///
 /// The host calls it on every probe and retries every error it returns, with
-/// backoff: from an engine that is down, from one that reports something its
-/// sidecar would not run with, and from a setting the factory itself reads,
-/// such as an invalid sidecar variable in the frontend's environment. The host
-/// does not check a spec's address either: a caller that wants a malformed one
-/// to fail startup checks it first, as the Python entry point does.
+/// backoff: from an engine that is down, and from one that reports something
+/// its sidecar would not run with. The host does not check a spec's address
+/// either: a caller that wants a malformed one to fail startup checks it
+/// first, as the Python entry point does.
 ///
 /// The host never cancels or times out the build or `LLMEngine::start`, as
 /// `Worker` does not: the engine must bound them itself (the sidecar
@@ -103,10 +102,9 @@ pub struct DirectEngineOptions {
 }
 
 impl DirectEngineOptions {
-    /// Set these on the configuration a sidecar's arguments resolved. The
-    /// namespace is not passed as `--namespace`: the sidecar appends
-    /// `DYN_NAMESPACE_WORKER_SUFFIX` to that, and the frontend's filter would
-    /// then drop the engine.
+    /// Set these on the configuration the backend's constructor returned. The
+    /// namespace replaces the constructor's default, so the frontend's model
+    /// filter admits the engine.
     ///
     /// The model path acts as `--model-path` does for discovered workers: the
     /// path the engine reports is preferred, and the frontend's is used when
