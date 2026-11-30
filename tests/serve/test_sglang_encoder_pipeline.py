@@ -35,7 +35,7 @@ def test_sglang_encoder_pipeline(tmp_path):
     # Only the frontend tokenizer and model card are used; SGLang is faked.
     model = snapshot_download(MODEL, allow_patterns=["*.json", "*.txt", "*.jinja"])
     sidecar = os.getenv("DYNAMO_SIDECAR_BIN") or shutil.which("dynamo-sglang-sidecar")
-    subprocess.run(
+    result = subprocess.run(
         [
             sys.executable,
             str(DRIVER),
@@ -47,6 +47,13 @@ def test_sglang_encoder_pipeline(tmp_path):
             str(tmp_path),
             *(["--sidecar", sidecar] if sidecar else []),
         ],
-        check=True,
+        capture_output=True,
+        text=True,
         timeout=220,
+    )
+    # The driver's own output names the failing step; pytest would otherwise
+    # report only the exit status.
+    assert result.returncode == 0, (
+        f"driver exited {result.returncode}\n"
+        f"--- stdout\n{result.stdout[-6000:]}\n--- stderr\n{result.stderr[-6000:]}"
     )
