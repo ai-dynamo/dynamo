@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::residency::{ResidencyDomain, StorageTier};
 use dynamo_router_protocol::worker::{DpRank, WorkerId, WorkerWithDpRank};
 
-use crate::event::{KvCacheEvent, RouterEvent};
+use crate::event::{BlockIdMappingUpdate, KvCacheEvent, RouterEvent};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum PlacementOwner {
@@ -49,6 +49,9 @@ pub struct PlacementEvent {
     /// Session that triggered this store or reuse report, if provided by the engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Native aliases for this placement's owner and tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id_mapping: Option<BlockIdMappingUpdate>,
 }
 
 impl PlacementEvent {
@@ -57,6 +60,7 @@ impl PlacementEvent {
             placement,
             event,
             session_id: None,
+            block_id_mapping: None,
         }
     }
 
@@ -80,6 +84,7 @@ impl PlacementEvent {
             self.placement.residency_domain,
         );
         event.session_id = self.session_id;
+        event.block_id_mapping = self.block_id_mapping;
         Some(event)
     }
 }

@@ -518,7 +518,9 @@ Example:
 
 Configure the reverse peer direction on selector B for bidirectional lifecycle
 synchronization. `GET /dump` exposes the selector's current indexer snapshot in
-the same recovery format as the standalone indexer.
+the same recovery format as the standalone indexer, including normalization
+state and raw-event cursors for translated SGLang ZMQ sources. See
+[peer recovery consistency](standalone-indexer.md#consistency).
 
 Replica-sync peers may also be changed without restarting the selector:
 

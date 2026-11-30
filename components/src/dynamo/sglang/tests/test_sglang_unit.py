@@ -47,6 +47,7 @@ from dynamo.sglang._compat import (
     sglang_uses_engine_owned_mm_identity,
     sglang_uses_mla_backend,
     supports_external_mm_hashes,
+    supports_mm_request_cache_scope,
     supports_mm_routing_labels,
 )
 from dynamo.sglang.args import (
@@ -1464,6 +1465,38 @@ def test_routing_labels_follow_the_async_generate_signature():
     assert not supports_mm_routing_labels(MmHashEngine())
 
 
+@pytest.mark.parametrize(
+    "event_format, request_salt, labels, expected",
+    [
+        ("dynamo", True, True, True),
+        ("dynamo", False, True, False),
+        ("dynamo", True, False, False),
+        ("default", True, True, False),
+        (None, True, True, False),
+    ],
+)
+def test_request_media_scope_requires_complete_wire_contract(
+    monkeypatch, event_format, request_salt, labels, expected
+):
+    class LabelEngine:
+        async def async_generate(self, mm_routing_labels=None):
+            return None
+
+    class LegacyEngine:
+        async def async_generate(self):
+            return None
+
+    fields = ("cache_salt", "request_cache_salt") if request_salt else ("cache_salt",)
+    monkeypatch.setattr(
+        sglang_compat,
+        "BlockStored",
+        type("BlockStored", (), {"__struct_fields__": fields}),
+    )
+    config = json.dumps({"format": event_format}) if event_format else None
+    engine = LabelEngine() if labels else LegacyEngine()
+    assert supports_mm_request_cache_scope(engine, config) is expected
+
+
 @pytest.mark.parametrize("wide_schema", [False, True])
 def test_mm_identity_and_pad_format_capabilities(monkeypatch, wide_schema):
     fields = ("hash", "pad_value", "modality")
@@ -2610,9 +2643,11 @@ def test_should_fetch_model_keeps_default_non_local_fetch():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_source", ["hf", "local", "ngc"])
 @pytest.mark.parametrize("worker_name", ["Aggregated", "Encode"])
-@pytest.mark.parametrize("wide_pads", [False, True])
+@pytest.mark.parametrize(
+    "wide_pads, request_scope", [(False, False), (True, False), (True, True)]
+)
 async def test_register_model_preserves_source_with_sglang_modelexpress(
-    monkeypatch, tmp_path, model_source, worker_name, wide_pads
+    monkeypatch, tmp_path, model_source, worker_name, wide_pads, request_scope
 ):
     if sglang_register is None:
         pytest.skip("dynamo.sglang.register is unavailable")
@@ -2631,6 +2666,11 @@ async def test_register_model_preserves_source_with_sglang_modelexpress(
     monkeypatch.setattr(
         sglang_register, "sglang_has_wide_mm_pad_values", lambda: wide_pads
     )
+    monkeypatch.setattr(
+        sglang_register,
+        "supports_mm_request_cache_scope",
+        lambda engine, config: request_scope,
+    )
 
     model_path = "Qwen/Qwen3-0.6B" if model_source == "hf" else str(tmp_path)
     model_uri = (
@@ -2644,6 +2684,7 @@ async def test_register_model_preserves_source_with_sglang_modelexpress(
         dcp_size=8,
         load_format="remote_instance",
         remote_instance_weight_loader_backend="modelexpress",
+        kv_events_config=None,
     )
     dynamo_args = SimpleNamespace(
         model_source_uri=model_uri,
@@ -2677,6 +2718,10 @@ async def test_register_model_preserves_source_with_sglang_modelexpress(
         if wide_pads and worker_name == "Aggregated"
         else None
     )
+    if expected_identity is not None and request_scope:
+        expected_identity["semantics"][
+            "kv_event_request_scope"
+        ] = "sglang-routing-labels-v1"
     assert captured["kwargs"]["indexer_identity"] == expected_identity
 
 
@@ -2706,6 +2751,7 @@ async def test_register_model_uses_engine_managed_path_for_runai_object_storage(
     server_args = SimpleNamespace(
         model_path="s3://bucket/model",
         served_model_name="bucket-model",
+        kv_events_config=None,
         context_length=4096,
         page_size=1,
         load_format="runai_streamer",

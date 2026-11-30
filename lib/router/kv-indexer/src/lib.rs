@@ -74,6 +74,9 @@ mod metrics;
 mod mm_exclusion_tests;
 #[cfg(test)]
 mod mm_labels_tests;
+mod native_block_ids;
+#[cfg(test)]
+mod native_block_ids_tests;
 #[cfg(feature = "bench")]
 mod observation;
 mod overlap;

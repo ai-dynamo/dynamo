@@ -282,7 +282,12 @@ fn image_request_store(image_values: [u64; 4], label: u64, ids: [u64; 3]) -> Wir
 }
 
 fn router_event(worker_id: u64, event: &PlacementEvent) -> RouterEvent {
-    RouterEvent::new(worker_id, event.event.clone())
+    let mut event = event
+        .clone()
+        .into_router_event()
+        .expect("local worker event");
+    event.worker_id = worker_id;
+    event
 }
 
 fn score(scores: &OverlapScores, worker_id: u64) -> u32 {
@@ -525,10 +530,30 @@ async fn alias_on_one_worker_is_reference_counted() {
         ),
     );
     assert!(is_noop(&second), "already indexed under the same ids");
+    let aliases = &second.block_id_mapping.as_ref().unwrap().stored;
+    assert_eq!(
+        aliases
+            .iter()
+            .map(|mapping| mapping.native.0)
+            .collect::<Vec<_>>(),
+        [E_IY, E_KY]
+    );
+    indexes.apply(A, &second).await;
 
     // Evicting image X keeps the entry: A still holds image Y under it.
     let evict_x = run(&mut normalizer, A, 3, removed(&[E_IX, E_KX]));
     assert!(removed_ids(&evict_x).is_empty());
+    assert_eq!(
+        evict_x
+            .block_id_mapping
+            .as_ref()
+            .unwrap()
+            .removed
+            .iter()
+            .map(|hash| hash.0)
+            .collect::<Vec<_>>(),
+        [E_IX, E_KX]
+    );
     indexes.apply(A, &evict_x).await;
     assert_eq!(indexes.scores(&query, &[A]).await, vec![3]);
 
@@ -1184,83 +1209,55 @@ fn with_sglang_salts(wire: Wire, engine: Option<&str>, caller: Option<&str>) -> 
     Wire::Stored(store)
 }
 
-#[tokio::test]
-async fn request_namespace_text_prefix_aliases_survive_eviction_and_clear() {
-    for caller in [None, Some("tenant-a")] {
-        // A text node can be stored before its request's image node. Its native
-        // id still includes the request's full internal multimodal salt.
-        for first_is_plain_text in [false, true] {
-            let mut normalizer = labeled_normalizer();
-            let mut indexes = Indexes::new();
-            let query = request_hashes_in_namespace(&[text(100)], caller);
-            let first_salt = if first_is_plain_text {
-                caller
-            } else {
-                Some(ENGINE_SALT_X)
-            };
-            let first = run(
-                &mut normalizer,
-                A,
-                1,
-                with_sglang_salts(
-                    stored(None, &[block(E_T, text(100), vec![])]),
-                    first_salt,
-                    caller,
-                ),
-            );
-            let second = run(
-                &mut normalizer,
-                A,
-                2,
-                with_sglang_salts(
-                    stored(None, &[block(E_IY, text(100), vec![])]),
-                    Some(ENGINE_SALT_Y),
-                    caller,
-                ),
-            );
-            indexes.apply(A, &first).await;
-            indexes.apply(A, &second).await;
-            assert_eq!(
-                indexes.scores(&query, &[A]).await,
-                vec![1],
-                "caller={caller:?}, plain={first_is_plain_text}"
-            );
-            let first_evict = run(&mut normalizer, A, 3, removed(&[E_T]));
-            indexes.apply(A, &first_evict).await;
-            assert_eq!(
-                indexes.scores(&query, &[A]).await,
-                vec![1],
-                "remaining text alias must stay resident"
-            );
-            let second_evict = run(&mut normalizer, A, 4, removed(&[E_IY]));
-            indexes.apply(A, &second_evict).await;
-            assert_eq!(indexes.scores(&query, &[A]).await, vec![0]);
+const SCOPE_U: &str =
+    "dynamo-sglang-mm-v1:0000000000000000000000000000000000000000000000000000000000000001";
+const SCOPE_V: &str =
+    "dynamo-sglang-mm-v1:0000000000000000000000000000000000000000000000000000000000000002";
 
-            let again = || {
-                with_sglang_salts(
-                    stored(None, &[block(E_T, text(100), vec![])]),
-                    first_salt,
-                    caller,
-                )
-            };
-            let store = run(&mut normalizer, A, 5, again());
-            indexes.apply(A, &store).await;
-            let clear = run(&mut normalizer, A, 6, cleared());
-            indexes.apply(A, &clear).await;
-            assert_eq!(indexes.scores(&query, &[A]).await, vec![0]);
-            let store = run(&mut normalizer, A, 7, again());
-            indexes.apply(A, &store).await;
-            assert_eq!(indexes.scores(&query, &[A]).await, vec![1]);
-            let evict = run(&mut normalizer, A, 8, removed(&[E_T]));
-            indexes.apply(A, &evict).await;
-            assert_eq!(indexes.scores(&query, &[A]).await, vec![0]);
-        }
-    }
+#[tokio::test]
+async fn whole_request_media_scope_isolates_a_long_text_prefix() {
+    let mut normalizer = labeled_normalizer();
+    let mut indexes = Indexes::new();
+    let tokens: Vec<_> = (0..8).map(|i| text(100 + i * BLOCK as u64)).collect();
+    let blocks: Vec<_> = tokens
+        .iter()
+        .enumerate()
+        .map(|(i, tokens)| block(E_T + i as u64, tokens.clone(), vec![]))
+        .collect();
+    let query = request_hashes_in_namespace(&tokens, Some(SCOPE_U));
+    let different_media = request_hashes_in_namespace(&tokens, Some(SCOPE_V));
+    let text_only = request_hashes(&tokens);
+    let scoped_store =
+        || with_sglang_salts(stored(None, &blocks), Some(ENGINE_SALT_X), Some(SCOPE_U));
+    let first = run(&mut normalizer, A, 1, scoped_store());
+    indexes.apply(A, &first).await;
+    assert_eq!(indexes.scores(&query, &[A]).await, vec![8]);
+    assert_eq!(indexes.scores(&different_media, &[A]).await, vec![0]);
+    assert_eq!(indexes.scores(&text_only, &[A]).await, vec![0]);
+    let replay = run(&mut normalizer, A, 2, scoped_store());
+    indexes.apply(A, &replay).await;
+    assert_eq!(indexes.scores(&query, &[A]).await, vec![8]);
+
+    // A legacy frontend cannot reproduce the whole media scope, even when
+    // this event contains only text before the image. Give it no overlap.
+    let unscoped = decode_one(with_sglang_salts(
+        stored(None, &blocks),
+        Some(ENGINE_SALT_Y),
+        None,
+    ));
+    assert!(matches!(
+        normalizer.preprocess_with_reason(unscoped, worker(B)),
+        Err(dynamo_kv_events::zmq_wire::ZmqEventFilterReason::UnscopedMultimodalRequest)
+    ));
+    let plain = run(&mut normalizer, B, 1, stored(None, &blocks));
+    indexes.apply(B, &plain).await;
+    assert_eq!(indexes.scores(&text_only, &[A, B]).await, vec![0, 8]);
+    assert_eq!(indexes.scores(&query, &[A, B]).await, vec![8, 0]);
 }
 
 #[tokio::test]
 async fn request_namespace_image_aliases_route_and_evict_across_workers() {
-    for caller in [None, Some("tenant-a")] {
+    for caller in [Some(SCOPE_U), Some(SCOPE_V)] {
         let mut normalizer = labeled_normalizer();
         let mut indexes = Indexes::new();
         let tokens = [text(100), routing_pad(LABEL_U, BLOCK), text(300)];

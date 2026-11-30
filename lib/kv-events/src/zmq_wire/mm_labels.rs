@@ -36,13 +36,14 @@
 //! so it and its descendants stay out of the index.
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 
 use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_kv_hashing::multimodal::{BlockExtraInfo, MM_PAD_SHIFT_VALUE, pad_value_for_mm_hash};
 use dynamo_kv_hashing::routing::compute_next_seq_hash;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 
-use crate::event::KvCacheEventData;
+use crate::event::{BlockIdMapping, BlockIdMappingUpdate, KvCacheEventData};
 use crate::placement::PlacementEvent;
 use crate::residency::StorageTier;
 
@@ -62,7 +63,7 @@ const DEFAULT_ID_CAPACITY: usize = 1 << 22;
 
 type Key = (WorkerWithDpRank, StorageTier, u64);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct MappedBlock {
     dynamo_id: u64,
     tiers: u8,
@@ -77,11 +78,13 @@ fn tier_bit(tier: StorageTier) -> u8 {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct EngineMmState {
     engine_owned: bool,
     ids: FxHashMap<(WorkerWithDpRank, u64), MappedBlock>,
+    #[serde(skip)]
     mapped_residencies: usize,
+    #[serde(skip)]
     refs: FxHashMap<Key, u32>,
     excluded: FxHashSet<Key>,
     pub(super) excluded_capacity: usize,
@@ -93,6 +96,26 @@ pub(super) struct EngineMmState {
 enum BlockIssue {
     Unmapped,
     InvalidSpan,
+}
+
+pub(super) fn has_unscoped_media(raw: &RawKvEvent) -> bool {
+    let RawKvEvent::BlockStored {
+        cache_namespace: Some(engine_namespace),
+        request_cache_salt: Some(request_namespace),
+        ..
+    } = raw
+    else {
+        return false;
+    };
+    engine_namespace.starts_with("sglang-mm-v1:")
+        && request_namespace.as_ref() != Some(engine_namespace)
+        && !request_namespace.as_deref().is_some_and(|namespace| {
+            namespace
+                .strip_prefix(super::SGLANG_MM_REQUEST_SALT_PREFIX)
+                .is_some_and(|digest| {
+                    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        })
 }
 
 impl EngineMmState {
@@ -111,6 +134,44 @@ impl EngineMmState {
 
     pub(super) fn engine_owned(&self) -> bool {
         self.engine_owned
+    }
+
+    pub(super) fn restore_derived_state(&mut self) -> Result<(), String> {
+        if self.id_capacity > DEFAULT_ID_CAPACITY
+            || self.excluded_capacity > DEFAULT_EXCLUDED_CAPACITY
+            || self.excluded.len() > self.excluded_capacity
+        {
+            return Err("normalizer snapshot exceeds its state limits".to_string());
+        }
+        self.refs.clear();
+        self.mapped_residencies = 0;
+        for (&(worker, native), mapping) in &self.ids {
+            if mapping.tiers == 0 || mapping.tiers & !0xf != 0 {
+                return Err("normalizer snapshot has invalid tier membership".to_string());
+            }
+            for tier in [
+                StorageTier::Device,
+                StorageTier::HostPinned,
+                StorageTier::Disk,
+                StorageTier::External,
+            ] {
+                if mapping.tiers & tier_bit(tier) == 0 {
+                    continue;
+                }
+                if self.excluded.contains(&(worker, tier, native)) {
+                    return Err("normalizer snapshot both maps and excludes a block".to_string());
+                }
+                self.mapped_residencies += 1;
+                if self.mapped_residencies > self.id_capacity {
+                    return Err("normalizer snapshot exceeds its mapping capacity".to_string());
+                }
+                *self
+                    .refs
+                    .entry((worker, tier, mapping.dynamo_id))
+                    .or_default() += 1;
+            }
+        }
+        Ok(())
     }
 
     fn is_multimodal(&self, token: u32) -> bool {
@@ -236,6 +297,9 @@ impl EngineMmState {
         if !self.engine_owned {
             return true;
         }
+        let update = event
+            .block_id_mapping
+            .get_or_insert_with(BlockIdMappingUpdate::default);
         let KvCacheEventData::Stored(store) = &mut event.event.data else {
             return true;
         };
@@ -305,6 +369,10 @@ impl EngineMmState {
                     }
                 }
             }
+            update.stored.push(BlockIdMapping {
+                native: block.block_hash,
+                routing: ExternalSequenceBlockHash(dynamo_id),
+            });
             block.block_hash = ExternalSequenceBlockHash(dynamo_id);
             parent_effective = Some(dynamo_id);
 
@@ -337,6 +405,14 @@ impl EngineMmState {
         worker: WorkerWithDpRank,
         tier: StorageTier,
     ) {
+        if self.engine_owned
+            && let KvCacheEventData::Removed(remove) = &event.event.data
+        {
+            event.block_id_mapping = Some(BlockIdMappingUpdate {
+                stored: Vec::new(),
+                removed: remove.block_hashes.clone(),
+            });
+        }
         if self.ids.is_empty() && self.excluded.is_empty() {
             return;
         }

@@ -486,10 +486,13 @@ async fn list_peers(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 async fn dump_events(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        Json(dump_registry(state.registry.index()).await),
-    )
+    match state.registry.dump_with_normalization().await {
+        Ok(dump) => (StatusCode::OK, Json(dump)),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": error.to_string()})),
+        ),
+    }
 }
 
 pub(crate) async fn dump_registry(registry: &IndexRegistry) -> serde_json::Value {

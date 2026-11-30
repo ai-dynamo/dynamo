@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -17,9 +17,11 @@ use tokio_util::sync::CancellationToken;
 use dynamo_kv_indexer::KvIndexerMetrics;
 use dynamo_router_protocol::identity::RoutingPartitionId;
 use dynamo_router_protocol::worker::WorkerId;
+use dynamo_router_protocol::worker::WorkerWithDpRank;
 
 use super::backend::Indexer;
-use super::listener::spawn_zmq_listener;
+use super::listener::{ListenerIngestState, spawn_zmq_listener};
+use super::snapshot::ListenerSnapshot;
 
 pub use dynamo_kv_indexer::{IndexClaimError, IndexRegistry, IndexerEntry, LifecycleGuard};
 
@@ -141,13 +143,14 @@ struct ListenerRuntime {
 }
 
 pub struct ListenerRecord {
-    endpoint: String,
+    pub(super) endpoint: String,
     replay_endpoint: Option<String>,
-    engine_owned_mm_identity: bool,
-    idempotent_stores: bool,
-    block_size: u32,
+    pub(super) engine_owned_mm_identity: bool,
+    pub(super) idempotent_stores: bool,
+    pub(super) block_size: u32,
     indexer: Indexer,
-    watermark: Arc<AtomicU64>,
+    pub(super) watermark: Arc<AtomicU64>,
+    pub(super) ingest: Arc<tokio::sync::Mutex<ListenerIngestState>>,
     runtime: Mutex<ListenerRuntime>,
 }
 
@@ -169,6 +172,10 @@ impl ListenerRecord {
             block_size,
             indexer,
             watermark,
+            ingest: Arc::new(tokio::sync::Mutex::new(ListenerIngestState::new(
+                block_size,
+                engine_owned_mm_identity,
+            ))),
             runtime: Mutex::new(ListenerRuntime {
                 status: ListenerStatus::Pending,
                 last_error: None,
@@ -186,16 +193,12 @@ impl ListenerRecord {
         self.replay_endpoint.as_deref()
     }
 
-    pub(super) fn engine_owned_mm_identity(&self) -> bool {
-        self.engine_owned_mm_identity
-    }
-
     pub(super) fn idempotent_stores(&self) -> bool {
         self.idempotent_stores
     }
 
-    pub(super) fn block_size(&self) -> u32 {
-        self.block_size
+    pub(super) fn ingest(&self) -> Arc<tokio::sync::Mutex<ListenerIngestState>> {
+        self.ingest.clone()
     }
 
     pub(super) fn indexer(&self) -> Indexer {
@@ -319,17 +322,40 @@ impl ListenerRecord {
 }
 
 pub struct WorkerEntry {
-    key: RoutingPartitionId,
-    listeners: HashMap<u32, Arc<ListenerRecord>>,
+    pub(super) key: RoutingPartitionId,
+    pub(super) listeners: HashMap<u32, Arc<ListenerRecord>>,
+}
+
+type WorkerOperations = DashMap<WorkerId, Arc<tokio::sync::Mutex<()>>>;
+
+/// Keep same-worker registration behind queued removals without blocking other
+/// workers. The map entry lives only while operations hold or await its gate.
+struct WorkerOperation<'a> {
+    operations: &'a WorkerOperations,
+    worker_id: WorkerId,
+    gate: Arc<tokio::sync::Mutex<()>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for WorkerOperation<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        self.operations.remove_if(&self.worker_id, |_, gate| {
+            Arc::ptr_eq(gate, &self.gate) && Arc::strong_count(gate) == 2
+        });
+    }
 }
 
 pub struct WorkerRegistry {
-    workers: DashMap<WorkerId, WorkerEntry>,
+    pub(super) workers: DashMap<WorkerId, WorkerEntry>,
+    worker_operations: WorkerOperations,
     watermarks: DashMap<(WorkerId, u32), Arc<AtomicU64>>,
     peers: DashMap<String, ()>,
     root_cancel_token: CancellationToken,
     /// The per-partition indexers these listeners feed; shared with whoever reads them.
-    index: Arc<IndexRegistry>,
+    pub(super) index: Arc<IndexRegistry>,
+    pub(super) recovered: Mutex<HashMap<(RoutingPartitionId, WorkerWithDpRank), ListenerSnapshot>>,
+    pub(super) legacy_recovered: Mutex<HashSet<(RoutingPartitionId, WorkerWithDpRank)>>,
 }
 
 impl WorkerRegistry {
@@ -369,15 +395,40 @@ impl WorkerRegistry {
     pub fn with_index(index: Arc<IndexRegistry>, root_cancel_token: CancellationToken) -> Self {
         Self {
             workers: DashMap::new(),
+            worker_operations: DashMap::new(),
             watermarks: DashMap::new(),
             peers: DashMap::new(),
             root_cancel_token,
             index,
+            recovered: Mutex::new(HashMap::new()),
+            legacy_recovered: Mutex::new(HashSet::new()),
         }
     }
 
     pub fn index(&self) -> &Arc<IndexRegistry> {
         &self.index
+    }
+
+    async fn lock_worker_operation(&self, worker_id: WorkerId) -> WorkerOperation<'_> {
+        let gate = self
+            .worker_operations
+            .entry(worker_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        // Construct before awaiting so cancellation also cleans up the map.
+        let mut operation = WorkerOperation {
+            operations: &self.worker_operations,
+            worker_id,
+            gate,
+            guard: None,
+        };
+        operation.guard = Some(operation.gate.clone().lock_owned().await);
+        operation
+    }
+
+    #[cfg(feature = "peer-recovery")]
+    pub(super) fn has_worker_operations(&self) -> bool {
+        !self.worker_operations.is_empty()
     }
 
     pub fn signal_ready(&self) {
@@ -428,6 +479,7 @@ impl WorkerRegistry {
         engine_owned_mm_identity: bool,
         idempotent_stores: bool,
     ) -> Result<()> {
+        let _worker = self.lock_worker_operation(instance_id).await;
         let key = RoutingPartitionId::new(model_name, routing_group);
         let registration = self.index.lock_lifecycle().await;
 
@@ -463,6 +515,8 @@ impl WorkerRegistry {
             indexer,
             watermark,
         ));
+        self.restore_listener(&key, instance_id, dp_rank, &record)
+            .await?;
         let attempt = record.start_pending(&self.root_cancel_token);
 
         {
@@ -487,6 +541,8 @@ impl WorkerRegistry {
         model_name: &str,
         routing_group: &str,
     ) -> Result<()> {
+        let _worker = self.lock_worker_operation(instance_id).await;
+        let lifecycle = self.index.lock_lifecycle().await;
         let key = RoutingPartitionId::new(model_name, routing_group);
 
         if let Some(entry) = self.workers.get(&instance_id) {
@@ -501,6 +557,7 @@ impl WorkerRegistry {
             bail!("instance {instance_id} not found");
         }
 
+        let mut stopped = Vec::new();
         if let Some((_, entry)) = self.workers.remove(&instance_id) {
             for record in entry.listeners.values() {
                 if let Some(cancel_token) = record.take_cancel() {
@@ -510,6 +567,18 @@ impl WorkerRegistry {
             for &dp_rank in entry.listeners.keys() {
                 self.watermarks.remove(&(instance_id, dp_rank));
             }
+            stopped.extend(entry.listeners.into_values());
+        }
+        self.forget_recovered_source(&key, instance_id, None);
+
+        // A dump that captured these records must finish before their index
+        // entries are removed. Queue waits remain outside the lifecycle lock.
+        drop(lifecycle);
+
+        for record in stopped {
+            // Cancellation prevents the next batch; finish admissions from the
+            // current one before its entries are removed.
+            drop(record.ingest.lock().await);
         }
 
         // Registration needs this map's write lock while removal can wait on indexer queues.
@@ -528,6 +597,8 @@ impl WorkerRegistry {
         model_name: &str,
         routing_group: &str,
     ) -> Result<()> {
+        let _worker = self.lock_worker_operation(instance_id).await;
+        let lifecycle = self.index.lock_lifecycle().await;
         let key = RoutingPartitionId::new(model_name, routing_group);
 
         let (record, remove_worker) = {
@@ -555,20 +626,25 @@ impl WorkerRegistry {
             cancel_token.cancel();
         }
         self.watermarks.remove(&(instance_id, dp_rank));
+        self.forget_recovered_source(&key, instance_id, Some(dp_rank));
 
         if remove_worker {
             let actually_removed = self
                 .workers
                 .remove_if(&instance_id, |_, entry| entry.listeners.is_empty())
                 .is_some();
+            drop(lifecycle);
+            drop(record.ingest.lock().await);
             if actually_removed {
                 let indexer = self.index.indexer(&key);
                 if let Some(indexer) = indexer {
-                    indexer.remove_worker(instance_id).await;
+                    indexer.remove_worker_dp_rank(instance_id, dp_rank).await;
                 }
                 self.release_indexer_if_unused(&key).await;
             }
         } else {
+            drop(lifecycle);
+            drop(record.ingest.lock().await);
             let indexer = self.index.indexer(&key);
             if let Some(indexer) = indexer {
                 indexer.remove_worker_dp_rank(instance_id, dp_rank).await;
@@ -583,6 +659,8 @@ impl WorkerRegistry {
         instance_id: WorkerId,
         model_name: &str,
     ) -> Result<()> {
+        let _worker = self.lock_worker_operation(instance_id).await;
+        let lifecycle = self.index.lock_lifecycle().await;
         let key = if let Some(entry) = self.workers.get(&instance_id) {
             if entry.key.model_name != model_name {
                 bail!(
@@ -596,6 +674,7 @@ impl WorkerRegistry {
             bail!("instance {instance_id} not found");
         };
 
+        let mut stopped = Vec::new();
         if let Some((_, entry)) = self.workers.remove(&instance_id) {
             for record in entry.listeners.values() {
                 if let Some(cancel_token) = record.take_cancel() {
@@ -605,6 +684,14 @@ impl WorkerRegistry {
             for &dp_rank in entry.listeners.keys() {
                 self.watermarks.remove(&(instance_id, dp_rank));
             }
+            stopped.extend(entry.listeners.into_values());
+        }
+        self.forget_recovered_source(&key, instance_id, None);
+
+        drop(lifecycle);
+
+        for record in stopped {
+            drop(record.ingest.lock().await);
         }
 
         let indexer = self.index.indexer(&key);
@@ -642,6 +729,7 @@ impl WorkerRegistry {
         instance_id: WorkerId,
         dp_rank: u32,
     ) -> std::result::Result<(), ListenerControlError> {
+        let _worker = self.lock_worker_operation(instance_id).await;
         let record = if let Some(entry) = self.workers.get(&instance_id) {
             entry.listeners.get(&dp_rank).cloned().ok_or(
                 ListenerControlError::ListenerNotFound {
@@ -678,6 +766,15 @@ impl WorkerRegistry {
         dp_rank: u32,
         key: &RoutingPartitionId,
     ) {
+        let _worker = self.lock_worker_operation(worker_id).await;
+        let lifecycle = self.index.lock_lifecycle().await;
+        // A replacement listener can register before a cancelled removal is
+        // retried. Its state must not be erased by that older cleanup.
+        if self.has_listener(worker_id, dp_rank) {
+            return;
+        }
+        self.forget_recovered_source(key, worker_id, Some(dp_rank));
+        drop(lifecycle);
         // Clone the handle so the shard guard drops before the await.
         let indexer = self.index.indexer(key);
         if let Some(indexer) = indexer {
@@ -810,6 +907,11 @@ impl WorkerRegistry {
         self.index
             .release_if_unused(key, || {
                 self.workers.iter().any(|entry| entry.value().key == *key)
+                    || self
+                        .recovered
+                        .lock()
+                        .keys()
+                        .any(|(recovered_key, _)| recovered_key == key)
             })
             .await;
     }
@@ -976,8 +1078,8 @@ mod tests {
                 .poll(&mut Context::from_waker(Waker::noop())),
             Poll::Pending
         ));
-        assert!(registry.workers.is_empty());
-        assert!(!registry.watermarks.contains_key(&(1, 0)));
+        assert!(registry.workers.contains_key(&1));
+        assert!(registry.watermarks.contains_key(&(1, 0)));
         assert!(registry.get_indexer(&key).is_some());
         drop(lifecycle);
         registration.await.unwrap();
@@ -1026,8 +1128,8 @@ mod tests {
         }
 
         let entry = registry.workers.get(&1).unwrap();
-        assert!(!entry.listeners[&0].engine_owned_mm_identity());
-        assert!(entry.listeners[&1].engine_owned_mm_identity());
+        assert!(!entry.listeners[&0].engine_owned_mm_identity);
+        assert!(entry.listeners[&1].engine_owned_mm_identity);
         drop(entry);
         let listed = serde_json::to_value(registry.list()).unwrap();
         assert_eq!(
@@ -1060,7 +1162,7 @@ mod tests {
         let entry = registry.workers.get(&1).unwrap();
         assert!(!entry.listeners[&0].idempotent_stores());
         assert!(entry.listeners[&1].idempotent_stores());
-        assert!(!entry.listeners[&1].engine_owned_mm_identity());
+        assert!(!entry.listeners[&1].engine_owned_mm_identity);
         drop(entry);
         let listed = serde_json::to_value(registry.list()).unwrap();
         assert_eq!(listed[0]["listeners"]["0"]["idempotent_stores"], false);

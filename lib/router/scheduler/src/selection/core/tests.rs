@@ -636,6 +636,72 @@ async fn booked_selection_attaches_router_hint_from_a_better_source() {
     assert!(response.kv_hint.is_none());
 }
 
+#[tokio::test]
+async fn booked_hint_uses_live_native_ids_after_normalization() {
+    use dynamo_kv_events::zmq_wire::{ZmqEventNormalizer, decode_event_batch};
+
+    for threads in [1, 2] {
+        let core = local_core_with(test_config(true), threads, CancellationToken::new());
+        for worker_id in [1, 2] {
+            let mut request = worker_with_kv_events(worker_id);
+            hint_capable(&mut request);
+            request.engine_owned_mm_identity = Some(true);
+            core.upsert_worker(request).await.expect("worker upsert");
+        }
+        let entry = core.entry(&default_key()).expect("entry");
+        // Seed only canonical events: the shared hint fixture seeds legacy IDs,
+        // and a CRTC worker reset deliberately retains those structural edges.
+        let tokens: Vec<u32> = (1..=8).collect();
+        let mut normalizer = ZmqEventNormalizer::new(4).with_engine_owned_mm_identity(true);
+        let mut normalize = |wire: serde_json::Value| {
+            let bytes = rmp_serde::to_vec_named(&(0.0, vec![wire], None::<i32>)).unwrap();
+            let raw = decode_event_batch(&bytes).unwrap().events.remove(0);
+            normalizer
+                .normalize(raw, 1, WorkerWithDpRank::new(1, 0))
+                .unwrap()
+                .into_router_event()
+                .unwrap()
+        };
+        let original = [(1u64 << 63) + 11, (1u64 << 63) + 12];
+        let alias = [21u64, 22];
+        for ids in [&original, &alias] {
+            let event = normalize(serde_json::json!({
+                "type": "BlockStored", "block_hashes": ids,
+                "parent_block_hash": null, "token_ids": tokens,
+                "block_size": 4, "lora_id": null,
+            }));
+            entry.indexer.try_apply_event(event).await.unwrap();
+        }
+        entry.indexer.dump_events().await.unwrap();
+        for (id, expected) in [("native-first", original), ("native-alias", alias)] {
+            let response = reserve_pinned(&core, id, &tokens, 2).await;
+            let hint = response
+                .kv_hint
+                .unwrap_or_else(|| panic!("native fetch hint: threads={threads}, selection={id}"));
+            let payload: KvSourceLocationsPayload =
+                serde_json::from_value(serde_json::to_value(&hint.actions[0].payload).unwrap())
+                    .unwrap();
+            assert_eq!(payload.source_control_endpoint, "tcp://worker-1:9000");
+            assert_eq!(
+                payload
+                    .block_hashes
+                    .iter()
+                    .map(|id| id.0)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            if expected == original {
+                let event = normalize(serde_json::json!({
+                    "type": "BlockRemoved", "block_hashes": original,
+                }));
+                entry.indexer.try_apply_event(event).await.unwrap();
+                entry.indexer.dump_events().await.unwrap();
+            }
+        }
+        core.shutdown();
+    }
+}
+
 /// Worker 1 holds the whole prompt but is busy; idle worker 2 could copy it.
 /// The default policy gives copies no credit, whatever the shared-cache
 /// multiplier, so busy worker 1 still wins and needs no copy.

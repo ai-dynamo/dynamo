@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData, RouterEvent};
-use dynamo_kv_events::residency::{ResidencyDomain, StorageTier};
+use dynamo_kv_events::event::{KvCacheEventData, RouterEvent};
 use dynamo_kv_indexer::host::{KvRouterError, LocalKvIndexer};
 use dynamo_runtime::transports::event_plane::EventPublisher;
 use dynamo_scheduler::host::RouterEventSink;
@@ -112,6 +111,7 @@ impl RouterEventBatchSink for EventPlanePublisher {
 }
 
 /// Partition ordered events at event boundaries without exceeding either cap.
+/// Count routing blocks and native alias entries because both occupy wire space.
 /// A single event larger than the block cap is always emitted intact.
 pub(super) fn event_plane_event_batches(
     events: &[RouterEvent],
@@ -134,6 +134,12 @@ pub(super) fn event_plane_event_batches(
                 KvCacheEventData::Removed(data) => data.block_hashes.len(),
                 KvCacheEventData::Cleared => 0,
             };
+            let event_blocks = event_blocks.saturating_add(
+                event
+                    .block_id_mapping
+                    .as_ref()
+                    .map_or(0, |mapping| mapping.stored.len() + mapping.removed.len()),
+            );
             if batch_events > 0
                 && (batch_events >= max_events
                     || batch_blocks.saturating_add(event_blocks) > max_blocks)
@@ -166,20 +172,13 @@ pub(super) async fn admit_local_event(
 
 pub(super) async fn emit(
     local_indexer: &Option<Arc<LocalKvIndexer>>,
-    worker_id: u64,
-    storage_tier: StorageTier,
-    residency_domain: ResidencyDomain,
-    event: KvCacheEvent,
-    session_id: Option<String>,
+    router_event: RouterEvent,
     output: &mut Vec<RouterEvent>,
 ) -> bool {
-    let mut router_event =
-        RouterEvent::with_residency_domain(worker_id, event, storage_tier, residency_domain);
-    router_event.session_id = session_id;
     let applied = match admit_local_event(local_indexer.as_deref(), &router_event).await {
         Ok(()) => true,
         Err(error) => {
-            tracing::warn!(worker_id, %error, "Failed to apply event to local indexer");
+            tracing::warn!(worker_id = router_event.worker_id, %error, "Failed to apply event to local indexer");
             false
         }
     };

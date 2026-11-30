@@ -60,9 +60,14 @@ pub(super) fn booking_hint(
             .kv_copy_source
             .filter(|_| worker_accepts_hints)
             .map(|copy| {
-                let locations = booking
-                    .kv_transfer_candidates
-                    .and_then(|candidates| kv_copy_locations(&*workers, candidates, &copy));
+                let locations = booking.kv_transfer_candidates.and_then(|candidates| {
+                    let locations = kv_copy_locations(&*workers, candidates, &copy)?;
+                    let chain = entry.indexer.transfer_block_hashes(
+                        copy.source(),
+                        &candidates.block_hashes[..locations.source_prefix_blocks()],
+                    )?;
+                    Some(locations.with_native_chain(chain))
+                });
                 BookedCopy::new(copy, locations)
             });
         (worker_accepts_hints, booked_copy)

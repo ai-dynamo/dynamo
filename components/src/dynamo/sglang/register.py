@@ -46,6 +46,7 @@ from dynamo.sglang._compat import (
     sglang_has_wide_mm_pad_values,
     sglang_uses_mla_backend,
     supports_disagg_prefill_cancel_anytime,
+    supports_mm_request_cache_scope,
 )
 from dynamo.sglang._disagg import SGLANG_WORKER_GROUP_ID_KEY, get_sglang_worker_group_id
 from dynamo.sglang.args import DynamoConfig, use_modelexpress_remote_instance
@@ -356,6 +357,10 @@ async def _register_model_with_runtime_config(
                     "kv_event_block_id_scheme": "dynamo-canonical-v1",
                 }
             }
+            if supports_mm_request_cache_scope(engine, server_args.kv_events_config):
+                indexer_identity["semantics"][
+                    "kv_event_request_scope"
+                ] = "sglang-routing-labels-v1"
         await register_model(
             input_type,
             output_type,

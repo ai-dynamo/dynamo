@@ -99,10 +99,10 @@ pub enum KvEventSourceConfig {
         /// Expected source rank and negotiated heartbeat timeout.
         /// Cannot be combined with `recovery`.
         liveness: Option<(u32, std::time::Duration)>,
-        /// The source derives multimodal pad values from engine identities
-        /// (SGLang after sgl-project/sglang#43043), so every event token at or
-        /// above `MM_PAD_SHIFT_VALUE` is excluded from the index. Otherwise only
-        /// values that do not fit in `u32` are excluded.
+        /// The source derives multimodal pad values from engine identities.
+        /// Valid routing labels translate media spans; unmapped tokens at or
+        /// above `MM_PAD_SHIFT_VALUE` are excluded. All indexed blocks use
+        /// canonical routing IDs while retaining native IDs for transfer hints.
         engine_owned_mm_identity: bool,
         /// The source emits one remove per block however many times it stored
         /// it (SGLang), so the publisher does not count repeated Worker-domain

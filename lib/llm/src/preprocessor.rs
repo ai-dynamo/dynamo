@@ -16,6 +16,8 @@ pub mod media;
 pub(crate) mod mistral_grammar;
 #[cfg(feature = "mm-routing")]
 pub mod mm_routing;
+#[cfg(feature = "mm-routing")]
+mod sglang_cache_scope;
 
 #[cfg(all(test, feature = "mm-routing"))]
 mod glm5_next_tests;
@@ -2125,6 +2127,8 @@ pub struct OpenAIPreprocessor {
     lora_name: Option<String>,
     /// Per-model runtime configuration propagated to response generator (e.g., reasoning/tool parser)
     runtime_config: crate::local_model::runtime_config::ModelRuntimeConfig,
+    #[cfg(feature = "mm-routing")]
+    sglang_mm_request_scope: bool,
     structural_tag_reasoning_boundary: structural_tag::ResolvedReasoningBoundary,
     /// KV cache block size published in the model deployment card.
     kv_cache_block_size: usize,
@@ -3492,6 +3496,8 @@ impl OpenAIPreprocessor {
             mdcsum,
             lora_name,
             runtime_config,
+            #[cfg(feature = "mm-routing")]
+            sglang_mm_request_scope: sglang_cache_scope::enabled(mdc.indexer_identity.as_ref()),
             structural_tag_reasoning_boundary,
             kv_cache_block_size,
             tool_call_parser,
@@ -3707,7 +3713,8 @@ impl OpenAIPreprocessor {
         };
         TOKENIZE_SECONDS.observe(tokenize_start.elapsed().as_secs_f64());
 
-        let (_mm_routing_entries, image_tokens) = self
+        #[cfg_attr(not(feature = "mm-routing"), allow(unused_variables))]
+        let (mm_routing_entries, image_tokens) = self
             .gather_multi_modal_data_with_image_tokens(
                 request,
                 &mut builder,
@@ -3733,6 +3740,10 @@ impl OpenAIPreprocessor {
         }
 
         let mut preprocessed = builder.build()?;
+        #[cfg(feature = "mm-routing")]
+        if self.sglang_mm_request_scope {
+            sglang_cache_scope::apply(&mut preprocessed, &mm_routing_entries);
+        }
         preprocessed.require_reasoning |=
             Self::is_minimax_m3_reasoning_parser(self.runtime_config.reasoning_parser.as_deref())
                 && prompt_injected_reasoning.legacy

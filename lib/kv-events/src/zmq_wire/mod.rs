@@ -12,6 +12,7 @@ use std::sync::atomic::AtomicU32;
 
 use rmp_serde as rmps;
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 
 use crate::event::{KvCacheEvent, KvCacheEventData, KvCacheRemoveData};
 use crate::placement::{Placement, PlacementEvent};
@@ -26,6 +27,7 @@ mod deserialize;
 mod extra_keys;
 mod filter;
 mod mm_labels;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 mod trtllm;
@@ -40,11 +42,15 @@ pub use extra_keys::{
     DYNAMO_CACHE_SALT_PREFIX, extra_keys_to_block_mm_infos, extra_keys_to_cache_namespace,
 };
 pub use filter::KvCacheSpecKind;
+pub use snapshot::ZmqNormalizerSnapshot;
 pub use trtllm::IMAGE_ROUTING_UUID_PREFIX;
 pub use types::{
     BlockHashValue, ExtraKeyItem, KvEventBatch, KvEventOwnership, KvTokenIds, Locality,
     MmRoutingSpanWire, RawKvEvent, WIDE_TOKEN_SENTINEL,
 };
+
+/// Request namespace carrying SGLang's complete ordered routing-label scope.
+pub const SGLANG_MM_REQUEST_SALT_PREFIX: &str = "dynamo-sglang-mm-v1:";
 
 use filter::KvCacheEventMetadata;
 
@@ -74,7 +80,7 @@ fn empty_removal(event_id: u64, worker: WorkerWithDpRank, tier: StorageTier) -> 
     )
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZmqEventNormalizer {
     kv_block_size: u32,
     /// Model's image placeholder token id, when MM-aware routing is active.
@@ -84,6 +90,7 @@ pub struct ZmqEventNormalizer {
     /// Model's video placeholder token id. When an event contains this token,
     /// image and video objects are normalized with modality-aware mapping.
     video_token_id: Option<u32>,
+    #[serde(skip)]
     warning_count: Arc<AtomicU32>,
     group_metadata: FxHashMap<(DpRank, u32), KvCacheGroupMetadata>,
     cache_namespaces: FxHashMap<(WorkerWithDpRank, u64), CacheNamespaceState>,
@@ -97,13 +104,13 @@ pub struct ZmqEventNormalizer {
     full_block_workers: FxHashSet<WorkerWithDpRank>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum CacheNamespaceState {
     Namespaced(Arc<str>),
     Ambiguous,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct KvCacheGroupMetadata {
     kind: KvCacheSpecKind,
     sliding_window: Option<u32>,
@@ -122,6 +129,7 @@ pub enum ZmqEventFilterReason {
     NonMainAttentionGroup,
     UnlearnedGroupIdx,
     PartialBlock,
+    UnscopedMultimodalRequest,
 }
 
 impl ZmqEventFilterReason {
@@ -138,6 +146,7 @@ impl ZmqEventFilterReason {
             Self::NonMainAttentionGroup => "non_main_attention_group",
             Self::UnlearnedGroupIdx => "unlearned_group_idx",
             Self::PartialBlock => "partial_block",
+            Self::UnscopedMultimodalRequest => "unscoped_multimodal_request",
         }
     }
 }
@@ -302,6 +311,9 @@ impl ZmqEventNormalizer {
             }
             _ => {}
         }
+        if self.engine_mm.engine_owned() && mm_labels::has_unscoped_media(&raw) {
+            return Err(ZmqEventFilterReason::UnscopedMultimodalRequest);
+        }
         if !is_lower_tier {
             self.propagate_cache_namespace(&mut raw, worker)?;
         }
@@ -353,7 +365,9 @@ impl ZmqEventNormalizer {
                 }
                 let mut event = convert(raw)?;
                 if !self.engine_mm.translate_store(&mut event, worker, tier) {
-                    return Some(empty_removal(event_id, worker, tier));
+                    event.event.data = KvCacheEventData::Removed(KvCacheRemoveData {
+                        block_hashes: Vec::new(),
+                    });
                 }
                 Some(event)
             }

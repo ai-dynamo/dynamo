@@ -33,6 +33,7 @@ from functools import lru_cache
 from types import ModuleType
 from typing import Any
 
+from sglang.srt.disaggregation.kv_events import BlockStored
 from sglang.srt.runtime_context import get_platform as sglang_get_platform
 
 from dynamo.llm.exceptions import InvalidArgument
@@ -477,6 +478,20 @@ def supports_mm_routing_labels(engine: Any) -> bool:
     )
 
 
+def supports_mm_request_cache_scope(engine: Any, kv_events_config: str | None) -> bool:
+    """Whether request-wide routing salts survive the engine's media namespace."""
+    if not kv_events_config:
+        return False
+    config = json.loads(kv_events_config)
+    # SGLang 0.5.23 lacks the request namespace metadata from sglang#52712.
+    # Remove the field probe once every supported engine includes that change.
+    return (
+        config.get("format") == "dynamo"
+        and "request_cache_salt" in BlockStored.__struct_fields__
+        and supports_mm_routing_labels(engine)
+    )
+
+
 def supports_external_mm_hashes(engine: Any) -> bool:
     """Enable safe caller-provided MM hashes when this SGLang accepts them.
 
@@ -725,6 +740,7 @@ __all__ = [
     "supports_require_reasoning",
     "supports_external_mm_hashes",
     "supports_mm_routing_labels",
+    "supports_mm_request_cache_scope",
     "sglang_uses_engine_owned_mm_identity",
     "sglang_has_wide_mm_pad_values",
 ]

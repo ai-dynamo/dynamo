@@ -271,6 +271,56 @@ pub enum Indexer {
 }
 
 impl Indexer {
+    /// Resolve the selected source's routing chain to live native transfer IDs.
+    /// Legacy sources keep their original chain; an incomplete canonical mapping
+    /// cannot produce a transfer hint.
+    pub fn transfer_block_hashes<'a>(
+        &self,
+        source: crate::KvTransferCandidateSource,
+        hashes: &'a [ExternalSequenceBlockHash],
+    ) -> Option<std::borrow::Cow<'a, [ExternalSequenceBlockHash]>> {
+        let mut translated = None;
+        let lower_tier = match self {
+            Self::Single {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                primary
+                    .native_block_ids
+                    .resolve_into(source, hashes, &mut translated);
+                Some(lower_tier)
+            }
+            Self::Concurrent {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                primary
+                    .backend()
+                    .native_block_ids
+                    .resolve_into(source, hashes, &mut translated);
+                Some(lower_tier)
+            }
+            Self::Remote { .. } | Self::None => None,
+        };
+        if let Some(lower_tier) = lower_tier {
+            for indexer in lower_tier.all() {
+                indexer
+                    .backend()
+                    .native_block_ids
+                    .resolve_into(source, hashes, &mut translated);
+            }
+        }
+        match translated {
+            None => Some(std::borrow::Cow::Borrowed(hashes)),
+            Some(translated) => translated
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .map(std::borrow::Cow::Owned),
+        }
+    }
+
     fn approx(&self) -> Option<&SideIndexer> {
         match self {
             Self::Single { approx, .. }

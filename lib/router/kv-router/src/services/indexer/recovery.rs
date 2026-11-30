@@ -9,15 +9,34 @@ use serde::Deserialize;
 use dynamo_kv_events::event::RouterEvent;
 use dynamo_router_protocol::identity::RoutingPartitionId;
 
-use super::registry::IndexRegistry;
+use super::registry::{IndexRegistry, WorkerRegistry};
+use super::snapshot::ListenerSnapshot;
+use dynamo_router_protocol::worker::WorkerWithDpRank;
 
 #[derive(Deserialize)]
 struct DumpEntry {
     block_size: u32,
     events: Vec<RouterEvent>,
+    #[serde(default)]
+    normalization_state: Vec<ListenerSnapshot>,
 }
 
 pub async fn recover_from_peers(peers: &[String], registry: &IndexRegistry) -> Result<bool> {
+    recover_with_listeners(peers, registry, None).await
+}
+
+pub(crate) async fn recover_raw_from_peers(
+    peers: &[String],
+    registry: &WorkerRegistry,
+) -> Result<bool> {
+    recover_with_listeners(peers, registry.index(), Some(registry)).await
+}
+
+async fn recover_with_listeners(
+    peers: &[String],
+    registry: &IndexRegistry,
+    listeners: Option<&WorkerRegistry>,
+) -> Result<bool> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -26,7 +45,7 @@ pub async fn recover_from_peers(peers: &[String], registry: &IndexRegistry) -> R
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
     for peer_url in peers {
-        match try_recover_from_peer(&client, peer_url, registry).await {
+        match try_recover_from_peer(&client, peer_url, registry, listeners).await {
             Ok(()) => {
                 tracing::info!(peer = %peer_url, "recovery from peer succeeded");
                 return Ok(true);
@@ -40,10 +59,11 @@ pub async fn recover_from_peers(peers: &[String], registry: &IndexRegistry) -> R
     Ok(false)
 }
 
-async fn try_recover_from_peer(
+pub(super) async fn try_recover_from_peer(
     client: &reqwest::Client,
     peer_url: &str,
     registry: &IndexRegistry,
+    listeners: Option<&WorkerRegistry>,
 ) -> Result<()> {
     let dump_url = format!("{peer_url}/dump");
     tracing::info!(url = %dump_url, "fetching dump from peer");
@@ -60,6 +80,29 @@ async fn try_recover_from_peer(
 
     let dump: HashMap<String, DumpEntry> =
         resp.json().await.context("failed to parse dump response")?;
+    apply_dump(dump, registry, listeners).await
+}
+
+async fn apply_dump(
+    dump: HashMap<String, DumpEntry>,
+    registry: &IndexRegistry,
+    listeners: Option<&WorkerRegistry>,
+) -> Result<()> {
+    if listeners.is_some() {
+        for entry in dump.values() {
+            let mut seen = std::collections::HashSet::new();
+            for snapshot in &entry.normalization_state {
+                snapshot.validate(entry.block_size)?;
+                if !seen.insert((snapshot.worker_id, snapshot.dp_rank)) {
+                    anyhow::bail!("peer returned duplicate listener snapshots");
+                }
+            }
+        }
+    }
+    let _registration = registry.lock_lifecycle().await;
+    if let Some(listeners) = listeners {
+        listeners.ensure_recovery_can_start()?;
+    }
     let mut total_events = 0usize;
     for (map_key, entry) in dump {
         let (model_name, routing_group) = map_key
@@ -68,7 +111,24 @@ async fn try_recover_from_peer(
 
         let key = RoutingPartitionId::new(model_name, routing_group);
 
-        let indexer = registry.get_or_create_indexer(key, entry.block_size);
+        let indexer = registry.get_or_create_indexer(key.clone(), entry.block_size);
+        if let Some(listeners) = listeners {
+            let recovered: std::collections::HashSet<_> = entry
+                .normalization_state
+                .iter()
+                .map(|snapshot| WorkerWithDpRank::new(snapshot.worker_id, snapshot.dp_rank))
+                .collect();
+            for event in &entry.events {
+                let worker = WorkerWithDpRank::new(event.worker_id, event.event.dp_rank);
+                if !recovered.contains(&worker) {
+                    listeners
+                        .legacy_recovered
+                        .lock()
+                        .insert((key.clone(), worker));
+                }
+            }
+            listeners.retain_recovery_snapshots(&key, entry.normalization_state);
+        }
 
         for event in entry.events {
             // Use the tier-aware dispatcher so HostPinned/Disk events from the
@@ -81,6 +141,10 @@ async fn try_recover_from_peer(
                 .context("peer recovery event was rejected by the local indexer")?;
             total_events += 1;
         }
+    }
+
+    if let Some(listeners) = listeners {
+        listeners.restore_registered_listeners().await?;
     }
 
     tracing::info!(total_events, "applied dump events from peer");

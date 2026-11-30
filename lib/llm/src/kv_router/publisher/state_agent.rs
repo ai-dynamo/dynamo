@@ -666,6 +666,7 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
                 ResidencyDomain::CacheOwner => EventDedupPolicy::SetLike,
             };
             let session_id = placement_event.session_id;
+            let block_id_mapping = placement_event.block_id_mapping;
             let mut event = placement_event.event;
             if event.dp_rank != self.slot_dp_rank {
                 self.fail_source(
@@ -684,13 +685,17 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
             let tier = placement_event.placement.tier;
             event.data = match event.data {
                 KvCacheEventData::Removed(data) => {
-                    let Some(filtered) = self.dedup.filter_remove_in_domain(
-                        event.dp_rank,
-                        tier,
-                        domain,
-                        dedup_policy,
-                        data,
-                    ) else {
+                    let Some(filtered) = self
+                        .dedup
+                        .filter_remove_in_domain(event.dp_rank, tier, domain, dedup_policy, data)
+                        .or_else(|| {
+                            block_id_mapping.as_ref().map(|_| {
+                                dynamo_kv_events::event::KvCacheRemoveData {
+                                    block_hashes: Vec::new(),
+                                }
+                            })
+                        })
+                    else {
                         continue;
                     };
                     KvCacheEventData::Removed(filtered)
@@ -740,6 +745,7 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
                 ),
             };
             router_event.session_id = session_id;
+            router_event.block_id_mapping = block_id_mapping;
             // NOTE: Stored/Removed intentionally use the legacy lossy contract: queue
             // admission and one best-effort publish, with no completion acknowledgement.
             // Cleared is stronger and completes every affected tier before publication.
@@ -1563,10 +1569,18 @@ async fn unregister_required(
 fn event_block_count(events: &[PlacementEvent]) -> usize {
     events
         .iter()
-        .map(|event| match &event.event.data {
-            KvCacheEventData::Stored(data) => data.blocks.len(),
-            KvCacheEventData::Removed(data) => data.block_hashes.len(),
-            KvCacheEventData::Cleared => 0,
+        .map(|event| {
+            let blocks = match &event.event.data {
+                KvCacheEventData::Stored(data) => data.blocks.len(),
+                KvCacheEventData::Removed(data) => data.block_hashes.len(),
+                KvCacheEventData::Cleared => 0,
+            };
+            blocks.saturating_add(
+                event
+                    .block_id_mapping
+                    .as_ref()
+                    .map_or(0, |mapping| mapping.stored.len() + mapping.removed.len()),
+            )
         })
         .sum()
 }

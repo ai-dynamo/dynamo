@@ -860,6 +860,7 @@ impl From<WireLowerTierMatchDetails> for LowerTierMatchDetails {
 
 /// Standalone lower-tier continuation index.
 pub struct LowerTierIndexer {
+    pub(crate) native_block_ids: crate::native_block_ids::NativeBlockIds,
     edges: DashMap<TransitionKey, EdgeOwnersEntry, FxBuildHasher>,
     owners: OwnerTable,
 }
@@ -868,6 +869,7 @@ impl LowerTierIndexer {
     pub fn new() -> Self {
         Self {
             edges: DashMap::with_hasher(FxBuildHasher),
+            native_block_ids: crate::native_block_ids::NativeBlockIds::default(),
             owners: OwnerTable::default(),
         }
     }
@@ -877,6 +879,7 @@ impl LowerTierIndexer {
         worker_blocks: &mut WorkerBlockIndex,
         event: RouterEvent,
     ) -> Result<(), KvCacheEventError> {
+        self.native_block_ids.observe(&event);
         let worker = WorkerWithDpRank::new(event.worker_id, event.event.dp_rank);
 
         if matches!(&event.event.data, KvCacheEventData::Cleared) {
@@ -1081,6 +1084,7 @@ impl LowerTierIndexer {
     }
 
     fn remove_worker(&self, worker_blocks: &mut WorkerBlockIndex, worker_id: u64) {
+        self.native_block_ids.remove_worker(worker_id);
         self.clear_worker_impl(worker_blocks, worker_id);
     }
 
@@ -1090,6 +1094,8 @@ impl LowerTierIndexer {
         worker_id: u64,
         dp_rank: u32,
     ) {
+        self.native_block_ids
+            .remove_rank(WorkerWithDpRank::new(worker_id, dp_rank));
         self.remove_worker_dp_rank_impl(worker_blocks, WorkerWithDpRank::new(worker_id, dp_rank));
     }
 
@@ -1491,7 +1497,9 @@ impl SyncIndexer for LowerTierIndexer {
                     self.remove_worker_dp_rank(&mut worker_blocks, worker_id, dp_rank);
                 }
                 WorkerTask::DumpEvents(sender) => {
-                    let _ = sender.send(Ok(Self::dump_events(&worker_blocks)));
+                    let mut events = Self::dump_events(&worker_blocks);
+                    self.native_block_ids.attach_to_dump(&mut events);
+                    let _ = sender.send(Ok(events));
                 }
                 WorkerTask::Stats(sender) => {
                     let stats = WorkerLookupStats::from_worker_block_counts(
@@ -2134,6 +2142,7 @@ mod tests {
                 worker_id: 7,
                 state_source: None,
                 session_id: None,
+                block_id_mapping: None,
                 storage_tier: StorageTier::Device,
                 residency_domain: WireResidencyDomain::default(),
                 event: crate::prelude::KvCacheEvent {

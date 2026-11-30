@@ -57,7 +57,7 @@ Multiple indexer replicas can subscribe to the same ZMQ worker endpoints for fau
 1. Workers are registered via `--workers` or `/register`. Each ZMQ listener enters `pending` state and begins its initial subscribe/connect attempt in the background.
 2. A 1-second delay biases peer recovery past the slow-joiner window, so the dump covers events that may have occurred before a fresh listener can safely start draining.
 3. The indexer fetches a `/dump` from the first reachable peer in `--peers`.
-4. Dump events are applied to populate the radix tree.
+4. Dump events populate the radix tree. For translated SGLang sources, normalization state and the raw-event cursor are restored before live ingestion.
 5. After recovery completes, the ready gate opens. Any listener whose initial ZMQ connect has already succeeded transitions to `active` and begins draining buffered events; listeners for workers that are still down remain `pending` until they connect.
 
 If no peers are reachable, the indexer starts with an empty state.
@@ -79,11 +79,15 @@ Both replicas subscribe to the same workers. Replica B recovers A's tree state o
 
 ### Consistency
 
-The dump is a weakly consistent BFS snapshot of the radix tree — concurrent writes may race with the traversal. This is acceptable because:
+Native-ID sources retain a weakly consistent breadth-first snapshot of the radix tree: concurrent writes may race with the traversal. This is acceptable because:
 
 - **Stale blocks** (partially removed branches): live `Remove` events will clean them up.
 - **Missing blocks** (partially added branches): live `Stored` events will add them.
 - The tree converges to the correct state after live events catch up.
+
+For sources with `engine_owned_mm_identity: true`, the service pauses ingestion between batches while it captures the index and normalization state. This keeps native aliases, namespace inheritance, and the raw-event cursor consistent with the recovered entries. Pause/resume also retains this state. A translated source discards entries from an older peer dump that lacks normalization state before processing live events.
+
+A translated source registered without a compatible checkpoint clears that rank's existing entries before starting a fresh normalizer. Its registration can therefore wait for space in the partition's reset queue. Compatible checkpoints preserve recovered state; native sources retain their existing registration behavior. Complete deregistration before replacing a source: cancelling it while an old batch is still draining can leave late updates that require a full resynchronization.
 
 ### Peer Management
 
