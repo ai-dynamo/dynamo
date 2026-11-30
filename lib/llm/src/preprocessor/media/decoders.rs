@@ -92,8 +92,9 @@ mod tests {
         for apply in [false, true] {
             let mut card = MediaDecoder {
                 image: Some(ImageDecoder::default()),
+                #[cfg(feature = "media-ffmpeg")]
+                video: None,
                 apply_exif_orientation: apply,
-                ..Default::default()
             };
             card.image.as_mut().unwrap().apply_exif_orientation = !apply;
             card.configure_image_decoder();
