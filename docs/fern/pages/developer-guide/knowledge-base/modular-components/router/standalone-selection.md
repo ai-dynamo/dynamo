@@ -568,12 +568,12 @@ The selection service needs no other Dynamo component. What the caller must supp
 
 | | Existing vLLM deployment with the selection service | Full Dynamo runtime (frontend with the built-in router) |
 |---|---|---|
-| KV cache events | vLLM publishes them over ZMQ natively; register each endpoint in `kv_events_endpoints` | Dynamo workers publish them; no registration step |
-| Worker catalog | You register workers with `POST /workers` on every replica | Workers are discovered automatically |
+| KV cache events | vLLM publishes them over ZMQ when started with `--kv-events-config` and `"enable_kv_cache_events": true`; register each endpoint in `kv_events_endpoints` | Dynamo workers publish them; no registration step |
+| Worker catalog | You give every replica the same catalog, with `POST /workers` or from a discovery source (see [Worker Registration](#worker-registration)) | Workers are discovered automatically |
 | Forwarding the request | You send it to the selected `endpoint` | The frontend forwards it |
 | Request tracking | You call `prefill_complete` and `DELETE`; a lost or skipped `DELETE` leaves load until expiry | The router tracks the response stream and frees the request when the stream ends |
 | Tokenization | You send `token_ids`, or precomputed hashes | The frontend tokenizes |
-| Leftover load | Removed by absolute age from admission | Removed after the request has made no progress for the lease interval |
+| Leftover load | Removed by absolute age from admission | Removed one to two lease intervals after the request last made progress (five to ten minutes by default) |
 
 ## Peer Planes
 
