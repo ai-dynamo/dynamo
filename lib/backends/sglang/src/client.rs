@@ -233,16 +233,12 @@ const RETRY_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Connect and discover the engine before the worker registers, which fixes
 /// its role and identity.
-///
-/// `bootstrap`: true for synchronous constructors before logging setup;
-/// false for deferred launcher discovery.
 pub(crate) async fn bootstrap_discover(
     endpoint: &GrpcEndpoint,
     transport: &GrpcTransportConfig,
-    bootstrap: bool,
 ) -> Result<EngineInfo, DynamoError> {
     let deadline = startup_deadline(transport.startup_deadline)?;
-    let client = connect(endpoint, transport, deadline, bootstrap).await?;
+    let client = connect(endpoint, transport, deadline).await?;
     let discovery = retry_unavailable(transport.retry_interval, deadline, || {
         let mut client = client.clone();
         async move { discover(&mut client, deadline).await }
@@ -343,19 +339,16 @@ where
     .await
 }
 
-/// `bootstrap`: true for synchronous constructors before logging setup;
-/// false for deferred launcher discovery and `LLMEngine::start`.
 pub async fn connect(
     uri: &GrpcEndpoint,
     cfg: &GrpcTransportConfig,
     deadline: Instant,
-    bootstrap: bool,
 ) -> Result<Client, DynamoError> {
     let cfg = GrpcTransportConfig {
         connections: NonZeroUsize::MIN,
         ..*cfg
     };
-    let pool = connect_pool(uri, cfg, deadline, bootstrap).await?;
+    let pool = connect_pool(uri, cfg, deadline).await?;
     Ok(client_from_channel(pool.next_channel()))
 }
 
@@ -366,11 +359,12 @@ async fn connect_pool(
     uri: &GrpcEndpoint,
     cfg: GrpcTransportConfig,
     deadline: Instant,
-    bootstrap: bool,
 ) -> Result<GrpcChannelPool, DynamoError> {
+    // `false`: the engine connects after logging is set up, so retry warnings
+    // go to tracing.
     timeout_at(
         deadline,
-        GrpcChannelPool::connect("SGLang", uri, cfg, bootstrap),
+        GrpcChannelPool::connect("SGLang", uri, cfg, false),
     )
     .await
     .map_err(|_| {
@@ -394,15 +388,12 @@ pub struct Pool {
 }
 
 impl Pool {
-    // bootstrap=false: Pool::connect's only call site is LLMEngine::start
-    // (lib/backends/sglang/src/engine.rs), after the tracing subscriber is
-    // installed. See connect()'s own doc comment.
     pub async fn connect(
         uri: &GrpcEndpoint,
         cfg: &GrpcTransportConfig,
         deadline: Instant,
     ) -> Result<Self, DynamoError> {
-        let pool = connect_pool(uri, *cfg, deadline, false).await?;
+        let pool = connect_pool(uri, *cfg, deadline).await?;
         let clients = (0..pool.len())
             .map(|_| client_from_channel(pool.next_channel()))
             .collect();

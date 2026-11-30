@@ -152,7 +152,7 @@ impl VllmEngine {
         let bootstrap_deadline = client::startup_deadline(transport.startup_deadline)?;
         tracing::info!(%endpoint, startup_deadline = ?transport.startup_deadline,
             "Discovering vLLM model metadata");
-        let model = bootstrap_discover(endpoint, transport, bootstrap_deadline, false).await?;
+        let model = bootstrap_discover(endpoint, transport, bootstrap_deadline).await?;
         Self::from_discovered(options, model)
     }
 
@@ -756,8 +756,7 @@ impl LLMEngine for VllmEngine {
             "connecting to vLLM gRPC"
         );
         let startup_deadline = client::startup_deadline(self.transport.startup_deadline)?;
-        let client =
-            VllmClient::connect(&self.endpoint, self.transport, startup_deadline, false).await?;
+        let client = VllmClient::connect(&self.endpoint, self.transport, startup_deadline).await?;
         client
             .wait_for_services(
                 &[CONTROL_SERVICE, INFERENCE_SERVICE],
@@ -1501,14 +1500,12 @@ async fn bootstrap_discover(
     endpoint: &GrpcEndpoint,
     transport: GrpcTransportConfig,
     startup_deadline: Instant,
-    bootstrap: bool,
 ) -> Result<DiscoveredModel, DynamoError> {
     let bootstrap_transport = GrpcTransportConfig {
         connections: std::num::NonZeroUsize::MIN,
         ..transport
     };
-    let client =
-        VllmClient::connect(endpoint, bootstrap_transport, startup_deadline, bootstrap).await?;
+    let client = VllmClient::connect(endpoint, bootstrap_transport, startup_deadline).await?;
     client
         .wait_for_services(
             &[CONTROL_SERVICE],

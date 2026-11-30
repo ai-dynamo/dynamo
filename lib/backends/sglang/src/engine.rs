@@ -138,8 +138,7 @@ impl SglangEngine {
         options: SglangEngineOptions,
     ) -> Result<(Self, WorkerConfig), DynamoError> {
         options.validate()?;
-        let discovery =
-            client::bootstrap_discover(&options.endpoint, &options.transport, false).await?;
+        let discovery = client::bootstrap_discover(&options.endpoint, &options.transport).await?;
         Self::from_discovered(options, discovery)
     }
 
