@@ -14,8 +14,8 @@ and Mockers do not depend on testkit. Backend fixtures live in `tests/support/`
 and are local to the integration suite, rather than a public fixture API.
 
 Each top-level Rust file in `testkit/tests/` builds a separate test executable.
-The CPU files separate direct engine calls from child-process startup,
-discovery and shutdown, and from a frontend that dials the engines itself,
+The CPU files separate in-process calls to the engine library from child-process
+startup, discovery and shutdown, and from a frontend that dials the engines itself,
 making each setup easier to follow and run independently.
 
 ## Integration tests
