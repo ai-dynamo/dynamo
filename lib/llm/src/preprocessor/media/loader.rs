@@ -1751,11 +1751,10 @@ mod tests_non_nixl {
 
     #[tokio::test]
     async fn test_transport_failure_is_not_a_policy_rejection() {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        // Reserve the port without listening so other tests cannot take it.
+        let unreachable = tokio::net::TcpSocket::new_v4().unwrap();
+        unreachable.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = unreachable.local_addr().unwrap().port();
 
         let fetcher = MediaFetcher {
             allow_direct_ip: true,
