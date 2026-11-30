@@ -844,7 +844,6 @@ mod tests {
             );
         }
 
-        // Also verify the streaming SSE event-converter entry point records finish_reason.
         let inflight_stream = metrics.create_inflight_guard(
             "test-model",
             Endpoint::ChatCompletions,
