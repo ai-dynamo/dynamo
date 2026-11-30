@@ -174,6 +174,15 @@ pub(crate) trait ControllerHost: Send + Sync + 'static {
 
     fn discard_prepared(&self, prepared: Self::Prepared);
 
+    /// How many workers a group needs before its build starts.
+    ///
+    /// A build that waits for its initial workers holds a build slot while it waits. The
+    /// controller keeps a group below this count queued, so it cannot keep a slot from a
+    /// group that is ready to build.
+    fn min_initial_workers(&self, _representative: &DesiredInstance) -> usize {
+        0
+    }
+
     /// Lists the model cards for a reconciliation snapshot. `query` is the namespace filter's
     /// [`NamespaceFilter::model_query`], so an exact filter lists only its namespace.
     async fn list_instances(&self, query: DiscoveryQuery)
@@ -951,6 +960,11 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             let Some(representative) = members.first().cloned() else {
                 continue;
             };
+            // The group stays queued and takes no build slot. Every membership change runs
+            // this function again.
+            if admitted_ids(&members).len() < self.host.min_initial_workers(&representative) {
+                continue;
+            }
             let video_contract = cohort_video_contract(&members);
             let excludes_images = cohort_excludes_images(&members);
             let fingerprint =
@@ -1429,6 +1443,7 @@ mod tests {
         discarded: AtomicUsize,
         inventory: super::super::worker_inventory::WorkerInventory,
         prepared_replacements: AtomicUsize,
+        min_initial_workers: AtomicUsize,
     }
 
     impl FakeHost {
@@ -1450,6 +1465,7 @@ mod tests {
                     discarded: AtomicUsize::new(0),
                     inventory: Default::default(),
                     prepared_replacements: AtomicUsize::new(0),
+                    min_initial_workers: AtomicUsize::new(0),
                 }),
                 start_rx,
             )
@@ -1500,6 +1516,10 @@ mod tests {
     #[async_trait]
     impl ControllerHost for FakeHost {
         type Prepared = Prepared;
+
+        fn min_initial_workers(&self, _representative: &DesiredInstance) -> usize {
+            self.min_initial_workers.load(Ordering::SeqCst)
+        }
 
         fn normalize(
             &self,
@@ -2005,6 +2025,42 @@ mod tests {
         })
         .await
         .expect("modality cohort lifecycle timed out");
+    }
+
+    /// A group that still waits for its initial workers takes no build slot, so it cannot
+    /// keep a group that is ready from building.
+    #[tokio::test]
+    async fn an_undersized_group_takes_no_build_slot() {
+        const SLOTS: u64 = 8;
+        let in_group = |group: u64, worker: u64| {
+            let mut instance = instance(group * 10 + worker, "same");
+            instance.group_key.model_name = format!("model-{group}");
+            instance
+        };
+        let (host, mut starts) = FakeHost::new();
+        host.min_initial_workers.store(2, Ordering::SeqCst);
+        let mut controller =
+            ModelDiscoveryController::with_max_concurrent_builds(host.clone(), SLOTS as usize);
+
+        // As many one-worker groups as there are build slots, then a group with both workers.
+        for group in 0..SLOTS {
+            controller.apply_added(in_group(group, 1));
+        }
+        let ready = in_group(SLOTS, 1);
+        controller.apply_added(ready.clone());
+        controller.apply_added(in_group(SLOTS, 2));
+        controller.start_queued_builds();
+
+        assert_eq!(starts.recv().await.unwrap().key, ready.group_key);
+        assert_eq!(controller.active_builds, 1);
+        assert!(starts.try_recv().is_err());
+
+        // A second worker makes a waiting group ready, and it builds.
+        let late = in_group(0, 2);
+        controller.apply_added(late.clone());
+        controller.start_queued_builds();
+        assert_eq!(starts.recv().await.unwrap().key, late.group_key);
+        assert_eq!(controller.active_builds, 2);
     }
 
     #[tokio::test]

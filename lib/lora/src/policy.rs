@@ -159,7 +159,15 @@ impl RequestPolicy {
         free: &dyn Fn() -> Vec<u64>,
     ) -> anyhow::Result<Vec<u64>> {
         if candidates.is_empty() {
-            anyhow::bail!("No workers available after LoRA filtering (lora={name})");
+            // No worker can serve the adapter now, for example while the only one that has
+            // it is held. The caller can retry, so this is not an internal error.
+            return Err(DynamoError::builder()
+                .error_type(ErrorType::Unavailable)
+                .message(format!(
+                    "No workers available after LoRA filtering (lora={name})"
+                ))
+                .build()
+                .into());
         }
         let free = free().into_iter().collect::<HashSet<_>>();
         let candidates = candidates
@@ -272,6 +280,11 @@ mod tests {
             error
                 .to_string()
                 .contains("No workers available after LoRA filtering")
+        );
+        // An empty placement is retryable, not an internal error.
+        assert_eq!(
+            error.downcast_ref::<DynamoError>().unwrap().error_type(),
+            ErrorType::Unavailable
         );
         let error = RequestPolicy::free_candidates("adapter", vec![1], &|| vec![2]).unwrap_err();
         assert_eq!(

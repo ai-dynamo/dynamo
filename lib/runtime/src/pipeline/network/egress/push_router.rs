@@ -1070,6 +1070,26 @@ where
         })
     }
 
+    /// Reject a target that automatic routing cannot select: one that local fault detection
+    /// has removed from routing, or one that is held.
+    ///
+    /// For a target that the caller named, use [`Self::ensure_dispatchable`].
+    pub fn ensure_routable(&self, instance_id: u64) -> anyhow::Result<()> {
+        if self
+            .client
+            .routing_instances()
+            .routable_ids()
+            .binary_search(&instance_id)
+            .is_ok()
+        {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "instance_id={instance_id} not found for endpoint {}",
+            self.client.endpoint.id()
+        )
+    }
+
     /// Reject an exact target that local fault detection has removed from routing.
     ///
     /// A held instance passes: automatic routing never selects one, so an exact target that
@@ -3422,6 +3442,9 @@ mod tests {
         router.ensure_dispatchable(1).unwrap();
         router.ensure_dispatchable(2).unwrap();
         assert!(router.ensure_dispatchable(3).is_err());
+        // The check for automatic routing still rejects the held worker.
+        assert!(router.ensure_routable(1).is_err());
+        router.ensure_routable(2).unwrap();
 
         let (selected, _permit) = router.select_exact_target(&42, Some(1)).await.unwrap();
         assert_eq!(selected, 1);

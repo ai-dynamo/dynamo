@@ -129,6 +129,10 @@ pub struct Instance {
     pub request_plane_codec: Option<RequestPlanePayloadCodec>,
     /// Whether this instance is held out of automatic routing. Routers still discover a held
     /// instance and can dispatch a request that names it, but never select it on their own.
+    ///
+    /// A frontend that predates this field ignores it and routes to the instance as before.
+    /// A hold therefore takes effect only when every frontend that can route to the instance
+    /// reads the field, so upgrade those frontends before relying on a hold.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
 }

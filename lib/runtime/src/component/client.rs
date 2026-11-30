@@ -232,8 +232,6 @@ impl RoutingInstances {
         }
     }
 
-    /// This snapshot with new overload state and the same instances.
-    ///
     /// Overload changes on the request path, so this shares the instance lists and ID sets
     /// and recomputes only the overloaded and free IDs.
     fn with_overload(
@@ -259,7 +257,6 @@ impl RoutingInstances {
         }
     }
 
-    /// This snapshot with a new dispatchable set and the same discovery and overload state.
     fn with_dispatchable(&self, dispatchable_ids: Vec<u64>) -> Self {
         Self::from_parts(
             self.discovered_ids.to_vec(),
@@ -673,7 +670,6 @@ pub struct Client {
     reconcile_interval: Duration,
 }
 
-/// The IDs of `instances`, and the IDs of those that are held.
 fn instance_and_held_ids(instances: &[Instance]) -> (Vec<u64>, Vec<u64>) {
     let ids = instances.iter().map(Instance::id).collect();
     let held_ids = instances
