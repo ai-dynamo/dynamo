@@ -63,6 +63,12 @@ pub struct MediaDecoder {
 }
 
 impl MediaDecoder {
+    pub(crate) fn configure_image_decoder(&mut self) {
+        if let Some(image) = &mut self.image {
+            image.apply_exif_orientation = self.apply_exif_orientation;
+        }
+    }
+
     pub(crate) fn warn_if_unavailable_backends(&self) {
         if let Some(image) = &self.image {
             image.warn_if_libjpeg_unavailable();
@@ -80,6 +86,25 @@ pub enum DecodedMediaMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exif_orientation_comes_from_the_card() {
+        for apply in [false, true] {
+            let mut card = MediaDecoder {
+                image: Some(ImageDecoder::default()),
+                #[cfg(feature = "media-ffmpeg")]
+                video: None,
+                apply_exif_orientation: apply,
+            };
+            card.image.as_mut().unwrap().apply_exif_orientation = !apply;
+            card.configure_image_decoder();
+            assert_eq!(card.image.as_ref().unwrap().apply_exif_orientation, apply);
+        }
+
+        let mut card = MediaDecoder::default();
+        card.configure_image_decoder();
+        assert!(card.image.is_none());
+    }
 
     #[test]
     fn exif_orientation_is_off_unless_the_card_sets_it() {
