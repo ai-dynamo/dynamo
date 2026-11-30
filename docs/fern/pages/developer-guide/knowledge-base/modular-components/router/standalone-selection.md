@@ -562,7 +562,7 @@ To monitor for lost updates, poll `GET /loads` on each replica:
 
 Set `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` above your longest expected request. Expiry measures age from admission, so a lower value also removes requests that are still running.
 
-### With an existing vLLM deployment or the full Dynamo runtime
+## Existing vLLM Deployment Or Full Dynamo Runtime
 
 The selection service needs no other Dynamo component. What the caller must supply differs:
 
