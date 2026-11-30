@@ -24,10 +24,9 @@ use crate::engine::{BootstrapHostFallback, SglangEngine, SglangEngineOptions};
 pub fn direct_engine_factory(options: DirectEngineOptions) -> DirectEngineFactory {
     Arc::new(move |spec: &DirectEngineSpec| {
         let options = options.clone();
-        let url = spec.url.clone();
+        let endpoint = GrpcEndpoint::parse(&spec.url, "--engine-url");
         async move {
-            let mut engine_options =
-                SglangEngineOptions::new(GrpcEndpoint::parse(&url, "--engine-url")?);
+            let mut engine_options = SglangEngineOptions::new(endpoint?);
             engine_options.bootstrap_host_fallback = BootstrapHostFallback::EndpointHost;
             let (engine, mut config) = SglangEngine::connect(engine_options).await?;
             options.apply(&mut config);
