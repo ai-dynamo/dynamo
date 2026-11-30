@@ -1535,6 +1535,114 @@ mod tests {
         assert_eq!(overlap_and_hint(true).await, (Some(1), 1));
     }
 
+    /// A context-parallel hybrid (for example KDA + MLA with decode context
+    /// parallelism) publishes its recurrent groups at a block several times
+    /// smaller than the attention block, at the same hash chain. The match ends
+    /// at the deepest attention block whose end every recurrent group holds;
+    /// checkpoints inside an attention block earn nothing.
+    #[tokio::test]
+    async fn smaller_recurrent_blocks_cut_the_match_at_complete_block_ends() {
+        use crate::prelude::{BlockHashOptions, compute_block_hash_for_seq};
+        use dynamo_kv_events::zmq_wire::{
+            BlockHashValue, KvCacheSpecKind, RawKvEvent, ZmqEventNormalizer,
+        };
+
+        let attention_block = 4u32;
+        let tokens: Vec<u32> = (10..22).collect();
+        let worker = WorkerWithDpRank::new(3, 0);
+        let stored = |hashes: Vec<u64>, token_ids: Vec<u32>, block_size: u32, group_idx, kind| {
+            RawKvEvent::BlockStored {
+                block_hashes: hashes.into_iter().map(BlockHashValue::Unsigned).collect(),
+                parent_block_hash: None,
+                token_ids,
+                block_size: block_size as usize,
+                medium: None,
+                lora_name: None,
+                cache_namespace: None,
+                block_mm_infos: None,
+                is_eagle: None,
+                group_idx: Some(group_idx),
+                kv_cache_spec_kind: Some(kind),
+                kv_cache_spec_sliding_window: None,
+                locality: None,
+                ownership: None,
+                session_id: None,
+            }
+        };
+        // Attention blocks end at tokens 4, 8 and 12 (hashes 21, 22, 23). The
+        // recurrent groups hold states at token 4 (hash 21), at token 6 inside
+        // the second attention block (hash 99), and, in two of three groups
+        // only, at token 8 (hash 22).
+        let mut raws = vec![stored(
+            vec![21, 22, 23],
+            tokens.clone(),
+            attention_block,
+            3,
+            KvCacheSpecKind::MlaAttention,
+        )];
+        for group_idx in 0..3 {
+            let mut hashes = vec![21, 99];
+            if group_idx < 2 {
+                hashes.push(22);
+            }
+            raws.push(stored(
+                hashes,
+                tokens[..8].to_vec(),
+                1,
+                group_idx,
+                KvCacheSpecKind::Mamba,
+            ));
+        }
+
+        let indexer = create_indexer(attention_block, 1);
+        let mut normalizer =
+            ZmqEventNormalizer::new(attention_block).with_recurrent_groups(Some(vec![0, 1, 2]));
+        let mut event_id = 0;
+        let mut apply = async |raw| {
+            let Ok(raw) = normalizer.preprocess_with_reason(raw, worker) else {
+                return;
+            };
+            event_id += 1;
+            let event = normalizer
+                .normalize_preprocessed(raw, event_id, worker)
+                .expect("converts")
+                .into_router_event()
+                .expect("router event");
+            indexer.apply_event_routed(event).await.unwrap();
+        };
+        for raw in raws {
+            apply(raw).await;
+        }
+        let overlap = async || {
+            if let Indexer::Single { primary, .. } = &indexer {
+                let _ = primary.flush().await;
+            }
+            let sequence =
+                compute_block_hash_for_seq(&tokens, attention_block, BlockHashOptions::default());
+            indexer
+                .find_tiered_matches(sequence)
+                .await
+                .unwrap()
+                .device
+                .overlap_scores
+                .scores
+                .get(&worker)
+                .copied()
+        };
+        assert_eq!(overlap().await, Some(1));
+
+        // The last group's state at token 8 completes the second checkpoint.
+        apply(stored(
+            vec![22],
+            tokens[4..8].to_vec(),
+            1,
+            2,
+            KvCacheSpecKind::Mamba,
+        ))
+        .await;
+        assert_eq!(overlap().await, Some(2));
+    }
+
     /// Dump every tier's events from a populated indexer, replay through a
     /// fresh indexer with `apply_event_routed`, and assert the tiered query
     /// result is identical. This is the peer-recovery round trip: it would

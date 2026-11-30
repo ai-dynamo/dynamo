@@ -365,7 +365,13 @@ impl ZmqEventNormalizer {
         // the history: the engine behind this worker may come back with a
         // different block size.
         match &raw {
-            RawKvEvent::BlockStored { block_size, .. } => {
+            // A recurrent group publishes at its own block size. Context
+            // parallelism scales only the attention block, so a hybrid model's
+            // recurrent blocks can be smaller than the indexer block without
+            // being a partial tail of the attention chain.
+            RawKvEvent::BlockStored { block_size, .. }
+                if self.recurrent_group(metadata, worker.dp_rank).is_none() =>
+            {
                 if let Some(reason) = self.filter_partial_block(*block_size, worker) {
                     return Err(reason);
                 }
