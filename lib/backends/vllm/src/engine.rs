@@ -73,9 +73,12 @@ pub struct VllmEngineOptions {
     /// for vLLM versions that compile them.
     pub structural_tag: Option<StructuralTagFlag>,
     /// The caller's worker settings, including its disaggregation role, which
-    /// vLLM does not report. [`VllmEngine::connect`] fills in the model and
-    /// served name that vLLM reports. It sets `structural_tag` from the option
-    /// above, not from this field.
+    /// vLLM does not report. [`VllmEngine::connect`] replaces `model_name`,
+    /// `served_model_name` and `model_input` with what vLLM reports, a
+    /// disaggregated role's `component` with that role's, and `rl_metadata`
+    /// with vLLM's (unset unless `enable_rl`). An encode worker has
+    /// `enable_kv_routing` off. `structural_tag` comes from the option above,
+    /// not from this field.
     pub worker: WorkerConfig,
 }
 
