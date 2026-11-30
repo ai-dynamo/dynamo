@@ -15,8 +15,9 @@ const INSTANCE_ID_MASK: u64 = 0x001F_FFFF_FFFF_FFFFu64;
 const MAIN_CONTAINER_NAME: &str = "main";
 
 /// Pod readiness gate that holds a worker Pod NotReady until every required frontend can route
-/// to it. A Pod that lists the gate is discovered as held from the moment its containers are
-/// ready, so frontends can prepare its pipeline, and becomes routable when the Pod is Ready.
+/// to it. A process that discovers held Pods sees a Pod that lists the gate as held from the
+/// moment its containers are ready, so it can prepare the worker's pipeline, and as routable
+/// when the Pod is Ready.
 pub(super) const FRONTEND_ADMITTED_GATE: &str = "nvidia.com/dynamo-frontend-admitted";
 
 /// Kube discovery mode.
@@ -169,23 +170,23 @@ fn has_frontend_gate(pod: &Pod) -> bool {
         })
 }
 
-/// Extract (instance_id, cr_name, pod_uid, held) for a Pod that lists [`FRONTEND_ADMITTED_GATE`]
-/// and whose containers are ready.
+/// Pod mode, read from the Pod itself: (instance_id, cr_name, pod_uid, held).
 ///
-/// An EndpointSlice reports such a Pod not ready until the gate passes, and cannot tell that
-/// from a Pod whose containers are not ready. The Pod can, so a gated Pod is read here for both
-/// its held and its routable state. Returns `None` for a Pod without the gate, which leaves it
-/// to its EndpointSlice, and for a terminating Pod, which an EndpointSlice also reports not
-/// ready.
-pub(super) fn extract_gated_pod(pod: &Pod) -> Option<(u64, String, String, bool)> {
-    if !has_frontend_gate(pod)
-        || pod.metadata.deletion_timestamp.is_some()
-        || !pod_condition_is_true(pod, "ContainersReady")
-    {
+/// A Ready Pod is routable and a terminating Pod is unknown, which is what the Pod's
+/// EndpointSlice reports. The Pod adds one state the EndpointSlice cannot tell from a Pod whose
+/// containers are not ready: a Pod that lists [`FRONTEND_ADMITTED_GATE`], has ready containers
+/// and is not Ready is held. Any other Pod that is not Ready stays unknown.
+pub(super) fn extract_pod(pod: &Pod) -> Option<(u64, String, String, bool)> {
+    if pod.metadata.deletion_timestamp.is_some() {
         return None;
     }
-    // The Pod is routable when it is Ready, as its EndpointSlice reports it.
-    let held = !pod_condition_is_true(pod, "Ready");
+    let held = if pod_condition_is_true(pod, "Ready") {
+        false
+    } else if has_frontend_gate(pod) && pod_condition_is_true(pod, "ContainersReady") {
+        true
+    } else {
+        return None;
+    };
     let pod_name = pod.metadata.name.as_deref()?;
     let pod_uid = pod.metadata.uid.as_deref().filter(|uid| !uid.is_empty())?;
     let target = KubeDiscoveryTarget::Pod(pod_name.to_string());
@@ -257,7 +258,7 @@ pub(super) struct PodInfo {
     pub target: KubeDiscoveryTarget,
     /// Whether this process discovers worker Pods that wait on [`FRONTEND_ADMITTED_GATE`], as
     /// held instances. Read from DYN_KUBE_DISCOVERY_HELD_PODS. Off, such a Pod stays unknown
-    /// until it is Ready.
+    /// until it is Ready. On, the process reads readiness from Pods in both discovery modes.
     pub discover_held_pods: bool,
 }
 
@@ -428,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn gated_pod_is_held_from_containers_ready_until_pod_ready() {
+    fn pod_is_held_behind_the_gate_and_routable_when_ready() {
         let instance_id = hash_pod_name("worker-a");
         let entry = |held| {
             Some((
@@ -440,33 +441,37 @@ mod tests {
         };
 
         // Containers not ready yet: nothing to discover.
-        assert_eq!(extract_gated_pod(&pod(true, &[])), None);
+        assert_eq!(extract_pod(&pod(true, &[])), None);
         // Locally ready, waiting on the gate: held.
-        assert_eq!(
-            extract_gated_pod(&pod(true, &["ContainersReady"])),
-            entry(true)
-        );
+        assert_eq!(extract_pod(&pod(true, &["ContainersReady"])), entry(true));
         // The gate condition alone does not make the Pod Ready; the kubelet decides.
         assert_eq!(
-            extract_gated_pod(&pod(true, &["ContainersReady", FRONTEND_ADMITTED_GATE])),
+            extract_pod(&pod(true, &["ContainersReady", FRONTEND_ADMITTED_GATE])),
             entry(true)
         );
         assert_eq!(
-            extract_gated_pod(&pod(true, &["ContainersReady", "Ready"])),
+            extract_pod(&pod(true, &["ContainersReady", "Ready"])),
             entry(false)
         );
 
-        // A terminating Pod is gone, as it is from its EndpointSlice.
-        let mut terminating = pod(true, &["ContainersReady", "Ready"]);
-        terminating.metadata.deletion_timestamp = Some(Time(Default::default()));
-        assert_eq!(extract_gated_pod(&terminating), None);
-
-        // A Pod without the gate is left to its EndpointSlice.
-        assert_eq!(extract_gated_pod(&pod(false, &["ContainersReady"])), None);
+        // A Pod without the gate is never held: unknown until it is Ready, as its
+        // EndpointSlice reports it.
+        assert_eq!(extract_pod(&pod(false, &["ContainersReady"])), None);
         assert_eq!(
-            extract_gated_pod(&pod(false, &["ContainersReady", "Ready"])),
-            None
+            extract_pod(&pod(false, &["ContainersReady", "Ready"])),
+            entry(false)
         );
+
+        // A terminating Pod is gone, with or without the gate, held or Ready.
+        for (gated, conditions) in [
+            (true, &["ContainersReady"][..]),
+            (true, &["ContainersReady", "Ready"][..]),
+            (false, &["ContainersReady", "Ready"][..]),
+        ] {
+            let mut terminating = pod(gated, conditions);
+            terminating.metadata.deletion_timestamp = Some(Time(Default::default()));
+            assert_eq!(extract_pod(&terminating), None);
+        }
     }
 
     #[test]
