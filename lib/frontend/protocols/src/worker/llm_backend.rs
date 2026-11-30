@@ -526,7 +526,7 @@ mod tests {
         "extra_args": {"custom": true},
         "completion_usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
         "engine_data": {"raw": [1, 2, 3]},
-        "routing_data": {"token_ids": [7, 8]}
+        "routing_data": {"token_ids": [7, 8], "choice": {"index": 1, "worker_id": {"prefill_worker_id": 10, "decode_worker_id": 20}, "prefill_worker_type": "prefill", "decode_worker_type": "decode"}}
     }"#;
 
     /// Every field of the engine's and the backend's output keeps its JSON shape, whatever
