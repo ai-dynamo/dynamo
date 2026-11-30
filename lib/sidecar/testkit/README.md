@@ -120,8 +120,11 @@ Build the sidecar binary and run the testkit together from the repository root:
 CUDA_VISIBLE_DEVICES= HF_HUB_OFFLINE=1 \
   cargo test --locked -p dynamo-vllm-sidecar -p dynamo-sglang-sidecar \
     -p dynamo-trtllm-sidecar -p dynamo-lpx-sidecar \
+    -p dynamo-sglang -p dynamo-vllm \
     -p dynamo-sidecar-testkit
 ```
+
+`dynamo-sglang` and `dynamo-vllm` hold the SGLang and vLLM engines that those two sidecars host, and the engines' unit tests.
 
 Use normal test parallelism. These suites need a Linux host with the repository's
 Rust build prerequisites, permission to bind loopback sockets and spawn child
