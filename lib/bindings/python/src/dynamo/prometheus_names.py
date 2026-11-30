@@ -82,6 +82,8 @@ class frontend_perf:
     DETOKENIZE_TOKEN_COUNT = "detokenize_token_count"
     # Event loop delay canary (sleep 10ms, measure drift)
     EVENT_LOOP_DELAY_SECONDS = "event_loop_delay_seconds"
+    # Console log lines dropped because stderr was not read fast enough
+    CONSOLE_LOG_DROPPED_LINES_TOTAL = "console_log_dropped_lines_total"
     # Count of event loop stalls (delay > 5ms)
     EVENT_LOOP_STALL_TOTAL = "event_loop_stall_total"
 

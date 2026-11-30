@@ -19,7 +19,7 @@ default = []
 integration = []
 velo-ucx = ["velo/ucx"]
 testing-etcd = [] # Tests that require an active ETCD server
-# White-box helpers for cross-crate lifecycle tests. Never enabled by a normal build.
+# White-box helpers for cross-crate lifecycle tests and benches. Never enabled by a normal build.
 testing = []
 tokio-console = ["dep:console-subscriber", "tokio/tracing"]
 compute-validation = [] # Enable validation and timing for compute macros
@@ -160,3 +160,8 @@ harness = false
 [[bench]]
 name = "ingress_allocations"
 harness = false
+
+[[bench]]
+name = "console_log_writer"
+harness = false
+required-features = ["testing"]

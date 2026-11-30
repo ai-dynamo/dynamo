@@ -76,3 +76,7 @@ The frontend's request metrics live in `dynamo-http-server`; their rules are in 
 ## Decision Cleanup Diagnostics
 
 Report decision cleanup overruns through the request-correlated warning, not a separate metric until a continuous consumer is identified. Preserve the current tracing span when spawning cleanup, and retain admission until local work finishes. Use the warning to investigate overdue cleanup; it does not prove physical GPU settlement. This diagnostic adds no Prometheus series.
+
+## Console Log Drops
+
+`dynamo_frontend_console_log_dropped_lines_total` (counter, experimental) counts console log lines the frontend dropped because stderr was not read fast enough. Console lines reach stderr through a bounded queue (`lib/runtime/src/logging/console_writer.rs`, sized by `DYN_LOGGING_CONSOLE_QUEUE_LINES`), so a slow log reader loses lines instead of blocking requests. `http/service/service_v2.rs` registers the counter with the other async-runtime health metrics, and their sampling loop (`lib/runtime/src/metrics/tokio_perf.rs`) copies the writer's drop count into it. Alert on a nonzero `increase()`: the frontend's logs for that window are incomplete, so give the log reader more throughput or the queue more room.

@@ -17,8 +17,10 @@
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
+};
+use std::sync::{Arc, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use tracing_subscriber::fmt::MakeWriter;
@@ -27,6 +29,51 @@ use tracing_subscriber::fmt::MakeWriter;
 const DEFAULT_CONSOLE_QUEUE_LINES: usize = 65_536;
 const DROP_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the writer thread lets lines collect after a line wakes it. Waking
+/// it costs the logging thread a syscall, so a steady stream of lines pays that
+/// once per batch instead of once per line.
+const BATCH_DELAY: Duration = Duration::from_millis(1);
+
+/// Incremented in the child of every fork(), so a writer can tell that its
+/// thread stayed in the parent without a getpid() syscall per line.
+static FORK_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn count_fork_in_child() {
+    FORK_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+fn fork_generation() -> u64 {
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(|| {
+        // SAFETY: registers a plain `extern "C"` function with no captured state;
+        // it only touches an atomic, which is safe in a forked child.
+        unsafe {
+            libc::pthread_atfork(None, None, Some(count_fork_in_child));
+        }
+    });
+    FORK_GENERATION.load(Ordering::Relaxed)
+}
+
+/// Writes to fd 2 without taking the std stderr lock. A forked child inherits
+/// that lock still held if another thread, such as the writer thread, held it
+/// at fork(), and no thread in the child would ever release it.
+fn write_stderr_unlocked(mut buf: &[u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        // SAFETY: `buf` is a live slice of `buf.len()` bytes.
+        let written = unsafe { libc::write(libc::STDERR_FILENO, buf.as_ptr().cast(), buf.len()) };
+        match written {
+            n if n > 0 => buf = &buf[n as usize..],
+            0 => return Err(io::ErrorKind::WriteZero.into()),
+            _ => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 enum Message {
     Line(Vec<u8>),
@@ -37,11 +84,11 @@ struct Inner {
     tx: SyncSender<Message>,
     dropped: Arc<AtomicU64>,
     // The writer thread does not survive fork(); a forked child writes directly.
-    owner_pid: u32,
+    fork_generation: u64,
 }
 
 #[derive(Clone)]
-pub(crate) struct NonBlockingWriter {
+pub struct NonBlockingWriter {
     inner: Arc<Inner>,
 }
 
@@ -50,7 +97,8 @@ impl NonBlockingWriter {
     /// a line reporting how many since the previous notice, and the writer
     /// thread writes it to `sink` directly: at the first drop it sees, then at
     /// most once per `report_interval`.
-    fn spawn<W, N>(mut sink: W, capacity: usize, report_interval: Duration, notice: N) -> Self
+    #[doc(hidden)]
+    pub fn spawn<W, N>(mut sink: W, capacity: usize, report_interval: Duration, notice: N) -> Self
     where
         W: Write + Send + 'static,
         N: Fn(u64) -> Vec<u8> + Send + 'static,
@@ -67,14 +115,18 @@ impl NonBlockingWriter {
             inner: Arc::new(Inner {
                 tx,
                 dropped,
-                owner_pid: std::process::id(),
+                fork_generation: fork_generation(),
             }),
         }
     }
 
+    fn forked(&self) -> bool {
+        FORK_GENERATION.load(Ordering::Relaxed) != self.inner.fork_generation
+    }
+
     fn enqueue(&self, buf: &[u8]) -> io::Result<()> {
-        if std::process::id() != self.inner.owner_pid {
-            return io::stderr().write_all(buf);
+        if self.forked() {
+            return write_stderr_unlocked(buf);
         }
         match self.inner.tx.try_send(Message::Line(buf.to_vec())) {
             Ok(()) => Ok(()),
@@ -89,7 +141,7 @@ impl NonBlockingWriter {
     /// Waits until every line queued before this call has been written.
     /// Returns false if that did not happen within `timeout`.
     pub(crate) fn flush(&self, timeout: Duration) -> bool {
-        if std::process::id() != self.inner.owner_pid {
+        if self.forked() {
             return true;
         }
         let deadline = Instant::now() + timeout;
@@ -126,17 +178,28 @@ fn drain<W: Write, N: Fn(u64) -> Vec<u8>>(
     let mut reported = 0;
     let mut last_report: Option<Instant> = None;
     loop {
-        match rx.recv_timeout(report_interval) {
+        let message = match rx.try_recv() {
+            Ok(message) => Some(message),
+            Err(TryRecvError::Disconnected) => return,
+            Err(TryRecvError::Empty) => match rx.recv_timeout(report_interval) {
+                Ok(message) => {
+                    std::thread::sleep(BATCH_DELAY);
+                    Some(message)
+                }
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            },
+        };
+        match message {
             // Nothing useful can be done if stderr itself fails.
-            Ok(Message::Line(line)) => {
+            Some(Message::Line(line)) => {
                 let _ = sink.write_all(&line);
             }
-            Ok(Message::Flush(ack)) => {
+            Some(Message::Flush(ack)) => {
                 let _ = sink.flush();
                 let _ = ack.try_send(());
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+            None => {}
         }
         let total = dropped.load(Ordering::Relaxed);
         if total > reported && last_report.is_none_or(|at| at.elapsed() >= report_interval) {
@@ -354,11 +417,71 @@ mod tests {
             inner: Arc::new(Inner {
                 tx,
                 dropped: writer.inner.dropped.clone(),
-                owner_pid: std::process::id(),
+                fork_generation: fork_generation(),
             }),
         };
         let mut w: &NonBlockingWriter = &orphan;
         assert!(w.write_all(b"").is_ok());
         assert_eq!(orphan.dropped(), 0);
+    }
+
+    #[test]
+    fn a_forked_child_writes_directly_even_with_stderr_locked() {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::os::fd::AsRawFd;
+
+        let sink = SharedSink::default();
+        let writer =
+            NonBlockingWriter::spawn(sink.clone(), 4, Duration::from_secs(60), |_| Vec::new());
+        let mut child_stderr = tempfile::tempfile().unwrap();
+
+        // Fork while another thread holds the std stderr lock, as the writer
+        // thread does while it writes a line.
+        let (locked_tx, locked_rx) = sync_channel(0);
+        let (release_tx, release_rx) = sync_channel::<()>(0);
+        let holder = std::thread::spawn(move || {
+            let _stderr = io::stderr().lock();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        // SAFETY: the child calls only async-signal-safe functions, then `_exit`.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            let mut w: &NonBlockingWriter = &writer;
+            let ok = unsafe { libc::dup2(child_stderr.as_raw_fd(), libc::STDERR_FILENO) } >= 0
+                && writer.forked()
+                && w.write_all(b"from the child\n").is_ok();
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        }
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(child > 0, "fork failed: {}", io::Error::last_os_error());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut status = 0;
+        // SAFETY: waits for, and if it hangs kills, the child forked above.
+        while unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) } != child {
+            if Instant::now() > deadline {
+                unsafe {
+                    libc::kill(child, libc::SIGKILL);
+                    libc::waitpid(child, &mut status, 0);
+                }
+                panic!("the forked child hung writing a log line");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "child status {status}"
+        );
+
+        let mut written = String::new();
+        child_stderr.seek(SeekFrom::Start(0)).unwrap();
+        child_stderr.read_to_string(&mut written).unwrap();
+        assert_eq!(written, "from the child\n");
+        assert!(!writer.forked());
+        assert!(writer.flush(Duration::from_secs(5)));
+        assert!(sink.0.lock().unwrap().is_empty());
     }
 }

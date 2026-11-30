@@ -106,6 +106,9 @@ use crate::otlp::{
 use crate::telemetry::{LIFECYCLE_TARGET, lifecycle_tracing_enabled};
 
 mod console_writer;
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub use console_writer::NonBlockingWriter;
 pub use console_writer::console_dropped_lines;
 
 /// Default log level
