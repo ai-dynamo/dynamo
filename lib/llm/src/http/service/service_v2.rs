@@ -53,9 +53,9 @@ use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 
 use crate::frontend_config::{
-    ChatTemplateDefaults, DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, FrontendApiConfig,
-    MediaRejectionConfig, MetricsConfig,
+    ChatTemplateDefaults, FrontendApiConfig, MediaRejectionConfig, MetricsConfig,
 };
+use crate::protocols::openai::validate::DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION;
 
 /// State used to select the error format for unmatched routes.
 #[derive(Clone)]

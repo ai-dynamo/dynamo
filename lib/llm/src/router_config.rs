@@ -123,3 +123,115 @@ impl RouterConfig {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_threshold_config_default_is_not_configured() {
+        let config = LoadThresholdConfig::default();
+        assert!(!config.is_configured());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn load_threshold_config_validates_decode_fraction() {
+        for threshold in [0.0, 0.85, 1.0] {
+            let config = LoadThresholdConfig {
+                active_decode_blocks_threshold: Some(threshold),
+                ..Default::default()
+            };
+            assert!(config.validate().is_ok(), "threshold={threshold}");
+        }
+
+        for threshold in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let config = LoadThresholdConfig {
+                active_decode_blocks_threshold: Some(threshold),
+                ..Default::default()
+            };
+            let error = config.validate().unwrap_err();
+            assert!(
+                error.contains("active_decode_blocks_threshold"),
+                "threshold={threshold}, error={error}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_threshold_config_validates_prefill_fraction() {
+        for threshold in [0.0, 0.9, 64.0] {
+            let config = LoadThresholdConfig {
+                active_prefill_tokens_threshold_frac: Some(threshold),
+                ..Default::default()
+            };
+            assert!(config.validate().is_ok(), "threshold={threshold}");
+        }
+
+        for threshold in [-0.1, f64::NAN, f64::INFINITY] {
+            let config = LoadThresholdConfig {
+                active_prefill_tokens_threshold_frac: Some(threshold),
+                ..Default::default()
+            };
+            let error = config.validate().unwrap_err();
+            assert!(
+                error.contains("active_prefill_tokens_threshold_frac"),
+                "threshold={threshold}, error={error}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_threshold_config_decode_only_is_configured() {
+        let config = LoadThresholdConfig {
+            active_decode_blocks_threshold: Some(0.85),
+            ..Default::default()
+        };
+        assert!(config.is_configured());
+    }
+
+    #[test]
+    fn load_threshold_config_prefill_tokens_only_is_configured() {
+        let config = LoadThresholdConfig {
+            active_prefill_tokens_threshold: Some(10_000),
+            ..Default::default()
+        };
+        assert!(config.is_configured());
+    }
+
+    #[test]
+    fn load_threshold_config_prefill_frac_only_is_configured() {
+        let config = LoadThresholdConfig {
+            active_prefill_tokens_threshold_frac: Some(0.9),
+            ..Default::default()
+        };
+        assert!(config.is_configured());
+    }
+
+    #[test]
+    fn load_threshold_config_all_set_is_configured() {
+        let config = LoadThresholdConfig {
+            active_decode_blocks_threshold: Some(0.85),
+            active_prefill_tokens_threshold: Some(10_000),
+            active_prefill_tokens_threshold_frac: Some(0.9),
+        };
+        assert!(config.is_configured());
+    }
+
+    #[test]
+    fn busy_thresholds_from_load_threshold_config() {
+        let config = LoadThresholdConfig {
+            active_decode_blocks_threshold: Some(0.9),
+            active_prefill_tokens_threshold: Some(u64::MAX),
+            active_prefill_tokens_threshold_frac: Some(0.5),
+        };
+        let thresholds = BusyThresholds::from(config);
+        assert_eq!(thresholds.decode_busy_threshold_frac(), Some(0.9));
+        assert_eq!(thresholds.prefill_busy_threshold(), Some(usize::MAX));
+        assert_eq!(thresholds.prefill_busy_threshold_frac(), Some(0.5));
+        assert_eq!(
+            BusyThresholds::from(LoadThresholdConfig::default()),
+            BusyThresholds::default()
+        );
+    }
+}

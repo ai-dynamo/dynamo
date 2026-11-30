@@ -126,7 +126,7 @@ fn apply_request_tool_call_parsing_options(
 /// Layer the frontend's default chat template kwargs under the request's own. The chat
 /// handlers call this before they resolve thinking controls, so every later reader sees
 /// the merged request.
-pub(crate) fn apply_chat_template_defaults(
+pub fn apply_chat_template_defaults(
     defaults: &ChatTemplateDefaults,
     request: &mut NvCreateChatCompletionRequest,
 ) {

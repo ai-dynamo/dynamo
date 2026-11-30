@@ -24,11 +24,16 @@ pub use dynamo_protocols::validation::vllm::{
 };
 
 use dynamo_runtime::config::{
-    env_is_truthy, environment_names::llm::DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS,
+    env_is_truthy,
+    environment_names::llm::{
+        DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS,
+    },
 };
 use serde_json::Value;
 
-use crate::frontend_config::DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION;
+/// Process-wide strict-schema policy, initialized before the HTTP service accepts requests.
+pub(crate) static DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION: LazyLock<bool> =
+    LazyLock::new(|| env_is_truthy(DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION));
 
 use super::{
     common_ext::{CommonExt, CommonExtProvider, extract_guided_decoding_options},

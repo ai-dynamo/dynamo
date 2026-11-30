@@ -4905,55 +4905,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pairs_only_qwen3_coder_with_qwen3() {
-        assert_eq!(
-            configured_family(Some("qwen3_coder"), Some("qwen3")),
-            Some(QWEN3_UNIFIED_FAMILY)
-        );
-        // A single configured half selects the same family.
-        assert_eq!(configured_family(Some("qwen3_coder"), None), Some("qwen3"));
-        assert_eq!(configured_family(None, Some("qwen3")), Some("qwen3"));
-        assert_eq!(configured_family(None, None), None);
-        // Right tool parser, wrong reasoning family.
-        assert_eq!(
-            configured_family(Some("qwen3_coder"), Some("deepseek_r1")),
-            None
-        );
-        // Right reasoning parser, wrong tool family.
-        assert_eq!(configured_family(Some("kimi_k2"), Some("qwen3")), None);
-        // The canonical name and Dynamo tool alias select the same owner.
-        assert_eq!(
-            configured_family(Some("qwen3"), Some("qwen3")),
-            Some("qwen3")
-        );
-    }
-
-    #[test]
-    fn nemotron_pairs_qwen3_coder_with_nemotron_v3_reasoning() {
-        // The released reasoning parser also answers to `nemotron3`; the canonical
-        // spelling is covered by `eight_family_routing_all_modes`.
-        assert_eq!(
-            configured_family(Some("qwen3_coder"), Some("nemotron3")),
-            Some(NEMOTRON_V3_UNIFIED_FAMILY)
-        );
-        assert_eq!(
-            configured_family(None, Some("nemotron3")),
-            Some(NEMOTRON_V3_UNIFIED_FAMILY)
-        );
-        // The reverse pairing (Nemotron tool half, Qwen reasoning) names no owner.
-        assert_eq!(configured_family(Some("nemotron_v3"), Some("qwen3")), None);
-        assert_eq!(
-            configured_family(Some("kimi_k2"), Some("nemotron_v3")),
-            None
-        );
-        // The older Nemotron JSON tool grammar is not the shared XML one.
-        assert_eq!(
-            configured_family(Some("qwen3_coder"), Some("nemotron_nano")),
-            None
-        );
-    }
-
-    #[test]
     fn nemotron_prefill_defaults_to_reasoning_unless_the_request_disables_it() {
         assert_eq!(
             stream_prefill(NEMOTRON_V3_UNIFIED_FAMILY, true),

@@ -74,8 +74,6 @@ use crate::local_model::runtime_config::{
 };
 use crate::media_config::MediaDecoder;
 #[cfg(feature = "mm-routing")]
-use crate::media_config::MediaFetcher;
-#[cfg(feature = "mm-routing")]
 use crate::model_card::ModelInfoType;
 use crate::model_card::{ModelDeploymentCard, ModelInfo, PromptFormatterArtifact};
 #[cfg(feature = "mm-routing")]
@@ -201,7 +199,7 @@ enum ImageDimFetchFailure {
 #[cfg(feature = "mm-routing")]
 impl ImageDimFetchFailure {
     fn from_error(error: anyhow::Error) -> Self {
-        if MediaFetcher::is_policy_rejection(&error) {
+        if crate::preprocessor::media::is_policy_rejection(&error) {
             Self::InvalidArgument(error.to_string())
         } else {
             Self::Recoverable(error.to_string())
@@ -4837,7 +4835,7 @@ impl OpenAIPreprocessor {
                         });
                     }
                     Err(e) => {
-                        if MediaFetcher::is_policy_rejection(&e) {
+                        if crate::preprocessor::media::is_policy_rejection(&e) {
                             return Err(e);
                         }
                         // Redact `data:` URIs to just the media-type prefix —
@@ -5545,9 +5543,7 @@ impl OpenAIPreprocessor {
                 .timeout(DIM_FETCH_TIMEOUT)
                 .send()
                 .await
-                .map_err(|error| {
-                    crate::media_config::MediaFetcher::map_fetch_error(error.into())
-                })?;
+                .map_err(|error| crate::preprocessor::media::map_fetch_error(error.into()))?;
             let status = resp.status();
             // Require 206 Partial Content — if the origin ignored the
             // Range header and answered 200 OK, `.bytes()` would buffer
@@ -15195,7 +15191,7 @@ mod tests {
             "video": {"num_frames": 2}
         }))
         .unwrap();
-        let media_fetcher = MediaFetcher {
+        let media_fetcher = crate::media_config::MediaFetcher {
             allow_direct_ip: true,
             allow_direct_port: true,
             allow_private_ips: true,
@@ -21126,12 +21122,14 @@ mod tests {
             "media destination rejected by SSRF policy",
         ));
         let terminal = terminal.to_error();
-        assert!(MediaFetcher::is_policy_rejection(&terminal));
+        assert!(crate::preprocessor::media::is_policy_rejection(&terminal));
 
         let recoverable =
             ImageDimFetchFailure::from_error(anyhow::anyhow!("image header was truncated"));
         let recoverable = recoverable.to_error();
-        assert!(!MediaFetcher::is_policy_rejection(&recoverable));
+        assert!(!crate::preprocessor::media::is_policy_rejection(
+            &recoverable
+        ));
     }
 
     /// The gather loop applies the workers' data: URL cap on the path that
@@ -21236,7 +21234,7 @@ mod tests {
             .await
             .expect_err("URL-passthrough must stop at the policy rejection");
 
-        assert!(MediaFetcher::is_policy_rejection(&error));
+        assert!(crate::preprocessor::media::is_policy_rejection(&error));
     }
 
     /// Object-store and file URLs are backend-owned passthrough schemes, so a
@@ -21256,7 +21254,7 @@ mod tests {
             .await
             .expect_err("a non-fetchable scheme cannot yield dimensions");
             assert!(
-                !MediaFetcher::is_policy_rejection(&error),
+                !crate::preprocessor::media::is_policy_rejection(&error),
                 "{url} must be a skippable dim-fetch failure, not a terminal 4xx: {error:#}"
             );
         }

@@ -189,13 +189,39 @@ fn image_fetch_error(error: anyhow::Error) -> anyhow::Error {
     media_input_error(public, error)
 }
 
+pub(crate) fn is_policy_rejection(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<DynamoError>()
+            .is_some_and(|err| err.error_type() == ErrorType::InvalidArgument)
+    })
+}
+
+/// Restore policy classification when reqwest hides a redirect cause.
+pub(crate) fn map_fetch_error(error: anyhow::Error) -> anyhow::Error {
+    if is_policy_rejection(&error) {
+        return error;
+    }
+
+    let is_redirect_failure = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_redirect)
+    });
+    if is_redirect_failure {
+        // reqwest also uses this category for malformed redirects, so do
+        // not claim that policy validation was necessarily the cause.
+        return policy_rejection(format!(
+            "Media URL redirect was not followed (blocked destination, \
+             redirect limit, or invalid redirect): {error}"
+        ))
+        .into();
+    }
+    error
+}
+
 /// URL policy and HTTP client construction for a [`MediaFetcher`] configuration.
 pub trait MediaFetcherPolicy {
-    fn is_policy_rejection(error: &anyhow::Error) -> bool;
-
-    /// Restore policy classification when reqwest hides a redirect cause.
-    fn map_fetch_error(error: anyhow::Error) -> anyhow::Error;
-
     fn check_if_url_allowed(&self, url: &url::Url) -> Result<()>;
 
     /// Full policy check: runs `check_if_url_allowed` and, for hostname
@@ -206,42 +232,15 @@ pub trait MediaFetcherPolicy {
     ) -> impl Future<Output = Result<()>> + Send;
 
     /// Build a `reqwest::Client` that enforces this fetcher's policy on every
-    /// request and every redirect hop.
+    /// request *and* every redirect hop: blocklist DNS resolution, redirect
+    /// revalidation against `check_if_url_allowed`, and the configured
+    /// user-agent / timeout. Callers that want a single security contract
+    /// across every outbound HTTP request in the frontend should reuse this
+    /// — the connection pool stays warm and SSRF policy can't be bypassed.
     fn build_http_client(&self) -> Result<reqwest::Client>;
 }
 
 impl MediaFetcherPolicy for MediaFetcher {
-    fn is_policy_rejection(error: &anyhow::Error) -> bool {
-        error.chain().any(|cause| {
-            cause
-                .downcast_ref::<DynamoError>()
-                .is_some_and(|err| err.error_type() == ErrorType::InvalidArgument)
-        })
-    }
-
-    /// Restore policy classification when reqwest hides a redirect cause.
-    fn map_fetch_error(error: anyhow::Error) -> anyhow::Error {
-        if Self::is_policy_rejection(&error) {
-            return error;
-        }
-
-        let is_redirect_failure = error.chain().any(|cause| {
-            cause
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(reqwest::Error::is_redirect)
-        });
-        if is_redirect_failure {
-            // reqwest also uses this category for malformed redirects, so do
-            // not claim that policy validation was necessarily the cause.
-            return policy_rejection(format!(
-                "Media URL redirect was not followed (blocked destination, \
-                 redirect limit, or invalid redirect): {error}"
-            ))
-            .into();
-        }
-        error
-    }
-
     fn check_if_url_allowed(&self, url: &url::Url) -> Result<()> {
         if !matches!(url.scheme(), "http" | "https" | "data") {
             return Err(policy_rejection("Only HTTP(S) and data URLs are allowed").into());
@@ -309,8 +308,6 @@ impl MediaFetcherPolicy for MediaFetcher {
         Ok(())
     }
 
-    /// Full policy check: runs `check_if_url_allowed` and, for hostname
-    /// URLs, resolves DNS and checks each resulting IP against the blocked ranges.
     async fn check_if_url_allowed_with_dns(&self, url: &url::Url) -> Result<()> {
         self.check_if_url_allowed(url)?;
 
@@ -341,12 +338,6 @@ impl MediaFetcherPolicy for MediaFetcher {
         Ok(())
     }
 
-    /// Build a `reqwest::Client` that enforces this fetcher's policy on every
-    /// request *and* every redirect hop: blocklist DNS resolution, redirect
-    /// revalidation against `check_if_url_allowed`, and the configured
-    /// user-agent / timeout. Callers that want a single security contract
-    /// across every outbound HTTP request in the frontend should reuse this
-    /// — the connection pool stays warm and SSRF policy can't be bypassed.
     fn build_http_client(&self) -> Result<reqwest::Client> {
         let fetcher_for_redirects = self.clone();
         let redirect_policy = Policy::custom(move |attempt| {
@@ -633,7 +624,7 @@ impl MediaLoader {
                     .map_err(|e| media_input_error(IMAGE_FETCH_FAILED, e))?;
                 let data = EncodedMediaData::from_url(url, &self.http_client)
                     .await
-                    .map_err(MediaFetcher::map_fetch_error)
+                    .map_err(map_fetch_error)
                     .map_err(image_fetch_error)?;
 
                 // Use runtime decoder if provided, with MDC limits enforced
@@ -676,7 +667,7 @@ impl MediaLoader {
                         .map_err(|e| media_input_error(VIDEO_FETCH_FAILED, e))?;
                     let data = EncodedMediaData::from_url(url, &self.http_client)
                         .await
-                        .map_err(MediaFetcher::map_fetch_error)
+                        .map_err(map_fetch_error)
                         .map_err(|e| media_input_error(VIDEO_FETCH_FAILED, e))?;
 
                     // Use runtime decoder if provided, with MDC limits enforced
@@ -1248,7 +1239,7 @@ mod tests_non_nixl {
         let error = EncodedMediaData::from_url(&url, &client)
             .await
             .expect_err("injected resolver error must prevent the fetch");
-        let error = media_input_error(IMAGE_FETCH_FAILED, MediaFetcher::map_fetch_error(error));
+        let error = media_input_error(IMAGE_FETCH_FAILED, map_fetch_error(error));
         let classified = error.downcast_ref::<DynamoError>().unwrap();
         assert_eq!(classified.error_type(), expected);
         assert!(!classified.public_message().unwrap().contains("secret"));
@@ -1586,7 +1577,7 @@ mod tests_non_nixl {
             .expect_err("redirect to loopback must be rejected");
         source_task.await.unwrap();
 
-        let error = MediaFetcher::map_fetch_error(error.into());
+        let error = map_fetch_error(error.into());
         assert_invalid_argument_in_chain(error.as_ref());
         assert!(
             tokio::time::timeout(Duration::from_millis(50), target.accept())
@@ -1631,7 +1622,7 @@ mod tests_non_nixl {
         source_task.abort();
         assert!(source_task.await.unwrap_err().is_cancelled());
 
-        let error = MediaFetcher::map_fetch_error(error.into());
+        let error = map_fetch_error(error.into());
         assert_invalid_argument_in_chain(error.as_ref());
     }
 
@@ -1657,8 +1648,8 @@ mod tests_non_nixl {
             .await
             .expect_err("closed test port must reject the connection");
 
-        let error = MediaFetcher::map_fetch_error(error.into());
-        assert!(!MediaFetcher::is_policy_rejection(&error));
+        let error = map_fetch_error(error.into());
+        assert!(!is_policy_rejection(&error));
     }
 
     #[tokio::test]

@@ -9,7 +9,6 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -47,30 +46,6 @@ impl Default for ImageDecoderLimits {
             max_image_height: None,
             max_alloc: Some(DEFAULT_IMAGE_MAX_ALLOC),
         }
-    }
-}
-
-impl ImageDecoderLimits {
-    pub fn validate_output(&self, width: u32, height: u32, channels: usize) -> Result<usize> {
-        if self.max_image_width.is_some_and(|limit| width > limit)
-            || self.max_image_height.is_some_and(|limit| height > limit)
-        {
-            anyhow::bail!("Image dimensions exceed configured limits: {width}x{height}");
-        }
-
-        let nbytes = u64::from(width)
-            .checked_mul(u64::from(height))
-            .and_then(|pixels| pixels.checked_mul(channels as u64))
-            .ok_or_else(|| {
-                anyhow::anyhow!("Image allocation size overflow for dimensions: {width}x{height}")
-            })?;
-        if let Some(limit) = self.max_alloc
-            && nbytes > limit
-        {
-            anyhow::bail!("Image allocation {nbytes} bytes exceeds configured limit {limit} bytes");
-        }
-        usize::try_from(nbytes)
-            .map_err(|_| anyhow::anyhow!("Image allocation does not fit in usize: {nbytes} bytes"))
     }
 }
 
@@ -268,14 +243,15 @@ impl MediaFetcher {
 mod tests {
     use super::*;
 
+    // `video` exists only with media-ffmpeg, so the update is needed in one build and not the other.
+    #[allow(clippy::needless_update)]
     #[test]
     fn exif_orientation_comes_from_the_card() {
         for apply in [false, true] {
             let mut card = MediaDecoder {
                 image: Some(ImageDecoder::default()),
-                #[cfg(feature = "media-ffmpeg")]
-                video: None,
                 apply_exif_orientation: apply,
+                ..Default::default()
             };
             card.image.as_mut().unwrap().apply_exif_orientation = !apply;
             card.configure_image_decoder();

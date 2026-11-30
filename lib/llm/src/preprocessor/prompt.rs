@@ -13,7 +13,10 @@
 //!
 //! Everything else imports from `dynamo_renderer` directly.
 
+use std::sync::LazyLock;
+
 use anyhow::{Context, Result};
+use dynamo_runtime::config::{environment_names::llm as env_llm, parse_bool_opt};
 
 use dynamo_renderer::{
     ChatTemplate, ChatTemplateValue, ContextMixins, PromptFormatter, RenderedPrompt,
@@ -251,6 +254,16 @@ impl MediaRequestExt for UnifiedRequest {
     }
 }
 
+/// Process-wide Jinja control-token handling. Enabled unless explicitly
+/// disabled. Read when the first prompt formatter is built.
+static REQUEST_CONTROL_TOKENS_AS_TEXT: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var(env_llm::DYN_REQUEST_CONTROL_TOKENS_AS_TEXT)
+        .ok()
+        .as_deref()
+        .and_then(parse_bool_opt)
+        .unwrap_or(true)
+});
+
 /// Build a [`PromptFormatter`] from a [`ModelDeploymentCard`].
 ///
 /// Mistral checkpoints with a `tekken.json` tokenizer, and model families whose
@@ -259,7 +272,7 @@ impl MediaRequestExt for UnifiedRequest {
 /// HF `tokenizer_config.json` template (and any separate chat-template file)
 /// and builds via [`PromptFormatter::from_parts`].
 pub fn prompt_formatter_from_mdc(mdc: &ModelDeploymentCard) -> Result<PromptFormatter> {
-    prompt_formatter_from_mdc_with(mdc, *crate::frontend_config::REQUEST_CONTROL_TOKENS_AS_TEXT)
+    prompt_formatter_from_mdc_with(mdc, *REQUEST_CONTROL_TOKENS_AS_TEXT)
 }
 
 /// [`prompt_formatter_from_mdc`] with `DYN_REQUEST_CONTROL_TOKENS_AS_TEXT` given, not read.
