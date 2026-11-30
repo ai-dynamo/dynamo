@@ -1470,8 +1470,6 @@ mod tests {
         );
     }
 
-    /// Registers `request_id` for `session_id` and commits it through the gate onto `worker`
-    /// as a turn of class rank `class_rank`, without asking `check`.
     #[allow(clippy::too_many_arguments)]
     fn dispatch(
         state: &mut State,
