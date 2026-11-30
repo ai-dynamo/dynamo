@@ -529,7 +529,7 @@ curl -s -X POST localhost:8092/reservations/req-1/prefill_complete   # first tok
 curl -s -X DELETE localhost:8092/reservations/req-1                  # request finished
 ```
 
-While the request is active, `GET /loads` on either selector counts it. After the `DELETE`, both return to zero:
+While the request is active, `GET /loads` on either selector counts it in the worker row. Before `prefill_complete`, the row looks like this; after the `DELETE`, both selectors return to zero:
 
 ```json
 {"worker_id": 1, "dp_rank": 0, "potential_prefill_tokens": 4, "potential_decode_blocks": 0, "active_requests": 1, "oldest_request_age_secs": 1}
