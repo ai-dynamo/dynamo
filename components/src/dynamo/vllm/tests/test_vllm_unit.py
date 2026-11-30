@@ -1927,7 +1927,13 @@ def test_vllm_validation_error_public_message_is_truncated():
 @pytest.mark.parametrize(
     ("processor_error", "expect_client_error"),
     [
-        (ValueError("absolute aspect ratio must be smaller than 200, got 400.0"), True),
+        (
+            ValueError(
+                "absolute aspect ratio must be smaller than 200, got 400.0; "
+                "secret processor prompt"
+            ),
+            True,
+        ),
         (TypeError("'NoneType' object is not subscriptable"), False),
         (None, False),
         ("memory_error", False),
@@ -1991,8 +1997,10 @@ async def test_translate_vllm_client_errors_processor_rejection(
     if expect_client_error:
         assert isinstance(raised.value, InvalidArgument)
         assert raised.value.__cause__ is error
+        assert str(raised.value) == errors.PROCESSOR_REJECTED_INPUT_MESSAGE
         assert "data=" not in str(raised.value)
         assert "secret prompt" not in str(raised.value)
+        assert "secret processor prompt" not in str(raised.value)
         assert warning.call_args.args[1] == "req-123"
     else:
         assert raised.value is error
