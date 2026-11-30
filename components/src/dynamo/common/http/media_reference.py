@@ -24,6 +24,7 @@ from .url_validator import (
     UrlValidationError,
     UrlValidationPolicy,
     describe_media_source,
+    fast_url_scheme,
     validate_media_reference,
 )
 
@@ -127,10 +128,10 @@ async def local_media_reference(
 
     resolved = (
         reference
-        if urlparse(reference).scheme.lower() in ("http", "https")
+        if fast_url_scheme(reference) in ("http", "https")
         else await validate_media_reference(reference, policy)
     )
-    scheme = urlparse(resolved).scheme
+    scheme = fast_url_scheme(resolved)
     if scheme in ("http", "https"):
         # Imported here, not at module scope, so tests can monkeypatch
         # ``dynamo.common.http.fetch_bytes`` and see the patched function.

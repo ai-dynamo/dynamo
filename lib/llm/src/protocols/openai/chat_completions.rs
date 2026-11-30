@@ -21,8 +21,10 @@ use crate::protocols::common::extensions::{
 };
 
 pub mod aggregator;
+pub(crate) mod allowed_tools;
 pub(crate) mod custom_tools;
 mod delta;
+pub(crate) mod tool_call_merge;
 pub mod tool_parser_v2;
 pub(crate) mod unified_parser;
 
@@ -118,6 +120,11 @@ pub struct NvCreateChatCompletionRequest {
     #[schema(ignore)]
     pub responses_tools: Option<super::responses::ResponsesToolContext>,
 
+    /// Full catalog for rendering when Chat Completions limits callable tools.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub chat_template_tools: Option<std::sync::Arc<[dynamo_protocols::types::ChatCompletionTool]>>,
+
     /// OpenAI-style thinking control from client request payloads.
     /// Normalized into `chat_template_args` before preprocessing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,6 +166,18 @@ pub struct NvCreateChatCompletionRequest {
 }
 
 impl NvCreateChatCompletionRequest {
+    /// The named passthrough fields (`validate::PASSTHROUGH_EXTRA_FIELDS`) this
+    /// request carries. They are not serialized with the request, so a Python
+    /// chat processor receives them through this accessor.
+    /// Unknown fields kept by `DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS` are skipped.
+    pub fn passthrough_extra_fields(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, &serde_json::Value)> {
+        validate::PASSTHROUGH_EXTRA_FIELDS
+            .iter()
+            .filter_map(|key| self.unsupported_fields.get(*key).map(|value| (*key, value)))
+    }
+
     /// Resolve the request's reasoning controls into `chat_template_args`.
     /// Runs once at the HTTP boundary, so every render path reads one answer.
     /// Model-specific overrides still apply later in the default preprocessor.
@@ -251,6 +270,11 @@ impl NvCreateChatCompletionRequest {
 const THINKING_TOGGLES: [&str; 2] = ["thinking", "enable_thinking"];
 const THINKING_KEYS: [&str; 3] = ["thinking", "enable_thinking", "thinking_mode"];
 
+/// A `chat_template_kwargs` key that the normalizer reads as a thinking control.
+pub(crate) fn is_thinking_control_key(key: &str) -> bool {
+    THINKING_KEYS.contains(&key) || key == "reasoning_effort"
+}
+
 fn set_thinking(args: &mut HashMap<String, serde_json::Value>, on: bool) {
     args.insert("thinking".to_string(), serde_json::Value::Bool(on));
     args.insert("enable_thinking".to_string(), serde_json::Value::Bool(on));
@@ -305,6 +329,21 @@ pub enum ResponseOutputEvent {
     Boundary(MessageBoundary),
     Text(String),
     ToolCall(String),
+    /// The next `n` entries of choice 0's aggregated `logprobs.content` arrived at
+    /// this point of the stream on chunks with visible text or no content (EOS),
+    /// so a Responses projection can give each message the scores generated while
+    /// it was open.
+    Scores(usize),
+    /// The next `n` entries arrived on reasoning or tool-call chunks. They are not
+    /// output text, so a Responses projection skips them.
+    HiddenScores(usize),
+}
+
+impl ResponseOutputEvent {
+    /// Score bookkeeping that never changes the projected output items.
+    pub fn is_score(&self) -> bool {
+        matches!(self, Self::Scores(_) | Self::HiddenScores(_))
+    }
 }
 
 /// A response structure for unary chat completion responses, embedding OpenAI's
@@ -322,6 +361,15 @@ pub struct NvCreateChatCompletionResponse {
 }
 
 /// Parser lifecycle evidence carried between serving components, never to OpenAI clients.
+///
+/// Evidence is keyed by choice and tool index. It may repeat or arrive without
+/// a matching choice or tool-call delta.
+///
+/// In unified-parser output, `complete` reflects parser state after processing
+/// the source chunk. Multiple rewritten children can carry that final state,
+/// including a name-only child before its argument fragments. It is not an
+/// argument-delivery barrier: consumers must not infer that all arguments have
+/// arrived, or interpret empty arguments as a parameterless call, from it alone.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallCompletion {
     pub choice_index: u32,
@@ -356,6 +404,12 @@ pub struct NvCreateChatCompletionStreamResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schema(ignore)]
     pub tool_call_completion: Vec<ToolCallCompletion>,
+    /// Choice indices with confirmed model EOS under an installed Beam turn grammar.
+    /// User stops, unconstrained output and transport EOF never authorize closure.
+    /// Defaulting makes older frontend/worker transports conservative; HTTP removes it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(ignore)]
+    pub model_eos: Vec<u32>,
 }
 
 fn deserialize_prompt_logprobs<'de, D>(
@@ -429,6 +483,7 @@ pub(crate) fn scrub_synthetic_chunk_metadata(
     data.llm_metrics = None;
     data.tool_call_completion.clear();
     data.message_boundary = None;
+    data.model_eos.clear();
     data.nvext = None;
     data.prompt_logprobs = None;
     Some(())
@@ -673,7 +728,12 @@ impl OpenAIStopConditionsProvider for NvCreateChatCompletionRequest {
     /// * `Some(Vec<String>)` if stop conditions are set.
     /// * `None` if no stop conditions are defined.
     fn get_stop(&self) -> Option<Vec<String>> {
-        self.inner.stop.as_ref().and_then(|stop| stop.strings())
+        // `"stop": []` means no stop sequences.
+        self.inner
+            .stop
+            .as_ref()
+            .and_then(|stop| stop.strings())
+            .filter(|v| !v.is_empty())
     }
 
     fn get_stop_token_ids(&self) -> Option<Vec<crate::types::TokenIdType>> {
@@ -742,12 +802,24 @@ impl OpenAIOutputOptionsProvider for NvCreateChatCompletionRequest {
 /// allowing us to validate the data.
 impl ValidateRequest for NvCreateChatCompletionRequest {
     fn validate(&self) -> Result<(), anyhow::Error> {
+        self.validate_with_max_top_logprobs(validate::MAX_TOP_LOGPROBS)
+    }
+}
+
+impl NvCreateChatCompletionRequest {
+    /// [`ValidateRequest::validate`], with `top_logprobs` checked against
+    /// `max_top_logprobs` (the serving model's limit) instead of the OpenAI
+    /// limit.
+    pub fn validate_with_max_top_logprobs(
+        &self,
+        max_top_logprobs: u8,
+    ) -> Result<(), anyhow::Error> {
         // Direct Rust callers must obey the same custom-format admission and
         // tool-choice contract as HTTP, without changing their replay payload.
         if self.inner.has_custom_tools() {
             let mut normalized = self.clone();
             normalized.inner.normalize_custom_tools()?;
-            return ValidateRequest::validate(&normalized);
+            return normalized.validate_with_max_top_logprobs(max_top_logprobs);
         }
         validate::validate_no_unsupported_fields(&self.unsupported_fields)?;
         validate::validate_guided_decoding(self)?;
@@ -760,7 +832,7 @@ impl ValidateRequest for NvCreateChatCompletionRequest {
         validate::validate_frequency_penalty(self.inner.frequency_penalty)?;
         validate::validate_logit_bias(&self.inner.logit_bias)?;
         // none for logprobs
-        validate::validate_top_logprobs(self.inner.top_logprobs)?;
+        validate::validate_max_logprobs("Top_logprobs", self.inner.top_logprobs, max_top_logprobs)?;
         // `max_tokens` is deprecated but still accepted as a fallback for
         // `max_completion_tokens`, so it must be validated too.
         #[allow(deprecated)]
@@ -802,7 +874,14 @@ impl ValidateRequest for NvCreateChatCompletionRequest {
         validate::validate_min_p(self.get_min_p())?;
         validate::validate_top_k(self.get_top_k())?;
         // Cross-field validation
-        validate::validate_n_with_temperature(self.inner.n, self.inner.temperature)?;
+        // `nvext.greed_sampling` runs the request at temperature 0, so check that value.
+        let greedy = self.nvext.as_ref().and_then(|nvext| nvext.greed_sampling) == Some(true);
+        let temperature = if greedy {
+            Some(0.0)
+        } else {
+            self.inner.temperature
+        };
+        validate::validate_n_with_temperature(self.inner.n, temperature)?;
         validate::validate_continue_final_message(
             self.common.add_generation_prompt,
             self.common.continue_final_message,
@@ -958,6 +1037,37 @@ mod tests {
             assert!(
                 sampling.guided_decoding.is_none(),
                 "{extra} sets no constraint, so guided decoding must not be engaged",
+            );
+        }
+    }
+
+    #[test]
+    fn test_greed_sampling_forces_temperature_zero() {
+        for (extra, expected_temperature, expected_top_p) in [
+            (
+                json!({"nvext": {"greed_sampling": true}, "temperature": 0.7, "top_p": 0.9}),
+                Some(0.0),
+                None,
+            ),
+            (
+                json!({"nvext": {"greed_sampling": true}, "temperature": 0.0}),
+                Some(0.0),
+                None,
+            ),
+            (json!({"nvext": {"greed_sampling": true}}), Some(0.0), None),
+            (
+                json!({"nvext": {"greed_sampling": false}, "temperature": 0.7, "top_p": 0.9}),
+                Some(0.7),
+                Some(0.9),
+            ),
+        ] {
+            let sampling = chat_request_with(&extra)
+                .extract_sampling_options()
+                .unwrap_or_else(|e| panic!("{extra} must be valid, got: {e}"));
+            assert_eq!(
+                (sampling.temperature, sampling.top_p),
+                (expected_temperature, expected_top_p),
+                "{extra}"
             );
         }
     }
@@ -1144,6 +1254,30 @@ mod tests {
             serde_json::from_value(invalid_stop_token_ids).expect("Failed to deserialize request");
         let err = ValidateRequest::validate(&request).expect_err("invalid stop_token_ids");
         assert!(err.to_string().contains("stop_token_ids"));
+    }
+
+    #[test]
+    fn passthrough_extra_fields_skips_ignored_unknown_fields() {
+        let mut request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop_token_ids": [7],
+            "allowed_token_ids": [10, 11],
+        }))
+        .expect("Failed to deserialize request");
+        // DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS keeps unknown fields in the map.
+        request
+            .unsupported_fields
+            .insert("experimental_field".to_string(), json!("value"));
+
+        let fields: Vec<_> = request.passthrough_extra_fields().collect();
+        assert_eq!(
+            fields,
+            vec![
+                ("stop_token_ids", &json!([7])),
+                ("allowed_token_ids", &json!([10, 11])),
+            ]
+        );
     }
 
     #[test]
