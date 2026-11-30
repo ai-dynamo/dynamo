@@ -558,7 +558,7 @@ To monitor for lost updates, poll `GET /loads` on each replica:
 | Field | Where | Meaning |
 |---|---|---|
 | `oldest_request_age_secs` | Each worker row; absent when the worker has no active request | Seconds since the oldest request still counted on that worker was admitted. A value well above your longest real request means the load is left over. |
-| `expired_requests` | Each model and routing group | Requests removed by expiry since the selector started. Each one is a request whose `DELETE` never arrived, so a rising count means updates are being lost. |
+| `expired_requests` | Each model and routing group | Requests removed by expiry since the selector started. With the expiry set above your longest request, each one is a request whose `DELETE` never arrived, so a rising count means updates are being lost. A count that rises on one replica only means that replica missed the update; a count that rises on every replica means the caller did not send the `DELETE`. |
 
 Set `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` above your longest expected request. Expiry measures age from admission, so a lower value also removes requests that are still running.
 
