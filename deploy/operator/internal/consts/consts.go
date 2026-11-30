@@ -130,11 +130,15 @@ const (
 	// on generated pod templates for debugging and admission.
 	CheckpointStartupPolicyAnnotation = "nvidia.com/dynamo-checkpoint-startup-policy"
 	// Snapshot compatibility metadata is written by Dynamo capture producers
-	// and validated before a PodSnapshot may restore a Dynamo worker.
+	// and validated before a PodSnapshot may restore a Dynamo worker. Bumping
+	// SnapshotCompatibilityVersion retires every existing snapshot: automatic
+	// captures are taken again, and explicit references are refused. v3
+	// retires snapshots taken before Snapshot 0.3.0, which lack the AppArmor
+	// and SELinux labels that 0.3.0 restores require.
 	SnapshotCompatibilityVersionAnnotation = "nvidia.com/dynamo-snapshot-compatibility-version"
 	SnapshotCompatibilityHashAnnotation    = "nvidia.com/dynamo-snapshot-compatibility-hash"
 	SnapshotGMSModeAnnotation              = "nvidia.com/dynamo-snapshot-gms-mode"
-	SnapshotCompatibilityVersion           = "v2"
+	SnapshotCompatibilityVersion           = "v3"
 	SnapshotGMSModeDisabled                = "disabled"
 
 	// Native restore candidate metadata pins the PodSnapshot observation used
