@@ -108,7 +108,6 @@ class SLAPlannerDefaults(BasePlannerDefaults):
     load_scale_down_hold_share_ticks = 0.0
     # Throughput scaling: capacity used for sizing, and how the sized count
     # acts next to load scaling.
-    throughput_rank_aware_capacity = False
     throughput_require_eligible_capacity = False
     throughput_target_utilization = 1.0
     throughput_mode: Literal["floor", "feedforward"] = "floor"

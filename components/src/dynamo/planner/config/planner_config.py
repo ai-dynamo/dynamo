@@ -1721,15 +1721,6 @@ class PlannerConfig(BaseModel):
             "may override this limit."
         ),
     )
-    throughput_rank_aware_capacity: bool = Field(
-        default=SLAPlannerDefaults.throughput_rank_aware_capacity,
-        description=(
-            "Multiply the capacity of a prefill or decode worker by its "
-            "number of attention-DP ranks, for a perf model that answers per "
-            "rank. Ignored with a warning for a pool whose perf model already "
-            "answers per worker (attention_dp above 1)."
-        ),
-    )
     throughput_require_eligible_capacity: bool = Field(
         default=SLAPlannerDefaults.throughput_require_eligible_capacity,
         description=(

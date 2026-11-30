@@ -86,9 +86,8 @@ gRPC plugin contract.
   cannot scale below it.
 - **Load-gate and feedforward state**: the cooldown end, the hold counts, the
   spacing clocks and the request-flow window of the
-  [load gates](#scale-down-gates-and-cooldown); per pool, the attention-DP rank
-  count and the scale-down target and demand history of
-  [feedforward mode](#feedforward-mode).
+  [load gates](#scale-down-gates-and-cooldown); per pool, the scale-down target
+  and demand history of [feedforward mode](#feedforward-mode).
 - **Runtime metadata**: last observed KV hit rate and speculative accept length.
   These use last-value semantics and are input features for capacity estimation.
 - **Per-tick diagnostics scratch**: estimated TTFT/ITL, predicted traffic shape,
@@ -179,31 +178,26 @@ observations; training state is local to the consumer.
 Runtime metadata such as KV hit rate and speculative accept length are applied
 as input features, not as persistent correction-factor flags.
 
-Two optional fields correct the capacity answer before it is used for sizing.
-Both are off by default, which leaves the sizing unchanged.
+The runtime limits that a worker publishes (`max_num_batched_tokens`,
+`max_num_seqs`, and the KV cache size) are the limits of one attention-DP rank.
+For a perf model built with `attention_dp: N`, the capacity search sizes the
+batch of one rank within those limits, estimates the forward pass with all `N`
+ranks carrying that batch, and reports `N` times the request rate of one rank
+as the capacity of one worker.
 
-- `throughput_rank_aware_capacity`: a perf model built for one attention-DP
-  rank answers per rank. With the field on, the capacity of a prefill or decode
-  worker is the per-rank capacity times the rank count of its pool: the largest
-  number of distinct `dp_rank` values that one worker has reported in FPM since
-  the Planner started, and 1 before any observation. The count does not go down
-  until the Planner restarts, so a tick with some ranks missing does not shrink
-  the capacity. A perf model built for more than one rank (`attention_dp` above
-  1) already answers per worker. The field is ignored for such a pool: its
-  factor is 1 and the Planner logs one warning that names the pool. The
-  aggregated capacity is not multiplied.
-- `throughput_require_eligible_capacity`: a capacity answer can miss the SLA,
-  because the model found no eligible operating point or because its modeled
-  TTFT or ITL is above the target. By default the Planner logs a warning and
-  sizes from that answer. With the field on, the pool is left alone on that
-  throughput tick: it is not sized, its decision reason is
-  `capacity_misses_sla`, and the other pool of a disaggregated deployment is
-  sized as usual. With load scaling enabled, the lower bound of a pool that is
-  left alone is the neutral value `max(1, min_endpoint)`, so load-based scaling
-  may scale the pool down while the answer misses the SLA. With throughput
-  scaling alone, the pool keeps its current count. There is no hysteresis: an
-  answer that sits at the SLA boundary can pass on one throughput tick and miss
-  on the next.
+One optional field, `throughput_require_eligible_capacity`, decides whether a
+capacity answer that misses the SLA is used for sizing. It is off by default,
+which leaves the sizing unchanged. A capacity answer can miss the SLA, because
+the model found no eligible operating point or because its modeled TTFT or ITL
+is above the target. By default the Planner logs a warning and sizes from that
+answer. With the field on, the pool is left alone on that throughput tick: it
+is not sized, its decision reason is `capacity_misses_sla`, and the other pool
+of a disaggregated deployment is sized as usual. With load scaling enabled, the
+lower bound of a pool that is left alone is the neutral value
+`max(1, min_endpoint)`, so load-based scaling may scale the pool down while the
+answer misses the SLA. With throughput scaling alone, the pool keeps its
+current count. There is no hysteresis: an answer that sits at the SLA boundary
+can pass on one throughput tick and miss on the next.
 
 A pool for which the perf model has no capacity answer at all reports
 `model_not_ready`. In floor mode that holds both pools of a disaggregated

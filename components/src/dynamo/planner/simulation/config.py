@@ -392,7 +392,6 @@ PLANNER_RETUNE_SWEEP_OPTIONAL_FIELDS = frozenset(
         "load_scale_down_min_completion_ratio",
         "load_scale_down_spacing_request_factor",
         "load_scale_down_hold_share_ticks",
-        "throughput_rank_aware_capacity",
         "throughput_require_eligible_capacity",
         "throughput_target_utilization",
         "throughput_mode",

@@ -781,16 +781,10 @@ service.
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>frontend</Badge> <Badge intent="note" minimal>router</Badge></span>
 </ParamField>
 
-The next four fields change how the throughput loop sizes a pool and how its result combines with load-based scaling. Each default is the off setting: a config that sets none of them scales exactly as a Planner without these fields. The Planner reads them at startup: the runtime configuration API rejects them and retune does not search them. For the symptom each one addresses, see [When to tune the scaling knobs](../../kubernetes/auto-deployment/dynamo-planner.mdx#when-to-tune-the-scaling-knobs). For the rules, see [Throughput-Based Scaling](../../developer-guide/knowledge-base/modular-components/planner/planner-design.md#throughput-based-scaling) in the Planner design.
+The next three fields change how the throughput loop sizes a pool and how its result combines with load-based scaling. Each default is the off setting: a config that sets none of them scales exactly as a Planner without these fields. The Planner reads them at startup: the runtime configuration API rejects them and retune does not search them. For the symptom each one addresses, see [When to tune the scaling knobs](../../kubernetes/auto-deployment/dynamo-planner.mdx#when-to-tune-the-scaling-knobs). For the rules, see [Throughput-Based Scaling](../../developer-guide/knowledge-base/modular-components/planner/planner-design.md#throughput-based-scaling) in the Planner design.
 
 <ParamField path="throughput_target_utilization" type="number" default="1.0">
   Share of the modeled per-replica capacity that throughput sizing plans to use: replicas = `ceil(demand / (throughput_target_utilization × per-replica capacity))`, at least the endpoint floor. The capacity is the request rate that the performance model estimates one replica sustains under the SLA targets. `1.0` sizes at that rate. A value below `1.0` adds headroom. A value above `1.0` plans fewer replicas than the model asks for, for a model that underestimates the capacity. Must be greater than `0` and at most `2`.
-</ParamField>
-
-<ParamField path="throughput_rank_aware_capacity" type="boolean" default="false">
-  Multiply the modeled capacity of a prefill or decode worker by its number of attention-DP ranks, for a performance model that answers per rank. With `true`, the per-worker capacity is the per-rank capacity times the rank count of the pool: the largest number of distinct `dp_rank` values that one worker of the pool has reported in ForwardPassMetrics (FPM) since the Planner started, and `1` before any observation. The count does not go down until the Planner restarts. Not applied to the aggregated capacity.
-
-  The field is ignored for a pool whose performance model already answers per worker: an `ais_perf_model` config with `attention_dp` above `1`, written in the config or read from its `from` source. The Planner leaves the factor out for that pool and logs one warning that names the pool. The profiler writes `attention_dp` into the performance model config it generates for the Planner, so the field has no effect on a pool for which the profiler selects workers with more than one attention-DP rank.
 </ParamField>
 
 <ParamField path="throughput_require_eligible_capacity" type="boolean" default="false">

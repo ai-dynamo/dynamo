@@ -23,14 +23,11 @@ import logging
 import math
 from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Optional
+from typing import Literal, Optional
 
 from dynamo.planner.config.planner_config import resolve_min_endpoint
 from dynamo.planner.core.perf_model import PlannerEngineCapacity
 from dynamo.planner.core.types import ScalingDecision
-
-if TYPE_CHECKING:
-    from dynamo.common.forward_pass_metrics import ForwardPassMetrics
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +46,6 @@ _FEEDFORWARD_MAX_AGE_INTERVALS = 2
 class _PoolThroughput:
     """Throughput-loop state of one pool, next to its stored lower bound."""
 
-    # Attention-DP ranks per worker: the most any worker of the pool has
-    # shown in the FPM stream.
-    ranks: int = 1
-    # Logged once: the rank factor is not applied because the pool's perf
-    # model answers per worker.
-    rank_factor_dropped: bool = False
     # Per-worker request rate the pool's last sizing used.
     sizing_rps: Optional[float] = None
     # The rest is used by throughput_mode="feedforward" only.
@@ -361,7 +352,6 @@ class ThroughputScalingMixin:
                 and actual_ttft <= self._config.ttft_ms
                 and actual_itl <= self._config.itl_ms
             )
-            # No rank factor: the aggregated capacity is searched per worker.
             engine_rps = self._sizing_rps(capacity)
             if engine_rps <= 0:
                 unavailable_reason = (
@@ -480,7 +470,7 @@ class ThroughputScalingMixin:
             and capacity.eligible
             and ttft_ms <= self._config.ttft_ms
         )
-        engine_rps = self._sizing_rps(capacity, self._capacity_ranks("prefill"))
+        engine_rps = self._sizing_rps(capacity)
         if engine_rps <= 0:
             self._warn_model_not_ready("Prefill")
             self._diag_throughput_reason = (
@@ -536,7 +526,7 @@ class ThroughputScalingMixin:
         sla_met = (
             capacity is not None and capacity.eligible and itl_ms <= self._config.itl_ms
         )
-        engine_rps = self._sizing_rps(capacity, self._capacity_ranks("decode"))
+        engine_rps = self._sizing_rps(capacity)
         if engine_rps <= 0:
             self._warn_model_not_ready("Decode")
             self._diag_throughput_reason = (
@@ -590,56 +580,17 @@ class ThroughputScalingMixin:
                 label,
             )
 
-    def _capacity_ranks(self, pool: _Pool) -> int:
-        """Attention-DP ranks per worker a per-rank capacity is multiplied by.
-
-        1 when the pool's perf model already answers per worker (it was
-        built for more than one rank): the factor would count the ranks
-        twice. The pool gets one warning.
-        """
-        if not self._config.throughput_rank_aware_capacity:
-            return 1
-        state = self._throughput_pools[pool]
-        model = (
-            self._prefill_regression if pool == "prefill" else self._decode_regression
-        )
-        if model.attention_dp_size > 1:
-            if not state.rank_factor_dropped:
-                state.rank_factor_dropped = True
-                logger.warning(
-                    "throughput_rank_aware_capacity is not applied to the %s "
-                    "pool: its perf model already answers per worker",
-                    pool,
-                )
-            return 1
-        return state.ranks
-
-    def _sizing_rps(
-        self, capacity: Optional[PlannerEngineCapacity], ranks: int = 1
-    ) -> float:
-        """Per-worker request rate of a capacity estimate, 0.0 without one.
-        ``ranks`` multiplies a per-rank estimate."""
+    def _sizing_rps(self, capacity: Optional[PlannerEngineCapacity]) -> float:
+        """Per-worker request rate of a capacity estimate, 0.0 without one."""
         if capacity is None or capacity.rps <= 0:
             return 0.0
-        return capacity.rps * ranks
+        return capacity.rps
 
     def _replicas_for(self, demand_rps: float, engine_rps: float) -> int:
         """Replicas that carry ``demand_rps`` at the target utilization."""
         return math.ceil(
             demand_rps / (engine_rps * self._config.throughput_target_utilization)
         )
-
-    def _observe_dp_ranks(
-        self, pool: _Pool, fpm_stats: dict[tuple[str, int], ForwardPassMetrics]
-    ) -> None:
-        """Remember the most attention-DP ranks a worker of ``pool`` has
-        shown in the FPM stream (a tick with some ranks missing does not
-        shrink the capacity)."""
-        ranks: dict[str, set[int]] = {}
-        for worker_id, dp_rank in fpm_stats:
-            ranks.setdefault(worker_id, set()).add(dp_rank)
-        state = self._throughput_pools[pool]
-        state.ranks = max([state.ranks, *(len(r) for r in ranks.values())])
 
     # ------------------------------------------------------------------
     # Lower bound, and the feedforward mode's state (both loops enabled)

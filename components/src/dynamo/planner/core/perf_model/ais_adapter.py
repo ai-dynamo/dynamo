@@ -695,15 +695,6 @@ class PlannerEnginePerfModel:
         return False
 
     @property
-    def attention_dp_size(self) -> int:
-        """Attention-DP ranks of one worker that a capacity answer covers:
-        above 1 the answer is per worker, at 1 (also without a model) it is
-        per rank."""
-        if self._engine_model is None:
-            return 1
-        return self._engine_model.attention_dp_size
-
-    @property
     def num_observations(self) -> int:
         value = self._engine_diagnostics().get("retained_observations", 0)
         return int(value) if isinstance(value, int) else 0

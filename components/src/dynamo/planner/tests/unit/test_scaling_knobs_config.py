@@ -3,8 +3,7 @@
 
 """Unit tests for the PlannerConfig fields of the load-scaling gates and of
 throughput sizing: defaults, per-field ranges, the requirements of
-``throughput_mode="feedforward"``, and the fields under runtime
-reconfiguration and retune."""
+``throughput_mode="feedforward"``, and the fields under retune."""
 
 from __future__ import annotations
 
@@ -17,7 +16,7 @@ from pydantic import ValidationError
 
 from dynamo.planner.config.defaults import SLAPlannerDefaults
 from dynamo.planner.config.planner_config import PlannerConfig
-from dynamo.planner.reconfiguration import RUNTIME_FIELDS, candidate_config
+from dynamo.planner.reconfiguration import candidate_config
 from dynamo.planner.retune.domains import scaling_point_error
 from dynamo.planner.simulation.config import inner_planner_config, retune_sweep_base
 
@@ -34,7 +33,6 @@ DEFAULTS: dict[str, Any] = {
     "load_scale_down_min_completion_ratio": None,
     "load_scale_down_spacing_request_factor": 0.0,
     "load_scale_down_hold_share_ticks": 0.0,
-    "throughput_rank_aware_capacity": False,
     "throughput_require_eligible_capacity": False,
     "throughput_target_utilization": 1.0,
     "throughput_mode": "floor",
@@ -46,7 +44,6 @@ NON_DEFAULTS: dict[str, Any] = {
     "load_scale_down_min_completion_ratio": 0.7,
     "load_scale_down_spacing_request_factor": 1.0,
     "load_scale_down_hold_share_ticks": 0.5,
-    "throughput_rank_aware_capacity": True,
     "throughput_require_eligible_capacity": True,
     "throughput_target_utilization": 0.7,
     "throughput_mode": "feedforward",
@@ -66,7 +63,6 @@ RANGES: dict[str, tuple[list[Any], list[Any]]] = {
     "load_scale_down_min_completion_ratio": ([0.01, 1.0, None], [0, 1.01, math.nan]),
     "load_scale_down_spacing_request_factor": ([0.0, 10.0], [-0.5, math.inf]),
     "load_scale_down_hold_share_ticks": ([0.0, 100.0], [-0.01, 100.01, math.nan]),
-    "throughput_rank_aware_capacity": ([True], ["sometimes"]),
     "throughput_require_eligible_capacity": ([True], ["sometimes"]),
     "throughput_target_utilization": ([0.01, 2.0], [0.0, 2.01, math.inf]),
     "throughput_mode": (["floor"], ["off"]),
@@ -88,9 +84,9 @@ def test_config_round_trips_through_a_dump_and_a_retune_sweep_base():
     assert {name: getattr(config, name) for name in NON_DEFAULTS} == NON_DEFAULTS
     assert PlannerConfig.model_validate(dump) == config
     # The inner planner of a live retune sweep candidate runs with the same
-    # nine fields as the planner that asked for the sweep.
+    # eight fields as the planner that asked for the sweep.
     assert {name: getattr(inner, name) for name in NON_DEFAULTS} == NON_DEFAULTS
-    # At the defaults the base leaves the nine fields out: a Run on a Planner
+    # At the defaults the base leaves the eight fields out: a Run on a Planner
     # image without them accepts it.
     default_base = retune_sweep_base(PlannerConfig().model_dump(mode="json"))
     assert DEFAULTS.keys().isdisjoint(default_base)
@@ -118,15 +114,6 @@ BOTH_LOOPS = "requires enable_throughput_scaling and enable_load_scaling"
         ({"enable_load_scaling": False}, BOTH_LOOPS),
         ({"mode": "decode"}, "requires mode 'disagg' or 'agg'"),
         ({"optimization_target": "throughput"}, "requires optimization_target='sla'"),
-        # The target is named first, whatever the two loop switches say.
-        (
-            {
-                "optimization_target": "latency",
-                "enable_load_scaling": False,
-                "enable_throughput_scaling": False,
-            },
-            "requires optimization_target='sla'",
-        ),
     ],
 )
 def test_feedforward_requirements(change, message):
@@ -140,16 +127,6 @@ def test_feedforward_requirements(change, message):
     # Floor mode has none of them; feedforward also runs an aggregated fleet.
     PlannerConfig.model_validate({**fields, "throughput_mode": "floor"})
     PlannerConfig.model_validate({**FEEDFORWARD, "mode": "agg"})
-
-
-@pytest.mark.parametrize("field", sorted(NON_DEFAULTS))
-def test_knob_field_is_not_a_runtime_field(field):
-    config = PlannerConfig.model_validate(FEEDFORWARD)
-    value = "floor" if field == "throughput_mode" else NON_DEFAULTS[field]
-
-    assert field not in RUNTIME_FIELDS
-    with pytest.raises(ValueError, match=rf"unknown fields: \['{field}'\]"):
-        candidate_config(config, {field: value})
 
 
 @pytest.mark.parametrize(

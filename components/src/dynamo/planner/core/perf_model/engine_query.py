@@ -38,7 +38,7 @@ WorkerType = Literal["prefill", "decode", "aggregated"]
 
 @dataclass(frozen=True)
 class EnginePerfLimits:
-    """Runtime limits used by Planner engine-level queries."""
+    """Runtime limits of one attention-DP rank, as workers publish them."""
 
     max_num_batched_tokens: int
     max_num_seqs: int
@@ -139,16 +139,13 @@ class _PassMixSample:
     mixed_wall_count: int
     mixed_requests: float
     mixed_tokens: float
-    rank_local: bool
 
     @classmethod
     def from_iterations(
         cls, iterations: list[list[ForwardPassMetrics]]
     ) -> _PassMixSample:
         by_worker: dict[str, list[ForwardPassMetrics]] = {}
-        widest_iteration = 0
         for metrics_by_rank in iterations:
-            widest_iteration = max(widest_iteration, len(metrics_by_rank))
             for metrics in metrics_by_rank:
                 by_worker.setdefault(metrics.worker_id, []).append(metrics)
 
@@ -156,9 +153,7 @@ class _PassMixSample:
         clean_wall_sum = mixed_wall_sum = 0.0
         clean_wall_count = mixed_wall_count = 0
         mixed_requests = mixed_tokens = 0.0
-        widest_worker = 0
         for ranks in by_worker.values():
-            widest_worker = max(widest_worker, len({m.dp_rank for m in ranks}))
             if not any(m.scheduled_requests.num_decode_requests > 0 for m in ranks):
                 continue
             decode_passes += 1
@@ -190,7 +185,6 @@ class _PassMixSample:
             mixed_wall_count=mixed_wall_count,
             mixed_requests=mixed_requests,
             mixed_tokens=mixed_tokens,
-            rank_local=widest_iteration < widest_worker,
         )
 
 
@@ -255,15 +249,6 @@ class _AggLoadAverages:
             "mixed-pass prefill requests",
         )
         return (max(requests, int(tokens > 0)), tokens)
-
-    def rank_local_iterations(self) -> bool:
-        """True when iterations cover fewer ranks than their worker runs.
-
-        Such iterations (one FPM per rank of a multi-rank worker) carry the
-        whole worker's pass duration against one rank's features, so a
-        pure-decode fit on them includes the sibling ranks' prefill time.
-        """
-        return any(entry.rank_local for entry in self._pass_mix)
 
     def _observe_iteration(self, metrics_by_rank: list[ForwardPassMetrics]) -> None:
         if not metrics_by_rank:
@@ -335,11 +320,6 @@ class AISCoreEnginePerfModel:
         self._limits = limits
         self._attention_dp_size = attention_dp_size
         self._load_averages = _AggLoadAverages(max_observations)
-
-    @property
-    def attention_dp_size(self) -> int:
-        """Attention-DP ranks of one worker that one answer covers."""
-        return self._attention_dp_size
 
     @classmethod
     def best_available(
@@ -489,10 +469,8 @@ class AISCoreEnginePerfModel:
         each survivor takes more prefill work) and clamped to ``[0, 1]``.
 
         ``T_decode_only`` and ``T_mixed`` are the regression's predictions for
-        the group. The sampled worker-level pass durations replace a fit that
-        is not ready, and both fits when FPMs are rank-local (one per rank of
-        a multi-rank worker, no attention-DP grouping): the fitted pure-decode
-        time then includes sibling ranks' prefill.
+        the group. The sampled worker-level pass duration replaces a fit that
+        is not ready.
 
         Falls back to the default (worst-case) estimate while no decode pass
         has been sampled in the window or no pure-decode time is available.
@@ -504,12 +482,7 @@ class AISCoreEnginePerfModel:
         if share is None:
             return worst_case
 
-        # Rank-local fits are not usable here; a fit that is not ready yet is
-        # replaced by the sampled pass duration as well.
-        use_fit = not averages.rank_local_iterations()
-        decode_only = (
-            self._decode_pass_seconds(metrics_by_rank, None) if use_fit else None
-        )
+        decode_only = self._decode_pass_seconds(metrics_by_rank, None)
         if decode_only is None or decode_only <= 0.0:
             # Not ready, or a fit clamped at zero: use the sampled duration.
             decode_only = averages.decode_only_pass_seconds()
@@ -520,12 +493,8 @@ class AISCoreEnginePerfModel:
         scaled_share = min(1.0, max(0.0, share * max(0.0, scale)))
         if scaled_share == 0.0:
             return decode_only
-        mixed = (
-            self._decode_pass_seconds(
-                metrics_by_rank, averages.prefill_of_mixed_pass() or typical
-            )
-            if use_fit
-            else None
+        mixed = self._decode_pass_seconds(
+            metrics_by_rank, averages.prefill_of_mixed_pass() or typical
         )
         if mixed is None or mixed <= 0.0:
             mixed = averages.mixed_pass_seconds()
@@ -579,7 +548,12 @@ class AISCoreEnginePerfModel:
     def find_engine_capacity_rps(
         self, request: EngineCapacityRequest
     ) -> Optional[EngineCapacity]:
-        """Search sustainable per-engine RPS under request/SLA constraints."""
+        """Search sustainable per-engine RPS under request/SLA constraints.
+
+        The limits hold for one attention-DP rank. The search sizes the batch
+        of one rank and models the engine as ``attention_dp_size`` ranks that
+        each carry that batch, so the rate it returns is the whole engine's.
+        """
         if request.isl == 0:
             return None
         if self._worker_type == "prefill":
@@ -606,7 +580,7 @@ class AISCoreEnginePerfModel:
             if ttft_s == 0:
                 continue
             capacity = EngineCapacity(
-                rps=batch_size / ttft_s,
+                rps=self._attention_dp_size * batch_size / ttft_s,
                 ttft_s=ttft_s,
                 e2e_latency_s=ttft_s,
                 eligible=(
@@ -638,7 +612,7 @@ class AISCoreEnginePerfModel:
             if itl_s == 0:
                 continue
             capacity = EngineCapacity(
-                rps=batch_size / (request.osl * itl_s),
+                rps=self._attention_dp_size * batch_size / (request.osl * itl_s),
                 itl_s=itl_s,
                 eligible=(
                     _sla_ok(None, request.ttft_sla_s)
@@ -709,7 +683,7 @@ class AISCoreEnginePerfModel:
                 ttft_s, decode_tail_s, "aggregate E2E latency"
             )
             capacity = EngineCapacity(
-                rps=batch_size / (request.osl * itl_s),
+                rps=self._attention_dp_size * batch_size / (request.osl * itl_s),
                 ttft_s=ttft_s,
                 itl_s=itl_s,
                 e2e_latency_s=e2e_s,
@@ -880,37 +854,37 @@ def _empty_fpm(dp_rank: int) -> ForwardPassMetrics:
     return ForwardPassMetrics(dp_rank=dp_rank)
 
 
+def _same_on_every_rank(
+    scheduled: ScheduledRequestMetrics, ranks: int
+) -> list[ForwardPassMetrics]:
+    return [
+        _replace_scheduled(_empty_fpm(dp_rank), scheduled)
+        for dp_rank in range(max(1, ranks))
+    ]
+
+
 def _synthetic_prefill_by_rank(tokens: int, ranks: int) -> list[ForwardPassMetrics]:
-    metrics_by_rank: list[ForwardPassMetrics] = []
-    for dp_rank in range(max(1, ranks)):
-        rank_tokens = _split_total(tokens, ranks, dp_rank)
-        metrics_by_rank.append(
-            _replace_scheduled(
-                _empty_fpm(dp_rank),
-                ScheduledRequestMetrics(
-                    num_prefill_requests=int(rank_tokens > 0),
-                    sum_prefill_tokens=rank_tokens,
-                ),
-            )
-        )
-    return metrics_by_rank
+    """A pass in which every rank prefills ``tokens``."""
+    return _same_on_every_rank(
+        ScheduledRequestMetrics(
+            num_prefill_requests=int(tokens > 0),
+            sum_prefill_tokens=tokens,
+        ),
+        ranks,
+    )
 
 
 def _synthetic_decode_by_rank(
     num_requests: int, kv_tokens: int, ranks: int
 ) -> list[ForwardPassMetrics]:
-    metrics_by_rank: list[ForwardPassMetrics] = []
-    for dp_rank in range(max(1, ranks)):
-        metrics_by_rank.append(
-            _replace_scheduled(
-                _empty_fpm(dp_rank),
-                ScheduledRequestMetrics(
-                    num_decode_requests=_split_total(num_requests, ranks, dp_rank),
-                    sum_decode_kv_tokens=_split_total(kv_tokens, ranks, dp_rank),
-                ),
-            )
-        )
-    return metrics_by_rank
+    """A pass in which every rank decodes ``num_requests`` over ``kv_tokens``."""
+    return _same_on_every_rank(
+        ScheduledRequestMetrics(
+            num_decode_requests=num_requests,
+            sum_decode_kv_tokens=kv_tokens,
+        ),
+        ranks,
+    )
 
 
 def _synthetic_mixed_by_rank(
@@ -919,27 +893,16 @@ def _synthetic_mixed_by_rank(
     decode_kv_tokens: int,
     ranks: int,
 ) -> list[ForwardPassMetrics]:
-    metrics_by_rank: list[ForwardPassMetrics] = []
-    for dp_rank in range(max(1, ranks)):
-        rank_prefill = _split_total(prefill_tokens, ranks, dp_rank)
-        metrics_by_rank.append(
-            _replace_scheduled(
-                _empty_fpm(dp_rank),
-                ScheduledRequestMetrics(
-                    num_prefill_requests=int(rank_prefill > 0),
-                    sum_prefill_tokens=rank_prefill,
-                    num_decode_requests=_split_total(decode_requests, ranks, dp_rank),
-                    sum_decode_kv_tokens=_split_total(decode_kv_tokens, ranks, dp_rank),
-                ),
-            )
-        )
-    return metrics_by_rank
-
-
-def _split_total(total: int, ranks: int, rank: int) -> int:
-    normalized_ranks = max(1, ranks)
-    base, remainder = divmod(total, normalized_ranks)
-    return base + int(rank < remainder)
+    """A pass in which every rank carries the given prefill and decode work."""
+    return _same_on_every_rank(
+        ScheduledRequestMetrics(
+            num_prefill_requests=int(prefill_tokens > 0),
+            sum_prefill_tokens=prefill_tokens,
+            num_decode_requests=decode_requests,
+            sum_decode_kv_tokens=decode_kv_tokens,
+        ),
+        ranks,
+    )
 
 
 def _saturating_mul_u32(lhs: int, rhs: int) -> int:

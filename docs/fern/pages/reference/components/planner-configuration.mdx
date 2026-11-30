@@ -187,6 +187,9 @@ When `optimization_target` is `throughput`, `latency`, or `load`, the Planner fo
     `attention_dp`, MoE axes, quantization, KV block size, and speculation fields
     use the upstream schema. Published worker capabilities must agree with the
     configured identity.
+    Set `attention_dp` to the number of attention-DP ranks in one worker. The
+    Planner does not read the rank count from the worker: with the default of
+    `1`, a capacity answer is the capacity of a single rank.
     The pinned AISimulate release answers queries only for some backend versions on
     each system. Any other `backend_version` fails with `UnlistedQueryVersionError`,
     and the error lists the accepted versions. To use the version that the release
@@ -337,16 +340,10 @@ The Planner does not have per-component maximum endpoint fields. `max_gpu_budget
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>frontend</Badge> <Badge intent="note" minimal>router</Badge></span>
 </ParamField>
 
-The next four fields change how the throughput loop sizes a pool and how its result combines with load-based scaling. Each default is the off setting: a config that sets none of them scales exactly as a Planner without these fields. The Planner reads them at startup: the runtime configuration API rejects them and retune does not search them. For the symptom each one addresses, see [When to tune the scaling knobs](../../kubernetes/auto-deployment/dynamo-planner.mdx#when-to-tune-the-scaling-knobs). For the rules, see [Throughput-Based Scaling](../../developer-guide/knowledge-base/modular-components/planner/planner-design.md#throughput-based-scaling) in the Planner design.
+The next three fields change how the throughput loop sizes a pool and how its result combines with load-based scaling. Each default is the off setting: a config that sets none of them scales exactly as a Planner without these fields. The Planner reads them at startup: the runtime configuration API rejects them and retune does not search them. For the symptom each one addresses, see [When to tune the scaling knobs](../../kubernetes/auto-deployment/dynamo-planner.mdx#when-to-tune-the-scaling-knobs). For the rules, see [Throughput-Based Scaling](../../developer-guide/knowledge-base/modular-components/planner/planner-design.md#throughput-based-scaling) in the Planner design.
 
 <ParamField path="throughput_target_utilization" type="number" default="1.0">
   Share of the modeled per-replica capacity that throughput sizing plans to use: replicas = `ceil(demand / (throughput_target_utilization × per-replica capacity))`, at least the endpoint floor. The capacity is the request rate that the performance model estimates one replica sustains under the SLA targets. `1.0` sizes at that rate. A value below `1.0` adds headroom. A value above `1.0` plans fewer replicas than the model asks for, for a model that underestimates the capacity. Must be greater than `0` and at most `2`.
-</ParamField>
-
-<ParamField path="throughput_rank_aware_capacity" type="boolean" default="false">
-  Multiply the modeled capacity of a prefill or decode worker by its number of attention-DP ranks, for a performance model that answers per rank. With `true`, the per-worker capacity is the per-rank capacity times the rank count of the pool: the largest number of distinct `dp_rank` values that one worker of the pool has reported in ForwardPassMetrics (FPM) since the Planner started, and `1` before any observation. The count does not go down until the Planner restarts. Not applied to the aggregated capacity.
-
-  The field is ignored for a pool whose performance model already answers per worker: an `ais_perf_model` config with `attention_dp` above `1`, written in the config or read from its `from` source. The Planner leaves the factor out for that pool and logs one warning that names the pool.
 </ParamField>
 
 <ParamField path="throughput_require_eligible_capacity" type="boolean" default="false">
@@ -633,7 +630,7 @@ keep the running predictor and the live FPM samples:
 other fields are rejected by this API. The rejected fields include the load-scaling gates
 (`load_scale_cooldown_seconds`, `load_scale_down_min_completion_ratio`,
 `load_scale_down_spacing_request_factor`, `load_scale_down_hold_share_ticks`),
-`load_agg_itl_estimate`, `throughput_target_utilization`, `throughput_rank_aware_capacity`,
+`load_agg_itl_estimate`, `throughput_target_utilization`,
 `throughput_require_eligible_capacity`, and `throughput_mode`. With `throughput_mode: feedforward`,
 an update that turns a scaling mode off is rejected. An update that turns load scaling on
 starts the load-scaling gates over: the cooldown, the hold counts, the spacing, and the
@@ -1212,9 +1209,8 @@ The Planner enforces these cross-field rules at startup and rejects a config tha
 - When both scaling modes are enabled, `load_adjustment_interval_seconds` must be shorter than `throughput_adjustment_interval_seconds`.
 - `load_scale_cooldown_seconds` and `load_scale_down_spacing_request_factor` must be finite and `0` or greater. `load_scale_down_hold_share_ticks` must be `0` or greater and at most `100`. `load_scale_down_min_completion_ratio` must be greater than `0` and at most `1`. `throughput_target_utilization` must be greater than `0` and at most `2`. None of these fields accepts `inf` or `nan`.
 - The four load-scaling gates (`load_scale_cooldown_seconds`, `load_scale_down_min_completion_ratio`, `load_scale_down_spacing_request_factor`, `load_scale_down_hold_share_ticks`) need no other field: each one is active as soon as it is set away from its default.
-- `throughput_rank_aware_capacity: true` is accepted next to every `ais_perf_model` config. For a pool whose config sets `attention_dp` above `1`, the Planner ignores the field and logs one warning.
 - `throughput_mode: feedforward` requires `optimization_target: sla`, `enable_throughput_scaling` and `enable_load_scaling` both `true`, and `mode` `disagg` or `agg`.
-- The four load-scaling gates, `load_agg_itl_estimate`, `throughput_target_utilization`, `throughput_rank_aware_capacity`, `throughput_require_eligible_capacity`, and `throughput_mode` are fixed at startup: the [system-port reconfiguration API](#system-port-reconfiguration-api) rejects them, and retune does not search them. A retune sweep scores its candidates on a planner that runs with the configured values of these fields. A live retune sweep sends a field to its Runs only when the field is set to a non-default value, and a Run whose Planner image does not know the field rejects that sweep.
+- The four load-scaling gates, `load_agg_itl_estimate`, `throughput_target_utilization`, `throughput_require_eligible_capacity`, and `throughput_mode` are fixed at startup: the [system-port reconfiguration API](#system-port-reconfiguration-api) rejects them, and retune does not search them. A retune sweep scores its candidates on a planner that runs with the configured values of these fields. A live retune sweep sends a field to its Runs only when the field is set to a non-default value, and a Run whose Planner image does not know the field rejects that sweep.
 - `retune` has its own cross-field rules, listed with its fields in [Retune](#retune-experimental). A live Planner rejects a `retune` with executor `local`; executor `dgdr` adds the [configuration rules](../../kubernetes/auto-deployment/planner-live-retune.md#deployment-rules) of live retune.
 
 ## Related pages

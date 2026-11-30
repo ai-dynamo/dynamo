@@ -60,7 +60,6 @@ class _ThroughputScalingHarness(ThroughputScalingMixin):
             min_endpoint=1,
             prefill_min_endpoint=None,
             decode_min_endpoint=None,
-            throughput_rank_aware_capacity=False,
             throughput_require_eligible_capacity=False,
             throughput_target_utilization=1.0,
         )

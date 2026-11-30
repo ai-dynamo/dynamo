@@ -134,9 +134,9 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
 
         self._throughput_lower_bound_p: int = 1
         self._throughput_lower_bound_d: int = 1
-        # Per-pool throughput state: attention-DP ranks per worker, the rate
-        # of the last sizing and, for throughput_mode="feedforward", the
-        # scale-down target and what it needs (see _PoolThroughput).
+        # Per-pool throughput state: the rate of the last sizing and, for
+        # throughput_mode="feedforward", the scale-down target and what it
+        # needs (see _PoolThroughput).
         self._throughput_pools: dict[str, _PoolThroughput] = {
             "prefill": _PoolThroughput(),
             "decode": _PoolThroughput(),
@@ -639,11 +639,9 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
 
         if obs.prefill and self._has_prefill:
             self._prefill_regression.add_observations(obs.prefill)
-            self._observe_dp_ranks("prefill", obs.prefill)
             logger.info(f"FPM load stats: {len(obs.prefill)} prefill engines observed")
         if obs.decode and self._has_decode:
             self._decode_regression.add_observations(obs.decode)
-            self._observe_dp_ranks("decode", obs.decode)
             logger.info(f"FPM load stats: {len(obs.decode)} decode engines observed")
 
     def _observe_accept_length(self, accept_length: Optional[float]) -> None:

@@ -3,19 +3,16 @@
 
 """Stub fleets for the tests of the load gates and of throughput sizing.
 
-``StubFleet`` drives a real ``PlannerScalingState`` (validated
-``PlannerConfig``, SLA mode, load scaling only) one load tick at a time.
-Only the latency estimates are replaced: each tick states the raw wish of
-the per-pool sub-decision (hold, ``UP``, ``DOWN`` or a count). The gates,
-``min_endpoint``, the throughput lower bound and the GPU budget are the real
-code. The "host" applies an emitted decision before the next tick (zero cold
-start) unless the tick says ``apply=False``.
+``StubFleet`` drives a real ``PlannerScalingState`` (SLA mode, load scaling
+only) one load tick at a time. Only the latency sub-decisions are replaced:
+each tick states the raw wish per pool (``UP``, ``DOWN``, a count or none).
+The gates, ``min_endpoint``, the throughput lower bound and the GPU budget
+are the real code. The "host" applies an emitted decision before the next
+tick unless the tick says ``apply=False``.
 
-``ThroughputFleet`` enables both loops and also replaces the perf models: a
-``StubCapacity`` per pool whose capacity answer a test sets. A tick that
-passes ``arrivals`` is also a throughput tick.
-
-Import as ``dynamo.planner.tests.scaling_stubs``.
+``ThroughputFleet`` enables both loops and replaces the perf models by a
+``StubCapacity`` per pool. A tick that passes ``arrivals`` is also a
+throughput tick.
 """
 
 from __future__ import annotations
@@ -44,8 +41,6 @@ from dynamo.planner.core.types import (
 
 UP = "up"
 DOWN = "down"
-HOLD = "hold"
-# Both pools, for ``tick(idle=ALL)``.
 ALL = ("prefill", "decode")
 # Tokens of one forward pass of the stub engines.
 PASS_TOKENS = 8192
@@ -63,18 +58,15 @@ Wish = Union[None, str, int]
 
 @dataclass
 class Tick:
-    """What one load tick saw and decided."""
+    """What one load tick saw and decided; pairs are (prefill, decode)."""
 
     t: float
-    # (prefill, decode): ready replicas the tick ran on, and the targets of
-    # the emitted decision (None = no decision).
     ready: tuple[int, int]
     decision: Optional[tuple[Optional[int], Optional[int]]]
     reason: Optional[str]
     reason_prefill: Optional[str]
     reason_decode: Optional[str]
-    # Gate output per evaluated pool: (gated target, gate reason); empty when
-    # the gates did not run on this tick.
+    # Per pool the gates evaluated: (gated target, gate reason).
     gate: dict[str, tuple[Optional[int], Optional[str]]]
 
     @property
@@ -89,14 +81,15 @@ class Tick:
 
 
 class StubFleet:
+    tick_s = 5.0
+
     def __init__(
         self,
         mode: str,
         prefill: int = 0,
         decode: int = 0,
         *,
-        gpu: tuple[Optional[int], Optional[int]] = (8, 8),
-        tick_s: float = 5.0,
+        gpu: tuple[int, int] = (8, 8),
         **config: Any,
     ) -> None:
         settings: dict[str, Any] = dict(
@@ -109,11 +102,9 @@ class StubFleet:
             itl_ms=50.0,
         )
         settings.update(config)
-        # PlannerConfig ignores unknown keys: a misspelled or removed field
-        # would silently test the default.
-        unknown = set(settings) - set(PlannerConfig.model_fields)
-        assert not unknown, f"not PlannerConfig fields: {sorted(unknown)}"
-        self.config = PlannerConfig.model_validate(settings)
+        # PlannerConfig ignores unknown keys: a misspelled field would
+        # silently test the default.
+        assert set(settings) <= set(PlannerConfig.model_fields)
         capabilities = [
             EngineCapabilities(
                 gpu_cost_per_replica=cost, max_num_batched_tokens=PASS_TOKENS
@@ -121,33 +112,28 @@ class StubFleet:
             for cost in gpu
         ]
         self.st = st = PlannerScalingState(
-            self.config,
+            PlannerConfig.model_validate(settings),
             WorkerCapabilities(prefill=capabilities[0], decode=capabilities[1]),
         )
         self.prefill, self.decode = prefill, decode
-        self.tick_s = tick_s
         self.now = 0.0
-        # FPM publishers (attention-DP ranks) per worker, and the queue each
-        # of them reports next to 4096 decode KV tokens in service.
-        self.ranks = 1
+        # The queue each worker reports next to 4096 decode KV tokens in
+        # service.
         self.queued_prefill_tokens = 0
         self.queued_decode_kv = 0
         self._straggler: Collection[str] = ()
         self._wish: dict[str, Optional[int]] = {"prefill": None, "decode": None}
         self._gate_out: dict[str, tuple[Optional[int], Optional[str]]] = {}
-
-        def decode_wish(*args: Any) -> Optional[int]:
-            return self._wish["decode"]
-
         if mode == "agg":
-            # The sub-decisions that would query the aggregated perf model
-            # are stubbed: only its readiness checks are reached.
+            # Only the readiness checks of the aggregated perf model are reached.
             st._agg_regression = SimpleNamespace(
                 has_sufficient_data=lambda: True, has_valid_engine_limits=lambda: True
             )
-        st._prefill_load_decision = lambda *args: self._wish["prefill"]
-        st._decode_load_decision = st._agg_decode_scaling = decode_wish
-        st._agg_prefill_scaling = decode_wish
+        st._prefill_load_decision = lambda stats, n: self._raw("prefill", stats, n)
+        st._decode_load_decision = lambda stats, n: self._raw("decode", stats, n)
+        # Both latency checks of the aggregated pool state the decode wish.
+        st._agg_prefill_scaling = lambda stats, n, _: self._raw("decode", stats, n)
+        st._agg_decode_scaling = st._decode_load_decision
         gate = st._gate_pool_wishes
 
         def recording_gate(wishes: Any) -> Any:
@@ -156,6 +142,10 @@ class StubFleet:
 
         st._gate_pool_wishes = recording_gate
 
+    def _raw(self, pool: Any, fpm_stats: Any, num_workers: int) -> Optional[int]:
+        """The stubbed latency sub-decision of ``pool``."""
+        return self._wish[pool]
+
     def warm_up(self, seconds: float, flow: tuple[float, float]) -> None:
         """Advance time and report ``flow`` = (arrivals, completions) per
         tick interval without running the planner."""
@@ -163,11 +153,11 @@ class StubFleet:
             self.now += self.tick_s
             self.st.observe_request_flow(self.now, self.tick_s, *flow)
 
-    def fpms(self, pool: str, count: int, idle: bool = False) -> dict:
-        """One forward pass per worker and rank of ``pool``. An idle pool
+    def _fpms(self, pool: str, count: int, idle: bool) -> dict:
+        """One forward pass per worker of ``pool``. An idle pool
         reports no work, except its first worker when it has a straggler."""
 
-        def fpm(worker: int, rank: int) -> ForwardPassMetrics:
+        def fpm(worker: int) -> ForwardPassMetrics:
             scheduled, queued = ScheduledRequestMetrics(), QueuedRequestMetrics()
             works = not idle or (pool in self._straggler and worker == 0)
             if works:
@@ -185,17 +175,12 @@ class StubFleet:
                 )
             return ForwardPassMetrics(
                 worker_id=f"{pool}-{worker}",
-                dp_rank=rank,
                 wall_time=0.02 if works else 0.0,
                 scheduled_requests=scheduled,
                 queued_requests=queued,
             )
 
-        return {
-            (f"{pool}-{worker}", rank): fpm(worker, rank)
-            for worker in range(count)
-            for rank in range(self.ranks)
-        }
+        return {(f"{pool}-{worker}", 0): fpm(worker) for worker in range(count)}
 
     def tick(
         self,
@@ -210,7 +195,7 @@ class StubFleet:
         pending: tuple[int, int] = (0, 0),
         flow: Optional[tuple[float, float]] = None,
     ) -> Tick:
-        """Advance one tick: report the request flow of its interval (when
+        """One load tick: report the request flow of its interval (when
         given), then run the load decision with the raw wishes ``p`` and
         ``d``. ``idle`` names the pools whose engines report no work,
         ``straggler`` idle pools in which one engine still works, ``no_fpm``
@@ -241,7 +226,7 @@ class StubFleet:
         self._gate_out = {}
         self._straggler = straggler
         fpms = {
-            pool: self.fpms(pool, count, pool in idle)
+            pool: self._fpms(pool, count, pool in idle)
             if count and pool not in no_fpm
             else None
             for pool, count in ready.items()
@@ -275,8 +260,6 @@ class StubCapacity:
     def __init__(self) -> None:
         self.rps: Optional[float] = None
         self.answer: dict[str, Any] = {}
-        # Attention-DP ranks of one worker that an answer covers.
-        self.attention_dp_size = 1
 
     def set(self, rps: Optional[float], **answer: Any) -> None:
         """``answer``: ``ttft_ms``, ``itl_ms`` and ``eligible`` of the estimate."""
@@ -301,13 +284,11 @@ class StubCapacity:
 
 
 class ThroughputFleet(StubFleet):
-    """``StubFleet`` with both loops enabled (60 s throughput interval,
-    ``load_predictor="constant"``: the predicted demand is the observed one).
-
-    A tick that states no wish for a pool gets what the real latency
-    sub-decision starts with: one replica less for a pool whose engines are
-    all idle, a hold otherwise. The aggregated model is ``models["decode"]``.
-    """
+    """``StubFleet`` with both loops enabled (60 s throughput interval, the
+    predicted demand is the observed one). A tick that states no wish for a
+    pool gets what the real latency sub-decision starts with: one replica
+    less for a pool whose engines are all idle, a hold otherwise. The
+    aggregated model is ``models["decode"]``."""
 
     def __init__(
         self, mode: str, prefill: int = 0, decode: int = 0, **config: Any
@@ -328,15 +309,8 @@ class ThroughputFleet(StubFleet):
             st._prefill_regression = self.models["prefill"]  # type: ignore[assignment]
             st._decode_regression = self.models["decode"]  # type: ignore[assignment]
         self.throughput_reason: Optional[str] = None
-        # Of the current tick: the raw wishes and (arrivals, isl, osl) of a
-        # throughput interval that ends with it.
-        self._raw_wish: dict[str, Wish] = {"prefill": None, "decode": None}
-        self._traffic: Optional[tuple[float, float, float]] = None
-        st._prefill_load_decision = lambda stats, n: self._raw("prefill", stats, n)  # type: ignore[method-assign]
-        st._decode_load_decision = lambda stats, n: self._raw("decode", stats, n)  # type: ignore[method-assign]
-        # The aggregated pool's two latency checks both state the decode wish.
-        st._agg_prefill_scaling = lambda stats, n, _: self._raw("decode", stats, n)  # type: ignore[method-assign]
-        st._agg_decode_scaling = st._decode_load_decision  # type: ignore[method-assign]
+        # (arrivals, osl) of a throughput interval that ends with this tick.
+        self._traffic: Optional[tuple[float, float]] = None
         advance_load = st.advance_load
 
         def advance(obs: FpmObservations) -> Optional[ScalingDecision]:
@@ -351,47 +325,32 @@ class ThroughputFleet(StubFleet):
 
         st.advance_load = advance  # type: ignore[method-assign]
 
+    def _raw(self, pool: Any, fpm_stats: Any, num_workers: int) -> Optional[int]:
+        if self._wish[pool] is None:
+            return self.st._idle_sla_target(fpm_stats, num_workers, pool)
+        return self._wish[pool]
+
     def throughput_decision(
-        self, arrivals: float, isl: float = 1000.0, osl: float = 100.0
+        self, arrivals: float, osl: float = 100.0
     ) -> Optional[ScalingDecision]:
         """Decision of a throughput tick for ``arrivals`` requests."""
         return self.st.advance_throughput_from_prediction(
             TrafficObservation(
-                duration_s=INTERVAL_S, num_req=arrivals, isl=isl, osl=osl
+                duration_s=INTERVAL_S, num_req=arrivals, isl=1000.0, osl=osl
             ),
             predicted_num_req=arrivals,
-            predicted_isl=isl,
+            predicted_isl=1000.0,
             predicted_osl=osl,
             predicted_kv_hit_rate=None,
         )
 
-    def _raw(self, pool: Any, fpm_stats: Any, num_workers: int) -> Optional[int]:
-        """The stubbed latency sub-decision of ``pool``."""
-        wish = self._raw_wish[pool]
-        if wish is None:
-            return self.st._idle_sla_target(fpm_stats, num_workers, pool)
-        if wish == HOLD:
-            return None
-        if wish in (UP, DOWN):
-            return num_workers + (1 if wish == UP else -1)
-        assert isinstance(wish, int)
-        return wish
-
     def tick(  # type: ignore[override]
-        self,
-        *,
-        arrivals: Optional[float] = None,
-        isl: float = 1000.0,
-        osl: float = 100.0,
-        p: Wish = None,
-        d: Wish = None,
-        **kw: Any,
+        self, *, arrivals: Optional[float] = None, osl: float = 100.0, **kw: Any
     ) -> Tick:
         """One load tick; with ``arrivals`` (requests of the throughput
         interval that ends now) also a throughput tick. The other arguments
         are ``StubFleet.tick``'s."""
-        self._raw_wish = {"prefill": p, "decode": d}
-        self._traffic = None if arrivals is None else (arrivals, isl, osl)
+        self._traffic = None if arrivals is None else (arrivals, osl)
         return super().tick(**kw)
 
     def interval(self, arrivals: float, **kw: Any) -> list[Tick]:

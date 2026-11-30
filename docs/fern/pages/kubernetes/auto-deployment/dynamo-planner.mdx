@@ -139,7 +139,7 @@ To replay a recorded trace through the same configuration offline, see [Simulate
 
 ## When to tune the scaling knobs
 
-Nine optional fields adjust load-based scaling and throughput-based scaling once the setup above is running. Every default is the off setting: a configuration that sets none of them scales exactly as a Planner without these fields. The defaults are conservative on purpose, so leave a field alone until you see its symptom.
+Eight optional fields adjust load-based scaling and throughput-based scaling once the setup above is running. Every default is the off setting: a configuration that sets none of them scales exactly as a Planner without these fields. The defaults are conservative on purpose, so leave a field alone until you see its symptom.
 
 To tune one:
 
@@ -148,7 +148,7 @@ To tune one:
 3. Check the change in advisory mode or replay, as in [Validate before you scale for real](#validate-before-you-scale-for-real). To replay these fields, pass them in the `PlannerConfig` of the `dynamo.replay` Python API ([Run from Python](../../developer-guide/knowledge-base/modular-components/planner/aisimulate-planner-replay.mdx#run-from-python)); the `planner` section of an AISimulate config does not accept them. Advisory mode, live or in a replay with `advisory: true`, never shows the cooldown, because a change that is not executed gives its cooldown back; the hold and the spacing start over after each recommended scale-down, so the recommendation repeats once per hold or spacing period. Check these three fields in a replay that applies its decisions.
 4. Change one field at a time.
 
-The Planner reads all nine fields at startup. The runtime configuration API rejects them and retune does not search them, so a new value takes effect when the Planner restarts with the new config.
+The Planner reads all eight fields at startup. The runtime configuration API rejects them and retune does not search them, so a new value takes effect when the Planner restarts with the new config.
 
 ### Where to look
 
@@ -168,7 +168,6 @@ The fields add five reasons to `dynamo_planner_load_scaling_decision` (`scale_co
 | Replicas are removed while traffic ramps up | `load_scale_down_min_completion_ratio` | `0.5` | Throughput scaling on |
 | An aggregated fleet sits at the GPU ceiling with measured ITL well under target | `load_agg_itl_estimate` | `expected` | Load-based scaling, `mode: agg` |
 | Latency is over target at the replica count that throughput scaling sizes | `throughput_target_utilization` | `0.85` | Throughput scaling |
-| Throughput scaling oversizes workers that run several attention data-parallel (attention-DP) ranks | `throughput_rank_aware_capacity` | `true` | Throughput scaling, one ForwardPassMetrics stream per rank |
 | Throughput scaling sizes from a capacity that misses the SLA | `throughput_require_eligible_capacity` | `true` | Throughput scaling |
 | The throughput floor holds replicas that load-based scaling would release | `throughput_mode` | `feedforward` | Both loops, a reliable idle signal from the engines |
 
@@ -261,15 +260,6 @@ Offline replay supplies the flow on every tick, so a replay shows the gates acti
 - **Cost:** throughput scaling sizes for `1 / 0.85` of the demand, up to 18 percent more replicas before rounding to whole replicas.
 - **Do not use it when:** load-based scaling already absorbs the shortfall and the GPU budget is the tighter constraint. A value above `1.0`, up to `2.0`, plans fewer replicas than the model asks for; use one only when measurements show that the model underestimates the engine.
 - **Needs:** throughput-based scaling. No new data.
-
-**`throughput_rank_aware_capacity`**
-
-- **Symptom:** prefill or decode workers run more than one attention-DP rank, and throughput scaling asks for about that many times too many replicas.
-- **How to see it:** `dynamo_planner_engine_prefill_capacity_requests_per_second` or `dynamo_planner_engine_decode_capacity_requests_per_second` is close to the measured rate of one worker divided by its rank count. The per-engine gauges, such as `dynamo_planner_engine_queued_prefill_tokens`, show more than one `dp_rank` for each `worker_id`.
-- **Start with:** `true`.
-- **Cost:** none when the performance model answers per rank. The rank count of a pool is the largest number of ranks that one of its workers has reported since the Planner started. It never goes down, so restart the Planner after a change to fewer ranks per worker.
-- **Do not use it when:** the `ais_perf_model` config of that worker type sets `attention_dp` above 1. That model already answers per worker, so the Planner ignores the field for that pool and logs one warning. The field does not change the aggregated capacity.
-- **Needs:** ForwardPassMetrics with one stream per rank. Before the first observation the factor is 1.
 
 **`throughput_require_eligible_capacity`**
 

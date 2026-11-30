@@ -140,7 +140,6 @@ spec:
 | `max_throughput_scaling_replicas` | int | `8` | 单次吞吐量观测对每个组件产生的最大副本数变化。限幅后的目标会保留到下一次吞吐量观测。GPU 和 power budget 可以进一步缩小变化；端点下限和超出 budget band 后的恢复优先于该限制。 |
 | `throughput_metrics_source` | string | `frontend` | 用于吞吐量扩缩容的 Prometheus 流量来源：`frontend` 从公共 Frontend 读取 `dynamo_frontend_*` 指标；`router` 从 LocalRouter 读取 `dynamo_component_router_*` 指标。在 GlobalPlanner 部署中，为池本地 Planner 使用 `router`。 |
 | `throughput_target_utilization` | float | `1.0` | 吞吐量扩缩容计划使用的单副本建模容量比例：副本数 = `ceil(demand / (utilization × capacity))`。`1.0` 按该容量计算；更小的值会留出余量。取值范围 `(0, 2]`。 |
-| `throughput_rank_aware_capacity` | bool | `false` | 将 prefill 或 decode worker 的单 rank 容量乘以它的 attention-DP rank 数，即 Planner 启动以来该池单个 worker 在 FPM 中上报过的最大 rank 数。不作用于 aggregated 容量。如果某个池的 `ais_perf_model` 配置把 `attention_dp` 设为大于 1，该池会忽略这个字段并记录一条 warning：这样的模型给出的已经是单个 worker 的容量。 |
 | `throughput_require_eligible_capacity` | bool | `false` | 容量估算达不到 SLA 时不用它计算该池的副本数，decision reason 为 `capacity_misses_sla`。在估算达不到 SLA 期间，该池没有 throughput lower bound，disaggregated 部署的另一个池照常计算。 |
 | `throughput_mode` | string | `floor` | `floor`：计算出的副本数是基于负载的扩缩容的 lower bound。`feedforward`：副本水平由基于负载的扩缩容维持，计算出的副本数只在以下情况生效：基于负载的扩缩容正在扩容、需求上升了至少一个副本的份额，或所有 engine 都空闲时作为缩容目标。`feedforward` 要求 `optimization_target: sla`、同时启用两种扩缩容模式，且 `mode` 为 `disagg` 或 `agg`。见 [Feedforward Mode](planner-design.md#feedforward-mode)。 |
 | `min_endpoint` | int | `1` | `agg` 模式的最小端点数；在 `disagg` 模式中，将同一最小值同时应用于 prefill 和 decode；在 `prefill` 或 `decode` 单组件模式中，当对应角色专用字段为 `null` 时应用于当前角色。为兼容 scale-to-zero，可设置为 `0`。 |
@@ -165,7 +164,7 @@ spec:
 | `load_scale_cooldown_seconds` | float | `0.0` | 一次基于负载的扩缩容变更之后，在这么多秒内不再做基于负载的变更（包括扩容）。`0` 表示关闭。 |
 | `load_agg_itl_estimate` | string | `worst_case` | SLA 模式下 aggregated 的 ITL 估算：`worst_case`（带有典型 prefill 工作量的 forward pass）或 `expected`（含 prefill 与不含 prefill 的 decode pass 的平均值）。仅在 `mode` 为 `agg` 时生效。 |
 
-其中九个字段默认关闭，不设置它们时，扩缩容行为与没有这些字段的 Planner 完全相同：从 `throughput_target_utilization` 到 `throughput_mode` 的四行，以及从 `load_scale_down_min_completion_ratio` 到 `load_agg_itl_estimate` 的五行。Planner 在启动时读取它们；runtime configuration API 会拒绝这些字段，retune 也不搜索它们。每个字段针对的现象和起始值见 [When to tune the scaling knobs](../../../../../../../pages/kubernetes/auto-deployment/dynamo-planner.mdx#when-to-tune-the-scaling-knobs)。具体规则见 [Scale-Down Gates and Cooldown](planner-design.md#scale-down-gates-and-cooldown) 和 [Feedforward Mode](planner-design.md#feedforward-mode)。
+其中八个字段默认关闭，不设置它们时，扩缩容行为与没有这些字段的 Planner 完全相同：从 `throughput_target_utilization` 到 `throughput_mode` 的三行，以及从 `load_scale_down_min_completion_ratio` 到 `load_agg_itl_estimate` 的五行。Planner 在启动时读取它们；runtime configuration API 会拒绝这些字段，retune 也不搜索它们。每个字段针对的现象和起始值见 [When to tune the scaling knobs](../../../../../../../pages/kubernetes/auto-deployment/dynamo-planner.mdx#when-to-tune-the-scaling-knobs)。具体规则见 [Scale-Down Gates and Cooldown](planner-design.md#scale-down-gates-and-cooldown) 和 [Feedforward Mode](planner-design.md#feedforward-mode)。
 
 ### 通用设置
 

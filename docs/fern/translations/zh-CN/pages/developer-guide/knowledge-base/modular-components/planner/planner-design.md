@@ -43,7 +43,7 @@ Pipeline context 是每个 tick 的数据平面：observations、predictions 和
 - **Worker inventory**：当前 ready 的 prefill/decode 数量、expected 数量，以及 prefill 或 decode 扩缩容操作是否仍在进行中。
 - **Perf models**：prefill、decode 或 aggregated `PlannerEnginePerfModel` 实例，包括部署前 benchmark FPM 和在线 FPM 更新。
 - **Throughput lower bounds**：由基于吞吐量的扩缩容产生的当前 prefill/decode floor。基于负载的扩缩容可以扩到这个 floor 之上，但不能缩到这个 floor 之下。
-- **Load gate 和 feedforward 状态**：[load gates](#scale-down-gates-and-cooldown) 的 cooldown 结束时间、hold 计数、spacing 计时和 request-flow 窗口；以及每个池的 attention-DP rank 数、[feedforward 模式](#feedforward-mode)的缩容目标和需求历史。
+- **Load gate 和 feedforward 状态**：[load gates](#scale-down-gates-and-cooldown) 的 cooldown 结束时间、hold 计数、spacing 计时和 request-flow 窗口；以及每个池的 [feedforward 模式](#feedforward-mode)的缩容目标和需求历史。
 - **Runtime metadata**：最近观测到的 KV hit rate 和 speculative accept length。这些值使用 last-value 语义，并作为 capacity estimation 的输入特征。
 - **每个 tick 的 diagnostics scratch**：估算的 TTFT/ITL、预测的流量形状、engine RPS、decision reasons、lower bounds，以及 metrics 和 HTML reports 使用的 execution/audit metadata。
 - **Worker capabilities 和 budget 输入**：组件 GPU 数量和运行时能力，用于把最终目标 clamp 到组件有效下限和 GPU budgets。
@@ -99,10 +99,9 @@ Planner 会预测下一个 interval 的三个流量形状值：
 
 Planner 通过唯一构造接口 `aisim_core.sdk.RustForwardPassPerfModel.best_available(config)` 根据 `ais_perf_model` 中的配置（每种 worker 类型一份配置）创建模型。AISimulate 负责完整 schema、选择、调优和预测，Dynamo 绑定 worker 身份与运行时上限。新配置默认 `auto + deny`；auto 仍依次查找 op-level、FPM interpolation 和 regression。未提供配置时显式创建对应角色的冷启动 regression 模型。Planner 自有的引擎查询层据此前向计算抽象推导 queue drain、TTFT、ITL 和 capacity。KV hit rate 和 speculative accept length 等 runtime metadata 会作为输入特征使用，而不是作为持久 correction-factor flags。
 
-有两个可选字段会在 capacity 用于计算副本数之前对它做修正。两者默认关闭，此时计算方式不变。
+Worker 发布的运行时上限（`max_num_batched_tokens`、`max_num_seqs` 和 KV cache 大小）是一个 attention-DP rank 的上限。对于按 `attention_dp: N` 构建的 perf model，capacity search 在这些上限内确定一个 rank 的 batch，按全部 `N` 个 rank 都承载该 batch 来估算 forward pass，并把一个 rank 的请求速率的 `N` 倍作为一个 worker 的 capacity 上报。
 
-- `throughput_rank_aware_capacity`：为单个 attention-DP rank 构建的 perf model 给出的是单 rank 的 capacity。开启后，prefill 或 decode worker 的 capacity 等于单 rank capacity 乘以该池的 rank 数，即 Planner 启动以来单个 worker 在 FPM 中上报过的不同 `dp_rank` 的最大个数；在有任何观测之前为 1。这个数在 Planner 重启之前不会变小，所以某个 tick 上缺少部分 rank 不会让 capacity 变小。为多个 rank 构建的 perf model（`attention_dp` 大于 1）给出的已经是单个 worker 的 capacity。对这样的池，这个字段被忽略：该池的系数取 1，Planner 记录一条指明该池的 warning。Aggregated capacity 不乘这个系数。
-- `throughput_require_eligible_capacity`：capacity 结果可能达不到 SLA，原因是模型找不到 eligible 的工作点，或者模型给出的 TTFT 或 ITL 高于目标。默认情况下 Planner 记录一条 warning 并仍按该结果计算副本数。开启后，这个池在该 throughput tick 上不做处理：不计算它的副本数，它的 decision reason 是 `capacity_misses_sla`，disaggregated 部署的另一个池照常计算。启用 load scaling 时，不做处理的池的 lower bound 是中性值 `max(1, min_endpoint)`，所以在结果达不到 SLA 期间，基于负载的扩缩容可以把这个池缩小。只启用 throughput scaling 时，这个池保持当前副本数。这里没有 hysteresis：结果恰好在 SLA 边界上时，可能在一个 throughput tick 上达标，在下一个 tick 上不达标。
+可选字段 `throughput_require_eligible_capacity` 决定达不到 SLA 的 capacity 结果是否用于计算副本数。它默认关闭，此时计算方式不变。Capacity 结果可能达不到 SLA，原因是模型找不到 eligible 的工作点，或者模型给出的 TTFT 或 ITL 高于目标。默认情况下 Planner 记录一条 warning 并仍按该结果计算副本数。开启后，这个池在该 throughput tick 上不做处理：不计算它的副本数，它的 decision reason 是 `capacity_misses_sla`，disaggregated 部署的另一个池照常计算。启用 load scaling 时，不做处理的池的 lower bound 是中性值 `max(1, min_endpoint)`，所以在结果达不到 SLA 期间，基于负载的扩缩容可以把这个池缩小。只启用 throughput scaling 时，这个池保持当前副本数。这里没有 hysteresis：结果恰好在 SLA 边界上时，可能在一个 throughput tick 上达标，在下一个 tick 上不达标。
 
 Perf model 完全给不出 capacity 结果的池上报 `model_not_ready`。在 floor 模式下，这会让 disaggregated 部署的两个池都保持当前副本数，另一个池上报 `partner_not_ready`。在 [feedforward 模式](#feedforward-mode)下，这样的池与结果达不到 SLA 的池一样不做处理。
 

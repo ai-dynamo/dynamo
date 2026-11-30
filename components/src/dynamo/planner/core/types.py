@@ -633,7 +633,11 @@ class PlannerEffects:
 
 @dataclass
 class EngineCapabilities:
-    """Static capabilities for a single engine stage (prefill or decode)."""
+    """Static capabilities for a single engine stage (prefill or decode).
+
+    ``max_num_batched_tokens``, ``max_num_seqs`` and ``max_kv_tokens`` are the
+    limits of one attention-DP rank; ``num_gpu`` counts the whole replica.
+    """
 
     num_gpu: Optional[int] = None
     gpu_cost_per_replica: Optional[int] = None
