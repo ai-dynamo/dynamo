@@ -185,6 +185,7 @@ async fn track_inflight_inference(
 
 /// HTTP service shared state
 pub struct State {
+    pub(super) score_config: super::monitor_scores::ScoreConfig,
     metrics: Arc<Metrics>,
     manager: Arc<ModelManager>,
     discovery_client: Arc<dyn Discovery>,
@@ -257,6 +258,7 @@ fn bounded_systemone_limit(env_name: &'static str, default: usize, maximum: usiz
 /// `MetricsConfig` initializes the per-service metrics object, while
 /// `FrontendApiConfig` is retained in `State` for route and handler decisions.
 struct StateConfig {
+    score_config: super::monitor_scores::ScoreConfig,
     metrics_config: MetricsConfig,
     frontend_api_config: FrontendApiConfig,
     responses_api_enabled: bool,
@@ -499,6 +501,7 @@ impl State {
             discovery_client,
             service_observer: Arc::new(ServiceObserver::default()),
             nvext_enabled: config.nvext_enabled,
+            score_config: config.score_config,
             flags: StateFlags {
                 chat_endpoints_enabled: AtomicBool::new(false),
                 cmpl_endpoints_enabled: AtomicBool::new(false),
@@ -1331,11 +1334,13 @@ impl HttpServiceConfigBuilder {
         // builder flag can also force it off (e.g. tests), and wins.
         let nvext_enabled =
             config.enable_nvext && !env_is_truthy(env_llm::DYN_DISABLE_FRONTEND_NVEXT);
+        let score_config = super::monitor_scores::ScoreConfig::from_env(cancel_token.clone())?;
         let state = Arc::new(State::new(
             model_manager,
             discovery_client,
             cancel_token,
             StateConfig {
+                score_config,
                 metrics_config,
                 frontend_api_config,
                 responses_api_enabled: config.enable_responses_endpoints,
@@ -1460,13 +1465,8 @@ impl HttpServiceConfigBuilder {
                 state.cancel_token().clone(),
             )?);
         }
-        if let Some(endpoints) = std::env::var_os(env_llm::DYN_MONITOR_SCORES_ENDPOINTS) {
-            system_routes.push(super::monitor_scores::router(
-                endpoints
-                    .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("DYN_MONITOR_SCORES_ENDPOINTS must be UTF-8"))?,
-                state.cancel_token().clone(),
-            )?);
+        if let Some(scorers) = &state.score_config.scorers {
+            system_routes.push(super::monitor_scores::router(scorers.clone()));
         }
         let mut system_router = axum::Router::new();
         for (route_docs, route) in system_routes {

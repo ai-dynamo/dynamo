@@ -1197,11 +1197,16 @@ class VllmProcessor:
             dynamo_preproc.setdefault("extra_args", {})["nvext"] = {
                 "cache_salt": cache_salt
             }
-        if nvext_extra_field_requested(request, "monitor_scores"):
+        score_fields = [
+            field
+            for field in ("monitor_scores", "activation_scores")
+            if nvext_extra_field_requested(request, field)
+        ]
+        if score_fields:
             worker_nvext = dynamo_preproc.setdefault("extra_args", {}).setdefault(
                 "nvext", {}
             )
-            worker_nvext["extra_fields"] = ["monitor_scores"]
+            worker_nvext["extra_fields"] = score_fields
         if guided_decoding is not None:
             dynamo_preproc["sampling_options"]["guided_decoding"] = guided_decoding
         sampling_passthrough = {
@@ -1402,8 +1407,13 @@ class VllmProcessor:
         emitted_choice_tokens: dict[int, list[int]] = {}
         choice_top_logprobs = _choice_top_logprobs(request)
         return_tokens_as_token_ids = request.get("return_tokens_as_token_ids") is True
-        include_monitor_scores = nvext_extra_field_requested(request, "monitor_scores")
+        include_monitor_scores = nvext_extra_field_requested(
+            request, "monitor_scores"
+        ) or nvext_extra_field_requested(request, "activation_scores")
         monitor_scores = None
+        completion_ids: list[int] | None = (
+            [] if nvext_extra_field_requested(request, "completion_token_ids") else None
+        )
         prompt_logprobs = PromptLogprobsAccumulator(request)
         pending_terminals: dict[int, dict[str, Any]] = {}
         locally_stopped_requests: set[str] = set()
@@ -1596,6 +1606,8 @@ class VllmProcessor:
                             break
                         choice = post.process_output(output)
                         if output.index == output_idx:
+                            if completion_ids is not None:
+                                completion_ids.extend(output.token_ids)
                             if choice_top_logprobs is not None:
                                 _apply_choice_logprobs(
                                     choice,
@@ -1633,6 +1645,11 @@ class VllmProcessor:
                         finished=bool(raw_finish_reason)
                         or output_request_id in locally_stopped_requests,
                     )
+                    if completion_ids:
+                        dynamo_out.setdefault("nvext", {})[
+                            "completion_token_ids"
+                        ] = completion_ids
+                        completion_ids = []
                     if monitor_scores is not None:
                         dynamo_out.setdefault("nvext", {})[
                             "monitor_scores"

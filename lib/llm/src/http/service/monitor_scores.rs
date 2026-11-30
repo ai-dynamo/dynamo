@@ -21,52 +21,58 @@ use super::RouteDoc;
 
 const PATH: &str = "/v1/monitor_scores";
 
-struct Scorers {
+mod inline;
+mod reader;
+pub(super) use inline::{InlineScores, ScoreConfig};
+pub(super) use reader::ScoreReader;
+
+pub(super) struct Scorers {
     endpoints: HashMap<String, Url>,
     client: Client,
     shutdown: CancellationToken,
 }
 
-pub(super) fn router(
-    origins: &str,
-    shutdown: CancellationToken,
-) -> anyhow::Result<(Vec<RouteDoc>, Router)> {
-    let mut endpoints: HashMap<String, Url> =
-        serde_json::from_str(origins).context("invalid DYN_MONITOR_SCORES_ENDPOINTS")?;
-    ensure!(
-        !endpoints.is_empty(),
-        "at least one monitor scorer is required"
-    );
-    for (owner, url) in &mut endpoints {
+impl Scorers {
+    pub(super) fn new(origins: &str, shutdown: CancellationToken) -> anyhow::Result<Arc<Self>> {
+        let mut endpoints: HashMap<String, Url> =
+            serde_json::from_str(origins).context("invalid DYN_MONITOR_SCORES_ENDPOINTS")?;
         ensure!(
-            !owner.is_empty()
-                && matches!(url.scheme(), "http" | "https")
-                && url.host_str().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.path() == "/"
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            "each monitor scorer needs a name and an HTTP(S) origin without credentials, path, query or fragment"
+            !endpoints.is_empty(),
+            "at least one monitor scorer is required"
         );
-        url.set_path(PATH);
+        for (owner, url) in &mut endpoints {
+            ensure!(
+                !owner.is_empty()
+                    && matches!(url.scheme(), "http" | "https")
+                    && url.host_str().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.path() == "/"
+                    && url.query().is_none()
+                    && url.fragment().is_none(),
+                "each monitor scorer needs a name and an HTTP(S) origin without credentials, path, query or fragment"
+            );
+            url.set_path(PATH);
+        }
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .build()?;
+        Ok(Arc::new(Self {
+            endpoints,
+            client,
+            shutdown,
+        }))
     }
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .retry(reqwest::retry::never())
-        .build()?;
-    Ok((
+}
+
+pub(super) fn router(scorers: Arc<Scorers>) -> (Vec<RouteDoc>, Router) {
+    (
         vec![RouteDoc::new(Method::GET, PATH)],
-        Router::new()
-            .route(PATH, get(scores))
-            .with_state(Arc::new(Scorers {
-                endpoints,
-                client,
-                shutdown,
-            })),
-    ))
+        Router::new().route(PATH, get(scores)).with_state(scorers),
+    )
 }
 
 #[derive(Deserialize, Serialize)]
@@ -124,7 +130,7 @@ mod tests {
     use tokio::{net::TcpListener, sync::mpsc, task::JoinSet};
     use tokio_stream::wrappers::ReceiverStream;
 
-    async fn serve(servers: &mut JoinSet<()>, router: Router) -> String {
+    pub(super) async fn serve(servers: &mut JoinSet<()>, router: Router) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         servers.spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -139,7 +145,7 @@ mod tests {
             "http://scorer/private",
         ] {
             let origins = serde_json::json!({"a":origin}).to_string();
-            assert!(router(&origins, CancellationToken::new()).is_err());
+            assert!(Scorers::new(&origins, CancellationToken::new()).is_err());
         }
     }
 
@@ -173,7 +179,7 @@ mod tests {
         });
         let second = serve(&mut servers, Router::new().route(PATH, stream)).await;
         let origins = serde_json::json!({"a":first,"b":second}).to_string();
-        let (_, proxy) = router(&origins, CancellationToken::new()).unwrap();
+        let (_, proxy) = router(Scorers::new(&origins, CancellationToken::new()).unwrap());
         let url = format!("{}{PATH}", serve(&mut servers, proxy).await);
         let client = Client::builder()
             .no_proxy()

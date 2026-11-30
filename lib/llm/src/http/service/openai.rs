@@ -38,6 +38,7 @@ use futures::{StreamExt, stream};
 use http_body_util::LengthLimitError;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use super::monitor_scores::InlineScores;
 use super::{
     RouteDoc, apply_request_tool_call_parsing_options,
     disconnect::{
@@ -57,8 +58,8 @@ use super::{
 };
 use crate::engines::ValidateRequest;
 use crate::preprocessor::{
-    PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
-    decode_base64_to_floats,
+    InlineChatScoreJoin, PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY,
+    REQUEST_PARSING_OPTIONS_CONTEXT_KEY, decode_base64_to_floats,
 };
 use crate::protocols::common::extensions::{
     AGENT_CONTEXT_CONTEXT_KEY, AgentContext, InputTrigger, NvExt as CommonNvExt,
@@ -1459,6 +1460,7 @@ async fn completions_single(
     // Handler body only; for a streaming request the SSE stream outlives this range.
     let _nvtx = dynamo_nvtx_range!("frontend.http.completions.handler");
 
+    let mut inline_scores = state.score_config.prepare(request.nvext.as_mut());
     let request_id = request.id().to_string();
 
     // todo - decide on default
@@ -1559,6 +1561,7 @@ async fn completions_single(
             inflight_guard.mark_error(extract_error_type_from_response(error_response));
         })?;
 
+        let stream = InlineScores::stream(inline_scores, stream, |data| &mut data.nvext);
         // For streaming, we'll drop the http_queue_guard on the first token
         let mut http_queue_guard = Some(http_queue_guard);
         let error_signal = StreamErrorSignal::default();
@@ -1641,17 +1644,21 @@ async fn completions_single(
 
         // Spans the whole fold, so it includes worker time.
         let _nvtx_aggregate = dynamo_nvtx_range!("frontend.http.completions.aggregate");
-        let response = NvCreateCompletionResponse::from_annotated_stream(stream, parsing_options)
-            .await
-            .map_err(|e| {
-                let err_response = non_streaming_aggregation_error_response(
-                    e,
-                    &format!("Failed to fold completions stream for {request_id}"),
-                );
-                inflight_guard.mark_error(extract_error_type_from_response(&err_response));
-                err_response
-            })?;
+        let mut response =
+            NvCreateCompletionResponse::from_annotated_stream(stream, parsing_options)
+                .await
+                .map_err(|e| {
+                    let err_response = non_streaming_aggregation_error_response(
+                        e,
+                        &format!("Failed to fold completions stream for {request_id}"),
+                    );
+                    inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+                    err_response
+                })?;
 
+        if let Some(join) = &mut inline_scores {
+            join.attach(&mut response.nvext).await;
+        }
         inflight_guard.mark_ok();
         // If the engine context was killed (client disconnect), the response was
         // assembled but never delivered. Override to cancelled.
@@ -4244,6 +4251,7 @@ async fn chat_completions(
 
     // Apply template values first to resolve the model before creating metrics guards
     apply_chat_completions_request_template(&mut request.inner, template.as_ref());
+    let mut inline_scores = state.score_config.prepare(request.nvext.as_mut());
     // Capture the resolved model after template application for metrics and engine lookup
     // todo - make the protocols be optional for model name
     // todo - when optional, if none, apply a default
@@ -4440,6 +4448,17 @@ async fn chat_completions(
     // issue the generate call on the engine
     // Covers preprocessing, routing and the wire handoff to the worker — everything
     // between the validated request and a live response stream.
+    let chat_score_join = if streaming {
+        inline_scores.take().map(|join| {
+            let hook = Arc::new(InlineChatScoreJoin::new(move |stream| {
+                InlineScores::stream(Some(join), stream, |data| &mut data.nvext).boxed()
+            }));
+            request.insert_arc(InlineChatScoreJoin::KEY, hook.clone());
+            hook
+        })
+    } else {
+        None
+    };
     let nvtx_generate = dynamo_nvtx_range!("frontend.http.chat.generate");
     let stream = engine.generate(request).await.map_err(|e| {
         if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
@@ -4488,6 +4507,7 @@ async fn chat_completions(
         // once the response is built, so it does not bound this wait:
         // `UntilFirstEvent` ends on the first event or on the client
         // disconnecting, and on nothing else.
+        let stream = InlineChatScoreJoin::apply(chat_score_join.as_deref(), stream);
         let stream = custom_tools.stream(stream);
         // Reassembling delayed tool identity can put partial arguments in the
         // same delta as the name. Only regular SSE is safe for these requests.
@@ -4745,6 +4765,9 @@ async fn chat_completions(
             })?;
         }
 
+        if let Some(join) = &mut inline_scores {
+            join.attach(&mut response.nvext).await;
+        }
         inflight_guard.mark_ok();
         // If the engine context was killed (client disconnect), the response was
         // assembled but never delivered. Override to cancelled.
@@ -5519,7 +5542,10 @@ pub fn validate_response_unsupported_fields(
             fields.iter().find(|field| {
                 matches!(
                     field.as_str(),
-                    "completion_token_ids" | "prompt_logprobs" | "monitor_scores"
+                    "completion_token_ids"
+                        | "prompt_logprobs"
+                        | "monitor_scores"
+                        | "activation_scores"
                 )
             })
         })
@@ -9592,7 +9618,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_validate_unsupported_fields_rejects_rl_nvext_fields() {
-        for field in ["completion_token_ids", "prompt_logprobs", "monitor_scores"] {
+        for field in [
+            "completion_token_ids",
+            "prompt_logprobs",
+            "monitor_scores",
+            "activation_scores",
+        ] {
             for stream in [false, true] {
                 let mut request = make_base_request();
                 request.inner.stream = Some(stream);

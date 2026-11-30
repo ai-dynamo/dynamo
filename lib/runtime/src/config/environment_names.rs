@@ -298,6 +298,9 @@ pub mod llm {
     /// Map from worker score owner names to private HTTP(S) scorer origins.
     pub const DYN_MONITOR_SCORES_ENDPOINTS: &str = "DYN_MONITOR_SCORES_ENDPOINTS";
 
+    /// Maximum inline score wait per streaming chunk or completed unary response (default 50 ms).
+    pub const DYN_MONITOR_SCORES_WAIT_MS: &str = "DYN_MONITOR_SCORES_WAIT_MS";
+
     /// Listen backlog of the frontend HTTP/HTTPS socket (default 4096).
     pub const DYN_HTTP_LISTEN_BACKLOG: &str = "DYN_HTTP_LISTEN_BACKLOG";
 
@@ -1167,6 +1170,7 @@ mod tests {
             llm::DYN_BATCH_MAX_FILE_TRANSFERS,
             llm::DYN_BATCH_FILE_TRANSFER_TIMEOUT_SECS,
             llm::DYN_MONITOR_SCORES_ENDPOINTS,
+            llm::DYN_MONITOR_SCORES_WAIT_MS,
             llm::DYN_HTTP_LISTEN_BACKLOG,
             llm::DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS,
             llm::DYN_HTTP_WRITE_IDLE_TIMEOUT_SECS,

@@ -3854,25 +3854,29 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         )
 
         monitor_handle = None
-        if _nvext_extra_field_requested(request, "monitor_scores"):
+        inline = _nvext_extra_field_requested(request, "activation_scores")
+        if inline or _nvext_extra_field_requested(request, "monitor_scores"):
+            monitor_config = getattr(
+                self.engine_client.vllm_config, "activation_monitor_config", None
+            )
+            unsupported = None
             if (
                 self.config.disaggregation_mode != DisaggregationMode.AGGREGATED
                 or engine_generate_input is not None
                 or sampling_params.n != 1
             ):
-                raise InvalidArgument(
+                unsupported = (
                     "monitor_scores requires an aggregated token-mode request with n=1"
                 )
-            config = getattr(
-                self.engine_client.vllm_config, "activation_monitor_config", None
-            )
-            if not getattr(config, "sidecar", None):
-                raise InvalidArgument(
+            elif not getattr(monitor_config, "sidecar", None):
+                unsupported = (
                     "monitor_scores requires a vLLM activation monitor sidecar"
                 )
             # AsyncLLM passes this external request ID to the scorer even when
             # the engine assigns an internal sequence ID.
-            monitor_handle = monitor_scores_handle(request_id)
+            monitor_handle = monitor_scores_handle(
+                request_id, required=not inline, unsupported=unsupported
+            )
 
         if kv_params is not None:
             _update_kv_transfer_params(sampling_params, kv_params)
@@ -4109,7 +4113,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
     async def _generate_text_mode(self, request, context, request_id):
         """Generate text using OpenAI-compatible format (text-in-text-out)."""
-        if _nvext_extra_field_requested(request, "monitor_scores"):
+        if _nvext_extra_field_requested(
+            request, "monitor_scores"
+        ) and not _nvext_extra_field_requested(request, "activation_scores"):
             raise InvalidArgument("monitor_scores requires Dynamo tokenization")
         # Get text input using InputParamManager
         input_data = self.input_param_manager.get_input_param(
@@ -4251,7 +4257,9 @@ class PrefillWorkerHandler(BaseWorkerHandler):
     async def generate(self, request, context):
         normalize_request_token_ids(request)
         # Use context ID for request tracking and correlation with decode phase
-        if _nvext_extra_field_requested(request, "monitor_scores"):
+        if _nvext_extra_field_requested(
+            request, "monitor_scores"
+        ) and not _nvext_extra_field_requested(request, "activation_scores"):
             raise InvalidArgument(
                 "monitor_scores is unavailable on vLLM prefill workers"
             )

@@ -5910,7 +5910,8 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
 
         return asyncio.run(collect())
 
-    def test_monitor_scores_handle_survives_coalescing(self):
+    @pytest.mark.parametrize("field", ["monitor_scores", "activation_scores"])
+    def test_monitor_scores_handle_survives_coalescing(self, field):
         handle = {"owner": "shard-a", "rid": "worker-id"}
         chunks = self._run_logprob_stream(
             [
@@ -5919,7 +5920,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             ],
             request={
                 "model": "test-model",
-                "nvext": {"extra_fields": ["monitor_scores"]},
+                "nvext": {"extra_fields": [field]},
             },
         )
         assert [c["nvext"] for c in chunks if c.get("nvext")] == [

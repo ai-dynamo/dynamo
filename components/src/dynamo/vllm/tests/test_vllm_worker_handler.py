@@ -864,18 +864,28 @@ def _make_decode_handler(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("input_ids", "engine_ids", "fields", "first_chunk_only"),
+    ("input_ids", "engine_ids", "fields", "first_chunk_only", "sidecar"),
     [
-        ([1, 99, 2], [1, 99, 99, 99, 2], ["engine_data"], False),
-        ([1, 99, 2], [1, 99, 99, 99, 2], ["engine_data"], True),
+        ([1, 99, 2], [1, 99, 99, 99, 2], ["engine_data"], False, True),
+        ([1, 99, 2], [1, 99, 99, 99, 2], ["engine_data"], True, True),
         (
             [1, 99, 99, 99, 2],
             [1, 99, 99, 99, 2],
             ["engine_data", "monitor_scores"],
             False,
+            True,
         ),
-        ([1, 99, 2], [1, 99, 99, 99, 2], [], False),
-        ([1, 99, 2], [1, 99, 99, 99, 2], ["monitor_scores"], False),
+        ([1, 99, 2], [1, 99, 99, 99, 2], [], False, True),
+        ([1, 99, 2], [1, 99, 99, 99, 2], ["monitor_scores"], False, True),
+        ([1, 99, 2], [1, 99, 99, 99, 2], ["activation_scores"], False, True),
+        ([1, 99, 2], [1, 99, 99, 99, 2], ["activation_scores"], False, False),
+        (
+            [1, 99, 2],
+            [1, 99, 99, 99, 2],
+            ["activation_scores", "monitor_scores"],
+            False,
+            False,
+        ),
     ],
     ids=[
         "engine-expands",
@@ -883,10 +893,13 @@ def _make_decode_handler(
         "already-expanded",
         "opt-out",
         "monitor-only",
+        "inline-monitor",
+        "inline-no-sidecar",
+        "inline-and-handle-no-sidecar",
     ],
 )
 async def test_engine_data_uses_effective_engine_prompt(
-    input_ids, engine_ids, fields, first_chunk_only, monkeypatch
+    input_ids, engine_ids, fields, first_chunk_only, sidecar, monkeypatch
 ):
     monkeypatch.setenv("DYN_MONITOR_SCORES_OWNER", "replica-a")
     handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
@@ -935,7 +948,9 @@ async def test_engine_data_uses_effective_engine_prompt(
         generate=fake_generate,
         tokenizer=None,
         vllm_config=SimpleNamespace(
-            activation_monitor_config=SimpleNamespace(sidecar="ipc:///scorer")
+            activation_monitor_config=SimpleNamespace(
+                sidecar="ipc:///scorer" if sidecar else None
+            )
         ),
     )
     chunks = [
@@ -945,7 +960,7 @@ async def test_engine_data_uses_effective_engine_prompt(
         )
     ]
     assert [chunk["token_ids"] for chunk in chunks] == [[11], [12]]
-    if "monitor_scores" in fields:
+    if sidecar and {"monitor_scores", "activation_scores"}.intersection(fields):
         assert chunks[0]["engine_data"].pop("monitor_scores") == {
             "owner": "replica-a",
             "rid": "req-engine-prompt",

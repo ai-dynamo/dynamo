@@ -1724,6 +1724,36 @@ static DIM_FETCH_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
             .expect("dim-fetch http client construction failed")
     });
 
+/// Join scores before a parser can split a token-bearing frame into tool or text deltas.
+/// A frontend that returns its own chat stream leaves the join for the HTTP handler.
+pub(crate) struct InlineChatScoreJoin(Mutex<Option<Box<JoinChatScores>>>);
+type ChatScoreStream =
+    futures::stream::BoxStream<'static, Annotated<NvCreateChatCompletionStreamResponse>>;
+type JoinChatScores = dyn FnOnce(ChatScoreStream) -> ChatScoreStream + Send;
+
+impl InlineChatScoreJoin {
+    pub(crate) const KEY: &str = "dynamo.llm.inline_chat_scores";
+
+    pub(crate) fn new(
+        join: impl FnOnce(ChatScoreStream) -> ChatScoreStream + Send + 'static,
+    ) -> Self {
+        Self(Mutex::new(Some(Box::new(join))))
+    }
+
+    pub(crate) fn apply<S>(
+        hook: Option<&Self>,
+        source: S,
+    ) -> impl Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + use<S>
+    where
+        S: Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
+    {
+        match hook.and_then(|hook| hook.0.lock().expect("score join lock poisoned").take()) {
+            Some(join) => futures::future::Either::Left(join(source.boxed())),
+            None => futures::future::Either::Right(source),
+        }
+    }
+}
+
 pub(crate) const PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY: &str =
     "dynamo.llm.preserve_omitted_max_tokens";
 pub(crate) const REQUEST_PARSING_OPTIONS_CONTEXT_KEY: &str = "dynamo.llm.request_parsing_options";
@@ -7120,7 +7150,7 @@ impl OpenAIPreprocessor {
         // `event`/`comment`.)
         //
         // `nvext` uses the unary aggregator's merge rules: completion token IDs
-        // are appended, while the latest supplied value wins for every other
+        // and inline score rows are appended. The latest supplied value wins for every other
         // top-level field. `engine_data` is replaced as one complete value.
         //
         // Choice logprobs are copied here per choice index. The jail still sees
@@ -9145,6 +9175,10 @@ impl
             response_generator.update_isl(isl);
         }
 
+        let inline_scores = context
+            .get_optional::<InlineChatScoreJoin>(InlineChatScoreJoin::KEY)
+            .ok()
+            .flatten();
         // repack the common completion request
         let common_request = context.map(|_| common_request);
 
@@ -9173,6 +9207,7 @@ impl
             image_tokens,
         );
 
+        let stream = InlineChatScoreJoin::apply(inline_scores.as_deref(), stream);
         let transformed_stream = self.postprocessor_parsing_stream_with_constraint(
             stream,
             &request,

@@ -3308,7 +3308,7 @@ class TestRoutedEnginePath:
                             "monitor_scores": handle,
                         },
                     },
-                    {"token_ids": [], "finish_reason": "stop"},
+                    {"token_ids": [102], "finish_reason": "stop"},
                 ]
             ),
         )
@@ -3317,6 +3317,7 @@ class TestRoutedEnginePath:
             def process_outputs(self, outputs):
                 choice = SimpleNamespace(
                     index=0,
+                    token_ids=outputs[0].new_token_ids,
                     finish_reason=(
                         "stop" if outputs[0].finish_reason is not None else None
                     ),
@@ -3339,7 +3340,13 @@ class TestRoutedEnginePath:
         if count is not None:
             request["prompt_logprobs"] = count
         if include_nvext:
-            request["nvext"] = {"extra_fields": ["prompt_logprobs", "monitor_scores"]}
+            request["nvext"] = {
+                "extra_fields": [
+                    "prompt_logprobs",
+                    "activation_scores",
+                    "completion_token_ids",
+                ]
+            }
         preproc = _base_preproc()
         chunks = [
             item["data"]
@@ -3360,6 +3367,9 @@ class TestRoutedEnginePath:
         assert len(chunks) == 1
         assert chunks[0].get("nvext", {}).get("monitor_scores") == (
             handle if include_nvext else None
+        )
+        assert chunks[0].get("nvext", {}).get("completion_token_ids") == (
+            [101, 102] if include_nvext else None
         )
         assert chunks[0].get("prompt_logprobs") == (
             payload if count is not None else None

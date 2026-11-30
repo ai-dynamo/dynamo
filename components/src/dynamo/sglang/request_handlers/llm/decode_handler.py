@@ -198,21 +198,23 @@ def _nvext_extra_field_requested(request: Dict[str, Any], field: str) -> bool:
 def _monitor_scores_for_request(
     handler: BaseWorkerHandler, request: Dict[str, Any], rid: str
 ) -> dict[str, str] | None:
-    if not _nvext_extra_field_requested(request, "monitor_scores"):
+    inline = _nvext_extra_field_requested(request, "activation_scores")
+    if not inline and not _nvext_extra_field_requested(request, "monitor_scores"):
         return None
+    unsupported = None
     if (
         handler.use_sglang_tokenizer
         or native_generate_payload(request) is not None
         or ((request.get("sampling_options") or {}).get("n") or 1) != 1
     ):
-        raise InvalidArgument(
+        unsupported = (
             "monitor_scores requires Dynamo-tokenized, single-choice generation"
         )
-    if not getattr(
+    elif not getattr(
         handler.config.server_args, "activation_monitor_sidecar_probes", None
     ):
-        raise InvalidArgument("monitor_scores requires SGLang sidecar probes")
-    return monitor_scores_handle(rid)
+        unsupported = "monitor_scores requires SGLang sidecar probes"
+    return monitor_scores_handle(rid, required=not inline, unsupported=unsupported)
 
 
 def _is_token_in_request(request: Dict[str, Any]) -> bool:

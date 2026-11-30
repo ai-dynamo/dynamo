@@ -6,9 +6,15 @@ import os
 from dynamo.llm.exceptions import InvalidArgument
 
 
-def monitor_scores_handle(rid: str) -> dict[str, str]:
-    """Identify this generation in the worker's configured score service."""
-    owner = os.environ.get("DYN_MONITOR_SCORES_OWNER")
-    if not owner:
-        raise InvalidArgument("This worker has no configured monitor score owner")
-    return {"owner": owner, "rid": rid}
+def monitor_scores_handle(
+    rid: str, *, required: bool, unsupported: str | None = None
+) -> dict[str, str] | None:
+    """Return the scorer owning this generation. Inline scores allow a missing owner."""
+    if unsupported is None:
+        owner = os.environ.get("DYN_MONITOR_SCORES_OWNER")
+        if owner:
+            return {"owner": owner, "rid": rid}
+        unsupported = "This worker has no configured monitor score owner"
+    if required:
+        raise InvalidArgument(unsupported)
+    return None

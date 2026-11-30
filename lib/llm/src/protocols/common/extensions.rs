@@ -221,6 +221,21 @@ impl NvExt {
         NvExtBuilder::default()
     }
 
+    /// Inline score rows align with generated token positions. Keep the original
+    /// field so workers can distinguish optional scoring from an explicit lookup.
+    pub(crate) fn prepare_activation_scores(&mut self) -> bool {
+        let Some(fields) = self.extra_fields.as_mut() else {
+            return false;
+        };
+        if !fields.iter().any(|field| field == "activation_scores") {
+            return false;
+        }
+        if !fields.iter().any(|field| field == "completion_token_ids") {
+            fields.push("completion_token_ids".into());
+        }
+        true
+    }
+
     pub fn has_query_instance_id_annotation(&self) -> bool {
         self.annotations.as_ref().is_some_and(|annotations| {
             annotations
@@ -679,7 +694,7 @@ pub(crate) fn merge_response_nvext(
         (Some(serde_json::Value::Object(target_obj)), serde_json::Value::Object(incoming_obj)) => {
             for (key, value) in incoming_obj {
                 match key.as_str() {
-                    "completion_token_ids" => {
+                    "completion_token_ids" | "activation_scores" => {
                         let entry = target_obj
                             .entry(&key)
                             .or_insert_with(|| serde_json::Value::Array(Vec::new()));
@@ -792,7 +807,7 @@ impl NvExtResponseFieldSelection {
                     "worker_id" => selection.worker_id = true,
                     "timing" => selection.timing = true,
                     "routed_experts" => selection.routed_experts = true,
-                    "monitor_scores" => selection.monitor_scores = true,
+                    "monitor_scores" | "activation_scores" => selection.monitor_scores = true,
                     "engine_data" => selection.engine_data = true,
                     "stop_reason" => selection.stop_reason = true,
                     "detailed_finish_reason" => selection.detailed_finish_reason = true,
@@ -961,7 +976,7 @@ pub(crate) fn validate_single_choice_delivery(
 ) -> anyhow::Result<()> {
     if total_choices > 1 && NvExtResponseFieldSelection::from_nvext(nvext).monitor_scores {
         return Err(crate::protocols::common::invalid_argument_error(
-            "monitor_scores requires a single prompt and n = best_of = 1",
+            "monitor score delivery requires a single prompt and n = best_of = 1",
         ));
     }
     if total_choices > 1
@@ -2159,6 +2174,22 @@ mod tests {
     }
 
     #[test]
+    fn inline_scores_opt_into_single_choice_token_ids_and_optional_owner() {
+        let mut ext = NvExt::default();
+        assert!(!ext.prepare_activation_scores());
+        ext.extra_fields = Some(vec!["activation_scores".into()]);
+        assert!(validate_single_choice_delivery(2, Some(&ext)).is_err());
+        assert!(ext.prepare_activation_scores());
+        assert!(ext.prepare_activation_scores());
+        assert_eq!(
+            ext.extra_fields.as_ref().unwrap(),
+            &["activation_scores", "completion_token_ids"]
+        );
+        let selected = NvExtResponseFieldSelection::from_nvext(Some(&ext));
+        assert!(selected.monitor_scores && selected.completion_token_ids);
+    }
+
+    #[test]
     fn monitor_scores_projects_only_the_lookup_handle() {
         let nvext = NvExt::builder()
             .extra_fields(vec!["monitor_scores".into()])
@@ -2318,16 +2349,21 @@ mod tests {
 
         merge_response_nvext(
             &mut target,
-            Some(serde_json::json!({ "completion_token_ids": [10, 11, 12] })),
+            Some(
+                serde_json::json!({ "completion_token_ids": [10, 11, 12], "activation_scores": [null, {"a": [2]}, null] }),
+            ),
         );
         merge_response_nvext(
             &mut target,
-            Some(serde_json::json!({ "completion_token_ids": [13, 14] })),
+            Some(
+                serde_json::json!({ "completion_token_ids": [13, 14], "activation_scores": [null, {"a": [5]}] }),
+            ),
         );
         merge_response_nvext(
             &mut target,
             Some(serde_json::json!({
                 "completion_token_ids": [15],
+                "activation_scores": [null],
                 "worker_id": { "decode_worker_id": 7 }
             })),
         );
@@ -2336,6 +2372,10 @@ mod tests {
         assert_eq!(
             aggregated["completion_token_ids"],
             serde_json::json!([10, 11, 12, 13, 14, 15])
+        );
+        assert_eq!(
+            aggregated["activation_scores"],
+            serde_json::json!([null, {"a": [2]}, null, null, {"a": [5]}, null])
         );
         assert_eq!(aggregated["worker_id"]["decode_worker_id"], 7);
     }

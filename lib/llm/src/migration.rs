@@ -134,7 +134,11 @@ fn has_attempt_local_delivery(request: &PreprocessedRequest) -> bool {
         || nvext
             .get("extra_fields")
             .and_then(serde_json::Value::as_array)
-            .is_some_and(|fields| fields.iter().any(|f| f == "monitor_scores"))
+            .is_some_and(|fields| {
+                fields
+                    .iter()
+                    .any(|f| f == "monitor_scores" || f == "activation_scores")
+            })
 }
 
 fn migratable_error_in_chain<'a>(err: &'a (dyn StdError + 'static)) -> Option<&'a DynamoError> {
@@ -1436,9 +1440,10 @@ mod tests {
         legacy.extra_args =
             Some(serde_json::json!({"nvext": {"metadata_upload": {"url": "s3://bucket/key"}}}));
         assert!(!has_attempt_local_delivery(&legacy));
-        legacy.extra_args =
-            Some(serde_json::json!({"nvext": {"extra_fields": ["monitor_scores"]}}));
-        assert!(has_attempt_local_delivery(&legacy));
+        for field in ["monitor_scores", "activation_scores"] {
+            legacy.extra_args = Some(serde_json::json!({"nvext": {"extra_fields": [field]}}));
+            assert!(has_attempt_local_delivery(&legacy));
+        }
     }
 
     // Helper to create mock LLM engine output

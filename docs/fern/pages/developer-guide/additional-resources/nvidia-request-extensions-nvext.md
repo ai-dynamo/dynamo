@@ -37,7 +37,7 @@ Include `nvext` as a top-level field alongside standard OpenAI-compatible fields
 | `token_data` | `u32[]` | `None` | Preprocessor | Pre-tokenized prompt tokens. When present, the frontend skips tokenization. |
 | `max_thinking_tokens` | `u32` | `None` | Backend | Maximum thinking tokens allowed (passed through to backends). |
 | `cache_salt` | `string` | `None` | Router / supported backends | Namespaces Dynamo KV routing. Supported backends also isolate backend KV-cache reuse; see [Backend support](#backend-support). This is the recommended cache-isolation input. |
-| `extra_fields` | `string[]` | `None` | Response builder | Fields to include in the response `nvext`. Supported: `"worker_id"`, `"timing"`, `"monitor_scores"`, `"routed_experts"`, `"engine_data"`, `"stop_reason"`, `"detailed_finish_reason"`, `"prompt_token_ids"`, `"completion_token_ids"`, `"prompt_logprobs"`. |
+| `extra_fields` | `string[]` | `None` | Response builder | Fields to include in the response `nvext`. Supported: `"worker_id"`, `"timing"`, `"monitor_scores"`, `"activation_scores"`, `"routed_experts"`, `"engine_data"`, `"stop_reason"`, `"detailed_finish_reason"`, `"prompt_token_ids"`, `"completion_token_ids"`, `"prompt_logprobs"`. |
 | `metadata_upload` | object | `None` | SGLang backend | Uploads final cumulative SGLang `meta_info` out of band. The object accepts one required `url` field. Requires an RL-enabled SGLang worker. |
 | `prefill_worker_id` | `u64` | `None` | Router | Routes the request to a specific prefill worker (disaggregated serving). |
 | `decode_worker_id` | `u64` | `None` | Router | Routes the request to a specific decode worker (disaggregated serving). |
@@ -72,6 +72,12 @@ Set `DYN_MONITOR_SCORES_OWNER=a` on the worker and the same owner map (e.g.
 resolve to one logical score store. All SGLang prefill and decode workers that can be paired must
 export to the same store. vLLM currently supports aggregated serving. Authorize score reads at
 your gateway and protect access logs. A missing handle or an expired record means scores are unavailable.
+
+To include output scores on the completion itself, request `"nvext":{"extra_fields":["activation_scores"]}`.
+For example, `"nvext":{"completion_token_ids":[42,42,19],"activation_scores":[{"cyber":[0.2]},null,{"cyber":[0.7]}]}`
+has one row per generated token, including repeated IDs. Request both fields to look up probe output names.
+Streaming waits per generated token chunk. A non-streaming response waits once after generation. Set `DYN_MONITOR_SCORES_WAIT_MS` on the frontend
+(default 50, maximum 5000). Unavailable scores are `null` and generation continues.
 
 ### Header Overrides
 

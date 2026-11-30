@@ -3185,15 +3185,20 @@ async def test_disagg_parallel_sampling_rejected_before_handoff(handler_type, pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode,n,scores",
+    "mode,n,scores,with_owner",
     [
-        (DisaggregationMode.AGGREGATED, 2, False),
-        (DisaggregationMode.DECODE, 1, False),
-        (DisaggregationMode.AGGREGATED, 1, True),
-        (DisaggregationMode.DECODE, 1, True),
+        (DisaggregationMode.AGGREGATED, 2, [], False),
+        (DisaggregationMode.DECODE, 1, [], False),
+        (DisaggregationMode.AGGREGATED, 1, ["monitor_scores"], True),
+        (DisaggregationMode.DECODE, 1, ["monitor_scores"], True),
+        (DisaggregationMode.DECODE, 1, ["activation_scores"], True),
+        (DisaggregationMode.AGGREGATED, 1, ["activation_scores"], False),
+        (DisaggregationMode.DECODE, 1, ["activation_scores", "monitor_scores"], False),
     ],
 )
-async def test_supported_sampling_reaches_engine(mode, n, scores, monkeypatch):
+async def test_supported_sampling_reaches_engine(
+    mode, n, scores, with_owner, monkeypatch
+):
     """Allow aggregated parallel sampling and disaggregated single sampling."""
     handler = _new_decode_handler()
     handler.serving_mode = mode
@@ -3232,11 +3237,14 @@ async def test_supported_sampling_reaches_engine(mode, n, scores, monkeypatch):
     }
 
     if scores:
-        monkeypatch.setenv("DYN_MONITOR_SCORES_OWNER", "scorer-a")
+        if with_owner:
+            monkeypatch.setenv("DYN_MONITOR_SCORES_OWNER", "scorer-a")
+        else:
+            monkeypatch.delenv("DYN_MONITOR_SCORES_OWNER", raising=False)
         handler.config.server_args.activation_monitor_sidecar_probes = [
             {"name": "probe"}
         ]
-        request["extra_args"] = {"nvext": {"extra_fields": ["monitor_scores"]}}
+        request["extra_args"] = {"nvext": {"extra_fields": scores}}
         request["agent_context"] = {"session_id": "test-session"}
         if mode == DisaggregationMode.AGGREGATED:
             chunks[:0] = [
@@ -3255,7 +3263,8 @@ async def test_supported_sampling_reaches_engine(mode, n, scores, monkeypatch):
         )
         assert kwargs["session_id"] == "test-session"
         assert kwargs["rid"] not in (kwargs["session_id"], context.id())
-        assert handles.pop(0) == {"owner": "scorer-a", "rid": kwargs["rid"]}
+        if with_owner:
+            assert handles.pop(0) == {"owner": "scorer-a", "rid": kwargs["rid"]}
     assert all(handle is None for handle in handles)
     assert [out["index"] for out in outputs if out.get("finish_reason")] == list(
         range(n)

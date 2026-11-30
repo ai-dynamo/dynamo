@@ -1014,7 +1014,9 @@ class SglangProcessor:
         post_proc_total_ms = 0.0
         created_ts = int(time.time())
         stream_interval = self.stream_interval
-        include_monitor_scores = nvext_extra_field_requested(request, "monitor_scores")
+        include_monitor_scores = nvext_extra_field_requested(
+            request, "monitor_scores"
+        ) or nvext_extra_field_requested(request, "activation_scores")
         monitor_scores = None
         prompt_logprobs = PromptLogprobsAccumulator(request)
         logprobs_count = _request_logprobs_count(request)
