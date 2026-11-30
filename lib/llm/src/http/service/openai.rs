@@ -4489,10 +4489,9 @@ async fn chat_completions(
         // `UntilFirstEvent` ends on the first event or on the client
         // disconnecting, and on nothing else.
         let stream = custom_tools.stream(stream);
-        // Reassembling delayed tool identity can put partial arguments in the
-        // same delta as the name. Only regular SSE is safe for these requests.
-        let tool_dispatch_enabled =
-            state.streaming_tool_dispatch_enabled() && allowed_tools.is_none();
+        // Feed dispatch only the chunks that passed the allowlist, including
+        // any argument fragments buffered while waiting for the tool name.
+        let tool_dispatch_enabled = state.streaming_tool_dispatch_enabled();
         let stream = match allowed_tools {
             Some(allowlist) => {
                 futures::future::Either::Left(allowlist.stream(stream, enforce_single_tool_call))

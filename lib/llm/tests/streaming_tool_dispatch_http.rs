@@ -16,12 +16,11 @@ use dynamo_llm::model_card::ModelDeploymentCard;
 use dynamo_llm::protocols::Annotated;
 use dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use dynamo_protocols::types::{
-    ChatChoiceStream, ChatCompletionMessageToolCallChunk, ChatCompletionRequestMessage,
-    ChatCompletionRequestUserMessage, ChatCompletionRequestUserMessageContent,
-    ChatCompletionStreamResponseDelta, CreateChatCompletionRequestArgs,
+    ChatChoiceStream, ChatCompletionMessageToolCallChunk, ChatCompletionStreamResponseDelta,
     CreateChatCompletionStreamResponse, FinishReason, FunctionCallStream, FunctionType,
 };
 use dynamo_runtime::CancellationToken;
+use serde_json::json;
 
 // The shared modules are included by several test binaries; this one does not
 // use every helper they offer.
@@ -109,7 +108,10 @@ fn chunk(choice: ChatChoiceStream) -> NvCreateChatCompletionStreamResponse {
 ///
 /// Ordinary frames are labelled by what the client can see in them, so a lost or
 /// reordered frame changes the label sequence rather than only its length.
-async fn wire_labels(script: Vec<NvCreateChatCompletionStreamResponse>) -> Vec<String> {
+async fn wire_labels(
+    script: Vec<NvCreateChatCompletionStreamResponse>,
+    allowlisted_tool: Option<&str>,
+) -> Vec<String> {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder()
         .port(port)
@@ -154,17 +156,22 @@ async fn wire_labels(script: Vec<NvCreateChatCompletionStreamResponse>) -> Vec<S
     .await
     .expect("HTTP service did not become ready");
 
-    let mut request = CreateChatCompletionRequestArgs::default()
-        .model(MODEL)
-        .messages(vec![ChatCompletionRequestMessage::User(
-            ChatCompletionRequestUserMessage {
-                content: ChatCompletionRequestUserMessageContent::Text("hi".to_string()),
-                name: None,
+    let mut request = json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": true,
+    });
+    if let Some(name) = allowlisted_tool {
+        request["tools"] = json!([{"type": "function", "function": {"name": name}}]);
+        request["parallel_tool_calls"] = json!(false);
+        request["tool_choice"] = json!({
+            "type": "allowed_tools",
+            "allowed_tools": {
+                "mode": "required",
+                "tools": [{"type": "function", "function": {"name": name}}],
             },
-        )])
-        .build()
-        .expect("failed to build request");
-    request.stream = Some(true);
+        });
+    }
 
     let response = client
         .post(format!("{base_url}/v1/chat/completions"))
@@ -242,13 +249,16 @@ fn delta_summary(data: &str) -> String {
 /// fragment, and every ordinary frame must still be delivered, in order.
 #[tokio::test]
 async fn dispatch_event_precedes_the_completing_frame_on_the_wire() {
-    let labels = wire_labels(vec![
-        fragment(Some("call_1"), Some("create_file"), None),
-        fragment(None, None, Some(r#"{"path""#)),
-        fragment(None, None, Some(r#":"/a/very"#)),
-        fragment(None, None, Some(r#"/long/file"}"#)),
-        finish(FinishReason::ToolCalls),
-    ])
+    let labels = wire_labels(
+        vec![
+            fragment(Some("call_1"), Some("create_file"), None),
+            fragment(None, None, Some(r#"{"path""#)),
+            fragment(None, None, Some(r#":"/a/very"#)),
+            fragment(None, None, Some(r#"/long/file"}"#)),
+            finish(FinishReason::ToolCalls),
+        ],
+        None,
+    )
     .await;
 
     assert_eq!(
@@ -269,19 +279,65 @@ async fn dispatch_event_precedes_the_completing_frame_on_the_wire() {
 /// while the ordinary frames carrying the fragments are still all delivered.
 #[tokio::test]
 async fn truncated_arguments_never_dispatch_on_the_wire() {
-    let labels = wire_labels(vec![
-        fragment(Some("call_1"), Some("create_file"), None),
-        fragment(None, None, Some(r#"{"path""#)),
-        finish(FinishReason::Length),
-    ])
+    for allowlisted_tool in [None, Some("create_file")] {
+        let labels = wire_labels(
+            vec![
+                fragment(Some("call_1"), Some("create_file"), None),
+                fragment(None, None, Some(r#"{"path""#)),
+                finish(FinishReason::Length),
+            ],
+            allowlisted_tool,
+        )
+        .await;
+
+        assert_eq!(
+            labels,
+            vec![
+                "data:open=create_file",
+                r#"data:args={"path""#,
+                "data:finish=length",
+                "done",
+            ],
+        );
+    }
+}
+
+#[tokio::test]
+async fn allowlisted_call_dispatches_after_delayed_identity_and_complete_arguments() {
+    let mut completing_chunk = fragment(None, None, Some(r#"/long/file"}"#));
+    completing_chunk.inner.choices[0]
+        .delta
+        .tool_calls
+        .as_mut()
+        .unwrap()
+        .push(ChatCompletionMessageToolCallChunk {
+            index: 1,
+            id: Some("call_2".to_string()),
+            r#type: Some(FunctionType::Function),
+            function: Some(FunctionCallStream {
+                name: Some("create_file".to_string()),
+                arguments: Some(r#"{"path":"/ignored"}"#.to_string()),
+            }),
+            custom: None,
+        });
+    let labels = wire_labels(
+        vec![
+            fragment(Some("call_1"), None, Some(r#"{"path""#)),
+            fragment(None, Some("create_file"), Some(r#":"/a/very"#)),
+            completing_chunk,
+            finish(FinishReason::ToolCalls),
+        ],
+        Some("create_file"),
+    )
     .await;
 
     assert_eq!(
         labels,
-        vec![
-            "data:open=create_file",
-            r#"data:args={"path""#,
-            "data:finish=length",
+        [
+            r#"data:args={"path":"/a/very"#,
+            r#"tool_call_dispatch:{"path":"/a/very/long/file"}"#,
+            r#"data:args=/long/file"}"#,
+            "data:finish=tool_calls",
             "done",
         ],
     );
