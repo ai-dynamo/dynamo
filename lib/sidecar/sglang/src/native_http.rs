@@ -804,6 +804,7 @@ mod tests {
                 kv_cache_block_size: 16,
                 lora_name: None,
                 tower_connector_lora_enabled: false,
+                supports_content_parts: false,
             })
             .unwrap();
             let mut canonical: PreprocessedRequest =
