@@ -180,9 +180,7 @@ conductor role: an LPU-only build serves from a `runtime` init container in its 
 
 4. Update each DGD manifest: set the new `buildId`, use runtime images that read placement from
    `lpuUnits`, and remove each `/configs` mount and its volume. For an LPU-only build, also
-   move serving from the conductor to the agent. Configure each `runtime` init container as
-   [Hybrid LPX conductors require the runtime sidecar](#hybrid-lpx-conductors-require-the-runtime-sidecar)
-   describes for a conductor:
+   move serving from the conductor to the agent:
    - For an LPU-only component that serves its own endpoint, remove its conductor role and add
      the `runtime` init container to its agent template.
    - When two LPU-only components share one speculative engine, remove the target's conductor
