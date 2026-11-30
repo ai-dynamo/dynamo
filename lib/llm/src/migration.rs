@@ -138,7 +138,7 @@ fn has_attempt_local_delivery(request: &PreprocessedRequest) -> bool {
         || nvext
             .get("extra_fields")
             .and_then(serde_json::Value::as_array)
-            .is_some_and(|fields| fields.iter().any(|f| f == "monitor_scores"))
+            .is_some_and(|fields| fields.iter().any(|f| f == "monitor_scores_handle"))
 }
 
 fn migratable_error_in_chain<'a>(err: &'a (dyn StdError + 'static)) -> Option<&'a DynamoError> {
@@ -1556,7 +1556,7 @@ mod tests {
             Some(serde_json::json!({"nvext": {"metadata_upload": {"url": "s3://bucket/key"}}}));
         assert!(!has_attempt_local_delivery(&legacy));
         legacy.extra_args =
-            Some(serde_json::json!({"nvext": {"extra_fields": ["monitor_scores"]}}));
+            Some(serde_json::json!({"nvext": {"extra_fields": ["monitor_scores_handle"]}}));
         assert!(has_attempt_local_delivery(&legacy));
     }
 

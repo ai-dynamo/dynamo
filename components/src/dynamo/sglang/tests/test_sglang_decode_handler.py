@@ -3236,7 +3236,7 @@ async def test_supported_sampling_reaches_engine(mode, n, scores, monkeypatch):
         handler.config.server_args.activation_monitor_sidecar_probes = [
             {"name": "probe"}
         ]
-        request["extra_args"] = {"nvext": {"extra_fields": ["monitor_scores"]}}
+        request["extra_args"] = {"nvext": {"extra_fields": ["monitor_scores_handle"]}}
         request["agent_context"] = {"session_id": "test-session"}
         if mode == DisaggregationMode.AGGREGATED:
             chunks[:0] = [
@@ -3248,7 +3248,9 @@ async def test_supported_sampling_reaches_engine(mode, n, scores, monkeypatch):
     outputs = [output async for output in handler.generate(request, context)]
 
     kwargs = handler.engine.async_generate.await_args.kwargs
-    handles = [out.get("engine_data", {}).get("monitor_scores") for out in outputs]
+    handles = [
+        out.get("engine_data", {}).get("monitor_scores_handle") for out in outputs
+    ]
     if scores:
         assert [out["token_ids"] for out in outputs] == (
             [[41], [42]] if mode == DisaggregationMode.AGGREGATED else [[]]
@@ -3282,8 +3284,8 @@ async def test_monitor_scores_rejected_before_engine_dispatch(
         handler.config.server_args.activation_monitor_sidecar_probes = [
             {"name": "probe"}
         ]
-    request = {"nvext": {"extra_fields": ["monitor_scores"]}, **extra}
-    with pytest.raises(InvalidArgument, match="monitor_scores requires"):
+    request = {"nvext": {"extra_fields": ["monitor_scores_handle"]}, **extra}
+    with pytest.raises(InvalidArgument, match="monitor_scores_handle requires"):
         await anext(handler.generate(request, abort_context))
 
 

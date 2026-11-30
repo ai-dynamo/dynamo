@@ -871,11 +871,11 @@ def _make_decode_handler(
         (
             [1, 99, 99, 99, 2],
             [1, 99, 99, 99, 2],
-            ["engine_data", "monitor_scores"],
+            ["engine_data", "monitor_scores_handle"],
             False,
         ),
         ([1, 99, 2], [1, 99, 99, 99, 2], [], False),
-        ([1, 99, 2], [1, 99, 99, 99, 2], ["monitor_scores"], False),
+        ([1, 99, 2], [1, 99, 99, 99, 2], ["monitor_scores_handle"], False),
     ],
     ids=[
         "engine-expands",
@@ -973,12 +973,12 @@ async def test_engine_data_uses_effective_engine_prompt(
     )
     chunks = [chunk async for chunk in handler.generate(request, context)]
     assert [chunk["token_ids"] for chunk in chunks] == [[11], [12]]
-    if "monitor_scores" in fields:
-        assert chunks[0]["engine_data"].pop("monitor_scores") == {
+    if "monitor_scores_handle" in fields:
+        assert chunks[0]["engine_data"].pop("monitor_scores_handle") == {
             "owner": "replica-a",
             "rid": "req-engine-prompt",
         }
-    assert "monitor_scores" not in chunks[-1].get("engine_data", {})
+    assert "monitor_scores_handle" not in chunks[-1].get("engine_data", {})
     assert not chunks[0].get("engine_data")
     if "engine_data" in fields:
         metadata = chunks[-1]["engine_data"]
@@ -1004,7 +1004,7 @@ async def test_monitor_scores_reject_unavailable_handle(n, sidecar, error):
     request = {
         "token_ids": [1],
         "sampling_options": {"n": n},
-        "nvext": {"extra_fields": ["monitor_scores"]},
+        "nvext": {"extra_fields": ["monitor_scores_handle"]},
     }
     with pytest.raises(mod.InvalidArgument, match=error):
         await anext(handler._generate_token_mode(request, MagicMock(), "req-1"))
