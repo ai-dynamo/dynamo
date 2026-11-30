@@ -66,6 +66,8 @@ pyo3::create_exception!(
 const ROUTED_ENGINE_ERROR_ATTR: &str = "_dynamo_error";
 // Worker relays retain content without claiming the remote worker's failure identity.
 const RELAY_CONTENT_ATTR: &str = "_dynamo_relay_content";
+// Batch members are privacy provenance, not candidates for selected response content.
+const ERROR_SOURCES_ATTR: &str = "_dynamo_error_sources";
 
 /// Mark serialized errors for full frontend restoration or content-only worker relaying.
 fn attach_error(error: &DynamoError, exception: PyErr, routed_engine: bool) -> PyErr {
@@ -314,7 +316,7 @@ fn inspect_python_causes(
     let mut visited_len = 0;
     let mut active_len = 0;
     let mut pending = Vec::with_capacity(3 * MAX_NODES);
-    pending.push((value.clone(), false));
+    pending.push((value.clone(), false, false, false));
     let candidate = public_candidate.unwrap_or(received_candidate);
     let authored_validation =
         value.is_instance_of::<InvalidArgument>() && public_candidate.is_some();
@@ -323,7 +325,7 @@ fn inspect_python_causes(
     // Privacy follows both links, including suppressed context. Shared cause/
     // context nodes are a DAG; only active ancestors are cycles. The worklist
     // cannot grow beyond the fixed node/depth budget below.
-    while let Some((current, exiting)) = pending.pop() {
+    while let Some((current, exiting, privacy_only, copied_batch_member)) = pending.pop() {
         let pointer = current.as_ptr() as usize;
         if exiting {
             active_len -= 1;
@@ -331,6 +333,12 @@ fn inspect_python_causes(
         }
         if active[..active_len].contains(&pointer) {
             return Err(PythonInspectionFailure::Incomplete);
+        }
+        // The aggregate copied every direct member's text, even short diagnostics.
+        // Do this before deduplication: the first member is also the normal cause.
+        if copied_batch_member {
+            programming_copy |= is_python_programming_error(&current);
+            filesystem_copy |= current.is_instance_of::<pyo3::exceptions::PyFileNotFoundError>();
         }
         if visited[..visited_len].contains(&pointer) {
             continue;
@@ -342,6 +350,7 @@ fn inspect_python_causes(
         visited_len += 1;
         active[active_len] = pointer;
         active_len += 1;
+        let privacy_only = privacy_only && !visible_nodes[..visible_len].contains(&pointer);
         let programming = is_python_programming_error(&current);
         let filesystem = current.is_instance_of::<pyo3::exceptions::PyFileNotFoundError>();
         if programming || filesystem {
@@ -364,14 +373,26 @@ fn inspect_python_causes(
             let relay_copy = !retained_text.is_empty()
                 && (candidate.contains(retained_text.as_ref())
                     || candidate == UpstreamError::new(retained_text.as_ref()).message());
-            source.public_copy |= relay_copy;
-            let selected = visible_nodes[..visible_len].contains(&pointer) || relay_copy;
+            let selected =
+                !privacy_only && (visible_nodes[..visible_len].contains(&pointer) || relay_copy);
             let remote: DynamoError = serialized
                 .extract::<String>()
                 .ok()
                 .and_then(|value| serde_json::from_str(&value).ok())
                 .ok_or(PythonInspectionFailure::Incomplete)?;
             let (public, upstream) = relay_content(&remote);
+            if upstream
+                .as_ref()
+                .is_some_and(|upstream| upstream.family_name() == Some(INVALID_ERROR_FAMILY))
+            {
+                return Err(PythonInspectionFailure::InvalidError);
+            }
+            if privacy_only && relay_copy {
+                // Replacing only part of an aggregate with a secondary relay's
+                // content is unsafe; keep its Display diagnostic private instead.
+                return Err(PythonInspectionFailure::Incomplete);
+            }
+            source.public_copy |= !privacy_only && relay_copy;
             // Hidden branches still supply privacy facts, but an unrelated
             // retained error must not replace the selected message/status.
             source.retained_error |= selected;
@@ -386,9 +407,6 @@ fn inspect_python_causes(
                 source.public = Some(public);
             }
             if let Some(upstream) = upstream {
-                if upstream.family_name() == Some(INVALID_ERROR_FAMILY) {
-                    return Err(PythonInspectionFailure::InvalidError);
-                }
                 if !upstream.metadata_valid() {
                     return Err(PythonInspectionFailure::Incomplete);
                 }
@@ -426,18 +444,54 @@ fn inspect_python_causes(
         } else if source.family.is_none() && is_python_transport_error(&current) {
             source.family = Some("transport");
         }
-        if pending.len() + 3 > 3 * MAX_NODES {
+        let extra_sources = match current.getattr(ERROR_SOURCES_ATTR) {
+            Ok(sources) => Some(sources),
+            Err(error)
+                if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(current.py()) =>
+            {
+                None
+            }
+            Err(_) => return Err(PythonInspectionFailure::Incomplete),
+        };
+        let extra_sources = extra_sources
+            .as_ref()
+            .map(|sources| {
+                sources
+                    .cast::<PyTuple>()
+                    .map_err(|_| PythonInspectionFailure::Incomplete)
+            })
+            .transpose()?;
+        if extra_sources.is_some_and(|sources| sources.len() > MAX_NODES)
+            || pending.len() + 3 + extra_sources.map_or(0, |sources| sources.len()) > 3 * MAX_NODES
+        {
             return Err(PythonInspectionFailure::Incomplete);
         }
-        pending.push((current.clone(), true));
-        // Stack order keeps explicit causes ahead of implicit context.
+        pending.push((current.clone(), true, privacy_only, false));
+        if let Some(sources) = extra_sources {
+            let summary = current
+                .str()
+                .map_err(|_| PythonInspectionFailure::Incomplete)?;
+            let summary = summary.to_string_lossy();
+            let copied_summary =
+                copies_private_diagnostic(candidate, &summary, !authored_validation);
+            for index in (0..sources.len()).rev() {
+                let next = sources
+                    .get_item(index)
+                    .map_err(|_| PythonInspectionFailure::Incomplete)?;
+                if !next.is_instance_of::<pyo3::exceptions::PyBaseException>() {
+                    return Err(PythonInspectionFailure::Incomplete);
+                }
+                pending.push((next, false, true, copied_summary));
+            }
+        }
+        // Stack order processes ordinary causes/context before privacy-only members.
         for attribute in ["__context__", "__cause__"] {
             if let Some(next) = current
                 .getattr(attribute)
                 .ok()
                 .filter(|value| !value.is_none())
             {
-                pending.push((next, false));
+                pending.push((next, false, privacy_only, false));
             }
         }
     }

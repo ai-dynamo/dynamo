@@ -96,6 +96,53 @@ def _raise_binding_regression_error(case: str) -> None:
     """Exercise Python-dependent conversions through client-visible responses."""
     parts = case.split(":")
     kind = parts[0]
+    if kind == "batch_sources":
+        mode = parts[1]
+        error = Exception("received aggregate explanation")
+        sources = (RuntimeError("decoder failed"),)
+        if mode in ("fifteen", "sixteen", "overflow"):
+            count = {"fifteen": 15, "sixteen": 16, "overflow": 17}[mode]
+            sources = tuple(RuntimeError("decoder failed") for _ in range(count))
+        elif mode == "cycle":
+            sources = (error,)
+        elif mode == "invalid_member":
+            sources = ("PRIVATE_INVALID_SOURCE",)
+        elif mode == "invalid_container":
+            sources = [RuntimeError("PRIVATE_INVALID_CONTAINER")]
+        elif mode == "unavailable":
+            sources = None
+        elif mode == "getter_failure":
+
+            class UnreadableSources(Exception):
+                """A producer whose batch-provenance reader fails."""
+
+                @property
+                def _dynamo_error_sources(self):
+                    raise RuntimeError("PRIVATE_SOURCE_GETTER")
+
+            raise UnreadableSources("PRIVATE_AGGREGATE")
+        elif mode == "authored":
+            sources = (TypeError("PRIVATE_BATCH_PROGRAMMING"),)
+        elif mode == "secondary_relay":
+            relay = Exception("PRIVATE_SECONDARY_RELAY")
+            relay._dynamo_relay_content = json.dumps(
+                {
+                    "class": "Unavailable",
+                    "reason": "backend.unavailable",
+                    "message": "PRIVATE_SECONDARY_RELAY",
+                    "public": {"type": "message", "message": "received replacement"},
+                    "upstream_error": {
+                        "message": "received worker explanation",
+                        "http_status": 503,
+                    },
+                }
+            )
+            error = Exception("received aggregate: " + str(relay))
+            sources = (RuntimeError("decoder failed"), relay)
+        error._dynamo_error_sources = sources
+        if mode == "authored":
+            raise InvalidArgument(AUTHORED_VALIDATION_MESSAGE) from error
+        raise error
     if kind == "unknown_runtime":
         raise RuntimeError("engine rejected the request")
     if kind == "programming_wrapper":
@@ -443,6 +490,26 @@ async def _raise_batch_media_fetch_error(media_kind: str, kind: str) -> None:
         ]
         if kind == "mixed_decode_first":
             failures.reverse()
+    elif kind.startswith("mixed_"):
+        failure_kind, order = kind.removeprefix("mixed_").rsplit("_", 1)
+        failure = {
+            "type": TypeError("INTERNAL_DIAGNOSTIC"),
+            "short_type": TypeError("k"),
+            "attribute": AttributeError("INTERNAL_DIAGNOSTIC"),
+            "key": KeyError("k"),
+            "filesystem": FileNotFoundError(2, "No such file", "/PRIVATE_BATCH/model"),
+        }[failure_kind]
+        failures = [RuntimeError("decoder failed"), failure]
+        if order == "first":
+            failures.reverse()
+    elif kind == "safe":
+        failures = [
+            RuntimeError("decoder failed"),
+            RuntimeError("second decoder failed"),
+        ]
+    elif kind == "overflow":
+        failures = [RuntimeError("decoder failed") for _ in range(16)]
+        failures.append(TypeError("INTERNAL_DIAGNOSTIC"))
     else:
         error_type = {
             "connection": HttpConnectionError,
@@ -452,8 +519,8 @@ async def _raise_batch_media_fetch_error(media_kind: str, kind: str) -> None:
     setattr(loader, f"load_{media_kind}", AsyncMock(side_effect=failures))
     await getattr(loader, f"load_{media_kind}_batch")(
         [
-            {"Url": "https://example.com/one.png"},
-            {"Url": "https://example.com/two.png"},
+            {"Url": f"https://example.com/{source}.png"}
+            for source in ("one", "two", *range(2, len(failures)))
         ]
     )
 
@@ -1177,6 +1244,21 @@ def test_video_public_message_matches_binding_allowlist():
             ("filesystem:copy", 400, 400, "Invalid request"),
             ("filesystem:authored", 400, 400, AUTHORED_VALIDATION_MESSAGE),
             ("filesystem:unrelated", 500, 500, "received replacement"),
+            ("batch_sources:fifteen", 500, 500, "received aggregate explanation"),
+            ("batch_sources:authored", 400, 400, AUTHORED_VALIDATION_MESSAGE),
+            *[
+                (f"batch_sources:{mode}", 500, 500, "Internal server error")
+                for mode in (
+                    "sixteen",
+                    "overflow",
+                    "cycle",
+                    "invalid_member",
+                    "invalid_container",
+                    "unavailable",
+                    "getter_failure",
+                    "secondary_relay",
+                )
+            ],
             ("incomplete_media:safe", 415, 415, "Unsupported video media"),
             ("incomplete_media:unsafe", 415, 415, "Unsupported media type"),
             ("startup:filesystem:direct", 500, 500, "Failed to generate completions"),
@@ -1448,6 +1530,19 @@ async def test_python_error_context_and_media_privacy_over_http_and_sse(
                 "timeout",
                 "mixed_fetch_first",
                 "mixed_decode_first",
+                *[
+                    f"mixed_{failure_kind}_{order}"
+                    for failure_kind in (
+                        "type",
+                        "short_type",
+                        "attribute",
+                        "key",
+                        "filesystem",
+                    )
+                    for order in ("first", "last")
+                ],
+                "safe",
+                "overflow",
             )
         ],
         pytest.param("dispatch-error-test:received", id="dispatch_received"),
@@ -1480,9 +1575,19 @@ async def test_batch_media_and_dispatch_privacy_over_http_and_sse(
             if stream:
                 assert response.content_type == "text/event-stream"
         error = _sse_error(raw) if stream else json.loads(raw)
+        expected_message = "Internal server error"
+        if trigger.startswith("batch-media-fetch-test:") and trigger.endswith(":safe"):
+            media_kind = trigger.split(":")[1]
+            expected_message = "".join(
+                f"Failed to load {media_kind} from https://example.com/{source}.png: {message}\n"
+                for source, message in (
+                    ("one", "decoder failed"),
+                    ("two", "second decoder failed"),
+                )
+            )
         assert error == expected_error_body(
             500,
-            "Internal server error",
+            expected_message,
             "internal_server_error" if stream else "Internal Server Error",
             backend_status=None if stream else 500,
         ), raw
