@@ -1513,6 +1513,15 @@ impl ModelDeploymentCard {
                     }
                 }
 
+                // A `/generate` format reads engine facts from the selected card,
+                // so workers that report different ones must not share a
+                // WorkerSet. Absent on existing deployments, whose checksums stay.
+                append_runtime_contract_checksum(
+                    &mut bytes_to_hash,
+                    &self.runtime_config,
+                    crate::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY,
+                );
+
                 // Tower/connector LoRA changes vLLM's multimodal cache identity.
                 // Isolate such workers from the default/missing=false WorkerSet
                 // without changing checksums for existing deployments.
