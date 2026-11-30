@@ -234,13 +234,15 @@ fn delta_summary(data: &str) -> String {
     let json: serde_json::Value =
         serde_json::from_str(data).unwrap_or_else(|e| panic!("data frame is not JSON: {e}"));
     let choice = &json["choices"][0];
-    if let Some(reason) = choice["finish_reason"].as_str() {
-        return format!("finish={reason}");
-    }
     let call = &choice["delta"]["tool_calls"][0];
-    match call["function"]["arguments"].as_str() {
-        Some(arguments) => format!("args={arguments}"),
-        None => format!("open={}", call["function"]["name"].as_str().unwrap_or("?")),
+    match (
+        call["function"]["arguments"].as_str(),
+        choice["finish_reason"].as_str(),
+    ) {
+        (Some(arguments), Some(reason)) => format!("args={arguments};finish={reason}"),
+        (Some(arguments), None) => format!("args={arguments}"),
+        (None, Some(reason)) => format!("finish={reason}"),
+        (None, None) => format!("open={}", call["function"]["name"].as_str().unwrap_or("?")),
     }
 }
 
@@ -300,6 +302,29 @@ async fn truncated_arguments_never_dispatch_on_the_wire() {
             ],
         );
     }
+}
+
+#[tokio::test]
+async fn length_finish_suppresses_dispatch_when_the_same_chunk_completes_the_call() {
+    let mut terminal = fragment(None, Some("create_file"), Some(r#":"/file"}"#));
+    terminal.inner.choices[0].finish_reason = Some(FinishReason::Length);
+    let prefix = fragment(Some("call_1"), None, Some(r#"{"path""#));
+
+    let ordinary = wire_labels(vec![prefix.clone(), terminal.clone()], None).await;
+    assert_eq!(
+        ordinary,
+        [
+            r#"data:args={"path""#,
+            r#"data:args=:"/file"};finish=length"#,
+            "done",
+        ],
+    );
+
+    let allowlisted = wire_labels(vec![prefix, terminal], Some("create_file")).await;
+    assert_eq!(
+        allowlisted,
+        [r#"data:args={"path":"/file"};finish=length"#, "done"],
+    );
 }
 
 #[tokio::test]

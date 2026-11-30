@@ -4133,6 +4133,12 @@ fn streaming_tool_dispatch_events(
     };
 
     for choice in &data.inner.choices {
+        if let Some(finish_reason) = choice.finish_reason
+            && !matches!(finish_reason, FinishReason::ToolCalls | FinishReason::Stop)
+        {
+            finalize_choice_assemblies(choice.index, finish_reason, assemblies, out);
+            continue;
+        }
         if let Some(tool_calls) = &choice.delta.tool_calls {
             for chunk in tool_calls {
                 update_tool_call_assembly(choice.index, chunk, assemblies, out);
