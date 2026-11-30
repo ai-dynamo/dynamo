@@ -12,7 +12,7 @@
 use dynamo_tokens::SequenceHash;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::future::Future;
 #[cfg(test)]
@@ -1523,11 +1523,15 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         self.expired_requests.load(Ordering::Relaxed)
     }
 
-    pub(super) fn record_expired_requests(&self, count: usize) {
-        if count != 0 {
-            self.expired_requests
-                .fetch_add(count as u64, Ordering::Relaxed);
+    /// Count the requests the expiry guard removed and drop them from the request index.
+    /// Every path that drains `expired_request_ids` ends here, so none can skip the count.
+    pub(super) fn forget_expired_requests(&self, expired: &HashSet<RequestId>) {
+        if expired.is_empty() {
+            return;
         }
+        self.expired_requests
+            .fetch_add(expired.len() as u64, Ordering::Relaxed);
+        self.request_index.remove_requests(expired);
     }
 
     /// Force expire stale requests across all workers (one-shot).
@@ -1552,9 +1556,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                     load,
                 );
                 removed_request_count += outcome.expired_request_ids.len();
-                self.record_expired_requests(outcome.expired_request_ids.len());
-                self.request_index
-                    .remove_requests(outcome.expired_request_ids.iter());
+                self.forget_expired_requests(&outcome.expired_request_ids);
                 self.publish_worker_load_snapshot(slot.worker, load, now);
             }
         }
@@ -1676,9 +1678,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             break (outcome.expired_request_ids, load, attempt_id);
         };
 
-        self.record_expired_requests(expired_request_ids.len());
-        self.request_index
-            .remove_requests(expired_request_ids.iter());
+        self.forget_expired_requests(&expired_request_ids);
 
         self.publish_worker_load_snapshot(worker, load, decay_now);
 
