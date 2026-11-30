@@ -605,12 +605,13 @@ def _eagle_enabled_for(speculative_algorithm: Optional[str]) -> bool:
 def _get_token_budget(engine: sgl.Engine, server_args: ServerArgs) -> TokenBudget:
     """Describe SGLang's request-overflow behavior."""
     tokenizer_manager = engine.tokenizer_manager
+    max_req_len = getattr(tokenizer_manager, "max_req_len", None)
+    if max_req_len is None:
+        # SGLang 0.5.23 uses the model context length for the combined limit.
+        max_req_len = tokenizer_manager.context_len
 
     return TokenBudget(
-        # Speculative decoding reserves draft-token space inside context_len.
-        combined_limit=max(
-            0, tokenizer_manager.context_len - tokenizer_manager.num_reserved_tokens
-        ),
+        combined_limit=max(0, max_req_len - tokenizer_manager.num_reserved_tokens),
         reject_prompt_overflow=not server_args.allow_auto_truncate,
         reject_total_overflow=(
             tokenizer_manager.validate_total_tokens
