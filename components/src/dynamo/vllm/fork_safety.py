@@ -11,9 +11,10 @@ import os
 import threading
 import time
 
-# A vLLM dependency (humming) compiles in the background when it is imported
-# and keeps reaper threads for a few seconds; forking waits this long for such
-# threads to finish.
+# Some imports start threads that finish on their own: humming, a vLLM
+# dependency, compiles in the background when it is imported and keeps reaper
+# threads for a few seconds (vLLM 0.33 imported it with vLLM; 0.34 imports it
+# when it is first used). Forking waits this long for such threads to finish.
 THREAD_SETTLE_SECONDS = 30.0
 
 
