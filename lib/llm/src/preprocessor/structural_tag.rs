@@ -165,6 +165,15 @@ fn requires_intrinsic_structural_tag(parser_name: Option<&str>, tool_choice: &To
             && matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_)))
 }
 
+// Beam tool calls live on the Harmony wire: an analysis channel first, then the
+// `<|start|>assistant to=NAME<|channel|>analysis <|constrain|>xml<|message|>` call
+// header with an `rfl:parameter` body. The generic forced-tool JSON grammar replaces
+// that whole wire with a bare JSON object, so the model emits no analysis channel and
+// the response carries no `reasoning_content`; the Beam chat template then rejects the
+// follow-up request whose history replays that tool-call turn without its reasoning.
+// Forced choices therefore stay on the parser path; the preprocessor installs a regex
+// over the native wire instead (see `tool_choice.rs`), which keeps the analysis channel
+// and still forces the call header of an allowed tool.
 pub(super) fn requires_native_tool_call_format(
     parser_name: Option<&str>,
     tool_choice: &ToolChoice,

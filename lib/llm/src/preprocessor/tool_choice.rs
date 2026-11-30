@@ -15,8 +15,7 @@ use crate::protocols::openai::chat_completions::tool_parser_v2::is_beam_parser;
 use crate::protocols::openai::chat_completions::{NvCreateChatCompletionRequest, unified_parser};
 use crate::protocols::openai::common_ext::CommonExtProvider;
 use crate::protocols::openai::tools::{
-    ToolChoiceGuidance, convert_tools, get_tool_choice_guidance_from_tools,
-    validate_openai_tool_choice,
+    ToolChoiceGuidance, get_tool_choice_guidance_from_tools, validate_openai_tool_choice,
 };
 use crate::protocols::openai::{GuidedToolConstraint, validate};
 
@@ -762,6 +761,17 @@ pub(crate) fn convert_tool_choice(tool_choice: &ChatCompletionToolChoiceOption) 
             ToolChoice::Named(named.function.name.clone())
         }
     }
+}
+
+pub(crate) fn convert_tools(tools: &[ChatCompletionTool]) -> Vec<ToolDefinition> {
+    tools
+        .iter()
+        .map(|tool| ToolDefinition {
+            name: tool.function.name.clone(),
+            parameters: tool.function.parameters.clone(),
+            strict: tool.function.strict,
+        })
+        .collect()
 }
 
 /// Normalize and validate all tools visible to the model without rewriting the request.

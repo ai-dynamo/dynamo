@@ -298,8 +298,18 @@ fn native_and_legacy_names_reach_muse_parser_with_verbatim_custom_input() {
     for (native, name) in [(true, "fs.apply_patch"), (false, "apply_patch")] {
         let mut chat: NvCreateChatCompletionRequest = response.clone().try_into().unwrap();
         chat.normalize_responses_tools(native).unwrap();
-        let tools =
-            crate::protocols::openai::tools::convert_tools(chat.inner.tools.as_deref().unwrap());
+        let tools: Vec<_> = chat
+            .inner
+            .tools
+            .as_deref()
+            .unwrap()
+            .iter()
+            .map(|tool| dynamo_parsers::tool_calling::ToolDefinition {
+                name: tool.function.name.clone(),
+                parameters: tool.function.parameters.clone(),
+                strict: tool.function.strict,
+            })
+            .collect();
         let raw = format!(
             "<|start|>assistant to={name}<|message|><atem:function_calls>\n<atem:invoke name=\"{name}\">\n<atem:parameter name=\"input\">{input}</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
         );

@@ -503,17 +503,13 @@ pub(crate) struct RequestAttemptRelease {
     record: Arc<RequestLeaseRecord>,
 }
 
-impl RequestAttemptRelease {
-    pub(crate) async fn release(&self) {
-        if !self.manager.finish(&self.record).await {
-            self.manager.release_booking(&self.record.booking).await;
-        }
-    }
-}
-
 impl PrefillBookingRelease for RequestAttemptRelease {
     fn release(&self) -> futures::future::BoxFuture<'_, ()> {
-        Box::pin(RequestAttemptRelease::release(self))
+        Box::pin(async move {
+            if !self.manager.finish(&self.record).await {
+                self.manager.release_booking(&self.record.booking).await;
+            }
+        })
     }
 }
 
