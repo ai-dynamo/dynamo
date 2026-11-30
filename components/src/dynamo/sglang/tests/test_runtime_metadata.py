@@ -189,16 +189,17 @@ def test_eagle_enabled_for_speculative_algorithm(speculative_algorithm, expected
         ),
     ],
 )
+@pytest.mark.parametrize("limit_field", ["context_len", "max_req_len"])
 def test_token_budget_matches_sglang_policy(
-    allow_auto_truncate, validate_total_tokens, reserved_tokens, expected
+    allow_auto_truncate, validate_total_tokens, reserved_tokens, expected, limit_field
 ):
     from dynamo.sglang.register import _get_token_budget
 
     engine = SimpleNamespace(
         tokenizer_manager=SimpleNamespace(
-            context_len=256,
             validate_total_tokens=validate_total_tokens,
             num_reserved_tokens=reserved_tokens,
+            **{limit_field: 256},
         )
     )
     server_args = SimpleNamespace(
