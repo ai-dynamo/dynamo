@@ -2999,12 +2999,8 @@ version = "1.8.0"
 dependencies = [
  "anyhow",
  "clap",
- "dynamo-backend-common",
- "dynamo-runtime",
  "dynamo-sglang",
  "dynamo-sidecar-common",
- "tokio",
- "tracing",
 ]
 
 [[package]]
