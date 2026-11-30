@@ -137,7 +137,7 @@ fn has_attempt_local_delivery(request: &PreprocessedRequest) -> bool {
             .is_some_and(|fields| {
                 fields
                     .iter()
-                    .any(|f| f == "monitor_scores" || f == "activation_scores")
+                    .any(|f| f == "monitor_scores_handle" || f == "activation_scores")
             })
 }
 
@@ -1440,7 +1440,7 @@ mod tests {
         legacy.extra_args =
             Some(serde_json::json!({"nvext": {"metadata_upload": {"url": "s3://bucket/key"}}}));
         assert!(!has_attempt_local_delivery(&legacy));
-        for field in ["monitor_scores", "activation_scores"] {
+        for field in ["monitor_scores_handle", "activation_scores"] {
             legacy.extra_args = Some(serde_json::json!({"nvext": {"extra_fields": [field]}}));
             assert!(has_attempt_local_delivery(&legacy));
         }

@@ -1199,7 +1199,7 @@ class VllmProcessor:
             }
         score_fields = [
             field
-            for field in ("monitor_scores", "activation_scores")
+            for field in ("monitor_scores_handle", "activation_scores")
             if nvext_extra_field_requested(request, field)
         ]
         if score_fields:
@@ -1407,10 +1407,10 @@ class VllmProcessor:
         emitted_choice_tokens: dict[int, list[int]] = {}
         choice_top_logprobs = _choice_top_logprobs(request)
         return_tokens_as_token_ids = request.get("return_tokens_as_token_ids") is True
-        include_monitor_scores = nvext_extra_field_requested(
-            request, "monitor_scores"
+        include_score_handle = nvext_extra_field_requested(
+            request, "monitor_scores_handle"
         ) or nvext_extra_field_requested(request, "activation_scores")
-        monitor_scores = None
+        score_handle = None
         completion_ids: list[int] | None = (
             [] if nvext_extra_field_requested(request, "completion_token_ids") else None
         )
@@ -1486,11 +1486,11 @@ class VllmProcessor:
                     )
                     break
 
-                if include_monitor_scores:
-                    monitor_scores = (engine_response.get("engine_data") or {}).get(
-                        "monitor_scores"
+                if include_score_handle:
+                    score_handle = (engine_response.get("engine_data") or {}).get(
+                        "monitor_scores_handle"
                     )
-                    include_monitor_scores = monitor_scores is None
+                    include_score_handle = score_handle is None
                 prompt_logprobs.update(engine_response)
                 # Keep sparse metadata even when a choice is suppressed locally.
                 if backend_usage := engine_response.get("completion_usage"):
@@ -1650,11 +1650,11 @@ class VllmProcessor:
                             "completion_token_ids"
                         ] = completion_ids
                         completion_ids = []
-                    if monitor_scores is not None:
+                    if score_handle is not None:
                         dynamo_out.setdefault("nvext", {})[
-                            "monitor_scores"
-                        ] = monitor_scores
-                        monitor_scores = None
+                            "monitor_scores_handle"
+                        ] = score_handle
+                        score_handle = None
                     prompt_logprobs.attach(dynamo_out)
                     if (
                         output_request_id in locally_stopped_requests

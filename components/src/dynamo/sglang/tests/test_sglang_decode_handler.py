@@ -3189,11 +3189,16 @@ async def test_disagg_parallel_sampling_rejected_before_handoff(handler_type, pa
     [
         (DisaggregationMode.AGGREGATED, 2, [], False),
         (DisaggregationMode.DECODE, 1, [], False),
-        (DisaggregationMode.AGGREGATED, 1, ["monitor_scores"], True),
-        (DisaggregationMode.DECODE, 1, ["monitor_scores"], True),
+        (DisaggregationMode.AGGREGATED, 1, ["monitor_scores_handle"], True),
+        (DisaggregationMode.DECODE, 1, ["monitor_scores_handle"], True),
         (DisaggregationMode.DECODE, 1, ["activation_scores"], True),
         (DisaggregationMode.AGGREGATED, 1, ["activation_scores"], False),
-        (DisaggregationMode.DECODE, 1, ["activation_scores", "monitor_scores"], False),
+        (
+            DisaggregationMode.DECODE,
+            1,
+            ["activation_scores", "monitor_scores_handle"],
+            False,
+        ),
     ],
 )
 async def test_supported_sampling_reaches_engine(
@@ -3256,7 +3261,9 @@ async def test_supported_sampling_reaches_engine(
     outputs = [output async for output in handler.generate(request, context)]
 
     kwargs = handler.engine.async_generate.await_args.kwargs
-    handles = [out.get("engine_data", {}).get("monitor_scores") for out in outputs]
+    handles = [
+        out.get("engine_data", {}).get("monitor_scores_handle") for out in outputs
+    ]
     if scores:
         assert [out["token_ids"] for out in outputs] == (
             [[41], [42]] if mode == DisaggregationMode.AGGREGATED else [[]]
@@ -3291,8 +3298,8 @@ async def test_monitor_scores_rejected_before_engine_dispatch(
         handler.config.server_args.activation_monitor_sidecar_probes = [
             {"name": "probe"}
         ]
-    request = {"nvext": {"extra_fields": ["monitor_scores"]}, **extra}
-    with pytest.raises(InvalidArgument, match="monitor_scores requires"):
+    request = {"nvext": {"extra_fields": ["monitor_scores_handle"]}, **extra}
+    with pytest.raises(InvalidArgument, match="monitor_scores_handle requires"):
         await anext(handler.generate(request, abort_context))
 
 

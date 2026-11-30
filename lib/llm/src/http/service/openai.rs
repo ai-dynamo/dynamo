@@ -5544,7 +5544,7 @@ pub fn validate_response_unsupported_fields(
                     field.as_str(),
                     "completion_token_ids"
                         | "prompt_logprobs"
-                        | "monitor_scores"
+                        | "monitor_scores_handle"
                         | "activation_scores"
                 )
             })
@@ -9621,7 +9621,7 @@ mod tests {
         for field in [
             "completion_token_ids",
             "prompt_logprobs",
-            "monitor_scores",
+            "monitor_scores_handle",
             "activation_scores",
         ] {
             for stream in [false, true] {

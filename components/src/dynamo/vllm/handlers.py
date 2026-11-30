@@ -3855,16 +3855,18 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
         monitor_handle = None
         inline = _nvext_extra_field_requested(request, "activation_scores")
-        if inline or _nvext_extra_field_requested(request, "monitor_scores"):
+        if inline or _nvext_extra_field_requested(request, "monitor_scores_handle"):
             monitor_config = getattr(
                 self.engine_client.vllm_config, "activation_monitor_config", None
             )
             unsupported = None
             if engine_generate_input is not None or sampling_params.n != 1:
-                unsupported = "monitor_scores requires a token-mode request with n=1"
+                unsupported = (
+                    "monitor_scores_handle requires a token-mode request with n=1"
+                )
             elif not getattr(monitor_config, "sidecar", None):
                 unsupported = (
-                    "monitor_scores requires a vLLM activation monitor sidecar"
+                    "monitor_scores_handle requires a vLLM activation monitor sidecar"
                 )
             # AsyncLLM passes this external request ID to the scorer even when
             # the engine assigns an internal sequence ID.
@@ -4087,7 +4089,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             )
                         if monitor_handle is not None:
                             tok.setdefault("engine_data", {})[
-                                "monitor_scores"
+                                "monitor_scores_handle"
                             ] = monitor_handle
                             monitor_handle = None
                         if response_placeholders is not None:
@@ -4108,9 +4110,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
     async def _generate_text_mode(self, request, context, request_id):
         """Generate text using OpenAI-compatible format (text-in-text-out)."""
         if _nvext_extra_field_requested(
-            request, "monitor_scores"
+            request, "monitor_scores_handle"
         ) and not _nvext_extra_field_requested(request, "activation_scores"):
-            raise InvalidArgument("monitor_scores requires Dynamo tokenization")
+            raise InvalidArgument("monitor_scores_handle requires Dynamo tokenization")
         # Get text input using InputParamManager
         input_data = self.input_param_manager.get_input_param(
             request, use_tokenizer=True

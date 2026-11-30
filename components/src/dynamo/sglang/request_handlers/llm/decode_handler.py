@@ -195,11 +195,13 @@ def _nvext_extra_field_requested(request: Dict[str, Any], field: str) -> bool:
     return False
 
 
-def _monitor_scores_for_request(
+def _score_handle_for_request(
     handler: BaseWorkerHandler, request: Dict[str, Any], rid: str
 ) -> dict[str, str] | None:
     inline = _nvext_extra_field_requested(request, "activation_scores")
-    if not inline and not _nvext_extra_field_requested(request, "monitor_scores"):
+    if not inline and not _nvext_extra_field_requested(
+        request, "monitor_scores_handle"
+    ):
         return None
     unsupported = None
     if (
@@ -208,12 +210,12 @@ def _monitor_scores_for_request(
         or ((request.get("sampling_options") or {}).get("n") or 1) != 1
     ):
         unsupported = (
-            "monitor_scores requires Dynamo-tokenized, single-choice generation"
+            "monitor_scores_handle requires Dynamo-tokenized, single-choice generation"
         )
     elif not getattr(
         handler.config.server_args, "activation_monitor_sidecar_probes", None
     ):
-        unsupported = "monitor_scores requires SGLang sidecar probes"
+        unsupported = "monitor_scores_handle requires SGLang sidecar probes"
     return monitor_scores_handle(rid, required=not inline, unsupported=unsupported)
 
 
@@ -831,7 +833,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             self._first_token_source.bind(context, routing.get("dp_rank"))
         _raise_if_conditional_disagg_bypass(request)
         sglang_request_id = new_sglang_request_id()
-        score_handle = _monitor_scores_for_request(self, request, sglang_request_id)
+        score_handle = _score_handle_for_request(self, request, sglang_request_id)
         input_param = self._get_input_param(request)
         _validate_stop_token_ids(self, request)
         priority = (request.get("routing") or {}).get("priority")
@@ -1349,7 +1351,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     meta_info.clear()
                 if not context.is_stopped():
                     if score_handle is not None:
-                        engine_data["monitor_scores"] = score_handle
+                        engine_data["monitor_scores_handle"] = score_handle
                         score_handle = None
                     if engine_data:
                         out["engine_data"] = engine_data

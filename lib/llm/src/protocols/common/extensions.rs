@@ -653,7 +653,7 @@ pub struct NvExtResponse {
 
     /// Lookup handle for the worker's out-of-band activation scores.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub monitor_scores: Option<serde_json::Value>,
+    pub monitor_scores_handle: Option<serde_json::Value>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine_data: Option<serde_json::Value>,
@@ -726,7 +726,7 @@ pub struct NvExtResponseFieldSelection {
     pub timing: bool,
     pub token_ids: bool,
     pub routed_experts: bool,
-    pub monitor_scores: bool,
+    pub monitor_scores_handle: bool,
     pub engine_data: bool,
     pub metadata_upload: Option<ArtifactMode>,
     pub stop_reason: bool,
@@ -807,7 +807,9 @@ impl NvExtResponseFieldSelection {
                     "worker_id" => selection.worker_id = true,
                     "timing" => selection.timing = true,
                     "routed_experts" => selection.routed_experts = true,
-                    "monitor_scores" | "activation_scores" => selection.monitor_scores = true,
+                    "monitor_scores_handle" | "activation_scores" => {
+                        selection.monitor_scores_handle = true
+                    }
                     "engine_data" => selection.engine_data = true,
                     "stop_reason" => selection.stop_reason = true,
                     "detailed_finish_reason" => selection.detailed_finish_reason = true,
@@ -868,11 +870,11 @@ impl NvExtResponseFieldSelection {
             None
         };
 
-        let monitor_scores = if self.monitor_scores {
+        let monitor_scores_handle = if self.monitor_scores_handle {
             input
                 .engine_data
                 .as_ref()
-                .and_then(|data| data.get("monitor_scores"))
+                .and_then(|data| data.get("monitor_scores_handle"))
                 .cloned()
         } else {
             None
@@ -923,7 +925,7 @@ impl NvExtResponseFieldSelection {
         if worker_id.is_none()
             && token_ids.is_none()
             && routed_experts.is_none()
-            && monitor_scores.is_none()
+            && monitor_scores_handle.is_none()
             && timing.is_none()
             && engine_data.is_none()
             && metadata_upload.is_none()
@@ -941,7 +943,7 @@ impl NvExtResponseFieldSelection {
             timing,
             token_ids,
             routed_experts,
-            monitor_scores,
+            monitor_scores_handle,
             engine_data,
             metadata_upload,
             stop_reason,
@@ -974,7 +976,7 @@ pub(crate) fn validate_single_choice_delivery(
     total_choices: usize,
     nvext: Option<&NvExt>,
 ) -> anyhow::Result<()> {
-    if total_choices > 1 && NvExtResponseFieldSelection::from_nvext(nvext).monitor_scores {
+    if total_choices > 1 && NvExtResponseFieldSelection::from_nvext(nvext).monitor_scores_handle {
         return Err(crate::protocols::common::invalid_argument_error(
             "monitor score delivery requires a single prompt and n = best_of = 1",
         ));
@@ -2186,18 +2188,18 @@ mod tests {
             &["activation_scores", "completion_token_ids"]
         );
         let selected = NvExtResponseFieldSelection::from_nvext(Some(&ext));
-        assert!(selected.monitor_scores && selected.completion_token_ids);
+        assert!(selected.monitor_scores_handle && selected.completion_token_ids);
     }
 
     #[test]
-    fn monitor_scores_projects_only_the_lookup_handle() {
+    fn monitor_scores_handle_projects_only_the_handle() {
         let nvext = NvExt::builder()
-            .extra_fields(vec!["monitor_scores".into()])
+            .extra_fields(vec!["monitor_scores_handle".into()])
             .build()
             .unwrap();
         let handle = serde_json::json!({"owner": "a", "rid": "worker-id"});
         let input = || NvExtResponseInput {
-            engine_data: Some(serde_json::json!({"monitor_scores": handle, "private": 123})),
+            engine_data: Some(serde_json::json!({"monitor_scores_handle": handle, "private": 123})),
             ..Default::default()
         };
         assert!(
@@ -2210,7 +2212,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             serde_json::to_value(selected).unwrap(),
-            serde_json::json!({"monitor_scores": handle})
+            serde_json::json!({"monitor_scores_handle": handle})
         );
         assert!(validate_single_choice_delivery(2, Some(&nvext)).is_err());
     }

@@ -3305,7 +3305,7 @@ class TestRoutedEnginePath:
                         "token_ids": [101],
                         "engine_data": {
                             "prompt_logprobs": payload,
-                            "monitor_scores": handle,
+                            "monitor_scores_handle": handle,
                         },
                     },
                     {"token_ids": [102], "finish_reason": "stop"},
@@ -3365,7 +3365,7 @@ class TestRoutedEnginePath:
         ]
 
         assert len(chunks) == 1
-        assert chunks[0].get("nvext", {}).get("monitor_scores") == (
+        assert chunks[0].get("nvext", {}).get("monitor_scores_handle") == (
             handle if include_nvext else None
         )
         assert chunks[0].get("nvext", {}).get("completion_token_ids") == (
