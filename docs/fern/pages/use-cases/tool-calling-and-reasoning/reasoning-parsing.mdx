@@ -355,9 +355,11 @@ Parsers marked **Force-reasoning: Yes** start reasoning without an opening tag. 
         vLLM and SGLang sidecars:
 
         - **SGLang:** Leave the engine's `--reasoning-parser` unset.
-        - **vLLM:** Leave the engine's `--reasoning-parser` unset, or, on the
-          Python worker only, pass
-          `--structured-outputs-config '{"enable_in_reasoning":true}'`.
+        - **vLLM:** On the Python worker, leave the engine's `--reasoning-parser`
+          unset or pass
+          `--structured-outputs-config '{"enable_in_reasoning":true}'`. On the
+          vLLM sidecar, start vllm-rs with `--reasoning-parser none`; its
+          default, `auto`, picks the model's parser.
 
         The vLLM sidecar reports this only for a gRPC server that reports
         vllm-proto 0.6.0 or later; with an older server, grammar timing is
