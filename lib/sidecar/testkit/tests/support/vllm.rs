@@ -167,9 +167,11 @@ impl SidecarFixture for Fixture {
             "--grpc-connect-attempt-timeout-secs".into(),
             "1".into(),
         ];
-        tokio::task::spawn_blocking(move || dynamo_vllm_sidecar::engine_from_args(argv).unwrap().0)
+        let args = <dynamo_vllm_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
+        VllmEngine::connect(args.unwrap().engine_options())
             .await
             .unwrap()
+            .0
     }
 
     fn eof_error() -> BackendError {

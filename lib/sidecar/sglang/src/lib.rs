@@ -11,7 +11,6 @@
 use std::sync::Arc;
 
 use clap::{CommandFactory, FromArgMatches};
-use dynamo_backend_common::{DynamoError, WorkerConfig};
 use dynamo_sglang::SglangEngine;
 use dynamo_sidecar_common::SidecarStartupError;
 
@@ -80,26 +79,6 @@ pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
             .await
             .map_err(Into::into)
     })
-}
-
-/// Build the engine the sidecar would serve for `argv`, blocking until SGLang
-/// answers. For tests that drive the sidecar's command line.
-pub fn engine_from_args(argv: Vec<String>) -> Result<(SglangEngine, WorkerConfig), DynamoError> {
-    let options = <Args as clap::Parser>::try_parse_from(argv)
-        .map_err(|error| SidecarStartupError::from(error).into_dynamo())?
-        .engine_options();
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| {
-            DynamoError::builder()
-                .error_type(dynamo_backend_common::ErrorType::Backend(
-                    dynamo_backend_common::BackendError::EngineShutdown,
-                ))
-                .message(format!("bootstrap runtime: {error}"))
-                .build()
-        })?
-        .block_on(SglangEngine::connect(options))
 }
 
 #[cfg(test)]

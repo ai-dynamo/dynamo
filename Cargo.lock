@@ -3658,6 +3658,7 @@ version = "1.8.0"
 dependencies = [
  "anyhow",
  "async-stream",
+ "clap",
  "dynamo-backend-common",
  "dynamo-kv-events",
  "dynamo-kv-hashing",

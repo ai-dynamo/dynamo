@@ -310,11 +310,11 @@ impl SidecarFixture for Fixture {
             "--grpc-startup-deadline-secs".into(),
             "5".into(),
         ];
-        tokio::task::spawn_blocking(move || {
-            dynamo_sglang_sidecar::engine_from_args(argv).unwrap().0
-        })
-        .await
-        .unwrap()
+        let args = <dynamo_sglang_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
+        SglangEngine::connect(args.unwrap().engine_options())
+            .await
+            .unwrap()
+            .0
     }
 
     fn eof_error() -> BackendError {

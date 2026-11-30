@@ -10,7 +10,7 @@
 
 use std::future::Future;
 
-use dynamo_backend_common::{DynamoError, RuntimeConfig, WorkerConfig};
+use dynamo_backend_common::{DynamoError, RuntimeConfig};
 use dynamo_sidecar_common::{EngineBootstrapResult, SidecarStartupError};
 use dynamo_vllm::VllmEngine;
 
@@ -62,49 +62,23 @@ fn bootstrap(
     Ok((options.worker.runtime.clone(), VllmEngine::connect(options)))
 }
 
-/// Build the engine the sidecar would serve for `argv`, blocking until vLLM
-/// answers. For tests that drive the sidecar's command line.
-pub fn engine_from_args(argv: Vec<String>) -> Result<(VllmEngine, WorkerConfig), DynamoError> {
-    let options = <Args as clap::Parser>::try_parse_from(argv)
-        .map_err(|error| SidecarStartupError::from(error).into_dynamo())?
-        .engine_options();
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| {
-            DynamoError::builder()
-                .error_type(dynamo_backend_common::ErrorType::Backend(
-                    dynamo_backend_common::BackendError::EngineShutdown,
-                ))
-                .message(format!("bootstrap runtime: {error}"))
-                .build()
-        })?
-        .block_on(VllmEngine::connect(options))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn zero_rl_world_size_is_rejected() {
-        let error = match engine_from_args(
-            [
-                "dynamo-vllm-sidecar",
-                "--grpc-endpoint",
-                "http://127.0.0.1:1",
-                "--vllm-http-endpoint",
-                "http://worker:8120",
-                "--enable-rl",
-                "--vllm-rl-world-size",
-                "0",
-            ]
-            .map(str::to_string)
-            .to_vec(),
-        ) {
-            Ok(_) => panic!("configured world size must be positive"),
-            Err(error) => error,
-        };
+        let error = <Args as clap::Parser>::try_parse_from([
+            "dynamo-vllm-sidecar",
+            "--grpc-endpoint",
+            "http://127.0.0.1:1",
+            "--vllm-http-endpoint",
+            "http://worker:8120",
+            "--enable-rl",
+            "--vllm-rl-world-size",
+            "0",
+        ])
+        .expect_err("configured world size must be positive");
         assert!(error.to_string().contains("--vllm-rl-world-size"));
     }
 }

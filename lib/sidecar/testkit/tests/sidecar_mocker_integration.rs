@@ -1186,13 +1186,10 @@ async fn sglang_native_http_unready_degrades_to_grpc() {
             "--grpc-startup-deadline-secs".to_string(),
             "3".to_string(),
         ];
-        let engine = tokio::task::spawn_blocking(move || {
-            dynamo_sglang_sidecar::engine_from_args(argv)
-                .unwrap()
-                .0
-        })
-        .await
-        .unwrap();
+        let args = <dynamo_sglang_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
+        let (engine, _) = dynamo_sglang::SglangEngine::connect(args.unwrap().engine_options())
+            .await
+            .unwrap();
         let config = engine.start(0).await.unwrap();
         assert!(!config.runtime_data.contains_key("sglang_generate"));
         assert_eq!(
@@ -1328,18 +1325,16 @@ async fn vllm_generation_controls_preserve_values_over_grpc() {
             vllm_fixture::Fixture::start(controller.clone(), FixtureConfig::default()).await;
         fixture.set_reasoning_parser("deepseek_r1");
         let endpoint = fixture.server.endpoint();
-        let (engine, _) = tokio::task::spawn_blocking(move || {
-            dynamo_vllm_sidecar::engine_from_args(vec![
-                "sidecar".into(),
-                "--grpc-endpoint".into(),
-                endpoint,
-                "--dyn-reasoning-parser".into(),
-                "qwen3".into(),
-            ])
-            .unwrap()
-        })
-        .await
-        .unwrap();
+        let args = <dynamo_vllm_sidecar::args::Args as clap::Parser>::try_parse_from([
+            "sidecar",
+            "--grpc-endpoint",
+            &endpoint,
+            "--dyn-reasoning-parser",
+            "qwen3",
+        ]);
+        let (engine, _) = dynamo_vllm::VllmEngine::connect(args.unwrap().engine_options())
+            .await
+            .unwrap();
         let config = engine.start(0).await.unwrap();
         assert_eq!(
             config
