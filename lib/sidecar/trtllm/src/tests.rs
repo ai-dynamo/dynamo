@@ -839,6 +839,53 @@ async fn a_cancelled_decode_request_survives_only_until_the_transfer_lands() {
 }
 
 #[tokio::test]
+async fn a_buffered_decode_token_releases_deferred_abort_and_survives_cancellation() {
+    let service = FakeTrtllm::default();
+    service.hang.store(true, Ordering::SeqCst);
+    let server = FakeServer::start(service).await;
+    let engine = engine_in_mode(&server.endpoint, 1, DisaggregationMode::Decode);
+    engine.start(0).await.expect("start");
+
+    let context = dynamo_backend_common::testing::mock_context();
+    let (first_token, mut seen) = tokio::sync::watch::channel(false);
+    let mut req = request();
+    req.output_options.no_stop_trim = Some(true);
+    req.prefill_result = Some(dynamo_backend_common::PrefillResult {
+        disaggregated_params: crate::disagg::session_to_json(fake_session()).expect("handoff"),
+        prompt_tokens_details: None,
+    });
+    let mut stream = engine
+        .generate(
+            req,
+            GenerateContext::new(context.clone(), Some(first_token)),
+        )
+        .await
+        .expect("generate");
+
+    let mut next = Box::pin(stream.next());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            result = seen.wait_for(|received| *received) => {
+                result.expect("first token notifier remains open");
+            }
+            item = &mut next => panic!("the token should still be buffered: {item:?}"),
+        }
+    })
+    .await
+    .expect("receiving a buffered token releases the adapter's abort gate");
+
+    context.stop_generating();
+    let terminal = tokio::time::timeout(Duration::from_secs(2), next)
+        .await
+        .expect("cancellation no longer waits for another engine event")
+        .unwrap()
+        .unwrap();
+    assert_eq!(terminal.finish_reason, Some(FinishReason::Cancelled));
+    assert_eq!(terminal.token_ids, [42]);
+    assert_eq!(terminal.completion_usage.unwrap().completion_tokens, 1);
+}
+
+#[tokio::test]
 async fn abort_sends_the_abort_rpc_to_the_server() {
     let server = FakeServer::start(FakeTrtllm::default()).await;
     let engine = engine(&server.endpoint, 1);
@@ -911,6 +958,68 @@ async fn visible_stop_token_is_returned_and_hidden_stop_token_is_not() {
     let terminal = outputs.last().unwrap();
     assert_eq!(terminal.finish_reason, Some(FinishReason::Stop));
     assert_eq!(terminal.stop_reason, Some(StopReason::Int(42)));
+}
+
+/// Without the matched stop's token ID the frontend fails a `no_stop_trim`
+/// request whose first generated token is the stop.
+#[tokio::test]
+async fn a_matched_stop_token_is_returned_when_the_frontend_keeps_it() {
+    let server = FakeServer::start(FakeTrtllm::default()).await;
+    let engine = engine(&server.endpoint, 1);
+    engine.start(0).await.expect("start");
+    let stop_on_42 = |output_options: OutputOptions| {
+        let mut request = request();
+        request.stop_conditions.ignore_eos = Some(false);
+        request.stop_conditions.stop_token_ids_hidden = Some(vec![42]);
+        request.output_options = output_options;
+        request
+    };
+
+    for (keep, output_options) in [
+        (
+            "no_stop_trim",
+            OutputOptions {
+                no_stop_trim: Some(true),
+                ..Default::default()
+            },
+        ),
+        (
+            "retain_model_stop_token_text",
+            OutputOptions {
+                retain_model_stop_token_text: Some(true),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let outputs = collect(&engine, stop_on_42(output_options)).await;
+        assert_eq!(
+            outputs
+                .iter()
+                .flat_map(|output| &output.token_ids)
+                .copied()
+                .collect::<Vec<_>>(),
+            [42],
+            "{keep}: the stop appears only once in the whole stream"
+        );
+        let terminal = outputs.last().unwrap();
+        assert_eq!(
+            terminal.token_ids,
+            [42],
+            "{keep}: returned with the terminal"
+        );
+        assert!(terminal.completion_usage.is_some(), "{keep}");
+        assert_eq!(terminal.stop_reason, Some(StopReason::Int(42)), "{keep}");
+    }
+
+    let outputs = collect(&engine, stop_on_42(OutputOptions::default())).await;
+    assert!(
+        outputs.iter().all(|output| output.token_ids.is_empty()),
+        "trimmed by default"
+    );
+    assert_eq!(
+        outputs.last().unwrap().stop_reason,
+        Some(StopReason::Int(42))
+    );
 }
 
 #[tokio::test]

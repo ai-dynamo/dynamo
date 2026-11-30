@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use dynamo_backend_common::{
     AsyncEngineContext, ComponentSnapshot, DisaggregationMode, DynamoError, EngineConfig,
-    GenerateContext, KvEventSource, LLMEngine, LLMEngineOutput, LLMEngineOutputExt,
-    MetricsBindings, MetricsCtx, PreprocessedRequest, RuntimeConfig, WorkerConfig, usage,
+    GenerateContext, KvEventSource, LLMEngine, LLMEngineOutput, MetricsBindings, MetricsCtx,
+    PreprocessedRequest, RuntimeConfig, WorkerConfig,
 };
 use dynamo_sidecar_common::{
     EngineBootstrapResult, GrpcEndpoint, GrpcTransportConfig, SidecarStartupError, startup_deadline,
@@ -75,12 +75,6 @@ struct RoutingState {
     heartbeat_timeout: Option<Duration>,
     sources: Vec<pb::KvEventSource>,
     initial_snapshots: Vec<ComponentSnapshot>,
-}
-
-/// Terminal output emitted when a request is cancelled, carrying the usage
-/// accumulated so far.
-fn cancelled(state: &ResponseState) -> LLMEngineOutput {
-    LLMEngineOutput::cancelled().with_usage(usage(state.prompt_tokens(), state.completion_tokens()))
 }
 
 pub struct TrtllmSidecarEngine {
@@ -540,6 +534,7 @@ impl LLMEngine for TrtllmSidecarEngine {
         // consumer. A decode-mode request without a handoff ran locally and
         // has nothing to strand.
         let needs_cancellation_deferral = self.mode.is_decode() && request.prefill_result.is_some();
+        let needs_first_token_notification = self.mode.is_decode();
         let stopped_ctx = ctx.inner_arc();
         // Hoisted: `stopped()` is an async-trait method, so re-creating it per
         // streamed chunk costs a boxed future and a waker registration on every
@@ -577,7 +572,7 @@ impl LLMEngine for TrtllmSidecarEngine {
             } => Some(result?),
         };
         let Some(mut stream) = stream else {
-            let output = cancelled(&state);
+            let output = state.cancelled()?;
             return Ok(Box::pin(futures::stream::once(async move { Ok(output) })));
         };
 
@@ -587,28 +582,38 @@ impl LLMEngine for TrtllmSidecarEngine {
                 tokio::select! {
                     biased;
                     _ = &mut request_cancellation, if !needs_cancellation_deferral || is_transfer_settled => {
-                        yield Ok(cancelled(&state));
+                        yield state.cancelled();
                         break;
                     }
                     _ = &mut shutdown_cancellation => {
-                        yield Ok(cancelled(&state));
+                        yield state.cancelled();
                         break;
                     }
                     message = stream.message() => {
                         match message {
-                            Ok(Some(response)) => match state.convert(response) {
-                                Ok(Some(output)) => {
-                                    is_transfer_settled |= !output.token_ids.is_empty();
-                                    let terminal = output.finish_reason.is_some();
-                                    yield Ok(output);
-                                    if terminal {
-                                        break;
+                            Ok(Some(response)) => {
+                                let converted = state.convert(response);
+                                if converted.is_ok() && !is_transfer_settled && state.completion_tokens() != 0 {
+                                    // A received token proves the transfer landed, even
+                                    // when the reducer holds it for terminal usage.
+                                    is_transfer_settled = true;
+                                    if needs_first_token_notification {
+                                        ctx.notify_first_token();
                                     }
                                 }
-                                Ok(None) => {}
-                                Err(error) => {
-                                    yield Err(error);
-                                    break;
+                                match converted {
+                                    Ok(Some(output)) => {
+                                        let terminal = output.finish_reason.is_some();
+                                        yield Ok(output);
+                                        if terminal {
+                                            break;
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        yield Err(error);
+                                        break;
+                                    }
                                 }
                             },
                             Ok(None) => {
