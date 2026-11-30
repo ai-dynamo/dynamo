@@ -553,7 +553,7 @@ The selector recovers in one of two ways:
 - **Expiry.** The selector removes any request older than `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` (default `300`), checking once a minute, and adds one to `expired_requests`. With the default, a leftover request clears five to six minutes after it was admitted.
 - **Repeat the `DELETE`.** `DELETE /reservations/{selection_id}` on the selector that holds the leftover request frees it at once. A `DELETE` for a request the selector no longer holds returns `404`, so a client that wants fast recovery can send the `DELETE` to every replica and ignore `404`.
 
-To monitor for lost updates, poll `GET /loads` on each replica:
+To monitor for lost updates, poll `GET /loads` on each replica every few seconds. Each call reads every active request to find the oldest one on each worker, so its cost grows with the number of active requests: do not call it once per request.
 
 | Field | Where | Meaning |
 |---|---|---|
