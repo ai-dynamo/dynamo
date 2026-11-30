@@ -2328,6 +2328,37 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         message = str(error).lower()
         return "not loaded" in message or "not found" in message
 
+    async def _restore_lora(
+        self, lora_name: str, old_info: LoRAInfo, in_place: bool
+    ) -> None:
+        """Reload the previous checkpoint after a failed swap, or forget the adapter."""
+        try:
+            async with self._pause_lock:
+                # vLLM loads the old checkpoint before replacing whatever the
+                # failed swap left under the ID.
+                await self.engine_client.add_lora(
+                    LoRARequest(
+                        lora_name=lora_name,
+                        lora_int_id=old_info.id,
+                        lora_path=old_info.path,
+                        load_inplace=True,
+                    )
+                )
+            self._engine_loaded_loras.add(lora_name)
+            return
+        except Exception as e:
+            logger.exception(f"Rollback failed for LoRA {lora_name}: {e}")
+        try:
+            async with self._pause_lock:
+                # vLLM rejects most bad checkpoints before touching the old one.
+                if in_place and old_info.id in await self.engine_client.list_loras():
+                    return
+                await self.engine_client.remove_lora(old_info.id)
+        except Exception as e:
+            logger.exception(f"Failed to clear LoRA {lora_name} from the engine: {e}")
+        self._lora_state.loaded_loras.pop(lora_name, None)
+        self._engine_loaded_loras.discard(lora_name)
+
     def _max_cpu_loras(self) -> int:
         """Return how many adapters vLLM caches before evicting one."""
         engine_args = self.config.engine_args
@@ -2725,25 +2756,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                                 and old_info is not None
                                 and old_engine_loaded
                             ):
-                                try:
-                                    async with self._pause_lock:
-                                        # A failed swap can leave the replacement registered
-                                        # under the same ID, where add_lora is only a cache touch.
-                                        await self.engine_client.remove_lora(lora_id)
-                                        await self.engine_client.add_lora(
-                                            LoRARequest(
-                                                lora_name=lora_name,
-                                                lora_int_id=old_info.id,
-                                                lora_path=old_info.path,
-                                            )
-                                        )
-                                    self._engine_loaded_loras.add(lora_name)
-                                except Exception as rollback_error:
-                                    self._lora_state.loaded_loras.pop(lora_name, None)
-                                    logger.exception(
-                                        f"Rollback failed for LoRA {lora_name}: "
-                                        f"{rollback_error}"
-                                    )
+                                await self._restore_lora(lora_name, old_info, in_place)
                             else:
                                 # For new loads that weren't hot-swap, clean up reservation
                                 if capacity_reserved:

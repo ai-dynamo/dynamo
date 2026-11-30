@@ -325,11 +325,53 @@ async def test_failed_load_inplace_restores_previous_adapter(monkeypatch):
     ]
 
     assert results[-1]["status"] == "error"
-    handler.engine_client.remove_lora.assert_awaited_once_with(123)
+    handler.engine_client.remove_lora.assert_not_awaited()
     (restored,), _ = handler.engine_client.add_lora.await_args
     assert restored.lora_path == "/cache/old"
+    assert restored.load_inplace is True
     assert handler._lora_state.loaded_loras["adapterA"].path == "/cache/old"
     assert "adapterA" in handler._engine_loaded_loras
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_adapter_listed", [True, False])
+async def test_failed_inplace_restore_keeps_tracking_only_if_engine_lists_adapter(
+    monkeypatch, old_adapter_listed
+):
+    handler = _make_prefill_handler()
+    handler.config.disaggregation_mode = DisaggregationMode.AGGREGATED
+    handler._lora_state.loaded_loras = {"adapterA": LoRAInfo(id=123, path="/cache/old")}
+    handler._engine_loaded_loras = {"adapterA"}
+    handler.engine_client.add_lora.side_effect = [
+        RuntimeError("bad adapter"),
+        RuntimeError("old checkpoint deleted"),
+    ]
+    handler.engine_client.list_loras = AsyncMock(
+        return_value={123} if old_adapter_listed else set()
+    )
+    manager = SimpleNamespace(
+        download_lora=AsyncMock(
+            return_value={"status": "success", "local_path": "/cache/new"}
+        )
+    )
+    monkeypatch.setenv("DYN_LORA_HOTSWAP_ENABLED", "true")
+    monkeypatch.setattr(handlers_mod, "get_lora_manager", lambda: manager)
+    monkeypatch.setattr(handlers_mod, "lora_name_to_id", lambda _name: 123)
+
+    results = [
+        result
+        async for result in handler.load_lora(
+            {
+                "lora_name": "adapterA",
+                "source": {"uri": "file:///adapter"},
+                "load_inplace": True,
+            }
+        )
+    ]
+
+    assert results[-1]["status"] == "error"
+    assert ("adapterA" in handler._lora_state.loaded_loras) is old_adapter_listed
+    assert ("adapterA" in handler._engine_loaded_loras) is old_adapter_listed
 
 
 @pytest.mark.asyncio
