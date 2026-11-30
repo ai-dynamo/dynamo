@@ -361,10 +361,10 @@ Parsers marked **Force-reasoning: Yes** start reasoning without an opening tag. 
           vLLM sidecar, start vllm-rs with `--reasoning-parser none`; its
           default, `auto`, picks the model's parser.
 
-        The vLLM sidecar reports this only for a gRPC server that reports
-        vllm-proto 0.6.0 or later; with an older server, grammar timing is
-        unspecified. For the open `<think>` case above, Dynamo retains
-        reasoning parsing.
+        The vLLM sidecar reports that JSON constraints apply from the first
+        token only when its gRPC server reports vllm-proto 0.6.0 or later;
+        with an older server, grammar timing is unspecified. For the open
+        `<think>` case above, Dynamo retains reasoning parsing.
 
         When streaming JSON directly, Dynamo skips reasoning parsing and
         preserves literal `<think>` markers inside JSON strings in `content`.
