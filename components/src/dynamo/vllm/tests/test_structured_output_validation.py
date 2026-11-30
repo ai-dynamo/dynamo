@@ -32,6 +32,7 @@ def native_validation_config(tmp_path_factory):
     from tokenizers import Tokenizer, models
     from transformers import GPT2Config, PreTrainedTokenizerFast
     from vllm.config import ModelConfig
+    from vllm.model_executor.models import registry
 
     directory = tmp_path_factory.mktemp("structured-output-model")
     tokenizer = PreTrainedTokenizerFast(
@@ -57,12 +58,15 @@ def native_validation_config(tmp_path_factory):
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("VLLM_CACHE_ROOT", str(directory / "cache"))
         patch.setenv("HF_HUB_OFFLINE", "1")
-        model = ModelConfig(
-            model=str(directory),
-            tokenizer=str(directory),
-            max_model_len=64,
-            dtype="float32",
-        )
+        # No CUDA is initialized here; avoid a cold interpreter for model inspection.
+        with pytest.MonkeyPatch.context() as inspection:
+            inspection.setattr(registry, "_run_in_subprocess", lambda fn: fn())
+            model = ModelConfig(
+                model=str(directory),
+                tokenizer=str(directory),
+                max_model_len=64,
+                dtype="float32",
+            )
         yield model, tokenizer
 
 

@@ -60,7 +60,7 @@ use crate::{
     utils::json::canonicalize_json_object_keys,
     worker_type::WorkerType,
 };
-use dynamo_http_server::metrics::Metrics;
+use dynamo_metrics::request::Metrics;
 
 use super::readiness::normalize_legacy_prefill_topology;
 use super::{
@@ -166,9 +166,6 @@ fn supports_enabled_engine_generate(card: &ModelDeploymentCard, capabilities: &[
         .iter()
         .any(|capability| supports_generate_capability(card, capability))
 }
-
-// Generate's opaque request state is not yet verified for migration replay.
-const GENERATE_MIGRATION_LIMIT: u32 = 0;
 
 /// Resolve the effective [`WorkerType`] for a card during the
 /// cross-version rollout.
@@ -814,6 +811,7 @@ impl ModelWatcher {
                             self.migration_limit,
                             self.migration_max_seq_len,
                             self.metrics.clone(),
+                            false,
                         )
                         .context("PreprocessedRouting::build_preprocessed_pipeline")?;
                     Some(
@@ -906,9 +904,11 @@ impl ModelWatcher {
                 let generate_engine = routing
                     .build_preprocessed_pipeline(
                         card,
-                        GENERATE_MIGRATION_LIMIT,
-                        None,
+                        self.migration_limit,
+                        self.migration_max_seq_len,
                         self.metrics.clone(),
+                        // The native body holds state only its format can rebuild.
+                        true,
                     )
                     .context("build generate (preprocessed) pipeline")?;
                 worker_set.generate_engine = Some(generate_engine);
@@ -2960,7 +2960,7 @@ mod tests {
             return;
         }
         use dynamo_kv_router::plugins::request_classifier::{
-            ClassifierError, ClassifyEvent, ClassifyRequest, RequestClassifier,
+            ClassifyEvent, ClassifyRequest, RequestClassifier, RequestClassifierError,
         };
         use dynamo_kv_router::plugins::worker_selection::WorkerCandidates;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2976,7 +2976,7 @@ mod tests {
                 &mut self,
                 _request: ClassifyRequest,
                 _workers: WorkerCandidates<'_>,
-            ) -> Result<ClassifyRequest, Box<ClassifierError>> {
+            ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
                 self.calls += 1;
                 self.events
                     .send((self.instance, "classify", self.calls))

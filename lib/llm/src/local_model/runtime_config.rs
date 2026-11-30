@@ -50,6 +50,11 @@ pub const DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY: &str = "direct_kv_events_endpo
 pub const DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY: &str =
     "direct_kv_events_idempotent_stores";
 
+/// Runtime-data key under which a worker advertises engine facts its
+/// `/generate` format needs, such as engine-side defaults. Absent on older
+/// workers.
+pub const GENERATE_ENGINE_INFO_RUNTIME_KEY: &str = "generate_engine_info";
+
 /// Runtime-data key indicating speculative decoding is configured by a backend.
 pub const SPEC_DECODE_RUNTIME_KEY: &str = "spec_decode";
 
@@ -178,6 +183,11 @@ pub const ENV_TOKENIZER_FALLBACK: &str = "DYN_TOKENIZER_FALLBACK";
 /// `ModelType::Chat` / `ModelType::Completions`: other backends expose those
 /// surfaces without implementing vLLM's Generate contract.
 pub const VLLM_INFERENCE_V1_GENERATE_CAPABILITY: &str = "vllm_inference_v1_generate";
+
+/// The worker loads `/inference/v1/generate` `content_parts` sent as
+/// `multi_modal_data`. Older workers drop that input and answer without the
+/// media, so absence means unsupported.
+pub const VLLM_GENERATE_CONTENT_PARTS_CAPABILITY: &str = "vllm_generate_content_parts";
 
 /// An opted-in worker can consume opaque JSON through `multi_modal_data`.
 /// Absence means unsupported, including workers predating this transport.
