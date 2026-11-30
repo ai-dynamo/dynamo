@@ -2618,9 +2618,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-parsers"
-version = "11.0.14"
+version = "11.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97395255cacb25ff257a30c6f3cf528713e72e4d8a36aec835294bfef202b8de"
+checksum = "df915a32fd59141b7a1b85fbba179016b5dc8b3683860794e627cf26a40e8ff8"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2643,9 +2643,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-parsers-v2"
-version = "0.10.10"
+version = "0.10.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9d5264658b7e10c875cacd2771d29851052a644a804d280b0955672341a101e"
+checksum = "8a9a49222ec0337684c29694d390095c252e21c5fd35bf0bfb35cf35e191fa42"
 dependencies = [
  "anyhow",
  "dynamo-structural-tag",
