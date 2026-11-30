@@ -15,9 +15,11 @@ gated behind something that is off by default), not in the mapper.
 """
 
 import contextlib
+import json
 import logging
 import os
 import random
+import shutil
 import socket
 import threading
 import time
@@ -28,6 +30,11 @@ import pytest
 import requests
 
 from tests.utils.managed_process import ManagedProcess
+
+try:
+    from dynamo.triton.util import endpoint_slug
+except ImportError:
+    endpoint_slug = None
 
 # Imported through importorskip so that an environment without the OTLP
 # receiver dependencies skips this module instead of failing collection for
@@ -84,6 +91,7 @@ class _OtlpReceiver(metrics_service_pb2_grpc.MetricsServiceServicer):
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._names: set[str] = set()
+        self._types: dict[str, str] = {}
         self._exports = 0
 
     def Export(self, request, context):  # noqa: N802 - gRPC method name
@@ -93,6 +101,10 @@ class _OtlpReceiver(metrics_service_pb2_grpc.MetricsServiceServicer):
                 for scope in resource.scope_metrics:
                     for metric in scope.metrics:
                         self._names.add(metric.name)
+                        kind = metric.WhichOneof("data")
+                        if kind == "sum":
+                            kind = "counter" if metric.sum.is_monotonic else "gauge"
+                        self._types[metric.name] = kind
         return metrics_service_pb2.ExportMetricsServiceResponse()
 
     @property
@@ -103,6 +115,10 @@ class _OtlpReceiver(metrics_service_pb2_grpc.MetricsServiceServicer):
     def names(self) -> set[str]:
         with self._lock:
             return set(self._names)
+
+    def types(self, prefix: str) -> dict[str, str]:
+        with self._lock:
+            return {n: k for n, k in self._types.items() if n.startswith(prefix)}
 
     def wait_for_export(self, timeout: float) -> bool:
         deadline = time.time() + timeout
@@ -399,3 +415,144 @@ def test_frontend_otlp_and_prometheus_expose_the_same_metrics(
                 receiver,
                 renders_created=False,
             )
+
+
+def _assert_prefixed_surfaces_agree(
+    metrics_url: str, receiver: _OtlpReceiver, prefix: str
+) -> None:
+    """Compare both names and types, without hiding a changed counter suffix."""
+    scrape = requests.get(metrics_url, timeout=10)
+    scrape.raise_for_status()
+    declared = {
+        n: k
+        for n, k in _prometheus_families(scrape.text).items()
+        if n.startswith(prefix)
+    }
+    assert declared, f"no {prefix} families on {metrics_url}"
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        exported = receiver.types(prefix)
+        if exported == declared:
+            return
+        time.sleep(0.25)
+    assert (
+        exported == declared
+    ), f"{prefix} names or types differ: Prometheus={declared}, OTLP={exported}"
+
+
+class _Planner(_Worker):
+    def __init__(self, request, system_port: int, otlp_port: int, planner_port: int):
+        super().__init__(request, system_port, otlp_port)
+        self.command = [
+            "python3",
+            os.path.join(os.path.dirname(__file__), "parity_planner.py"),
+        ]
+        self.env["PLANNER_PROMETHEUS_PORT"] = str(planner_port)
+        self.straggler_commands = ["parity_planner.py"]
+        self.timeout = 60
+
+
+@pytest.mark.pre_merge
+@pytest.mark.gpu_0
+@pytest.mark.integration
+@pytest.mark.planner
+@pytest.mark.timeout(120)
+@pytest.mark.parametrize("metrics_enabled", [True, False], ids=["own-port", "port-0"])
+def test_planner_otlp_and_prometheus_expose_the_same_metrics(
+    request, runtime_services_dynamic_ports, metrics_enabled
+):
+    system_port, system_reservation = _reserved_port()
+    otlp_port, otlp_reservation = _reserved_port()
+    planner_port, planner_reservation = _reserved_port()
+    with contextlib.ExitStack() as stack:
+        stack.callback(system_reservation.close)
+        stack.callback(planner_reservation.close)
+        receiver = stack.enter_context(_running_receiver(otlp_port, otlp_reservation))
+        system_reservation.close()
+        planner_reservation.close()
+        stack.enter_context(
+            _Planner(
+                request, system_port, otlp_port, planner_port if metrics_enabled else 0
+            )
+        )
+        seen = receiver.exports
+        deadline = time.monotonic() + 30
+        while receiver.exports < seen + 2 and time.monotonic() < deadline:
+            time.sleep(0.25)
+        assert receiver.exports >= seen + 2, "Planner never exported over OTLP"
+        if metrics_enabled:
+            _assert_prefixed_surfaces_agree(
+                f"http://localhost:{planner_port}/metrics", receiver, "dynamo_planner_"
+            )
+            assert "dynamo_planner_sla_target_ttft_ms" in receiver.names()
+        else:
+            assert not receiver.types(
+                "dynamo_planner_"
+            ), "port 0 still exports Planner metrics"
+        scrape = requests.get(f"http://localhost:{system_port}/metrics", timeout=10)
+        scrape.raise_for_status()
+        assert not any(
+            n.startswith("dynamo_planner_") for n in _prometheus_families(scrape.text)
+        ), "Planner metrics must stay off the runtime's /metrics"
+
+
+class _Triton(_Worker):
+    def __init__(
+        self, request, system_port: int, otlp_port: int, model_repository: str
+    ):
+        super().__init__(request, system_port, otlp_port)
+        self.command = [
+            "python3",
+            "-m",
+            "dynamo.triton",
+            "--model-repository",
+            model_repository,
+            "--allow-metrics",
+            "true",
+        ]
+        # Health checks run inference against the real CPU identity backend.
+        self.env["DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS"] = json.dumps(
+            [endpoint_slug("identity")]
+        )
+        self.straggler_commands = []
+
+
+@pytest.mark.pre_merge
+@pytest.mark.gpu_0
+@pytest.mark.e2e
+@pytest.mark.triton
+@pytest.mark.timeout(360)
+@pytest.mark.skipif(
+    endpoint_slug is None, reason="Triton dependencies are not installed"
+)
+def test_triton_otlp_and_prometheus_expose_the_same_metrics(
+    request, tmp_path, runtime_services_dynamic_ports
+):
+    # Copy only the tiny CPU identity model, so no GPU model is loaded.
+    model_repository = tmp_path / "models"
+    identity = os.path.join(
+        os.path.dirname(__file__),
+        "..",
+        "..",
+        "components",
+        "src",
+        "dynamo",
+        "triton",
+        "models",
+        "identity",
+    )
+    shutil.copytree(identity, model_repository / "identity")
+    system_port, system_reservation = _reserved_port()
+    otlp_port, otlp_reservation = _reserved_port()
+    with contextlib.ExitStack() as stack:
+        stack.callback(system_reservation.close)
+        receiver = stack.enter_context(_running_receiver(otlp_port, otlp_reservation))
+        system_reservation.close()
+        stack.enter_context(
+            _Triton(request, system_port, otlp_port, str(model_repository))
+        )
+        assert receiver.wait_for_export(timeout=60), "Triton never exported over OTLP"
+        _assert_prefixed_surfaces_agree(
+            f"http://localhost:{system_port}/metrics", receiver, "nv_"
+        )
+        assert receiver.types("nv_")["nv_inference_request_success"] == "counter"
