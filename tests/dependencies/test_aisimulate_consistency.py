@@ -87,7 +87,7 @@ def _locked_cargo_version(path: Path) -> Version:
     )
     assert (
         package.get("checksum")
-        == "54dd91ad674ac4593aad6e9963363ab0b6c9c1c4b3c5adcf1282370b60f098bc"
+        == "34604f828171ee398cdb9b0da002dd0f537246e3fe248bcb20a5a4bf15b80845"
     )
     return Version(str(package["version"]))
 
@@ -183,7 +183,7 @@ def test_wheel_smoke_requires_the_published_aisim_wheel(tmp_path, monkeypatch):
     monkeypatch.setattr(smoke_install, "run", lambda command: commands.append(command))
     with pytest.raises(AssertionError, match="missing required 'aisim'"):
         smoke_install.pip_install(Path("python"), tmp_path, ["ai-dynamo"])
-    wheel = tmp_path / "aisim-0.14.0b1-cp311-abi3-manylinux_2_28_x86_64.whl"
+    wheel = tmp_path / "aisim-0.14.0-cp311-abi3-manylinux_2_28_x86_64.whl"
     wheel.touch()
     smoke_install.pip_install(Path("python"), tmp_path, ["ai-dynamo"])
     assert str(wheel) in commands[0]
