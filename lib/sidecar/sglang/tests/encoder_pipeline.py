@@ -9,14 +9,14 @@ aggregated language worker (sglang.api.v1 gRPC plus native HTTP /generate).
 No GPU, model weights or SGLang installation is used. --model is a local
 Qwen-VL tokenizer/config directory for the frontend.
 
-The language worker's gRPC stubs are generated at run time from the vendored
-protos in ../proto, so the driver needs grpcio and grpcio-tools.
+The language worker's gRPC service is built at run time from the vendored
+protos in ../proto, through a descriptor set and no generated modules, so the
+driver needs grpcio, grpcio-tools and protobuf.
 """
 
 import argparse
 import asyncio
 import base64
-import importlib
 import json
 import os
 import socket
@@ -34,6 +34,7 @@ from pathlib import Path
 
 import grpc
 import grpc_tools
+from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
 
 def png(rgb):
@@ -60,6 +61,7 @@ IMAGES = [png((255, 0, 0)), png((0, 0, 255))]
 # The fakes check delivery and ordering, not video decoding.
 VIDEOS = ["data:video/mp4;base64,AA==", "data:video/mp4;base64,AQ=="]
 REASONS = {200: "OK", 400: "Bad Request", 500: "Internal Server Error"}
+API_PACKAGE = "sglang.api.v1"
 
 
 class HttpServer:
@@ -149,13 +151,15 @@ class Encoder:
         return 200, {"status": "ok"}, "application/json"
 
 
-def load_stubs(tmp):
-    """Generate sglang.api.v1 stubs from the vendored protos. The generated
-    `sglang` package shadows any installed SGLang, which this driver never
-    imports."""
+def load_api(tmp):
+    """Load sglang.api.v1 from the vendored protos without generated modules.
+
+    protoc only writes a descriptor set. Generated *_pb2 code refuses to load
+    when grpcio-tools is newer than the installed protobuf runtime. Returns
+    `message(name)`, the class of one message, and `handlers(servicer)`, the
+    gRPC handlers of SglangService for the methods `servicer` defines."""
     proto = Path(__file__).resolve().parents[1] / "proto"
-    out = tmp / "stubs"
-    out.mkdir()
+    out = tmp / "api.desc"
     subprocess.run(
         [
             sys.executable,
@@ -163,22 +167,60 @@ def load_stubs(tmp):
             "grpc_tools.protoc",
             f"-I{proto}",
             f"-I{Path(grpc_tools.__file__).parent / '_proto'}",
-            f"--python_out={out}",
-            f"--grpc_python_out={out}",
+            f"--descriptor_set_out={out}",
+            "--include_imports",
             *sorted(map(str, (proto / "sglang/api").rglob("*.proto"))),
             str(proto / "sglang/json/v1/options.proto"),
         ],
         check=True,
     )
-    for package in ("sglang", "sglang/api", "sglang/api/v1", "sglang/json"):
-        (out / package / "__init__.py").touch()
-    (out / "sglang/json/v1/__init__.py").touch()
-    sys.path.insert(0, str(out))
-    return (
-        importlib.import_module("sglang.api.v1.generate_pb2"),
-        importlib.import_module("sglang.api.v1.service_pb2"),
-        importlib.import_module("sglang.api.v1.service_pb2_grpc"),
-    )
+    files = descriptor_pb2.FileDescriptorSet.FromString(out.read_bytes()).file
+    pool = descriptor_pool.DescriptorPool()
+    # protoc lists every file after the files it imports.
+    for file in files:
+        if file.name.startswith("google/protobuf/"):
+            # protoc's copy may use features this runtime cannot build.
+            known = descriptor_pool.Default().FindFileByName(file.name)
+            pool.AddSerializedFile(known.serialized_pb)
+        else:
+            pool.AddSerializedFile(file.SerializeToString())
+
+    def message(name):
+        descriptor = pool.FindMessageTypeByName(f"{API_PACKAGE}.{name}")
+        return message_factory.GetMessageClass(descriptor)
+
+    service = pool.FindServiceByName(f"{API_PACKAGE}.SglangService")
+    declared = {
+        method.name: method
+        for file in files
+        for declaration in file.service
+        if f"{file.package}.{declaration.name}" == service.full_name
+        for method in declaration.method
+    }
+
+    def handlers(servicer):
+        methods = {}
+        for method in service.methods:
+            behavior = getattr(servicer, method.name, None)
+            if behavior is None:
+                # Answered UNIMPLEMENTED, as an unimplemented servicer method is.
+                continue
+            assert not declared[method.name].client_streaming, method.name
+            handler = (
+                grpc.unary_stream_rpc_method_handler
+                if declared[method.name].server_streaming
+                else grpc.unary_unary_rpc_method_handler
+            )
+            request = message_factory.GetMessageClass(method.input_type)
+            response = message_factory.GetMessageClass(method.output_type)
+            methods[method.name] = handler(
+                behavior,
+                request_deserializer=request.FromString,
+                response_serializer=response.SerializeToString,
+            )
+        return grpc.method_handlers_generic_handler(service.full_name, methods)
+
+    return message, handlers
 
 
 def passed(message):
@@ -186,7 +228,7 @@ def passed(message):
 
 
 async def run(args, tmp, stack):
-    generate_pb2, service_pb2, service_pb2_grpc = load_stubs(tmp)
+    message, handlers = load_api(tmp)
     model = str(args.model.resolve())
     config = json.loads((args.model / "config.json").read_text())
     image_token = config["image_token_id"]
@@ -194,8 +236,9 @@ async def run(args, tmp, stack):
     start = config.get("vision_start_token_id", 10)
     end = config.get("vision_end_token_id", 11)
 
-    class Language(service_pb2_grpc.SglangServiceServicer):
-        """An aggregated SGLang Rust server: gRPC and native HTTP /generate."""
+    class Language:
+        """An aggregated SGLang Rust server: gRPC and native HTTP /generate.
+        Its capitalized methods are SglangService's RPCs."""
 
         def __init__(self):
             self.http = HttpServer(self.handle)
@@ -203,12 +246,12 @@ async def run(args, tmp, stack):
             self.refuse = False
 
         async def GetModelInfo(self, req, ctx):
-            return service_pb2.GetModelInfoResponse(
+            return message("GetModelInfoResponse")(
                 model_path=model, tokenizer_path=model, is_generation=True
             )
 
         async def GetServerInfo(self, req, ctx):
-            return service_pb2.GetServerInfoResponse(
+            return message("GetServerInfoResponse")(
                 model_path=model,
                 served_model_name="vision",
                 incremental_streaming_output=True,
@@ -217,20 +260,17 @@ async def run(args, tmp, stack):
                 port=self.http.port,
                 max_context_length=4096,
                 max_total_num_tokens=4096,
-                deployment_info=service_pb2.DeploymentInfo(
+                deployment_info=message("DeploymentInfo")(
                     nnodes=1, dp_size=1, max_running_requests=4, page_size=16
                 ),
             )
 
         async def ListModels(self, req, ctx):
-            return service_pb2.ListModelsResponse(
-                models=[
-                    service_pb2.ModelCard(id="vision", root=model, max_model_len=4096)
-                ]
-            )
+            card = message("ModelCard")(id="vision", root=model, max_model_len=4096)
+            return message("ListModelsResponse")(models=[card])
 
         async def HealthCheck(self, req, ctx):
-            return service_pb2.HealthCheckResponse(healthy=True)
+            return message("HealthCheckResponse")(healthy=True)
 
         def record(self, via, rid, ids, handoff, raw_media):
             self.requests.append(
@@ -263,7 +303,7 @@ async def run(args, tmp, stack):
                 await ctx.abort(
                     grpc.StatusCode.INVALID_ARGUMENT, "language admission refused"
                 )
-            item = generate_pb2.GenerateStreamItem()
+            item = message("GenerateStreamItem")()
             item.frame.meta_info.id = req.rid.one
             item.frame.meta_info.prompt_tokens = len(ids)
             item.frame.meta_info.completion_tokens = 1
@@ -358,7 +398,7 @@ async def run(args, tmp, stack):
     stack.push_async_callback(language.http.stop)
     server = grpc.aio.server()
     grpc_port = server.add_insecure_port("127.0.0.1:0")
-    service_pb2_grpc.add_SglangServiceServicer_to_server(language, server)
+    server.add_generic_rpc_handlers((handlers(language),))
     await server.start()
     stack.push_async_callback(server.stop, 0)
 
