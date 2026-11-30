@@ -3135,10 +3135,11 @@ class InstrumentedScheduler(AsyncScheduler):
         if hasattr(self, "async_kv_waiting"):
             waiting_queues += (self.async_kv_waiting,)
         for request in chain.from_iterable(waiting_queues):
-            if request.status in (
-                RequestStatus.PREEMPTED,
-                RequestStatus.WAITING_FOR_REMOTE_KVS,
-            ):
+            if request.status == RequestStatus.PREEMPTED:
+                # vLLM resets num_computed_tokens to 0 on preemption; the KV
+                # context to rebuild is the prompt plus the generated tokens.
+                decode_kv.add(request.num_tokens)
+            elif request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 decode_kv.add(request.num_computed_tokens)
             else:
                 prefill.add(request.num_tokens)
