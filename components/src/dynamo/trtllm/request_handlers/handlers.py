@@ -153,6 +153,7 @@ class PrefillHandler(HandlerBase):
         # Reject before optional remote encoder/cache work. HandlerBase keeps a
         # second guard as a backstop for paths without these early side effects.
         reject_unsupported_multimodal_uuids(request.get("multi_modal_uuids"))
+        self._validate_disagg_parallel_sampling(request)
         logging.debug(f"Prefill Request ID: {context.id()}")
         request_token_ids = request.get("token_ids")
         logging.debug(

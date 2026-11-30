@@ -1018,6 +1018,26 @@ class HandlerBase(BaseGenerativeHandler):
         logging.warning(f"Initiating graceful shutdown due to: {error}")
         await asyncio.to_thread(exit_worker_on_fatal_error, self.engine, self.runtime)
 
+    def _validate_disagg_parallel_sampling(self, request: dict) -> None:
+        """Reject multiple choices before allocating a single-choice KV handoff."""
+        if self.disaggregation_mode not in (
+            DisaggregationMode.PREFILL,
+            DisaggregationMode.DECODE,
+        ):
+            return
+        if self.disaggregation_mode == DisaggregationMode.DECODE and (
+            BYPASS_REMOTE_PREFILL_ANNOTATION in (request.get("annotations") or [])
+        ):
+            return
+        n = (request.get("sampling_options") or {}).get("n")
+        if n is None:
+            n = self.default_sampling_params.n
+        if n is not None and n > 1:
+            raise InvalidArgument(
+                "TensorRT-LLM disaggregated serving supports only n=1. "
+                "Use aggregated serving or send separate n=1 requests."
+            )
+
     async def generate_locally(
         self,
         request: dict,
@@ -1026,6 +1046,7 @@ class HandlerBase(BaseGenerativeHandler):
         ep_disaggregated_params: Optional[DisaggregatedParams] = None,
     ) -> AsyncGenerator[dict, None]:
         """Track in-flight count, reject during sleep, then delegate to implementation."""
+        self._validate_disagg_parallel_sampling(request)
         routing = request.get("routing") or {}
         if self.first_token_source is not None:
             self.first_token_source.bind(context, routing.get("dp_rank"))

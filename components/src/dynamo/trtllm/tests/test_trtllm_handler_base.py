@@ -38,8 +38,10 @@ from dynamo.trtllm.multimodal_processor import MultimodalRequestProcessor
 from dynamo.trtllm.request_handlers.handler_base import (
     BYPASS_REMOTE_PREFILL_ANNOTATION,
     HandlerBase,
+    RequestHandlerConfig,
     _abort_unless_finished,
 )
+from dynamo.trtllm.request_handlers.handlers import PrefillHandler
 from dynamo.trtllm.utils.disagg_utils import TRTLLM_HAS_ORIG_ELAPSED_S
 
 pytestmark = [
@@ -426,6 +428,96 @@ class _ConcreteHandler(HandlerBase):
 
     async def generate(self, *args, **kwargs):
         raise NotImplementedError
+
+
+@pytest.mark.core
+class TestDisaggParallelSampling:
+    def _make_handler(self, mode, default_n=1, handler_class=_ConcreteHandler):
+        return handler_class(
+            RequestHandlerConfig(
+                engine=MagicMock(),
+                default_sampling_params=MockSamplingParams(
+                    n=default_n, best_of=default_n
+                ),
+                publisher=None,
+                disaggregation_mode=mode,
+            )
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode", [DisaggregationMode.PREFILL, DisaggregationMode.DECODE]
+    )
+    @pytest.mark.parametrize(
+        "sampling_options,default_n", [({"n": 2}, 1), ({"n": None}, 2), ({}, 2)]
+    )
+    async def test_rejects_parallel_sampling_before_local_generation(
+        self, mode, sampling_options, default_n
+    ):
+        handler = self._make_handler(mode, default_n)
+
+        async def generate_impl(*args):
+            raise AssertionError("Unsupported sampling reached local generation")
+            yield
+
+        handler._generate_locally_impl = generate_impl
+        request = {"sampling_options": sampling_options}
+        with pytest.raises(InvalidArgument, match="supports only n=1"):
+            async for _ in handler.generate_locally(request, MagicMock()):
+                pass
+        assert handler._inflight_requests == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode,sampling_options,default_n,annotations",
+        [
+            (DisaggregationMode.AGGREGATED, {"n": 2}, 1, []),
+            (DisaggregationMode.PREFILL, {}, 1, []),
+            (DisaggregationMode.DECODE, {"n": None}, 1, []),
+            (DisaggregationMode.PREFILL, {"n": 1}, 2, []),
+            (
+                DisaggregationMode.DECODE,
+                {"n": 2},
+                1,
+                [BYPASS_REMOTE_PREFILL_ANNOTATION],
+            ),
+        ],
+    )
+    async def test_preserves_supported_generation(
+        self, mode, sampling_options, default_n, annotations
+    ):
+        handler = self._make_handler(mode, default_n)
+
+        async def generate_impl(*args):
+            yield {"token_ids": [42]}
+
+        handler._generate_locally_impl = generate_impl
+        request = {"sampling_options": sampling_options, "annotations": annotations}
+        chunks = [
+            chunk async for chunk in handler.generate_locally(request, MagicMock())
+        ]
+        assert chunks == [{"token_ids": [42]}]
+        assert handler._inflight_requests == 0
+
+    @pytest.mark.asyncio
+    async def test_prefill_rejects_before_multimodal_preprocessing(self):
+        handler = self._make_handler(
+            DisaggregationMode.PREFILL, handler_class=PrefillHandler
+        )
+
+        def extract_prompt(request):
+            raise AssertionError(
+                "Unsupported sampling reached multimodal preprocessing"
+            )
+
+        handler.multimodal_processor = SimpleNamespace(
+            extract_prompt_and_media_from_request=extract_prompt
+        )
+        with pytest.raises(InvalidArgument, match="supports only n=1"):
+            async for _ in handler.generate(
+                {"sampling_options": {"n": 2}}, MagicMock()
+            ):
+                pass
 
 
 class TestDeferredAbortGuard:
