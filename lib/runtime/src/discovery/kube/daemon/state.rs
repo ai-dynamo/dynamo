@@ -50,11 +50,6 @@ struct ReadinessContribution {
 /// EndpointSlices can temporarily duplicate a Pod while they are resharded. The
 /// reverse index keeps the Pod ready until every identical contribution is gone.
 /// Conflicting Pod incarnations for the same CR key fail closed.
-///
-/// A Pod behind the frontend readiness gate is reported by the Pod itself and, once Ready,
-/// by its EndpointSlice too. The two watches are not synchronized, so one Pod incarnation can
-/// be held in one contribution and routable in another. It is then routable: the Pod was
-/// Ready in the newer of the two views.
 #[derive(Default)]
 pub(super) struct ReadinessIndex {
     by_object: HashMap<String, HashSet<ReadinessContribution>>,
@@ -118,11 +113,7 @@ impl ReadinessIndex {
 
     pub(super) fn resolved(&self, cr_key: &str) -> Option<ReadyEntry> {
         let entries = self.by_cr_key.get(cr_key)?;
-        let first = entries.keys().next()?;
-        if entries
-            .keys()
-            .any(|entry| entry.instance_id != first.instance_id || entry.pod_uid != first.pod_uid)
-        {
+        if entries.len() != 1 {
             tracing::warn!(
                 cr_key,
                 incarnations = entries.len(),
@@ -130,11 +121,7 @@ impl ReadinessIndex {
             );
             return None;
         }
-        Some(
-            first
-                .clone()
-                .with_hold(entries.keys().all(|entry| entry.held)),
-        )
+        entries.keys().next().cloned()
     }
 
     pub(super) fn resolved_entries(&self) -> HashMap<String, ReadyEntry> {
@@ -654,39 +641,6 @@ mod tests {
                 _ => None,
             })
             .collect()
-    }
-
-    /// The Pod and its EndpointSlice are watched separately, so one Pod can be held in one
-    /// report and routable in the other. Routable wins, in either order of arrival.
-    #[test]
-    fn a_held_and_a_routable_report_of_one_pod_resolve_to_routable() {
-        let mut index = ReadinessIndex::default();
-        index.replace_object(
-            "Pod/worker-a".to_string(),
-            vec![("worker-a".to_string(), held(7, TEST_POD_UID))],
-        );
-        assert_eq!(index.resolved("worker-a"), Some(held(7, TEST_POD_UID)));
-
-        index.replace_object(
-            "EndpointSlice/workers".to_string(),
-            vec![("worker-a".to_string(), ready(7, TEST_POD_UID))],
-        );
-        assert_eq!(index.resolved("worker-a"), Some(ready(7, TEST_POD_UID)));
-
-        // The Pod report catches up; the slice then drops out and the Pod report stands.
-        index.replace_object(
-            "Pod/worker-a".to_string(),
-            vec![("worker-a".to_string(), ready(7, TEST_POD_UID))],
-        );
-        index.remove_object("EndpointSlice/workers");
-        assert_eq!(index.resolved("worker-a"), Some(ready(7, TEST_POD_UID)));
-
-        // Two incarnations of the Pod still fail closed, held or not.
-        index.replace_object(
-            "EndpointSlice/workers".to_string(),
-            vec![("worker-a".to_string(), held(7, "other-pod-uid"))],
-        );
-        assert_eq!(index.resolved("worker-a"), None);
     }
 
     /// A held Pod is joined like a ready one, with its endpoints marked held. Its release is

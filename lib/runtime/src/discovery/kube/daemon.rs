@@ -17,7 +17,7 @@ use tokio::sync::{RwLock, broadcast, mpsc, watch};
 
 use super::crd::DynamoWorkerMetadata;
 use super::utils::{
-    KubeDiscoveryMode, PodInfo, extract_endpoint_info, extract_gated_pod, extract_ready_containers,
+    KubeDiscoveryMode, PodInfo, extract_endpoint_info, extract_pod, extract_ready_containers,
 };
 
 mod state;
@@ -34,7 +34,7 @@ const SOURCE_CHANNEL_CAPACITY: usize = 1024;
 pub(super) enum DaemonState {
     /// A reflector has not completed its initial list.
     Pending,
-    /// Both required reflectors completed their initial list, and `list_state` holds the result.
+    /// Both reflectors completed their initial list, and `list_state` holds the result.
     Ready,
     /// The daemon's cancellation token fired.
     Stopped,
@@ -50,24 +50,6 @@ pub(super) struct DaemonOutputs {
     pub(super) state_tx: watch::Sender<DaemonState>,
 }
 
-/// The Kubernetes objects a readiness reflector watches.
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-enum ReadinessKind {
-    EndpointSlices,
-    Pods,
-}
-
-impl ReadinessKind {
-    /// Key of one watched object in the readiness index. The kind keeps an EndpointSlice and
-    /// a Pod of the same name apart.
-    fn object_key(self, name: &str) -> String {
-        match self {
-            Self::EndpointSlices => format!("EndpointSlice/{name}"),
-            Self::Pods => format!("Pod/{name}"),
-        }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum ReadinessEvent {
     Apply {
@@ -77,8 +59,7 @@ enum ReadinessEvent {
     Delete {
         object_key: String,
     },
-    /// The reflector for this kind completed a list.
-    Rebuild(ReadinessKind),
+    Rebuild,
 }
 
 enum CrEvent {
@@ -87,68 +68,70 @@ enum CrEvent {
     Rebuild,
 }
 
+/// Where a process reads worker readiness from. It is one kind of object per process, so the
+/// readiness of a worker never has to be merged from two watches.
 enum DiscoverySource {
-    /// Pod mode. EndpointSlices report the ready Pods. A process that discovers held Pods also
-    /// watches the Pods themselves for the ones behind the frontend readiness gate, which an
-    /// EndpointSlice cannot tell from a Pod whose containers are not ready.
-    EndpointSlice {
-        slices: reflector::Store<EndpointSlice>,
-        gated_pods: Option<reflector::Store<Pod>>,
-    },
-    /// Container mode. `update` reads a Pod's entries, with or without the held ones.
+    /// Pod mode without held-Pod discovery: EndpointSlices report the ready Pods.
+    EndpointSlice(reflector::Store<EndpointSlice>),
+    /// The Pods themselves, read by `policy`: container mode, and pod mode in a process that
+    /// discovers held Pods. An EndpointSlice cannot tell a Pod that waits on the frontend
+    /// readiness gate from one whose containers are not ready; the Pod can.
     Pod {
         pods: reflector::Store<Pod>,
-        update: PodUpdate,
+        policy: PodPolicy,
     },
 }
 
-/// Reads the readiness entries of one watched Pod.
-type PodUpdate = fn(&Pod) -> Option<(String, Vec<(String, ReadyEntry)>)>;
+/// How a watched Pod is read into readiness entries. Both discovery modes share the Pod
+/// reflector and everything after it; they differ only here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PodPolicy {
+    mode: KubeDiscoveryMode,
+    /// Keep the entry of a worker that waits on the frontend readiness gate, marked held.
+    /// Otherwise the entry is dropped, and the worker stays unknown until the gate releases it.
+    discover_held: bool,
+}
+
+impl PodPolicy {
+    /// The policy of this process, or `None` when it reads EndpointSlices instead: pod mode
+    /// without held-Pod discovery, which is unchanged by held Pods.
+    fn for_process(pod_info: &PodInfo) -> Option<Self> {
+        match (pod_info.mode, pod_info.discover_held_pods) {
+            (KubeDiscoveryMode::Pod, false) => None,
+            (mode, discover_held) => Some(Self {
+                mode,
+                discover_held,
+            }),
+        }
+    }
+
+    /// The readiness entries of one Pod: the Pod itself in pod mode, each ready container in
+    /// container mode.
+    fn update(self, pod: &Pod) -> Option<(String, Vec<(String, ReadyEntry)>)> {
+        let object_key = pod.metadata.name.clone()?;
+        let workers: Vec<_> = match self.mode {
+            KubeDiscoveryMode::Pod => extract_pod(pod).into_iter().collect(),
+            KubeDiscoveryMode::Container => extract_ready_containers(pod),
+        };
+        let entries = workers
+            .into_iter()
+            .filter(|(.., held)| self.discover_held || !held)
+            .map(|(instance_id, cr_key, pod_uid, held)| {
+                (
+                    cr_key,
+                    ReadyEntry::new(instance_id, pod_uid).with_hold(held),
+                )
+            })
+            .collect();
+        Some((object_key, entries))
+    }
+}
 
 fn endpoint_slice_update(slice: &EndpointSlice) -> Option<(String, Vec<(String, ReadyEntry)>)> {
-    let object_key = ReadinessKind::EndpointSlices.object_key(slice.metadata.name.as_deref()?);
+    let object_key = slice.metadata.name.clone()?;
     let entries = extract_endpoint_info(slice)
         .into_iter()
         .map(|(instance_id, cr_key, pod_uid)| (cr_key, ReadyEntry::new(instance_id, pod_uid)))
-        .collect();
-    Some((object_key, entries))
-}
-
-/// Container mode: one entry per ready container, held while the Pod waits on the frontend
-/// readiness gate.
-fn pod_update(pod: &Pod) -> Option<(String, Vec<(String, ReadyEntry)>)> {
-    let object_key = ReadinessKind::Pods.object_key(pod.metadata.name.as_deref()?);
-    let entries = extract_ready_containers(pod)
-        .into_iter()
-        .map(|(instance_id, cr_key, pod_uid, held)| {
-            (
-                cr_key,
-                ReadyEntry::new(instance_id, pod_uid).with_hold(held),
-            )
-        })
-        .collect();
-    Some((object_key, entries))
-}
-
-/// Container mode for a process that does not discover held Pods: a container of a Pod that
-/// waits on the frontend readiness gate stays unknown until the gate has passed.
-fn unheld_pod_update(pod: &Pod) -> Option<(String, Vec<(String, ReadyEntry)>)> {
-    let (object_key, mut entries) = pod_update(pod)?;
-    entries.retain(|(_, entry)| !entry.held);
-    Some((object_key, entries))
-}
-
-/// Pod mode: the entry of a Pod behind the frontend readiness gate, if it has one.
-fn gated_pod_update(pod: &Pod) -> Option<(String, Vec<(String, ReadyEntry)>)> {
-    let object_key = ReadinessKind::Pods.object_key(pod.metadata.name.as_deref()?);
-    let entries = extract_gated_pod(pod)
-        .into_iter()
-        .map(|(instance_id, cr_key, pod_uid, held)| {
-            (
-                cr_key,
-                ReadyEntry::new(instance_id, pod_uid).with_hold(held),
-            )
-        })
         .collect();
     Some((object_key, entries))
 }
@@ -161,28 +144,30 @@ fn endpoint_slice_event(event: watcher::Event<EndpointSlice>) -> Option<Readines
                 entries,
             })
         }
-        watcher::Event::Delete(slice) => slice.metadata.name.map(|name| ReadinessEvent::Delete {
-            object_key: ReadinessKind::EndpointSlices.object_key(&name),
-        }),
-        watcher::Event::InitDone => Some(ReadinessEvent::Rebuild(ReadinessKind::EndpointSlices)),
+        watcher::Event::Delete(slice) => slice
+            .metadata
+            .name
+            .map(|object_key| ReadinessEvent::Delete { object_key }),
+        watcher::Event::InitDone => Some(ReadinessEvent::Rebuild),
         watcher::Event::Init | watcher::Event::InitApply(_) => None,
     }
 }
 
-/// Translate a Pod watch event. `update` reads the Pod's readiness entries: per container in
-/// container mode, the gated Pod in pod mode.
-fn pod_event(event: watcher::Event<Pod>, update: PodUpdate) -> Option<ReadinessEvent> {
+fn pod_event(event: watcher::Event<Pod>, policy: PodPolicy) -> Option<ReadinessEvent> {
     match event {
         watcher::Event::Apply(pod) => {
-            update(&pod).map(|(object_key, entries)| ReadinessEvent::Apply {
-                object_key,
-                entries,
-            })
+            policy
+                .update(&pod)
+                .map(|(object_key, entries)| ReadinessEvent::Apply {
+                    object_key,
+                    entries,
+                })
         }
-        watcher::Event::Delete(pod) => pod.metadata.name.map(|name| ReadinessEvent::Delete {
-            object_key: ReadinessKind::Pods.object_key(&name),
-        }),
-        watcher::Event::InitDone => Some(ReadinessEvent::Rebuild(ReadinessKind::Pods)),
+        watcher::Event::Delete(pod) => pod
+            .metadata
+            .name
+            .map(|object_key| ReadinessEvent::Delete { object_key }),
+        watcher::Event::InitDone => Some(ReadinessEvent::Rebuild),
         watcher::Event::Init | watcher::Event::InitApply(_) => None,
     }
 }
@@ -207,25 +192,20 @@ impl DiscoverySource {
             "nvidia.com/dynamo-discovery-backend=kubernetes,nvidia.com/dynamo-discovery-enabled=true",
         );
 
-        match pod_info.mode {
-            KubeDiscoveryMode::Pod => {
-                let api: Api<EndpointSlice> =
-                    Api::namespaced(kube_client.clone(), &pod_info.pod_namespace);
-                let (slices, writer) = reflector::store();
-                tracing::info!(
-                    discover_held_pods = pod_info.discover_held_pods,
-                    "Daemon watching EndpointSlices (pod mode)"
-                );
+        match PodPolicy::for_process(pod_info) {
+            None => {
+                let api: Api<EndpointSlice> = Api::namespaced(kube_client, &pod_info.pod_namespace);
+                let (reader, writer) = reflector::store();
+                tracing::info!("Daemon watching EndpointSlices (pod mode)");
 
-                let stream = reflector(writer, watcher(api, labels.clone())).default_backoff();
-                let slice_events = events.clone();
+                let stream = reflector(writer, watcher(api, labels)).default_backoff();
                 tokio::spawn(async move {
                     tokio::pin!(stream);
                     while let Some(res) = stream.next().await {
                         match res {
                             Ok(event) => {
                                 if let Some(event) = endpoint_slice_event(event)
-                                    && slice_events.send(event).await.is_err()
+                                    && events.send(event).await.is_err()
                                 {
                                     break;
                                 }
@@ -237,95 +217,57 @@ impl DiscoverySource {
                     }
                 });
 
-                let gated_pods = pod_info.discover_held_pods.then(|| {
-                    Self::spawn_pod_reflector(
-                        pod_info,
-                        kube_client,
-                        labels,
-                        events,
-                        gated_pod_update,
-                    )
-                });
-                Self::EndpointSlice { slices, gated_pods }
+                Self::EndpointSlice(reader)
             }
-            KubeDiscoveryMode::Container => {
+            Some(policy) => {
+                let api: Api<Pod> = Api::namespaced(kube_client, &pod_info.pod_namespace);
+                let (reader, writer) = reflector::store();
                 tracing::info!(
-                    discover_held_pods = pod_info.discover_held_pods,
-                    "Daemon watching Pods (container mode)"
+                    mode = ?policy.mode,
+                    discover_held_pods = policy.discover_held,
+                    "Daemon watching Pods"
                 );
-                let update: PodUpdate = if pod_info.discover_held_pods {
-                    pod_update
-                } else {
-                    unheld_pod_update
-                };
-                Self::Pod {
-                    pods: Self::spawn_pod_reflector(pod_info, kube_client, labels, events, update),
-                    update,
-                }
-            }
-        }
-    }
 
-    /// Watch the discovery Pods of this namespace, reading each one's readiness entries with
-    /// `update`.
-    fn spawn_pod_reflector(
-        pod_info: &PodInfo,
-        kube_client: KubeClient,
-        labels: Config,
-        events: mpsc::Sender<ReadinessEvent>,
-        update: PodUpdate,
-    ) -> reflector::Store<Pod> {
-        let api: Api<Pod> = Api::namespaced(kube_client, &pod_info.pod_namespace);
-        let (reader, writer) = reflector::store();
-        let stream = reflector(writer, watcher(api, labels)).default_backoff();
-        tokio::spawn(async move {
-            tokio::pin!(stream);
-            while let Some(res) = stream.next().await {
-                match res {
-                    Ok(event) => {
-                        if let Some(event) = pod_event(event, update)
-                            && events.send(event).await.is_err()
-                        {
-                            break;
+                let stream = reflector(writer, watcher(api, labels)).default_backoff();
+                tokio::spawn(async move {
+                    tokio::pin!(stream);
+                    while let Some(res) = stream.next().await {
+                        match res {
+                            Ok(event) => {
+                                if let Some(event) = pod_event(event, policy)
+                                    && events.send(event).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!("Pod reflector error: {e}");
+                            }
                         }
                     }
-                    Err(e) => {
-                        tracing::warn!("Pod reflector error: {e}");
-                    }
+                });
+
+                Self::Pod {
+                    pods: reader,
+                    policy,
                 }
             }
-        });
-        reader
-    }
-
-    /// The reflector whose first list completes the readiness view. In pod mode that is the
-    /// EndpointSlice reflector: the Pod reflector only adds held Pods, which take no automatic
-    /// request, so a slow or forbidden Pod list never delays discovery.
-    fn primary_kind(&self) -> ReadinessKind {
-        match self {
-            Self::EndpointSlice { .. } => ReadinessKind::EndpointSlices,
-            Self::Pod { .. } => ReadinessKind::Pods,
         }
     }
 
     fn rebuild_index(&self) -> ReadinessIndex {
         let mut index = ReadinessIndex::default();
         match self {
-            Self::EndpointSlice { slices, gated_pods } => {
-                for slice in slices.state() {
+            Self::EndpointSlice(reader) => {
+                for slice in reader.state() {
                     if let Some((object_key, entries)) = endpoint_slice_update(slice.as_ref()) {
                         index.replace_object(object_key, entries);
                     }
                 }
-                for pod in gated_pods.iter().flat_map(reflector::Store::state) {
-                    if let Some((object_key, entries)) = gated_pod_update(pod.as_ref()) {
-                        index.replace_object(object_key, entries);
-                    }
-                }
             }
-            Self::Pod { pods, update } => {
+            Self::Pod { pods, policy } => {
                 for pod in pods.state() {
-                    if let Some((object_key, entries)) = update(pod.as_ref()) {
+                    if let Some((object_key, entries)) = policy.update(pod.as_ref()) {
                         index.replace_object(object_key, entries);
                     }
                 }
@@ -417,9 +359,8 @@ impl DiscoveryDaemon {
     }
 }
 
-/// Each reflector sends one `Rebuild` after its initial list. `Ready` waits for the worker
-/// metadata and for the source's primary readiness reflector, because only then does the join
-/// table hold every routable instance the cluster had at start. Returns `Ok` on
+/// Each reflector sends one `Rebuild` after its initial list. `Ready` waits for both, because
+/// only then does the join table hold every instance the cluster had at start. Returns `Ok` on
 /// cancellation and an error when a reflector stream ends.
 async fn event_loop(
     source: DiscoverySource,
@@ -447,7 +388,7 @@ async fn event_loop(
                 let Some(event) = event else {
                     anyhow::bail!("Readiness reflector stream stopped");
                 };
-                if event == ReadinessEvent::Rebuild(source.primary_kind()) {
+                if matches!(event, ReadinessEvent::Rebuild) {
                     has_readiness_list = true;
                 }
                 apply_readiness_event(
@@ -517,7 +458,7 @@ fn apply_readiness_event(
             entries,
         } => readiness_index.replace_object(object_key, entries),
         ReadinessEvent::Delete { object_key } => readiness_index.remove_object(&object_key),
-        ReadinessEvent::Rebuild(_) => {
+        ReadinessEvent::Rebuild => {
             let next = source.rebuild_index();
             let resolved = next.resolved_entries();
             join_table.replace_readiness(resolved, changes);
@@ -713,12 +654,67 @@ mod tests {
     use crate::discovery::{DiscoveryEvent, DiscoveryInstance};
     use k8s_openapi::api::core::v1::{ContainerStatus, PodStatus};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
-        ManagedFieldsEntry, ObjectMeta, OwnerReference,
+        ManagedFieldsEntry, ObjectMeta, OwnerReference, Time,
     };
     use std::time::Duration;
 
     const TEST_POD_UID: &str = "pod-uid-test";
     const TEST_POD_NAME: &str = "worker-a";
+
+    fn policy(mode: KubeDiscoveryMode, discover_held: bool) -> PodPolicy {
+        PodPolicy {
+            mode,
+            discover_held,
+        }
+    }
+
+    /// A Pod named `TEST_POD_NAME` with one ready `main` container. `gated` lists the frontend
+    /// readiness gate, and `conditions` are the Pod conditions that are `True`.
+    fn worker_pod(gated: bool, conditions: &[&str]) -> Pod {
+        use k8s_openapi::api::core::v1::{PodCondition, PodReadinessGate, PodSpec};
+
+        Pod {
+            metadata: ObjectMeta {
+                name: Some(TEST_POD_NAME.to_string()),
+                uid: Some(TEST_POD_UID.to_string()),
+                ..Default::default()
+            },
+            spec: Some(PodSpec {
+                readiness_gates: gated.then(|| {
+                    vec![PodReadinessGate {
+                        condition_type: super::super::utils::FRONTEND_ADMITTED_GATE.to_string(),
+                    }]
+                }),
+                ..Default::default()
+            }),
+            status: Some(PodStatus {
+                conditions: Some(
+                    conditions
+                        .iter()
+                        .map(|condition| PodCondition {
+                            type_: condition.to_string(),
+                            status: "True".to_string(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                ),
+                container_statuses: Some(vec![ContainerStatus {
+                    name: "main".to_string(),
+                    ready: true,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// The next discovery event, or a failure when the daemon publishes none.
+    async fn next_event(events: &mut broadcast::Receiver<DiscoveryEvent>) -> DiscoveryEvent {
+        tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("the daemon published no discovery event")
+            .unwrap()
+    }
 
     #[tokio::test]
     async fn event_loop_reports_ready_after_both_initial_lists_with_the_state_written() {
@@ -778,7 +774,7 @@ mod tests {
                 event_loop(
                     DiscoverySource::Pod {
                         pods: pod_reader,
-                        update: pod_update,
+                        policy: policy(KubeDiscoveryMode::Container, false),
                     },
                     cr_reader,
                     readiness_rx,
@@ -790,10 +786,7 @@ mod tests {
             }
         });
 
-        readiness_tx
-            .send(ReadinessEvent::Rebuild(ReadinessKind::Pods))
-            .await
-            .unwrap();
+        readiness_tx.send(ReadinessEvent::Rebuild).await.unwrap();
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
@@ -819,14 +812,12 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
-    /// Pod mode end to end: a Pod behind the frontend readiness gate is published as held as
-    /// soon as its containers are ready, and its release changes the endpoint in place.
+    /// Pod mode in a process that discovers held Pods, end to end. The Pod is the only readiness
+    /// source. A Pod behind the frontend readiness gate is published as held once its containers
+    /// are ready, changes in place when it turns Ready and when it stops being Ready, and is
+    /// removed when it terminates.
     #[tokio::test]
-    async fn pod_mode_publishes_a_gated_pod_as_held_and_releases_it_in_place() {
-        use k8s_openapi::api::core::v1::ObjectReference;
-        use k8s_openapi::api::core::v1::{PodCondition, PodReadinessGate, PodSpec};
-        use k8s_openapi::api::discovery::v1::{Endpoint, EndpointConditions};
-
+    async fn pod_mode_reads_a_gated_pod_through_hold_release_and_removal() {
         let target = super::super::utils::KubeDiscoveryTarget::Pod(TEST_POD_NAME.to_string());
         let endpoint_with_hold = |held| {
             DiscoveryInstance::Endpoint(Instance {
@@ -856,36 +847,13 @@ mod tests {
         let cr =
             super::super::crd::build_cr(&target.cr_name(), TEST_POD_NAME, TEST_POD_UID, &metadata)
                 .unwrap();
-        let gated_pod = |conditions: &[&str]| Pod {
-            metadata: ObjectMeta {
-                name: Some(TEST_POD_NAME.to_string()),
-                uid: Some(TEST_POD_UID.to_string()),
-                ..Default::default()
-            },
-            spec: Some(PodSpec {
-                readiness_gates: Some(vec![PodReadinessGate {
-                    condition_type: super::super::utils::FRONTEND_ADMITTED_GATE.to_string(),
-                }]),
-                ..Default::default()
-            }),
-            status: Some(PodStatus {
-                conditions: Some(
-                    conditions
-                        .iter()
-                        .map(|condition| PodCondition {
-                            type_: condition.to_string(),
-                            status: "True".to_string(),
-                            ..Default::default()
-                        })
-                        .collect(),
-                ),
-                ..Default::default()
-            }),
-        };
+        let pod_policy = policy(KubeDiscoveryMode::Pod, true);
 
-        let (slices, mut slice_writer) = reflector::store::<EndpointSlice>();
-        let (gated_pods, mut pod_writer) = reflector::store();
-        pod_writer.apply_watcher_event(&watcher::Event::Apply(gated_pod(&["ContainersReady"])));
+        let (pods, mut pod_writer) = reflector::store();
+        pod_writer.apply_watcher_event(&watcher::Event::Apply(worker_pod(
+            true,
+            &["ContainersReady"],
+        )));
         let (cr_reader, mut cr_writer) = reflector::store();
         cr_writer.apply_watcher_event(&watcher::Event::Apply(cr));
         let (readiness_tx, readiness_rx) = mpsc::channel(SOURCE_CHANNEL_CAPACITY);
@@ -904,9 +872,9 @@ mod tests {
             let cancel_token = cancel_token.clone();
             async move {
                 event_loop(
-                    DiscoverySource::EndpointSlice {
-                        slices,
-                        gated_pods: Some(gated_pods),
+                    DiscoverySource::Pod {
+                        pods,
+                        policy: pod_policy,
                     },
                     cr_reader,
                     readiness_rx,
@@ -925,31 +893,32 @@ mod tests {
                 .flat_map(|metadata| metadata.get_all_endpoints())
                 .collect::<Vec<_>>()
         };
+        // Each step below reads the daemon's next event, so an event the step does not expect,
+        // such as a removal where the endpoint should change in place, fails the step after it.
+        let mut apply = async |pod: Pod| {
+            pod_writer.apply_watcher_event(&watcher::Event::Apply(pod.clone()));
+            let event = pod_event(watcher::Event::Apply(pod), pod_policy).unwrap();
+            readiness_tx.send(event).await.unwrap();
+        };
 
-        // Ready waits for the worker metadata and the EndpointSlices, not for the Pods: a
-        // held Pod takes no automatic request, so its list must never delay discovery.
         cr_tx.send(CrEvent::Rebuild).await.unwrap();
-        readiness_tx
-            .send(ReadinessEvent::Rebuild(ReadinessKind::EndpointSlices))
-            .await
-            .unwrap();
+        readiness_tx.send(ReadinessEvent::Rebuild).await.unwrap();
         tokio::time::timeout(
             Duration::from_secs(1),
             state_rx.wait_for(|state| *state == DaemonState::Ready),
         )
         .await
-        .expect("the EndpointSlice and metadata lists must make the daemon ready")
+        .expect("the Pod and metadata lists must make the daemon ready")
         .unwrap();
 
         // The Pod is not Ready, and it is discovered: held endpoint, model card.
-        let mut discovered = vec![events.recv().await.unwrap(), events.recv().await.unwrap()];
+        let mut discovered = vec![next_event(&mut events).await, next_event(&mut events).await];
         discovered.sort_by_key(|event| {
             matches!(
                 event,
                 DiscoveryEvent::Added(DiscoveryInstance::Model { .. })
             )
         });
-        assert_eq!(listed_endpoints().await, vec![endpoint_with_hold(true)]);
         assert_eq!(
             discovered,
             vec![
@@ -957,129 +926,156 @@ mod tests {
                 DiscoveryEvent::Added(model_card),
             ]
         );
+        assert_eq!(listed_endpoints().await, vec![endpoint_with_hold(true)]);
 
-        // The Pod turns Ready. The endpoint is updated in place and nothing is removed.
-        let ready_pod = gated_pod(&["ContainersReady", "Ready"]);
-        pod_writer.apply_watcher_event(&watcher::Event::Apply(ready_pod.clone()));
-        let (object_key, entries) = gated_pod_update(&ready_pod).unwrap();
-        readiness_tx
-            .send(ReadinessEvent::Apply {
-                object_key,
-                entries,
-            })
-            .await
-            .unwrap();
+        // The Pod turns Ready: the endpoint is released in place.
+        apply(worker_pod(true, &["ContainersReady", "Ready"])).await;
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), events.recv())
-                .await
-                .expect("the release was not published")
-                .unwrap(),
+            next_event(&mut events).await,
             DiscoveryEvent::Added(endpoint_with_hold(false))
         );
         assert_eq!(listed_endpoints().await, vec![endpoint_with_hold(false)]);
 
-        // The EndpointSlice catching up, a Pod relist, and the Pod report going away all
-        // change nothing.
-        let slice = EndpointSlice {
-            metadata: ObjectMeta {
-                name: Some("workers".to_string()),
-                ..Default::default()
-            },
-            address_type: "IPv4".to_string(),
-            endpoints: vec![Endpoint {
-                conditions: Some(EndpointConditions {
-                    ready: Some(true),
-                    ..Default::default()
-                }),
-                target_ref: Some(ObjectReference {
-                    name: Some(TEST_POD_NAME.to_string()),
-                    uid: Some(TEST_POD_UID.to_string()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }],
-            ports: None,
-        };
-        slice_writer.apply_watcher_event(&watcher::Event::Apply(slice.clone()));
-        let (object_key, entries) = endpoint_slice_update(&slice).unwrap();
-        readiness_tx
-            .send(ReadinessEvent::Apply {
-                object_key,
-                entries,
-            })
-            .await
-            .unwrap();
-        readiness_tx
-            .send(ReadinessEvent::Rebuild(ReadinessKind::Pods))
-            .await
-            .unwrap();
-        pod_writer.apply_watcher_event(&watcher::Event::Delete(ready_pod));
-        readiness_tx
-            .send(ReadinessEvent::Delete {
-                object_key: ReadinessKind::Pods.object_key(TEST_POD_NAME),
-            })
-            .await
-            .unwrap();
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
+        // The Pod stops being Ready while its containers stay ready: held again, in place.
+        apply(worker_pod(true, &["ContainersReady"])).await;
+        assert_eq!(
+            next_event(&mut events).await,
+            DiscoveryEvent::Added(endpoint_with_hold(true))
+        );
+        assert_eq!(listed_endpoints().await, vec![endpoint_with_hold(true)]);
+
+        // The Pod terminates: the endpoint and the model card are removed.
+        let mut terminating = worker_pod(true, &["ContainersReady", "Ready"]);
+        terminating.metadata.deletion_timestamp = Some(Time(Default::default()));
+        apply(terminating).await;
+        for _ in 0..2 {
+            assert!(matches!(
+                next_event(&mut events).await,
+                DiscoveryEvent::Removed(_)
+            ));
         }
-        assert!(events.try_recv().is_err());
-        assert_eq!(listed_endpoints().await, vec![endpoint_with_hold(false)]);
+        assert!(listed_endpoints().await.is_empty());
 
         cancel_token.cancel();
         task.await.unwrap().unwrap();
     }
 
-    /// Container mode without held-Pod discovery: a ready container of a Pod that waits on
-    /// the frontend readiness gate stays unknown. It used to be routable, which let traffic
-    /// reach a Pod the gate was holding back.
+    /// Read from the Pod, pod mode gives a Pod without the frontend gate the entry its
+    /// EndpointSlice gives it: the same one when the Pod is Ready, none otherwise. The hold
+    /// setting makes no difference to such a Pod.
     #[test]
-    fn container_mode_hides_a_gated_pod_from_a_process_that_does_not_discover_held_pods() {
-        use k8s_openapi::api::core::v1::{PodCondition, PodReadinessGate, PodSpec};
+    fn pod_mode_reads_a_pod_without_the_gate_as_its_endpoint_slice_does() {
+        use k8s_openapi::api::core::v1::ObjectReference;
+        use k8s_openapi::api::discovery::v1::{Endpoint, EndpointConditions};
 
-        let pod = |admitted: bool| Pod {
-            metadata: ObjectMeta {
-                name: Some(TEST_POD_NAME.to_string()),
-                uid: Some(TEST_POD_UID.to_string()),
-                ..Default::default()
-            },
-            spec: Some(PodSpec {
-                readiness_gates: Some(vec![PodReadinessGate {
-                    condition_type: super::super::utils::FRONTEND_ADMITTED_GATE.to_string(),
-                }]),
-                ..Default::default()
-            }),
-            status: Some(PodStatus {
-                conditions: admitted.then(|| {
-                    [super::super::utils::FRONTEND_ADMITTED_GATE, "Ready"]
-                        .map(|condition| PodCondition {
-                            type_: condition.to_string(),
-                            status: "True".to_string(),
-                            ..Default::default()
-                        })
-                        .to_vec()
-                }),
-                container_statuses: Some(vec![ContainerStatus {
-                    name: "main".to_string(),
-                    ready: true,
+        // The EndpointSlice of the Pod, as the EndpointSlice controller writes it: an endpoint
+        // is ready when its Pod is Ready and not terminating.
+        let slice_entries = |ready: bool| {
+            let slice = EndpointSlice {
+                metadata: ObjectMeta {
+                    name: Some("workers".to_string()),
                     ..Default::default()
-                }]),
-                ..Default::default()
-            }),
+                },
+                address_type: "IPv4".to_string(),
+                endpoints: vec![Endpoint {
+                    conditions: Some(EndpointConditions {
+                        ready: Some(ready),
+                        ..Default::default()
+                    }),
+                    target_ref: Some(ObjectReference {
+                        name: Some(TEST_POD_NAME.to_string()),
+                        uid: Some(TEST_POD_UID.to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ports: None,
+            };
+            endpoint_slice_update(&slice).unwrap().1
         };
-        let held = |update: PodUpdate, pod: &Pod| {
-            let (_, entries) = update(pod).unwrap();
+        let mut terminating = worker_pod(false, &["ContainersReady", "Ready"]);
+        terminating.metadata.deletion_timestamp = Some(Time(Default::default()));
+
+        for (pod, slice_ready) in [
+            (worker_pod(false, &["ContainersReady", "Ready"]), true),
+            // Something other than the frontend gate keeps the Pod from being Ready.
+            (worker_pod(false, &["ContainersReady"]), false),
+            (worker_pod(false, &[]), false),
+            (terminating, false),
+        ] {
+            for discover_held in [false, true] {
+                let (_, entries) = policy(KubeDiscoveryMode::Pod, discover_held)
+                    .update(&pod)
+                    .unwrap();
+                assert_eq!(entries, slice_entries(slice_ready), "{pod:?}");
+            }
+        }
+        assert_eq!(slice_entries(true).len(), 1);
+    }
+
+    /// A worker that waits on the frontend readiness gate is held for a process that discovers
+    /// held Pods and unknown to one that does not, in both modes. In container mode such a
+    /// worker used to be routable, which let traffic reach a Pod the gate was holding back.
+    #[test]
+    fn a_gated_worker_is_held_or_unknown_by_the_hold_setting_in_both_modes() {
+        let held = |policy: PodPolicy, pod: &Pod| {
+            let (_, entries) = policy.update(pod).unwrap();
             entries
                 .into_iter()
                 .map(|(_, entry)| entry.held)
                 .collect::<Vec<_>>()
         };
+        let waiting = worker_pod(true, &["ContainersReady"]);
+        let released = worker_pod(
+            true,
+            &[
+                "ContainersReady",
+                super::super::utils::FRONTEND_ADMITTED_GATE,
+                "Ready",
+            ],
+        );
 
-        assert_eq!(held(pod_update, &pod(false)), vec![true]);
-        assert!(held(unheld_pod_update, &pod(false)).is_empty());
-        // Once the gate has passed both readers agree.
-        assert_eq!(held(pod_update, &pod(true)), vec![false]);
-        assert_eq!(held(unheld_pod_update, &pod(true)), vec![false]);
+        for mode in [KubeDiscoveryMode::Pod, KubeDiscoveryMode::Container] {
+            assert_eq!(held(policy(mode, true), &waiting), vec![true], "{mode:?}");
+            assert!(held(policy(mode, false), &waiting).is_empty(), "{mode:?}");
+            // Once the Pod is released both kinds of process agree.
+            assert_eq!(held(policy(mode, true), &released), vec![false], "{mode:?}");
+            assert_eq!(
+                held(policy(mode, false), &released),
+                vec![false],
+                "{mode:?}"
+            );
+        }
+    }
+
+    /// Only pod mode without held-Pod discovery reads EndpointSlices, as it always has. Every
+    /// other process reads Pods, with the policy of its mode and hold setting.
+    #[test]
+    fn only_pod_mode_without_held_pods_reads_endpoint_slices() {
+        let pod_info = |mode, discover_held_pods| PodInfo {
+            pod_name: TEST_POD_NAME.to_string(),
+            pod_namespace: "ns".to_string(),
+            pod_uid: TEST_POD_UID.to_string(),
+            system_port: 0,
+            mode,
+            target: super::super::utils::KubeDiscoveryTarget::Pod(TEST_POD_NAME.to_string()),
+            discover_held_pods,
+        };
+
+        assert_eq!(
+            PodPolicy::for_process(&pod_info(KubeDiscoveryMode::Pod, false)),
+            None
+        );
+        for (mode, discover_held) in [
+            (KubeDiscoveryMode::Pod, true),
+            (KubeDiscoveryMode::Container, false),
+            (KubeDiscoveryMode::Container, true),
+        ] {
+            assert_eq!(
+                PodPolicy::for_process(&pod_info(mode, discover_held)),
+                Some(policy(mode, discover_held))
+            );
+        }
     }
 
     fn make_cached(uid: &str) -> CachedCrMetadata {
@@ -1272,7 +1268,13 @@ mod tests {
     #[test]
     fn relist_events_only_wake_on_init_done() {
         assert!(endpoint_slice_event(watcher::Event::Init).is_none());
-        assert!(pod_event(watcher::Event::Init, pod_update).is_none());
+        assert!(
+            pod_event(
+                watcher::Event::Init,
+                policy(KubeDiscoveryMode::Container, false)
+            )
+            .is_none()
+        );
 
         let slice = EndpointSlice {
             metadata: Default::default(),
@@ -1283,7 +1285,7 @@ mod tests {
         assert!(endpoint_slice_event(watcher::Event::InitApply(slice)).is_none());
         assert_eq!(
             endpoint_slice_event(watcher::Event::InitDone),
-            Some(ReadinessEvent::Rebuild(ReadinessKind::EndpointSlices))
+            Some(ReadinessEvent::Rebuild)
         );
         assert!(matches!(
             cr_event(watcher::Event::InitDone),
