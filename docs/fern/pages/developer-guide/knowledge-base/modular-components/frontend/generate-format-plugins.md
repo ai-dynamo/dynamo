@@ -32,7 +32,7 @@ Each worker advertises a capability in its runtime data. The frontend sends a re
 | `lib/llm/src/generate_format/error.rs` | The error types that map worker errors to HTTP status and request metrics | Frontend |
 | `lib/llm/src/http/service/format_generate.rs` | The shared HTTP handler for all formats | Frontend |
 | `lib/generate-format-catalog` | The default catalog, which registers the built-in formats | Frontend |
-| `lib/generate-formats/sglang` | The SGLang format | SGLang backend |
+| `lib/backends/sglang` (`generate_format`) | The SGLang format, in the crate that also holds the SGLang engine | SGLang backend |
 | `lib/generate-formats/vllm` | The vLLM format | vLLM backend |
 
 The backend teams own their format crates. A change to SGLang or vLLM request rules stays in the crate of that backend.

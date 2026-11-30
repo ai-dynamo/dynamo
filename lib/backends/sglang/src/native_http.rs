@@ -5,12 +5,12 @@
 
 use std::{io, time::Duration};
 
+use crate::generate_format::{Inspected, PAYLOAD_KEY, inspect};
 use dynamo_backend_common::{
     DisaggregationMode, DynamoError, FirstTokenNotifier, GenerateContext, LLMEngineOutput,
     PreprocessedRequest,
 };
 use dynamo_llm::protocols::response_merge::PREFILL_OUTPUT_ANNOTATION;
-use dynamo_sglang_generate::{Inspected, PAYLOAD_KEY, inspect};
 use dynamo_sidecar_common::{GrpcEndpoint, HttpEndpoint};
 use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream::BoxStream};
 use reqwest::{Response, StatusCode, header};
@@ -612,7 +612,7 @@ mod tests {
     use crate::proto as pb;
     use crate::protocol::Target;
 
-    const MAX_EVENT_BYTES: usize = crate::args::DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES.get();
+    const MAX_EVENT_BYTES: usize = crate::engine::DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES.get();
 
     fn canonical_request() -> PreprocessedRequest {
         PreprocessedRequest::builder()

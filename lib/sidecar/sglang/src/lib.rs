@@ -3,44 +3,21 @@
 
 //! Dynamo SGLang sidecar.
 //!
-//! A [`SglangSidecarEngine`] implements [`dynamo_backend_common::LLMEngine`] by
-//! proxying inference to an out-of-process SGLang engine over
-//! `sglang.api.v1.SglangService`, the native gRPC contract of SGLang's Rust
-//! server (`SGLANG_RUST_SERVER=1`). Model identity, disaggregation role,
-//! parallelism, KV block sizing, and context length are discovered from the
-//! engine's gRPC metadata RPCs.
-//!
-//! SGLang's Rust server runs one listener per data-parallel group leader. One
-//! sidecar serves every listener of its node as one worker that owns their DP
-//! ranks. A request runs on the listener of the rank it names, and requests
-//! that name none take the node's listeners in turn.
-//!
-//! The crate never depends on the SGLang engine. It uses `sglang-api-types`,
-//! `dynamo-backend-common`, `dynamo-llm`, `dynamo-runtime`, `tonic`, `clap`,
-//! and tokio.
+//! Hosts [`dynamo_sglang::SglangEngine`] in a Dynamo worker beside an
+//! out-of-process SGLang engine: it parses the sidecar's command line into
+//! [`dynamo_sglang::SglangEngineOptions`], connects the engine, and serves it
+//! on Dynamo's request, discovery and event planes.
 
 use std::sync::Arc;
 
 use clap::{CommandFactory, FromArgMatches};
+use dynamo_backend_common::{DynamoError, WorkerConfig};
+use dynamo_sglang::SglangEngine;
 use dynamo_sidecar_common::SidecarStartupError;
 
 use args::Args;
 
 pub mod args;
-pub mod client;
-mod discovery;
-pub mod engine;
-mod listeners;
-mod native_http;
-mod node;
-
-/// SGLang's `sglang.api.v1` types from the `sglang-api-types` crate, re-exported
-/// for the Mocker server.
-#[doc(hidden)]
-pub mod proto;
-mod protocol;
-
-pub use engine::SglangSidecarEngine;
 
 /// Endpoint that SGLang's `--sidecar` launcher injects into the sidecar process.
 const SGLANG_GRPC_ENDPOINT_ENV: &str = "SGLANG_GRPC_ENDPOINT";
@@ -65,26 +42,24 @@ fn parse_args(argv: Vec<String>, injected_endpoint: Option<String>) -> clap::err
 pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
     let args = parse_args(argv, std::env::var(SGLANG_GRPC_ENDPOINT_ENV).ok())
         .map_err(SidecarStartupError::from)?;
-    SglangSidecarEngine::validate_args(&args).map_err(SidecarStartupError::from)?;
+    let options = args.engine_options();
+    options.validate().map_err(SidecarStartupError::from)?;
+    let distributed_config = options.worker.runtime.to_distributed_config()?;
     dynamo_sidecar_common::run_task(|runtime, shutdown| async move {
         use dynamo_runtime::DistributedRuntime;
         use dynamo_runtime::system_status_server::SystemProbePolicy;
         let startup = async {
             let drt = DistributedRuntime::new_with_probe_policy(
                 runtime.clone(),
-                args.sidecar.common.runtime.to_distributed_config()?,
+                distributed_config,
                 SystemProbePolicy::RuntimeOnly,
             )
             .await?;
             tracing::info!("Sidecar runtime connected; discovering engine metadata");
-            let discovery = client::bootstrap_discover(
-                &args.sidecar.grpc_endpoint,
-                &args.sidecar.grpc.config(),
-                false,
-            )
-            .await
-            .map_err(SidecarStartupError::from)?;
-            Ok::<_, anyhow::Error>((drt, discovery))
+            let engine = SglangEngine::connect(options)
+                .await
+                .map_err(SidecarStartupError::from)?;
+            Ok::<_, anyhow::Error>((drt, engine))
         };
         let runtime_shutdown = runtime.shutdown_started_token();
         let result = tokio::select! {
@@ -99,14 +74,32 @@ pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
             }
             anyhow::bail!("runtime shut down during sidecar initialization");
         }
-        let (drt, discovery) = result?;
-        let (engine, config) = SglangSidecarEngine::from_discovered(args, discovery)
-            .map_err(SidecarStartupError::from)?;
+        let (drt, (engine, config)) = result?;
         dynamo_backend_common::Worker::new(Arc::new(engine), config)
             .run_with_drt(drt, shutdown)
             .await
             .map_err(Into::into)
     })
+}
+
+/// Build the engine the sidecar would serve for `argv`, blocking until SGLang
+/// answers. For tests that drive the sidecar's command line.
+pub fn engine_from_args(argv: Vec<String>) -> Result<(SglangEngine, WorkerConfig), DynamoError> {
+    let options = <Args as clap::Parser>::try_parse_from(argv)
+        .map_err(|error| SidecarStartupError::from(error).into_dynamo())?
+        .engine_options();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            DynamoError::builder()
+                .error_type(dynamo_backend_common::ErrorType::Backend(
+                    dynamo_backend_common::BackendError::EngineShutdown,
+                ))
+                .message(format!("bootstrap runtime: {error}"))
+                .build()
+        })?
+        .block_on(SglangEngine::connect(options))
 }
 
 #[cfg(test)]

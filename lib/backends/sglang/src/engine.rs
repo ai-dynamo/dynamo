@@ -5,27 +5,25 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use dynamo_backend_common::{
     AsyncEngineContext, DisaggregationMode, DynamoError, EngineConfig, GenerateContext,
     KvEventSource, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, ModelInput,
-    PreprocessedRequest, RuntimeConfig, WorkerConfig, usage,
+    PreprocessedRequest, WorkerConfig, usage,
 };
 use dynamo_llm::local_model::runtime_config::{
     TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
 };
-use dynamo_sidecar_common::{
-    EngineBootstrapResult, GrpcEndpoint, GrpcTransportConfig, SidecarStartupError,
-};
+use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
 use futures::stream::BoxStream;
 use serde_json::Value;
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::args::Args;
 use crate::client::{self, AbortRpc, Client, GRPC_SERVICE, Pool, Retry, WORKER_GROUP_KEY};
 use crate::discovery::{self, EngineInfo, sglang_eagle_enabled};
 use crate::listeners::{Listener, NodeListeners};
@@ -34,7 +32,7 @@ use crate::node::{self, NodeInfo, NodeTable};
 use crate::proto as pb;
 use crate::protocol::{FrameOutput, ResponseConverter, Target, build_generate_request};
 
-pub struct SglangSidecarEngine {
+pub struct SglangEngine {
     endpoint: GrpcEndpoint,
     transport: GrpcTransportConfig,
     disaggregation_mode: DisaggregationMode,
@@ -63,103 +61,82 @@ struct DiscoveredKvEventSource {
     dp_rank: u32,
 }
 
-impl SglangSidecarEngine {
-    pub fn from_args(argv: Option<Vec<String>>) -> Result<(Self, WorkerConfig), DynamoError> {
-        match argv {
-            Some(argv) => Self::try_from_args(argv).map_err(SidecarStartupError::into_dynamo),
-            None => Self::from_parsed(<Args as clap::Parser>::parse()),
+/// Default for [`SglangEngineOptions::native_http_max_event_bytes`].
+pub const DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES: NonZeroUsize =
+    NonZeroUsize::new(512 * 1024 * 1024).unwrap();
+
+/// What [`SglangEngine::connect`] needs beyond what SGLang reports about itself.
+#[derive(Clone, Debug)]
+pub struct SglangEngineOptions {
+    /// A listener of the SGLang node this engine serves.
+    pub endpoint: GrpcEndpoint,
+    pub transport: GrpcTransportConfig,
+    /// Reachable host that decode engines use to connect to a prefill engine's
+    /// disaggregation bootstrap port. By default it is derived from SGLang's
+    /// concrete `host`, then `dist_init_addr`, then a routable local address.
+    /// Required when SGLang reports only loopback or wildcard addresses.
+    pub bootstrap_host: Option<String>,
+    /// Maximum size, in bytes, of one event line in SGLang's native
+    /// `/generate` stream. Each in-flight request may buffer up to this much.
+    pub native_http_max_event_bytes: NonZeroUsize,
+    /// The caller's worker settings. [`SglangEngine::connect`] fills in what
+    /// SGLang reports: its role, model, served name, and the parsers the caller
+    /// left unset.
+    pub worker: WorkerConfig,
+}
+
+impl SglangEngineOptions {
+    /// Options for the SGLang listener at `endpoint`, with default transport
+    /// and worker settings.
+    pub fn new(endpoint: GrpcEndpoint) -> Self {
+        Self {
+            endpoint,
+            transport: GrpcTransportConfig::default(),
+            bootstrap_host: None,
+            native_http_max_event_bytes: DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES,
+            worker: WorkerConfig::default(),
         }
     }
 
-    /// Parse injected arguments while retaining Clap's structured exit error.
-    ///
-    /// Embedded callers use this to distinguish help and version output from
-    /// Dynamo startup failures without changing `from_args`'s error contract.
-    pub fn try_from_args(argv: Vec<String>) -> Result<(Self, WorkerConfig), SidecarStartupError> {
-        let args = <Args as clap::Parser>::try_parse_from(argv)?;
-        Self::from_parsed(args).map_err(Into::into)
-    }
-
-    /// Parse CLI arguments without connecting; discovery runs after probe startup.
-    pub fn from_cli() -> Result<
-        (
-            RuntimeConfig,
-            impl std::future::Future<Output = EngineBootstrapResult<Self>>,
-        ),
-        DynamoError,
-    > {
-        let args = <Args as clap::Parser>::parse();
-        Self::validate_args(&args)?;
-        Ok((
-            args.sidecar.common.runtime.clone(),
-            Self::from_parsed_async(args, false),
-        ))
-    }
-
-    /// Parse embedded launcher arguments now, then discover metadata after the
-    /// shared sidecar runner has started probes and connected the runtime.
-    pub fn try_from_args_async(
-        argv: Vec<String>,
-    ) -> Result<
-        (
-            RuntimeConfig,
-            impl std::future::Future<Output = EngineBootstrapResult<Self>>,
-        ),
-        SidecarStartupError,
-    > {
-        let args = <Args as clap::Parser>::try_parse_from(argv)?;
-        Self::validate_args(&args)?;
-        Ok((
-            args.sidecar.common.runtime.clone(),
-            Self::from_parsed_async(args, false),
-        ))
-    }
-
-    fn from_parsed(args: Args) -> Result<(Self, WorkerConfig), DynamoError> {
-        Self::validate_args(&args)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| client::engine_shutdown(format!("bootstrap runtime: {error}")))?;
-        runtime.block_on(Self::from_parsed_async(args, true))
-    }
-
-    pub(crate) fn validate_args(args: &Args) -> Result<(), DynamoError> {
-        if args.sidecar.common.route_to_encoder {
+    /// Reject settings this engine cannot serve, before contacting SGLang.
+    pub fn validate(&self) -> Result<(), DynamoError> {
+        if self.worker.route_to_encoder {
             return Err(client::invalid_arg(
-                "route-to-encoder is not supported by the SGLang sidecar",
+                "route-to-encoder is not supported by the SGLang engine",
             ));
         }
         Ok(())
     }
+}
 
-    async fn from_parsed_async(
-        args: Args,
-        bootstrap: bool,
+impl SglangEngine {
+    /// Ask SGLang what it serves, then build the engine and the worker
+    /// configuration that serves it. Waits for SGLang to answer, up to
+    /// `transport.startup_deadline`.
+    pub async fn connect(
+        options: SglangEngineOptions,
     ) -> Result<(Self, WorkerConfig), DynamoError> {
-        let discovery = client::bootstrap_discover(
-            &args.sidecar.grpc_endpoint,
-            &args.sidecar.grpc.config(),
-            bootstrap,
-        )
-        .await?;
-        Self::from_discovered(args, discovery)
+        options.validate()?;
+        let discovery =
+            client::bootstrap_discover(&options.endpoint, &options.transport, false).await?;
+        Self::from_discovered(options, discovery)
     }
 
-    pub(crate) fn from_discovered(
-        args: Args,
+    fn from_discovered(
+        options: SglangEngineOptions,
         discovery: EngineInfo,
     ) -> Result<(Self, WorkerConfig), DynamoError> {
-        Self::validate_args(&args)?;
-        let endpoint = args.sidecar.grpc_endpoint;
-        let transport = args.sidecar.grpc.config();
+        options.validate()?;
+        let SglangEngineOptions {
+            endpoint,
+            transport,
+            bootstrap_host,
+            native_http_max_event_bytes,
+            worker,
+        } = options;
         let disaggregation_mode = discovery.disaggregation_mode;
         let bootstrap_host = if disaggregation_mode.is_prefill() {
-            resolve_bootstrap_host(
-                args.bootstrap_host.as_deref(),
-                endpoint.as_str(),
-                &discovery,
-            )?
+            resolve_bootstrap_host(bootstrap_host.as_deref(), endpoint.as_str(), &discovery)?
         } else {
             None
         };
@@ -171,38 +148,27 @@ impl SglangSidecarEngine {
             mode = ?disaggregation_mode,
             model = %discovery.model_path,
             listeners = discovery.table.len(),
-            "sglang sidecar bootstrapped native gRPC discovery"
+            "sglang engine bootstrapped native gRPC discovery"
         );
 
-        let native_http_max_event_bytes = args.native_http_max_event_bytes.get();
-        let common = args.sidecar.common;
-        let structural_tag = common.structural_tag(true);
         let config = WorkerConfig {
-            runtime: common.runtime,
-            namespace: common.namespace,
             component: if disaggregation_mode == DisaggregationMode::Aggregated {
-                common.component
+                worker.component
             } else {
                 disaggregation_mode.discovery_component().to_string()
             },
-            endpoint: common.endpoint,
-            endpoint_types: common.endpoint_types,
-            custom_jinja_template: common.custom_jinja_template,
             disaggregation_mode,
             model_name: discovery.tokenizer_path.clone(),
             served_model_name: discovery.served_model_name.clone(),
             model_input: ModelInput::Tokens,
-            reasoning_parser: common
-                .dyn_reasoning_parser
+            reasoning_parser: worker
+                .reasoning_parser
                 .or_else(|| discovery.reasoning_parser.clone()),
-            tool_call_parser: common
-                .dyn_tool_call_parser
+            tool_call_parser: worker
+                .tool_call_parser
                 .or_else(|| discovery.tool_call_parser.clone()),
-            structural_tag,
-            exclude_tools_when_tool_choice_none: common.exclude_tools_when_tool_choice_none,
             route_to_encoder: false,
-            enable_rl: common.enable_rl,
-            ..Default::default()
+            ..worker
         };
 
         Ok((
@@ -212,7 +178,7 @@ impl SglangSidecarEngine {
                 disaggregation_mode,
                 bootstrap_host,
                 table: discovery.table,
-                native_http_max_event_bytes,
+                native_http_max_event_bytes: native_http_max_event_bytes.get(),
                 state: OnceCell::new(),
                 cancel: CancellationToken::new(),
                 lost: CancellationToken::new(),
@@ -330,7 +296,7 @@ impl SglangSidecarEngine {
 }
 
 #[async_trait]
-impl LLMEngine for SglangSidecarEngine {
+impl LLMEngine for SglangEngine {
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
         if self.state.initialized() {
             return Err(client::engine_shutdown("sglang sidecar already started"));
@@ -908,13 +874,15 @@ mod tests {
     use std::time::Duration;
     use tokio::time::Instant;
 
-    use clap::Parser;
-    use dynamo_backend_common::{BackendError, DynamoError, ErrorType, ModelInput};
+    use std::num::NonZeroUsize;
+
+    use dynamo_backend_common::{BackendError, DynamoError, ErrorType, ModelInput, WorkerConfig};
+    use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
     use serde_json::json;
 
     use super::{
-        Args, DisaggregationMode, DiscoveredKvEventSource, EngineConfig, EngineInfo,
-        SglangSidecarEngine, WORKER_GROUP_KEY, combined_token_limit, discovery_bootstrap_port,
+        DisaggregationMode, DiscoveredKvEventSource, EngineConfig, EngineInfo, SglangEngine,
+        SglangEngineOptions, WORKER_GROUP_KEY, combined_token_limit, discovery_bootstrap_port,
         lacks_draft_reserve, omitted_max_tokens_default, resolve_bootstrap_host_with_local,
         sglang_eagle_enabled,
     };
@@ -990,46 +958,40 @@ mod tests {
         try_discovery(update).unwrap()
     }
 
-    fn args() -> Args {
-        Args::try_parse_from([
-            "sidecar",
-            "--grpc-endpoint",
-            "worker.example:30001",
-            "--namespace",
-            "test-namespace",
-            "--component",
-            "custom-component",
-            "--endpoint",
-            "tokens",
-            "--endpoint-types",
-            "completions",
-            "--custom-jinja-template",
-            "template.jinja",
-            "--exclude-tools-when-tool-choice-none",
-            "false",
-            "--enable-rl",
-            "--grpc-connections",
-            "3",
-            "--grpc-connect-attempt-timeout-secs",
-            "7",
-            "--grpc-retry-interval-secs",
-            "2",
-            "--grpc-startup-deadline-secs",
-            "11",
-        ])
-        .unwrap()
+    fn options() -> SglangEngineOptions {
+        let endpoint = GrpcEndpoint::parse("worker.example:30001", "--grpc-endpoint").unwrap();
+        SglangEngineOptions {
+            transport: GrpcTransportConfig {
+                connections: NonZeroUsize::new(3).unwrap(),
+                connect_attempt_timeout: Duration::from_secs(7),
+                retry_interval: Duration::from_secs(2),
+                startup_deadline: Duration::from_secs(11),
+            },
+            worker: WorkerConfig {
+                namespace: "test-namespace".into(),
+                component: "custom-component".into(),
+                endpoint: "tokens".into(),
+                endpoint_types: "completions".into(),
+                custom_jinja_template: Some("template.jinja".into()),
+                exclude_tools_when_tool_choice_none: false,
+                enable_rl: true,
+                ..WorkerConfig::default()
+            },
+            ..SglangEngineOptions::new(endpoint)
+        }
     }
 
     #[test]
     fn worker_preserves_options_and_uses_discovered_identity_and_role() {
         for (mode, component) in [("aggregated", "custom-component"), ("decode", "backend")] {
-            let mut args = args();
-            args.sidecar.common.disaggregation_mode = DisaggregationMode::Prefill;
+            let mut options = options();
+            // SGLang's reported role wins over the caller's.
+            options.worker.disaggregation_mode = DisaggregationMode::Prefill;
             let mut discovery = discovery(|reported| {
                 reported.server.disaggregation_mode = mode.into();
             });
             discovery.served_model_name = Some("public-model".into());
-            let (engine, config) = SglangSidecarEngine::from_discovered(args, discovery).unwrap();
+            let (engine, config) = SglangEngine::from_discovered(options, discovery).unwrap();
 
             assert_eq!(config.namespace, "test-namespace");
             assert_eq!(config.component, component);
@@ -1077,11 +1039,11 @@ mod tests {
             (Some("cli-reasoning"), None, "cli-reasoning", "native-tools"),
             (None, None, "native-reasoning", "native-tools"),
         ] {
-            let mut args = args();
-            args.sidecar.common.dyn_reasoning_parser = cli_reasoning.map(str::to_string);
-            args.sidecar.common.dyn_tool_call_parser = cli_tools.map(str::to_string);
-            let (_, config) = SglangSidecarEngine::from_discovered(
-                args,
+            let mut options = options();
+            options.worker.reasoning_parser = cli_reasoning.map(str::to_string);
+            options.worker.tool_call_parser = cli_tools.map(str::to_string);
+            let (_, config) = SglangEngine::from_discovered(
+                options,
                 discovery(|reported| {
                     reported.model.reasoning_parser = Some("native-reasoning".into());
                     reported.model.tool_call_parser = Some("native-tools".into());
@@ -1092,8 +1054,8 @@ mod tests {
             assert_eq!(config.tool_call_parser.as_deref(), Some(expected_tools));
         }
         for native in [Some(String::new()), None] {
-            let (_, config) = SglangSidecarEngine::from_discovered(
-                args(),
+            let (_, config) = SglangEngine::from_discovered(
+                options(),
                 discovery(|reported| {
                     reported.model.reasoning_parser = native.clone();
                     reported.model.tool_call_parser = native;
@@ -1107,11 +1069,11 @@ mod tests {
 
     #[test]
     fn encoder_routing_is_rejected_before_discovery() {
-        let mut args = args();
-        args.sidecar.common.route_to_encoder = true;
-        let error = SglangSidecarEngine::from_parsed(args)
-            .err()
-            .expect("unsupported encoder routing");
+        let mut options = options();
+        options.worker.route_to_encoder = true;
+        let Err(error) = options.validate() else {
+            panic!("unsupported encoder routing must be rejected");
+        };
         assert_eq!(
             error.error_type(),
             ErrorType::Backend(BackendError::InvalidArgument)
@@ -1131,7 +1093,7 @@ mod tests {
             reported.server.port = 65_536;
             reported.deployment.nnodes = 2;
         });
-        SglangSidecarEngine::from_discovered(args(), info.clone()).unwrap();
+        SglangEngine::from_discovered(options(), info.clone()).unwrap();
         let port_error = info.http_port.as_ref().unwrap().as_ref().unwrap_err();
         assert!(port_error.to_string().contains("GetServerInfo.port"));
         let kv_error = info.kv_events.as_ref().unwrap_err();

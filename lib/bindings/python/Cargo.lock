@@ -2217,7 +2217,7 @@ version = "1.8.0"
 dependencies = [
  "anyhow",
  "dynamo-llm",
- "dynamo-sglang-generate",
+ "dynamo-sglang",
  "dynamo-vllm-generate",
 ]
 
@@ -2965,37 +2965,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "dynamo-sglang-generate"
-version = "1.8.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "dynamo-error",
- "dynamo-llm",
- "dynamo-metrics",
- "dynamo-protocols 10.0.1",
- "dynamo-runtime",
- "serde",
- "serde_json",
- "tracing",
-]
-
-[[package]]
-name = "dynamo-sglang-sidecar"
+name = "dynamo-sglang"
 version = "1.8.0"
 dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
- "clap",
+ "axum",
+ "base64 0.22.1",
  "dynamo-backend-common",
+ "dynamo-error",
  "dynamo-llm",
+ "dynamo-metrics",
+ "dynamo-protocols 10.0.1",
  "dynamo-runtime",
- "dynamo-sglang-generate",
  "dynamo-sidecar-common",
  "futures",
  "rand 0.9.4",
  "reqwest 0.12.28",
+ "serde",
  "serde_json",
  "sglang-api-types",
  "tokio",
@@ -3003,6 +2991,20 @@ dependencies = [
  "tonic 0.14.6",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "dynamo-sglang-sidecar"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dynamo-backend-common",
+ "dynamo-runtime",
+ "dynamo-sglang",
+ "dynamo-sidecar-common",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

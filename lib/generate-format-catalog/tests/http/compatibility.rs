@@ -13,9 +13,12 @@ use axum::{
 // and serde-path drift that successful-request properties cannot detect.
 async fn legacy_rejection(request: Request<Body>, sglang: bool) -> Response {
     let error = if sglang {
-        Json::<dynamo_sglang_generate::generate::SglangGenerateRequest>::from_request(request, &())
-            .await
-            .unwrap_err()
+        Json::<dynamo_sglang::generate_format::generate::SglangGenerateRequest>::from_request(
+            request,
+            &(),
+        )
+        .await
+        .unwrap_err()
     } else {
         Json::<dynamo_vllm_generate::generate::GenerateRequest>::from_request(request, &())
             .await

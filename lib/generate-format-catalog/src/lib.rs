@@ -17,7 +17,9 @@ use std::sync::Arc;
 
 /// Register the built-in formats. Custom catalogs may extend this registry.
 pub fn register(registry: &mut Registry) -> anyhow::Result<()> {
-    registry.register(Arc::new(dynamo_sglang_generate::SglangFormat::native()))?;
+    registry.register(Arc::new(
+        dynamo_sglang::generate_format::SglangFormat::native(),
+    ))?;
     registry.register(Arc::new(dynamo_vllm_generate::VllmFormat))?;
     Ok(())
 }

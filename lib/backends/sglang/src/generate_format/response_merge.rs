@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 
 use dynamo_llm::protocols::response_merge::PrefillNeed;
 
-use crate::{ClientCodec, Native};
+use crate::generate_format::{ClientCodec, Native};
 
 /// How one response field joins chunks and prefill/decode output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,7 +393,11 @@ mod tests {
                     let mut response = json!({"meta_info": {
                         "completion_tokens": count, "finish_reason": {"type": finish}
                     }});
-                    crate::rules().join_prefill(&mut prefill, &mut response, &Native);
+                    crate::generate_format::rules().join_prefill(
+                        &mut prefill,
+                        &mut response,
+                        &Native,
+                    );
                     assert_eq!(
                         response.pointer("/meta_info/routed_experts"),
                         complete.then_some(&prefix),

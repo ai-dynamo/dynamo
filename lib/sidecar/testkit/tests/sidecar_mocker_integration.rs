@@ -491,9 +491,7 @@ async fn teardown_with_live_clients<F: WireFixture>() -> (Outputs, Vec<u32>) {
 
 #[tokio::test]
 async fn sglang_shutdown_releases_pending_health_check() {
-    use dynamo_sglang_sidecar::proto::{
-        HealthCheckRequest, sglang_service_client::SglangServiceClient,
-    };
+    use dynamo_sglang::proto::{HealthCheckRequest, sglang_service_client::SglangServiceClient};
 
     let mut fixture =
         support::sglang::Fixture::start(Controller::default(), FixtureConfig::default()).await;
@@ -796,11 +794,11 @@ async fn sglang_malformed_terminal_fails_then_recovers() {
         let ctx = mock_context();
         let handle = control.request(ctx.id(), RequestPlan::default());
         let mut terminal = token_frame(&[], None);
-        if let Some(dynamo_sglang_sidecar::proto::generate_stream_item::Item::Frame(frame)) =
+        if let Some(dynamo_sglang::proto::generate_stream_item::Item::Frame(frame)) =
             terminal.item.as_mut()
         {
             frame.meta_info.as_mut().unwrap().finish_reason =
-                Some(dynamo_sglang_sidecar::proto::FinishReason { kind: None });
+                Some(dynamo_sglang::proto::FinishReason { kind: None });
         }
         fixture.respond(ctx.id(), vec![token_frame(&[101], None), terminal]);
         let error = failure(
@@ -1189,7 +1187,7 @@ async fn sglang_native_http_unready_degrades_to_grpc() {
             "3".to_string(),
         ];
         let engine = tokio::task::spawn_blocking(move || {
-            dynamo_sglang_sidecar::SglangSidecarEngine::from_args(Some(argv))
+            dynamo_sglang_sidecar::engine_from_args(argv)
                 .unwrap()
                 .0
         })
@@ -1224,9 +1222,7 @@ async fn sglang_native_http_unready_degrades_to_grpc() {
     .await;
 }
 
-async fn start_http_engine(
-    fixture: &sglang_fixture::Fixture,
-) -> dynamo_sglang_sidecar::SglangSidecarEngine {
+async fn start_http_engine(fixture: &sglang_fixture::Fixture) -> dynamo_sglang::SglangEngine {
     let engine = fixture.engine().await;
     let config = engine.start(0).await.unwrap();
     assert_eq!(
@@ -1602,7 +1598,7 @@ async fn vllm_visible_stop_tokens_preserve_tool_delimiters() {
 #[tokio::test]
 async fn sglang_visible_stop_tokens_preserve_tool_delimiters() {
     bounded("visible tool delimiter", async {
-        use dynamo_sglang_sidecar::proto as pb;
+        use dynamo_sglang::proto as pb;
         use sglang_fixture::token_frame;
         let control = Controller::<sglang_fixture::Adapter>::default();
         let mut fixture =

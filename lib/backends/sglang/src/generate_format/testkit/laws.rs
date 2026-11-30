@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use crate::response_merge::{Assembler, RuleSet};
+use crate::generate_format::response_merge::{Assembler, RuleSet};
 use dynamo_llm::generate_format::{ClientRequest, Opened, SharedFormat};
 use dynamo_llm::protocols::common::llm_backend::LLMEngineOutput;
 use proptest::collection::vec;
@@ -263,7 +263,7 @@ impl Harness {
             |(scenario, values, prefill)| {
                 for is_prefill in [false, true] {
                     for value in &values {
-                        let _ = crate::inspect(value.clone(), is_prefill);
+                        let _ = crate::generate_format::inspect(value.clone(), is_prefill);
                     }
                 }
                 let Some(body) = self.shape.body(&scenario.request) else {
@@ -291,7 +291,9 @@ impl Harness {
                 let mut exchange = bound.exchange;
                 for value in values {
                     let output = LLMEngineOutput {
-                        engine_data: Some(Box::new(json!({ crate::RESPONSE_KEY: value }))),
+                        engine_data: Some(Box::new(
+                            json!({ crate::generate_format::RESPONSE_KEY: value }),
+                        )),
                         ..Default::default()
                     };
                     let _ = exchange.chunk(output, prefill, &mut |_| {});

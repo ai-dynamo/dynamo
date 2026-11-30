@@ -5,10 +5,9 @@
 
 use std::num::NonZeroUsize;
 
+use dynamo_backend_common::WorkerConfig;
+use dynamo_sglang::{DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES, SglangEngineOptions};
 use dynamo_sidecar_common::SidecarArgs;
-
-pub(crate) const DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES: NonZeroUsize =
-    NonZeroUsize::new(512 * 1024 * 1024).unwrap();
 
 /// Parsed sidecar arguments.
 #[derive(clap::Parser, Debug, Clone)]
@@ -36,4 +35,33 @@ pub struct Args {
         default_value_t = DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES
     )]
     pub native_http_max_event_bytes: NonZeroUsize,
+}
+
+impl Args {
+    /// The engine options these arguments describe.
+    pub fn engine_options(self) -> SglangEngineOptions {
+        let common = self.sidecar.common;
+        let structural_tag = common.structural_tag(true);
+        SglangEngineOptions {
+            endpoint: self.sidecar.grpc_endpoint,
+            transport: self.sidecar.grpc.config(),
+            bootstrap_host: self.bootstrap_host,
+            native_http_max_event_bytes: self.native_http_max_event_bytes,
+            worker: WorkerConfig {
+                runtime: common.runtime,
+                namespace: common.namespace,
+                component: common.component,
+                endpoint: common.endpoint,
+                endpoint_types: common.endpoint_types,
+                custom_jinja_template: common.custom_jinja_template,
+                reasoning_parser: common.dyn_reasoning_parser,
+                tool_call_parser: common.dyn_tool_call_parser,
+                structural_tag,
+                exclude_tools_when_tool_choice_none: common.exclude_tools_when_tool_choice_none,
+                route_to_encoder: common.route_to_encoder,
+                enable_rl: common.enable_rl,
+                ..WorkerConfig::default()
+            },
+        }
+    }
 }

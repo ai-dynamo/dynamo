@@ -47,7 +47,7 @@ use dynamo_metrics::request::{Endpoint, ErrorType, RequestType, Status};
 use dynamo_runtime::protocols::maybe_error::MaybeError;
 
 fn sglang() -> SharedFormat {
-    Arc::new(dynamo_sglang_generate::SglangFormat::native())
+    Arc::new(dynamo_sglang::generate_format::SglangFormat::native())
 }
 
 async fn respond(
@@ -132,7 +132,7 @@ async fn native_responses_record_cached_token_metrics() {
         let state = state();
         let registry = Arc::new(prometheus::Registry::new());
         state.metrics_clone().register(&registry).unwrap();
-        let output = dynamo_sglang_generate::inspect(
+        let output = dynamo_sglang::generate_format::inspect(
             serde_json::json!({"output_ids": [7], "meta_info": {
                 "finish_reason": {"type": "length"}, "prompt_tokens": 3,
                 "completion_tokens": 1, "cached_tokens": 2,
@@ -231,7 +231,7 @@ async fn vllm_format_preserves_binding_terminal_status_and_wire_shape() {
             })
             .unwrap();
         assert_eq!(opened.request_id, "header-id");
-        let bound = (opened.bind)(&dynamo_sglang_generate::testkit::worker()).unwrap();
+        let bound = (opened.bind)(&dynamo_sglang::generate_format::testkit::worker()).unwrap();
         let hints = bound.request.routing.as_ref().unwrap();
         assert_eq!(hints.dp_rank, Some(3));
         assert_eq!(hints.priority, Some(7));
@@ -326,7 +326,7 @@ async fn unary_dispatch_joins_chunks_and_maps_stream_errors() {
 
 #[tokio::test]
 async fn custom_codec_renders_raw_and_decoded_request_errors() {
-    use dynamo_sglang_generate::{ClientCodec, SglangFormat};
+    use dynamo_sglang::generate_format::{ClientCodec, SglangFormat};
 
     struct Codec;
     impl ClientCodec for Codec {

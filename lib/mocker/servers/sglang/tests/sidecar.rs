@@ -10,10 +10,11 @@ use dynamo_backend_common::{
     LLMEngine, OutputOptions, PrefillResult, PreprocessedRequest, SamplingOptions, StopConditions,
 };
 use dynamo_mocker::common::protocols::{EngineType, MockerConfig};
-use dynamo_sglang_mocker::{MockerServerConfig, ServerMode, SglangMockerService};
-use dynamo_sglang_sidecar::{
-    SglangSidecarEngine, proto::sglang_service_server::SglangServiceServer,
+use dynamo_sglang::{
+    GrpcEndpoint, GrpcTransportConfig, SglangEngine, SglangEngineOptions,
+    proto::sglang_service_server::SglangServiceServer,
 };
+use dynamo_sglang_mocker::{MockerServerConfig, ServerMode, SglangMockerService};
 use futures::StreamExt;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -79,26 +80,19 @@ fn fast_engine_args() -> MockerConfig {
     .unwrap()
 }
 
-async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> SglangSidecarEngine {
-    let mut argv = vec![
-        "dynamo-sglang-sidecar".to_string(),
-        "--grpc-endpoint".to_string(),
-        endpoint.to_string(),
-        "--grpc-connections".to_string(),
-        "1".to_string(),
-        "--grpc-connect-attempt-timeout-secs".to_string(),
-        "1".to_string(),
-        "--grpc-retry-interval-secs".to_string(),
-        "1".to_string(),
-        "--grpc-startup-deadline-secs".to_string(),
-        "5".to_string(),
-    ];
+async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> SglangEngine {
+    let mut options =
+        SglangEngineOptions::new(GrpcEndpoint::parse(endpoint, "--grpc-endpoint").unwrap());
+    options.transport = GrpcTransportConfig {
+        connections: std::num::NonZeroUsize::new(1).unwrap(),
+        connect_attempt_timeout: std::time::Duration::from_secs(1),
+        retry_interval: std::time::Duration::from_secs(1),
+        startup_deadline: std::time::Duration::from_secs(5),
+    };
     if mode.is_prefill() {
-        argv.extend(["--bootstrap-host".to_string(), "127.0.0.1".to_string()]);
+        options.bootstrap_host = Some("127.0.0.1".to_string());
     }
-    tokio::task::spawn_blocking(move || SglangSidecarEngine::from_args(Some(argv)).unwrap().0)
-        .await
-        .unwrap()
+    SglangEngine::connect(options).await.unwrap().0
 }
 
 fn request(max_tokens: u32) -> PreprocessedRequest {
@@ -124,7 +118,7 @@ fn request(max_tokens: u32) -> PreprocessedRequest {
 }
 
 async fn collect(
-    engine: &SglangSidecarEngine,
+    engine: &SglangEngine,
     request: PreprocessedRequest,
 ) -> Vec<dynamo_backend_common::LLMEngineOutput> {
     collect_with_context(
@@ -136,7 +130,7 @@ async fn collect(
 }
 
 async fn collect_with_context(
-    engine: &SglangSidecarEngine,
+    engine: &SglangEngine,
     request: PreprocessedRequest,
     context: Arc<dyn AsyncEngineContext>,
 ) -> Vec<dynamo_backend_common::LLMEngineOutput> {

@@ -32,7 +32,7 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-dynamo-sglang-sidecar = { path = "../../../sidecar/sglang" }
+dynamo-sglang = { workspace = true }
 dynamo-llm = { workspace = true }
 dynamo-kv-events = { workspace = true }
 dynamo-kv-hashing = { workspace = true }

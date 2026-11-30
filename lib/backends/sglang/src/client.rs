@@ -390,7 +390,7 @@ pub struct Pool {
 
 impl Pool {
     // bootstrap=false: Pool::connect's only call site is LLMEngine::start
-    // (lib/sidecar/sglang/src/engine.rs), after the tracing subscriber is
+    // (lib/backends/sglang/src/engine.rs), after the tracing subscriber is
     // installed. See connect()'s own doc comment.
     pub async fn connect(
         uri: &GrpcEndpoint,

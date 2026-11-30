@@ -43,7 +43,7 @@ use super::{CAPABILITY, PAYLOAD_KEY, RESPONSE_KEY};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 
-use crate::response_merge::{Assembler, RuleSet};
+use crate::generate_format::response_merge::{Assembler, RuleSet};
 use dynamo_llm::generate_format::{
     Bound, ClientError, ClientRequest, GenerateExchange, GenerateFormat, Opened,
 };
@@ -78,7 +78,7 @@ pub trait ClientCodec: Send + Sync + 'static {
     fn overlay_sequence(&self, _path: &str, prefix: &Value, target: &mut Value) -> bool {
         match (prefix, target) {
             (Value::String(prefix), Value::String(target)) => {
-                crate::response_merge::overlay_base64_prefix(prefix, target)
+                crate::generate_format::response_merge::overlay_base64_prefix(prefix, target)
             }
             _ => false,
         }
@@ -269,7 +269,7 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
         error: &(dyn std::error::Error + 'static),
         phase: dynamo_llm::generate_format::ErrorPhase,
     ) -> dynamo_llm::generate_format::WorkerError {
-        crate::errors::classify(error, phase)
+        crate::generate_format::errors::classify(error, phase)
     }
 
     fn error_body(&self, _status: StatusCode, message: &str) -> Value {
@@ -349,8 +349,8 @@ impl<C: ClientCodec> GenerateExchange for Exchange<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::response_merge::FieldClass;
-    use crate::testkit::laws::Harness;
+    use crate::generate_format::response_merge::FieldClass;
+    use crate::generate_format::testkit::laws::Harness;
 
     #[test]
     fn sglang_native_format_passes_every_law() {
@@ -360,7 +360,7 @@ mod tests {
     /// Streams and unary responses recorded from SGLang v0.5.21 (Qwen3-0.6B,
     /// greedy), one request shape per line.
     fn fixtures() -> Vec<Value> {
-        include_str!("../tests/data/qwen3-0.6b.jsonl")
+        include_str!("../../tests/data/qwen3-0.6b.jsonl")
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
@@ -420,7 +420,9 @@ mod tests {
                     default_request_id: "id",
                 })
                 .unwrap();
-            let mut exchange = bind(&crate::testkit::worker()).unwrap().exchange;
+            let mut exchange = bind(&crate::generate_format::testkit::worker())
+                .unwrap()
+                .exchange;
             for chunk in fixture["stream"].as_array().unwrap() {
                 let output = LLMEngineOutput {
                     engine_data: Some(Box::new(json!({ RESPONSE_KEY: chunk }))),
@@ -446,7 +448,7 @@ mod tests {
 
     #[test]
     fn simulator_sends_each_field_the_way_sglang_does() {
-        use crate::testkit::sim::{self, Role, Truth};
+        use crate::generate_format::testkit::sim::{self, Role, Truth};
         for fixture in fixtures() {
             let (request, unary, recorded) =
                 (&fixture["request"], &fixture["unary"], &fixture["stream"]);
