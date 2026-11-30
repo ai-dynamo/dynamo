@@ -83,7 +83,6 @@ pub struct RuleSet {
     fields: Vec<Field>,
     cumulative: Vec<usize>,
     prefill_flags: PrefillFlags,
-    move_captures: bool,
 }
 
 impl RuleSet {
@@ -108,26 +107,10 @@ impl RuleSet {
         let cumulative = (0..fields.len())
             .filter(|&i| fields[i].class == FieldClass::Cumulative)
             .collect();
-        let captures: Vec<_> = fields
-            .iter()
-            .filter(|field| matches!(field.class, FieldClass::Prompt | FieldClass::FirstAttempt))
-            .collect();
-        let contains = |parent: &str, child: &str| {
-            child
-                .strip_prefix(parent)
-                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
-        };
-        // Overlapping custom snapshots must each retain their original subtree.
-        let move_captures = !captures.iter().enumerate().any(|(i, a)| {
-            captures[i + 1..]
-                .iter()
-                .any(|b| contains(&a.path, &b.path) || contains(&b.path, &a.path))
-        });
         Self {
             fields,
             cumulative,
             prefill_flags,
-            move_captures,
         }
     }
 
@@ -273,25 +256,17 @@ impl RuleSet {
         }
     }
 
-    /// Retain snapshot values, moving disjoint fields from a consumed chunk.
-    fn capture(&self, class: FieldClass, from: &mut Value, consume: bool) -> Option<Value> {
+    /// A copy of `from`'s values for one class. Taken once per request.
+    fn capture(&self, class: FieldClass, from: &Value) -> Option<Value> {
         let mut captured = Value::Object(Map::new());
         let mut any = false;
         for field in self.of(class) {
-            let Some(value) = object(from, &field.parent).and_then(|o| o.get_mut(&field.key))
-            else {
+            let Some(value) = lookup(from, field) else {
                 continue;
             };
             object_or_insert(&mut captured, &field.parent)
                 .expect("captured parents are objects")
-                .insert(
-                    field.key.clone(),
-                    if consume && self.move_captures {
-                        value.take()
-                    } else {
-                        value.clone()
-                    },
-                );
+                .insert(field.key.clone(), value.clone());
             any = true;
         }
         any.then_some(captured)
@@ -514,14 +489,14 @@ impl<C: ClientCodec> Assembler<C> {
         self.attempt += 1;
     }
 
-    fn capture_attempt(&mut self, chunk: &mut Value, consume: bool) {
+    fn capture_attempt(&mut self, chunk: &Value) {
         // Until a token is delivered, a retry's prompt is the client's.
         if self.capture && self.delivered == 0 {
             if self.first.is_none() {
-                self.first = self.rules.capture(FieldClass::FirstAttempt, chunk, consume);
+                self.first = self.rules.capture(FieldClass::FirstAttempt, chunk);
             }
             if self.prompt.is_none() && self.prefill.is_none() {
-                self.prompt = self.rules.capture(FieldClass::Prompt, chunk, consume);
+                self.prompt = self.rules.capture(FieldClass::Prompt, chunk);
             }
         }
     }
@@ -550,25 +525,17 @@ impl<C: ClientCodec> Assembler<C> {
     /// attempts; the joined values are swapped back out afterwards.
     pub fn render<T>(&mut self, mut chunk: Value, render: impl FnOnce(&Value) -> T) -> T {
         self.rules.cumulative_values(&chunk, &mut self.seen);
-        // The first aggregated attempt leaves the chunk unchanged while rendering.
-        // Retain its snapshot fields afterwards, when the chunk can be consumed.
-        let consume = self.attempt == 0 && self.prefill.is_none();
-        if !consume {
-            self.capture_attempt(&mut chunk, false);
-        }
+        self.capture_attempt(&chunk);
         self.apply(&mut chunk, false);
         let rendered = render(&chunk);
         self.apply(&mut chunk, true);
-        if consume {
-            self.capture_attempt(&mut chunk, true);
-        }
         rendered
     }
 
     /// Unary: join `chunk` onto the response so far.
-    pub fn push(&mut self, mut chunk: Value) {
+    pub fn push(&mut self, chunk: Value) {
         self.rules.cumulative_values(&chunk, &mut self.seen);
-        self.capture_attempt(&mut chunk, false);
+        self.capture_attempt(&chunk);
         match &mut self.joined {
             Some(joined) => self.rules.join_step(joined, chunk),
             None => self.joined = Some(chunk),
