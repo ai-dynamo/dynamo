@@ -18,6 +18,7 @@ pub(crate) use dynamo_backend_common::error::{
     stream_incomplete,
 };
 use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
+pub(crate) use dynamo_sidecar_common::startup_deadline;
 use dynamo_sidecar_common::v14::GrpcChannelPool;
 use dynamo_sidecar_common::{DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig};
 use tokio::time::error::Elapsed;
@@ -240,7 +241,7 @@ pub(crate) async fn bootstrap_discover(
     transport: &GrpcTransportConfig,
     bootstrap: bool,
 ) -> Result<EngineInfo, DynamoError> {
-    let deadline = Instant::now() + transport.startup_deadline;
+    let deadline = startup_deadline(transport.startup_deadline)?;
     let client = connect(endpoint, transport, deadline, bootstrap).await?;
     let discovery = retry_unavailable(transport.retry_interval, deadline, || {
         let mut client = client.clone();

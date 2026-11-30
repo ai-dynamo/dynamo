@@ -100,6 +100,8 @@ impl SglangEngineOptions {
 
     /// Reject settings this engine cannot serve, before contacting SGLang.
     pub fn validate(&self) -> Result<(), DynamoError> {
+        // A deadline the clock cannot represent, such as `Duration::MAX`.
+        client::startup_deadline(self.transport.startup_deadline)?;
         if self.worker.route_to_encoder {
             return Err(client::invalid_argument(
                 "route-to-encoder is not supported by the SGLang engine",
@@ -302,7 +304,7 @@ impl LLMEngine for SglangEngine {
 
         // Every listener, concurrently, under one startup deadline: a node
         // registers only when all of its ranks can serve.
-        let deadline = Instant::now() + self.transport.startup_deadline;
+        let deadline = client::startup_deadline(self.transport.startup_deadline)?;
         let endpoints = (0..table.len())
             .map(|index| node::listener_endpoint(&self.endpoint, table, index))
             .collect::<Result<Vec<_>, _>>()?;
@@ -1079,6 +1081,20 @@ mod tests {
                 .to_string()
                 .contains("route-to-encoder is not supported")
         );
+    }
+
+    #[tokio::test]
+    async fn unrepresentable_startup_deadline_is_rejected_not_a_panic() {
+        let mut options = options();
+        options.transport.startup_deadline = Duration::MAX;
+        let Err(error) = SglangEngine::connect(options).await else {
+            panic!("a startup deadline past the clock's range must be rejected");
+        };
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert!(error.to_string().contains("gRPC startup deadline"));
     }
 
     #[test]
