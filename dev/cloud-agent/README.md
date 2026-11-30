@@ -24,7 +24,7 @@ Starts local **etcd** (2379) and **NATS** (4222) using `dev/nats-server.conf`, u
 
 ## GPU-free end-to-end demo (file discovery)
 
-Matches the [Mocker live simulation](https://docs.nvidia.com/dynamo/dev/cli/operations/simulation-with-dynosim/mocker-live-simulation) tutorial without Hugging Face downloads:
+Matches the [Mocker live simulation](../../docs/fern/pages/cli/operations/simulation-with-dynosim/mocker-live-simulation.mdx) tutorial without Hugging Face downloads:
 
 ```bash
 source .venv/bin/activate

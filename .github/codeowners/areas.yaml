@@ -328,6 +328,7 @@ areas:
   - container/templates/
   - container/use-sccache.sh
   - deny.toml
+  - dev/cloud-agent/
   - dev/docker-compose.yml
   - dev/nats-server.conf
   - dev/sanity_check.py
