@@ -5,7 +5,6 @@
 
 use std::num::NonZeroUsize;
 
-use dynamo_backend_common::WorkerConfig;
 use dynamo_sglang::{DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES, SglangEngineOptions};
 use dynamo_sidecar_common::SidecarArgs;
 
@@ -40,17 +39,14 @@ pub struct Args {
 impl Args {
     /// The engine options these arguments describe.
     pub fn engine_options(self) -> SglangEngineOptions {
-        let common = self.sidecar.common;
-        let structural_tag = common.structural_tag(true);
+        let mut common = self.sidecar.common;
         SglangEngineOptions {
             endpoint: self.sidecar.grpc_endpoint,
             transport: self.sidecar.grpc.config(),
             bootstrap_host: self.bootstrap_host,
             native_http_max_event_bytes: self.native_http_max_event_bytes,
-            worker: WorkerConfig {
-                structural_tag,
-                ..common.worker_config()
-            },
+            structural_tag: common.dyn_structural_tag.take(),
+            worker: common.worker_config(),
         }
     }
 }

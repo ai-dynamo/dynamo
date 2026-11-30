@@ -9,6 +9,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use dynamo_backend_common::args::{StructuralTagFlag, resolve_structural_tag};
 use dynamo_backend_common::{
     AsyncEngineContext, DisaggregationMode, DynamoError, EngineConfig, GenerateContext,
     KvEventSource, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, ModelInput,
@@ -79,9 +80,12 @@ pub struct SglangEngineOptions {
     /// Maximum size, in bytes, of one event line in SGLang's native
     /// `/generate` stream. Each in-flight request may buffer up to this much.
     pub native_http_max_event_bytes: NonZeroUsize,
+    /// An explicit structural-tag setting. When unset, structural tags are on.
+    pub structural_tag: Option<StructuralTagFlag>,
     /// The caller's worker settings. [`SglangEngine::connect`] fills in what
     /// SGLang reports: its role, model, served name, and the parsers the caller
-    /// left unset.
+    /// left unset. It sets `structural_tag` from the option above, not from
+    /// this field.
     pub worker: WorkerConfig,
 }
 
@@ -94,6 +98,7 @@ impl SglangEngineOptions {
             transport: GrpcTransportConfig::default(),
             bootstrap_host: None,
             native_http_max_event_bytes: DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES,
+            structural_tag: None,
             worker: WorkerConfig::default(),
         }
     }
@@ -134,6 +139,7 @@ impl SglangEngine {
             transport,
             bootstrap_host,
             native_http_max_event_bytes,
+            structural_tag,
             worker,
         } = options;
         let disaggregation_mode = discovery.disaggregation_mode;
@@ -165,6 +171,7 @@ impl SglangEngine {
             tool_call_parser: worker
                 .tool_call_parser
                 .or_else(|| discovery.tool_call_parser.clone()),
+            structural_tag: resolve_structural_tag(structural_tag.as_ref(), true),
             route_to_encoder: false,
             ..worker
         };
@@ -874,7 +881,9 @@ mod tests {
 
     use std::num::NonZeroUsize;
 
+    use dynamo_backend_common::args::StructuralTagFlag;
     use dynamo_backend_common::{BackendError, DynamoError, ErrorType, ModelInput, WorkerConfig};
+    use dynamo_llm::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
     use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
     use serde_json::json;
 
@@ -1063,6 +1072,28 @@ mod tests {
             assert!(config.reasoning_parser.is_none());
             assert!(config.tool_call_parser.is_none());
         }
+    }
+
+    #[test]
+    fn structural_tags_are_on_unless_the_caller_says_otherwise() {
+        let resolved = |flag: Option<StructuralTagFlag>| {
+            let mut options = options();
+            options.structural_tag = flag;
+            let (_, config) = SglangEngine::from_discovered(options, discovery(|_| {})).unwrap();
+            config.structural_tag
+        };
+        // No setting: on, as the sidecar is without `--dyn-structural-tag`.
+        assert_eq!(resolved(None).unwrap().scope, StructuralTagScope::Always);
+        // An explicit `false` is not the same as no setting.
+        assert_eq!(resolved(Some(StructuralTagFlag(None))), None);
+        let explicit = StructuralTagConfig {
+            tool_arguments_any_order: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolved(Some(StructuralTagFlag(Some(explicit.clone())))),
+            Some(explicit)
+        );
     }
 
     #[test]

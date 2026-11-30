@@ -74,7 +74,8 @@ pub struct VllmEngineOptions {
     pub structural_tag: Option<StructuralTagFlag>,
     /// The caller's worker settings, including its disaggregation role, which
     /// vLLM does not report. [`VllmEngine::connect`] fills in the model and
-    /// served name that vLLM reports.
+    /// served name that vLLM reports. It sets `structural_tag` from the option
+    /// above, not from this field.
     pub worker: WorkerConfig,
 }
 
