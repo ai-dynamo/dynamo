@@ -17,9 +17,9 @@ Every CLI argument has a corresponding environment variable. The CLI argument ta
 
 **Experimental.** `--enable-systemone-api` (environment variable `DYN_ENABLE_SYSTEMONE_API`, default `false`) enables both OpenAI `POST /v1/decisions` and Jev `POST /v1/systemone`. Supported causal backends are aggregated, single-rank SGLang and vLLM workers using their qualified serialized scoring profiles. See [Decision Models with SGLang](../../use-cases/decision-model/sglang.md) for SGLang launch commands and [Decision API Reference](../api/decision-apis.md) for wire contracts, usage accounting, and errors.
 
-For a qualified vLLM 0.33.0 causal worker, enable `--systemone-serial` or set `DYN_VLLM_SYSTEMONE_SERIAL=true`, together with `--max-num-seqs=1` and `--logprobs-mode=raw_logprobs`. The worker opt-in defaults to `false`; `--no-systemone-serial` overrides an enabled environment setting. It does not change engine scheduling settings, and incompatible profiles fail worker startup. Without the opt-in, ordinary vLLM workers do not advertise decision capability or change model-discovery checksums for decision support. The frontend flag remains independently required to expose the APIs.
+For a vLLM causal worker, enable `--systemone-serial` or set `DYN_VLLM_SYSTEMONE_SERIAL=true`, together with `--max-num-seqs=1` and `--logprobs-mode=raw_logprobs`. The worker opt-in defaults to `false`; `--no-systemone-serial` overrides an enabled environment setting. It does not change engine scheduling settings, and incompatible profiles fail worker startup. Without the opt-in, ordinary vLLM workers do not advertise decision capability or change model-discovery checksums for decision support. The frontend flag remains independently required to expose the APIs.
 
-The vLLM profile rejects forward-pass instrumentation enabled by `DYN_FORWARDPASS_METRIC_PORT`, `--fpm-trace`, or `DYN_FPM_TRACE`, including operator-injected settings. Startup also verifies installed cache-accounting source files against the qualified vLLM 0.33.0 release; patches to those files require requalification. Each question generates one internal engine token, so `usage.output_tokens` equals the question count in either public contract. SGLang's non-generating profile reports zero output tokens.
+The vLLM profile rejects forward-pass instrumentation enabled by `DYN_FORWARDPASS_METRIC_PORT`, `--fpm-trace`, or `DYN_FPM_TRACE`, including operator-injected settings. Each question generates one internal engine token, so `usage.output_tokens` equals the question count in either public contract. SGLang's non-generating profile reports zero output tokens.
 
 The Dynamo Kubernetes operator sets `DYN_FORWARDPASS_METRIC_PORT` on every worker, and a DynamoGraphDeployment (DGD) cannot unset it. Operator-managed vLLM workers therefore cannot use this decision profile yet. Run the qualified profile outside operator management; operator support requires a separate change to forward-pass instrumentation.
 
@@ -996,6 +996,28 @@ The frontend exposes the following HTTP endpoints.
 | `POST` | `/v1/videos/generations/stream` | Video generation (streaming) |
 | `GET` | `/v1/models` | List available models |
 
+### Log-probability limits
+
+`top_logprobs` on `/v1/chat/completions` and `/v1/responses`, and `logprobs` on
+`/v1/completions`, accept counts from 0 to 20 by default. A worker can publish
+its engine's own limit as `max_logprobs` in the model's runtime data, and the
+frontend then uses that limit for the model, whether it is above or below 20:
+
+- `/v1/chat/completions` and `/v1/completions` return `400` for a larger count.
+- `/v1/responses` lowers a larger count to the limit and reports the lowered
+  value in the response.
+
+The frontend uses the smallest limit among the model's workers, and a worker
+that publishes none counts as 20. The request fields are 8-bit, so the frontend
+rejects a count above 255 when it parses the request, whatever the workers
+publish.
+
+The vLLM worker (`dynamo.vllm`) publishes the engine's `--max-logprobs`. With
+`--max-logprobs -1` (no cap) the frontend accepts up to 255 entries per token,
+and response size grows with the count. Other workers publish no limit. To
+publish one from a custom backend, see
+[Writing unified backends](../../developer-guide/advanced-customizations/writing-custom-backends/writing-unified-backends.md).
+
 ### Image API Compatibility
 
 **Experimental.** Image editing requires a backend and model that support
@@ -1108,7 +1130,8 @@ recompute the busy set and does not change startup-only router options such as `
 ### Frontend feature switches
 
 Environment variables controlling frontend extensions and protocol admission. The variables below
-are disabled by default. Truthy values are `1`, `true`, `yes`, or `on`, case-insensitive.
+are disabled by default unless their entry says otherwise. Truthy values are `1`, `true`, `yes`,
+or `on`, case-insensitive.
 
 <ParamField path="DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS" type="boolean" default="false">
   When truthy, `/v1/chat/completions` and `/v1/completions` ignore and drop unknown top-level
@@ -1141,6 +1164,21 @@ are disabled by default. Truthy values are `1`, `true`, `yes`, or `on`, case-ins
   groups. Top-level cache salts remain active on chat completions, completions, classify, and
   pooling. On embeddings, classify, and pooling, the switch only drops legacy NvExt annotations;
   these endpoints do not use `x-tenant-id` or `x-dynamo-*` routing headers in either mode.
+</ParamField>
+
+<ParamField path="DYN_REQUEST_CONTROL_TOKENS_AS_TEXT" type="boolean" default="true">
+  Enabled by default with `--dyn-chat-processor dynamo`. In Jinja chat templates, Dynamo treats
+  recognized control-token spellings in messages, tool definitions, and `response_format` values
+  as ordinary text. A template can still interpret markers it reads from assistant history.
+  A trailing marker prefix can cause the renderer to split a prompt into segments even
+  without a complete marker spelling. A template that transforms protected text can cause
+  the request to fail.
+
+  Set the variable to `0`, `false`, `off`, or `no` to opt out for non-Harmony templates. Harmony
+  templates, such as the gpt-oss template, always apply their control-token protection. An unset
+  or blank value leaves protection enabled. Dynamo reads the value when the frontend process
+  builds its first prompt formatter. Restart the process after changing the setting. Dynamo
+  rejects rendered chat prompts containing NUL bytes before tokenization.
 </ParamField>
 
 ### Media refusal for text-only models

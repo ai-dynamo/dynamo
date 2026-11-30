@@ -908,6 +908,22 @@ async def test_per_call_to_rgb_bypasses_the_in_process_cache(
     assert mock_fetch.call_count == 2
 
 
+async def test_per_call_to_rgb_bypasses_the_data_url_cache() -> None:
+    """A request-specific conversion neither reads nor fills the inline-image cache."""
+    loader = ImageLoader(cache_size=4, session_scoped_cache=False)
+    reference = f"data:image/png;base64,{base64.b64encode(_rgba_png_bytes()).decode()}"
+    custom = Image.new("RGB", (2, 1), (255, 0, 0))
+
+    before = await loader.load_image(reference, to_rgb=lambda image: custom)
+    default = await loader.load_image(reference)
+    after = await loader.load_image(reference, to_rgb=lambda image: custom)
+
+    assert before is custom
+    assert default is not custom
+    assert after is custom
+    assert await loader.load_image(reference) is default
+
+
 async def test_to_rgb_runs_on_shared_cache_hit(monkeypatch) -> None:
     """The shared cache holds encoded bytes, so a hit still goes through the conversion."""
     _enable_shared_image_cache(monkeypatch)
@@ -1677,3 +1693,15 @@ async def test_load_image_failure_keeps_signed_url_out(
     assert _SIGNATURE not in str(exc_info.value)
     assert _SIGNATURE not in caplog.text
     assert "bucket.s3.amazonaws.com/img.png" in str(exc_info.value)
+
+
+# --- Inline data URL cache ---
+
+
+async def test_repeated_data_url_is_decoded_once() -> None:
+    """Screenshots resent on every turn reuse the first decode."""
+    loader = ImageLoader(cache_size=4, session_scoped_cache=False)
+    reference = f"data:image/png;base64,{base64.b64encode(PNG_BYTES).decode()}"
+
+    first = await loader.load_image(reference)
+    assert await loader.load_image(reference) is first
