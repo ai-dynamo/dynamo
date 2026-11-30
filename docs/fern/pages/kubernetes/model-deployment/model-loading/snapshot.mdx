@@ -249,6 +249,35 @@ The model-cache PVC and the Snapshot installation remain available for other
 workloads. See the [checkpoint configuration reference](../../../reference/kubernetes-api/dynamo-component-deployment.mdx#experimentalspec)
 for reuse and retention rules.
 
+## Upgrade from Snapshot 0.2.0
+
+Snapshot 0.3.0 refuses to restore into a container with an AppArmor or SELinux
+profile unless the snapshot recorded that profile, and node agents before 0.3.0
+did not record it. Most containerd nodes on Ubuntu apply an AppArmor profile, so
+the Dynamo operator retires every snapshot taken before this release:
+
+- Automatic captures are taken again after the operator upgrade. Until the new
+  capture is ready, a component with `startupPolicy: WaitForCheckpoint` has zero
+  serving workers, and a component with `Immediate` replaces its workers with
+  cold-started ones. Upgrade during a maintenance window if you use
+  `WaitForCheckpoint`.
+- The operator refuses a `checkpointRef` that names an older snapshot, with
+  `unsupported Dynamo compatibility version`. Take the snapshot again with the
+  upgraded operator, then point `checkpointRef` at the new PodSnapshot.
+
+Older automatic snapshots stay in Snapshot storage until their DGD is deleted.
+To free the space sooner, delete them once the new captures are ready:
+
+```bash
+kubectl get podsnapshot -n "$NAMESPACE" -o json \
+  | jq -r '.items[]
+      | .metadata as $m
+      | select($m.annotations["nvidia.com/dynamo-auto-checkpoint"] == "true")
+      | select($m.annotations["nvidia.com/dynamo-snapshot-compatibility-version"] != "v3")
+      | $m.name' \
+  | xargs -r kubectl delete podsnapshot -n "$NAMESPACE"
+```
+
 ## Use a Custom Worker Entrypoint
 
 Restore admission accepts a worker container only if it directly runs
