@@ -9,7 +9,7 @@ Each crate here holds what Dynamo knows about one engine: the engine that talks 
 
 | Path | Crate | Contents |
 |------|-------|----------|
-| `sglang/` | `dynamo-sglang` | `SglangEngine` for SGLang's native gRPC server, and SGLang's `/generate` format |
+| `sglang/` | `dynamo-sglang` | `SglangEngine` for SGLang's native gRPC server, the factory a direct-mode frontend builds it with (`direct`), and SGLang's `/generate` format |
 | `vllm/` | `dynamo-vllm` | `VllmEngine` for vLLM's native gRPC server, and vLLM's `/generate` format |
 
 The engine is the code that translates between Dynamo and the engine's native API: discovery, transport, and request and response conversion. The sidecar crate in `lib/sidecar/<engine>` holds the command line and the launcher, and hosts the engine in a Dynamo worker.
