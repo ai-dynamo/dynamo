@@ -3,6 +3,7 @@
 
 mod agent_context;
 pub mod config;
+mod generate_output;
 mod integration;
 mod otel_sink;
 pub mod payload;
@@ -29,16 +30,19 @@ pub use agent_context::SharedFinishReasonMetadata;
 pub(crate) use agent_context::{
     AgentContextTraceState, build_agent_context_trace_state, into_owned_replay_metrics,
     record_backend_finish_reason_metadata, record_chat_finish_reason_metadata,
-    record_completion_finish_reason_metadata, record_llm_metric_tokens, request_metrics,
-    request_metrics_from_agent_state, start_request_trace_tool_event_ingest,
+    record_completion_finish_reason_metadata, record_generate_tool_calls, record_llm_metric_tokens,
+    request_metrics, request_metrics_from_agent_state, snapshot_finish_reason_metadata,
+    start_request_trace_tool_event_ingest,
 };
 pub use config::{
     RequestTraceFileFormat, RequestTracePolicy, RequestTraceRecordKind, RequestTraceSinkKind,
     is_enabled, policy,
 };
+pub(crate) use generate_output::GenerateOutputParsers;
 pub(crate) use integration::{
-    build_request_end_trace_state, finish_reason_metadata_handle, wrap_chat_request_end_stream,
-    wrap_completion_request_end_stream,
+    RequestEndTraceState, build_request_end_trace_state, finish_reason_metadata_handle,
+    wrap_chat_request_end_stream, wrap_completion_request_end_stream,
+    wrap_engine_output_request_end_stream,
 };
 pub(crate) use record::{emit_router_selection, publish_tool_record, validate_tool_record};
 pub(crate) use replay::replay_metrics;
@@ -56,8 +60,8 @@ pub const DEFAULT_TOOL_EVENTS_TOPIC: &str = "agent-tool-events";
 pub(crate) const X_REQUEST_ID_CONTEXT_KEY: &str = "request_trace.x_request_id";
 
 /// Client x-request-id: distributed tracing context first, then the request context.
-pub(crate) fn x_request_id_from_context(
-    context: &dynamo_runtime::pipeline::Context<()>,
+pub(crate) fn x_request_id_from_context<T: Send + Sync + 'static>(
+    context: &dynamo_runtime::pipeline::Context<T>,
 ) -> Option<String> {
     dynamo_runtime::logging::get_distributed_tracing_context()
         .and_then(|c| c.x_request_id)
