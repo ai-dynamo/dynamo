@@ -207,11 +207,9 @@ impl DiscoveredEngine {
             // An explicit Dynamo parser wins over the one the engine advertises.
             tool_call_parser: base
                 .tool_call_parser
-                .clone()
                 .or_else(|| self.tool_call_parser.clone()),
             reasoning_parser: base
                 .reasoning_parser
-                .clone()
                 .or_else(|| self.reasoning_parser.clone()),
             // An LPX engine publishes no KV events and hosts no KV indexer, so
             // this starts only the router's load and first-token publishers.

@@ -37,13 +37,13 @@ pub struct Args {
 impl Args {
     /// The engine options these arguments describe.
     pub fn engine_options(self) -> VllmEngineOptions {
-        let common = self.sidecar.common;
+        let mut common = self.sidecar.common;
         VllmEngineOptions {
             endpoint: self.sidecar.grpc_endpoint,
             transport: self.sidecar.grpc.config(),
             http_endpoint: self.vllm_http_endpoint,
             rl_world_size: self.vllm_rl_world_size,
-            structural_tag: common.dyn_structural_tag.clone(),
+            structural_tag: common.dyn_structural_tag.take(),
             worker: common.worker_config(),
         }
     }
