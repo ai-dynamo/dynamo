@@ -90,13 +90,14 @@ pub struct RequestTraceRouterSelection {
     pub candidate_count: u64,
     pub candidates: Vec<(u64, u32, f64)>,
     /// Effective cached prefix the router credited to each candidate, in blocks, aligned
-    /// with `candidates`; `null` where the policy read no cache input. Empty and omitted
-    /// when no candidate has one.
+    /// with `candidates`. Empty and omitted when the policy's scorers read no cache input;
+    /// an input only the picker declared is not recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidate_overlap_blocks: Vec<Option<f64>>,
     /// Prefill tokens the router had booked on each candidate before this request, aligned
-    /// with `candidates`; `null` where the policy read no load input. Empty and omitted
-    /// when no candidate has one.
+    /// with `candidates`. `null` for a candidate whose load the router had not observed,
+    /// which is not zero load. Empty and omitted when the policy's scorers read no load
+    /// input, or when no candidate's load was observed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidate_active_prefill_tokens: Vec<Option<u64>>,
 }
