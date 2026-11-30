@@ -807,10 +807,11 @@ mod tests {
             "Source storage should be present"
         );
         // The wire form must keep the registration alive until the worker has read the region.
-        let wire = crate::protocols::common::decoded_media::DecodedMediaDescriptor::try_from(
-            descriptor.clone(),
-        )
-        .unwrap();
+        let wire =
+            dynamo_frontend_protocols::common::decoded_media::DecodedMediaDescriptor::try_from(
+                descriptor.clone(),
+            )
+            .unwrap();
         assert!(
             wire.source_storage.is_some(),
             "The wire descriptor should hold the source storage"
