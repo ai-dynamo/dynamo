@@ -1377,16 +1377,35 @@ fn apply_anthropic_template_args(
     }
 }
 
-/// The workers the request names, read before its `nvext` is converted. A malformed `nvext`
-/// names nothing here and is rejected by the conversion that follows.
+/// The workers the request names, read before its `nvext` is converted. Only the worker IDs
+/// are read: the rest of the extension, which can carry every prompt token, is neither
+/// copied nor parsed here. A malformed `nvext` names nothing and is rejected by the
+/// conversion that follows.
 fn named_workers(
     request: &AnthropicCreateMessageRequest,
     headers: &HeaderMap,
     nvext_enabled: bool,
 ) -> crate::discovery::NamedWorkers {
-    let nvext = request.nvext.as_ref().and_then(|nvext| {
-        serde_json::from_value::<crate::protocols::common::extensions::NvExt>(nvext.clone()).ok()
-    });
+    use crate::protocols::common::extensions::NvExt;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct WorkerIds {
+        backend_instance_id: Option<u64>,
+        decode_worker_id: Option<u64>,
+        prefill_worker_id: Option<u64>,
+    }
+
+    let nvext = request
+        .nvext
+        .as_ref()
+        .and_then(|nvext| WorkerIds::deserialize(nvext).ok())
+        .map(|ids| NvExt {
+            backend_instance_id: ids.backend_instance_id,
+            decode_worker_id: ids.decode_worker_id,
+            prefill_worker_id: ids.prefill_worker_id,
+            ..Default::default()
+        });
     crate::discovery::NamedWorkers::from_request(nvext.as_ref(), headers, nvext_enabled)
 }
 
@@ -1711,6 +1730,64 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn named_workers_reads_the_worker_ids_alone() {
+        use crate::discovery::NamedWorkers;
+
+        let headers = HeaderMap::new();
+        // No worker is named, whatever else the extension carries.
+        assert_eq!(
+            named_workers(&request_with_nvext(), &headers, true),
+            NamedWorkers::default()
+        );
+
+        let mut request = request_with_nvext();
+        request.nvext = Some(serde_json::json!({
+            "token_data": vec![42u32; 1024],
+            "decode_worker_id": 7,
+            "backend_instance_id": 8,
+        }));
+        let named = NamedWorkers {
+            worker: Some(7),
+            prefill: Some(8),
+        };
+        assert_eq!(named_workers(&request, &headers, true), named);
+        // The IDs are the ones the conversion that follows gives the request.
+        let nvext =
+            crate::protocols::common::extensions::parse_nvext(request.nvext.clone()).unwrap();
+        assert_eq!(NamedWorkers::from_nvext(nvext.as_ref()), named);
+        assert_eq!(
+            named_workers(&request, &headers, false),
+            NamedWorkers::default()
+        );
+
+        // The routing headers win, as they do in the merge that follows.
+        let mut worker_header = HeaderMap::new();
+        worker_header.insert(
+            crate::protocols::common::extensions::HEADER_WORKER_INSTANCE_ID,
+            "9".parse().unwrap(),
+        );
+        assert_eq!(
+            named_workers(&request, &worker_header, true),
+            NamedWorkers {
+                worker: Some(9),
+                prefill: Some(9),
+            }
+        );
+
+        // A malformed extension names nothing here; the conversion rejects it.
+        request.nvext = Some(serde_json::json!({"backend_instance_id": "seven"}));
+        assert_eq!(
+            named_workers(&request, &headers, true),
+            NamedWorkers::default()
+        );
+        request.nvext = Some(serde_json::json!("not an object"));
+        assert_eq!(
+            named_workers(&request, &headers, true),
+            NamedWorkers::default()
+        );
     }
 
     #[tokio::test]

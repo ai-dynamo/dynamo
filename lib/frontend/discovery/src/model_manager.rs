@@ -3158,6 +3158,10 @@ mod tests {
         impl dynamo_router_host::prefill_router::PrefillRouterLifecycle for Hop {
             fn set_target(&self, _: Option<WorkerSetTarget>) {}
 
+            fn targets_group(&self, group_id: &str, endpoint: &EndpointId) -> bool {
+                group_id == self.group_id && endpoint == &self.endpoint
+            }
+
             fn available_worker_ids_for(
                 &self,
                 group_id: &str,
@@ -4742,6 +4746,66 @@ mod tests {
         worker_set.prefill_router = Some(prefill.clone());
         worker_set.encoder_router = Some(encoder.clone());
         (worker_set, Some(prefill), Some(encoder))
+    }
+
+    /// Topology reconciliation binds the prefill hop of a decode WorkerSet only while its
+    /// namespace has one Prefill WorkerSet. A request that names a held prefill worker is
+    /// ready while the hop is bound to that worker's WorkerSet. Once a second Prefill
+    /// WorkerSet clears the hop, the decode pipeline would forward to its backend, so the
+    /// request is refused.
+    #[tokio::test]
+    async fn a_named_prefill_worker_is_ready_only_while_the_decode_hop_targets_its_worker_set() {
+        let runtime = Runtime::from_current().unwrap();
+        let distributed =
+            DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+                .await
+                .unwrap();
+        let component = distributed
+            .namespace("named-prefill-topology")
+            .unwrap()
+            .component("workers")
+            .unwrap();
+        let manager = Arc::new(ModelManager::new());
+        let mut prefill_router = None;
+        let mut watches = Vec::new();
+        let mut commit = |key: &str, id: u64, role: WorkerType, held: bool| {
+            let (mut worker_set, router, _) =
+                topology_worker_set(manager.clone(), role, component.endpoint(key));
+            if router.is_some() {
+                prefill_router = router;
+            }
+            let (routable_tx, routable_rx) =
+                tokio::sync::watch::channel(if held { vec![] } else { vec![id] });
+            let (dispatch_tx, dispatch_rx) =
+                tokio::sync::watch::channel(dynamo_runtime::component::DispatchableInstances {
+                    ids: vec![id],
+                    held: if held { vec![id] } else { vec![] },
+                });
+            worker_set.set_instance_watcher(routable_rx);
+            worker_set.set_dispatch_watcher(dispatch_rx);
+            watches.push((routable_tx, dispatch_tx));
+            let card = worker_set.card().clone();
+            manager
+                .commit_discovery_group(key, key, worker_set, vec![(key.into(), card)], Vec::new())
+                .unwrap();
+        };
+        commit("encode", 4, WorkerType::Encode, false);
+        commit("decode", 7, WorkerType::Decode, false);
+        commit("prefill-1", 8, WorkerType::Prefill, true);
+
+        let model = manager.get_committed_model("topology-model").unwrap();
+        let named = crate::discovery::NamedWorkers {
+            worker: None,
+            prefill: Some(8),
+        };
+        // The only prefill worker is held: no automatic request, and the named one is ready.
+        assert!(!model.has_ready_workers());
+        assert!(model.has_ready_workers_for(named));
+
+        commit("prefill-2", 9, WorkerType::Prefill, true);
+        assert_eq!(prefill_router.unwrap().target_endpoint_id(), None);
+        assert!(!model.has_ready_workers_for(named));
+        runtime.shutdown();
     }
 
     #[tokio::test]

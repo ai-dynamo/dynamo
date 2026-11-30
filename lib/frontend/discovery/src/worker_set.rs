@@ -606,6 +606,20 @@ impl WorkerSet {
         }
     }
 
+    /// Whether this set's prefill hop is bound to `prefill`, a Prefill WorkerSet. False for a
+    /// set with no prefill hop, such as an aggregated one, and for a decode set whose prefill
+    /// target topology reconciliation has cleared.
+    pub(crate) fn prefill_hop_targets(&self, prefill: &WorkerSet) -> bool {
+        let (Some(router), Some(target), Some(endpoint)) = (
+            &self.prefill_router,
+            prefill.topology_target(),
+            prefill.endpoint_id(),
+        ) else {
+            return false;
+        };
+        router.targets_group(&target.group, endpoint)
+    }
+
     pub(crate) fn decision_admissions(&self) -> Option<&watch::Receiver<Vec<u64>>> {
         self.topology_target
             .as_ref()
