@@ -237,33 +237,51 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn worker_config_carries_the_common_settings() {
+        // Every flag that `worker_config` maps, at a value that is not its default.
         let args = TestArgs::try_parse_from([
             "test",
+            "--request-plane",
+            "tcp",
             "--namespace",
             "ns",
             "--component",
             "custom",
             "--endpoint",
             "tokens",
+            "--endpoint-types",
+            "completions",
+            "--custom-jinja-template",
+            "template.jinja",
             "--dyn-tool-call-parser",
             "hermes",
             "--dyn-reasoning-parser",
             "qwen3",
+            "--exclude-tools-when-tool-choice-none",
+            "false",
             "--disaggregation-mode",
             "decode",
+            "--route-to-encoder",
             "--enable-rl",
         ])
         .unwrap();
         let config = args.common.worker_config();
+        assert_eq!(config.runtime.request_plane.as_deref(), Some("tcp"));
         // `DYN_NAMESPACE_WORKER_SUFFIX` would append to the namespace.
         if std::env::var_os("DYN_NAMESPACE_WORKER_SUFFIX").is_none() {
             assert_eq!(config.namespace, "ns");
         }
         assert_eq!(config.component, "custom");
         assert_eq!(config.endpoint, "tokens");
+        assert_eq!(config.endpoint_types, "completions");
+        assert_eq!(
+            config.custom_jinja_template.as_deref(),
+            Some(std::path::Path::new("template.jinja"))
+        );
         assert_eq!(config.tool_call_parser.as_deref(), Some("hermes"));
         assert_eq!(config.reasoning_parser.as_deref(), Some("qwen3"));
+        assert!(!config.exclude_tools_when_tool_choice_none);
         assert!(config.disaggregation_mode.is_decode());
+        assert!(config.route_to_encoder);
         assert!(config.enable_rl);
         // Engine-reported settings are the backend's to fill in.
         assert!(config.model_name.is_empty());
