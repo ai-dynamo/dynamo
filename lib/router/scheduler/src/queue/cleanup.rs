@@ -394,12 +394,8 @@ impl<
                             .is_some_and(|request_id| unmanaged_request_ids.contains(request_id))
                     });
                 removed_ready_head |= class_head_removed;
-                let lost_entries = !removed.is_empty();
                 for entry in removed {
                     self.class_counters[class_index].sub(entry.snapshot());
-                }
-                if lost_entries {
-                    self.rearm_class_timer(class_index);
                 }
             }
         }

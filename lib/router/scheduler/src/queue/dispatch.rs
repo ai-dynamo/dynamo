@@ -359,7 +359,6 @@ impl<
                 self.admit_one(context, queued.request, Instant::now(), prepared)
             };
             self.pending.settle(charge, admission != Admission::Refused);
-            self.rearm_class_timer(class_index);
             // Every sender is gone, so the actor stops next.
             if stopping {
                 break;

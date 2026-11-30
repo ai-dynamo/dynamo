@@ -7,7 +7,7 @@
 //! booking cleanup in `cleanup`.
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
@@ -335,60 +335,6 @@ impl QueueEligibility {
     }
 }
 
-/// One expiry timer per class queue, armed at the earliest due time at which an entry of that
-/// class expires. A single ordered index over the armed timers lets the actor wait for the
-/// earliest without scanning classes.
-struct ClassTimers {
-    armed: Vec<Option<Instant>>,
-    by_deadline: BTreeSet<(Instant, usize)>,
-}
-
-impl ClassTimers {
-    fn new(class_count: usize) -> Self {
-        Self {
-            armed: vec![None; class_count],
-            by_deadline: BTreeSet::new(),
-        }
-    }
-
-    /// Arms the class timer at `due_at`, replacing its previous deadline; `None` disarms it.
-    fn arm(&mut self, class_index: usize, due_at: Option<Instant>) {
-        let armed = &mut self.armed[class_index];
-        if *armed == due_at {
-            return;
-        }
-        if let Some(previous) = armed.take() {
-            self.by_deadline.remove(&(previous, class_index));
-        }
-        if let Some(due_at) = due_at {
-            self.by_deadline.insert((due_at, class_index));
-        }
-        *armed = due_at;
-    }
-
-    /// Moves the class timer to `due_at` if that is earlier: an arrival can only advance it.
-    fn arm_if_earlier(&mut self, class_index: usize, due_at: Instant) {
-        if self.armed[class_index].is_none_or(|armed| due_at < armed) {
-            self.arm(class_index, Some(due_at));
-        }
-    }
-
-    fn next_deadline(&self) -> Option<Instant> {
-        self.by_deadline.first().map(|&(due_at, _)| due_at)
-    }
-
-    /// Disarms and returns a class whose timer is due at `now`, earliest deadline first.
-    fn pop_due(&mut self, now: Instant) -> Option<usize> {
-        let &(due_at, class_index) = self.by_deadline.first()?;
-        if due_at > now {
-            return None;
-        }
-        self.by_deadline.pop_first();
-        self.armed[class_index] = None;
-        Some(class_index)
-    }
-}
-
 /// What admission needs besides the request, for the direct and queued paths alike.
 struct AdmissionContext {
     class_index: usize,
@@ -619,7 +565,6 @@ struct SchedulerQueueActor<
 > {
     commands: CommandInbox,
     pending: PolicyQueue<QueuedRequest>,
-    class_timers: ClassTimers,
     cleanup: Arc<AdmissionCleanup>,
     capacity_updates: Arc<CapacityUpdates>,
     capacity_workers: FxHashSet<WorkerWithDpRank>,
@@ -865,7 +810,6 @@ impl<
         let actor = SchedulerQueueActor {
             commands: CommandInbox::new(admission_rx),
             pending,
-            class_timers: ClassTimers::new(profile.classes().len()),
             cleanup: Arc::clone(&cleanup),
             capacity_updates: Arc::clone(&actor_wake),
             capacity_workers: FxHashSet::default(),
@@ -3480,6 +3424,20 @@ mod tests {
         assert_eq!(actor.gate_recheck_at, Some(until));
     }
 
+    impl<
+        P: SequencePublisher,
+        C: WorkerConfigLike,
+        Sel: WorkerSelector<C>,
+        RF: OverlapScoresRefresh,
+    > SchedulerQueueActor<P, C, Sel, RF>
+    {
+        fn due_times(&self) -> Vec<Option<Instant>> {
+            (0..self.pending.class_count())
+                .map(|class_index| self.pending.next_due_at(class_index))
+                .collect()
+        }
+    }
+
     // The caller drives this actor directly. Its hints are separate from the
     // idle actor spawned by make_queue, so tests control notification ordering.
     fn actor_for_test(
@@ -3507,7 +3465,6 @@ mod tests {
             // Commands go to the queue's own actor; this one sees a closed channel.
             commands: CommandInbox::new(mpsc::channel(1).1),
             pending: PolicyQueue::with_class_budget_expiry(&queue.profile),
-            class_timers: ClassTimers::new(queue.profile.classes().len()),
             cleanup: Arc::clone(&queue.cleanup),
             capacity_updates: Arc::new(CapacityUpdates::new()),
             capacity_workers: FxHashSet::default(),
@@ -5579,7 +5536,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn edf_class_budget_expires_a_queued_request_on_its_own_timer() {
+    async fn edf_class_budget_expires_a_queued_request_at_its_due_time() {
         let profile = policy_profile(
             None,
             vec![PolicyClassConfig {
@@ -5598,7 +5555,7 @@ mod tests {
         active_rx.await.unwrap().unwrap();
 
         // The worker stays busy until 300 ms. The request arriving at 10 ms is rejected at
-        // its 110 ms due time by its class timer: nothing else wakes the actor.
+        // its 110 ms due time, which the actor sleeps until: nothing else wakes it.
         tokio::time::advance(Duration::from_millis(10)).await;
         let (expires, expires_rx) = make_request("expires", 64);
         queue.enqueue(expires).await;
@@ -6761,7 +6718,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn class_queues_expire_on_independent_timers() {
+    async fn class_queues_expire_at_their_own_due_times() {
         let profile = policy_profile(
             Some("fast"),
             vec![
@@ -6793,12 +6750,12 @@ mod tests {
         let millis = Duration::from_millis;
         let active = enqueue_to_class(&queue, "active", "fast", None, None).await;
         active.await.unwrap().unwrap();
-        // The worker stays busy, so only the class timers wake the actor.
+        // The worker stays busy, so only the classes' due times wake the actor.
         let fast = enqueue_to_class(&queue, "fast", "fast", None, None).await;
         let medium = enqueue_to_class(&queue, "medium", "medium", None, None).await;
         let slow = enqueue_to_class(&queue, "slow", "slow", None, None).await;
         tokio::time::advance(millis(10)).await;
-        // An earlier deadline moves only the slow queue's timer.
+        // An earlier deadline moves only the slow queue's due time.
         let slow_explicit = enqueue_to_class(
             &queue,
             "slow-explicit",
@@ -6819,7 +6776,7 @@ mod tests {
         assert_eq!(rejected_after(medium_later, start).await, millis(220));
         assert_eq!(rejected_after(fast_later, start).await, millis(220));
         assert_eq!(rejected_after(slow, start).await, millis(300));
-        // An emptied queue's timer rearms when an arrival refills it.
+        // An emptied queue has a due time again when an arrival refills it.
         let refill = enqueue_to_class(&queue, "refill", "fast", None, None).await;
         assert_eq!(rejected_after(refill, start).await, millis(400));
 
@@ -6832,7 +6789,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn class_timer_follows_its_queue_head_through_cancellation_and_refill() {
+    async fn next_due_time_follows_its_queue_head_through_cancellation_and_refill() {
         let profile = policy_profile(
             None,
             vec![PolicyClassConfig {
@@ -6858,7 +6815,7 @@ mod tests {
         assert!(actor.handle_enqueue(active, None, None, None, None, active_metadata));
         actor.handle_update(None, Some(RecheckScope::All)).await;
         active_rx.try_recv().unwrap().unwrap();
-        assert_eq!(actor.class_timers.armed[0], None);
+        assert_eq!(actor.pending.next_due_at(0), None);
 
         let head_transfer = Arc::new(AdmissionLifecycleTransfer::new("head".to_string()));
         let (head, mut head_rx) = make_request("head", 64);
@@ -6871,14 +6828,14 @@ mod tests {
             None,
             head_metadata
         ));
-        assert_eq!(actor.class_timers.armed[0], at(100));
+        assert_eq!(actor.pending.next_due_at(0), at(100));
         tokio::time::advance(Duration::from_millis(50)).await;
         let (later, mut later_rx) = make_request("later", 64);
         let later_metadata = metadata(&later);
         assert!(actor.handle_enqueue(later, None, None, None, None, later_metadata));
-        assert_eq!(actor.class_timers.armed[0], at(100));
+        assert_eq!(actor.pending.next_due_at(0), at(100));
 
-        // Cancelling the head moves the timer to its successor's due time.
+        // Cancelling the head moves the class's due time to its successor's.
         actor
             .cleanup
             .enqueue(SchedulerCleanupTarget::AdmissionLifecycle(head_transfer));
@@ -6887,7 +6844,7 @@ mod tests {
             head_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         ));
-        assert_eq!(actor.class_timers.armed[0], at(150));
+        assert_eq!(actor.pending.next_due_at(0), at(150));
         // The head's old due time passes without a rejection.
         tokio::time::advance(Duration::from_millis(50)).await;
         actor.handle_update(None, Some(RecheckScope::All)).await;
@@ -6901,13 +6858,12 @@ mod tests {
             later_rx.try_recv(),
             Ok(Err(KvSchedulerError::DeadlineExceeded))
         ));
-        assert_eq!(actor.class_timers.armed[0], None);
-        assert!(actor.class_timers.by_deadline.is_empty());
+        assert_eq!(actor.pending.next_due_at(0), None);
 
         let (refill, _refill_rx) = make_request("refill", 64);
         let refill_metadata = metadata(&refill);
         assert!(actor.handle_enqueue(refill, None, None, None, None, refill_metadata));
-        assert_eq!(actor.class_timers.armed[0], at(250));
+        assert_eq!(actor.pending.next_due_at(0), at(250));
         // The cancelled head was never counted as a rejection.
         assert_eq!(class_outcomes(&queue, 0), (4, 1, 0));
         slots.free(&"active".to_string(), decay_now()).unwrap();
@@ -7031,9 +6987,9 @@ mod tests {
         queue.update().await;
         assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
 
-        // The other queue's timer fires during the stalled refresh, before the refresh timeout.
-        // That queue rejects its own overdue request on time while the refresh keeps running, and
-        // the candidate, which has no due time, is neither expired nor admitted.
+        // The other queue's due time passes during the stalled refresh, before the refresh
+        // timeout. That queue rejects its own overdue request on time while the refresh keeps
+        // running, and the candidate, which has no due time, is neither expired nor admitted.
         assert_eq!(
             rejected_after(budgeted, start).await,
             Duration::from_millis(11_100)
@@ -7837,8 +7793,8 @@ mod tests {
             Some(Arc::clone(&leaving_transfer)),
             at(150)
         ));
-        // A class timer arms only at a due time that its class enforces.
-        assert_eq!(actor.class_timers.armed, [at(100), at(150), at(200)]);
+        // A class reports a due time only when it enforces one.
+        assert_eq!(actor.due_times(), [at(100), at(150), at(200)]);
 
         actor
             .cleanup
@@ -7848,7 +7804,7 @@ mod tests {
             leaving_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         ));
-        assert_eq!(actor.class_timers.armed, [at(100), None, at(200)]);
+        assert_eq!(actor.due_times(), [at(100), None, at(200)]);
 
         // At the class budget, only the opted-in class rejects its waiting head.
         tokio::time::advance(Duration::from_millis(100)).await;
@@ -7870,7 +7826,7 @@ mod tests {
             hidden_rx.try_recv(),
             Ok(Err(KvSchedulerError::DeadlineExceeded))
         ));
-        assert_eq!(actor.class_timers.armed, [None, None, None]);
+        assert_eq!(actor.due_times(), [None, None, None]);
         assert_eq!(actor.pending.pending_count(), 2);
         // Each class counts its own rejections, and none for the caller that left.
         assert_eq!(class_outcomes(&queue, 0), (1, 1, 0));
@@ -8068,7 +8024,7 @@ mod tests {
                             arrival_rx.as_mut().unwrap().try_recv(),
                             Err(oneshot::error::TryRecvError::Empty)
                         ));
-                        assert_eq!(actor.class_timers.armed, [at(199), None]);
+                        assert_eq!(actor.due_times(), [at(199), None]);
                         assert_eq!(class_outcomes(&queue, 0), (3, 1, 0));
                     }
                     "own-deadline-first" => {
@@ -8096,14 +8052,14 @@ mod tests {
                     }
                 }
                 if case != "takes-the-freed-slot" {
-                    // Its class timer still rejects the held entry.
-                    assert_eq!(actor.class_timers.armed, [at(100), None]);
+                    // Its due time still rejects the held entry.
+                    assert_eq!(actor.due_times(), [at(100), None]);
                     actor.handle_update(None, Some(RecheckScope::All)).await;
                     assert!(matches!(
                         held_rx.try_recv(),
                         Ok(Err(KvSchedulerError::DeadlineExceeded))
                     ));
-                    assert_eq!(actor.class_timers.armed, [None, None]);
+                    assert_eq!(actor.due_times(), [None, None]);
                 }
             }
         }
@@ -8197,7 +8153,7 @@ mod tests {
                     arrival_rx.try_recv(),
                     Err(oneshot::error::TryRecvError::Empty)
                 ));
-                assert_eq!(actor.class_timers.armed, [at(1000), None]);
+                assert_eq!(actor.due_times(), [at(1000), None]);
                 assert_eq!(class_outcomes(&queue, 0), (4, 2, 0));
             } else {
                 // Nothing else of the class was due when the limit judged again: it stands.
@@ -8209,7 +8165,7 @@ mod tests {
                     arrival_rx.try_recv(),
                     Ok(Err(KvSchedulerError::QueueRejected(_)))
                 ));
-                assert_eq!(actor.class_timers.armed, [at(500), None]);
+                assert_eq!(actor.due_times(), [at(500), None]);
                 assert_eq!(class_outcomes(&queue, 0), (4, 1, 1));
             }
         }
@@ -8304,7 +8260,7 @@ mod tests {
                 "{case}"
             );
             assert_eq!((queue.pending_count(), queue.pending_isl_tokens()), (0, 0));
-            assert_eq!(actor.class_timers.armed, [None, None], "{case}");
+            assert_eq!(actor.due_times(), [None, None], "{case}");
             let outcomes = match case {
                 "arrival-expired" => (4, 2, 0),
                 "arrival-cancelled" => (4, 1, 0),
@@ -8324,8 +8280,8 @@ mod tests {
     }
 
     /// An arrival whose enqueue expires the root of a blocked session lane drains that lane's
-    /// next head, though no capacity change was recorded and the expiry left no class timer
-    /// armed. Otherwise the successor would wait for a capacity change or for a full recheck,
+    /// next head, though no capacity change was recorded and the expiry left the class no
+    /// due time. Otherwise the successor would wait for a capacity change or for a full recheck,
     /// which the scheduler's periodic queue update runs.
     #[tokio::test(start_paused = true)]
     async fn an_arrival_drains_the_session_lane_its_expiry_unblocked() {
@@ -8402,7 +8358,7 @@ mod tests {
                 ),
                 "{case}"
             );
-            assert_eq!(actor.class_timers.armed, [None], "{case}");
+            assert_eq!(actor.due_times(), [None], "{case}");
             assert_eq!(ready, Drain::Enqueued, "{case}");
 
             // The drain the actor loop runs for the arrival, with no capacity event or update,
@@ -8503,7 +8459,7 @@ mod tests {
                 "{case}"
             );
             // Before any drain, the arrival is rejected (uncounted when its caller left) and never
-            // entered the queue, its pending counts or its class timer: only the successor waits.
+            // entered the queue, its pending counts or its due times: only the successor waits.
             if let Some(arrival_rx) = arrival_rx.as_mut() {
                 assert!(
                     matches!(
@@ -8524,7 +8480,7 @@ mod tests {
                 (1, 16),
                 "{case}"
             );
-            assert_eq!(actor.class_timers.armed, [None, None], "{case}");
+            assert_eq!(actor.due_times(), [None, None], "{case}");
             let due_time_passed = if case == "caller-left" { 1 } else { 2 };
             assert_eq!(class_outcomes(&queue, 0), (4, due_time_passed, 0), "{case}");
             // The rejection still reports the head that expiry exposed, and the drain the actor
