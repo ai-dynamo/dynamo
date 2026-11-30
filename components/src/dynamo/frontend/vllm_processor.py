@@ -1400,9 +1400,11 @@ class VllmProcessor:
                     break
 
                 prompt_logprobs.update(engine_response)
+                # Parsers may emit another choice or buffer all visible output.
+                # Attribute these tokens to the routed engine frame itself.
                 engine_report = {
                     key: engine_response[key]
-                    for key in ("completion_usage", "engine_data")
+                    for key in ("completion_usage", "engine_data", "routing_data")
                     if engine_response.get(key) is not None
                 }
 

@@ -28,6 +28,7 @@ use dynamo_frontend_protocols::openai::chat_completions::{
 };
 use dynamo_frontend_protocols::worker::FinishReason;
 use dynamo_frontend_protocols::worker::llm_backend::BackendOutput;
+use dynamo_frontend_protocols::worker::timing::RoutingData;
 
 type Chunk = NvCreateChatCompletionStreamResponse;
 
@@ -53,6 +54,8 @@ pub struct ParsedOutput {
     completion_usage: Option<CompletionUsage>,
     /// The engine's `engine_data`, as it sent it.
     engine_data: Option<Box<serde_json::Value>>,
+    /// Routing attribution of the engine frame whose tokens this step accounts for.
+    routing_data: Option<Box<RoutingData>>,
     /// Reasoning tokens this choice has generated so far, when the processor's parser counts
     /// them. Used where the engine reports none. The step that ends the choice is enough.
     reasoning_tokens: Option<u32>,
@@ -97,7 +100,7 @@ impl ParsedOutput {
             encoder_result: None,
             worker_trace_link: None,
             engine_data: self.engine_data,
-            routing_data: None,
+            routing_data: self.routing_data,
             jailed_text: None,
         };
         let parts = MessageParts {
@@ -423,6 +426,81 @@ mod tests {
         assert_eq!(usage["prompt_tokens"], 3);
         assert_eq!(usage["completion_tokens"], 4);
         assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 2);
+    }
+
+    #[tokio::test]
+    async fn parsed_steps_preserve_per_choice_routing_and_metrics() {
+        let choices: [serde_json::Value; 2] = std::array::from_fn(|index| {
+            serde_json::json!({
+                "index": index,
+                "worker_id": {
+                    "prefill_worker_id": 10 + index,
+                    "prefill_dp_rank": index,
+                    "decode_worker_id": 20 + index,
+                    "decode_dp_rank": index,
+                },
+                "prefill_worker_type": "prefill",
+                "decode_worker_type": "decode",
+            })
+        });
+        let items = [
+            (1, vec![101], None, None),
+            (0, vec![102, 103], Some("visible"), Some("length")),
+            (1, vec![], Some("buffered"), Some("length")),
+        ]
+        .into_iter()
+        .map(|(index, token_ids, content, finish_reason)| {
+            step(serde_json::json!({
+                "index": index,
+                "token_ids": token_ids,
+                "delta": content.map(|text| serde_json::json!({"content": text})),
+                "finish_reason": finish_reason,
+                "routing_data": {"choice": choices[index]},
+            }))
+        })
+        .collect();
+        let (chunks, _) = respond_annotated(
+            serde_json::json!({
+                "n": 2,
+                "stream": true,
+                "stream_options": {"include_usage": true},
+                "nvext": {"extra_fields": ["worker_id"]},
+            }),
+            items,
+        )
+        .await;
+
+        assert_eq!(chunks.len(), 4);
+        assert!(chunks.iter().all(|chunk| chunk.error.is_none()));
+        for (chunk, (index, chunk_tokens, output_tokens)) in
+            chunks.iter().zip([(1, 1, 1), (0, 2, 3), (1, 0, 3)])
+        {
+            let data = chunk.data.as_ref().unwrap();
+            let metrics = data.llm_metrics.as_ref().unwrap();
+            assert_eq!(
+                serde_json::to_value(&metrics.choice).unwrap(),
+                choices[index]
+            );
+            assert_eq!(metrics.input_tokens, 3);
+            assert_eq!(metrics.chunk_tokens, chunk_tokens);
+            assert_eq!(metrics.output_tokens, output_tokens);
+            assert_eq!(data.inner.choices[0].index, index as u32);
+            assert_eq!(
+                data.nvext.as_ref().unwrap()["worker_id"],
+                choices[index]["worker_id"]
+            );
+        }
+        let usage = chunks[3]
+            .data
+            .as_ref()
+            .unwrap()
+            .inner
+            .usage
+            .as_ref()
+            .unwrap();
+        assert_eq!(usage.prompt_tokens, 3);
+        assert_eq!(usage.completion_tokens, 3);
+        assert_eq!(usage.total_tokens, 6);
     }
 
     /// A choice cancelled after a partial tool call reports `stop`, not `tool_calls`.
