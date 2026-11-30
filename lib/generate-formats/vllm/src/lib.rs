@@ -572,7 +572,7 @@ impl GenerateFormat for VllmFormat {
                 } else {
                     VllmExchange::Unary {
                         options: request.response_options(),
-                        aggregator: GenerateAggregator::new(request_id.clone()),
+                        aggregator: Box::new(GenerateAggregator::new(request_id.clone())),
                     }
                 };
                 let request = preprocessed_from_generate(
@@ -598,7 +598,7 @@ impl GenerateFormat for VllmFormat {
 
 enum VllmExchange {
     Unary {
-        aggregator: GenerateAggregator,
+        aggregator: Box<GenerateAggregator>,
         options: GenerateResponseOptions,
     },
     Stream(GenerateStreamer),
@@ -636,8 +636,10 @@ impl GenerateExchange for VllmExchange {
                 aggregator,
                 options,
             } => {
-                let aggregator =
-                    std::mem::replace(aggregator, GenerateAggregator::new(String::new()));
+                let aggregator = *std::mem::replace(
+                    aggregator,
+                    Box::new(GenerateAggregator::new(String::new())),
+                );
                 let response = aggregator
                     .finish(*options)
                     .map_err(|error| DynamoError::from(error.as_ref()))?;
