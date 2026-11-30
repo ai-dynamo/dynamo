@@ -84,19 +84,6 @@ impl HasTokenIds for LLMEngineOutput {
     }
 }
 
-/// Rebuilds a request whose engine-native format owns state the canonical
-/// fields do not carry, such as a `/generate` body's own token budget.
-pub(crate) trait RequestContinuation: Send + Sync {
-    /// Update the engine-native body for the attempt after `delivered_tokens`
-    /// generated tokens, once the canonical fields have been rebased; `Err`
-    /// says why the request cannot continue.
-    fn next_attempt(
-        &self,
-        delivered_tokens: usize,
-        request: &mut PreprocessedRequest,
-    ) -> Result<(), String>;
-}
-
 /// A classifier decision is terminal even when its client-visible error type
 /// would normally identify a retryable worker failure.
 #[derive(Debug, thiserror::Error)]
@@ -258,7 +245,7 @@ pub struct Migration {
     max_seq_len: Option<u32>,
     model_name: Arc<String>,
     metrics: Arc<Metrics>,
-    /// A request migrates only when it carries a [`RequestContinuation`].
+    /// A request migrates only when it carries a [`RequestContinuation`](crate::protocols::common::preprocessor::RequestContinuation).
     requires_continuation: bool,
 }
 
@@ -286,7 +273,7 @@ impl Migration {
 
     /// For a pipeline whose requests carry engine-native state that canonical
     /// replay does not rebuild: a request migrates only when its format
-    /// supplies a [`RequestContinuation`].
+    /// supplies a [`RequestContinuation`](crate::protocols::common::preprocessor::RequestContinuation).
     pub fn requiring_continuation(
         mdc: &ModelDeploymentCard,
         migration_limit: u32,
@@ -1468,7 +1455,7 @@ mod tests {
 
     struct RefusingContinuation;
 
-    impl RequestContinuation for RefusingContinuation {
+    impl crate::protocols::common::preprocessor::RequestContinuation for RefusingContinuation {
         fn next_attempt(&self, _: usize, _: &mut PreprocessedRequest) -> Result<(), String> {
             Err("the test format refuses".to_string())
         }

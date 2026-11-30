@@ -136,6 +136,20 @@ pub struct TraceLink {
     pub span_id: String,
 }
 
+/// Rebuilds a request whose engine-native format owns state the canonical
+/// fields do not carry, such as a `/generate` body's own token budget. The
+/// service that owns the format implements it; the migration operator calls it.
+pub(crate) trait RequestContinuation: Send + Sync {
+    /// Update the engine-native body for the attempt after `delivered_tokens`
+    /// generated tokens, once the canonical fields have been rebased; `Err`
+    /// says why the request cannot continue.
+    fn next_attempt(
+        &self,
+        delivered_tokens: usize,
+        request: &mut PreprocessedRequest,
+    ) -> Result<(), String>;
+}
+
 /// One attempt's remote prefill booking, releasable before the attempt that
 /// made it completes. The router that made the booking implements this;
 /// [`MigrationState`] only parks the handle for a committed retry to run.
@@ -435,11 +449,11 @@ pub struct PreprocessedRequest {
     pub(crate) migration_state: Option<MigrationState>,
 
     /// Updates the engine-native body for a migration retry. On a pipeline
-    /// built with [`crate::migration::Migration::requiring_continuation`], a
-    /// request without one does not migrate. Frontend-only.
+    /// built with `Migration::requiring_continuation`, a request without one
+    /// does not migrate. Frontend-only.
     #[builder(default)]
     #[serde(skip)]
-    pub(crate) continuation: Option<Arc<dyn crate::migration::RequestContinuation>>,
+    pub(crate) continuation: Option<Arc<dyn RequestContinuation>>,
 
     /// Set when remote prefill has staged KV blocks that only this request's
     /// decode worker can release, so the decode leg must reach that worker even
