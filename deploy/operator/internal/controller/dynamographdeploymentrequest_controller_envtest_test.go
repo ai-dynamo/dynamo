@@ -614,10 +614,12 @@ var _ = Describe("DynamoGraphDeploymentRequest Controller", func() {
 				Name:      dgdrName,
 				Namespace: namespace,
 				Spec: nvidiacomv1beta1.DynamoGraphDeploymentRequestSpec{
-					Model:           "test-model",
-					Backend:         "vllm",
-					Image:           "test-profiler:1.1.0",
-					Unauthenticated: new(true),
+					Model:   "test-model",
+					Backend: "vllm",
+					Image:   "test-profiler:1.1.0",
+					Overrides: &nvidiacomv1beta1.OverridesSpec{
+						OmitHuggingFaceTokenSecretRefs: true,
+					},
 					Hardware: &nvidiacomv1beta1.HardwareSpec{
 						NumGPUsPerNode: ptr.To[int32](8),
 						GPUSKU:         nvidiacomv1beta1.GPUSKUTypeH100SXM,

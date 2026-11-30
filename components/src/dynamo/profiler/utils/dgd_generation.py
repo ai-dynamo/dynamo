@@ -200,7 +200,7 @@ def apply_unauthenticated_mode(dgdr, config_dict: dict) -> None:
     entries and env valueFrom secretKeyRef entries. The default keeps the
     reference required, preserving the wait-for-credentials behavior.
     """
-    if not dgdr.unauthenticated:
+    if not _omit_hf_token_secret_refs(dgdr):
         return
     components = config_dict.get("spec", {}).get("components", [])
     if not isinstance(components, list):
@@ -225,6 +225,10 @@ def finalize_unauthenticated_output(dgdr, final_config: Any) -> Any:
     dgd_doc = final_config[-1] if isinstance(final_config, list) else final_config
     apply_unauthenticated_mode(dgdr, dgd_doc)
     return final_config
+
+
+def _omit_hf_token_secret_refs(dgdr) -> bool:
+    return bool(dgdr.overrides and dgdr.overrides.omitHuggingFaceTokenSecretRefs)
 
 
 def _is_hf_token_secret_ref(ref: Any) -> bool:

@@ -1492,7 +1492,7 @@ func (r *DynamoGraphDeploymentRequestReconciler) validateGPUHardwareInfo(ctx con
 }
 
 func huggingFaceTokenEnv(dgdr *nvidiacomv1beta1.DynamoGraphDeploymentRequest) []corev1.EnvVar {
-	if ptr.Deref(dgdr.Spec.Unauthenticated, false) {
+	if dgdr.Spec.Overrides != nil && dgdr.Spec.Overrides.OmitHuggingFaceTokenSecretRefs {
 		return nil
 	}
 	return []corev1.EnvVar{

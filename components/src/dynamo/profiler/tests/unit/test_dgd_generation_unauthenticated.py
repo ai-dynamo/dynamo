@@ -30,11 +30,12 @@ pytestmark = [
 _BACKENDS = ["vllm", "sglang", "trtllm"]
 
 
-def _dgdr(unauthenticated: bool | None) -> DynamoGraphDeploymentRequestSpec:
-    kwargs = {}
-    if unauthenticated is not None:
-        kwargs["unauthenticated"] = unauthenticated
-    return DynamoGraphDeploymentRequestSpec(**kwargs)
+def _dgdr(omit_secret_refs: bool | None) -> DynamoGraphDeploymentRequestSpec:
+    if omit_secret_refs is None:
+        return DynamoGraphDeploymentRequestSpec()
+    return DynamoGraphDeploymentRequestSpec(
+        overrides={"omitHuggingFaceTokenSecretRefs": omit_secret_refs}
+    )
 
 
 def _secret_refs(config: dict, component_name: str, container_name: str) -> list[str]:
@@ -57,12 +58,12 @@ def _secret_refs(config: dict, component_name: str, container_name: str) -> list
 
 @pytest.mark.parametrize("backend", _BACKENDS)
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
-@pytest.mark.parametrize("unauthenticated", [None, False])
+@pytest.mark.parametrize("omit_secret_refs", [None, False])
 def test_authenticated_requests_keep_required_secret_reference(
-    backend: str, mode: str, unauthenticated: bool | None
+    backend: str, mode: str, omit_secret_refs: bool | None
 ) -> None:
     config = load_dgd_template(backend, mode)
-    dgdr = _dgdr(unauthenticated)
+    dgdr = _dgdr(omit_secret_refs)
 
     apply_unauthenticated_mode(dgdr, config)
 
@@ -89,7 +90,7 @@ def test_unauthenticated_removes_secret_reference_from_all_containers(
     backend: str, mode: str
 ) -> None:
     config = load_dgd_template(backend, mode)
-    dgdr = _dgdr(unauthenticated=True)
+    dgdr = _dgdr(omit_secret_refs=True)
 
     apply_unauthenticated_mode(dgdr, config)
 
@@ -120,7 +121,7 @@ def test_unauthenticated_preserves_other_env_from_entries() -> None:
         {"configMapRef": {"name": "extra-env", "optional": True}}
     )
 
-    apply_unauthenticated_mode(_dgdr(unauthenticated=True), config)
+    apply_unauthenticated_mode(_dgdr(omit_secret_refs=True), config)
 
     env_from = frontend_container["envFrom"]
     assert {"configMapRef": {"name": "extra-env", "optional": True}} in env_from
@@ -133,7 +134,7 @@ def test_unauthenticated_preserves_other_env_from_entries() -> None:
 def test_unauthenticated_strips_mocker_template() -> None:
     config = load_dgd_template("mocker", "disagg")
 
-    apply_unauthenticated_mode(_dgdr(unauthenticated=True), config)
+    apply_unauthenticated_mode(_dgdr(omit_secret_refs=True), config)
 
     for component in config["spec"]["components"]:
         containers = (
@@ -151,7 +152,7 @@ class _Ops:
 
 def test_assemble_final_config_applies_unauthenticated_mode() -> None:
     config = load_dgd_template("vllm", "agg")
-    dgdr = _dgdr(unauthenticated=True)
+    dgdr = _dgdr(omit_secret_refs=True)
 
     assembled = assemble_final_config(
         dgdr,
@@ -192,7 +193,7 @@ def test_unauthenticated_strips_init_containers() -> None:
         }
     ]
 
-    apply_unauthenticated_mode(_dgdr(unauthenticated=True), config)
+    apply_unauthenticated_mode(_dgdr(omit_secret_refs=True), config)
 
     init_container = pod_spec["initContainers"][0]
     assert init_container["envFrom"] == [{"configMapRef": {"name": "keep-me"}}]
@@ -211,14 +212,14 @@ def test_unauthenticated_strips_env_secret_key_ref() -> None:
         {"name": "KEEP_ME", "value": "1"},
     ]
 
-    apply_unauthenticated_mode(_dgdr(unauthenticated=True), config)
+    apply_unauthenticated_mode(_dgdr(omit_secret_refs=True), config)
 
     assert container["env"] == [{"name": "KEEP_ME", "value": "1"}]
 
 
 def test_finalize_strips_override_reintroduced_reference(monkeypatch) -> None:
     config = load_dgd_template("vllm", "agg")
-    dgdr = _dgdr(unauthenticated=True)
+    dgdr = _dgdr(omit_secret_refs=True)
 
     def _override_readds_reference(materialized, _override):
         container = _frontend(materialized)["podTemplate"]["spec"]["containers"][0]
@@ -273,7 +274,7 @@ def test_finalize_handles_multi_document_and_empty_output() -> None:
     config_map = {"apiVersion": "v1", "kind": "ConfigMap"}
 
     final = finalize_unauthenticated_output(
-        _dgdr(unauthenticated=True), [config_map, config]
+        _dgdr(omit_secret_refs=True), [config_map, config]
     )
 
     assert final[0] == config_map
@@ -282,5 +283,5 @@ def test_finalize_handles_multi_document_and_empty_output() -> None:
     assert "hf-token-secret" not in _secret_refs(
         final[1], frontend["name"], container["name"]
     )
-    assert finalize_unauthenticated_output(_dgdr(True), None) is None
-    assert finalize_unauthenticated_output(_dgdr(True), []) == []
+    assert finalize_unauthenticated_output(_dgdr(omit_secret_refs=True), None) is None
+    assert finalize_unauthenticated_output(_dgdr(omit_secret_refs=True), []) == []
