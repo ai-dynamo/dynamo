@@ -75,7 +75,7 @@ fn filter_calls_to_forced_tool_name(
     matched
 }
 
-async fn parse_complete_tool_output(
+pub(crate) async fn parse_complete_tool_output(
     content: &str,
     parser: &str,
     constraint: &crate::protocols::openai::GuidedToolConstraint,
