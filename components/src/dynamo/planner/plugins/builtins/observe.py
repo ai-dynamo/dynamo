@@ -66,10 +66,14 @@ class EnvironmentObservePlugin:
         worker_counts = None
         fpm_observations = None
         batch = None
+        request_flow = None
 
         if tick.need_traffic_metrics:
             if tick.use_full_traffic_metrics:
                 traffic = await self.environment.collect_traffic()
+                # Arrivals and completions of the window the pull covered,
+                # also when it gave no traffic observation.
+                request_flow = self.environment.metrics_state().request_flow()
             else:
                 traffic = await self.environment.collect_kv_hit_rate_observation(
                     tick.traffic_metrics_duration_s
@@ -124,6 +128,7 @@ class EnvironmentObservePlugin:
                 worker_counts=worker_counts,
                 fpm_observations=fpm_observations,
                 batch=batch,
+                request_flow=request_flow,
             )
         )
 

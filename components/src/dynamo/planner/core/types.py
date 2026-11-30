@@ -67,6 +67,21 @@ class TrafficObservation:
 
 
 @dataclass
+class RequestFlowObservation:
+    """Requests that entered and left the deployment over one interval.
+
+    Kept apart from ``TrafficObservation``, which a host builds for
+    throughput ticks only: the load loop takes a flow on any tick.
+    """
+
+    duration_s: float
+    arrivals: float
+    completions: float
+    # Mean end-to-end duration of the completed requests; None when unknown.
+    mean_request_duration_s: Optional[float] = None
+
+
+@dataclass
 class WorkerCounts:
     """Current worker inventory as reported by the adapter."""
 
@@ -457,6 +472,7 @@ class TickInput:
     worker_counts: Optional[WorkerCounts] = None
     fpm_observations: Optional[FpmObservations] = None
     batch: Optional[BatchSchedulingObservation] = None
+    request_flow: Optional[RequestFlowObservation] = None
 
 
 @dataclass

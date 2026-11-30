@@ -25,6 +25,7 @@ from requests import ConnectionError as RequestsConnectionError
 from requests import Timeout as RequestsTimeout
 
 from dynamo import prometheus_names
+from dynamo.planner.core.types import RequestFlowObservation
 from dynamo.runtime.logging import configure_dynamo_logging
 
 
@@ -62,6 +63,37 @@ class Metrics:
     d_load: Optional[float] = None
     kv_hit_rate: Optional[float] = None
     accept_length: Optional[float] = None
+    # Requests that completed over the last full traffic pull and the length
+    # of the window that pull covered, in seconds; None when unknown.
+    completed_req: Optional[float] = None
+    traffic_window_s: Optional[float] = None
+
+    def request_flow(self) -> Optional[RequestFlowObservation]:
+        """Requests that arrived (``num_req``) and completed
+        (``completed_req``) over the last traffic window.
+
+        None when a count or the window is unknown. The latency and length
+        averages are not needed: a window in which requests arrived and none
+        completed has a flow. ``request_duration`` is the mean request
+        duration when it is positive, else unknown.
+        """
+        arrivals, completions = self.num_req, self.completed_req
+        window_s = self.traffic_window_s
+        if arrivals is None or completions is None or window_s is None:
+            return None
+        if not (math.isfinite(arrivals) and math.isfinite(completions)):
+            return None
+        duration = self.request_duration
+        return RequestFlowObservation(
+            duration_s=window_s,
+            arrivals=arrivals,
+            completions=completions,
+            mean_request_duration_s=(
+                duration
+                if duration is not None and math.isfinite(duration) and duration > 0
+                else None
+            ),
+        )
 
     def normalize_idle_nans(self) -> list[str]:
         """Replace undefined averages only for a confirmed idle window."""
@@ -431,6 +463,53 @@ class PrometheusAPIClient:
             # An unreadable metric must degrade to unknown demand, not to no planner.
             logger.exception("Error getting avg request count; demand is UNKNOWN")
             return None
+
+    def get_completed_request_count(
+        self, interval: str, model_name: str
+    ) -> Optional[float]:
+        """Requests that completed over ``interval``, in any terminal status.
+
+        None when the count is unknown: no matching series, or the query
+        failed. Never raises.
+        """
+        try:
+            if self.metrics_source == "router":
+                ns = self.dynamo_namespace.replace("-", "_")
+                ns_filter = f'{prometheus_names.labels.NAMESPACE}="{ns}"'
+                router_requests_total = (
+                    f"{prometheus_names.name_prefix.COMPONENT}_"
+                    f"{prometheus_names.router.REQUESTS_TOTAL}"
+                )
+                result = self.prom.custom_query(
+                    query=(
+                        f"sum(increase({router_requests_total}{{{ns_filter}}}"
+                        f"[{interval}]))"
+                    )
+                )
+                completed = float(result[0]["value"][1]) if result else None
+            else:
+                requests_total_metric = self._frontend_metric_name(
+                    prometheus_names.frontend_service.REQUESTS_TOTAL
+                )
+                result = self.prom.custom_query(
+                    query=f"increase({requests_total_metric}[{interval}])"
+                )
+                completed = self._sum_frontend_metric(result, model_name)
+        except (
+            PrometheusApiClientException,
+            RequestsConnectionError,
+            RequestsTimeout,
+        ) as e:
+            logger.warning("Error getting completed request count: %s", e)
+            return None
+        except Exception:
+            # Never propagate: an unreadable count must degrade to an unknown
+            # request flow, not fail the traffic pull.
+            logger.exception("Unexpected error getting completed request count")
+            return None
+        if completed is None or not math.isfinite(completed) or completed < 0:
+            return None
+        return completed
 
     def get_avg_input_sequence_tokens(self, interval: str, model_name: str):
         if self.metrics_source == "router":

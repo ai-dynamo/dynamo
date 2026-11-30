@@ -593,8 +593,13 @@ class PlannerEnginePerfModel:
         include_queued_decode: bool = True,
         include_queued_prefill_as_kv: bool = False,
         add_next_request: bool = True,
+        expected: bool = False,
     ) -> Optional[float]:
         """Estimate next-request ITL in seconds from scheduled decode work.
+
+        ``expected`` (aggregated only) asks for the expected decode-pass
+        duration instead of a pass that carries a typical prefill; the
+        prefill-pass fraction grows with ``decode_scale`` (consolidation).
 
         AIS query failures are treated as unavailable estimates so load
         scaling can skip the current tick.
@@ -613,7 +618,12 @@ class PlannerEnginePerfModel:
             for fpm in metrics_by_rank
         ]
         try:
-            result = self._engine_model.get_scheduled_decode_itl(fpms)
+            if expected and self._worker_type == "aggregated":
+                result = self._engine_model.get_scheduled_decode_itl(
+                    fpms, expected=True, prefill_share_scale=decode_scale
+                )
+            else:
+                result = self._engine_model.get_scheduled_decode_itl(fpms)
         except _ENGINE_MODEL_EXCEPTIONS as e:
             logger.warning("AIS scheduled decode estimate failed: %s", e)
             return None
@@ -683,6 +693,15 @@ class PlannerEnginePerfModel:
         if self._engine_model is not None and self._engine_ready():
             return True
         return False
+
+    @property
+    def attention_dp_size(self) -> int:
+        """Attention-DP ranks of one worker that a capacity answer covers:
+        above 1 the answer is per worker, at 1 (also without a model) it is
+        per rank."""
+        if self._engine_model is None:
+            return 1
+        return self._engine_model.attention_dp_size
 
     @property
     def num_observations(self) -> int:
