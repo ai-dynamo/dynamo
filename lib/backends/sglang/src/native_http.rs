@@ -58,9 +58,9 @@ pub(crate) fn request(
     let mut body = payload
         .as_object()
         .cloned()
-        .ok_or_else(|| client::invalid_arg("extra_args.sglang_tito must be a JSON object"))?;
+        .ok_or_else(|| client::invalid_argument("extra_args.sglang_tito must be a JSON object"))?;
     if request.token_ids.is_empty() || request.prompt_embeds.is_some() {
-        return Err(client::invalid_arg(
+        return Err(client::invalid_argument(
             "native SGLang Generate requires token input",
         ));
     }
@@ -86,7 +86,7 @@ pub(crate) fn request(
         }
         let sampling = sampling
             .as_object_mut()
-            .ok_or_else(|| client::invalid_arg("sampling_params must be an object"))?;
+            .ok_or_else(|| client::invalid_argument("sampling_params must be an object"))?;
         sampling.insert("n".into(), Value::from(1));
         sampling.insert("max_new_tokens".into(), Value::from(1));
         sampling.remove("min_new_tokens");
@@ -241,7 +241,7 @@ fn build_http_client(connect_timeout: Duration) -> Result<reqwest::Client, Dynam
         .pool_idle_timeout(Duration::from_secs(2))
         .build()
         .map_err(|error| {
-            client::invalid_arg(format!("could not configure SGLang HTTP client: {error}"))
+            client::invalid_argument(format!("could not configure SGLang HTTP client: {error}"))
         })
 }
 
@@ -576,7 +576,7 @@ fn authentication_error(operation: &str, status: StatusCode) -> DynamoError {
 fn status_error(status: StatusCode, detail: String) -> DynamoError {
     let message = format!("SGLang /generate returned HTTP {status}: {detail}");
     if status.is_client_error() {
-        client::invalid_arg(message)
+        client::invalid_argument(message)
     } else if matches!(status.as_u16(), 502..=504) {
         client::cannot_connect(message)
     } else {

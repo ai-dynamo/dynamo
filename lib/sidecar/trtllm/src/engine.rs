@@ -256,37 +256,19 @@ impl TrtllmSidecarEngine {
         engine.allow_remote_media_urls = allow_remote_media_urls;
         // Off by default: TensorRT-LLM's xgrammar rejects several tag formats (NVIDIA/TensorRT-LLM#19913).
         let structural_tag = args.sidecar.common.structural_tag(false);
+        let base = args.sidecar.common.worker_config();
         let config = WorkerConfig {
-            runtime: args.sidecar.common.runtime,
-            namespace: args.sidecar.common.namespace,
-            // Every disaggregated role registers under its own component so
-            // the frontend can target each separately; only an aggregated
-            // worker uses the operator-configured one.
-            component: if mode == DisaggregationMode::Aggregated {
-                args.sidecar.common.component
-            } else {
-                mode.discovery_component().to_string()
-            },
-            endpoint: args.sidecar.common.endpoint,
-            endpoint_types: args.sidecar.common.endpoint_types,
-            custom_jinja_template: args.sidecar.common.custom_jinja_template,
+            component: mode.component(base.component.clone()),
             model_name: model.source.clone(),
             served_model_name: None,
-            tool_call_parser: args.sidecar.common.dyn_tool_call_parser,
-            reasoning_parser: args.sidecar.common.dyn_reasoning_parser,
             structural_tag,
-            exclude_tools_when_tool_choice_none: args
-                .sidecar
-                .common
-                .exclude_tools_when_tool_choice_none,
             // Framework wiring is available; discovered source declarations
             // independently decide whether any event or metrics work starts.
             enable_kv_routing: true,
             disaggregation_mode: mode,
             route_to_encoder: false,
-            enable_rl: args.sidecar.common.enable_rl,
             default_thinking_mode: args.default_thinking_mode,
-            ..Default::default()
+            ..base
         };
         Ok((engine, config))
     }

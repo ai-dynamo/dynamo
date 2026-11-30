@@ -225,13 +225,7 @@ impl VllmEngine {
         let structural_tag =
             resolve_structural_tag(structural_tag.as_ref(), model.compiles_structural_tags());
         let config = WorkerConfig {
-            // Disaggregated workers register under fixed role components so the
-            // frontend can route the disaggregated handoff; aggregated keeps the
-            // operator-configured component (`--component` / `DYN_COMPONENT`).
-            component: match mode {
-                DisaggregationMode::Aggregated => worker.component,
-                _ => mode.discovery_component().to_string(),
-            },
+            component: mode.component(worker.component),
             model_name: model.source.clone(),
             served_model_name: Some(model.served_name.clone()),
             model_input: ModelInput::Tokens,

@@ -13,6 +13,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
+pub(crate) use dynamo_backend_common::error::{
+    backend_error, cannot_connect, connection_timeout, engine_shutdown, invalid_argument,
+    stream_incomplete,
+};
 use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
 use dynamo_sidecar_common::v14::GrpcChannelPool;
 use dynamo_sidecar_common::{DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig};
@@ -597,21 +601,10 @@ fn deadline_result<T>(
 }
 
 fn contract_mismatch(rpc: &str, service: &str) -> DynamoError {
-    invalid_arg(format!(
+    invalid_argument(format!(
         "the SGLang engine does not serve {service}/{rpc} (UNIMPLEMENTED); \
          start SGLang v0.5.23 or later with SGLANG_RUST_SERVER=1"
     ))
-}
-
-fn backend(kind: BackendError, message: impl Into<String>) -> DynamoError {
-    DynamoError::builder()
-        .error_type(ErrorType::Backend(kind))
-        .message(message)
-        .build()
-}
-
-pub fn invalid_arg(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::InvalidArgument, message)
 }
 
 /// The frontend returns `message` to the client, so it takes only fixed request-validation text.
@@ -623,28 +616,21 @@ pub(crate) fn invalid_request(message: &'static str) -> DynamoError {
         .build()
 }
 
-pub fn engine_shutdown(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::EngineShutdown, message)
-}
-
-pub fn cannot_connect(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::CannotConnect, message)
-}
-
-pub(crate) fn connection_timeout(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::ConnectionTimeout, message)
-}
-
+// The three helpers below differ from their `dynamo_sidecar_common`
+// counterparts, which the other backends use; they stay SGLang-specific until
+// the behavior is aligned on purpose:
+// - `cancelled` is `Backend(Cancelled)`; the shared one is the top-level
+//   `ErrorType::Cancelled`.
+// - `protocol_error` has no "invalid {peer} gRPC response: " prefix.
+// - `status_to_dynamo` maps `Unimplemented` to `Unknown` (shared: `NotImplemented`)
+//   and `FailedPrecondition` and `AlreadyExists` to `Unknown` (shared:
+//   `InvalidArgument`).
 pub(crate) fn cancelled(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::Cancelled, message)
-}
-
-pub(crate) fn stream_incomplete(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::StreamIncomplete, message)
+    backend_error(BackendError::Cancelled, message)
 }
 
 pub fn protocol_error(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::Unknown, message)
+    backend_error(BackendError::Unknown, message)
 }
 
 pub fn status_to_dynamo(rpc: &str, status: tonic::Status) -> DynamoError {
@@ -657,7 +643,7 @@ pub fn status_to_dynamo(rpc: &str, status: tonic::Status) -> DynamoError {
         tonic::Code::DeadlineExceeded => BackendError::ConnectionTimeout,
         _ => BackendError::Unknown,
     };
-    backend(
+    backend_error(
         kind,
         format!("{rpc}: {} ({:?})", status.message(), status.code()),
     )

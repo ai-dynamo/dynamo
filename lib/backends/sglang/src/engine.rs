@@ -101,7 +101,7 @@ impl SglangEngineOptions {
     /// Reject settings this engine cannot serve, before contacting SGLang.
     pub fn validate(&self) -> Result<(), DynamoError> {
         if self.worker.route_to_encoder {
-            return Err(client::invalid_arg(
+            return Err(client::invalid_argument(
                 "route-to-encoder is not supported by the SGLang engine",
             ));
         }
@@ -152,11 +152,7 @@ impl SglangEngine {
         );
 
         let config = WorkerConfig {
-            component: if disaggregation_mode == DisaggregationMode::Aggregated {
-                worker.component
-            } else {
-                disaggregation_mode.discovery_component().to_string()
-            },
+            component: disaggregation_mode.component(worker.component),
             disaggregation_mode,
             model_name: discovery.tokenizer_path.clone(),
             served_model_name: discovery.served_model_name.clone(),
@@ -203,13 +199,13 @@ impl SglangEngine {
                 .await?;
             let info = discovery::engine_info(client::discover(&mut control, deadline).await?)?;
             if info.disaggregation_mode != self.disaggregation_mode {
-                return Err(client::invalid_arg(format!(
+                return Err(client::invalid_argument(format!(
                     "SGLang role changed since bootstrap: registered as {:?}, now reports {:?}",
                     self.disaggregation_mode, info.disaggregation_mode
                 )));
             }
             if info.dp_rank != dp_rank || info.table.listeners != self.table.listeners {
-                return Err(client::invalid_arg(
+                return Err(client::invalid_argument(
                     "SGLang's node listener table changed since bootstrap",
                 ));
             }
@@ -431,7 +427,7 @@ impl LLMEngine for SglangEngine {
             native_http::request(&request, dispatched.rid(), mode, target)?
         {
             let native_http = listener.native_http.clone().ok_or_else(|| {
-                client::invalid_arg(
+                client::invalid_argument(
                     "native SGLang Generate is unavailable because no ready incremental HTTP endpoint was discovered",
                 )
             })?;
@@ -673,7 +669,7 @@ fn resolve_bootstrap_host_with_local(
         .and_then(|url| url.host_str().map(str::to_string))
         .filter(|host| is_routable_host(host));
     from_endpoint.map(Some).ok_or_else(|| {
-        client::invalid_arg(
+        client::invalid_argument(
             "could not derive a routable prefill bootstrap host; set --bootstrap-host",
         )
     })
@@ -715,14 +711,14 @@ async fn discover_kv_event_sources(
     let llm = config
         .llm
         .as_ref()
-        .ok_or_else(|| client::invalid_arg("KV sources require LLM registration"))?;
+        .ok_or_else(|| client::invalid_argument("KV sources require LLM registration"))?;
     metadata
         .validate_registration(llm.kv_cache_block_size)
-        .map_err(|error| client::invalid_arg(error.to_string()))?;
+        .map_err(|error| client::invalid_argument(error.to_string()))?;
     if let Some(group_id) = metadata
         .worker_group_id(deadline)
         .await
-        .map_err(|error| client::invalid_arg(error.to_string()))?
+        .map_err(|error| client::invalid_argument(error.to_string()))?
     {
         config
             .runtime_data

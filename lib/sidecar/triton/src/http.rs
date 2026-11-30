@@ -7,11 +7,11 @@ mod codec;
 
 use std::collections::BTreeSet;
 
+use dynamo_backend_common::error::{cannot_connect, connection_timeout, invalid_argument};
 use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
 use dynamo_llm::grpc::service::kserve::inference;
 use dynamo_sidecar_common::{
-    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcTransportConfig, HttpEndpoint, cannot_connect,
-    connection_timeout, format_error_chain, invalid_argument,
+    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcTransportConfig, HttpEndpoint, format_error_chain,
 };
 use reqwest::{RequestBuilder, Response, StatusCode, header};
 use serde::Deserialize;

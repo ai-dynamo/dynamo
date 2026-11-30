@@ -12,19 +12,19 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
+use dynamo_backend_common::error::connection_timeout;
 use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
 use dynamo_sidecar_common::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig,
-    connection_timeout,
 };
 use tonic::transport::Channel;
 use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
 
-pub(crate) use dynamo_sidecar_common::{
-    cancelled, engine_shutdown, invalid_argument, status_to_dynamo, stream_incomplete,
-    stream_status_to_dynamo,
+pub(crate) use dynamo_backend_common::error::{
+    engine_shutdown, invalid_argument, stream_incomplete,
 };
+pub(crate) use dynamo_sidecar_common::{cancelled, status_to_dynamo, stream_status_to_dynamo};
 
 use crate::proto as pb;
 use crate::proto::control_client::ControlClient;

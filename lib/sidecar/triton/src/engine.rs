@@ -33,7 +33,7 @@ impl TritonModelEngine {
 impl RawEngine for TritonModelEngine {
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
         if !self.client.model_ready(&self.model).await? {
-            return Err(dynamo_sidecar_common::cannot_connect(format!(
+            return Err(dynamo_backend_common::error::cannot_connect(format!(
                 "Triton model '{}' is not ready",
                 self.model
             )));
@@ -51,7 +51,7 @@ impl RawEngine for TritonModelEngine {
         ctx: GenerateContext,
     ) -> Result<BoxStream<'static, Result<serde_json::Value, DynamoError>>, DynamoError> {
         let request: NvCreateTensorRequest = serde_json::from_value(request).map_err(|error| {
-            dynamo_sidecar_common::invalid_argument(format!(
+            dynamo_backend_common::error::invalid_argument(format!(
                 "invalid Dynamo tensor request: {error}"
             ))
         })?;

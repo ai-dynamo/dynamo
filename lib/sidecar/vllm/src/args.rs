@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_backend_common::WorkerConfig;
 use dynamo_sidecar_common::{HttpEndpoint, SidecarArgs};
 use dynamo_vllm::VllmEngineOptions;
 
@@ -44,22 +43,8 @@ impl Args {
             transport: self.sidecar.grpc.config(),
             vllm_http_endpoint: self.vllm_http_endpoint,
             vllm_rl_world_size: self.vllm_rl_world_size,
-            structural_tag: common.dyn_structural_tag,
-            worker: WorkerConfig {
-                runtime: common.runtime,
-                namespace: common.namespace,
-                component: common.component,
-                endpoint: common.endpoint,
-                endpoint_types: common.endpoint_types,
-                custom_jinja_template: common.custom_jinja_template,
-                reasoning_parser: common.dyn_reasoning_parser,
-                tool_call_parser: common.dyn_tool_call_parser,
-                exclude_tools_when_tool_choice_none: common.exclude_tools_when_tool_choice_none,
-                disaggregation_mode: common.disaggregation_mode,
-                route_to_encoder: common.route_to_encoder,
-                enable_rl: common.enable_rl,
-                ..WorkerConfig::default()
-            },
+            structural_tag: common.dyn_structural_tag.clone(),
+            worker: common.worker_config(),
         }
     }
 }

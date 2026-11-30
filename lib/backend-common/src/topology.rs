@@ -13,7 +13,7 @@ use tokio::time::Instant;
 
 use dynamo_runtime::config::parse_bool;
 
-use crate::error::{BackendError, DynamoError, ErrorType};
+use crate::error::DynamoError;
 
 const DEFAULT_MOUNT_PATH: &str = "/etc/dynamo/topology";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -171,15 +171,13 @@ async fn read_topology_domains(mount_path: &Path) -> HashMap<String, String> {
 }
 
 fn invalid_config(message: impl Into<String>) -> DynamoError {
-    DynamoError::builder()
-        .error_type(ErrorType::Backend(BackendError::InvalidArgument))
-        .message(message.into())
-        .build()
+    crate::error::invalid_argument(message)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{BackendError, ErrorType};
 
     #[tokio::test]
     async fn reads_projected_domains_and_required_or_preferred_policy() {

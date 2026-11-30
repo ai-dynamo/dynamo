@@ -19,3 +19,31 @@
 //! ```
 
 pub use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
+
+/// A [`DynamoError`] for an engine-originated failure of `kind`.
+pub fn backend_error(kind: BackendError, message: impl Into<String>) -> DynamoError {
+    DynamoError::builder()
+        .error_type(ErrorType::Backend(kind))
+        .message(message)
+        .build()
+}
+
+pub fn invalid_argument(message: impl Into<String>) -> DynamoError {
+    backend_error(BackendError::InvalidArgument, message)
+}
+
+pub fn engine_shutdown(message: impl Into<String>) -> DynamoError {
+    backend_error(BackendError::EngineShutdown, message)
+}
+
+pub fn cannot_connect(message: impl Into<String>) -> DynamoError {
+    backend_error(BackendError::CannotConnect, message)
+}
+
+pub fn connection_timeout(message: impl Into<String>) -> DynamoError {
+    backend_error(BackendError::ConnectionTimeout, message)
+}
+
+pub fn stream_incomplete(message: impl Into<String>) -> DynamoError {
+    backend_error(BackendError::StreamIncomplete, message)
+}

@@ -16,10 +16,11 @@ use tonic::transport::Channel;
 use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
 
-pub(crate) use dynamo_sidecar_common::v14::{status_to_dynamo, stream_status_to_dynamo};
-pub(crate) use dynamo_sidecar_common::{
-    engine_shutdown, invalid_argument, startup_deadline, stream_incomplete,
+pub(crate) use dynamo_backend_common::error::{
+    engine_shutdown, invalid_argument, stream_incomplete,
 };
+pub(crate) use dynamo_sidecar_common::startup_deadline;
+pub(crate) use dynamo_sidecar_common::v14::{status_to_dynamo, stream_status_to_dynamo};
 
 use crate::proto as pb;
 
@@ -46,7 +47,7 @@ impl VllmClient {
         )
         .await
         .map_err(|_| {
-            dynamo_sidecar_common::connection_timeout(format!(
+            dynamo_backend_common::error::connection_timeout(format!(
                 "vLLM gRPC connection pool to {endpoint} exceeded the total startup deadline"
             ))
         })??;
@@ -121,7 +122,7 @@ impl VllmClient {
 
             let now = Instant::now();
             if now >= deadline {
-                return Err(dynamo_sidecar_common::cannot_connect(format!(
+                return Err(dynamo_backend_common::error::cannot_connect(format!(
                     "{service} did not become SERVING before the total vLLM startup deadline after {:?}: {last_status}",
                     started.elapsed()
                 )));
@@ -142,7 +143,7 @@ impl VllmClient {
         )
         .await
         .map_err(|_| {
-            dynamo_sidecar_common::connection_timeout(
+            dynamo_backend_common::error::connection_timeout(
                 "GetModelInfo exceeded the total vLLM startup deadline",
             )
         })?
@@ -154,7 +155,7 @@ impl VllmClient {
         )
         .await
         .map_err(|_| {
-            dynamo_sidecar_common::connection_timeout(
+            dynamo_backend_common::error::connection_timeout(
                 "GetServerInfo exceeded the total vLLM startup deadline",
             )
         })?
@@ -209,7 +210,7 @@ impl VllmClient {
         )
         .await
         .map_err(|_| {
-            dynamo_sidecar_common::connection_timeout(format!(
+            dynamo_backend_common::error::connection_timeout(format!(
                 "Abort did not respond within {ABORT_RPC_DEADLINE:?}"
             ))
         })?

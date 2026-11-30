@@ -122,6 +122,26 @@ pub struct CommonArgs {
 pub struct StructuralTagFlag(pub Option<StructuralTagConfig>);
 
 impl CommonArgs {
+    /// The worker settings these arguments carry. A backend adds what its
+    /// engine reports (model, served name, role-specific settings) on top.
+    pub fn worker_config(self) -> crate::WorkerConfig {
+        crate::WorkerConfig {
+            runtime: self.runtime,
+            namespace: self.namespace,
+            component: self.component,
+            endpoint: self.endpoint,
+            endpoint_types: self.endpoint_types,
+            custom_jinja_template: self.custom_jinja_template,
+            reasoning_parser: self.dyn_reasoning_parser,
+            tool_call_parser: self.dyn_tool_call_parser,
+            exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
+            disaggregation_mode: self.disaggregation_mode,
+            route_to_encoder: self.route_to_encoder,
+            enable_rl: self.enable_rl,
+            ..Default::default()
+        }
+    }
+
     /// The flag's value, or the always-on policy when unset and `on_by_default`.
     pub fn structural_tag(&self, on_by_default: bool) -> Option<StructuralTagConfig> {
         resolve_structural_tag(self.dyn_structural_tag.as_ref(), on_by_default)
@@ -212,6 +232,42 @@ mod tests {
                 );
             },
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn worker_config_carries_the_common_settings() {
+        let args = TestArgs::try_parse_from([
+            "test",
+            "--namespace",
+            "ns",
+            "--component",
+            "custom",
+            "--endpoint",
+            "tokens",
+            "--dyn-tool-call-parser",
+            "hermes",
+            "--dyn-reasoning-parser",
+            "qwen3",
+            "--disaggregation-mode",
+            "decode",
+            "--enable-rl",
+        ])
+        .unwrap();
+        let config = args.common.worker_config();
+        // `DYN_NAMESPACE_WORKER_SUFFIX` would append to the namespace.
+        if std::env::var_os("DYN_NAMESPACE_WORKER_SUFFIX").is_none() {
+            assert_eq!(config.namespace, "ns");
+        }
+        assert_eq!(config.component, "custom");
+        assert_eq!(config.endpoint, "tokens");
+        assert_eq!(config.tool_call_parser.as_deref(), Some("hermes"));
+        assert_eq!(config.reasoning_parser.as_deref(), Some("qwen3"));
+        assert!(config.disaggregation_mode.is_decode());
+        assert!(config.enable_rl);
+        // Engine-reported settings are the backend's to fill in.
+        assert!(config.model_name.is_empty());
+        assert!(config.served_model_name.is_none());
     }
 
     #[test]
