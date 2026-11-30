@@ -87,11 +87,11 @@ _VALUELESS_MARKER_RE = re.compile(
 )
 # Inline code spans and ``Enum: [...]`` value lists may contain marker-like
 # literals that are real values, so they are left untouched.
-_PROTECTED_SPAN_RE = re.compile(r"(`+)(?:.+?)\1|\[[^\]]*\]", re.DOTALL)
+_PROTECTED_SPAN_RE = re.compile(r"(`+)(?:.+?)\1|Enum:\s*\[[^\]]*\]", re.DOTALL)
 
 
 def _drop_valueless_markers(text: str) -> str:
-    """Strip valueless-marker braces outside inline code and value lists."""
+    """Strip valueless-marker braces outside inline code and Enum value lists."""
     out: list[str] = []
     pos = 0
     for match in _PROTECTED_SPAN_RE.finditer(text):

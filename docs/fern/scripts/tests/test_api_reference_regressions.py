@@ -882,6 +882,15 @@ def test_kubernetes_valueless_marker_strip_skips_enum_values() -> None:
     assert stripped.endswith("Optional")
 
 
+def test_kubernetes_valueless_marker_strip_skips_only_enum_brackets() -> None:
+    """Bracketed text that is not an ``Enum: [...]`` list still gets marker cleanup."""
+    raw = "Valid: [Optional: {}]  Optional: {}"
+    stripped = kubernetes_api_rendering._drop_valueless_markers(raw)
+    assert "Valid: [Optional]" in stripped
+    assert "{}" not in stripped
+    assert stripped.endswith("Optional")
+
+
 def test_kubernetes_table_parser_preserves_literal_pipes() -> None:
     row = r"| `field` _string_ | uses `a|b` and x \| y |  | Required: {} |"
 
