@@ -874,7 +874,8 @@ where
         self.slots.oldest_request_age(worker, now)
     }
 
-    /// Requests the expiry guard has reclaimed since this scheduler started.
+    /// Requests the absolute-age expiry guard has removed since this scheduler started.
+    /// Lease expiry is not counted.
     pub fn expired_requests(&self) -> u64 {
         self.slots.expired_requests()
     }

@@ -886,7 +886,8 @@ pub struct ModelLoadInspection {
     pub loads: Vec<WorkerLoadInspection>,
     pub pending_count: usize,
     pub pending_isl_tokens: usize,
-    /// Reservations the expiry guard reclaimed because their free never arrived.
+    /// Requests the absolute-age expiry guard removed since the selector started. Lease
+    /// expiry is not counted, so this stays `0` on a host that owns request expiry.
     pub expired_requests: u64,
 }
 

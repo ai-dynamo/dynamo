@@ -387,7 +387,7 @@ pub struct ActiveSequencesMultiWorker<P: SequencePublisher> {
     replica_request_lease_observer: OnceLock<Arc<dyn ReplicaRequestLeaseObserver>>,
     pub(super) pending_worker_events: Mutex<PendingWorkerEvents>,
     worker_type: &'static str,
-    /// Requests the expiry guard reclaimed because no free event arrived for them.
+    /// Requests the absolute-age expiry guard removed. Lease expiry is not counted.
     expired_requests: AtomicU64,
 }
 
@@ -1519,7 +1519,10 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         Some(now.saturating_duration_since(started_at))
     }
 
-    /// Requests the expiry guard has reclaimed since this tracker started.
+    /// Requests the absolute-age expiry guard has removed since this tracker started.
+    ///
+    /// Lease expiry ([`Self::expire_if_booking`]) is not counted, so a tracker built without
+    /// an expiry duration always reports `0`.
     pub fn expired_requests(&self) -> u64 {
         self.expired_requests.load(Ordering::Relaxed)
     }
