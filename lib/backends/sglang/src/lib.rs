@@ -21,9 +21,9 @@
 //!
 //! The crate never depends on the SGLang engine.
 
-pub mod client;
+mod client;
 mod discovery;
-pub mod engine;
+mod engine;
 pub mod generate_format;
 mod listeners;
 mod native_http;
