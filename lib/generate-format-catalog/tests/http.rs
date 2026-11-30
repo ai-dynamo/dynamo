@@ -186,7 +186,7 @@ async fn a_vllm_request_migrated_mid_generation_returns_what_an_unbroken_one_doe
             prompt: 3,
         });
         let card = dynamo_llm::model_card::ModelDeploymentCard::with_name_only("test-model");
-        let metrics = Arc::new(dynamo_http_server::metrics::Metrics::new());
+        let metrics = Arc::new(dynamo_metrics::request::Metrics::new());
         let migration =
             dynamo_llm::migration::Migration::requiring_continuation(&card, 3, None, metrics);
         let response = respond(
@@ -240,7 +240,7 @@ async fn a_vllm_stream_migrated_mid_generation_streams_what_an_unbroken_one_does
             prompt: 3,
         });
         let card = dynamo_llm::model_card::ModelDeploymentCard::with_name_only("test-model");
-        let metrics = Arc::new(dynamo_http_server::metrics::Metrics::new());
+        let metrics = Arc::new(dynamo_metrics::request::Metrics::new());
         let migration =
             dynamo_llm::migration::Migration::requiring_continuation(&card, 3, None, metrics);
         let response = respond(
