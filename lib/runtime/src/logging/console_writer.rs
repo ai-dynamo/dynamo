@@ -381,7 +381,6 @@ mod tests {
         assert!(writer.dropped() >= (total - capacity - 1) as u64);
         assert!(!writer.flush(Duration::from_millis(50)));
 
-        // Let the reader catch up.
         std::thread::spawn(move || while release_tx.send(()).is_ok() {});
         assert!(writer.flush(Duration::from_secs(5)));
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -407,22 +406,45 @@ mod tests {
 
     #[test]
     fn writes_fall_back_to_stderr_when_the_thread_is_gone() {
-        let writer =
-            NonBlockingWriter::spawn(SharedSink::default(), 4, Duration::from_secs(60), |_| {
-                Vec::new()
-            });
-        let (tx, rx) = sync_channel(1);
-        drop(rx);
-        let orphan = NonBlockingWriter {
-            inner: Arc::new(Inner {
-                tx,
-                dropped: writer.inner.dropped.clone(),
-                fork_generation: fork_generation(),
-            }),
-        };
-        let mut w: &NonBlockingWriter = &orphan;
-        assert!(w.write_all(b"").is_ok());
-        assert_eq!(orphan.dropped(), 0);
+        // The fallback writes to the real stderr, so the check runs in a child
+        // process whose stderr this test reads.
+        const CHILD_ENV: &str = "DYN_TEST_CONSOLE_FALLBACK_CHILD";
+        const MARKER: &str = "console fallback marker";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let writer =
+                NonBlockingWriter::spawn(SharedSink::default(), 4, Duration::from_secs(60), |_| {
+                    Vec::new()
+                });
+            let (tx, rx) = sync_channel(1);
+            drop(rx);
+            let orphan = NonBlockingWriter {
+                inner: Arc::new(Inner {
+                    tx,
+                    dropped: writer.inner.dropped.clone(),
+                    fork_generation: fork_generation(),
+                }),
+            };
+            let mut w: &NonBlockingWriter = &orphan;
+            assert!(w.write_all(format!("{MARKER}\n").as_bytes()).is_ok());
+            assert_eq!(orphan.dropped(), 0);
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "logging::console_writer::tests::writes_fall_back_to_stderr_when_the_thread_is_gone",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child failed: {stderr}");
+        assert!(
+            stderr.contains(MARKER),
+            "marker missing from stderr: {stderr}"
+        );
     }
 
     #[test]
