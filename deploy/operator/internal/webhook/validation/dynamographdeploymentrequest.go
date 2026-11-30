@@ -37,11 +37,15 @@ import (
 )
 
 // DynamoGraphDeploymentRequestValidator validates v1beta1 DynamoGraphDeploymentRequest resources.
-type DynamoGraphDeploymentRequestValidator struct{}
+type DynamoGraphDeploymentRequestValidator struct {
+	// operatorVersion is the running operator's version, used to gate profiler-image
+	// capabilities. An empty or unparseable version skips those gates.
+	operatorVersion string
+}
 
 // NewDynamoGraphDeploymentRequestValidator creates a DynamoGraphDeploymentRequest validator.
-func NewDynamoGraphDeploymentRequestValidator() *DynamoGraphDeploymentRequestValidator {
-	return &DynamoGraphDeploymentRequestValidator{}
+func NewDynamoGraphDeploymentRequestValidator(operatorVersion string) *DynamoGraphDeploymentRequestValidator {
+	return &DynamoGraphDeploymentRequestValidator{operatorVersion: operatorVersion}
 }
 
 // dynamoGraphDeploymentRequestValidation carries DGDR-specific request state.
@@ -52,6 +56,9 @@ type dynamoGraphDeploymentRequestValidation struct {
 	// request. Every object delivered to the webhook is a converted v1beta1 object;
 	// spec.v1beta2 says which represented spec it carries.
 	requestVersion string
+	// operatorVersion gates profiler-image capabilities that require matching profiler support.
+	// Empty or unparseable values skip those gates.
+	operatorVersion string
 }
 
 // Validate performs stateless validation on request. ctx must carry the admission request and
@@ -65,7 +72,8 @@ func (v *DynamoGraphDeploymentRequestValidator) Validate(
 		return nil, fmt.Errorf("get admission request: %w", err)
 	}
 	validation := &dynamoGraphDeploymentRequestValidation{
-		requestVersion: internalwebhook.RequestedVersion(req),
+		requestVersion:  internalwebhook.RequestedVersion(req),
+		operatorVersion: v.operatorVersion,
 	}
 	validation.ctx = ctx
 	allErrs := validation.validateDynamoGraphDeploymentRequest(request)
@@ -84,7 +92,8 @@ func (v *DynamoGraphDeploymentRequestValidator) ValidateUpdate(
 		return nil, fmt.Errorf("get admission request: %w", err)
 	}
 	validation := &dynamoGraphDeploymentRequestValidation{
-		requestVersion: internalwebhook.RequestedVersion(req),
+		requestVersion:  internalwebhook.RequestedVersion(req),
+		operatorVersion: v.operatorVersion,
 	}
 	validation.ctx = ctx
 	allErrs := validation.validateDynamoGraphDeploymentRequestUpdate(newRequest, oldRequest)
@@ -150,10 +159,45 @@ func (v *dynamoGraphDeploymentRequestValidation) validateDynamoGraphDeploymentRe
 		))
 	}
 
+	if spec.Overrides != nil {
+		allErrs = append(allErrs, v.validateOverridesSpec(spec.Overrides, spec.Image, spec.RuntimeVersionOverride, fldPath.Child("overrides"))...)
+	}
+
 	v.warnDeprecatedDGDOverrideTargets(spec)
 	v.warnDeprecatedGPUSKU(spec)
 
 	return allErrs
+}
+
+func (v *dynamoGraphDeploymentRequestValidation) validateOverridesSpec(
+	overrides *nvidiacomv1beta1.OverridesSpec,
+	profilerImage, runtimeVersionOverride string,
+	fldPath *field.Path,
+) field.ErrorList {
+	if !overrides.OmitHuggingFaceTokenSecretRefs {
+		return nil
+	}
+	operatorVersion, err := runtimeversion.Parse(v.operatorVersion)
+	if err != nil {
+		return nil
+	}
+	effectiveImage := dgdrEffectiveProfilerImage(overrides, profilerImage)
+	profilerVersion, err := dgdrProfilerDynamoVersion(effectiveImage, runtimeVersionOverride)
+	if err != nil {
+		return field.ErrorList{field.Invalid(
+			fldPath.Child("omitHuggingFaceTokenSecretRefs"),
+			effectiveImage,
+			fmt.Sprintf("requires a profiler image with a parseable semantic-version tag, or spec.runtimeVersionOverride, to verify profiler support: %v", err),
+		)}
+	}
+	if profilerVersion.Compare(operatorVersion) < 0 {
+		return field.ErrorList{field.Invalid(
+			fldPath.Child("omitHuggingFaceTokenSecretRefs"),
+			effectiveImage,
+			fmt.Sprintf("requires a profiler image with Dynamo version %s or newer; image resolves to version %s", operatorVersion, profilerVersion),
+		)}
+	}
+	return nil
 }
 
 func (v *dynamoGraphDeploymentRequestValidation) warnDeprecatedGPUSKU(
@@ -341,6 +385,10 @@ func (v *dynamoGraphDeploymentRequestValidation) validateDynamoGraphDeploymentRe
 			fldPath.Child("runtimeVersionOverride"),
 			"is required when spec.image has no parseable semantic-version tag",
 		))
+	}
+
+	if dgdrOmitHFSecretRefs(newSpec) && dgdrCredentialOptInInputsChanged(newSpec, oldSpec) {
+		allErrs = append(allErrs, v.validateOverridesSpec(newSpec.Overrides, newSpec.Image, newSpec.RuntimeVersionOverride, fldPath.Child("overrides"))...)
 	}
 
 	if isImmutableDGDRPhase(oldPhase) &&

@@ -65,7 +65,7 @@ import (
 
 const (
 	// Container names
-	ContainerNameProfiler             = "profiler"
+	ContainerNameProfiler             = consts.ProfilerContainerName
 	ContainerNameOutputCopier         = "output-copier"
 	ContainerNameDGDOverrideInstaller = "dgd-override-installer"
 
