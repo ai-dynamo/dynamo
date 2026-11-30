@@ -1,17 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Engine Protocols
-//! ================
+//! The frontend-to-worker contract.
 //!
-//! This module contains the protocols in public API for the LLM Engine and AsyncEngine facades.
+//! What a frontend or router sends a worker ([`preprocessor::PreprocessedRequest`]) and what
+//! the worker returns ([`llm_backend::LLMEngineOutput`]), with the sampling, stop and output
+//! options they carry and the traits that derive those options from a client request.
 //!
-//! The core components are the `CompletionRequest` and `StreamingCompletionResponse` objects.
-//!
-//! The `StreamingCompletionResponse` objects are the outputs of the LLM Engine; however, we
-//! need some additional information to propagate intermediate results for improved observability.
-//! The metadata is transferred via the other arms of the `StreamingResponse` enum.
-//!
+//! Frontends and workers run at different versions during a rolling upgrade, so every
+//! serialized type here follows the N-2 rules in this crate's `AGENTS.md`.
 
 use anyhow::Result;
 use derive_builder::Builder;
@@ -59,7 +56,6 @@ pub mod decoded_media;
 mod guided_grammar;
 pub mod llm_backend;
 pub mod metadata_upload;
-pub mod postprocessor;
 pub mod preprocessor;
 pub mod timing;
 
@@ -768,14 +764,6 @@ pub enum Logits {
 pub enum LogProbs {
     Normalized(Logits),
     Raw(Logits),
-}
-
-/// At each SequencePosition we hold position specific data
-pub struct SequencePositionData {
-    pub token_id: TokenIdType,
-
-    /// The log probability of the token
-    pub logprobs: Option<LogProbs>,
 }
 
 #[derive(Debug)]
