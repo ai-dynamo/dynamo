@@ -24,7 +24,7 @@ use super::*;
 /// | `TurnPrepared::drop_judged_load` | reject limits | no await since | builds load |
 /// | `TurnPrepared::take_for` | | same turn, no refreshed overlap | builds rows and load |
 /// | `adopt_prepared_load` | limits, overlap, writes, table version | see there | builds load |
-/// | `adopt_prepared_rows` | generation, availability, overload | those and the configuration unchanged; no full rank that needs fresh rows | builds rows |
+/// | `adopt_prepared_rows` | generation, availability, overload, exclusive target | those and the configuration unchanged; no full rank that needs fresh rows | builds rows |
 /// | `select_with_policy` | the policy's inputs | same inputs, no filters | builds rows |
 ///
 /// "Builds load" is the actor projecting every rank itself. When preparation starts to read
@@ -35,6 +35,9 @@ pub(super) struct PreparedAdmission {
     workers_generation: u64,
     available_worker_ids: Option<Arc<WorkerIdSet>>,
     overloaded_worker_ids: Option<Arc<HashSet<WorkerId>>>,
+    /// The request's affinity target then. Under an exclusive selector the rows hold its
+    /// ranks alone, and the dispatch gate can replace it.
+    affinity_target: Option<WorkerAffinityTarget>,
     load: Option<PreparedLoad>,
 }
 
@@ -160,6 +163,7 @@ impl<
         let workers_generation = self.workers_generation.load(AtomicOrdering::Acquire);
         let (mut candidates, available_worker_ids, overloaded_worker_ids) = self.eligibility.with(
             request,
+            request.affinity_target,
             &self.workers_with_configs,
             &FullRankCounts::default(),
             true,
@@ -180,6 +184,7 @@ impl<
             workers_generation,
             available_worker_ids,
             overloaded_worker_ids,
+            affinity_target: request.affinity_target,
             load: Some(load),
         }))
     }
@@ -334,7 +339,8 @@ impl<
             && full_ranks_keep_rows
             && prepared.workers_generation == self.workers_generation.load(AtomicOrdering::Relaxed)
             && prepared.available_worker_ids.as_ref() == available_worker_ids
-            && prepared.overloaded_worker_ids.as_ref() == overloaded_worker_ids)
+            && prepared.overloaded_worker_ids.as_ref() == overloaded_worker_ids
+            && (!self.eligibility.exclusive || prepared.affinity_target == request.affinity_target))
             .then_some(prepared.candidates)
     }
 
