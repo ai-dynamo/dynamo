@@ -146,6 +146,8 @@ areas:
   path_globs:
   - lib/sidecar/AGENTS.md
   - lib/sidecar/CLAUDE.md
+  - lib/backends/AGENTS.md
+  - lib/backends/CLAUDE.md
 - label: kv-memory
   github_team: '@ai-dynamo/dynamo-kv-memory-codeowners'
   path_globs:
@@ -1238,6 +1240,14 @@ shared:
   - backend-trtllm
   - sidecar
 - glob: lib/sidecar/vllm/
+  owners:
+  - backend-vllm
+  - sidecar
+- glob: lib/backends/sglang/
+  owners:
+  - backend-sglang
+  - sidecar
+- glob: lib/backends/vllm/
   owners:
   - backend-vllm
   - sidecar
