@@ -96,11 +96,11 @@ pub struct SglangEngineOptions {
     /// An explicit structural-tag setting. When unset, structural tags are on.
     pub structural_tag: Option<StructuralTagFlag>,
     /// The caller's worker settings. [`SglangEngine::connect`] replaces
-    /// `disaggregation_mode`, `model_name`, `served_model_name` and
-    /// `model_input` with what SGLang reports, and a disaggregated role's
-    /// `component` with that role's. A parser the caller set is kept; one left
-    /// unset is SGLang's. `structural_tag` comes from the option above, not
-    /// from this field.
+    /// `disaggregation_mode`, `model_name` and `served_model_name` with what
+    /// SGLang reports, sets `model_input` to `Tokens`, and replaces a
+    /// disaggregated role's `component` with that role's. A parser the caller
+    /// set is kept; one left unset is SGLang's. `structural_tag` comes from
+    /// the option above, not from this field.
     pub worker: WorkerConfig,
 }
 
