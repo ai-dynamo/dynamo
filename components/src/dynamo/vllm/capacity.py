@@ -11,15 +11,20 @@ from dynamo.common.token_budget import TokenBudget, publish_token_budget
 
 logger = logging.getLogger(__name__)
 
+# Must match `MAX_LOGPROBS_RUNTIME_KEY` in
+# `lib/llm/src/local_model/runtime_config.rs`.
+MAX_LOGPROBS_RUNTIME_KEY = "max_logprobs"
 
-def has_vllm_output_clamping() -> bool:
-    """vLLM 0.32 caps oversized output budgets instead of rejecting them.
 
-    Remove when the CPU and XPU images reach vLLM 0.32.
-    """
-    from vllm.version import __version_tuple__
-
-    return __version_tuple__[:2] >= (0, 32)
+def publish_vllm_max_logprobs(runtime_config: Any, model_config: Any) -> None:
+    """Publish the engine's ``max_logprobs`` so the frontend applies the same limit."""
+    max_logprobs = model_config.max_logprobs
+    if max_logprobs == -1:
+        # vLLM's "no cap": it checks requests against the vocabulary size.
+        max_logprobs = model_config.get_vocab_size()
+    runtime_config.set_engine_specific(
+        MAX_LOGPROBS_RUNTIME_KEY, json.dumps(max_logprobs)
+    )
 
 
 def publish_vllm_token_budget(runtime_config: Any, max_model_len: int | None) -> None:
@@ -31,7 +36,8 @@ def publish_vllm_token_budget(runtime_config: Any, max_model_len: int | None) ->
         TokenBudget(
             combined_limit=max_model_len,
             reject_prompt_overflow=True,
-            reject_total_overflow=not has_vllm_output_clamping(),
+            # vLLM caps oversized output budgets instead of rejecting them.
+            reject_total_overflow=False,
         ),
     )
 
