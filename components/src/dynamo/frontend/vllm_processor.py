@@ -1627,6 +1627,13 @@ class VllmProcessor:
                     "output_tokens": cumulative_output_tokens,
                     "chunk_tokens": chunk_tokens,
                 }
+                # Parsers may emit another choice or buffer all visible output.
+                # Attribute these tokens to the routed engine frame itself.
+                choice_metrics = (engine_response.get("routing_data") or {}).get(
+                    "choice"
+                )
+                if choice_metrics is not None:
+                    metrics["choice"] = choice_metrics
                 # Include nonzero counts on every frame (text-only carries nothing).
                 if image_count:
                     metrics["image_count"] = image_count
