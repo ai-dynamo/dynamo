@@ -5914,16 +5914,16 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         handle = {"owner": "shard-a", "rid": "worker-id"}
         chunks = self._run_logprob_stream(
             [
-                {"token_ids": [97], "engine_data": {"monitor_scores": handle}},
+                {"token_ids": [97], "engine_data": {"monitor_scores_handle": handle}},
                 {"token_ids": [98], "finish_reason": "stop"},
             ],
             request={
                 "model": "test-model",
-                "nvext": {"extra_fields": ["monitor_scores"]},
+                "nvext": {"extra_fields": ["monitor_scores_handle"]},
             },
         )
         assert [c["nvext"] for c in chunks if c.get("nvext")] == [
-            {"monitor_scores": handle}
+            {"monitor_scores_handle": handle}
         ]
 
     def test_hidden_eos_keeps_score_and_requested_ids(self):

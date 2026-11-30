@@ -1197,11 +1197,11 @@ class VllmProcessor:
             dynamo_preproc.setdefault("extra_args", {})["nvext"] = {
                 "cache_salt": cache_salt
             }
-        if nvext_extra_field_requested(request, "monitor_scores"):
+        if nvext_extra_field_requested(request, "monitor_scores_handle"):
             worker_nvext = dynamo_preproc.setdefault("extra_args", {}).setdefault(
                 "nvext", {}
             )
-            worker_nvext["extra_fields"] = ["monitor_scores"]
+            worker_nvext["extra_fields"] = ["monitor_scores_handle"]
         if guided_decoding is not None:
             dynamo_preproc["sampling_options"]["guided_decoding"] = guided_decoding
         sampling_passthrough = {
@@ -1402,8 +1402,10 @@ class VllmProcessor:
         emitted_choice_tokens: dict[int, list[int]] = {}
         choice_top_logprobs = _choice_top_logprobs(request)
         return_tokens_as_token_ids = request.get("return_tokens_as_token_ids") is True
-        include_monitor_scores = nvext_extra_field_requested(request, "monitor_scores")
-        monitor_scores = None
+        include_score_handle = nvext_extra_field_requested(
+            request, "monitor_scores_handle"
+        )
+        score_handle = None
         prompt_logprobs = PromptLogprobsAccumulator(request)
         pending_terminals: dict[int, dict[str, Any]] = {}
         locally_stopped_requests: set[str] = set()
@@ -1476,11 +1478,11 @@ class VllmProcessor:
                     )
                     break
 
-                if include_monitor_scores:
-                    monitor_scores = (engine_response.get("engine_data") or {}).get(
-                        "monitor_scores"
+                if include_score_handle:
+                    score_handle = (engine_response.get("engine_data") or {}).get(
+                        "monitor_scores_handle"
                     )
-                    include_monitor_scores = monitor_scores is None
+                    include_score_handle = score_handle is None
                 prompt_logprobs.update(engine_response)
                 # Keep sparse metadata even when a choice is suppressed locally.
                 if backend_usage := engine_response.get("completion_usage"):
@@ -1633,11 +1635,11 @@ class VllmProcessor:
                         finished=bool(raw_finish_reason)
                         or output_request_id in locally_stopped_requests,
                     )
-                    if monitor_scores is not None:
+                    if score_handle is not None:
                         dynamo_out.setdefault("nvext", {})[
-                            "monitor_scores"
-                        ] = monitor_scores
-                        monitor_scores = None
+                            "monitor_scores_handle"
+                        ] = score_handle
+                        score_handle = None
                     prompt_logprobs.attach(dynamo_out)
                     if (
                         output_request_id in locally_stopped_requests

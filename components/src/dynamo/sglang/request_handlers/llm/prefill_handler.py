@@ -32,11 +32,11 @@ from dynamo.sglang.request_handlers.llm.decode_handler import (
     _apply_model_default_sampling_params,
     _kv_cache_hit_engine_data,
     _model_default_sampling_params,
-    _monitor_scores_for_request,
     _native_payload_is_batched,
     _ordered_cancellation_request_id,
     _raise_if_sglang_error,
     _sampling_option_params,
+    _score_handle_for_request,
     _validate_stop_token_ids,
 )
 from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
@@ -148,7 +148,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             )
         # Both PD producers publish to the shared scorer under their bootstrap room.
         # Decode returns its own request ID, which the scorer registers as an alias.
-        _monitor_scores_for_request(self, inner_request, sglang_request_id)
+        _score_handle_for_request(self, inner_request, sglang_request_id)
         native_payload = native_generate_payload(inner_request)
         has_thinking_budget = False
         if native_payload is None:

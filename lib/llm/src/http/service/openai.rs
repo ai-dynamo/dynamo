@@ -5519,7 +5519,7 @@ pub fn validate_response_unsupported_fields(
             fields.iter().find(|field| {
                 matches!(
                     field.as_str(),
-                    "completion_token_ids" | "prompt_logprobs" | "monitor_scores"
+                    "completion_token_ids" | "prompt_logprobs" | "monitor_scores_handle"
                 )
             })
         })
@@ -9592,7 +9592,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_validate_unsupported_fields_rejects_rl_nvext_fields() {
-        for field in ["completion_token_ids", "prompt_logprobs", "monitor_scores"] {
+        for field in [
+            "completion_token_ids",
+            "prompt_logprobs",
+            "monitor_scores_handle",
+        ] {
             for stream in [false, true] {
                 let mut request = make_base_request();
                 request.inner.stream = Some(stream);

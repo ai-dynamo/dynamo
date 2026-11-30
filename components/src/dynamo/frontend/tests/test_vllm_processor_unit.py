@@ -3305,7 +3305,7 @@ class TestRoutedEnginePath:
                         "token_ids": [101],
                         "engine_data": {
                             "prompt_logprobs": payload,
-                            "monitor_scores": handle,
+                            "monitor_scores_handle": handle,
                         },
                     },
                     {"token_ids": [], "finish_reason": "stop"},
@@ -3339,7 +3339,9 @@ class TestRoutedEnginePath:
         if count is not None:
             request["prompt_logprobs"] = count
         if include_nvext:
-            request["nvext"] = {"extra_fields": ["prompt_logprobs", "monitor_scores"]}
+            request["nvext"] = {
+                "extra_fields": ["prompt_logprobs", "monitor_scores_handle"]
+            }
         preproc = _base_preproc()
         chunks = [
             item["data"]
@@ -3358,7 +3360,7 @@ class TestRoutedEnginePath:
         ]
 
         assert len(chunks) == 1
-        assert chunks[0].get("nvext", {}).get("monitor_scores") == (
+        assert chunks[0].get("nvext", {}).get("monitor_scores_handle") == (
             handle if include_nvext else None
         )
         assert chunks[0].get("prompt_logprobs") == (

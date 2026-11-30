@@ -3854,17 +3854,17 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         )
 
         monitor_handle = None
-        if _nvext_extra_field_requested(request, "monitor_scores"):
+        if _nvext_extra_field_requested(request, "monitor_scores_handle"):
             if engine_generate_input is not None or sampling_params.n != 1:
                 raise InvalidArgument(
-                    "monitor_scores requires a token-mode request with n=1"
+                    "monitor_scores_handle requires a token-mode request with n=1"
                 )
             config = getattr(
                 self.engine_client.vllm_config, "activation_monitor_config", None
             )
             if not getattr(config, "sidecar", None):
                 raise InvalidArgument(
-                    "monitor_scores requires a vLLM activation monitor sidecar"
+                    "monitor_scores_handle requires a vLLM activation monitor sidecar"
                 )
             # AsyncLLM passes this external request ID to the scorer even when
             # the engine assigns an internal sequence ID.
@@ -4085,7 +4085,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             )
                         if monitor_handle is not None:
                             tok.setdefault("engine_data", {})[
-                                "monitor_scores"
+                                "monitor_scores_handle"
                             ] = monitor_handle
                             monitor_handle = None
                         if response_placeholders is not None:
@@ -4105,8 +4105,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
     async def _generate_text_mode(self, request, context, request_id):
         """Generate text using OpenAI-compatible format (text-in-text-out)."""
-        if _nvext_extra_field_requested(request, "monitor_scores"):
-            raise InvalidArgument("monitor_scores requires Dynamo tokenization")
+        if _nvext_extra_field_requested(request, "monitor_scores_handle"):
+            raise InvalidArgument("monitor_scores_handle requires Dynamo tokenization")
         # Get text input using InputParamManager
         input_data = self.input_param_manager.get_input_param(
             request, use_tokenizer=True
