@@ -124,6 +124,10 @@ pub struct StructuralTagFlag(pub Option<StructuralTagConfig>);
 impl CommonArgs {
     /// The worker settings these arguments carry. A backend adds what its
     /// engine reports (model, served name, role-specific settings) on top.
+    ///
+    /// `structural_tag` is not set. Its default depends on the backend, so
+    /// the caller takes `dyn_structural_tag`, or resolves it with
+    /// [`Self::structural_tag`], before this call consumes the arguments.
     pub fn worker_config(self) -> crate::WorkerConfig {
         crate::WorkerConfig {
             runtime: self.runtime,
@@ -262,9 +266,13 @@ mod tests {
             "decode",
             "--route-to-encoder",
             "--enable-rl",
+            // Not mapped: the backend resolves it.
+            "--dyn-structural-tag",
         ])
         .unwrap();
+        assert!(args.common.structural_tag(false).is_some());
         let config = args.common.worker_config();
+        assert!(config.structural_tag.is_none());
         assert_eq!(config.runtime.request_plane.as_deref(), Some("tcp"));
         // `DYN_NAMESPACE_WORKER_SUFFIX` would append to the namespace.
         if std::env::var_os("DYN_NAMESPACE_WORKER_SUFFIX").is_none() {
