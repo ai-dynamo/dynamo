@@ -16,10 +16,7 @@ use dynamo_frontend_protocols::{
     TokenIdType,
     nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
     request_state::{migration::MigrationState, tracker::RequestPhase},
-    worker::{
-        llm_backend::{BackendOutput, DecoderCheckpoint, LLMEngineOutput, PreprocessedRequest},
-        preprocessor::MultimodalData,
-    },
+    worker::llm_backend::{BackendOutput, DecoderCheckpoint, LLMEngineOutput, PreprocessedRequest},
 };
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::model_card::ModelDeploymentCard;
@@ -831,18 +828,7 @@ where
                 self.abort_request_lifecycle(&error);
                 return Err(error.into());
             }
-            let source_guards = self
-                .request
-                .multi_modal_data
-                .as_ref()
-                .into_iter()
-                .flat_map(|media| media.values())
-                .flatten()
-                .filter_map(|item| match item {
-                    MultimodalData::Decoded(descriptor) => descriptor.source_storage.clone(),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
+            let source_guards = self.request.decoded_media_source_guards();
             if !source_guards.is_empty() {
                 attach_first_response_guard(&mut request, Arc::new(source_guards));
             }

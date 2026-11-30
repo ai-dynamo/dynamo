@@ -3820,6 +3820,97 @@ class TestRoutedEnginePath:
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("visible_output", [True, False])
+    async def test_routed_choice_metrics_survive_visible_and_buffered_output(
+        self, vllm_processor_module, visible_output
+    ):
+        module = vllm_processor_module
+        choices = [
+            {
+                "index": index,
+                "worker_id": {
+                    "prefill_worker_id": 10 + index,
+                    "prefill_dp_rank": index,
+                    "decode_worker_id": 20 + index,
+                    "decode_dp_rank": index,
+                },
+                "prefill_worker_type": "prefill",
+                "decode_worker_type": "decode",
+            }
+            for index in range(2)
+        ]
+        frames = [
+            {
+                "index": 1,
+                "token_ids": [101],
+                "routing_data": {"choice": choices[1]},
+            },
+            {
+                "index": 0,
+                "token_ids": [102, 103],
+                "routing_data": {"choice": choices[0]},
+            },
+            {
+                "index": 1,
+                "token_ids": [],
+                "finish_reason": "length",
+                "routing_data": {"choice": choices[1]},
+            },
+        ]
+        processor = _make_processor(module, _FakeRoutedEngine(frames))
+
+        class BufferedPostProcessor(_FakePostProcessor):
+            def process_output(self, output):
+                return None
+
+        post = _FakePostProcessor() if visible_output else BufferedPostProcessor()
+        preproc = _base_preproc()
+        vllm_preproc = module.EngineCoreRequest(
+            request_id="choice-metrics",
+            external_req_id="choice-metrics",
+            prompt_token_ids=preproc["token_ids"],
+            mm_features=None,
+            sampling_params=SamplingParams(n=2),
+            pooling_params=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        )
+        steps = [
+            item
+            async for item in processor._generate_and_stream(
+                "choice-metrics",
+                {"model": MODEL},
+                preproc,
+                vllm_preproc,
+                {0: post, 1: post},
+            )
+        ]
+        assert all(step["_dynamo_parsed"] for step in steps)
+        if visible_output:
+            # The fake output processor emits choice zero even for choice one's
+            # engine frame; accounting must retain its original attribution.
+            visible_steps = [step for step in steps if "delta" in step]
+            assert [step["index"] for step in visible_steps] == [0, 0, 0]
+            assert len(steps) == 5
+        else:
+            assert all("delta" not in step for step in steps)
+            assert len(steps) == 3
+        accounting_steps = [step for step in steps if "routing_data" in step]
+        assert [step["index"] for step in accounting_steps] == [1, 0, 1]
+        assert [step["routing_data"]["choice"] for step in accounting_steps] == [
+            choices[1],
+            choices[0],
+            choices[1],
+        ]
+        assert [step["token_ids"] for step in accounting_steps] == [
+            [101],
+            [102, 103],
+            [],
+        ]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("context_id", ["ctx-123", None])
     async def test_routed_stream_passes_the_caller_context(
         self, vllm_processor_module, context_id
