@@ -3866,13 +3866,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
         monitor_handle = None
         if _nvext_extra_field_requested(request, "monitor_scores"):
-            if (
-                self.config.disaggregation_mode != DisaggregationMode.AGGREGATED
-                or engine_generate_input is not None
-                or sampling_params.n != 1
-            ):
+            if engine_generate_input is not None or sampling_params.n != 1:
                 raise InvalidArgument(
-                    "monitor_scores requires an aggregated token-mode request with n=1"
+                    "monitor_scores requires a token-mode request with n=1"
                 )
             config = getattr(
                 self.engine_client.vllm_config, "activation_monitor_config", None
@@ -4262,10 +4258,6 @@ class PrefillWorkerHandler(BaseWorkerHandler):
     async def generate(self, request, context):
         normalize_request_token_ids(request)
         # Use context ID for request tracking and correlation with decode phase
-        if _nvext_extra_field_requested(request, "monitor_scores"):
-            raise InvalidArgument(
-                "monitor_scores is unavailable on vLLM prefill workers"
-            )
         settings = _backend_metadata_upload_settings(request)
         if settings is not None and "kind" in settings:
             raise InvalidArgument(
