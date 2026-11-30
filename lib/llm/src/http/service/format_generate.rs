@@ -394,7 +394,9 @@ async fn handler(
     let exchange: SharedExchange = Arc::new(Mutex::new(exchange));
     match migration {
         Ok(()) => request.continuation = Some(exchange.clone() as _),
-        Err(reason) => tracing::debug!(%reason, "generate request does not migrate"),
+        Err(reason) => {
+            dispatch_span.in_scope(|| tracing::debug!(%reason, "generate request does not migrate"))
+        }
     }
 
     let context: Context<PreprocessedRequest> =
