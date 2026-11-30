@@ -32,6 +32,8 @@ import requests
 from tests.utils.managed_process import ManagedProcess
 
 try:
+    import tritonserver  # noqa: F401 - required by the backend subprocess
+
     from dynamo.triton.util import endpoint_slug
 except ImportError:
     endpoint_slug = None
