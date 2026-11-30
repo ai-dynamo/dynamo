@@ -53,6 +53,7 @@ JSON_PATCH_CONTENT_TYPE = "application/json-patch+json"
 APPLY_PATCH_CONTENT_TYPE = "application/apply-patch+yaml"
 DGD_KIND = "DynamoGraphDeployment"
 PLANNER_FIELD_MANAGER = "dynamo-planner"
+DGD_APPLY_ATTEMPTS = 3
 # Stable labels the operator stamps on every worker Pod.
 DYNAMO_DGD_NAME_LABEL = "nvidia.com/dynamo-graph-deployment-name"
 DYNAMO_COMPONENT_LABEL = "nvidia.com/dynamo-component"
@@ -323,59 +324,74 @@ class KubernetesAPI:
         The field manager is scoped to the component: an apply drops the fields
         its manager owned and no longer sends, so one manager shared by all
         components would reset the others' replica counts.
+
+        A write refused because the DGD changed since the read starts again
+        from a fresh read, so the ``scalingAdapter`` check runs on the new
+        state. The operator updates the DGD status after each replica change.
         """
-        deployment = self.get_graph_deployment(graph_deployment_name)
-        metadata = deployment.get("metadata", {}) or {}
-        resource_version = metadata.get("resourceVersion")
-        if not isinstance(resource_version, str) or not resource_version:
-            raise ValueError(
-                f"DGD {graph_deployment_name!r} metadata.resourceVersion is unavailable"
-            )
+        for attempt in range(DGD_APPLY_ATTEMPTS):
+            deployment = self.get_graph_deployment(graph_deployment_name)
+            metadata = deployment.get("metadata", {}) or {}
+            resource_version = metadata.get("resourceVersion")
+            if not isinstance(resource_version, str) or not resource_version:
+                raise ValueError(
+                    f"DGD {graph_deployment_name!r} metadata.resourceVersion is unavailable"
+                )
 
-        components = self._dgd_components(deployment, graph_deployment_name)
-        index = self._find_component_index(
-            graph_deployment_name, components, service_name
-        )
-        if "scalingAdapter" in components[index]:
-            # The component changed authority after the connector preflight.
-            # Surface a retryable conflict rather than writing around DGDSA.
-            raise client.ApiException(
-                status=409,
-                reason=(f"component {service_name!r} now declares a scalingAdapter"),
+            components = self._dgd_components(deployment, graph_deployment_name)
+            index = self._find_component_index(
+                graph_deployment_name, components, service_name
             )
+            if "scalingAdapter" in components[index]:
+                # The component changed authority after the connector preflight.
+                # Surface a retryable conflict rather than writing around DGDSA.
+                raise client.ApiException(
+                    status=409,
+                    reason=(
+                        f"component {service_name!r} now declares a scalingAdapter"
+                    ),
+                )
 
-        self.custom_api.api_client.call_api(
-            "/apis/{group}/{version}/namespaces/{namespace}/{plural}/{name}",
-            "PATCH",
-            {
-                "group": NVIDIA_API_GROUP,
-                "version": DYNAMO_API_VERSION,
-                "namespace": self.current_namespace,
-                "plural": DGD_PLURAL,
-                "name": graph_deployment_name,
-            },
-            [
-                ("fieldManager", f"{PLANNER_FIELD_MANAGER}-{service_name}"),
-                ("force", "true"),
-            ],
-            {
-                "Accept": "application/json",
-                "Content-Type": APPLY_PATCH_CONTENT_TYPE,
-            },
-            body={
-                "apiVersion": f"{NVIDIA_API_GROUP}/{DYNAMO_API_VERSION}",
-                "kind": DGD_KIND,
-                "metadata": {
-                    "name": graph_deployment_name,
-                    "resourceVersion": resource_version,
-                },
-                "spec": {"components": [{"name": service_name, "replicas": replicas}]},
-            },
-            response_type="object",
-            auth_settings=["BearerToken"],
-            _return_http_data_only=True,
-            collection_formats={},
-        )
+            try:
+                self.custom_api.api_client.call_api(
+                    "/apis/{group}/{version}/namespaces/{namespace}/{plural}/{name}",
+                    "PATCH",
+                    {
+                        "group": NVIDIA_API_GROUP,
+                        "version": DYNAMO_API_VERSION,
+                        "namespace": self.current_namespace,
+                        "plural": DGD_PLURAL,
+                        "name": graph_deployment_name,
+                    },
+                    [
+                        ("fieldManager", f"{PLANNER_FIELD_MANAGER}-{service_name}"),
+                        ("force", "true"),
+                    ],
+                    {
+                        "Accept": "application/json",
+                        "Content-Type": APPLY_PATCH_CONTENT_TYPE,
+                    },
+                    body={
+                        "apiVersion": f"{NVIDIA_API_GROUP}/{DYNAMO_API_VERSION}",
+                        "kind": DGD_KIND,
+                        "metadata": {
+                            "name": graph_deployment_name,
+                            "resourceVersion": resource_version,
+                        },
+                        "spec": {
+                            "components": [{"name": service_name, "replicas": replicas}]
+                        },
+                    },
+                    response_type="object",
+                    auth_settings=["BearerToken"],
+                    _return_http_data_only=True,
+                    collection_formats={},
+                )
+            except client.ApiException as error:
+                if error.status == 409 and attempt < DGD_APPLY_ATTEMPTS - 1:
+                    continue
+                raise
+            break
         logger.info(
             "Updated DGD %s component %s to %s replicas",
             graph_deployment_name,

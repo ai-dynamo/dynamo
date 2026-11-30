@@ -415,6 +415,89 @@ def test_update_dgd_replicas_directly_rejects_scaling_adapter_opt_in(
     mock_custom_api.api_client.call_api.assert_not_called()
 
 
+def _dgd_without_adapter(resource_version: str, **component) -> dict:
+    return {
+        "metadata": {"name": "test-deployment", "resourceVersion": resource_version},
+        "spec": {
+            "components": [{"name": "test-component", "type": "prefill", **component}]
+        },
+    }
+
+
+def test_update_dgd_replicas_directly_rereads_after_conflict(k8s_api, mock_custom_api):
+    """A DGD changed between the read and the apply is read again and written."""
+    mock_custom_api.get_namespaced_custom_object.side_effect = [
+        _dgd_without_adapter("42"),
+        _dgd_without_adapter("43"),
+    ]
+    mock_custom_api.api_client.call_api.side_effect = [
+        client.ApiException(status=409, reason="Conflict"),
+        None,
+    ]
+
+    k8s_api.update_dgd_replicas_directly("test-deployment", "test-component", 1)
+
+    sent = [
+        call.kwargs["body"]["metadata"]["resourceVersion"]
+        for call in mock_custom_api.api_client.call_api.call_args_list
+    ]
+    assert sent == ["42", "43"]
+
+
+def test_update_dgd_replicas_directly_stops_on_adapter_opt_in_after_conflict(
+    k8s_api, mock_custom_api
+):
+    """The reread after a conflict must not write around a new scalingAdapter."""
+    mock_custom_api.get_namespaced_custom_object.side_effect = [
+        _dgd_without_adapter("42"),
+        _dgd_without_adapter("43", scalingAdapter={}),
+    ]
+    mock_custom_api.api_client.call_api.side_effect = client.ApiException(
+        status=409, reason="Conflict"
+    )
+
+    with pytest.raises(client.ApiException) as error:
+        k8s_api.update_dgd_replicas_directly("test-deployment", "test-component", 1)
+
+    assert error.value.status == 409
+    assert "scalingAdapter" in error.value.reason
+    assert mock_custom_api.api_client.call_api.call_count == 1
+
+
+def test_update_dgd_replicas_directly_gives_up_after_three_conflicts(
+    k8s_api, mock_custom_api
+):
+    mock_custom_api.get_namespaced_custom_object.return_value = _dgd_without_adapter(
+        "42"
+    )
+    mock_custom_api.api_client.call_api.side_effect = client.ApiException(
+        status=409, reason="Conflict"
+    )
+
+    with pytest.raises(client.ApiException) as error:
+        k8s_api.update_dgd_replicas_directly("test-deployment", "test-component", 1)
+
+    assert error.value.status == 409
+    assert mock_custom_api.api_client.call_api.call_count == 3
+
+
+def test_update_dgd_replicas_directly_does_not_retry_other_errors(
+    k8s_api, mock_custom_api
+):
+    mock_custom_api.get_namespaced_custom_object.return_value = _dgd_without_adapter(
+        "42"
+    )
+    mock_custom_api.api_client.call_api.side_effect = client.ApiException(
+        status=422, reason="Unprocessable Entity"
+    )
+
+    with pytest.raises(client.ApiException) as error:
+        k8s_api.update_dgd_replicas_directly("test-deployment", "test-component", 1)
+
+    assert error.value.status == 422
+    assert mock_custom_api.api_client.call_api.call_count == 1
+
+
 def test_update_dgd_replicas_directly_uses_one_field_manager_per_component(
     k8s_api, mock_custom_api
 ):
