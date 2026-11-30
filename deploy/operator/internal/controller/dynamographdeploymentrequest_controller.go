@@ -26,6 +26,7 @@ import (
 	"io"
 	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"text/template"
 	"time"
@@ -68,6 +69,8 @@ const (
 	ContainerNameProfiler             = consts.ProfilerContainerName
 	ContainerNameOutputCopier         = "output-copier"
 	ContainerNameDGDOverrideInstaller = "dgd-override-installer"
+
+	HuggingFaceTokenSecretName = "hf-token-secret"
 
 	// ServiceAccount
 	ServiceAccountProfilingJob = "dgdr-profiling-job"
@@ -1491,8 +1494,23 @@ func (r *DynamoGraphDeploymentRequestReconciler) validateGPUHardwareInfo(ctx con
 			"or set spec.hardware.{gpuSku,vramMb,numGpusPerNode} explicitly.")
 }
 
+func omitHFSecretRefs(dgdr *nvidiacomv1beta1.DynamoGraphDeploymentRequest) bool {
+	return dgdr.Spec.Overrides != nil && dgdr.Spec.Overrides.OmitHuggingFaceTokenSecretRefs
+}
+
+func profilingJobOverrides(dgdr *nvidiacomv1beta1.DynamoGraphDeploymentRequest) *batchv1.JobSpec {
+	if dgdr.Spec.Overrides == nil {
+		return nil
+	}
+	return dgdr.Spec.Overrides.ProfilingJob
+}
+
+func hasDGDOverride(dgdr *nvidiacomv1beta1.DynamoGraphDeploymentRequest) bool {
+	return dgdr.Spec.Overrides != nil && dgdr.Spec.Overrides.DGD != nil
+}
+
 func huggingFaceTokenEnv(dgdr *nvidiacomv1beta1.DynamoGraphDeploymentRequest) []corev1.EnvVar {
-	if dgdr.Spec.Overrides != nil && dgdr.Spec.Overrides.OmitHuggingFaceTokenSecretRefs {
+	if omitHFSecretRefs(dgdr) {
 		return nil
 	}
 	return []corev1.EnvVar{
@@ -1500,12 +1518,32 @@ func huggingFaceTokenEnv(dgdr *nvidiacomv1beta1.DynamoGraphDeploymentRequest) []
 			Name: "HUGGING_FACE_HUB_TOKEN",
 			ValueFrom: &corev1.EnvVarSource{
 				SecretKeyRef: &corev1.SecretKeySelector{
-					Name: "hf-token-secret",
+					Name: HuggingFaceTokenSecretName,
 					Key:  "HF_TOKEN",
 				},
 			},
 		},
 	}
+}
+
+func stripHuggingFaceTokenSecretRefs(podSpec *corev1.PodSpec) {
+	for i := range podSpec.Containers {
+		stripContainerHuggingFaceTokenSecretRefs(&podSpec.Containers[i])
+	}
+	for i := range podSpec.InitContainers {
+		stripContainerHuggingFaceTokenSecretRefs(&podSpec.InitContainers[i])
+	}
+}
+
+func stripContainerHuggingFaceTokenSecretRefs(container *corev1.Container) {
+	container.EnvFrom = slices.DeleteFunc(container.EnvFrom, func(entry corev1.EnvFromSource) bool {
+		return entry.SecretRef != nil && entry.SecretRef.Name == HuggingFaceTokenSecretName
+	})
+	container.Env = slices.DeleteFunc(container.Env, func(entry corev1.EnvVar) bool {
+		return entry.ValueFrom != nil &&
+			entry.ValueFrom.SecretKeyRef != nil &&
+			entry.ValueFrom.SecretKeyRef.Name == HuggingFaceTokenSecretName
+	})
 }
 
 // createProfilingJob creates a Kubernetes Job for profiling using SyncResource.
@@ -1778,13 +1816,10 @@ func (r *DynamoGraphDeploymentRequestReconciler) createProfilingJob(ctx context.
 			},
 		}
 
-		var jobOverrides *batchv1.JobSpec
-		if dgdr.Spec.Overrides != nil {
-			jobOverrides = dgdr.Spec.Overrides.ProfilingJob
-		}
+		jobOverrides := profilingJobOverrides(dgdr)
 		applyProfilingJobOverrides(job, jobOverrides)
 		ensureOutputCopierKubeAPIAccess(job)
-		if dgdr.Spec.Overrides != nil && dgdr.Spec.Overrides.DGD != nil {
+		if hasDGDOverride(dgdr) {
 			if err := ensureDGDOverrideTool(
 				job,
 				r.OperatorImage,
@@ -1792,6 +1827,10 @@ func (r *DynamoGraphDeploymentRequestReconciler) createProfilingJob(ctx context.
 			); err != nil {
 				return nil, false, err
 			}
+		}
+
+		if omitHFSecretRefs(dgdr) {
+			stripHuggingFaceTokenSecretRefs(&job.Spec.Template.Spec)
 		}
 
 		return job, false, nil
