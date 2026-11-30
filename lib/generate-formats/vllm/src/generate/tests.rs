@@ -246,6 +246,8 @@ fn generate_response_matches_vllm_null_metadata_shape() {
         }],
         prompt_logprobs: None,
         kv_transfer_params: None,
+        prompt_token_ids: None,
+        mm_placeholders: None,
     };
 
     let value = serde_json::to_value(&resp).expect("serialize");
@@ -255,6 +257,8 @@ fn generate_response_matches_vllm_null_metadata_shape() {
     );
     assert_eq!(value["prompt_logprobs"], Value::Null);
     assert_eq!(value["kv_transfer_params"], Value::Null);
+    assert_eq!(value["prompt_token_ids"], Value::Null);
+    assert_eq!(value["mm_placeholders"], Value::Null);
     assert_eq!(value["choices"][0]["token_ids"], Value::Null);
     assert_eq!(value["choices"][0]["logprobs"], Value::Null);
     assert_eq!(value["choices"][0]["sampling_mask"], Value::Null);
@@ -404,7 +408,7 @@ fn generate_response_accumulates_engine_deltas() {
                     bytes: None,
                 },
             ]]),
-            engine_data: Some(json!({
+            engine_data: Some(Box::new(json!({
                 "prompt_logprobs": [
                     null,
                     {
@@ -419,7 +423,7 @@ fn generate_response_accumulates_engine_deltas() {
                         }
                     }
                 ]
-            })),
+            }))),
             ..Default::default()
         },
         LLMEngineOutput {
@@ -436,11 +440,11 @@ fn generate_response_accumulates_engine_deltas() {
                 },
             ]]),
             finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Length),
-            engine_data: Some(json!({
+            engine_data: Some(Box::new(json!({
                 "routed_experts": "encoded-experts",
                 "sampling_mask": [[7, 11], [13, 17, 19]],
                 "kv_transfer_params": {"connector": "x"}
-            })),
+            }))),
             ..Default::default()
         },
     ];
@@ -450,6 +454,7 @@ fn generate_response_accumulates_engine_deltas() {
         GenerateResponseOptions {
             include_logprobs: true,
             include_prompt_logprobs: true,
+            include_prompt_token_ids: false,
         },
     )
     .expect("aggregate engine deltas");
@@ -513,14 +518,14 @@ fn generate_response_associates_routed_experts_with_choices() {
             token_ids: vec![201],
             index: Some(1),
             finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Stop),
-            engine_data: Some(json!({"routed_experts": "experts-1"})),
+            engine_data: Some(Box::new(json!({"routed_experts": "experts-1"}))),
             ..Default::default()
         },
         LLMEngineOutput {
             token_ids: vec![100],
             index: Some(0),
             finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Stop),
-            engine_data: Some(json!({"routed_experts": "experts-0"})),
+            engine_data: Some(Box::new(json!({"routed_experts": "experts-0"}))),
             ..Default::default()
         },
     ];
@@ -556,7 +561,7 @@ fn generate_response_accepts_structured_routed_experts() {
         token_ids: vec![100],
         index: Some(0),
         finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Stop),
-        engine_data: Some(json!({"routed_experts": payload})),
+        engine_data: Some(Box::new(json!({"routed_experts": payload}))),
         ..Default::default()
     }];
 
@@ -576,6 +581,16 @@ fn generate_response_accepts_structured_routed_experts() {
             dtype: "uint8".to_string(),
         }))
     );
+
+    let no_routed_tokens = GenerateRoutedExperts::Tensor(GenerateRoutedExpertsTensor {
+        data: String::new(),
+        shape: vec![0, 48, 8],
+        start: 3,
+        dtype: "uint8".to_string(),
+    });
+    no_routed_tokens
+        .validate()
+        .expect("no routed tokens is valid");
 }
 
 #[test]
@@ -584,14 +599,14 @@ fn generate_response_rejects_structured_routed_expert_byte_mismatch() {
         token_ids: vec![100],
         index: Some(0),
         finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Stop),
-        engine_data: Some(json!({
+        engine_data: Some(Box::new(json!({
             "routed_experts": {
                 "data": "AQI=",
                 "shape": [3, 1, 1],
                 "start": 0,
                 "dtype": "uint8"
             }
-        })),
+        }))),
         ..Default::default()
     }];
 
@@ -611,7 +626,9 @@ fn generate_response_rejects_malformed_routed_experts() {
         token_ids: vec![100],
         index: Some(0),
         finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Stop),
-        engine_data: Some(json!({"routed_experts": {"unexpected": "object"}})),
+        engine_data: Some(Box::new(
+            json!({"routed_experts": {"unexpected": "object"}}),
+        )),
         ..Default::default()
     }];
 
@@ -635,7 +652,7 @@ fn generate_response_rejects_malformed_sampling_mask() {
         token_ids: vec![100],
         index: Some(0),
         finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Stop),
-        engine_data: Some(json!({"sampling_mask": "invalid"})),
+        engine_data: Some(Box::new(json!({"sampling_mask": "invalid"}))),
         ..Default::default()
     }];
 
@@ -659,7 +676,7 @@ fn generate_response_rejects_sampling_mask_length_mismatch() {
         token_ids: vec![100],
         index: Some(0),
         finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Stop),
-        engine_data: Some(json!({"sampling_mask": [[1], [2]]})),
+        engine_data: Some(Box::new(json!({"sampling_mask": [[1], [2]]}))),
         ..Default::default()
     }];
 
@@ -679,7 +696,7 @@ fn generate_response_uses_terminal_kv_transfer_fallback() {
         token_ids: vec![100],
         index: Some(0),
         finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Stop),
-        disaggregated_params: Some(json!({"source": "terminal-fallback"})),
+        disaggregated_params: Some(Box::new(json!({"source": "terminal-fallback"}))),
         ..Default::default()
     }];
 
@@ -702,15 +719,15 @@ fn generate_response_prefers_engine_kv_metadata_over_later_fallback() {
         LLMEngineOutput {
             token_ids: vec![100],
             index: Some(0),
-            engine_data: Some(json!({
+            engine_data: Some(Box::new(json!({
                 "kv_transfer_params": {"source": "engine-data"}
-            })),
+            }))),
             ..Default::default()
         },
         LLMEngineOutput {
             index: Some(0),
             finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Stop),
-            disaggregated_params: Some(json!({"source": "terminal-fallback"})),
+            disaggregated_params: Some(Box::new(json!({"source": "terminal-fallback"}))),
             ..Default::default()
         },
     ];
@@ -805,7 +822,7 @@ fn generate_response_rejects_malformed_prompt_logprobs() {
         token_ids: vec![100],
         index: Some(0),
         finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Length),
-        engine_data: Some(json!({"prompt_logprobs": "invalid"})),
+        engine_data: Some(Box::new(json!({"prompt_logprobs": "invalid"}))),
         ..Default::default()
     }];
 
@@ -877,7 +894,7 @@ fn generate_response_does_not_leak_unrequested_metadata() {
     let chunks = [LLMEngineOutput {
         token_ids: vec![100],
         log_probs: Some(vec![-0.25, -0.5]),
-        engine_data: Some(json!({"prompt_logprobs": "invalid"})),
+        engine_data: Some(Box::new(json!({"prompt_logprobs": "invalid"}))),
         index: Some(0),
         finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Length),
         ..Default::default()
@@ -908,7 +925,7 @@ fn generate_response_clamps_logprobs_to_vllm_floor() {
                 bytes: None,
             },
         ]]),
-        engine_data: Some(json!({
+        engine_data: Some(Box::new(json!({
             "prompt_logprobs": [
                 null,
                 {
@@ -919,7 +936,7 @@ fn generate_response_clamps_logprobs_to_vllm_floor() {
                     }
                 }
             ]
-        })),
+        }))),
         index: Some(0),
         finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Length),
         ..Default::default()
@@ -931,6 +948,7 @@ fn generate_response_clamps_logprobs_to_vllm_floor() {
         GenerateResponseOptions {
             include_logprobs: true,
             include_prompt_logprobs: true,
+            include_prompt_token_ids: false,
         },
     )
     .expect("aggregate clamped logprobs");
@@ -943,4 +961,107 @@ fn generate_response_clamps_logprobs_to_vllm_floor() {
         json!(-9999.0)
     );
     assert_eq!(wire["prompt_logprobs"][1]["22"]["logprob"], json!(-9999.0));
+}
+
+fn validate_content_parts(content_parts: Value, extra: Value) -> Result<(), String> {
+    let mut raw = json!({
+        "token_ids": [1, 2, 3],
+        "sampling_params": {},
+        "content_parts": content_parts,
+    });
+    raw.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    serde_json::from_value::<GenerateRequest>(raw)
+        .unwrap()
+        .validate()
+}
+
+#[test]
+fn content_parts_follow_the_chat_media_rules() {
+    let image = json!({"type": "image_url", "url": "data:image/png;base64,AAAA"});
+    assert_eq!(
+        validate_content_parts(
+            json!([image, {"type": "image_url", "uuid": "seen"}]),
+            json!({})
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        validate_content_parts(
+            json!([]),
+            json!({"features": {"mm_hashes": {}}, "return_token_ids": null})
+        ),
+        Ok(())
+    );
+
+    for (content_parts, extra, expected) in [
+        (
+            json!([{"type": "image", "url": "https://a/b.png"}]),
+            json!({}),
+            "is not supported",
+        ),
+        (
+            json!([{"type": "video_url", "uuid": "v"}]),
+            json!({}),
+            "UUID-only",
+        ),
+        (
+            json!([image]),
+            json!({"features": {"mm_hashes": {}}}),
+            "mutually exclusive",
+        ),
+    ] {
+        let error = validate_content_parts(content_parts, extra).unwrap_err();
+        assert!(
+            error.contains(expected),
+            "{error:?} should contain {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn generate_response_returns_the_prompt_the_engine_ran() {
+    let chunks = || {
+        [
+            LLMEngineOutput {
+                token_ids: vec![100],
+                engine_data: Some(Box::new(json!({
+                    "mm_placeholders": {"image": [{"offset": 1, "length": 3}]},
+                }))),
+                ..Default::default()
+            },
+            LLMEngineOutput {
+                token_ids: vec![101],
+                finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Stop),
+                engine_data: Some(Box::new(json!({"prompt_token_ids": [1, 7, 7, 7, 2]}))),
+                ..Default::default()
+            },
+        ]
+    };
+    let requested = GenerateResponseOptions {
+        include_prompt_token_ids: true,
+        ..Default::default()
+    };
+
+    let response = aggregate(chunks(), "req-prompt".to_string(), requested)
+        .expect("aggregate the expanded prompt");
+    assert_eq!(response.prompt_token_ids, Some(vec![1, 7, 7, 7, 2]));
+    assert_eq!(
+        response.mm_placeholders,
+        Some(json!({"image": [{"offset": 1, "length": 3}]}))
+    );
+
+    let response = aggregate(chunks(), "req-plain".to_string(), Default::default())
+        .expect("aggregate without return_token_ids");
+    assert_eq!(response.prompt_token_ids, None);
+    assert_eq!(response.mm_placeholders, None);
+
+    let missing = [LLMEngineOutput {
+        token_ids: vec![100],
+        finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Stop),
+        ..Default::default()
+    }];
+    let error = aggregate(missing, "req-missing".to_string(), requested).unwrap_err();
+    assert!(error.to_string().contains("returned no prompt_token_ids"));
 }
