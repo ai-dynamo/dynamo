@@ -3952,6 +3952,57 @@ async fn host_lease_manager_owns_expiry() {
     }
 }
 
+#[tokio::test]
+async fn loads_and_inspect_loads_filter_and_order_partitions() {
+    let core = core_with_host(SelectionHost::default());
+    for (worker_id, model_name, routing_group) in [
+        (1, "model-b", "default"),
+        (2, "model-a", "group-b"),
+        (3, "model-a", "group-a"),
+    ] {
+        core.upsert_worker(WorkerRequest {
+            model_name: model_name.to_string(),
+            routing_group: routing_group.to_string(),
+            ..worker(worker_id)
+        })
+        .await
+        .unwrap();
+    }
+    let partitions = |model_name, routing_group| -> Vec<(String, String)> {
+        let loads = core
+            .loads(model_name, routing_group)
+            .into_iter()
+            .map(|partition| (partition.model_name, partition.routing_group));
+        let inspected = core
+            .inspect_loads(model_name, routing_group)
+            .into_iter()
+            .map(|partition| (partition.model_name, partition.routing_group));
+        let loads: Vec<_> = loads.collect();
+        assert_eq!(loads, inspected.collect::<Vec<_>>());
+        loads
+    };
+    let named =
+        |model_name: &str, routing_group: &str| (model_name.to_string(), routing_group.to_string());
+
+    assert_eq!(
+        partitions(None, None),
+        [
+            named("model-a", "group-a"),
+            named("model-a", "group-b"),
+            named("model-b", "default"),
+        ]
+    );
+    assert_eq!(
+        partitions(Some("model-a"), None),
+        [named("model-a", "group-a"), named("model-a", "group-b")]
+    );
+    assert_eq!(
+        partitions(None, Some("group-b")),
+        [named("model-a", "group-b")]
+    );
+    assert!(partitions(Some("model-b"), Some("group-a")).is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn inspect_loads_reports_oldest_request_age_and_expired_requests() {
     let core = core_with_host(SelectionHost::default());

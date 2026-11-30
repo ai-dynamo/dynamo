@@ -868,6 +868,9 @@ pub struct ReadyResponse {
     pub workers: Vec<WorkerCatalogRecord>,
 }
 
+/// One model and routing group's load, as `SelectionCore::loads` returns it to in-process
+/// callers. `GET /loads` serializes [`ModelLoadInspection`] instead: a field that endpoint
+/// should report goes there.
 #[derive(Debug, Serialize)]
 pub struct ModelLoadResponse {
     pub model_name: String,

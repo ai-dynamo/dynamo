@@ -6,21 +6,34 @@
 use super::*;
 
 impl SelectionCore {
+    /// The initialized partitions the filters select, ordered by model name and routing
+    /// group: the rows of [`Self::loads`] and [`Self::inspect_loads`].
+    fn load_partitions(
+        &self,
+        model_name: Option<&str>,
+        routing_group: Option<&str>,
+    ) -> Vec<Arc<SelectionEntry>> {
+        let mut entries = self.initialized_entries();
+        entries.retain(|entry| {
+            model_name.is_none_or(|model_name| entry.key.model_name == model_name)
+                && routing_group
+                    .is_none_or(|routing_group| entry.key.routing_group == routing_group)
+        });
+        entries.sort_by(|a, b| {
+            (&a.key.model_name, &a.key.routing_group)
+                .cmp(&(&b.key.model_name, &b.key.routing_group))
+        });
+        entries
+    }
+
     pub fn loads(
         &self,
         model_name: Option<&str>,
         routing_group: Option<&str>,
     ) -> Vec<ModelLoadResponse> {
-        let entries = self.initialized_entries();
-        let mut loads = Vec::new();
-        for entry in entries {
-            if model_name.is_some_and(|model_name| entry.key.model_name != model_name)
-                || routing_group
-                    .is_some_and(|routing_group| entry.key.routing_group != routing_group)
-            {
-                continue;
-            }
-            loads.push(ModelLoadResponse {
+        self.load_partitions(model_name, routing_group)
+            .into_iter()
+            .map(|entry| ModelLoadResponse {
                 model_name: entry.key.model_name.clone(),
                 routing_group: entry.key.routing_group.clone(),
                 loads: entry
@@ -28,12 +41,8 @@ impl SelectionCore {
                     .get_potential_loads(None, 0, Default::default(), false),
                 pending_count: entry.scheduler.pending_count(),
                 pending_isl_tokens: entry.scheduler.pending_isl_tokens(),
-            });
-        }
-        loads.sort_by(|a, b| {
-            (&a.model_name, &a.routing_group).cmp(&(&b.model_name, &b.routing_group))
-        });
-        loads
+            })
+            .collect()
     }
 
     /// [`Self::loads`] for an inspection endpoint: adds each worker's oldest request age and
@@ -47,14 +56,8 @@ impl SelectionCore {
         routing_group: Option<&str>,
     ) -> Vec<ModelLoadInspection> {
         let now = tokio::time::Instant::now();
-        let mut partitions: Vec<_> = self
-            .initialized_entries()
+        self.load_partitions(model_name, routing_group)
             .into_iter()
-            .filter(|entry| {
-                model_name.is_none_or(|model_name| entry.key.model_name == model_name)
-                    && routing_group
-                        .is_none_or(|routing_group| entry.key.routing_group == routing_group)
-            })
             .map(|entry| {
                 let loads = entry
                     .scheduler
@@ -78,11 +81,7 @@ impl SelectionCore {
                     expired_requests: entry.scheduler.expired_requests(),
                 }
             })
-            .collect();
-        partitions.sort_by(|a, b| {
-            (&a.model_name, &a.routing_group).cmp(&(&b.model_name, &b.routing_group))
-        });
-        partitions
+            .collect()
     }
 
     pub async fn potential_loads(
