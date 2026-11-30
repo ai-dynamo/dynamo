@@ -1,21 +1,19 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Error type re-exports.
+//! Error type re-exports and constructors.
 //!
 //! Backends use [`DynamoError`] (the workspace-wide standardized error) with
-//! [`ErrorType`] categorization. For engine-originated failures, use
-//! `ErrorType::Backend(BackendError::X)`.
-//!
-//! Example:
+//! [`ErrorType`] categorization. Engine-originated failures are
+//! `ErrorType::Backend(BackendError::X)`. Build one with the constructor for
+//! its category, or with [`backend_error`] for a category that has none:
 //!
 //! ```ignore
-//! use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
+//! use dynamo_backend_common::BackendError;
+//! use dynamo_backend_common::error::{backend_error, invalid_argument};
 //!
-//! return Err(DynamoError::builder()
-//!     .error_type(ErrorType::Backend(BackendError::InvalidArgument))
-//!     .message(format!("bad param: {reason}"))
-//!     .build());
+//! return Err(invalid_argument(format!("bad param: {reason}")));
+//! return Err(backend_error(BackendError::Unknown, "engine returned no output"));
 //! ```
 
 pub use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};

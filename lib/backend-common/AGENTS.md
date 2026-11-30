@@ -29,9 +29,10 @@ parse args,    start engine,    wire Prometheus    serve requests drain-poll  sh
 return engine  return metadata  (optional)         (concurrent)   predicate   release
 ```
 
-The trait has twelve methods. `from_args` is NOT on the trait — each
-backend exposes a backend-specific constructor (typically a sync
-`from_args(argv) -> Result<(Self, WorkerConfig)>` inherent method).
+The trait has twelve methods. The constructor is NOT on the trait — each
+backend exposes its own inherent one that returns `(Self, WorkerConfig)`:
+`connect(options)` from typed options in `dynamo-sglang` and `dynamo-vllm`,
+or a sync `from_args(argv)` as in the example.
 This keeps the trait fully object-safe without a `where Self: Sized`
 opt-out and lets `run.rs` stay non-generic.
 
@@ -191,10 +192,7 @@ yield Ok(LLMEngineOutput::cancelled()
     .with_usage(usage(prompt_len, generated)));
 
 // Typed mid-stream error — preserves BackendError variant downstream.
-yield Err(DynamoError::builder()
-    .error_type(ErrorType::Backend(BackendError::InvalidArgument))
-    .message("bad request")
-    .build());
+yield Err(dynamo_backend_common::error::invalid_argument("bad request"));
 
 // Also available upstream: LLMEngineOutput::stop(), LLMEngineOutput::error(msg).
 ```
@@ -284,12 +282,13 @@ dep just to read these fields off `PreprocessedRequest`.
 ## Adding a New Engine
 
 1. Create a new Rust crate depending on `dynamo-backend-common`. Place
-   it under `lib/` (e.g. `lib/<backend>-rs/`) following the repo's
-   Rust-crate convention. Do **not** place Rust crates under
+   it under `lib/backends/<backend>/`, beside `dynamo-sglang` and
+   `dynamo-vllm`. Do **not** place Rust crates under
    `components/src/dynamo/` — that tree is the Python package
    namespace.
 2. In `src/<backend>_engine.rs`: `struct YourEngine; impl LLMEngine for YourEngine`.
    Plus an inherent `impl YourEngine { pub fn from_args(argv) -> Result<(Self, WorkerConfig), DynamoError> }`.
+   Take typed options instead (`connect(options)`, as `dynamo-sglang` and `dynamo-vllm` do) when a caller other than a command line builds the engine. `CommonArgs::worker_config()` gives the `WorkerConfig` the common flags describe, and `DisaggregationMode::registration_component()` the component the role registers under.
 3. Implement `start`, `generate`, `cleanup` (required) and `abort` (optional).
 4. Create `src/main.rs`:
    ```rust
@@ -308,15 +307,17 @@ dep just to read these fields off `PreprocessedRequest`.
 ## Error Handling
 
 Engines return `DynamoError` from `start`, `generate`, `cleanup`, and
-`from_args`. Build one with the builder pattern:
+their constructor. Build one with the constructors in `error.rs`
+(`invalid_argument`, `engine_shutdown`, `cannot_connect`,
+`connection_timeout`, `stream_incomplete`), or with `backend_error` for a
+category that has none:
 
 ```rust
-use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
+use dynamo_backend_common::BackendError;
+use dynamo_backend_common::error::{backend_error, invalid_argument};
 
-return Err(DynamoError::builder()
-    .error_type(ErrorType::Backend(BackendError::InvalidArgument))
-    .message(format!("bad param: {reason}"))
-    .build());
+return Err(invalid_argument(format!("bad param: {reason}")));
+return Err(backend_error(BackendError::Unknown, "engine returned no output"));
 ```
 
 **Convention: all errors emitted from backend-common and from engine
@@ -562,9 +563,9 @@ Also available: `testing::mock_context()` and
 | `worker.rs` | `Worker` — runtime lifecycle: create `DistributedRuntime`, register model (with `disaggregation_mode` adjustments), serve endpoint, orchestrate drain + cleanup. `WorkerConfig` lives here. |
 | `adapter.rs` | `EngineAdapter` — bridges `LLMEngine` to `AsyncEngine` (token telemetry, disagg first-token, debug validator). `RawEngineAdapter` — bridges `RawEngine` to `AsyncEngine` (JSON passthrough, cancellation monitor; no token telemetry/disagg). `JsonProbeAdapter` — JSON health-check wrapper for the LLM path (the raw path is already JSON-shaped). |
 | `run.rs` | `pub fn run(engine, config)` (LLM) and `pub fn run_raw(engine, config)` (raw media) — entry points used by per-backend `main.rs`. Non-generic. |
-| `args.rs` | `CommonArgs` — shared CLI flags (`--namespace`, `--component`, `--disaggregation-mode`, etc.) that every engine's `Args` flattens in. |
-| `disagg.rs` | `DisaggregationMode` enum (`Aggregated` / `Prefill` / `Decode` / `Encode`) with `clap::ValueEnum` derive. |
-| `error.rs` | Re-exports `DynamoError`, `ErrorType`, `BackendError` from `dynamo-runtime`. No custom error types. |
+| `args.rs` | `CommonArgs` — shared CLI flags (`--namespace`, `--component`, `--disaggregation-mode`, etc.) that every engine's `Args` flattens in. `worker_config()` builds the `WorkerConfig` they describe. |
+| `disagg.rs` | `DisaggregationMode` enum (`Aggregated` / `Prefill` / `Decode` / `Encode`) with `clap::ValueEnum` derive. `registration_component()` is the component a role registers under. |
+| `error.rs` | Re-exports `DynamoError`, `ErrorType`, `BackendError` from `dynamo-runtime`, and the constructors `backend_error`, `invalid_argument`, `engine_shutdown`, `cannot_connect`, `connection_timeout`, `stream_incomplete`. No custom error types. |
 | `validate.rs` | Debug-build stream validator. Compiled out in release. |
 | `testing.rs` | Conformance test kit. Gated behind the `testing` feature. |
 
