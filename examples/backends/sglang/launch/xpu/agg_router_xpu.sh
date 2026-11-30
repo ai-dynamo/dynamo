@@ -9,7 +9,8 @@
 #   ZE_AFFINITY_MASK - Comma-separated XPU device indices (e.g. "0,1" or "2,3").
 #                      First device → worker 1, second → worker 2. Default: "0,1"
 #
-# Port configuration (set by test framework or defaults):
+# Port configuration (set by test framework or defaults). The DYN_VLLM_ prefix is
+# historical: tests/serve/common.py sets these names for every backend.
 #   DYN_VLLM_KV_EVENT_PORT1  - ZMQ KV event port for worker 1 (default: 5557)
 #   DYN_VLLM_KV_EVENT_PORT2  - ZMQ KV event port for worker 2 (default: 5558)
 
