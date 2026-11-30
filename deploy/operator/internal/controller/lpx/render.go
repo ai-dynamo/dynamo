@@ -94,13 +94,16 @@ func (r *graphReconciler) renderPodCliqueSet(
 		}
 
 		// Discovery selects only this workload's serving role; all auxiliary roles stay private.
+		// A draft for a verifier outside the LPX workload serves no Dynamo endpoint, so it has none.
+		component := dgd.GetComponentByName(workload.ServingComponentName())
+		serves := lpx.ServesEndpoint(component)
 		serving := workload.ServingTemplate()
 		for _, clique := range rendered.Cliques {
 			if token := deployment.Annotations[dynamo.LPXRestartAnnotation]; token != "" {
 				clique.Annotations[consts.RestartAnnotation] = token
 			}
 			delete(clique.Labels, dynamo.LPXServingLabel)
-			if clique.Name == serving {
+			if serves && clique.Name == serving {
 				clique.Labels[dynamo.LPXServingLabel] = consts.KubeLabelValueTrue
 			} else {
 				delete(clique.Labels, consts.KubeLabelDynamoDiscoveryEnabled)
@@ -114,8 +117,7 @@ func (r *graphReconciler) renderPodCliqueSet(
 		pcs.Spec.Template.PodCliqueScalingGroupConfigs = append(pcs.Spec.Template.PodCliqueScalingGroupConfigs, rendered.ScalingGroup)
 
 		// Kubernetes discovery exposes only this workload's serving role within its PCS.
-		if commoncontroller.IsK8sDiscoveryEnabled(r.config.Discovery.Backend, dgd.Annotations) {
-			component := dgd.GetComponentByName(workload.ServingComponentName())
+		if serves && commoncontroller.IsK8sDiscoveryEnabled(r.config.Discovery.Backend, dgd.Annotations) {
 			service, err := componentdeployment.RenderService(componentdeployment.ServiceParams{
 				ServiceName: workload.ResourcePrefix() + "-serve", Namespace: deployment.Namespace,
 				ComponentType: string(component.ComponentType), ComponentName: component.ComponentName,

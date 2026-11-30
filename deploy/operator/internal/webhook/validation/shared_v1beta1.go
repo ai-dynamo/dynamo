@@ -231,11 +231,6 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 		allErrs = append(allErrs, v.validateRetuneSpec(spec.Retune, retunePath)...)
 	}
 
-	// A shared draft has no independently configurable scaling group.
-	if spec.IsLPX() && !dynamolpx.ServesEndpoint(spec) && spec.ProviderOverride != nil {
-		allErrs = append(allErrs, field.Forbidden(fldPath.Child("providerOverride"), "shared LPX draft availability belongs to the target component"))
-	}
-
 	// Preserve the LPX role-template boundary after conversion from the alpha schema.
 	if spec.IsLPX() && spec.PodTemplate != nil {
 		allErrs = append(allErrs, field.Forbidden(fldPath.Child("podTemplate"), "LPX Pod templates belong to roles"))

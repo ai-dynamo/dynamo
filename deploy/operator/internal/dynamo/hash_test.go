@@ -160,7 +160,7 @@ func TestWorkerHashSpec_PreservesOtherExperimentalFeatures(t *testing.T) {
 			original := dcd.DeepCopy()
 
 			t.Log("Hash normalization removes only Grove and leaves the original input intact")
-			normalized := workerHashSpec(dcd)
+			normalized := workerHashSpec(dcd, false)
 			require.Equal(t, &tc.experimental, normalized.Experimental)
 			require.Equal(t, original, dcd)
 		})
@@ -689,7 +689,7 @@ func TestComputeBetaDGDWorkersSpecHash_CanonicalizesCompilationCacheMountPath(t 
 	dcd.Spec.CompilationCache = &v1beta1.CompilationCacheConfig{
 		PVCName: "compilation-cache", MountPath: commonconsts.DefaultVLLMCacheMountPoint,
 	}
-	normalized := workerHashSpec(dcd)
+	normalized := workerHashSpec(dcd, false)
 	assert.Equal(t, commonconsts.DefaultVLLMCacheMountPoint, normalized.CompilationCache.MountPath)
 }
 

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 
 	commoncapnpv1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/manifest/common/v1"
@@ -602,6 +603,57 @@ func TestResolveWorkloadIsolatesComponentGroups(t *testing.T) {
 	dgd.GetComponentByName("second").ComponentName = "a-559aead0"
 	_, err = ResolveWorkloads(t.Context(), reader, dgd, "pcs", registry)
 	require.EqualError(t, err, `LPX components "A" and "a-559aead0" resolve to conflicting resource names; rename one component`)
+}
+
+func TestResolveWorkloadsPairsADraftOnlyWithOneTarget(t *testing.T) {
+	reader := fake.NewClientBuilder().Build()
+	registry := staticModelRegistry{"build": acquireTestSnapshot(t, writeV2CompilerFixture(t))}
+	for _, tc := range []struct {
+		name          string
+		sidecars      []bool
+		wantWorkloads [][]string
+		wantErr       string
+	}{
+		{name: "a draft with no serving component owns its workload", sidecars: []bool{false}, wantWorkloads: [][]string{{"lpx-0"}}},
+		{name: "two drafts with no serving component are independent", sidecars: []bool{false, false}, wantWorkloads: [][]string{{"lpx-0"}, {"lpx-1"}}},
+		{
+			name: "two drafts for one target", sidecars: []bool{false, false, true},
+			wantErr: `unsupported LPX runtime: 1 of 3 LPX components serve an endpoint; a component with no conductor role and no agent "runtime" sidecar requires exactly one serving component as its target, or none`,
+		},
+		{
+			name: "one draft for two targets", sidecars: []bool{false, true, true},
+			wantErr: `unsupported LPX runtime: 2 of 3 LPX components serve an endpoint; a component with no conductor role and no agent "runtime" sidecar requires exactly one serving component as its target, or none`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Author LPU-only components, each with or without the agent runtime sidecar")
+			dgd := newSelectedTestDGD(t, "graph")
+			for index, sidecar := range tc.sidecars {
+				template := testLPXPodTemplate("agent")
+				if sidecar {
+					template = testLPXSidecarTemplate("agent")
+				}
+				dgd.Spec.Components = append(dgd.Spec.Components, testLPXComponent("lpx-"+strconv.Itoa(index), "build",
+					v1beta1.ComponentRoleSpec{Name: v1beta1.ComponentRoleLPXAgent, PodTemplate: template},
+				))
+			}
+
+			t.Log("Resolve the graph into workloads, or reject a draft whose target is ambiguous")
+			workloads, err := ResolveWorkloads(t.Context(), reader, dgd, "pcs", registry)
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				require.ErrorIs(t, err, ErrUnsupportedRuntime)
+				return
+			}
+			require.NoError(t, err)
+			var got [][]string
+			for _, workload := range workloads {
+				require.Equal(t, PipelineSingle, workload.Pipeline())
+				got = append(got, workload.ComponentNames())
+			}
+			require.Equal(t, tc.wantWorkloads, got)
+		})
+	}
 }
 
 func TestExpandedModelNames(t *testing.T) {

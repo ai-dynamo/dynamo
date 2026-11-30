@@ -61,10 +61,11 @@ func ServesEndpoint(component *dynamov1beta1.DynamoComponentDeploymentSharedSpec
 }
 
 // ComponentGroups returns workload membership keyed by serving component name.
-// Each component that serves its own endpoint owns a group. Admission permits
-// a component that does not only as the draft of the graph's sole serving
-// component. Member names are sorted. dgd must be non-nil and have passed
-// admission; it is not mutated.
+// Each component that serves its own endpoint owns a group. A component that
+// does not is the draft of the graph's first serving component, or owns its
+// group when no component serves; ResolveWorkloads rejects any other mix.
+// Member names are sorted. dgd must be non-nil and have passed admission; it
+// is not mutated.
 func ComponentGroups(dgd *dynamov1beta1.DynamoGraphDeployment) map[string][]string {
 	components := Components(dgd)
 	groups := make(map[string][]string)

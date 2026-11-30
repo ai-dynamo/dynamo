@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
@@ -66,6 +67,9 @@ func ComputeDGDWorkersSpecHash(dgd *v1beta1.DynamoGraphDeployment) (string, erro
 		Spec                v1beta1.DynamoComponentDeploymentSpec `json:"spec"`
 	}
 
+	// Only the draft of a serving LPX component counts models with its replicas.
+	hasLPXTarget := slices.ContainsFunc(dynamolpx.Components(dgd), dynamolpx.ServesEndpoint)
+
 	workerDCDs := make(map[string]workerTemplate, len(dcds))
 	for _, dcd := range dcds {
 		if dcd != nil && (IsWorkerComponent(string(dcd.Spec.ComponentType)) || dcd.Spec.IsLPX()) {
@@ -78,7 +82,7 @@ func ComputeDGDWorkersSpecHash(dgd *v1beta1.DynamoGraphDeployment) (string, erro
 			}
 
 			// Keep all source layers on the child, but hash only consumed defaults.
-			spec := workerHashSpec(dcd)
+			spec := workerHashSpec(dcd, hasLPXTarget)
 			if compatibility.OrderedEnvironmentVariables.Enabled(dgd.Annotations) && !spec.IsLPX() {
 				spec.Env = workerHashGeneralEnvironment(&spec)
 			}
@@ -101,7 +105,7 @@ func ComputeDGDWorkersSpecHash(dgd *v1beta1.DynamoGraphDeployment) (string, erro
 	return hex.EncodeToString(hash[:])[:8], nil
 }
 
-func workerHashSpec(dcd *v1beta1.DynamoComponentDeployment) v1beta1.DynamoComponentDeploymentSpec {
+func workerHashSpec(dcd *v1beta1.DynamoComponentDeployment, hasLPXTarget bool) v1beta1.DynamoComponentDeploymentSpec {
 	spec := dcd.Spec.DeepCopy()
 
 	// Replica count, availability envelope, and autoscaling ownership patch the
@@ -115,7 +119,7 @@ func workerHashSpec(dcd *v1beta1.DynamoComponentDeployment) v1beta1.DynamoCompon
 		spec.LPX.Scheduling = nil
 		if conductor := spec.ComponentRole(v1beta1.ComponentRoleLPXConductor); conductor != nil {
 			conductor.Replicas = nil
-		} else if !dynamolpx.ServesEndpoint(&spec.DynamoComponentDeploymentSharedSpec) {
+		} else if hasLPXTarget && !dynamolpx.ServesEndpoint(&spec.DynamoComponentDeploymentSharedSpec) {
 			spec.Replicas = new(ptr.Deref(dcd.Spec.Replicas, 1))
 		}
 	}

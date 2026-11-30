@@ -481,6 +481,12 @@ func TestLPXInputRevision(t *testing.T) {
 	served.Replicas = new(int32(3))
 	require.Equal(t, agentServedHash, mustComputeBetaDGDWorkersSpecHash(t, agentServed))
 
+	t.Log("A draft with no serving LPX component owns its workload, so replicas scale it too")
+	served.Roles[0].PodTemplate.Spec.InitContainers = nil
+	loneDraftHash := mustComputeBetaDGDWorkersSpecHash(t, agentServed)
+	served.Replicas = new(int32(5))
+	require.Equal(t, loneDraftHash, mustComputeBetaDGDWorkersSpecHash(t, agentServed))
+
 	t.Log("Both members independently contribute to the shared LPX revision")
 	pair := source.DeepCopy()
 	target := pair.GetComponentByName("decode")

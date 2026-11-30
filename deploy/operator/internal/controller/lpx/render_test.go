@@ -402,6 +402,29 @@ func TestLPXHostNetworkConductorRuntimeSidecarRendering(t *testing.T) {
 	require.Equal(t, readiness, runtime.ReadinessProbe)
 }
 
+func TestLPXDraftWithoutSidecarIsNotDiscoverable(t *testing.T) {
+	t.Log("Author one LPX component with no runtime sidecar under Kubernetes discovery")
+	child, dgd, registry := newLPXTestDGD(t, lpx.PipelineSingle)
+	dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXAgent).PodTemplate.Spec.InitContainers = nil
+	r := newLPXTestReconciler(t, registry, child, dgd)
+	r.config.Discovery.Backend = configv1alpha1.DiscoveryBackendKubernetes
+	workloads, err := r.resolveWorkloads(t.Context(), child, dgd)
+	require.NoError(t, err)
+
+	t.Log("The workload has its Agent clique, no Service, and no discovery labels")
+	pcs, resources, err := r.renderPodCliqueSet(t.Context(), child, dgd, workloads, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, pcs.Spec.Template.Cliques)
+	for _, resource := range resources {
+		_, isService := resource.(*corev1.Service)
+		require.False(t, isService, resource.GetName())
+	}
+	for _, clique := range pcs.Spec.Template.Cliques {
+		require.NotContains(t, clique.Labels, dynamo.LPXServingLabel)
+		require.NotContains(t, clique.Labels, consts.KubeLabelDynamoDiscoveryEnabled)
+	}
+}
+
 func TestLPXRenderingIncludesDiscoveryServices(t *testing.T) {
 	for _, tc := range []struct {
 		name         string

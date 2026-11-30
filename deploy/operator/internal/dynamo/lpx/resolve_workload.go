@@ -43,6 +43,22 @@ var ErrBuildSnapshotAcquisition = errors.New("acquiring immutable LPX build snap
 // reader, dgd and registry must be non-nil, and dgd must have passed admission.
 // Inputs are not mutated.
 func ResolveWorkloads(ctx context.Context, reader client.Reader, dgd *dynamov1beta1.DynamoGraphDeployment, pcsName string, registry ModelRegistry) ([]*Workload, error) {
+	// A component that serves no endpoint is the draft of the one serving component. With no serving
+	// component, it is a draft for a verifier outside the LPX workloads, and it owns its workload.
+	components := Components(dgd)
+	serving := 0
+	for _, component := range components {
+		if ServesEndpoint(component) {
+			serving++
+		}
+	}
+	if serving != 0 && serving != len(components) && (len(components) != 2 || serving != 1) {
+		return nil, fmt.Errorf(
+			"%w: %d of %d LPX components serve an endpoint; a component with no conductor role and no agent %q sidecar requires exactly one serving component as its target, or none",
+			ErrUnsupportedRuntime, serving, len(components), commonconsts.RuntimeContainerName,
+		)
+	}
+
 	// Sorted serving-component names fix the workload order for every caller.
 	groups := ComponentGroups(dgd)
 	workloads := make([]*Workload, 0, len(groups))

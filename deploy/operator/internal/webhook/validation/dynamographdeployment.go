@@ -444,6 +444,9 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 				if component.ModelRef != nil {
 					allErrs = append(allErrs, field.Forbidden(componentPath.Child("modelRef"), "the shared target owns the serving endpoint"))
 				}
+				if component.ProviderOverride != nil {
+					allErrs = append(allErrs, field.Forbidden(componentPath.Child("providerOverride"), "shared LPX draft availability belongs to the target component"))
+				}
 				if k8sptr.Deref(component.MinAvailable, 1) != 1 {
 					allErrs = append(allErrs, field.Forbidden(componentPath.Child("minAvailable"), "draft minAvailable must be omitted or 1; the shared target owns minimum availability"))
 				}
@@ -554,10 +557,6 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 					"LPX conductor requires the %q init container", consts.RuntimeContainerName)))
 			}
 		}
-	}
-	if hasLPXComponent && independentEngineCount != lpxComponentCount && !(lpxComponentCount == 2 && independentEngineCount == 1) {
-		allErrs = append(allErrs, field.Forbidden(componentsPath, fmt.Sprintf(
-			"LPX components must each declare a conductor role or an agent %q sidecar, or form a shared draft and target pair", consts.RuntimeContainerName)))
 	}
 
 	// The source-alpha recursion owns its differently named root envs field.
