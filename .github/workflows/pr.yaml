@@ -1634,6 +1634,7 @@ jobs:
           namespace: default
           storage_class: azurefile-csi
           storage_size: 64Gi
+          nri_host_namespace: ${{ needs.deploy-operator-checkpoint-vllm.outputs.namespace }}
 
   deploy-snapshot-agent-checkpoint-sglang:
     name: SGLang Snapshot Agent Setup
@@ -1687,6 +1688,7 @@ jobs:
           namespace: default
           storage_class: azurefile-csi
           storage_size: 64Gi
+          nri_host_namespace: ${{ needs.deploy-operator-checkpoint-sglang.outputs.namespace }}
 
   deploy-snapshot-agent-checkpoint-trtllm:
     name: TRTLLM Snapshot Agent Setup
@@ -1740,6 +1742,7 @@ jobs:
           namespace: default
           storage_class: azurefile-csi
           storage_size: 64Gi
+          nri_host_namespace: ${{ needs.deploy-operator-checkpoint-trtllm.outputs.namespace }}
 
   deploy-test-checkpoint-vllm:
     name: vLLM Snapshot Deploy Test
@@ -1795,6 +1798,7 @@ jobs:
           namespace: default
           storage_class: azurefile-csi
           storage_size: 64Gi
+          nri_host_namespace: ${{ needs.deploy-operator-checkpoint-vllm.outputs.namespace }}
       - name: Run Snapshot Deploy Test
         uses: $/.github/actions/dynamo-deploy-test
         with:
@@ -1870,6 +1874,7 @@ jobs:
           namespace: default
           storage_class: azurefile-csi
           storage_size: 64Gi
+          nri_host_namespace: ${{ needs.deploy-operator-checkpoint-sglang.outputs.namespace }}
       - name: Run Snapshot Deploy Test
         uses: $/.github/actions/dynamo-deploy-test
         with:
@@ -1945,6 +1950,7 @@ jobs:
           namespace: default
           storage_class: azurefile-csi
           storage_size: 64Gi
+          nri_host_namespace: ${{ needs.deploy-operator-checkpoint-trtllm.outputs.namespace }}
       - name: Run Snapshot Deploy Test
         uses: $/.github/actions/dynamo-deploy-test
         with:
