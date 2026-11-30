@@ -205,13 +205,9 @@ A bundle that has no `lpuUnits` fails reconciliation with a message that contain
 `config.lpuUnits is empty; recompile the model with LPU units`. The operator creates no
 workload for that bundle.
 
-A manifest that keeps a conductor role on an LPU-only build is rejected in one of two places:
-
-- Admission rejects a conductor role that has no `runtime` init container, with
-  `LPX conductor requires the "runtime" init container`, and a conductor role in a shared
-  speculative pair, with `a shared draft and target pair has no conductor`.
-- A conductor role that has the sidecar, on a single LPU-only component, passes admission and
-  fails reconciliation with a message that contains `conductor requires a hybrid build`.
+A manifest that keeps a conductor role on an LPU-only build, alone or in a speculative pair, passes
+admission and fails reconciliation with a message that contains
+`conductor requires a hybrid build`.
 
 > [!WARNING]
 > Remove `/configs` mounts and their volumes before you create the workloads again. The operator

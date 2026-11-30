@@ -598,28 +598,6 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 			}),
 		},
 		{
-			name: "LPX rejects a conductor without the runtime sidecar",
-			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				dgd.Spec.Components[0].Roles[1].PodTemplate.Spec.InitContainers = nil
-			}),
-			wantWebhookErrs: []string{
-				`spec.components[0].roles[1].podTemplate.spec.initContainers: Required value: LPX conductor requires the "runtime" init container`,
-			},
-		},
-		{
-			name: "LPX rejects a conductor on the target of a shared pair",
-			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-				conductor := dgd.Spec.Components[0].Roles[1]
-				setBetaLPXSpecDec(dgd, nil)
-				target := &dgd.Spec.Components[1]
-				target.Roles[0].PodTemplate.Spec.InitContainers = nil
-				target.Roles = append(target.Roles, conductor)
-			}),
-			wantWebhookErrs: []string{
-				`spec.components[1].roles[1]: Forbidden: a shared draft and target pair has no conductor; the target serves from its agent "runtime" sidecar`,
-			},
-		},
-		{
 			name: "physical LPU rejects Grove opt out",
 			deployment: betaLPXDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				dgd.Annotations = map[string]string{consts.KubeAnnotationEnableGrove: consts.KubeLabelValueFalse}
