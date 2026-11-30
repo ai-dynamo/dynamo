@@ -1296,8 +1296,6 @@ mod tests {
         table
     }
 
-    /// A full table admits a new session once a binding has expired, without
-    /// waiting for the reaper.
     #[test]
     fn expired_binding_frees_its_slot_before_the_next_reap() {
         let table = full_table_with_expired_binding(Instant::now());
@@ -1307,7 +1305,6 @@ mod tests {
         ));
     }
 
-    /// A peer's binding for a new session can take an expired binding's slot too.
     #[test]
     fn expired_binding_frees_its_slot_for_a_replica_update() {
         let table = full_table_with_expired_binding(Instant::now());
