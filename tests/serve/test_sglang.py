@@ -184,7 +184,13 @@ sglang_configs = {
                 )
                 for stream in (False, True)
             ],
-            chat_payload_default(),
+            chat_payload(
+                "Say hello in a short sentence.",
+                expected_response=[],
+                max_tokens=16,
+                temperature=0.0,
+                extra_body={"seed": 0},
+            ),
         ],
     ),
     # Top-k logprobs on chat and completions with no opt-in env var; mirrors

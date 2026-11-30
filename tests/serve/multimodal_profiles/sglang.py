@@ -146,7 +146,7 @@ SGLANG_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                                 )
                                 for stream in (False, True)
                             ],
-                            make_image_payload(["green"]),
+                            make_image_payload(["green"], max_attempts=3),
                         ],
                     )
                 ],

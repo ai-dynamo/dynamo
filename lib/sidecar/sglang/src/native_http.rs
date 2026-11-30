@@ -521,10 +521,8 @@ fn coded_error(error: &Value) -> DynamoError {
     let mut mapped = engine_error(message, code);
     if error.get("message").and_then(Value::as_str).is_none() {
         mapped.upstream_error = None;
-    } else if let Some(kind) = error.get("type").and_then(Value::as_str)
-        && let Some(upstream) = mapped.upstream_error.take()
-    {
-        mapped.upstream_error = Some(Box::new(upstream.error_type(kind)));
+    } else if let Some(upstream) = mapped.upstream_error.take() {
+        mapped.upstream_error = Some(Box::new(with_error_type(*upstream, error.get("type"))));
     }
     mapped
 }
@@ -532,6 +530,16 @@ fn coded_error(error: &Value) -> DynamoError {
 /// A failure SGLang reported with `message` and HTTP status `code`.
 fn engine_error(message: &str, code: u32) -> DynamoError {
     protocol::coded_error("/generate", message, code)
+}
+
+/// Preserve malformed source identities so the frontend can mask their content.
+fn with_error_type(upstream: UpstreamError, kind: Option<&Value>) -> UpstreamError {
+    match kind {
+        // SGLang's nullable optional field becomes an omitted internal identity tag.
+        None | Some(Value::Null) => upstream,
+        Some(Value::String(kind)) => upstream.error_type(kind.as_str()),
+        Some(_) => upstream.mark_incomplete_metadata(),
+    }
 }
 
 /// A `/generate` error status. An `{"error": {message, ...}}` body maps like an
@@ -553,13 +561,10 @@ fn response_error(status: StatusCode, detail: String) -> DynamoError {
                 .take()
                 .map(|upstream| *upstream)
                 .unwrap_or_else(|| UpstreamError::new(message));
-            if let Some(kind) = body
-                .as_ref()
-                .and_then(|body| body.pointer("/error/type"))
-                .and_then(Value::as_str)
-            {
-                upstream = upstream.error_type(kind);
-            }
+            upstream = with_error_type(
+                upstream,
+                body.as_ref().and_then(|body| body.pointer("/error/type")),
+            );
             mapped.upstream_error = Some(Box::new(upstream.http_status(status.as_u16())));
             mapped
         }
@@ -784,6 +789,47 @@ mod tests {
     use crate::protocol::{self, Target};
 
     const MAX_EVENT_BYTES: usize = crate::args::DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES.get();
+
+    #[test]
+    fn malformed_error_types_invalidate_content_without_reclassifying() {
+        for kind in [json!(7), json!({"private": "type"}), json!(["type"])] {
+            let body = json!({"message": "engine explanation", "code": 400, "type": kind});
+            for error in [
+                super::coded_error(&body),
+                response_error(StatusCode::BAD_REQUEST, json!({"error": body}).to_string()),
+            ] {
+                assert_eq!(
+                    error.error_type(),
+                    ErrorType::Backend(BackendError::InvalidArgument)
+                );
+                let upstream = error.upstream_error().unwrap();
+                assert_eq!(upstream.message(), "engine explanation");
+                assert!(!upstream.metadata_valid());
+            }
+        }
+    }
+
+    #[test]
+    fn omitted_and_valid_error_types_keep_received_content() {
+        for kind in [None, Some(json!(null)), Some(json!("ValidationError"))] {
+            let mut body = json!({"message": "engine explanation", "code": 400});
+            if let Some(kind) = &kind {
+                body["type"] = kind.clone();
+            }
+            for error in [
+                super::coded_error(&body),
+                response_error(StatusCode::BAD_REQUEST, json!({"error": body}).to_string()),
+            ] {
+                let upstream = error.upstream_error().unwrap();
+                assert!(upstream.metadata_valid());
+                assert_eq!(upstream.message(), "engine explanation");
+                assert_eq!(
+                    upstream.error_type_name(),
+                    kind.as_ref().and_then(serde_json::Value::as_str)
+                );
+            }
+        }
+    }
 
     fn canonical_request() -> PreprocessedRequest {
         PreprocessedRequest::builder()

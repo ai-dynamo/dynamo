@@ -54,8 +54,10 @@ def test_public_error_accepts_unary_envelopes(wrapped):
     assert _payload().process_response(response) == response.text
 
 
-def test_public_error_accepts_committed_sse():
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_public_error_accepts_committed_sse(newline):
     response = _response({"error": {"code": 400, "message": "Invalid request"}}, True)
+    response.text = response.text.replace("\n", newline)
 
     _payload(True).process_response(response)
 
@@ -83,13 +85,19 @@ def test_public_error_rejects_private_sse_details():
         _payload(True).process_response(response)
 
 
-@pytest.mark.parametrize("failure", ["header", "duplicate"])
+@pytest.mark.parametrize(
+    "failure", ["header", "duplicate", "unterminated", "trailing_partial"]
+)
 def test_public_error_requires_sse_framing(failure):
     response = _response({"error": {"code": 400, "message": "Invalid request"}}, True)
     if failure == "header":
         response.headers["content-type"] = "application/json"
-    else:
+    elif failure == "duplicate":
         response.text += response.text
+    elif failure == "unterminated":
+        response.text = response.text.split("\n\n", 1)[0]
+    else:
+        response.text += 'data: {"error":'
 
     with pytest.raises(AssertionError, match="Expected.*SSE"):
         _payload(True).process_response(response)

@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # SGLang upgrades must also retain requests exception/cause ancestry: rerun
 # test_sglang_deployment's mm_pd_qwen3-vl-2b requests with unreachable image URLs
 # and invalid image data, in both unary and streaming modes.
+# Resolved tonic upgrades must also recheck source-less local decoder diagnostics.
 RECHECK = (
     "Engine/protocol pin changed: recheck media-fetch error wording and update "
     "lib/sidecar/common/src/media_error.rs matching and fixtures as needed "
@@ -41,7 +42,8 @@ RECHECK = (
     "recheck the Python media loader's requests exception/cause ancestry and "
     "rerun tests/serve/test_sglang.py::test_sglang_deployment for "
     "mm_pd_qwen3-vl-2b, including unary/SSE requests with unreachable image URLs "
-    "and invalid image data."
+    "and invalid image data. Recheck source-less local decoder diagnostics in "
+    "lib/sidecar/common/src/error.rs when resolved tonic versions change."
 )
 
 
@@ -94,8 +96,8 @@ def test_stock_runtime_media_error_versions() -> None:
         actual,
         {
             ("vllm", "cuda13.0", "vllm/vllm-openai", "v0.34.0"),
-            ("vllm", "xpu", "vllm/vllm-openai-xpu", "v0.33.0"),
-            ("vllm", "cpu", "vllm/vllm-openai-cpu", "v0.33.0"),
+            ("vllm", "xpu", "vllm/vllm-openai-xpu", "v0.34.0"),
+            ("vllm", "cpu", "vllm/vllm-openai-cpu", "v0.34.0"),
             ("sglang", "cuda13.0", "lmsysorg/sglang", "v0.5.23-cu130-runtime"),
             ("sglang", "xpu", "lmsysorg/sglang", "v0.5.23-xpu"),
             ("trtllm", "cuda13.4", "nvcr.io/nvidia/tensorrt-llm/release", "1.4.0rc4"),
@@ -112,11 +114,31 @@ def test_native_protocol_media_error_versions() -> None:
             "sglang-api-types": {"version": "=0.1.1"},
         },
     )
+    for relative in ("Cargo.lock", "lib/bindings/python/Cargo.lock"):
+        packages = _load(relative)["package"]
+        common = [
+            value for value in packages if value["name"] == "dynamo-sidecar-common"
+        ]
+        _reviewed(len(common), 1)
+        _reviewed(
+            {
+                value
+                for value in common[0]["dependencies"]
+                if value.startswith("tonic ")
+            },
+            {"tonic 0.13.1", "tonic 0.14.6"},
+        )
 
 
 def main() -> int:
     """Run all five checks in a checkout, where missing inputs must fail."""
-    for relative in ("pyproject.toml", "container/context.yaml", "Cargo.toml"):
+    for relative in (
+        "pyproject.toml",
+        "container/context.yaml",
+        "Cargo.toml",
+        "Cargo.lock",
+        "lib/bindings/python/Cargo.lock",
+    ):
         if not (ROOT / relative).is_file():
             print(f"ERROR: required guard input {relative} is missing")
             return 1

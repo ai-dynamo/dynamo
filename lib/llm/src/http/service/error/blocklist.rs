@@ -13,6 +13,7 @@ enum BlockRule {
     InvalidErrorMetadata,
     TransportErrors,
     PythonProgrammingErrors,
+    FilesystemErrors,
     PrivateMediaFetchDetails,
     XGrammarCompilerLocations,
     PilObjectAddresses,
@@ -23,6 +24,7 @@ const PUBLIC_ERROR_BLOCKLIST: &[BlockRule] = &[
     BlockRule::InvalidErrorMetadata,
     BlockRule::TransportErrors,
     BlockRule::PythonProgrammingErrors,
+    BlockRule::FilesystemErrors,
     BlockRule::PrivateMediaFetchDetails,
     BlockRule::XGrammarCompilerLocations,
     BlockRule::PilObjectAddresses,
@@ -32,8 +34,10 @@ const PUBLIC_ERROR_BLOCKLIST: &[BlockRule] = &[
 #[derive(Default)]
 pub(super) struct ErrorFacts {
     pub(super) invalid_metadata: bool,
+    hard_invalid_metadata: bool,
     transport: bool,
     python_programming: bool,
+    filesystem: bool,
     media_fetch: bool,
 }
 
@@ -58,12 +62,14 @@ impl ErrorFacts {
             );
         if let Some(upstream) = upstream {
             self.invalid_metadata |= !upstream.metadata_valid();
+            self.hard_invalid_metadata |= upstream.family_name() == Some("invalid_error");
             self.transport |= upstream.family_name() == Some("transport");
             self.python_programming |= upstream.family_name() == Some("python_programming")
                 || matches!(
                     upstream.error_type_name(),
                     Some("builtins.TypeError" | "builtins.AttributeError" | "builtins.KeyError")
                 );
+            self.filesystem |= upstream.family_name() == Some("filesystem");
             self.media_fetch |= upstream.family_name() == Some("media_fetch")
                 || upstream.error_type_name().is_some_and(|name| {
                     name.starts_with("dynamo.common.http.")
@@ -75,11 +81,21 @@ impl ErrorFacts {
 
 impl BlockRule {
     /// Keep category matching separate from protocol wording and HTTP status.
-    fn matches(self, facts: &ErrorFacts, message: Option<&str>) -> bool {
+    fn matches(
+        self,
+        facts: &ErrorFacts,
+        message: Option<&str>,
+        public_message: Option<&str>,
+    ) -> bool {
         match self {
-            Self::InvalidErrorMetadata => facts.invalid_metadata,
+            Self::InvalidErrorMetadata => {
+                facts.hard_invalid_metadata
+                    || (facts.invalid_metadata
+                        && !public_message.is_some_and(is_fixed_media_message))
+            }
             Self::TransportErrors => facts.transport,
             Self::PythonProgrammingErrors => facts.python_programming,
+            Self::FilesystemErrors => facts.filesystem,
             Self::PrivateMediaFetchDetails => {
                 facts.media_fetch && !message.is_some_and(is_fixed_media_message)
             }
@@ -90,10 +106,14 @@ impl BlockRule {
 }
 
 /// Apply the active rules to the selected message and all captured source facts.
-pub(super) fn is_blocked(facts: &ErrorFacts, message: Option<&str>) -> bool {
+pub(super) fn is_blocked(
+    facts: &ErrorFacts,
+    message: Option<&str>,
+    public_message: Option<&str>,
+) -> bool {
     PUBLIC_ERROR_BLOCKLIST
         .iter()
-        .any(|rule| rule.matches(facts, message))
+        .any(|rule| rule.matches(facts, message, public_message))
 }
 
 /// Accept only exact, already-public media replacements.

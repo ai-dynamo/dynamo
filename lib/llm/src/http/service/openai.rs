@@ -103,10 +103,8 @@ use crate::protocols::openai::{
 use crate::protocols::unified::UnifiedRequest;
 use crate::request_template::{RequestTemplate, resolve_request_model};
 use crate::types::Annotated;
-use dynamo_http_server::{
-    disconnect::{ConnectionHandle, create_connection_monitor},
-    metrics::{CancellationLabels, Endpoint, ErrorType},
-};
+use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
+use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType};
 use dynamo_protocols::types::ChatCompletionMessageContent;
 use dynamo_protocols::types::ChatCompletionMessageToolCallChunk;
 use dynamo_protocols::types::ChatCompletionStreamResponseDelta;
@@ -369,7 +367,7 @@ pub(super) fn record_local_failure(class: ErrorClass) {
     if class == ErrorClass::Cancelled {
         return;
     }
-    dynamo_http_server::metrics::record_failure(&DynamoError::builder().class(class).build());
+    dynamo_metrics::request::record_failure(&DynamoError::builder().class(class).build());
 }
 
 fn sanitized_error_class(error: SanitizedError) -> ErrorClass {
@@ -543,7 +541,7 @@ fn responses_error_code(status_code: StatusCode) -> ResponseErrorCode {
 }
 
 fn stream_error_type(error: &dynamo_runtime::error::DynamoError) -> ErrorType {
-    use dynamo_http_server::metrics::{
+    use dynamo_metrics::request::{
         request_was_cancelled, request_was_rejected, request_was_timed_out, request_was_unavailable,
     };
 
@@ -924,7 +922,7 @@ impl ErrorMessage {
         };
 
         if record_failure {
-            dynamo_http_server::metrics::record_failure(error);
+            dynamo_metrics::request::record_failure(error);
         }
 
         if matches!(
@@ -985,14 +983,13 @@ impl ErrorMessage {
             );
         }
 
-        if let Some(error) = dynamo_http_server::metrics::queue_deadline_error(err.as_ref()) {
-            dynamo_http_server::metrics::record_failure(error);
+        if let Some(error) = dynamo_metrics::request::queue_deadline_error(err.as_ref()) {
+            dynamo_metrics::request::record_failure(error);
             let code = StatusCode::TOO_MANY_REQUESTS;
             return (
                 code,
                 Json(ErrorMessage {
-                    message: dynamo_http_server::metrics::REQUEST_DEADLINE_EXCEEDED_MESSAGE
-                        .to_string(),
+                    message: dynamo_metrics::request::REQUEST_DEADLINE_EXCEEDED_MESSAGE.to_string(),
                     error_type: map_error_code_to_error_type(code),
                     code: code.as_u16(),
                     details: None,
@@ -1002,7 +999,7 @@ impl ErrorMessage {
             );
         }
 
-        if dynamo_http_server::metrics::request_was_cancelled(err.as_ref()) {
+        if dynamo_metrics::request::request_was_cancelled(err.as_ref()) {
             return with_source_body(
                 ErrorMessage::sanitized_with_details(SanitizedError::Cancelled, format!("{err:#}")),
                 err.as_ref(),
@@ -1018,7 +1015,7 @@ impl ErrorMessage {
         }
 
         // Check for ResourceExhausted anywhere in the error chain → HTTP 529
-        if dynamo_http_server::metrics::request_was_rejected(err.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(err.as_ref()) {
             return with_source_body(
                 ErrorMessage::sanitized_with_details(
                     SanitizedError::Overloaded,
@@ -1029,7 +1026,7 @@ impl ErrorMessage {
         }
 
         // No backend workers are currently routable → HTTP 503.
-        if dynamo_http_server::metrics::request_was_unavailable(err.as_ref()) {
+        if dynamo_metrics::request::request_was_unavailable(err.as_ref()) {
             return with_source_body(
                 ErrorMessage::sanitized_with_details(
                     SanitizedError::Unavailable,
@@ -1518,7 +1515,7 @@ async fn completions_single(
     drop(nvtx_lookup);
 
     let mut response_collector = inflight_guard.response_collector();
-    inflight_guard.request_metrics().attach_to(&mut request);
+    crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     // prepare to process any annotations
     let annotations = request.annotations();
@@ -1527,10 +1524,10 @@ async fn completions_single(
     // Covers preprocessing, routing and the wire handoff to the worker.
     let nvtx_generate = dynamo_nvtx_range!("frontend.http.completions.generate");
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&model, dynamo_http_server::metrics::Endpoint::Completions);
+                .inc_rejection(&model, dynamo_metrics::request::Endpoint::Completions);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate completions");
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
@@ -1865,18 +1862,19 @@ async fn completions_batch(
         );
         copy_context_metadata(&request, &mut single_request_context);
         // The preprocessor adds each prompt's tokens to the one tracked request.
-        inflight_guard
-            .request_metrics()
-            .attach_to(&mut single_request_context);
+        crate::preprocessor::request_metrics::attach(
+            inflight_guard.request_metrics(),
+            &mut single_request_context,
+        );
 
         // Generate stream for this prompt. One range per prompt: each covers that
         // prompt's preprocessing, routing and wire handoff.
         let nvtx_generate = dynamo_nvtx_range!("frontend.http.completions.generate");
         let stream = engine.generate(single_request_context).await.map_err(|e| {
-            if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+            if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
                 state
                     .metrics_clone()
-                    .inc_rejection(&model, dynamo_http_server::metrics::Endpoint::Completions);
+                    .inc_rejection(&model, dynamo_metrics::request::Endpoint::Completions);
             }
             let err_response = ErrorMessage::from_anyhow(e, "Failed to generate completions");
             inflight_guard.mark_error(extract_error_type_from_response(&err_response));
@@ -2126,15 +2124,14 @@ async fn embeddings(
     let mut response_collector = inflight.response_collector();
     let model_name = model.to_string();
 
-    inflight.request_metrics().attach_to(&mut request);
+    crate::preprocessor::request_metrics::attach(inflight.request_metrics(), &mut request);
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
-            state.metrics_clone().inc_rejection(
-                &model_name,
-                dynamo_http_server::metrics::Endpoint::Embeddings,
-            );
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+            state
+                .metrics_clone()
+                .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Embeddings);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate embeddings");
         inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -2273,10 +2270,10 @@ async fn classify(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&model_name, dynamo_http_server::metrics::Endpoint::Classify);
+                .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Classify);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate classification");
         inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -2359,7 +2356,7 @@ async fn rerank(
     let mut response_collector = inflight.response_collector();
     let model_name = model.to_string();
     let stream = engine.generate(request).await.map_err(|error| {
-        if dynamo_http_server::metrics::request_was_rejected(error.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(error.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model_name, Endpoint::Rerank);
@@ -2639,10 +2636,10 @@ async fn pooling(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&model_name, dynamo_http_server::metrics::Endpoint::Pooling);
+                .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Pooling);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate pooling output");
         inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -3213,6 +3210,7 @@ mod status_policy_tests {
     use dynamo_runtime::error::{DynamoError, ErrorClass, UpstreamError};
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn received_http_facts_do_not_override_semantic_status() {
         for status in [408, 418, 422, 431, 501, 502, 503, 504, 529, 599] {
             let error = DynamoError::builder()
@@ -3235,6 +3233,7 @@ mod status_policy_tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn http_body_context_preserves_main_raw_status_ownership() {
         for (status, expected) in [(422, 422), (502, 500), (503, 503), (504, 500)] {
             for blocked in [false, true] {
@@ -3274,6 +3273,7 @@ mod status_policy_tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn backend_http_errors_keep_main_triage_and_numeric_details() {
         for status in [501, 502, 504, 507] {
             for received in [
@@ -3447,11 +3447,11 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
         let overloaded = event
             .error
             .as_ref()
-            .is_some_and(|error| dynamo_http_server::metrics::request_was_rejected(error));
+            .is_some_and(|error| dynamo_metrics::request::request_was_rejected(error));
         let metric_error_type = event
             .error
             .as_ref()
-            .filter(|error| dynamo_http_server::metrics::request_was_timed_out(*error))
+            .filter(|error| dynamo_metrics::request::request_was_timed_out(*error))
             .map(|_| ErrorType::ResponseTimeout);
 
         // Parse the status-bearing node's own message. The diagnostic string
@@ -3758,7 +3758,7 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
             && let Some(error) = &semantic
             && error.class().normalized() == sanitized_error_class(variant)
         {
-            dynamo_http_server::metrics::record_failure(error);
+            dynamo_metrics::request::record_failure(error);
             render_record_failure = false;
         }
         let response =
@@ -4647,7 +4647,7 @@ async fn chat_completions(
         request_stream_can_defer_all_output(&parsing_options, request.chat_template_args.as_ref());
 
     let mut response_collector = inflight_guard.response_collector();
-    inflight_guard.request_metrics().attach_to(&mut request);
+    crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     let annotations = request.annotations();
 
@@ -4656,11 +4656,10 @@ async fn chat_completions(
     // between the validated request and a live response stream.
     let nvtx_generate = dynamo_nvtx_range!("frontend.http.chat.generate");
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
-            state.metrics_clone().inc_rejection(
-                &model,
-                dynamo_http_server::metrics::Endpoint::ChatCompletions,
-            );
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+            state
+                .metrics_clone()
+                .inc_rejection(&model, dynamo_metrics::request::Endpoint::ChatCompletions);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate completions");
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
@@ -5498,16 +5497,16 @@ async fn responses(
         request_stream_can_defer_all_output(&parsing_options, request.chat_template_args.as_ref());
 
     let mut response_collector = inflight_guard.response_collector();
-    inflight_guard.request_metrics().attach_to(&mut request);
+    crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     tracing::trace!("Issuing generate call for responses");
 
     // issue the generate call on the engine
     let engine_stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&model, dynamo_http_server::metrics::Endpoint::Responses);
+                .inc_rejection(&model, dynamo_metrics::request::Endpoint::Responses);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate completions");
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
@@ -6399,10 +6398,10 @@ async fn images_with_request(
     // a single response below.
     let stream = engine.generate(request).await.map_err(|e| {
         connection_handle.disarm();
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&metric_model, dynamo_http_server::metrics::Endpoint::Images);
+                .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Images);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate images");
         inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -6532,10 +6531,10 @@ async fn videos(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&metric_model, dynamo_http_server::metrics::Endpoint::Videos);
+                .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Videos);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate videos");
         inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -6660,10 +6659,10 @@ async fn video_stream(
     let mut response_collector = inflight.response_collector();
 
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&metric_model, dynamo_http_server::metrics::Endpoint::Videos);
+                .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Videos);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to start video stream");
         inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -6955,10 +6954,10 @@ async fn audio_speech(
     let ctx = request.context();
     inflight.mark_error(ErrorType::Cancelled);
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&metric_model, dynamo_http_server::metrics::Endpoint::Audios);
+                .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Audios);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate audio");
         inflight.mark_error(extract_error_type_from_response(&err_response));
@@ -8057,6 +8056,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_http_error_response_from_anyhow() {
         let err = http_error_from_engine(400).unwrap_err();
         let response = ErrorMessage::from_anyhow(err, BACKUP_ERROR_MESSAGE);
@@ -8072,6 +8072,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn guided_decoding_conflict_maps_to_bounded_bad_request() {
         let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "model": "test-model",
@@ -8239,6 +8240,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_backend_http_error_status_validation_and_forwarding() {
         // Main normalizes unexpected 5xx to 500 while disclosure independently
         // forwards received explanations that do not match the blocklist.
@@ -8258,6 +8260,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn unclassified_backend_error_hides_unmarked_message() {
         let backend_payload = std::io::Error::other("backend payload");
         let response = backend_error_response(
@@ -8280,6 +8283,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn classified_internal_error_ignores_backend_http_status() {
         let response = backend_error_response(
             BackendErrorInfo {
@@ -8302,6 +8306,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_from_http_error_sanitizes_499_message() {
         // Backend may construct HttpError { code: 499, message: "..." }; that
         // message can carry context IDs / queue paths and must not leak.
@@ -8318,6 +8323,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_from_http_error_preserves_529_overload_status() {
         // A deliberate load shed must stay distinguishable from an internal
         // error. The body is still sanitized: it may carry internal paths.
@@ -8340,6 +8346,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_from_http_error_529_classifies_as_overload_for_metrics() {
         // Observability half of the same bug: the metric recorded Internal
         // while the status was squashed, hiding load shedding.
@@ -8357,6 +8364,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_from_http_error_rejects_out_of_range_code() {
         // Codes outside the HTTP status space fall back to a sanitized 500.
         let err = HttpError {
@@ -8376,6 +8384,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_from_http_error_coerces_unlisted_5xx_and_tunnels_status() {
         // The client sees a generic 500 while the asserted status survives in
         // `details`. 507 is a WebDAV code no Dynamo component emits; 501 is
@@ -8414,6 +8423,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_from_http_error_preserves_retryable_5xx_without_tunnel() {
         // These two survive on the status line, so nothing lands in `details`.
         for status in [StatusCode::SERVICE_UNAVAILABLE, overload_status_code()] {
@@ -8436,6 +8446,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_from_http_error_forwards_4xx_verbatim() {
         // The 5xx allowlist leaves 4xx alone: the backend's own description is
         // what the caller needs (e.g. the in-tree 415 from image loading).
@@ -8453,6 +8464,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_other_error_response_from_anyhow() {
         // Non-HttpError anyhow chains must NOT be exposed to the client; only
         // the static backup message should appear in the response.
@@ -8468,6 +8480,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn overload_errors_preserve_the_http_529_contract() {
         use dynamo_runtime::error::{DynamoError, ErrorType};
         use dynamo_runtime::pipeline::error::PipelineError;
@@ -8523,7 +8536,7 @@ mod tests {
         ] {
             let err = delivered_refusal(error_type);
             assert!(
-                dynamo_http_server::metrics::request_was_rejected(err.as_ref()),
+                dynamo_metrics::request::request_was_rejected(err.as_ref()),
                 "{error_type:?}"
             );
             let response = ErrorMessage::from_anyhow(err, BACKUP_ERROR_MESSAGE);
@@ -8609,6 +8622,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn backend_overload_is_sanitized_at_a_non_5xx_overload_status() {
         // DYN_HTTP_OVERLOAD_STATUS_CODE accepts 200-999. Deriving the category
         // from the status alone sends a 4xx overload down the forward-verbatim
@@ -8635,6 +8649,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn canonical_backend_cancellation_is_not_coerced_to_internal() {
         let cancelled = dynamo_runtime::error::DynamoError::builder()
             .class(dynamo_runtime::error::ErrorClass::Cancelled)
@@ -8657,6 +8672,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn legacy_backend_cancellation_is_not_coerced_to_internal() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
 
@@ -8680,6 +8696,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn legacy_python_worker_503_envelope_is_supported() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
 
@@ -8704,7 +8721,7 @@ mod tests {
 
         // The legacy shape has no capacity signal, so the overload override does
         // not engage.
-        assert!(!dynamo_http_server::metrics::request_was_rejected(
+        assert!(!dynamo_metrics::request::request_was_rejected(
             event.error.as_ref().expect("error is set")
         ));
 
@@ -8718,6 +8735,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn legacy_python_worker_client_status_envelopes_are_supported() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
 
@@ -8754,6 +8772,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn unavailable_error_response_from_anyhow() {
         use dynamo_runtime::error::{DynamoError, ErrorType};
 
@@ -8783,6 +8802,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn response_timeout_from_anyhow_preserves_terminal_outcome() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynamoErrorType};
 
@@ -8953,6 +8973,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn lifecycle_detached_task_classifies_its_error() {
         use futures::FutureExt;
         use tracing::instrument::WithSubscriber;
@@ -8999,6 +9020,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn lifecycle_handler_disconnect_precedes_detached_timeout() {
         use tracing::instrument::WithSubscriber;
         use tracing_subscriber::prelude::*;
@@ -9144,6 +9166,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn caller_deadline_maps_to_http_429_without_overload_accounting() {
         use dynamo_runtime::error::{DynamoError, ErrorType as DynamoErrorType};
 
@@ -9155,7 +9178,7 @@ mod tests {
             .message("internal deadline detail")
             .build()
             .into();
-        assert!(!dynamo_http_server::metrics::request_was_rejected(
+        assert!(!dynamo_metrics::request::request_was_rejected(
             error.as_ref()
         ));
 
@@ -9166,6 +9189,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn queue_rejection_maps_to_structured_http_529() {
         use dynamo_admission::host::{QueueLimitKind, QueueRejection};
 
@@ -9193,6 +9217,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_nested_invalid_argument_response_from_anyhow() {
         use dynamo_runtime::error::{DynamoError, ErrorType};
 
@@ -9231,6 +9256,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn received_backend_messages_preserve_legacy_http_status_selection() {
         use dynamo_runtime::error::{DynamoError, UpstreamError};
         for code in [400, 415, 418, 422] {
@@ -9277,6 +9303,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn backend_masking_strips_details_and_malformed_causes() {
         use dynamo_runtime::error::{DynamoError, PublicDetails, UpstreamError};
         let error = DynamoError::builder()
@@ -9324,6 +9351,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn frontend_invalid_argument_exposes_client_safe_details() {
         const DIAGNOSTIC: &str = "request.messages must not be empty";
         let response =
@@ -9337,6 +9365,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn frontend_public_message_hides_private_diagnostic() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .error_type(ErrorClass::InvalidRequest)
@@ -9353,6 +9382,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn frontend_context_length_rejection_renders_limit_and_actual() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .error_type(dynamo_runtime::error::ErrorType::InvalidArgument)
@@ -9437,6 +9467,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn frontend_context_length_prompt_at_limit_reports_no_room_for_output() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .error_type(dynamo_runtime::error::ErrorType::InvalidArgument)
@@ -9460,6 +9491,7 @@ mod tests {
     /// For a combined budget, `actual` includes the requested output, so the
     /// count attributed to the messages must be the prompt count.
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn frontend_context_length_prompt_overflow_reports_prompt_tokens() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .error_type(dynamo_runtime::error::ErrorType::InvalidArgument)
@@ -9484,6 +9516,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn frontend_context_length_without_actual_falls_back_to_class_message() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .error_type(dynamo_runtime::error::ErrorType::InvalidArgument)
@@ -9501,6 +9534,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn unsupported_video_public_message_reaches_the_http_body() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .class(dynamo_runtime::error::ErrorClass::UnsupportedMedia)
@@ -9515,6 +9549,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn unsupported_media_without_public_message_uses_catalog_text() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .class(dynamo_runtime::error::ErrorClass::UnsupportedMedia)
@@ -9548,6 +9583,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_backend_invalid_argument_surfaces_as_400() {
         // `Backend(InvalidArgument)` is what `py_err_to_dynamo` produces
         // for Python `ValueError` / `TypeError` raised inside an engine's
@@ -9650,6 +9686,7 @@ mod tests {
     /// A worker that refuses a request before the response stream opens must
     /// reach the client as 400, not 500.
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_pre_stream_refusal_surfaces_as_400() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
         use dynamo_runtime::pipeline::network::StreamPrologueError;
@@ -9675,6 +9712,7 @@ mod tests {
     /// The semantic class remains authoritative: the renderer does not parse that text
     /// for either the client message or status.
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_pre_stream_refusal_does_not_parse_python_error_envelope() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
         use dynamo_runtime::pipeline::network::StreamPrologueError;
@@ -9716,6 +9754,7 @@ mod tests {
     /// A cancellation-looking code in diagnostic text cannot override an InvalidRequest
     /// class or expose the diagnostic payload.
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_pre_stream_refusal_ignores_envelope_cancellation_status() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynErrorType};
         use dynamo_runtime::pipeline::network::StreamPrologueError;
@@ -9755,6 +9794,7 @@ mod tests {
     /// Failure metrics follow the semantic class, not a status-like value embedded in
     /// diagnostic text.
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_pre_stream_refusal_classifies_metrics_from_the_semantic_class() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynErrorType};
         use dynamo_runtime::pipeline::network::StreamPrologueError;
@@ -9793,6 +9833,7 @@ mod tests {
     /// A transport wrapper and its typed backend cause both use semantic classes.
     /// EngineShutdown and the untyped CannotConnect wrapper normalize to Unavailable.
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_pre_stream_connect_failure_uses_semantic_class() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
         use dynamo_runtime::pipeline::network::StreamPrologueError;
@@ -9838,6 +9879,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_cancelled_error_response_from_anyhow() {
         use dynamo_runtime::error::{DynamoError, ErrorType};
 
@@ -10697,6 +10739,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn non_streaming_aggregation_late_unavailable_surfaces_as_503() {
         use dynamo_protocols::types::CreateChatCompletionStreamResponse;
         use dynamo_runtime::error::DynamoError;
@@ -10762,6 +10805,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_error_event() {
         use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -10794,6 +10838,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_typed_invalid_argument() {
         use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
@@ -10850,6 +10895,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn wire_roundtripped_transport_subtypes_keep_semantic_status() {
         use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorClass, ErrorType};
@@ -10912,6 +10958,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_preserves_timeout_outcome() {
         use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynamoErrorType};
@@ -11008,6 +11055,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_completion_backend_invalid_argument_surfaces_as_400() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
         use futures::stream;
@@ -11042,6 +11090,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_batch_completion_checks_every_stream_for_backend_errors() {
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
         use futures::stream;
@@ -11087,6 +11136,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_json_error_and_code() {
         use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -11118,6 +11168,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_non_client_error_code() {
         use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -11149,6 +11200,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_503_preserves_status() {
         use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -11187,6 +11239,7 @@ mod tests {
     /// The status codes here mirror `test_from_http_error_*` above, which is the
     /// point: the two lists must not drift apart again.
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_matches_unary_triage() {
         use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -11228,6 +11281,7 @@ mod tests {
     /// The configured overload status keeps its meaning on the streaming path,
     /// and reports as an overload rather than by its registered reason.
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_preserves_overload_status() {
         use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -11279,6 +11333,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_499_sanitizes_cancellation() {
         use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -11309,6 +11364,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_skips_leading_annotation_frames() {
         use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -11348,6 +11404,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_replays_leading_annotation_frames() {
         use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_protocols::types::CreateChatCompletionStreamResponse;
@@ -11402,6 +11459,7 @@ mod tests {
     /// loses the request-id frame silently, behind an HTTP 200 that still
     /// looks healthy.
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_bounded_replays_annotations_after_window() {
         use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream::StreamExt;
@@ -11448,6 +11506,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_normal_event() {
         use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_protocols::types::CreateChatCompletionStreamResponse;
@@ -11494,6 +11553,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_empty_stream() {
         use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream::{self, StreamExt};
@@ -11513,6 +11573,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn test_check_for_backend_error_with_comment_but_no_event_type() {
         use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
@@ -11590,6 +11651,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_extract_error_type_from_response_validation() {
         let response = ErrorMessage::from_http_error(
             ErrorClass::InvalidRequest,
@@ -11682,6 +11744,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_extract_error_type_from_response_internal() {
         let response = ErrorMessage::internal_server_error("Something went wrong");
         assert_eq!(
@@ -11698,6 +11761,7 @@ mod tests {
     /// genuine internal error reported and counted as "Overloaded", though it
     /// has nothing to do with load shedding.
     #[test]
+    #[serial_test::serial(failure_metrics)]
     fn test_internal_server_error_ignores_configured_overload() {
         let plain = ErrorMessage::internal_server_error("boom");
         assert_eq!(plain.1.error_type, "Internal Server Error");

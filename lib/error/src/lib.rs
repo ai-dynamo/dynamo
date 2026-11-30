@@ -628,6 +628,10 @@ fn bounded_message(mut message: String) -> String {
         message.truncate(end);
         message.push_str(Diagnostic::TRUNCATION_SUFFIX);
     }
+    if message.capacity() > Diagnostic::MAX_BYTES {
+        // Bounding the text must also release a large caller-owned allocation.
+        message = message.into_boxed_str().into_string();
+    }
     message
 }
 
@@ -761,30 +765,23 @@ impl<'de> Deserialize<'de> for UpstreamError {
     where
         D: serde::Deserializer<'de>,
     {
-        // Malformed content stays decodable but invalid for frontend disclosure.
-        #[derive(Deserialize)]
-        struct Representation {
-            #[serde(default)]
-            message: Option<serde_json::Value>,
-            #[serde(default)]
-            error_type: Option<serde_json::Value>,
-            #[serde(default)]
-            code: Option<serde_json::Value>,
-            #[serde(default)]
-            http_status: Option<serde_json::Value>,
-            #[serde(default)]
-            family: Option<serde_json::Value>,
-            #[serde(default)]
-            invalid_metadata: bool,
-        }
-
-        let wire = Representation::deserialize(deserializer)?;
-        let (message, invalid_message) = match wire.message {
+        // Recover malformed optional payloads without rejecting the enclosing
+        // error's class/retry hint. Map removal distinguishes null from absence.
+        let serde_json::Value::Object(mut wire) = serde_json::Value::deserialize(deserializer)?
+        else {
+            return Ok(Self::new("").mark_incomplete_metadata());
+        };
+        let (message, invalid_message) = match wire.remove("message") {
             Some(serde_json::Value::String(message)) => (message, false),
             _ => (String::new(), true),
         };
         let mut result = Self::new(message);
-        result.invalid_metadata = wire.invalid_metadata || invalid_message;
+        result.invalid_metadata = invalid_message
+            || match wire.remove("invalid_metadata") {
+                None => false,
+                Some(serde_json::Value::Bool(invalid)) => invalid,
+                Some(_) => true,
+            };
         let mut metadata = |value: Option<serde_json::Value>| match value {
             Some(serde_json::Value::String(value)) => result.metadata(value),
             Some(_) => {
@@ -793,13 +790,13 @@ impl<'de> Deserialize<'de> for UpstreamError {
             }
             None => None,
         };
-        let error_type = metadata(wire.error_type);
-        let code = metadata(wire.code);
-        let family = metadata(wire.family);
+        let error_type = metadata(wire.remove("error_type"));
+        let code = metadata(wire.remove("code"));
+        let family = metadata(wire.remove("family"));
         result.error_type = error_type;
         result.code = code;
         result.family = family;
-        if let Some(value) = wire.http_status {
+        if let Some(value) = wire.remove("http_status") {
             match value.as_u64().and_then(|value| u16::try_from(value).ok()) {
                 Some(status) => result = result.http_status(status),
                 None => result.invalid_metadata = true,
@@ -1552,6 +1549,28 @@ mod tests {
     }
 
     #[test]
+    fn bounded_text_releases_large_owned_allocations() {
+        let mut short = String::with_capacity(8 * 1024 * 1024);
+        short.push_str("short message");
+        for text in ["é".repeat(4 * 1024 * 1024), short] {
+            let oversized = text.len() > Diagnostic::MAX_BYTES;
+            let mut diagnostic_text = String::with_capacity(text.capacity());
+            diagnostic_text.push_str(&text);
+            let upstream = UpstreamError::new(text);
+            let diagnostic = Diagnostic::new(diagnostic_text);
+            assert_eq!(upstream.message(), diagnostic.as_str());
+            assert!(upstream.message().len() <= Diagnostic::MAX_BYTES);
+            if oversized {
+                assert!(upstream.message().ends_with(Diagnostic::TRUNCATION_SUFFIX));
+            } else {
+                assert_eq!(upstream.message(), "short message");
+            }
+            assert!(upstream.message.capacity() <= Diagnostic::MAX_BYTES);
+            assert!(diagnostic.message.capacity() <= Diagnostic::MAX_BYTES);
+        }
+    }
+
+    #[test]
     fn only_http_error_statuses_are_valid_source_metadata() {
         for status in [200, 302, 399, 600, u16::MAX] {
             let payload = UpstreamError::new("explanation").http_status(status);
@@ -1652,6 +1671,68 @@ mod tests {
             assert_eq!(decoded.upstream_error().unwrap().message(), "");
             assert!(!decoded.upstream_error().unwrap().metadata_valid());
         }
+    }
+
+    #[test]
+    fn malformed_upstream_shapes_preserve_enclosing_identity_and_retry() {
+        #[derive(Deserialize)]
+        struct LegacyReader {
+            error_type: ErrorClass,
+            message: String,
+            retry_hint: String,
+        }
+
+        let original = DynamoError::builder()
+            .class(ErrorClass::WorkerUnavailable)
+            .diagnostic("operator diagnostic")
+            .retry_hint(RetryHint::Draining)
+            .build();
+        for payload in [
+            serde_json::json!(17),
+            serde_json::json!("not an object"),
+            serde_json::json!(true),
+            serde_json::json!([]),
+            serde_json::json!({"message": "explanation", "invalid_metadata": "false"}),
+            serde_json::json!({"message": "explanation", "invalid_metadata": []}),
+        ] {
+            let mut wire = serde_json::to_value(&original).unwrap();
+            wire["upstream_error"] = payload;
+            let legacy: LegacyReader = serde_json::from_value(wire.clone()).unwrap();
+            let decoded: DynamoError = serde_json::from_value(wire).unwrap();
+            assert_eq!(decoded.error_type(), original.error_type());
+            assert_eq!(decoded.class(), original.class());
+            assert_eq!(decoded.reason(), original.reason());
+            assert_eq!(decoded.retry_hint(), Some(RetryHint::Draining));
+            assert_eq!(decoded.message(), legacy.message);
+            assert_eq!(legacy.error_type, original.error_type());
+            assert_eq!(legacy.retry_hint, "draining");
+            assert!(!decoded.upstream_error().unwrap().metadata_valid());
+            let roundtrip: DynamoError =
+                serde_json::from_value(serde_json::to_value(decoded).unwrap()).unwrap();
+            assert_eq!(roundtrip.error_type(), original.error_type());
+            assert_eq!(roundtrip.retry_hint(), Some(RetryHint::Draining));
+            assert!(!roundtrip.upstream_error().unwrap().metadata_valid());
+        }
+    }
+
+    #[test]
+    fn explicit_null_source_metadata_is_invalid_but_omitted_tags_are_valid() {
+        for field in [
+            "error_type",
+            "code",
+            "family",
+            "http_status",
+            "invalid_metadata",
+        ] {
+            let mut wire = serde_json::json!({"message": "explanation"});
+            wire[field] = serde_json::Value::Null;
+            let decoded: UpstreamError = serde_json::from_value(wire).unwrap();
+            assert!(!decoded.metadata_valid(), "{field}");
+            assert_eq!(decoded.http_status_value(), None);
+        }
+        let omitted: UpstreamError =
+            serde_json::from_value(serde_json::json!({"message": "explanation"})).unwrap();
+        assert!(omitted.metadata_valid());
     }
 
     #[test]

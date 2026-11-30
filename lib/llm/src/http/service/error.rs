@@ -85,6 +85,7 @@ pub(crate) fn public_error_body(error: &DynamoError, protocol: Protocol) -> Publ
             // invalid identity. They must not restore outward-facing content.
             if source.reason().as_str() == "runtime.invalid_error" {
                 facts.invalid_metadata = true;
+                public_message = None;
                 break;
             }
             if public_message.is_none() {
@@ -96,6 +97,7 @@ pub(crate) fn public_error_body(error: &DynamoError, protocol: Protocol) -> Publ
                     };
                     if public_message.is_some() {
                         rendered_context_length = context_length_details(source);
+                        details = source.public_details();
                     }
                 }
             }
@@ -114,8 +116,13 @@ pub(crate) fn public_error_body(error: &DynamoError, protocol: Protocol) -> Publ
         current = cause.source();
     }
     // Authored replacements win; facts from every cause still drive blocking.
+    let blocked = is_blocked(
+        &facts,
+        public_message.as_deref().or(upstream_message.as_deref()),
+        public_message.as_deref(),
+    );
     let candidate = public_message.or(upstream_message);
-    if is_blocked(&facts, candidate.as_deref()) {
+    if blocked {
         let message = match dynamo_error::http::http_action_for_error(error) {
             dynamo_error::http::ClientErrorAction::Respond { public_message, .. } => public_message,
             dynamo_error::http::ClientErrorAction::NoDelivery => "Request cancelled",
@@ -126,6 +133,11 @@ pub(crate) fn public_error_body(error: &DynamoError, protocol: Protocol) -> Publ
             context_length: None,
             blocked: true,
         };
+    }
+    if facts.invalid_metadata {
+        // The fixed public fallback is independently safe; other fields are not recovered.
+        details = None;
+        rendered_context_length = None;
     }
     PublicErrorBody {
         message: candidate,
@@ -412,6 +424,7 @@ mod tests {
             UpstreamError::new("http://private-host/path: refused").family("media_fetch"),
             UpstreamError::new("socket 10.0.0.1 failed").family("transport"),
             UpstreamError::new("handler has no attribute secret").family("python_programming"),
+            UpstreamError::new("missing /private/model/config.json").family("filesystem"),
             UpstreamError::new("wrapper [12:34:56] /project/cpp/schema.cc:83: source detail"),
             UpstreamError::new(
                 "Guided decoding error: /project/cpp/json_schema_converter.cc:83: Unsupported type",
@@ -565,6 +578,147 @@ mod tests {
                     Some(*replacement)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn incomplete_metadata_keeps_only_independently_public_fixed_media_messages() {
+        for replacement in PUBLIC_MEDIA_MESSAGES {
+            for explicit_public in [false, true] {
+                let mut builder = DynamoError::builder()
+                    .class(ErrorClass::InvalidRequest)
+                    .upstream_error(UpstreamError::new(*replacement).mark_incomplete_metadata())
+                    .cause(
+                        DynamoError::builder()
+                            .class(ErrorClass::InvalidRequest)
+                            .public_details(PublicDetails::ContextLength {
+                                limit: 10,
+                                actual: Some(20),
+                                prompt_tokens: None,
+                            })
+                            .build(),
+                    );
+                if explicit_public {
+                    builder = builder.public_message(*replacement);
+                }
+                let error = builder.build();
+                for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
+                    let body = public_error_body(&error, protocol);
+                    assert_eq!(body.blocked, !explicit_public);
+                    assert_eq!(
+                        body.message.as_deref(),
+                        Some(if explicit_public {
+                            *replacement
+                        } else {
+                            "Invalid request"
+                        })
+                    );
+                    assert!(body.details.is_none());
+                    assert!(body.context_length.is_none());
+                }
+            }
+            for message in [
+                "An authored replacement".to_string(),
+                format!("{replacement} private"),
+            ] {
+                let error = DynamoError::builder()
+                    .class(ErrorClass::InvalidRequest)
+                    .upstream_error(UpstreamError::new("private source").mark_incomplete_metadata())
+                    .public_message(message)
+                    .build();
+                assert!(public_error_body(&error, Protocol::OpenAi).blocked);
+            }
+            for family in [
+                "transport",
+                "python_programming",
+                "filesystem",
+                "invalid_error",
+            ] {
+                let error = DynamoError::builder()
+                    .class(ErrorClass::InvalidRequest)
+                    .upstream_error(
+                        UpstreamError::new("private source")
+                            .family(family)
+                            .mark_incomplete_metadata(),
+                    )
+                    .public_message(*replacement)
+                    .build();
+                for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
+                    assert!(public_error_body(&error, protocol).blocked);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_identity_blocks_even_an_outer_fixed_public_message() {
+        for replacement in PUBLIC_MEDIA_MESSAGES {
+            let invalid = DynamoError::builder()
+                .class(ErrorClass::InvalidRequest)
+                .reason(dynamo_runtime::error::ErrorReason::new("request.rate_limited").unwrap())
+                .build();
+            assert_eq!(invalid.reason().as_str(), "runtime.invalid_error");
+            let error = DynamoError::builder()
+                .class(ErrorClass::InvalidRequest)
+                .public_message(*replacement)
+                .upstream_error(UpstreamError::new(*replacement))
+                .cause(invalid)
+                .build();
+            for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
+                let body = public_error_body(&error, protocol);
+                assert!(body.blocked);
+                assert_eq!(body.message.as_deref(), Some("Invalid request"));
+                assert!(body.details.is_none());
+                assert!(body.context_length.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn context_message_and_details_follow_the_same_cause() {
+        let inner_details = PublicDetails::ContextLength {
+            limit: 10,
+            actual: Some(11),
+            prompt_tokens: None,
+        };
+        for outer_details in [
+            PublicDetails::ContextLength {
+                limit: 100,
+                actual: None,
+                prompt_tokens: None,
+            },
+            PublicDetails::RateLimit {
+                limit: Some(5),
+                remaining: None,
+            },
+        ] {
+            let inner = DynamoError::builder()
+                .class(ErrorClass::InvalidRequest)
+                .public_details(inner_details.clone())
+                .build();
+            let outer = DynamoError::builder()
+                .class(ErrorClass::InvalidRequest)
+                .public_details(outer_details)
+                .cause(inner.clone())
+                .build();
+            for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
+                let body = public_error_body(&outer, protocol);
+                assert_eq!(body.details, Some(&inner_details));
+                assert_eq!(body.context_length.unwrap().limit, 10);
+                assert!(
+                    body.message
+                        .unwrap()
+                        .contains("maximum context length is 10 tokens")
+                );
+            }
+            let authored = DynamoError::builder()
+                .class(ErrorClass::InvalidRequest)
+                .public_message("Authored public replacement")
+                .cause(inner)
+                .build();
+            let body = public_error_body(&authored, Protocol::OpenAi);
+            assert_eq!(body.message.as_deref(), Some("Authored public replacement"));
+            assert!(body.context_length.is_none());
         }
     }
 

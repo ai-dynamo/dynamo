@@ -170,12 +170,15 @@ fn disconnected(rpc: &str, message: &str, code: tonic::Code) -> DynamoError {
     error
 }
 
+// Both reviewed tonic versions emit this source-less local framing diagnostic.
+const LOCAL_DECODER_EOF: &str = "Unexpected EOF decoding stream.";
+
 /// Capture gRPC text and code before wrapping, retaining local transport provenance.
 fn grpc_upstream(message: &str, code: tonic::Code, transport: bool) -> UpstreamError {
     let upstream = UpstreamError::new(message)
         .error_type("grpc.Status")
         .code(format!("{code:?}"));
-    if transport {
+    if transport || (code == tonic::Code::Internal && message == LOCAL_DECODER_EOF) {
         upstream.family("transport")
     } else {
         upstream
@@ -342,6 +345,110 @@ mod tests {
                 .message()
                 .starts_with("Test:")
         );
+    }
+
+    #[tokio::test]
+    async fn local_decoder_eof_is_private_without_changing_stream_classification() {
+        use tonic::codec::Codec;
+
+        let decoder =
+            tonic::codec::ProstCodec::<prost_types::Any, prost_types::Any>::default().decoder();
+        let mut stream = tonic::codec::Streaming::new_response(
+            decoder,
+            String::from("\0\0"),
+            tonic::codegen::http::StatusCode::OK,
+            None,
+            None,
+        );
+        let status = stream
+            .message()
+            .await
+            .expect_err("the gRPC header is truncated");
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.message(), super::LOCAL_DECODER_EOF);
+        assert!(std::error::Error::source(&status).is_none());
+        assert!(!super::is_broken_stream(&status));
+
+        let error = stream_status_to_dynamo("Test", status);
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::Unknown)
+        );
+        let upstream = error.upstream_error().unwrap();
+        assert_eq!(upstream.message(), super::LOCAL_DECODER_EOF);
+        assert_eq!(upstream.family_name(), Some("transport"));
+    }
+
+    #[cfg(feature = "tonic-v14")]
+    #[tokio::test]
+    async fn local_decoder_eof_is_private_on_tonic_v14() {
+        // The real tonic framing decoder fails before it reaches a payload decoder.
+        struct NoMessages;
+        impl tonic_v14::codec::Decoder for NoMessages {
+            type Item = ();
+            type Error = tonic_v14::Status;
+            fn decode(
+                &mut self,
+                _: &mut tonic_v14::codec::DecodeBuf<'_>,
+            ) -> Result<Option<()>, Self::Error> {
+                Ok(None)
+            }
+        }
+        let mut stream = tonic_v14::codec::Streaming::new_response(
+            NoMessages,
+            String::from("\0\0"),
+            tonic_v14::codegen::http::StatusCode::OK,
+            None,
+            None,
+        );
+        let status = stream
+            .message()
+            .await
+            .expect_err("the gRPC header is truncated");
+        assert_eq!(status.code(), tonic_v14::Code::Internal);
+        assert_eq!(status.message(), super::LOCAL_DECODER_EOF);
+        assert!(std::error::Error::source(&status).is_none());
+        assert!(!super::is_broken_stream_v14(&status));
+
+        let error = super::stream_status_to_dynamo_v14("Test", status);
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::Unknown)
+        );
+        let upstream = error.upstream_error().unwrap();
+        assert_eq!(upstream.message(), super::LOCAL_DECODER_EOF);
+        assert_eq!(upstream.family_name(), Some("transport"));
+    }
+
+    #[test]
+    fn received_internal_status_remains_forwardable() {
+        for (code, message) in [
+            (tonic::Code::Internal, "engine validation explanation"),
+            (tonic::Code::Unknown, super::LOCAL_DECODER_EOF),
+            (
+                tonic::Code::Internal,
+                "Unexpected EOF decoding stream. engine context",
+            ),
+        ] {
+            let error = stream_status_to_dynamo("Test", tonic::Status::new(code, message));
+            assert_eq!(
+                error.error_type(),
+                ErrorType::Backend(BackendError::Unknown)
+            );
+            let upstream = error.upstream_error().unwrap();
+            assert_eq!(upstream.message(), message);
+            assert_eq!(upstream.family_name(), None);
+
+            #[cfg(feature = "tonic-v14")]
+            {
+                let v14 = super::stream_status_to_dynamo_v14(
+                    "Test",
+                    tonic_v14::Status::new(tonic_v14::Code::from_i32(code as i32), message),
+                );
+                assert_eq!(v14.error_type(), error.error_type());
+                assert_eq!(v14.upstream_error(), error.upstream_error());
+            }
+        }
     }
 
     /// Produced by tonic's own decoder, so a tonic upgrade that changes the

@@ -220,6 +220,18 @@ fn is_python_programming_error(value: &Bound<'_, PyAny>) -> bool {
         || value.is_instance_of::<pyo3::exceptions::PyKeyError>()
 }
 
+/// Recognize copies from a known cause without treating authored validation as a wrapper.
+fn copies_private_diagnostic(candidate: &str, diagnostic: &str, embedded: bool) -> bool {
+    // Short cause text (such as a KeyError key) is not reliable evidence of an embedded copy.
+    const MIN_EMBEDDED_DIAGNOSTIC_BYTES: usize = 16;
+    candidate == diagnostic
+        || (embedded
+            && diagnostic.len() >= MIN_EMBEDDED_DIAGNOSTIC_BYTES
+            && candidate.contains(diagnostic))
+        || (diagnostic.len() > dynamo_runtime::error::Diagnostic::MAX_BYTES
+            && candidate == UpstreamError::new(diagnostic).message())
+}
+
 /// Recognize Python and Dynamo transport failures before wrappers obscure their types.
 fn is_python_transport_error(value: &Bound<'_, PyAny>) -> bool {
     value.is_instance_of::<pyo3::exceptions::PyConnectionError>()
@@ -279,14 +291,23 @@ struct PythonSource {
     upstream: Option<UpstreamError>,
 }
 
+// Hard identity/status failures must stay distinguishable from bounded inspection failure.
+const INVALID_ERROR_FAMILY: &str = "invalid_error";
+
+enum PythonInspectionFailure {
+    Incomplete,
+    InvalidError,
+}
+
 /// Scan both cause links for privacy while selecting relay content only from visible or copied errors.
 fn inspect_python_causes(
     value: &Bound<'_, PyAny>,
     public_candidate: Option<&str>,
     received_candidate: &str,
-) -> Result<PythonSource, ()> {
+) -> Result<PythonSource, PythonInspectionFailure> {
     const MAX_NODES: usize = 16;
-    let (visible_nodes, visible_len, visible_programming) = visible_python_causes(value)?;
+    let (visible_nodes, visible_len, visible_programming) =
+        visible_python_causes(value).map_err(|_| PythonInspectionFailure::Incomplete)?;
     let mut source = PythonSource::default();
     let mut visited = [0_usize; MAX_NODES];
     let mut active = [0_usize; MAX_NODES];
@@ -295,7 +316,10 @@ fn inspect_python_causes(
     let mut pending = Vec::with_capacity(3 * MAX_NODES);
     pending.push((value.clone(), false));
     let candidate = public_candidate.unwrap_or(received_candidate);
+    let authored_validation =
+        value.is_instance_of::<InvalidArgument>() && public_candidate.is_some();
     let mut programming_copy = false;
+    let mut filesystem_copy = false;
     // Privacy follows both links, including suppressed context. Shared cause/
     // context nodes are a DAG; only active ancestors are cycles. The worklist
     // cannot grow beyond the fixed node/depth budget below.
@@ -306,30 +330,36 @@ fn inspect_python_causes(
             continue;
         }
         if active[..active_len].contains(&pointer) {
-            return Err(());
+            return Err(PythonInspectionFailure::Incomplete);
         }
         if visited[..visited_len].contains(&pointer) {
             continue;
         }
         if visited_len == MAX_NODES {
-            return Err(());
+            return Err(PythonInspectionFailure::Incomplete);
         }
         visited[visited_len] = pointer;
         visited_len += 1;
         active[active_len] = pointer;
         active_len += 1;
-        if is_python_programming_error(&current) {
-            let text = current.str().map_err(|_| ())?;
+        let programming = is_python_programming_error(&current);
+        let filesystem = current.is_instance_of::<pyo3::exceptions::PyFileNotFoundError>();
+        if programming || filesystem {
+            let text = current
+                .str()
+                .map_err(|_| PythonInspectionFailure::Incomplete)?;
             let text = text.to_string_lossy();
-            programming_copy |= candidate == text.as_ref()
-                || (text.len() > dynamo_runtime::error::Diagnostic::MAX_BYTES
-                    && candidate == UpstreamError::new(text.as_ref()).message());
+            let copied = copies_private_diagnostic(candidate, &text, !authored_validation);
+            programming_copy |= programming && copied;
+            filesystem_copy |= filesystem && copied;
         }
         for attribute in [ROUTED_ENGINE_ERROR_ATTR, RELAY_CONTENT_ATTR] {
             let Ok(serialized) = current.getattr(attribute) else {
                 continue;
             };
-            let retained_text = current.str().map_err(|_| ())?;
+            let retained_text = current
+                .str()
+                .map_err(|_| PythonInspectionFailure::Incomplete)?;
             let retained_text = retained_text.to_string_lossy();
             let relay_copy = !retained_text.is_empty()
                 && (candidate.contains(retained_text.as_ref())
@@ -340,7 +370,7 @@ fn inspect_python_causes(
                 .extract::<String>()
                 .ok()
                 .and_then(|value| serde_json::from_str(&value).ok())
-                .ok_or(())?;
+                .ok_or(PythonInspectionFailure::Incomplete)?;
             let (public, upstream) = relay_content(&remote);
             // Hidden branches still supply privacy facts, but an unrelated
             // retained error must not replace the selected message/status.
@@ -356,12 +386,20 @@ fn inspect_python_causes(
                 source.public = Some(public);
             }
             if let Some(upstream) = upstream {
+                if upstream.family_name() == Some(INVALID_ERROR_FAMILY) {
+                    return Err(PythonInspectionFailure::InvalidError);
+                }
                 if !upstream.metadata_valid() {
-                    return Err(());
+                    return Err(PythonInspectionFailure::Incomplete);
                 }
                 match upstream.family_name() {
                     Some("media_fetch") => source.family = Some("media_fetch"),
-                    Some("python_programming") if source.family != Some("media_fetch") => {
+                    Some("filesystem") if source.family != Some("media_fetch") => {
+                        source.family = Some("filesystem");
+                    }
+                    Some("python_programming")
+                        if !matches!(source.family, Some("media_fetch" | "filesystem")) =>
+                    {
                         source.family = Some("python_programming");
                     }
                     Some("transport") if source.family.is_none() => {
@@ -389,7 +427,7 @@ fn inspect_python_causes(
             source.family = Some("transport");
         }
         if pending.len() + 3 > 3 * MAX_NODES {
-            return Err(());
+            return Err(PythonInspectionFailure::Incomplete);
         }
         pending.push((current.clone(), true));
         // Stack order keeps explicit causes ahead of implicit context.
@@ -406,9 +444,9 @@ fn inspect_python_causes(
     // A distinct typed validation message owns its explanation. Direct bugs
     // and exact copies remain private; hidden media/transport/relay facts above
     // are independent of Python's displayed exception chain.
-    let authored_validation =
-        value.is_instance_of::<InvalidArgument>() && public_candidate.is_some();
-    if is_python_programming_error(value)
+    if value.is_instance_of::<pyo3::exceptions::PyFileNotFoundError>() || filesystem_copy {
+        source.family = Some("filesystem");
+    } else if is_python_programming_error(value)
         || programming_copy
         || (source.family.is_none() && !authored_validation && visible_programming)
     {
@@ -452,34 +490,17 @@ fn relay_content(error: &DynamoError) -> (Option<PublicDetails>, Option<Upstream
     let mut incomplete = false;
     for _ in 0..16 {
         let Some(node) = current else {
-            if let Some(status) = http_status {
-                upstream = Some(
-                    upstream
-                        .unwrap_or_else(|| UpstreamError::new(""))
-                        .http_status(status),
-                );
-            }
-            if let Some(family) = family {
-                upstream = Some(
-                    upstream
-                        .unwrap_or_else(|| UpstreamError::new(""))
-                        .family(family),
-                );
-            }
-            if incomplete {
-                upstream = Some(
-                    upstream
-                        .unwrap_or_else(|| UpstreamError::new(""))
-                        .mark_incomplete_metadata(),
-                );
-            }
-            return (public, upstream);
+            break;
         };
         if let Some(error) = node.downcast_ref::<DynamoError>() {
             if error.reason().as_str() == "runtime.invalid_error" {
                 return (
                     None,
-                    Some(UpstreamError::new("").mark_incomplete_metadata()),
+                    Some(
+                        UpstreamError::new("")
+                            .family(INVALID_ERROR_FAMILY)
+                            .mark_incomplete_metadata(),
+                    ),
                 );
             }
             if let Some(details) = error.public_details()
@@ -490,12 +511,27 @@ fn relay_content(error: &DynamoError) -> (Option<PublicDetails>, Option<Upstream
                 public = Some(details.clone());
             }
             if let Some(payload) = error.upstream_error() {
+                if payload.family_name() == Some(INVALID_ERROR_FAMILY) {
+                    return (
+                        None,
+                        Some(
+                            UpstreamError::new("")
+                                .family(INVALID_ERROR_FAMILY)
+                                .mark_incomplete_metadata(),
+                        ),
+                    );
+                }
                 http_status = http_status.or(payload.http_status_value());
                 upstream = upstream.or_else(|| Some(payload.clone()));
                 incomplete |= !payload.metadata_valid();
                 match payload.family_name() {
                     Some("media_fetch") => family = Some("media_fetch"),
-                    Some("python_programming") if family != Some("media_fetch") => {
+                    Some("filesystem") if family != Some("media_fetch") => {
+                        family = Some("filesystem");
+                    }
+                    Some("python_programming")
+                        if !matches!(family, Some("media_fetch" | "filesystem")) =>
+                    {
                         family = Some("python_programming");
                     }
                     Some("transport") if family.is_none() => family = Some("transport"),
@@ -514,10 +550,83 @@ fn relay_content(error: &DynamoError) -> (Option<PublicDetails>, Option<Upstream
         }
         current = node.source();
     }
-    (
-        None,
-        Some(UpstreamError::new("").mark_incomplete_metadata()),
-    )
+    if current.is_some() {
+        return (
+            None,
+            Some(UpstreamError::new("").mark_incomplete_metadata()),
+        );
+    }
+    if let Some(status) = http_status {
+        upstream = Some(
+            upstream
+                .unwrap_or_else(|| UpstreamError::new(""))
+                .http_status(status),
+        );
+    }
+    if let Some(family) = family {
+        upstream = Some(
+            upstream
+                .unwrap_or_else(|| UpstreamError::new(""))
+                .family(family),
+        );
+    }
+    if incomplete {
+        upstream = Some(
+            upstream
+                .unwrap_or_else(|| UpstreamError::new(""))
+                .mark_incomplete_metadata(),
+        );
+    }
+    (public, upstream)
+}
+
+/// Preserve selected received relay content without promoting a wrapper's local diagnostic.
+fn preserve_retained_content(mut error: DynamoError, source: PythonSource) -> DynamoError {
+    let invalid_metadata = error
+        .upstream_error()
+        .is_some_and(|payload| !payload.metadata_valid());
+    if invalid_metadata {
+        error.public = None;
+        error.upstream_error = error
+            .upstream_error
+            .take()
+            .map(|payload| Box::new((*payload).family(INVALID_ERROR_FAMILY)));
+        return error;
+    }
+    let legacy_copy = source.public_copy && source.public.is_none() && source.upstream.is_none();
+    if source.public_copy || error.public.is_none() {
+        error.public = source.public.map(Box::new);
+    }
+    let mut upstream = source.upstream;
+    if legacy_copy {
+        upstream = Some(UpstreamError::new("").mark_incomplete_metadata());
+    }
+    if let Some(family) = source.family {
+        upstream = Some(
+            upstream
+                .unwrap_or_else(|| UpstreamError::new(""))
+                .family(family),
+        );
+    }
+    error.upstream_error = upstream.map(Box::new);
+    error
+}
+
+/// Startup exceptions carry received content only when a retained engine payload proves its origin.
+pub(crate) fn retained_python_startup_error(
+    py: Python<'_>,
+    exception: &PyErr,
+) -> Option<DynamoError> {
+    let value = exception.value(py).as_any();
+    let message = value.str().ok()?;
+    let message = message.to_string_lossy();
+    let source = inspect_python_causes(value, None, &message).ok()?;
+    source.retained_error.then(|| {
+        preserve_retained_content(
+            DynamoError::msg(format!("Python Error: {exception}")),
+            source,
+        )
+    })
 }
 
 /// Retain received Python content and provenance while preserving the caller's local error identity.
@@ -526,6 +635,18 @@ pub(crate) fn preserve_python_error_content(
     exception: &PyErr,
     mut error: DynamoError,
 ) -> DynamoError {
+    if error
+        .upstream_error()
+        .is_some_and(|payload| !payload.metadata_valid())
+    {
+        // A rejected HTTP status cannot recover public content from a retained cause.
+        error.public = None;
+        error.upstream_error = error
+            .upstream_error
+            .take()
+            .map(|payload| Box::new((*payload).family(INVALID_ERROR_FAMILY)));
+        return error;
+    }
     let value = exception.value(py).as_any();
     let message = value
         .getattr("message")
@@ -536,6 +657,9 @@ pub(crate) fn preserve_python_error_content(
                 .map(|value| value.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|_| "Python exception message unavailable".to_string());
+    // Inspect the already-extracted text before wire bounding so a long prefixed
+    // copy still has its actual cause as provenance, without a second full clone.
+    let inspected = inspect_python_causes(value, error.public_message(), &message);
     let captured = UpstreamError::new(message).error_type(qualified_type(value));
     let http_status = value
         .getattr("status_code")
@@ -547,41 +671,34 @@ pub(crate) fn preserve_python_error_content(
                 .upstream_error()
                 .and_then(UpstreamError::http_status_value)
         });
-    let mut upstream =
-        match inspect_python_causes(value, error.public_message(), captured.message()) {
-            Ok(source) if source.retained_error => {
-                // The Python wrapper may have copied a private Display diagnostic
-                // into its text and hence the automatic InvalidArgument public field.
-                // Only retained content is eligible; absence on an older producer
-                // must stay absent instead of turning that diagnostic into upstream.
-                let legacy_copy =
-                    source.public_copy && source.public.is_none() && source.upstream.is_none();
-                if source.public_copy || error.public.is_none() {
-                    error.public = source.public.map(Box::new);
-                }
-                let mut upstream = source.upstream;
-                if legacy_copy {
-                    upstream = Some(UpstreamError::new("").mark_incomplete_metadata());
-                }
-                if let Some(family) = source.family {
-                    upstream = Some(
-                        upstream
-                            .unwrap_or_else(|| UpstreamError::new(""))
-                            .family(family),
-                    );
-                }
-                error.upstream_error = upstream.map(Box::new);
-                return error;
-            }
-            Ok(source) => match source.family {
-                Some(family) => captured.family(family),
-                None => captured,
-            },
-            Err(()) => {
+    let mut upstream = match inspected {
+        Ok(source) if source.retained_error => {
+            // The Python wrapper may have copied a private Display diagnostic
+            // into its text and hence the automatic InvalidArgument public field.
+            // Only retained content is eligible; absence on an older producer
+            // must stay absent instead of turning that diagnostic into upstream.
+            return preserve_retained_content(error, source);
+        }
+        Ok(source) => match source.family {
+            Some(family) => captured.family(family),
+            None => captured,
+        },
+        Err(PythonInspectionFailure::InvalidError) => {
+            error.public = None;
+            UpstreamError::new("")
+                .family(INVALID_ERROR_FAMILY)
+                .mark_incomplete_metadata()
+        }
+        Err(PythonInspectionFailure::Incomplete) => {
+            if !error
+                .public_message()
+                .is_some_and(|message| PUBLIC_HTTP_MESSAGES.contains(&message))
+            {
                 error.public = None;
-                UpstreamError::new("").mark_incomplete_metadata()
             }
-        };
+            UpstreamError::new("").mark_incomplete_metadata()
+        }
+    };
     if upstream.family_name().is_none()
         && error
             .upstream_error()
@@ -928,17 +1045,18 @@ pub(crate) fn build_http_like_error(code: u16, message: String) -> DynamoError {
 
     let mut upstream = UpstreamError::new(&message)
         .code(code.to_string())
-        .family("http");
+        .family("http")
+        .http_status(code);
+    if !upstream.metadata_valid() {
+        upstream = upstream.family(INVALID_ERROR_FAMILY);
+    }
     // Only this established HTTP-shaped conversion asserts a source HTTP
     // status. Generic received numeric codes retain their own namespace.
-    if (400..=599).contains(&code) {
-        upstream = upstream.http_status(code);
-    }
     let mut builder = DynamoError::builder()
         .class(error_class_for_http_status(code))
         .diagnostic(legacy_message)
         .upstream_error(upstream);
-    if PUBLIC_HTTP_MESSAGES.contains(&message.as_str()) {
+    if (400..=599).contains(&code) && PUBLIC_HTTP_MESSAGES.contains(&message.as_str()) {
         builder = builder.public_message(message);
     }
     builder.build()
@@ -948,6 +1066,39 @@ pub(crate) fn build_http_like_error(code: u16, message: String) -> DynamoError {
 mod tests {
     use super::*;
     use serde::Deserialize;
+
+    #[test]
+    fn relay_content_accepts_complete_sixteen_node_chains() {
+        for depth in [15, 16, 17] {
+            let mut error = DynamoError::builder()
+                .public_message("Authored relay replacement")
+                .upstream_error(
+                    UpstreamError::new("received explanation")
+                        .http_status(422)
+                        .family("filesystem"),
+                )
+                .build();
+            for _ in 1..depth {
+                error = DynamoError::builder().cause(error).build();
+            }
+            let (public, upstream) = relay_content(&error);
+            let upstream = upstream.unwrap();
+            if depth <= 16 {
+                assert_eq!(
+                    public.and_then(|details| details.message().map(str::to_owned)),
+                    Some("Authored relay replacement".into())
+                );
+                assert_eq!(upstream.message(), "received explanation");
+                assert_eq!(upstream.http_status_value(), Some(422));
+                assert_eq!(upstream.family_name(), Some("filesystem"));
+                assert!(upstream.metadata_valid());
+            } else {
+                assert!(public.is_none());
+                assert!(!upstream.metadata_valid());
+                assert!(upstream.message().is_empty());
+            }
+        }
+    }
 
     #[test]
     fn relay_content_keeps_public_details_separate_from_received_facts() {
@@ -1034,6 +1185,19 @@ mod tests {
         let upstream = upstream.unwrap();
         assert!(!upstream.metadata_valid());
         assert!(upstream.message().is_empty());
+        assert_eq!(upstream.family_name(), Some(INVALID_ERROR_FAMILY));
+        let flattened = DynamoError::builder()
+            .public_message("Unsupported video media")
+            .upstream_error(upstream)
+            .build();
+        let outer = DynamoError::builder()
+            .public_message("Unsupported video media")
+            .upstream_error(UpstreamError::new("private media").family("media_fetch"))
+            .cause(flattened)
+            .build();
+        let (public, upstream) = relay_content(&outer);
+        assert!(public.is_none());
+        assert_eq!(upstream.unwrap().family_name(), Some(INVALID_ERROR_FAMILY));
     }
 
     #[test]
@@ -1257,6 +1421,10 @@ mod tests {
                 upstream.http_status_value(),
                 (400..=599).contains(&code).then_some(code)
             );
+            assert_eq!(upstream.metadata_valid(), (400..=599).contains(&code));
+            if !(400..=599).contains(&code) {
+                assert_eq!(upstream.family_name(), Some(INVALID_ERROR_FAMILY));
+            }
 
             let legacy: LegacyDynamoError = serde_json::from_value(wire).expect("legacy reader");
             let legacy_http: LegacyHttpError =
@@ -1271,6 +1439,9 @@ mod tests {
         let error = build_http_like_error(415, "Unsupported video media".to_string());
         assert_eq!(error.class(), ErrorClass::UnsupportedMedia);
         assert_eq!(error.public_message(), Some("Unsupported video media"));
+        let invalid = build_http_like_error(7, "Unsupported video media".to_string());
+        assert!(invalid.public_message().is_none());
+        assert!(!invalid.upstream_error().unwrap().metadata_valid());
 
         let prefixed = build_http_like_error(
             415,

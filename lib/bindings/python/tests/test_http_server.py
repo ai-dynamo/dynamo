@@ -30,6 +30,8 @@ import numpy as np
 import pytest
 import pytest_asyncio
 from aiohttp import web
+from aiohttp.client_reqrep import ConnectionKey
+from requests.exceptions import RequestException
 
 from dynamo._core import (
     Context,
@@ -96,6 +98,104 @@ def _raise_binding_regression_error(case: str) -> None:
     kind = parts[0]
     if kind == "unknown_runtime":
         raise RuntimeError("engine rejected the request")
+    if kind == "programming_wrapper":
+        _, name, mode = parts
+        error_type = {
+            "TypeError": TypeError,
+            "AttributeError": AttributeError,
+            "KeyError": KeyError,
+        }[name]
+        if mode in ("fifteen", "sixteen"):
+            text = "x" * (15 if mode == "fifteen" else 16)
+        else:
+            text = (
+                "k"
+                if mode == "short"
+                else "PRIVATE_PROGRAMMING" * (1024 if mode == "long" else 1)
+            )
+        try:
+            raise error_type(text)
+        except error_type as error:
+            replacement = (
+                "received key k" if mode == "short" else "wrapper " + str(error)
+            )
+            raise RuntimeError(replacement) from None
+    if kind == "filesystem":
+        mode = parts[1]
+        if mode == "direct":
+            raise FileNotFoundError(2, "No such file", "/PRIVATE_FILESYSTEM/model.json")
+        try:
+            raise FileNotFoundError(2, "No such file", "/PRIVATE_FILESYSTEM/model.json")
+        except FileNotFoundError as error:
+            if mode == "authored":
+                raise InvalidArgument(AUTHORED_VALIDATION_MESSAGE) from error
+            if mode == "copy":
+                raise InvalidArgument(str(error)) from None
+            if mode == "unrelated":
+                raise RuntimeError("received replacement") from None
+            raise RuntimeError("wrapper " + str(error)) from None
+    if kind == "plain_http":
+        code = int(parts[1])
+        error = HttpError(
+            code=code,
+            message=(
+                "Unsupported video media"
+                if len(parts) > 2
+                else "PRIVATE_INVALID_HTTP_STATUS"
+                if code == 7
+                else "received raw HTTP explanation"
+            ),
+        )
+        if len(parts) > 2 and parts[2] == "retained":
+            error._dynamo_relay_content = json.dumps(
+                {
+                    "class": "InvalidRequest",
+                    "reason": "request.invalid",
+                    "public": {"type": "message", "message": "Unsupported video media"},
+                }
+            )
+        raise error
+    if kind == "hard_media":
+        mode = parts[1]
+        payload = {
+            "class": "InvalidRequest",
+            "reason": "request.rate_limited",
+            "message": "PRIVATE_INVALID_IDENTITY",
+        }
+        if mode == "family":
+            payload = {
+                "class": "UnsupportedMedia",
+                "reason": "request.unsupported_media",
+                "public": {"type": "message", "message": "Unsupported video media"},
+                "upstream_error": {
+                    "message": "",
+                    "family": "invalid_error",
+                    "invalid_metadata": True,
+                },
+            }
+        retained = _retained_test_error(payload, routed=mode == "full")
+        try:
+            raise retained
+        except ValueError:
+            replacement = HttpStatusError(
+                415, "Unsupported video media", "https://PRIVATE_MEDIA_HOST/video"
+            )
+            replacement.code = 415
+            raise replacement from None
+    if kind == "incomplete_media":
+        try:
+            _raise_dispatch_error(
+                "PRIVATE_UNTYPED_DISPATCH", typed=False, received=False
+            )
+        except Exception:
+            message = "Unsupported video media"
+            if parts[1] == "unsafe":
+                message += " https://PRIVATE_MEDIA_HOST/video"
+            replacement = HttpStatusError(
+                415, message, "https://PRIVATE_MEDIA_HOST/video"
+            )
+            replacement.code = 415
+            raise replacement from None
     if kind == "programming":
         _, name, mode, translation = parts
         error_type = {
@@ -161,8 +261,6 @@ def _raise_binding_regression_error(case: str) -> None:
 
     if kind == "ancestry":
         if parts[1].startswith("requests"):
-            from requests.exceptions import RequestException
-
             parent = RequestException
         else:
             parent = HttpConnectionError
@@ -278,6 +376,15 @@ def _raise_binding_regression_error(case: str) -> None:
                     "type": "message",
                     "message": "Authored dispatch replacement",
                 }
+            elif mode.startswith("depth"):
+                payload["public"] = CONTEXT_LENGTH_DETAILS
+                for _ in range(1, int(mode.removeprefix("depth"))):
+                    payload = {
+                        "class": "Internal",
+                        "reason": "runtime.internal",
+                        "message": "PRIVATE_RELAY_WRAPPER",
+                        "caused_by": payload,
+                    }
 
         if mode == "worker" and routed:
             # This is the typed outer envelope emitted by routed_error_to_pyerr.
@@ -301,7 +408,7 @@ def _raise_binding_regression_error(case: str) -> None:
             "transport_no_http",
             "worker",
             "invalid_worker",
-        ) or mode.startswith("dispatch_public"):
+        ) or mode.startswith(("dispatch_public", "depth")):
             if mode.startswith("dispatch_public"):
                 replacement = Exception("PRIVATE_DISPATCH_WRAPPER")
                 replacement._dynamo_relay_content = error._dynamo_relay_content
@@ -384,8 +491,6 @@ def _raise_context_or_media_error(case: str) -> None:
             raise InvalidArgument(AUTHORED_VALIDATION_MESSAGE)
 
     if case.startswith("aiohttp_"):
-        from aiohttp.client_reqrep import ConnectionKey
-
         key = ConnectionKey(
             host="PRIVATE_AIOHTTP_HOST",
             port=443,
@@ -510,6 +615,16 @@ def _sse_error(raw: str) -> Dict:
     raise AssertionError(f"no SSE error frame; got: {raw}")
 
 
+def _assert_no_sse_completion_content(raw: str) -> None:
+    """Allow role/empty chunks, but reject any generated completion content."""
+    for line in raw.splitlines():
+        if not line.startswith("data: ") or line == "data: [DONE]":
+            continue
+        for choice in json.loads(line[6:]).get("choices", []):
+            assert not choice.get("delta", {}).get("content"), raw
+            assert not choice.get("text"), raw
+
+
 def _video_request(model_name: str, url: str, stream: bool) -> Dict:
     body = {
         "model": model_name,
@@ -554,6 +669,8 @@ class MockHttpEngine:
         # Fail at callable startup so the raw HttpAsyncEngine adapter runs.
         for message in request.get("messages", []):
             content = message.get("content", "")
+            if isinstance(content, str) and content.startswith("startup-error-test:"):
+                _raise_binding_regression_error(content.split(":", 1)[1])
             if isinstance(content, str) and content.startswith("http-dispatch-test:"):
                 status = int(content.split(":", 1)[1])
                 error = HttpStatusError(
@@ -1039,6 +1156,48 @@ def test_video_public_message_matches_binding_allowlist():
             ("unknown_runtime", 500, 500, "engine rejected the request"),
             *[
                 (
+                    f"programming_wrapper:{kind}:{mode}",
+                    500,
+                    500,
+                    "Internal server error",
+                )
+                for kind in ("TypeError", "AttributeError", "KeyError")
+                for mode in ("copy", "long")
+            ],
+            ("programming_wrapper:TypeError:short", 500, 500, "received key k"),
+            ("programming_wrapper:TypeError:fifteen", 500, 500, "wrapper " + "x" * 15),
+            (
+                "programming_wrapper:TypeError:sixteen",
+                500,
+                500,
+                "Internal server error",
+            ),
+            ("filesystem:direct", 500, 500, "Internal server error"),
+            ("filesystem:wrapped", 500, 500, "Internal server error"),
+            ("filesystem:copy", 400, 400, "Invalid request"),
+            ("filesystem:authored", 400, 400, AUTHORED_VALIDATION_MESSAGE),
+            ("filesystem:unrelated", 500, 500, "received replacement"),
+            ("incomplete_media:safe", 415, 415, "Unsupported video media"),
+            ("incomplete_media:unsafe", 415, 415, "Unsupported media type"),
+            ("startup:filesystem:direct", 500, 500, "Failed to generate completions"),
+            ("startup:unknown_runtime", 500, 500, "Failed to generate completions"),
+            ("startup:plain_http:7", 500, 500, "Internal server error"),
+            ("startup:plain_http:7:safe", 500, 500, "Internal server error"),
+            ("startup:plain_http:7:retained", 500, 500, "Internal server error"),
+            ("plain_http:7:retained", 500, 500, "Internal server error"),
+            ("startup:plain_http:422", 422, 422, "received raw HTTP explanation"),
+            ("startup:relay:worker:public", 500, 500, "received worker explanation"),
+            ("startup:incomplete_media:safe", 415, 415, "Unsupported video media"),
+            ("startup:incomplete_media:unsafe", 415, 415, "Unsupported media type"),
+            *[
+                (f"{prefix}hard_media:{mode}", 415, 415, "Unsupported media type")
+                for prefix in ("", "startup:")
+                for mode in ("full", "worker", "family")
+            ],
+            ("relay:worker:depth16", 400, 400, CONTEXT_LENGTH_MESSAGE),
+            ("relay:worker:depth17", 400, 400, "Invalid request"),
+            *[
+                (
                     f"programming:{kind}:{mode}:{translation}",
                     400,
                     400,
@@ -1114,7 +1273,11 @@ def test_video_public_message_matches_binding_allowlist():
                     f"numeric:sdk:{code}:{status}",
                     422 if code == "422" else 500,
                     400 if code == "422" else 500,
-                    "HTTP API rejected the request",
+                    (
+                        "Internal server error"
+                        if code == "7"
+                        else "HTTP API rejected the request"
+                    ),
                 )
                 for code, status in (("7", 422), ("7", 7), ("none", 422), ("422", 503))
             ],
@@ -1187,7 +1350,7 @@ async def test_python_error_context_and_media_privacy_over_http_and_sse(
     if case.startswith("vllm_"):
         pytest.importorskip("vllm.exceptions")
     status = stream_status if stream else unary_status
-    committed = stream and not case.startswith("http_dispatch:")
+    committed = stream and not case.startswith(("http_dispatch:", "startup:"))
     base_url, model_name = pixel_limit_http_server
     data = {
         "model": model_name,
@@ -1195,7 +1358,9 @@ async def test_python_error_context_and_media_privacy_over_http_and_sse(
             {
                 "role": "user",
                 "content": (
-                    "http-dispatch-test:" + case.split(":", 1)[1]
+                    "startup-error-test:" + case.removeprefix("startup:")
+                    if case.startswith("startup:")
+                    else "http-dispatch-test:" + case.split(":", 1)[1]
                     if case.startswith("http_dispatch:")
                     else f"context-media-test:{case}"
                 ),
@@ -1219,9 +1384,11 @@ async def test_python_error_context_and_media_privacy_over_http_and_sse(
     assert error["code"] == status, raw
     assert error["message"] == expected_message, raw
     if committed:
+        _assert_no_sse_completion_content(raw)
         expected_type = {
             400: "invalid_request_error",
             413: "invalid_request_error",
+            415: "invalid_request_error",
             500: "internal_server_error",
             503: "service_unavailable",
             504: "timeout_error",
@@ -1232,6 +1399,7 @@ async def test_python_error_context_and_media_privacy_over_http_and_sse(
             400: "Bad Request",
             408: "Request Timeout",
             413: "Payload Too Large",
+            415: "Unsupported Media Type",
             418: "I'm a teapot",
             422: "Unprocessable Entity",
             431: "Request Header Fields Too Large",
@@ -1244,11 +1412,14 @@ async def test_python_error_context_and_media_privacy_over_http_and_sse(
         assert error["details"] == {"backend_status": int(case.split(":")[1])}, raw
     elif not committed and (
         case in ("http_dispatch:7", "relay:full:invalid_worker")
+        or case.startswith("startup:")
         or case.startswith("relay:worker:dispatch_public_")
     ):
         assert "details" not in error, raw
     elif not committed and (
-        case.endswith(":context") or case.endswith(":legacy_context")
+        case.endswith(":context")
+        or case.endswith(":legacy_context")
+        or case == "relay:worker:depth16"
     ):
         assert error["details"] == CONTEXT_LENGTH_DETAILS, raw
     elif not committed and status == 500:
@@ -1461,6 +1632,7 @@ async def test_streaming_chat_completion_http_error_default_commits_200(http_ser
         f"the generator raised before its first yield, so the stream must "
         f"carry no content; got: {body}"
     )
+    _assert_no_sse_completion_content(body)
 
 
 @pytest.mark.asyncio

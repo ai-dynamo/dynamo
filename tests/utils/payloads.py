@@ -178,9 +178,13 @@ class PublicErrorPayload(HttpErrorPayload):
             assert (
                 content_type.strip().lower() == "text/event-stream"
             ), f"Expected an SSE response, got {content_type!r}: {content}"
+            # Decode only complete events; a final data line without a blank line is incomplete.
+            frames = content.replace("\r\n", "\n").replace("\r", "\n").split("\n\n")
+            assert not frames[-1], f"Expected complete SSE frame delimiters: {content}"
             errors = [
                 chunk["error"]
-                for chunk in parse_sse_json_chunks(content)
+                for frame in frames[:-1]
+                for chunk in parse_sse_json_chunks(frame)
                 if "error" in chunk
             ]
             assert (

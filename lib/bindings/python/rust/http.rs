@@ -221,8 +221,11 @@ fn map_http_async_error(error: Error) -> Error {
             })
             .context(captured);
         }
-        let mapped = dynamo_runtime::error::DynamoError::msg(format!("Python Error: {exception}"));
-        crate::errors::preserve_python_error_content(py, exception, mapped).into()
+        if let Some(received) = crate::errors::retained_python_startup_error(py, exception) {
+            return received.into();
+        }
+        // Unclassified callable failures are local diagnostics; keep main's endpoint fallback.
+        anyhow::anyhow!("Python Error: {exception}")
     })
 }
 
