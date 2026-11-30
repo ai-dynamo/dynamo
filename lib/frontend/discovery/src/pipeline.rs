@@ -320,7 +320,10 @@ impl PreprocessedRouting {
         let token_backend = Backend::from_tokenizer(tokenizer).into_operator();
         let migration = Migration::from_mdc(card, migration_limit, migration_max_seq_len, metrics)
             .into_operator_for::<BackendOutput>();
-        let prefill_op = self.prefill_router.into_operator();
+        let prefill_op = self
+            .prefill_router
+            .with_parallel_sampling(card)
+            .into_operator();
         let encoder_op = self.encoder_router.into_operator();
         let backend = ServiceBackend::from_engine(self.backend_engine.clone());
 
@@ -363,7 +366,10 @@ impl PreprocessedRouting {
             Migration::from_mdc(card, migration_limit, migration_max_seq_len, metrics)
         }
         .into_operator_for::<LLMEngineOutput>();
-        let prefill_op = self.prefill_router.into_operator();
+        let prefill_op = self
+            .prefill_router
+            .with_parallel_sampling(card)
+            .into_operator();
         let encoder_op = self.encoder_router.into_operator();
         let backend = ServiceBackend::from_engine(self.backend_engine.clone());
 

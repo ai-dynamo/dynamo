@@ -27,6 +27,7 @@ use dynamo_model_card::reasoning_field::{ReasoningField, RoutedReasoning};
 use super::RouteDoc;
 use dynamo_metrics::request::{
     HttpQueueGuard, Metrics, Registry, ResponseMetricCollector, ServingLoadCollector,
+    WorkerMetricInfo,
 };
 
 const MODEL_READY_HELP: &str = "Whether the frontend can route at least one inference request for the model (1 = ready, 0 = not ready)";
@@ -316,15 +317,6 @@ fn observe_llm_metrics(
         metrics.detokenize_total_latency,
         metrics.detokenize_count,
     );
-    response_collector.set_worker_info_from_parts(
-        metrics.prefill_worker_id,
-        metrics.prefill_dp_rank,
-        metrics.prefill_worker_type.as_deref(),
-        metrics.decode_worker_id,
-        metrics.decode_dp_rank,
-        metrics.decode_worker_type.as_deref(),
-    );
-
     if response_collector.is_first_token()
         && metrics.chunk_tokens > 0
         && let Some(guard) = http_queue_guard.take()
@@ -332,7 +324,41 @@ fn observe_llm_metrics(
         drop(guard);
     }
 
-    response_collector.observe_response(metrics.input_tokens, metrics.chunk_tokens);
+    if let Some(choice) = &metrics.choice {
+        if choice.index == 0 {
+            response_collector.set_worker_info_from_parts(
+                choice.worker_id.prefill_worker_id,
+                choice.worker_id.prefill_dp_rank,
+                choice.prefill_worker_type.as_deref(),
+                choice.worker_id.decode_worker_id,
+                choice.worker_id.decode_dp_rank,
+                choice.decode_worker_type.as_deref(),
+            );
+        }
+        response_collector.observe_choice_response(
+            choice.index,
+            metrics.input_tokens,
+            metrics.chunk_tokens,
+            WorkerMetricInfo {
+                prefill_worker_id: choice.worker_id.prefill_worker_id,
+                prefill_dp_rank: choice.worker_id.prefill_dp_rank,
+                prefill_worker_type: choice.prefill_worker_type.as_deref(),
+                decode_worker_id: choice.worker_id.decode_worker_id,
+                decode_dp_rank: choice.worker_id.decode_dp_rank,
+                decode_worker_type: choice.decode_worker_type.as_deref(),
+            },
+        );
+    } else {
+        response_collector.set_worker_info_from_parts(
+            metrics.prefill_worker_id,
+            metrics.prefill_dp_rank,
+            metrics.prefill_worker_type.as_deref(),
+            metrics.decode_worker_id,
+            metrics.decode_dp_rank,
+            metrics.decode_worker_type.as_deref(),
+        );
+        response_collector.observe_response(metrics.input_tokens, metrics.chunk_tokens);
+    }
 }
 
 fn observe_annotation_metrics<T>(
@@ -1799,9 +1825,19 @@ mod tests {
             outputs: Vec<Annotated<BackendOutput>>,
         ) -> impl Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static
         {
+            preprocessed_choices(capture, outputs, 1)
+        }
+
+        fn preprocessed_choices(
+            capture: bool,
+            outputs: Vec<Annotated<BackendOutput>>,
+            n: u8,
+        ) -> impl Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static
+        {
             let request = NvCreateChatCompletionRequest {
                 inner: dynamo_protocols::types::CreateChatCompletionRequest {
                     model: MODEL.to_string(),
+                    n: Some(n),
                     messages: vec![dynamo_protocols::types::ChatCompletionRequestMessage::User(
                         dynamo_protocols::types::ChatCompletionRequestUserMessage {
                             content:
@@ -2032,6 +2068,176 @@ mod tests {
             result: Result<NvCreateChatCompletionResponse, Rejected>,
         ) -> NvCreateChatCompletionResponse {
             result.expect("production-shaped stream must aggregate")
+        }
+
+        #[tokio::test]
+        async fn parallel_choice_routing_reaches_worker_metrics_without_nvext() {
+            use dynamo_frontend_protocols::worker::timing::{
+                ChoiceRoutingData, RoutingData, WorkerIdInfo,
+            };
+            use tracing::{Instrument, instrument::WithSubscriber};
+            use tracing_subscriber::layer::SubscriberExt;
+
+            struct WorkerSpanCapture(Arc<std::sync::Mutex<Vec<(&'static str, String)>>>);
+
+            impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WorkerSpanCapture {
+                fn on_record(
+                    &self,
+                    _id: &tracing::Id,
+                    values: &tracing::span::Record<'_>,
+                    _ctx: tracing_subscriber::layer::Context<'_, S>,
+                ) {
+                    values.record(
+                        &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                            if matches!(field.name(), "prefill_worker_id" | "decode_worker_id") {
+                                self.0
+                                    .lock()
+                                    .unwrap()
+                                    .push((field.name(), format!("{value:?}")));
+                            }
+                        },
+                    );
+                }
+            }
+
+            let choices = [
+                Arc::new(ChoiceRoutingData {
+                    index: 0,
+                    worker_id: WorkerIdInfo {
+                        prefill_worker_id: Some(98_711_001),
+                        prefill_dp_rank: Some(0),
+                        decode_worker_id: Some(98_712_001),
+                        decode_dp_rank: Some(1),
+                    },
+                    prefill_worker_type: Some("prefill".into()),
+                    decode_worker_type: Some("decode".into()),
+                }),
+                Arc::new(ChoiceRoutingData {
+                    index: 1,
+                    worker_id: WorkerIdInfo {
+                        prefill_worker_id: Some(98_712_002),
+                        prefill_dp_rank: Some(2),
+                        decode_worker_id: Some(98_712_002),
+                        decode_dp_rank: Some(2),
+                    },
+                    prefill_worker_type: Some("decode".into()),
+                    decode_worker_type: Some("decode".into()),
+                }),
+            ];
+            let decode_itl = choices.each_ref().map(|choice| {
+                let gauge = WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE.with_label_values(&[
+                    &choice.worker_id.decode_worker_id.unwrap().to_string(),
+                    &choice.worker_id.decode_dp_rank.unwrap().to_string(),
+                    choice.decode_worker_type.as_deref().unwrap(),
+                ]);
+                gauge.set(-1.0);
+                gauge
+            });
+            let outputs = [(1, 1), (0, 1), (1, 2), (0, 1), (1, 0), (0, 0)]
+                .into_iter()
+                .map(|(index, count)| {
+                    let mut output = backend_output(
+                        "x",
+                        vec![7; count],
+                        (count == 0).then_some(FinishReason::Stop),
+                    );
+                    output.index = Some(index as u32);
+                    output.routing_data = Some(Box::new(RoutingData {
+                        choice: Some(choices[index].clone()),
+                        ..Default::default()
+                    }));
+                    Annotated::from_data(output)
+                })
+                .collect();
+            let responses: Vec<_> = preprocessed_choices(false, outputs, 2).collect().await;
+            let metrics: Vec<_> = responses
+                .iter()
+                .filter_map(|response| {
+                    response
+                        .data
+                        .as_ref()
+                        .and_then(|data| {
+                            assert!(data.nvext.is_none());
+                            data.llm_metrics.clone()
+                        })
+                        .or_else(|| LLMMetricAnnotation::from_annotation(response).unwrap())
+                })
+                .collect();
+            let observed: Vec<_> = metrics
+                .iter()
+                .filter_map(|metrics| {
+                    metrics.choice.as_ref().map(|choice| {
+                        assert_eq!(choice, &choices[choice.index as usize]);
+                        (choice.index, metrics.chunk_tokens)
+                    })
+                })
+                .collect();
+            assert_eq!(observed, [(1, 1), (0, 1), (1, 2), (0, 1), (1, 0), (0, 0)]);
+            assert_eq!(
+                metrics
+                    .iter()
+                    .map(|metrics| metrics.chunk_tokens)
+                    .sum::<usize>(),
+                5
+            );
+
+            let _interest_guard = crate::test_utils::tracing_interest_guard();
+            let recorded_workers = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let subscriber =
+                tracing_subscriber::registry().with(WorkerSpanCapture(recorded_workers.clone()));
+            let (registry, response) = async {
+                let span = tracing::info_span!(
+                    "parallel_choice_request",
+                    prefill_worker_id = tracing::field::Empty,
+                    decode_worker_id = tracing::field::Empty,
+                );
+                observe_and_aggregate(futures::stream::iter(responses))
+                    .instrument(span)
+                    .await
+            }
+            .with_subscriber(subscriber)
+            .await;
+            assert_eq!(
+                *recorded_workers.lock().unwrap(),
+                [
+                    ("prefill_worker_id", "98711001".to_string()),
+                    ("decode_worker_id", "98712001".to_string()),
+                ],
+            );
+            assert_eq!(ok(response).inner.choices.len(), 2);
+            assert_eq!(
+                signature(&registry),
+                MetricSignature {
+                    output_tokens_total: 5,
+                    isl: (1, INPUT_TOKENS as u64),
+                    osl: (1, 5),
+                    cached_tokens: (0, 0),
+                    ttft_samples: 1,
+                    itl_samples: 4,
+                }
+            );
+            for (index, choice) in choices.iter().enumerate() {
+                let prefill = choice.worker_id.prefill_worker_id.unwrap().to_string();
+                let prefill_rank = choice.worker_id.prefill_dp_rank.unwrap().to_string();
+                let labels = [
+                    prefill.as_str(),
+                    prefill_rank.as_str(),
+                    choice.prefill_worker_type.as_deref().unwrap(),
+                ];
+                assert!(
+                    WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE
+                        .with_label_values(&labels)
+                        .get()
+                        > 0.0
+                );
+                assert_eq!(
+                    WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE
+                        .with_label_values(&labels)
+                        .get(),
+                    INPUT_TOKENS as i64
+                );
+                assert!(decode_itl[index].get() >= 0.0);
+            }
         }
 
         /// The invariant #11349 is about: the same backend output, through the

@@ -158,9 +158,9 @@ Only the KV router writes the three `dynamo_frontend_worker_active_*` gauges, so
 | `dynamo_frontend_worker_active_decode_blocks` | gauge | — | Active KV cache decode blocks per worker. | |
 | `dynamo_frontend_worker_active_prefill_tokens` | gauge | — | Active prefill tokens queued per worker. | |
 | `dynamo_frontend_worker_active_requests` | gauge | [`request_phase`](metric-labels.mdx#metric-specific-labels) | Active requests booked per worker. A request counts as `prefill` from booking until its worker returns the first output token, then as `decode` until it completes; sum both phases for the worker's total concurrency. The count is the router's view, including requests booked by peer routers when router replica sync is enabled. | Experimental |
-| `dynamo_frontend_worker_last_time_to_first_token_seconds` | gauge | — | Last observed time to first token per worker, in seconds. | |
+| `dynamo_frontend_worker_last_time_to_first_token_seconds` | gauge | — | Last observed time to first token per worker, in seconds. Independently routed parallel choices each measure their first token from the parent request's start. | |
 | `dynamo_frontend_worker_last_input_sequence_tokens` | gauge | — | Last observed input sequence length per worker. | |
-| `dynamo_frontend_worker_last_inter_token_latency_seconds` | gauge | — | Last observed inter-token latency per worker, in seconds. | |
+| `dynamo_frontend_worker_last_inter_token_latency_seconds` | gauge | — | Last observed inter-token latency per worker, in seconds. Independently routed parallel choices use separate token clocks; interleaving choices does not create an interval between them. | |
 
 ### Router Worker Inventory
 

@@ -1944,6 +1944,7 @@ mod tests {
             chunk_tokens,
             text_after_think_opener: None,
             cached_tokens: None,
+            choice: None,
             image_count: 0,
             video_count: 0,
             audio_count: 0,

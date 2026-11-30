@@ -650,21 +650,31 @@ pub const ANNOTATION_TOKEN_IDS: &str = "token_ids";
 pub const DEFAULT_THINKING_MODE_RUNTIME_KEY: &str = "default_thinking_mode";
 
 /// Drain a standalone router's forwarded `routing_data` onto this request's tracker so the
-/// frontend's timing/worker/token surfaces populate, then drop the field to keep it off the
-/// client wire. Worker attribution is drained so `build_response_nvext` can surface it on the
-/// split-router query-only (`query_instance_id`) path; it is first-write-wins, so the
-/// frontend's own recordings (when present) take precedence over the forwarded values.
+/// frontend's timing/worker/token surfaces populate. Per-choice worker attribution stays
+/// on the output for response projection rather than changing the parent request's tracker.
 fn drain_router_routing_data(
     data: &mut Option<BackendOutput>,
     tracker: Option<&dynamo_frontend_protocols::request_state::tracker::RequestTracker>,
 ) {
-    let Some(routing_data) = data.as_mut().and_then(|d| d.routing_data.take()) else {
+    let Some(data) = data.as_mut() else {
         return;
     };
-    let Some(tracker) = tracker else {
+    let Some(mut routing_data) = data.routing_data.take() else {
         return;
     };
-    tracker.ingest_routing_data(*routing_data);
+    if routing_data.choice.is_some() {
+        if let Some(tracker) = tracker {
+            tracker.ingest_routing_data(dynamo_frontend_protocols::worker::timing::RoutingData {
+                timing: routing_data.timing.take(),
+                worker_id: routing_data.worker_id.take(),
+                token_ids: routing_data.token_ids.take(),
+                ..Default::default()
+            });
+        }
+        data.routing_data = Some(routing_data);
+    } else if let Some(tracker) = tracker {
+        tracker.ingest_routing_data(*routing_data);
+    }
 }
 
 fn attach_metrics_annotation<Resp>(response: &mut Annotated<Resp>, metrics: &LLMMetricAnnotation) {
@@ -712,6 +722,7 @@ fn build_llm_metric_annotation(
         chunk_tokens,
         text_after_think_opener: None,
         cached_tokens,
+        choice: None,
         image_count: mm_counts.image,
         video_count: mm_counts.video,
         audio_count: mm_counts.audio,
@@ -6753,6 +6764,11 @@ impl OpenAIPreprocessor {
                         };
                         starts_with_opener.then(|| Box::from(tail))
                     });
+                    let choice = response
+                        .data
+                        .as_ref()
+                        .and_then(|data| data.routing_data.as_ref())
+                        .and_then(|routing| routing.choice.clone());
 
                     let mut response = response.map_data(|data| {
                         self.response_generator
@@ -6782,6 +6798,7 @@ impl OpenAIPreprocessor {
                         self.image_tokens,
                     );
                     llm_metrics.text_after_think_opener = text_after_think_opener;
+                    llm_metrics.choice = choice;
                     if self.trace_tokens_enabled {
                         dynamo_telemetry::request_trace::record_llm_metric_tokens(
                             tracker,
@@ -7126,6 +7143,24 @@ impl OpenAIPreprocessor {
                     .expect("jail terminal error poisoned") = Some(a.clone());
             }
             std::future::ready(!is_error)
+        });
+
+        // Keep independently routed choices' observations separate: the jail can
+        // buffer several choices before emitting one client chunk.
+        let stream = stream.flat_map(|mut response| {
+            let metrics = response.data.as_mut().and_then(|data| {
+                data.llm_metrics
+                    .as_ref()
+                    .is_some_and(|metrics| metrics.choice.is_some())
+                    .then(|| data.llm_metrics.take())
+                    .flatten()
+            });
+            let metric_frame = metrics.map(|metrics| {
+                metrics
+                    .to_annotation()
+                    .unwrap_or_else(|error| Annotated::from_error(error.to_string()))
+            });
+            stream::iter(metric_frame.into_iter().chain(std::iter::once(response)))
         });
 
         // dynamo `Annotated<Nv>` -> jail `Annotated<Create>` (buffer Dynamo metadata)
@@ -10555,6 +10590,95 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn parallel_choice_worker_ids_survive_routing_drain_and_response_projection() {
+        use dynamo_frontend_protocols::worker::timing::WorkerIdInfo;
+        use dynamo_frontend_protocols::worker::timing::{ChoiceRoutingData, RoutingData};
+
+        let chat_request: NvCreateChatCompletionRequest =
+            serde_json::from_value(serde_json::json!({
+                "model": "test", "messages": [{"role": "user", "content": "hello"}],
+                "n": 2, "nvext": {"extra_fields": ["worker_id"]}
+            }))
+            .unwrap();
+        let completion_request: NvCreateCompletionRequest =
+            serde_json::from_value(serde_json::json!({
+                "model": "test", "prompt": "hello",
+                "n": 2, "nvext": {"extra_fields": ["worker_id"]}
+            }))
+            .unwrap();
+        let parent_worker = WorkerIdInfo {
+            prefill_worker_id: Some(1),
+            prefill_dp_rank: Some(0),
+            decode_worker_id: Some(2),
+            decode_dp_rank: Some(0),
+        };
+
+        for chat in [true, false] {
+            let mut chat_generator = chat_request.response_generator("chat".into());
+            let mut completion_generator =
+                completion_request.response_generator("completion".into());
+            let tracker = if chat {
+                chat_generator.tracker()
+            } else {
+                completion_generator.tracker()
+            };
+            tracker.set_external_worker_info(parent_worker.clone());
+
+            // Interleaved choices use their own workers; an ordinary n=1 output
+            // without choice metadata still reads the request tracker.
+            for choice in [Some(1), Some(0), None] {
+                let choice_worker = choice.map(|index| WorkerIdInfo {
+                    prefill_worker_id: Some(10 + index),
+                    prefill_dp_rank: Some(index as u32),
+                    decode_worker_id: Some(20 + index),
+                    decode_dp_rank: Some(index as u32),
+                });
+                let expected = choice_worker.as_ref().unwrap_or(&parent_worker).clone();
+                let mut output: BackendOutput = serde_json::from_value(serde_json::json!({
+                    "token_ids": [7], "tokens": ["x"], "text": "x",
+                    "index": choice.unwrap_or(0), "finish_reason": "stop"
+                }))
+                .unwrap();
+                output.routing_data = choice_worker.map(|choice_worker| {
+                    Box::new(RoutingData {
+                        choice: Some(Arc::new(ChoiceRoutingData {
+                            index: choice.unwrap() as u32,
+                            worker_id: choice_worker,
+                            prefill_worker_type: Some("prefill".into()),
+                            decode_worker_type: Some("decode".into()),
+                        })),
+                        ..Default::default()
+                    })
+                });
+                let mut data = Some(output);
+                drain_router_routing_data(&mut data, Some(&tracker));
+                assert_eq!(tracker.get_worker_info(), Some(parent_worker.clone()));
+                let response = if chat {
+                    serde_json::to_value(
+                        chat_generator
+                            .choice_from_postprocessor(data.unwrap())
+                            .unwrap(),
+                    )
+                    .unwrap()
+                } else {
+                    serde_json::to_value(
+                        completion_generator
+                            .choice_from_postprocessor(data.unwrap())
+                            .unwrap(),
+                    )
+                    .unwrap()
+                };
+                assert_eq!(response["choices"][0]["index"], choice.unwrap_or(0));
+                assert_eq!(
+                    response["nvext"]["worker_id"],
+                    serde_json::to_value(expected).unwrap()
+                );
+                assert!(response.get("routing_data").is_none());
+            }
+        }
+    }
+
+    #[test]
     fn video_routing_startup_does_not_claim_active_routing() {
         use std::io::{Read, Seek, SeekFrom};
 
@@ -13272,6 +13396,75 @@ mod tests {
             roles,
             vec![Some(Role::Assistant), Some(Role::Assistant), None, None,]
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_jail_keeps_buffered_choice_metrics_separate() {
+        use dynamo_frontend_protocols::worker::timing::{ChoiceRoutingData, WorkerIdInfo};
+        let mut cumulative = 0;
+        let input = [(1, 1), (0, 2), (1, 1)].map(|(index, chunk_tokens)| {
+            let mut chunk = chat_stream_chunk(index, None);
+            let data = chunk.data.as_mut().unwrap();
+            // Required tool mode buffers these contentless frames until EOF.
+            data.inner.choices[0].delta.content = None;
+            cumulative += chunk_tokens;
+            data.llm_metrics = Some(LLMMetricAnnotation {
+                input_tokens: 40,
+                output_tokens: cumulative,
+                chunk_tokens,
+                choice: Some(Arc::new(ChoiceRoutingData {
+                    index,
+                    worker_id: WorkerIdInfo {
+                        prefill_worker_id: Some(10 + u64::from(index)),
+                        prefill_dp_rank: None,
+                        decode_worker_id: Some(20 + u64::from(index)),
+                        decode_dp_rank: None,
+                    },
+                    prefill_worker_type: Some("prefill".into()),
+                    decode_worker_type: Some("decode".into()),
+                })),
+                ..Default::default()
+            });
+            chunk
+        });
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            OpenAIPreprocessor::apply_tool_calling_jail(
+                Some("hermes".into()),
+                Some(ChatCompletionToolChoiceOption::Required),
+                None,
+                false,
+                false,
+                stream::iter(input),
+            )
+            .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+        let metrics: Vec<_> = output
+            .iter()
+            .filter_map(|response| {
+                response
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.llm_metrics.clone())
+                    .or_else(|| LLMMetricAnnotation::from_annotation(response).unwrap())
+            })
+            .collect();
+        assert_eq!(metrics.len(), 3);
+        assert_eq!(metrics.iter().map(|m| m.chunk_tokens).sum::<usize>(), 4);
+        for (metric, (index, count, cumulative)) in
+            metrics.iter().zip([(1, 1, 1), (0, 2, 3), (1, 1, 4)])
+        {
+            let choice = metric.choice.as_ref().unwrap();
+            assert_eq!(choice.index, index);
+            assert_eq!(
+                choice.worker_id.decode_worker_id,
+                Some(20 + u64::from(index))
+            );
+            assert_eq!(metric.chunk_tokens, count);
+            assert_eq!(metric.output_tokens, cumulative);
+        }
     }
 
     #[tokio::test]

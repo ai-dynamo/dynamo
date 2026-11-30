@@ -855,6 +855,23 @@ pub enum ErrorType {
     UnsupportedModality,
 }
 
+/// Worker attribution carried by one response choice.
+#[derive(Clone, Copy, Default)]
+pub struct WorkerMetricInfo<'a> {
+    pub prefill_worker_id: Option<u64>,
+    pub prefill_dp_rank: Option<u32>,
+    pub prefill_worker_type: Option<&'a str>,
+    pub decode_worker_id: Option<u64>,
+    pub decode_dp_rank: Option<u32>,
+    pub decode_worker_type: Option<&'a str>,
+}
+
+#[derive(Default)]
+struct ChoiceResponseMetrics {
+    last_response_time: Option<Duration>,
+    decode_itl_gauge: Option<prometheus::Gauge>,
+}
+
 /// Track response-specific metrics
 pub struct ResponseMetricCollector {
     metrics: Arc<Metrics>,
@@ -913,6 +930,8 @@ pub struct ResponseMetricCollector {
     // resolved a single time and reused — the per-token observe path then does no label
     // formatting (`worker_id.to_string()`) or label hashing, only `set`.
     decode_itl_gauge: Option<prometheus::Gauge>,
+    // Choice IDs stay request-local; exported worker gauges keep their existing labels.
+    choice_metrics: HashMap<u32, ChoiceResponseMetrics>,
 }
 
 impl Default for Metrics {
@@ -2268,6 +2287,7 @@ impl ResponseMetricCollector {
             decode_dp_rank: None,
             decode_worker_type: None,
             decode_itl_gauge: None,
+            choice_metrics: HashMap::new(),
         }
     }
 
@@ -2439,6 +2459,60 @@ impl ResponseMetricCollector {
 
     /// Observe a response with input sequence length and number of new tokens
     pub fn observe_response(&mut self, isl: usize, num_tokens: usize) {
+        self.observe_response_at(isl, num_tokens, self.start_time.elapsed(), true);
+    }
+
+    /// Observe a choice's worker latency while counting its tokens once for the parent.
+    pub fn observe_choice_response(
+        &mut self,
+        choice_index: u32,
+        isl: usize,
+        num_tokens: usize,
+        workers: WorkerMetricInfo<'_>,
+    ) {
+        self.observe_choice_response_at(
+            choice_index,
+            isl,
+            num_tokens,
+            workers,
+            self.start_time.elapsed(),
+        );
+    }
+
+    fn observe_choice_response_at(
+        &mut self,
+        choice_index: u32,
+        isl: usize,
+        num_tokens: usize,
+        workers: WorkerMetricInfo<'_>,
+        elapsed: Duration,
+    ) {
+        self.observe_response_at(isl, num_tokens, elapsed, false);
+        if num_tokens == 0 {
+            return;
+        }
+        let choice = self.choice_metrics.entry(choice_index).or_default();
+        match choice.last_response_time {
+            None => observe_worker_ttft(isl, elapsed, workers),
+            Some(previous) => {
+                if choice.decode_itl_gauge.is_none() {
+                    choice.decode_itl_gauge = decode_itl_gauge(workers);
+                }
+                if let Some(gauge) = &choice.decode_itl_gauge {
+                    gauge.set((elapsed - previous).as_secs_f64() / num_tokens as f64);
+                }
+            }
+        }
+        choice.last_response_time = Some(elapsed);
+    }
+
+    fn observe_response_at(
+        &mut self,
+        isl: usize,
+        num_tokens: usize,
+        elapsed: Duration,
+        observe_workers: bool,
+    ) {
         self.request.observe_input_tokens(isl);
         self.request.add_output_tokens(num_tokens);
         if num_tokens == 0 {
@@ -2454,29 +2528,21 @@ impl ResponseMetricCollector {
             self.is_first_token = false;
 
             // Publish TTFT and store for span recording
-            let ttft = self.start_time.elapsed().as_secs_f64();
+            let ttft = elapsed.as_secs_f64();
             self.ttft_ms = Some(ttft * 1000.0);
             self.time_to_first_token.observe(ttft);
 
-            // Update per-worker TTFT and input sequence tokens gauges - attributed to prefill worker.
-            // Both gauges are updated atomically from the same request to correlate latency with input size.
-            // Use stored worker_type (from routing time) to avoid MDC lookup.
-            // Falls back to WORKER_TYPE_PREFILL if not available.
-            if let Some(worker_id) = self.prefill_worker_id {
-                let worker_id_str = worker_id.to_string();
-                let dp_rank_str = self.prefill_dp_rank.map(|r| r.to_string());
-                let dp_rank = dp_rank_str.as_deref().unwrap_or(UNSET_DP_RANK_LABEL);
-                let worker_type = self
-                    .prefill_worker_type
-                    .as_deref()
-                    .unwrap_or(WORKER_TYPE_PREFILL);
-                let labels = &[worker_id_str.as_str(), dp_rank, worker_type];
-                WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE
-                    .with_label_values(labels)
-                    .set(ttft);
-                WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE
-                    .with_label_values(labels)
-                    .set(isl as i64);
+            if observe_workers {
+                observe_worker_ttft(
+                    isl,
+                    elapsed,
+                    WorkerMetricInfo {
+                        prefill_worker_id: self.prefill_worker_id,
+                        prefill_dp_rank: self.prefill_dp_rank,
+                        prefill_worker_type: self.prefill_worker_type.as_deref(),
+                        ..Default::default()
+                    },
+                );
             }
 
             // Publish ISL
@@ -2484,10 +2550,8 @@ impl ResponseMetricCollector {
             self.input_sequence_length.observe(isl as f64);
         }
 
-        let current_duration = self.start_time.elapsed();
-
         if let Some(last_response_time) = self.last_response_time {
-            let response_duration = current_duration - last_response_time;
+            let response_duration = elapsed - last_response_time;
             let itl = response_duration.as_secs_f64() / num_tokens as f64;
             self.itl_sum_secs += itl * num_tokens as f64;
             self.itl_count += num_tokens as u64;
@@ -2501,38 +2565,52 @@ impl ResponseMetricCollector {
                 histogram.flush();
             }
 
-            // Update per-worker ITL gauge - attributed to decode worker.
-            // Use stored worker_type (from routing time) to avoid MDC lookup.
-            // Falls back to WORKER_TYPE_DECODE if not available.
-            //
-            // The worker labels are fixed for the request's lifetime (latched in
-            // `set_worker_info`), so resolve the GaugeVec handle once and cache it.
-            // This keeps the per-token path free of `to_string()` allocations and
-            // label hashing; subsequent tokens only call `set`.
-            if self.decode_itl_gauge.is_none()
-                && let Some(worker_id) = self.decode_worker_id
-            {
-                let worker_id_str = worker_id.to_string();
-                let dp_rank_str = self.decode_dp_rank.map(|r| r.to_string());
-                let dp_rank = dp_rank_str.as_deref().unwrap_or(UNSET_DP_RANK_LABEL);
-                let worker_type = self
-                    .decode_worker_type
-                    .as_deref()
-                    .unwrap_or(WORKER_TYPE_DECODE);
-                self.decode_itl_gauge =
-                    Some(WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE.with_label_values(&[
-                        worker_id_str.as_str(),
-                        dp_rank,
-                        worker_type,
-                    ]));
-            }
-            if let Some(gauge) = &self.decode_itl_gauge {
-                gauge.set(itl);
+            if observe_workers {
+                if self.decode_itl_gauge.is_none() {
+                    self.decode_itl_gauge = decode_itl_gauge(WorkerMetricInfo {
+                        decode_worker_id: self.decode_worker_id,
+                        decode_dp_rank: self.decode_dp_rank,
+                        decode_worker_type: self.decode_worker_type.as_deref(),
+                        ..Default::default()
+                    });
+                }
+                if let Some(gauge) = &self.decode_itl_gauge {
+                    gauge.set(itl);
+                }
             }
         }
 
-        self.last_response_time = Some(current_duration);
+        self.last_response_time = Some(elapsed);
     }
+}
+
+fn observe_worker_ttft(isl: usize, elapsed: Duration, workers: WorkerMetricInfo<'_>) {
+    let Some(worker_id) = workers.prefill_worker_id else {
+        return;
+    };
+    let worker_id = worker_id.to_string();
+    let dp_rank = workers.prefill_dp_rank.map(|rank| rank.to_string());
+    let labels = &[
+        worker_id.as_str(),
+        dp_rank.as_deref().unwrap_or(UNSET_DP_RANK_LABEL),
+        workers.prefill_worker_type.unwrap_or(WORKER_TYPE_PREFILL),
+    ];
+    WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE
+        .with_label_values(labels)
+        .set(elapsed.as_secs_f64());
+    WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE
+        .with_label_values(labels)
+        .set(isl as i64);
+}
+
+fn decode_itl_gauge(workers: WorkerMetricInfo<'_>) -> Option<prometheus::Gauge> {
+    let worker_id = workers.decode_worker_id?.to_string();
+    let dp_rank = workers.decode_dp_rank.map(|rank| rank.to_string());
+    Some(WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE.with_label_values(&[
+        worker_id.as_str(),
+        dp_rank.as_deref().unwrap_or(UNSET_DP_RANK_LABEL),
+        workers.decode_worker_type.unwrap_or(WORKER_TYPE_DECODE),
+    ]))
 }
 
 impl Drop for ResponseMetricCollector {
@@ -3567,6 +3645,131 @@ mod tests {
             "cached per-worker ITL gauge must record a positive ITL through the vec, got {}",
             gauge.get()
         );
+    }
+
+    #[test]
+    fn choice_worker_latencies_follow_interleaved_choices_and_preserve_parent_totals() {
+        let metrics = Arc::new(Metrics::new());
+        let model = "choice-worker-metrics";
+        let mut collector = response_collector(&metrics, model);
+        let workers = [
+            WorkerMetricInfo {
+                prefill_worker_id: Some(9_876_543_212),
+                prefill_dp_rank: Some(1),
+                prefill_worker_type: Some("prefill"),
+                decode_worker_id: Some(9_876_543_214),
+                decode_dp_rank: Some(3),
+                decode_worker_type: Some("decode"),
+            },
+            WorkerMetricInfo {
+                prefill_worker_id: Some(9_876_543_213),
+                prefill_dp_rank: Some(2),
+                prefill_worker_type: Some("prefill"),
+                decode_worker_id: Some(9_876_543_215),
+                decode_dp_rank: Some(4),
+                decode_worker_type: Some("decode"),
+            },
+        ];
+        collector.set_worker_info_from_parts(
+            Some(9_876_543_216),
+            None,
+            Some("prefill"),
+            Some(9_876_543_217),
+            None,
+            Some("decode"),
+        );
+        let parent_ttft = WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE.with_label_values(&[
+            "9876543216",
+            "none",
+            "prefill",
+        ]);
+        let parent_itl = WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE.with_label_values(&[
+            "9876543217",
+            "none",
+            "decode",
+        ]);
+        parent_ttft.set(-1.0);
+        parent_itl.set(-1.0);
+
+        collector.observe_choice_response_at(0, 40, 0, workers[0], Duration::ZERO);
+        collector.observe_choice_response_at(0, 40, 2, workers[0], Duration::from_secs(1));
+        collector.observe_choice_response_at(1, 40, 1, workers[1], Duration::from_secs(2));
+        collector.observe_choice_response_at(0, 40, 0, workers[0], Duration::from_secs(3));
+        collector.observe_choice_response_at(0, 40, 2, workers[0], Duration::from_secs(5));
+        collector.observe_choice_response_at(1, 40, 3, workers[1], Duration::from_secs(8));
+        assert_eq!(decode_itl_gauge(workers[0]).unwrap().get(), 2.0);
+        assert_eq!(decode_itl_gauge(workers[1]).unwrap().get(), 2.0);
+        collector.observe_choice_response_at(0, 40, 1, workers[0], Duration::from_secs(9));
+        assert_eq!(decode_itl_gauge(workers[0]).unwrap().get(), 4.0);
+        assert_eq!(decode_itl_gauge(workers[1]).unwrap().get(), 2.0);
+
+        for (worker_id, rank, ttft) in [("9876543212", "1", 1.0), ("9876543213", "2", 2.0)] {
+            let labels = &[worker_id, rank, "prefill"];
+            assert_eq!(
+                WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE
+                    .with_label_values(labels)
+                    .get(),
+                ttft
+            );
+            assert_eq!(
+                WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE
+                    .with_label_values(labels)
+                    .get(),
+                40
+            );
+        }
+        assert_eq!(collector.prefill_worker_id, Some(9_876_543_216));
+        assert_eq!(collector.decode_worker_id, Some(9_876_543_217));
+        assert_eq!(parent_ttft.get(), -1.0);
+        assert_eq!(parent_itl.get(), -1.0);
+        drop(collector);
+
+        let ttft = metrics.time_to_first_token.with_label_values(&[model]);
+        assert_eq!(ttft.get_sample_count(), 1);
+        assert_eq!(ttft.get_sample_sum(), 1.0);
+        let isl = metrics.input_sequence_length.with_label_values(&[model]);
+        assert_eq!(isl.get_sample_count(), 1);
+        assert_eq!(isl.get_sample_sum(), 40.0);
+        let itl = metrics.inter_token_latency.with_label_values(&[model]);
+        assert_eq!(itl.get_sample_count(), 7);
+        assert_eq!(itl.get_sample_sum(), 8.0);
+        assert_eq!(
+            metrics
+                .input_tokens_counter
+                .with_label_values(&[model])
+                .get(),
+            40
+        );
+        assert_eq!(
+            metrics
+                .output_tokens_counter
+                .with_label_values(&[model])
+                .get(),
+            9
+        );
+    }
+
+    #[test]
+    fn choices_on_the_same_worker_keep_separate_token_clocks() {
+        let metrics = Arc::new(Metrics::new());
+        let mut collector = response_collector(&metrics, "same-worker-choices");
+        let workers = WorkerMetricInfo {
+            prefill_worker_id: Some(9_876_543_218),
+            decode_worker_id: Some(9_876_543_218),
+            ..Default::default()
+        };
+        collector.observe_choice_response_at(0, 20, 1, workers, Duration::from_secs(1));
+        collector.observe_choice_response_at(1, 20, 1, workers, Duration::from_secs(3));
+        assert_eq!(
+            WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE
+                .with_label_values(&["9876543218", "none", "prefill"])
+                .get(),
+            3.0
+        );
+        collector.observe_choice_response_at(0, 20, 2, workers, Duration::from_secs(5));
+        assert_eq!(decode_itl_gauge(workers).unwrap().get(), 2.0);
+        collector.observe_choice_response_at(1, 20, 3, workers, Duration::from_secs(9));
+        assert_eq!(decode_itl_gauge(workers).unwrap().get(), 2.0);
     }
 
     #[test]
