@@ -67,6 +67,7 @@ use dynamo_frontend_protocols::agents::{
     },
     session_affinity_header_value,
 };
+use dynamo_frontend_protocols::annotations::LLMMetricAnnotation;
 use dynamo_frontend_protocols::openai::chat_completions::{
     aggregator::ChatCompletionAggregator,
     allowed_tools::{AllowedToolsRequest, ToolAllowlist},
@@ -2000,6 +2001,36 @@ fn aggregate_batch_completion_usage(
     }
 }
 
+/// Give response choices and their metric annotations the same batch-wide index.
+fn remap_batch_completion_choices(
+    response: &mut Annotated<NvCreateCompletionResponse>,
+    choice_offset: u32,
+) {
+    if choice_offset == 0 {
+        return;
+    }
+
+    if let Some(data) = response.data.as_mut() {
+        for choice in &mut data.inner.choices {
+            choice.index += choice_offset;
+        }
+        if let Some(echo) = data.echo.as_mut() {
+            echo.choice_index += choice_offset;
+        }
+    }
+
+    // Metrics can arrive without data, including when a parser buffers text.
+    if let Ok(Some(mut metrics)) = LLMMetricAnnotation::from_annotation(response)
+        && let Some(choice) = metrics.choice.as_mut()
+    {
+        Arc::make_mut(choice).index += choice_offset;
+        match metrics.to_annotation::<()>() {
+            Ok(annotation) => response.comment = annotation.comment,
+            Err(error) => tracing::warn!(%error, "Failed to remap completion batch metrics"),
+        }
+    }
+}
+
 type BoxedCompletionResponseStream =
     std::pin::Pin<Box<dyn futures::Stream<Item = Annotated<NvCreateCompletionResponse>> + Send>>;
 
@@ -2146,19 +2177,10 @@ async fn completions_batch(
 
         parent_ctx.link_child(stream.context());
 
-        // Remap choice indices: choice.index += prompt_idx * n
-        let prompt_idx_u32 = prompt_idx as u32;
-        let n_u32 = n as u32;
+        // Use one choice namespace across prompts for responses and metrics.
+        let choice_offset = prompt_idx as u32 * n as u32;
         let remapped_stream = stream.map(move |mut response| {
-            if let Some(ref mut data) = response.data {
-                for choice in &mut data.inner.choices {
-                    choice.index += prompt_idx_u32 * n_u32;
-                }
-                // The echo names its choice by index too; keep them together.
-                if let Some(echo) = data.echo.as_mut() {
-                    echo.choice_index += prompt_idx_u32 * n_u32;
-                }
-            }
+            remap_batch_completion_choices(&mut response, choice_offset);
             response
         });
 
@@ -14881,6 +14903,81 @@ mod tests {
             },
             nvext: None,
             echo: None,
+        }
+    }
+
+    #[test]
+    fn batch_completion_remaps_choice_metrics_with_and_without_data() {
+        use dynamo_frontend_protocols::annotations::{
+            ANNOTATION_LLM_METRICS, ANNOTATION_PAYLOAD_USAGE,
+        };
+        use dynamo_frontend_protocols::openai::completions::CompletionEcho;
+        use dynamo_frontend_protocols::worker::timing::{ChoiceRoutingData, WorkerIdInfo};
+
+        // Two prompts each generate two choices. Their local indices overlap,
+        // including on metrics-only frames emitted while text is buffered.
+        for (prompt_index, local_index, event, with_data) in [
+            (0, 0, ANNOTATION_LLM_METRICS, true),
+            (1, 0, ANNOTATION_LLM_METRICS, true),
+            (1, 1, ANNOTATION_LLM_METRICS, false),
+            (1, 1, ANNOTATION_PAYLOAD_USAGE, false),
+        ] {
+            let global_index = prompt_index * 2 + local_index;
+            let routing = Arc::new(ChoiceRoutingData {
+                index: local_index,
+                worker_id: WorkerIdInfo {
+                    prefill_worker_id: Some(100 + u64::from(global_index)),
+                    prefill_dp_rank: Some(0),
+                    decode_worker_id: Some(200 + u64::from(global_index)),
+                    decode_dp_rank: Some(1),
+                },
+                prefill_worker_type: Some("prefill".to_string()),
+                decode_worker_type: Some("decode".to_string()),
+            });
+            let mut expected_metrics = LLMMetricAnnotation {
+                input_tokens: 7,
+                output_tokens: 2,
+                chunk_tokens: 1,
+                choice: Some(routing.clone()),
+                ..Default::default()
+            };
+            let mut response = expected_metrics
+                .to_annotation::<NvCreateCompletionResponse>()
+                .unwrap();
+            response.event = Some(event.to_string());
+            if with_data {
+                let mut data = make_completion_chunk("token", None, None);
+                data.inner.choices[0].index = local_index;
+                data.echo = Some(CompletionEcho {
+                    choice_index: local_index,
+                    text: "prompt".to_string(),
+                    logprobs: None,
+                });
+                response.data = Some(data);
+            }
+            let original_comment = response.comment.clone();
+
+            remap_batch_completion_choices(&mut response, prompt_index * 2);
+
+            assert_eq!(response.event.as_deref(), Some(event));
+            assert_eq!(response.data.is_some(), with_data);
+            if let Some(data) = response.data.as_ref() {
+                assert_eq!(data.inner.choices[0].index, global_index);
+                assert_eq!(data.inner.choices[0].text, "token");
+                let echo = data.echo.as_ref().unwrap();
+                assert_eq!(echo.choice_index, global_index);
+                assert_eq!(echo.text, "prompt");
+            }
+            Arc::make_mut(expected_metrics.choice.as_mut().unwrap()).index = global_index;
+            assert_eq!(
+                LLMMetricAnnotation::from_annotation(&response)
+                    .unwrap()
+                    .unwrap(),
+                expected_metrics,
+            );
+            if prompt_index == 0 {
+                assert_eq!(response.comment, original_comment);
+            }
         }
     }
 

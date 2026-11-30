@@ -352,6 +352,11 @@ impl crate::openai::DeltaGeneratorExt<NvCreateChatCompletionStreamResponse> for 
                 .response_fields
                 .build_response_nvext(NvExtResponseInput {
                     tracker: Some(self.state.tracker_ref()),
+                    choice_worker_id: delta
+                        .routing_data
+                        .as_ref()
+                        .and_then(|data| data.choice.as_ref())
+                        .map(|choice| &choice.worker_id),
                     finish_reason: delta.finish_reason.as_ref(),
                     engine_data: delta.engine_data.map(|data| *data),
                     stop_reason,
