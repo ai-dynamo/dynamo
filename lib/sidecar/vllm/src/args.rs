@@ -48,3 +48,105 @@ impl Args {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use clap::Parser;
+    use dynamo_backend_common::args::StructuralTagFlag;
+
+    use super::*;
+
+    #[test]
+    fn engine_options_carry_every_argument() {
+        let options = Args::try_parse_from([
+            "sidecar",
+            "--grpc-endpoint",
+            "worker.example:12345",
+            "--grpc-connections",
+            "3",
+            "--grpc-connect-attempt-timeout-secs",
+            "7",
+            "--grpc-retry-interval-secs",
+            "2",
+            "--grpc-startup-deadline-secs",
+            "11",
+            "--vllm-http-endpoint",
+            "http://worker.example:8120",
+            "--vllm-rl-world-size",
+            "4",
+            "--dyn-structural-tag",
+            "false",
+            "--request-plane",
+            "tcp",
+            "--namespace",
+            "test-namespace",
+            "--component",
+            "custom-component",
+            "--endpoint",
+            "tokens",
+            "--endpoint-types",
+            "completions",
+            "--custom-jinja-template",
+            "template.jinja",
+            "--dyn-tool-call-parser",
+            "hermes",
+            "--dyn-reasoning-parser",
+            "qwen3",
+            "--exclude-tools-when-tool-choice-none",
+            "false",
+            "--disaggregation-mode",
+            "decode",
+            "--route-to-encoder",
+            "--enable-rl",
+        ])
+        .unwrap()
+        .engine_options();
+
+        assert_eq!(options.endpoint.as_str(), "http://worker.example:12345");
+        assert_eq!(options.transport.connections.get(), 3);
+        assert_eq!(
+            options.transport.connect_attempt_timeout,
+            Duration::from_secs(7)
+        );
+        assert_eq!(options.transport.retry_interval, Duration::from_secs(2));
+        assert_eq!(options.transport.startup_deadline, Duration::from_secs(11));
+        assert_eq!(
+            options.vllm_http_endpoint,
+            Some(parse_http_endpoint("http://worker.example:8120").unwrap())
+        );
+        assert_eq!(options.vllm_rl_world_size, NonZeroU32::new(4));
+        // An explicit `false`, which the engine must not turn back on.
+        assert_eq!(options.structural_tag, Some(StructuralTagFlag(None)));
+
+        let worker = options.worker;
+        assert_eq!(worker.runtime.request_plane.as_deref(), Some("tcp"));
+        // `DYN_NAMESPACE_WORKER_SUFFIX` would append to the namespace.
+        assert!(worker.namespace.starts_with("test-namespace"));
+        assert_eq!(worker.component, "custom-component");
+        assert_eq!(worker.endpoint, "tokens");
+        assert_eq!(worker.endpoint_types, "completions");
+        assert_eq!(
+            worker.custom_jinja_template.as_deref(),
+            Some(Path::new("template.jinja"))
+        );
+        assert_eq!(worker.tool_call_parser.as_deref(), Some("hermes"));
+        assert_eq!(worker.reasoning_parser.as_deref(), Some("qwen3"));
+        assert!(!worker.exclude_tools_when_tool_choice_none);
+        assert!(worker.disaggregation_mode.is_decode());
+        assert!(worker.route_to_encoder);
+        assert!(worker.enable_rl);
+    }
+
+    #[test]
+    fn structural_tags_are_left_to_the_engine_when_the_flag_is_absent() {
+        let options = Args::try_parse_from(["sidecar", "--grpc-endpoint", "worker.example:12345"])
+            .unwrap()
+            .engine_options();
+        assert_eq!(options.structural_tag, None);
+        assert_eq!(options.vllm_http_endpoint, None);
+        assert_eq!(options.vllm_rl_world_size, None);
+    }
+}

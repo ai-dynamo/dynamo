@@ -29,3 +29,6 @@ dynamo-sidecar-common = { workspace = true }
 
 anyhow = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
+
+[dev-dependencies]
+dynamo-backend-common = { workspace = true }
