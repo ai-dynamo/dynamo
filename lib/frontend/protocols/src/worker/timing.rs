@@ -6,6 +6,7 @@
 //! `nvext` response field.
 
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use utoipa::ToSchema;
 
 /// Worker ID information for disaggregated serving.
@@ -24,6 +25,17 @@ pub struct WorkerIdInfo {
     pub decode_dp_rank: Option<u32>,
 }
 
+/// Routing attribution shared by all output chunks of one parallel choice.
+#[derive(ToSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ChoiceRoutingData {
+    pub index: u32,
+    pub worker_id: WorkerIdInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_worker_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_worker_type: Option<String>,
+}
+
 /// Data a standalone router (running the `PushRouter` bindings in its own process)
 /// hands back to the frontend on the engine output's `routing_data` field,
 /// so router-side measurements join the frontend's per-request trace/metrics. Plain
@@ -38,6 +50,10 @@ pub struct RoutingData {
     /// read back by the prefill router for disaggregated routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<WorkerIdInfo>,
+
+    /// Choice attribution for response projection and metrics, separate from the parent tracker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<Arc<ChoiceRoutingData>>,
 
     /// Tokenized prompt returned by a query-only (GAIE Stage 1) response so it can be
     /// reused without re-tokenizing.

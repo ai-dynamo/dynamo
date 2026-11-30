@@ -14,6 +14,8 @@ repository.workspace = true
 [features]
 # Exports the test-only handles that dynamo-discovery's tests use.
 testing = []
+# Real registered-media lifetime regression; requires native NIXL/UCX.
+testing-nixl = ["dynamo-memory/testing-nixl"]
 
 [dependencies]
 # repo
@@ -61,10 +63,13 @@ uuid = { workspace = true }
 [dev-dependencies]
 dynamo-error = { workspace = true, features = ["http"] }
 dynamo-kv-router = { workspace = true, features = ["testing"] }
+dynamo-memory = { workspace = true }
 dynamo-preprocessor = { workspace = true }
 dynamo-runtime = { workspace = true, features = ["testing"] }
 dynamo-state-sync = { workspace = true, features = ["testing"] }
 dynamo-tokenizers = { workspace = true }
+bytes = { workspace = true }
+ndarray = "0.16"
 rstest = "0.18.2"
 serial_test = "3"
 temp-env = { version = "0.3.6", features = ["async_closure"] }
