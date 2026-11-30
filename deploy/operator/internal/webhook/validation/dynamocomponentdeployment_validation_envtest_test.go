@@ -45,6 +45,22 @@ const (
 	admissionTRTLLMBackend = "trtllm"
 )
 
+type dcdAdmissionTestCase struct {
+	name               string
+	deployment         runtime.Object
+	oldDeployment      runtime.Object
+	oldBeforeUpdate    runtime.Object
+	checkpointOff      bool
+	seedWithoutWebhook bool
+	wantSchemaErr      string
+	wantCELErr         string
+	wantWebhookErrs    []string
+	wantWarnings       []string
+	wantOriginVersion  *string
+	wantPodAnnotations map[string]string
+	wantRoleReplicas   map[string]int32
+}
+
 func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 	const updatedSidecarImage = "runtime:1.6.0"
 	const initialSidecarImage = "runtime:1.5.0"
@@ -61,21 +77,6 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 		}
 	)
 
-	type dcdAdmissionTestCase struct {
-		name               string
-		deployment         runtime.Object
-		oldDeployment      runtime.Object
-		oldBeforeUpdate    runtime.Object
-		checkpointOff      bool
-		seedWithoutWebhook bool
-		wantSchemaErr      string
-		wantCELErr         string
-		wantWebhookErrs    []string
-		wantWarnings       []string
-		wantOriginVersion  *string
-		wantPodAnnotations map[string]string
-		wantRoleReplicas   map[string]int32
-	}
 	tests := []dcdAdmissionTestCase{
 		{name: "DGD-owned vLLM multi-GPU automatic candidate is admitted without checkpointRef", deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
 			enableBetaSnapshotFailover(&dcd.Spec.DynamoComponentDeploymentSharedSpec, "vllm")
@@ -697,6 +698,46 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 			}),
 			wantWebhookErrs: []string{"spec.volumeMounts[0].mountPoint: Required value: is required when useAsCompilationCache is false"},
 		},
+
+		// Compilation cache admission matches the engine's rendering defaults.
+		{
+			name: "vLLM compilation cache without mountPath is admitted",
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"}
+			}),
+		},
+		{
+			name: "SGLang compilation cache without mountPath is rejected",
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionSGLangBackend
+				dcd.Spec.CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"}
+			}),
+			wantWebhookErrs: []string{"spec.compilationCache.mountPath: Required value: is required for backend framework sglang (no default available)"},
+		},
+		{
+			name: "TRT-LLM compilation cache without mountPath is rejected",
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionTRTLLMBackend
+				dcd.Spec.CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache"}
+			}),
+			wantWebhookErrs: []string{"spec.compilationCache.mountPath: Required value: is required for backend framework trtllm (no default available)"},
+		},
+		{
+			name: "SGLang compilation cache with an explicit mountPath warns about the missing cache environment",
+			deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionSGLangBackend
+				dcd.Spec.CompilationCache = &nvidiacomv1beta1.CompilationCacheConfig{PVCName: "compile-cache", MountPath: "/cache"}
+			}),
+			wantWarnings: []string{"spec.compilationCache: the operator mounts the PVC but sets no compilation cache environment for backend framework sglang"},
+		},
+		{
+			name: "v1alpha1 converted SGLang compilation cache without mountPoint is rejected",
+			deployment: alphaDCDForAdmission(func(dcd *nvidiacomv1alpha1.DynamoComponentDeployment) {
+				dcd.Spec.BackendFramework = admissionSGLangBackend
+				dcd.Spec.VolumeMounts = []nvidiacomv1alpha1.VolumeMount{{Name: "cache", UseAsCompilationCache: true}}
+			}),
+			wantWebhookErrs: []string{"spec.compilationCache.mountPath: Required value: is required for backend framework sglang (no default available)"},
+		},
 		{
 			name: "invalid shared memory",
 			deployment: alphaDCDForAdmission(func(dcd *nvidiacomv1alpha1.DynamoComponentDeployment) {
@@ -835,7 +876,7 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 				},
 				VolumeMounts: []nvidiacomv1alpha1.VolumeMount{
 					{Name: "cache", MountPoint: "/cache"},
-					{Name: "compilation", UseAsCompilationCache: true},
+					{Name: "compilation", MountPoint: "/compilation-cache", UseAsCompilationCache: true},
 				},
 				SharedMemory: &nvidiacomv1alpha1.SharedMemorySpec{
 					Size: resource.MustParse("1Gi"),
@@ -2174,6 +2215,9 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 			})
 		}
 	}
+
+	t.Log("Add root environment uniqueness, origin selection and ratcheting cases in both APIs")
+	tests = append(tests, environmentDCDAdmissionCases(t)...)
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
