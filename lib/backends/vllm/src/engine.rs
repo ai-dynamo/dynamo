@@ -231,7 +231,9 @@ impl VllmEngine {
             served_model_name: Some(model.served_name.clone()),
             model_input: ModelInput::Tokens,
             structural_tag,
-            enable_kv_routing: !mode.is_encode(),
+            // An encode worker has no KV cache to route on; the other roles
+            // keep the caller's setting.
+            enable_kv_routing: worker.enable_kv_routing && !mode.is_encode(),
             rl_metadata,
             ..worker
         };
@@ -1573,6 +1575,25 @@ mod tests {
                 assert_eq!(config.served_model_name.as_deref(), Some("served-model"));
                 assert!(!config.enable_kv_routing);
                 assert_eq!(config.disaggregation_mode.as_str(), "encode");
+            }
+        }
+    }
+
+    #[test]
+    fn kv_routing_follows_the_caller_except_for_encode() {
+        for mode in ["aggregated", "prefill", "decode", "encode"] {
+            for enabled in [true, false] {
+                let mut options = options(mode);
+                options.worker.enable_kv_routing = enabled;
+                let mut info = model_info();
+                info.supports_multimodal = true;
+                let model = DiscoveredModel::from_proto(info, server_info()).unwrap();
+                let (_, config) = VllmEngine::from_discovered(options, model).unwrap();
+                assert_eq!(
+                    config.enable_kv_routing,
+                    enabled && mode != "encode",
+                    "{mode}, caller set {enabled}"
+                );
             }
         }
     }
