@@ -88,10 +88,8 @@ pub async fn completion_response_stream(
     // todo - error handling should be more robust
     let (engine, parsing_options) = state
         .manager()
-        .get_completions_engine_with_parsing(
-            model,
-            crate::discovery::NamedWorkers::from_nvext(request.nvext.as_ref()),
-        )
+        // A KServe request cannot name a worker, because its conversion sets no `nvext`.
+        .get_completions_engine_with_parsing(model, crate::discovery::NamedWorkers::default())
         .map_err(|e| match e {
             crate::discovery::ModelManagerError::ModelUnavailable(_) => {
                 Status::unavailable("model temporarily unavailable")

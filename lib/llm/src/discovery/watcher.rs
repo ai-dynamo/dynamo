@@ -12,19 +12,24 @@ use async_trait::async_trait;
 use dynamo_runtime::{
     DistributedRuntime,
     discovery::{DiscoveryInstance, DiscoveryQuery, DiscoveryStream, ModelCardInstanceId},
+    engine::{AsyncEngine, Data},
     pipeline::{
-        ManyOut, Operator, RouterMode, SegmentSource, ServiceBackend, SingleIn, Source,
+        Error, ManyOut, Operator, RouterMode, SegmentSource, ServiceBackend, SingleIn, Source,
         network::egress::push_router::PushRouter,
     },
-    protocols::{EndpointId, annotated::Annotated},
+    protocols::{EndpointId, annotated::Annotated, maybe_error::MaybeError},
 };
 use dynamo_scheduler::host::PrefillLoadEstimator;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     backend::Backend,
-    discovery::WorkerSet,
-    entrypoint::{self, ChatEngineFactoryCallback},
-    kv_router::{EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, role_routing},
+    discovery::{
+        LoadThresholdHandle, NamedWorkers, RuntimeConfigWatch, WORKER_TYPE_DECODE, WorkerSet,
+    },
+    entrypoint::{self, ChatEngineFactoryCallback, RouterConfig},
+    kv_router::plugins::RouterPluginBuilder,
+    kv_router::{EncoderRouter, PrefillRouter, RouterLoadSource, RoutingLoadContext, role_routing},
     preprocessor::OpenAIPreprocessor,
     worker_type::WorkerType,
 };
@@ -59,7 +64,30 @@ use dynamo_model_card::{
     },
     model_card::ModelDeploymentCard,
     model_type::{ModelInput, ModelType},
-    router_config::RouterConfig,
+    preprocessor::{
+        OpenAIPreprocessor, PreprocessedEmbeddingRequest, prompt::prompt_formatter_from_mdc,
+    },
+    protocols::{
+        common::{extensions::NvExtProvider, llm_backend::EmbeddingsEngineOutput},
+        openai::{
+            audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
+            chat_completions::{
+                NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
+            },
+            classify::{NvCreateClassifyRequest, NvCreateClassifyResponse},
+            completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
+            embeddings::{NvCreateEmbeddingRequest, NvCreateEmbeddingResponse},
+            images::{NvCreateImageRequest, NvImagesResponse},
+            pooling::{NvCreatePoolingRequest, NvCreatePoolingResponse},
+            rerank::{NvCreateRerankRequest, NvCreateRerankResponse},
+            transcriptions::{NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest},
+            videos::{NvCreateVideoRequest, NvVideosResponse},
+        },
+        tensor::{NvCreateTensorRequest, NvCreateTensorResponse},
+    },
+    types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent},
+    utils::json::canonicalize_json_object_keys,
+    worker_type::WorkerType,
 };
 use dynamo_state_sync::{
     load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext},
@@ -169,6 +197,33 @@ fn supports_enabled_engine_generate(card: &ModelDeploymentCard, capabilities: &[
     capabilities
         .iter()
         .any(|capability| supports_generate_capability(card, capability))
+}
+
+// Generate's opaque request state is not yet verified for migration replay.
+const GENERATE_MIGRATION_LIMIT: u32 = 0;
+
+/// A text-input engine that sends a request to the worker it names.
+///
+/// `PushRouter::generate` selects a worker by router mode and does not read the request, so
+/// another worker of the set could answer a request that names its worker. A request that
+/// names a worker goes to that worker or fails, as it does through the routing host.
+struct NamedWorkerEngine<Req, Resp>(PushRouter<Req, Resp>)
+where
+    Req: Data + Serialize,
+    Resp: Data + for<'de> Deserialize<'de> + MaybeError;
+
+#[async_trait]
+impl<Req, Resp> AsyncEngine<SingleIn<Req>, ManyOut<Resp>, Error> for NamedWorkerEngine<Req, Resp>
+where
+    Req: Data + Serialize + NvExtProvider,
+    Resp: Data + for<'de> Deserialize<'de> + MaybeError,
+{
+    async fn generate(&self, request: SingleIn<Req>) -> Result<ManyOut<Resp>, Error> {
+        match NamedWorkers::from_nvext(request.nvext()).worker {
+            Some(worker_id) => self.0.dispatch_exact(request, worker_id).await,
+            None => self.0.generate(request).await,
+        }
+    }
 }
 
 /// Resolve the effective [`WorkerType`] for a card during the
@@ -1022,7 +1077,7 @@ impl ModelWatcher {
                     crate::kv_router::plugins::push_router_options(),
                 )
                 .await?;
-                worker_set.chat_engine = Some(Arc::new(chat_router));
+                worker_set.chat_engine = Some(Arc::new(NamedWorkerEngine(chat_router)));
             }
 
             if card.model_type.supports_completions() {
@@ -1035,7 +1090,8 @@ impl ModelWatcher {
                     crate::kv_router::plugins::push_router_options(),
                 )
                 .await?;
-                worker_set.completions_engine = Some(Arc::new(completions_router));
+                worker_set.completions_engine =
+                    Some(Arc::new(NamedWorkerEngine(completions_router)));
             }
 
             if card.model_type.supports_images() {
@@ -4704,5 +4760,150 @@ request_classifier:
             r#"["dynamo","workers","generate","chat|completions","aggregated"]"#
         );
         assert_eq!(enc_key, r#"["dynamo","workers","generate","","encode"]"#);
+    }
+
+    /// A text-input engine sends a request that names a worker to that worker, held or not,
+    /// and to no other. `PushRouter::generate` alone would pick a worker by router mode.
+    #[tokio::test]
+    async fn a_text_input_engine_sends_a_named_request_to_its_worker() {
+        use dynamo_runtime::component::{Instance, TransportType};
+        use dynamo_runtime::distributed::DistributedConfig;
+        use dynamo_runtime::engine::AsyncEngineContextProvider;
+        use dynamo_runtime::pipeline::{
+            AddressedRequest, ManyIn, PushRouterOptions, ResponseStream, StreamingDispatch,
+        };
+
+        type Reply = Annotated<NvCreateCompletionResponse>;
+
+        /// Records the worker each request is addressed to.
+        #[derive(Default)]
+        struct Destinations(std::sync::Mutex<Vec<u64>>);
+
+        #[async_trait]
+        impl StreamingDispatch<NvCreateCompletionRequest, Reply> for Destinations {
+            async fn generate(
+                &self,
+                request: SingleIn<AddressedRequest<NvCreateCompletionRequest>>,
+            ) -> Result<ManyOut<Reply>, Error> {
+                let (addressed, context) = request.transfer(());
+                let (_, _, instance) = addressed.into_parts();
+                self.0.lock().unwrap().push(instance.unwrap().id());
+                Ok(ResponseStream::new(
+                    Box::pin(futures::stream::empty()),
+                    context.context(),
+                ))
+            }
+
+            async fn generate_bidirectional(
+                &self,
+                _: Instance,
+                _: String,
+                _: ManyIn<NvCreateCompletionRequest>,
+            ) -> Result<ManyOut<Reply>, Error> {
+                unreachable!("text completions are not bidirectional")
+            }
+        }
+
+        let runtime = dynamo_runtime::Runtime::from_current().unwrap();
+        let distributed =
+            DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+                .await
+                .unwrap();
+        let endpoint = distributed
+            .namespace("named-text-engine")
+            .unwrap()
+            .component("workers")
+            .unwrap()
+            .endpoint("generate");
+        let mut client = endpoint.client().await.unwrap();
+        tokio::task::yield_now().await;
+        let endpoint_id = endpoint.id();
+        let instances = [7, 8]
+            .into_iter()
+            .map(|instance_id| Instance {
+                namespace: endpoint_id.namespace.clone(),
+                component: endpoint_id.component.clone(),
+                endpoint: endpoint_id.name.clone(),
+                instance_id,
+                transport: TransportType::Nats(format!("named-text-engine.{instance_id}")),
+                device_type: None,
+                request_plane_codec: None,
+                held: instance_id == 7,
+            })
+            .collect::<Vec<_>>();
+        let (_instances_tx, instances_rx) = tokio::sync::watch::channel(instances);
+        client.instance_source = Arc::new(instances_rx);
+        client.override_discovered_instances_with_held(vec![7, 8], vec![7]);
+
+        let destinations = Arc::new(Destinations::default());
+        let engine = NamedWorkerEngine(
+            PushRouter::from_client_with_options(
+                client.clone(),
+                RouterMode::RoundRobin,
+                PushRouterOptions {
+                    dispatch: Some(destinations.clone()),
+                    ..crate::kv_router::plugins::push_router_options()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let request = |nvext: serde_json::Value| -> SingleIn<NvCreateCompletionRequest> {
+            SingleIn::new(
+                serde_json::from_value(serde_json::json!({
+                    "model": "model", "prompt": "hello", "nvext": nvext
+                }))
+                .unwrap(),
+            )
+        };
+        let sent = |nvext: serde_json::Value| {
+            let (engine, destinations) = (&engine, &destinations);
+            async move {
+                destinations.0.lock().unwrap().clear();
+                for _ in 0..4 {
+                    drop(engine.generate(request(nvext.clone())).await.unwrap());
+                }
+                std::mem::take(&mut *destinations.0.lock().unwrap())
+            }
+        };
+
+        // Held worker 7 takes the requests that name it. Its routable sibling takes none of
+        // them, and takes every request that names no worker.
+        assert_eq!(
+            sent(serde_json::json!({"backend_instance_id": 7})).await,
+            [7; 4]
+        );
+        assert_eq!(
+            sent(serde_json::json!({"decode_worker_id": 7})).await,
+            [7; 4]
+        );
+        assert_eq!(
+            sent(serde_json::json!({"backend_instance_id": 8})).await,
+            [8; 4]
+        );
+        assert_eq!(sent(serde_json::json!({})).await, [8; 4]);
+
+        // A name the set does not know fails. It is not sent to another worker.
+        assert!(
+            engine
+                .generate(request(serde_json::json!({"backend_instance_id": 9})))
+                .await
+                .is_err()
+        );
+        assert!(destinations.0.lock().unwrap().is_empty());
+
+        // With every worker held, the named request is still served and no other is.
+        client.override_discovered_instances_with_held(vec![7, 8], vec![7, 8]);
+        assert_eq!(
+            sent(serde_json::json!({"backend_instance_id": 7})).await,
+            [7; 4]
+        );
+        assert!(
+            engine
+                .generate(request(serde_json::json!({})))
+                .await
+                .is_err()
+        );
+        runtime.shutdown();
     }
 }
