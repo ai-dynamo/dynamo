@@ -12,8 +12,8 @@ repository.workspace = true
 description = "Dynamo SGLang sidecar for an out-of-process engine exposed through its native gRPC service."
 
 [package.metadata.cargo-machete]
-# Referenced by protobuf code generated into OUT_DIR.
-ignored = ["prost"]
+# dynamo-llm: no source names it; the `mm-routing` feature below forwards to it.
+ignored = ["dynamo-llm"]
 
 [[bin]]
 name = "dynamo-sglang-sidecar"
@@ -31,8 +31,10 @@ jemalloc = ["dynamo-sidecar-common/jemalloc"]
 dynamo-sglang-generate = { workspace = true }
 dynamo-backend-common = { workspace = true }
 dynamo-llm = { workspace = true }
+dynamo-frontend-protocols = { workspace = true }
+dynamo-model-card = { workspace = true }
 dynamo-runtime = { workspace = true }
-dynamo-sidecar-common = { workspace = true }
+dynamo-sidecar-common = { workspace = true, features = ["tonic-v14"] }
 
 anyhow = { workspace = true }
 async-stream = { workspace = true }
@@ -47,11 +49,10 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 
-prost = { workspace = true }
-tonic = { workspace = true }
-
-[build-dependencies]
-tonic-build = { workspace = true }
+sglang-api-types = { workspace = true }
+tonic-v14 = { workspace = true }
 
 [dev-dependencies]
 dynamo-backend-common = { workspace = true, features = ["testing"] }
+# Only this crate may dev-depend on the mocker, never the reverse: crate staging cannot publish a mutual dev-dependency.
+dynamo-sglang-mocker = { path = "../../mocker/servers/sglang" }
