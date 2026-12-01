@@ -422,6 +422,7 @@ areas:
   - deploy/operator/internal/controller/lpx/
   - deploy/operator/internal/dynamo/lpx/
   - lib/sidecar/lpx/
+  - lib/backends/lpx/
 - label: gms
   github_team: '@ai-dynamo/dynamo-gms-codeowners'
   path_globs:
@@ -1255,6 +1256,10 @@ shared:
 - glob: lib/backends/trtllm/
   owners:
   - backend-trtllm
+  - sidecar
+- glob: lib/backends/lpx/
+  owners:
+  - lpx
   - sidecar
 - glob: tests/serve/test_sidecar.py
   owners:

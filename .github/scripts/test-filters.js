@@ -242,6 +242,11 @@ const testCases = [
     desc: 'the TensorRT-LLM engine crate serves only its sidecar'
   },
   {
+    file: 'lib/backends/lpx/src/engine.rs',
+    expect: { sidecar: true, rust: true, core: false, frontend: false, vllm: false, sglang: false, trtllm: false },
+    desc: 'the LPX engine crate serves only its sidecar and avoids backend E2E'
+  },
+  {
     file: 'lib/sidecar/sglang/src/lib.rs',
     expect: { sidecar: true, rust: true, core: false, frontend: false, vllm: false, sglang: false, trtllm: false },
     desc: 'sglang sidecar source avoids backend E2E'

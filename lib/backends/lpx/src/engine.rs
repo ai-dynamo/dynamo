@@ -4,25 +4,21 @@
 //! Dynamo backend for the LPX engines' OpenEngine (`openengine.v1`) gRPC
 //! servers.
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use dynamo_backend_common::{
     AsyncEngineContext, DynamoError, EngineConfig, GenerateContext, LLMEngine, LLMEngineOutput,
-    LLMEngineOutputExt, MetricsBindings, MetricsCtx, PreprocessedRequest, RuntimeConfig,
-    WorkerConfig, usage,
+    LLMEngineOutputExt, MetricsBindings, MetricsCtx, PreprocessedRequest, WorkerConfig, usage,
 };
-use dynamo_sidecar_common::{
-    EngineBootstrapResult, GrpcEndpoint, GrpcTransportConfig, SidecarStartupError, startup_deadline,
-};
+use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, startup_deadline};
 use futures::stream::BoxStream;
 use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::args::Args;
 use crate::client::{self, OpenEngineClient, engine_shutdown, invalid_argument};
 use crate::convert::{
     DispatchFailure, ResponseState, build_generate_request, build_handoff_cleanup_request,
@@ -32,16 +28,6 @@ use crate::load;
 use crate::model::{DiscoveredEngine, engine_label, expected_role, role_name};
 
 const ALREADY_STARTED: &str = "the LPX sidecar has already started";
-
-/// What the sidecar executable runs, chosen from its arguments.
-pub enum Launch<S> {
-    /// Serve the engine with the runtime settings and engine bootstrap that
-    /// [`crate::serve`] takes.
-    Serve(S),
-    /// Stand by as this rank of a multi-Pod engine, through
-    /// [`crate::run_standby`]; only rank 0 serves.
-    Standby(NonZeroU32),
-}
 
 type OutputStream = BoxStream<'static, Result<LLMEngineOutput, DynamoError>>;
 
@@ -54,7 +40,68 @@ fn single(item: Result<LLMEngineOutput, DynamoError>) -> OutputStream {
     Box::pin(futures::stream::once(async move { item }))
 }
 
-pub struct LpxSidecarEngine {
+/// What [`LpxEngine::connect`] needs beyond what the engine reports about itself.
+#[derive(Clone, Debug)]
+pub struct LpxEngineOptions {
+    /// The engine's OpenEngine gRPC server.
+    pub endpoint: GrpcEndpoint,
+    pub transport: GrpcTransportConfig,
+    /// Hugging Face model ID or local path used for tokenization and the chat
+    /// template. The engine's own model paths are inside its container, so the
+    /// caller cannot use them. [`LpxEngine::connect`] registers it as the
+    /// worker's `model_name`.
+    pub model_path: String,
+    /// The model name the engine must serve. The worker registers the name the
+    /// engine reports, and [`LpxEngine::connect`] fails when it differs from
+    /// this one.
+    pub served_model_name: Option<String>,
+    /// The caller's worker settings. `disaggregation_mode` must be aggregated
+    /// or decode, and the engine must report the matching role.
+    /// [`LpxEngine::connect`] replaces `model_name` with `model_path`, clears
+    /// `served_model_name` (the engine's is registered), replaces a decode
+    /// worker's `component` with the decode role's, and sets the KV-routing,
+    /// indexer and metrics-label settings from what the engine reports. A
+    /// parser the caller set is kept; one left unset is the engine's.
+    /// `route_to_encoder` and `structural_tag` are not supported.
+    pub worker: WorkerConfig,
+}
+
+impl LpxEngineOptions {
+    /// Options for the engine at `endpoint`, tokenizing with `model_path`, with
+    /// default transport and worker settings.
+    pub fn new(endpoint: GrpcEndpoint, model_path: impl Into<String>) -> Self {
+        Self {
+            endpoint,
+            transport: GrpcTransportConfig::default(),
+            model_path: model_path.into(),
+            served_model_name: None,
+            worker: WorkerConfig::default(),
+        }
+    }
+
+    /// Rejects what this engine cannot serve before contacting it. The engine
+    /// is not known yet; its role is checked once it answers.
+    pub fn validate(&self) -> Result<(), DynamoError> {
+        if self.model_path.trim().is_empty() {
+            return Err(invalid_argument("model-path must not be empty"));
+        }
+        let worker = &self.worker;
+        expected_role(worker.disaggregation_mode)?;
+        if worker.route_to_encoder {
+            return Err(invalid_argument(
+                "route-to-encoder is not supported by the LPX sidecar",
+            ));
+        }
+        if worker.structural_tag.is_some() {
+            return Err(invalid_argument(
+                "--dyn-structural-tag is not supported by the LPX sidecar",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub struct LpxEngine {
     endpoint: GrpcEndpoint,
     transport: GrpcTransportConfig,
     discovered: DiscoveredEngine,
@@ -71,7 +118,7 @@ pub struct LpxSidecarEngine {
     load_poll: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
-impl LpxSidecarEngine {
+impl LpxEngine {
     pub(crate) fn new(
         endpoint: GrpcEndpoint,
         transport: GrpcTransportConfig,
@@ -92,7 +139,7 @@ impl LpxSidecarEngine {
 
     /// Resolves, with the error the sidecar exits with, once the engine's
     /// load has stayed unavailable for [`load::STALENESS_LIMIT`].
-    pub(crate) async fn load_lost(&self) -> DynamoError {
+    pub async fn load_lost(&self) -> DynamoError {
         self.load_lost.cancelled().await;
         engine_shutdown(format!(
             "Routing load remained unavailable for {} seconds; withdrawing worker",
@@ -100,61 +147,12 @@ impl LpxSidecarEngine {
         ))
     }
 
-    /// Parses the process arguments. A nonzero `--node-rank` selects standby;
-    /// only rank 0 serves the engine. On rank 0, engine discovery runs once
-    /// the shared sidecar runner has started its probes and connected the
-    /// runtime.
-    pub fn from_cli() -> Result<
-        Launch<(
-            RuntimeConfig,
-            impl std::future::Future<Output = EngineBootstrapResult<Self>> + Send,
-        )>,
-        DynamoError,
-    > {
-        Self::launch(<Args as clap::Parser>::parse())
-    }
-
-    fn launch(
-        args: Args,
-    ) -> Result<
-        Launch<(
-            RuntimeConfig,
-            impl std::future::Future<Output = EngineBootstrapResult<Self>> + Send,
-        )>,
-        DynamoError,
-    > {
-        // Decided before any other argument is checked, so a standby never
-        // depends on the serving configuration.
-        if let Some(rank) = NonZeroU32::new(args.node_rank) {
-            return Ok(Launch::Standby(rank));
-        }
-        validate_args(&args)?;
-        Ok(Launch::Serve((
-            args.sidecar.common.runtime.clone(),
-            discover(args),
-        )))
-    }
-
-    /// Parses `argv` as the executable does, but only serves: a nonzero
-    /// `--node-rank`, which the executable runs as a standby, is refused.
-    /// Discovery runs when the returned future is polled; [`crate::serve`]
-    /// runs it as the executable does.
-    pub fn try_from_args_async(
-        argv: Vec<String>,
-    ) -> Result<
-        (
-            RuntimeConfig,
-            impl std::future::Future<Output = EngineBootstrapResult<Self>> + Send,
-        ),
-        SidecarStartupError,
-    > {
-        match Self::launch(<Args as clap::Parser>::try_parse_from(argv)?)? {
-            Launch::Serve(serve) => Ok(serve),
-            Launch::Standby(rank) => Err(invalid_argument(format!(
-                "node-rank {rank} stands by, which only the dynamo-lpx-sidecar executable supports"
-            ))
-            .into()),
-        }
+    /// Waits for the engine to be ready, identifies it, and builds the
+    /// engine and the worker configuration that serves it. Waits up to
+    /// `transport.startup_deadline`.
+    pub async fn connect(options: LpxEngineOptions) -> Result<(Self, WorkerConfig), DynamoError> {
+        options.validate()?;
+        discover(options).await
     }
 
     fn connected(&self) -> Result<&Arc<OpenEngineClient>, DynamoError> {
@@ -164,37 +162,16 @@ impl LpxSidecarEngine {
     }
 }
 
-/// Rejects what this sidecar cannot serve before any runtime starts. The
-/// engine is not known yet; its role is checked once it answers.
-fn validate_args(args: &Args) -> Result<(), DynamoError> {
-    if args.model_path.trim().is_empty() {
-        return Err(invalid_argument("model-path must not be empty"));
-    }
-    let common = &args.sidecar.common;
-    expected_role(common.disaggregation_mode)?;
-    if common.route_to_encoder {
-        return Err(invalid_argument(
-            "route-to-encoder is not supported by the LPX sidecar",
-        ));
-    }
-    if common.structural_tag(false).is_some() {
-        return Err(invalid_argument(
-            "--dyn-structural-tag is not supported by the LPX sidecar",
-        ));
-    }
-    Ok(())
-}
-
 /// Waits for the engine to be ready, identifies it, checks any
 /// `--served-model-name` against the name it reports, asks for its load, and
 /// builds the registration.
 ///
 /// It holds one probe connection through the wait and drops it here; `start`
 /// opens the configured pool, named after the identified engine.
-async fn discover(args: Args) -> Result<(LpxSidecarEngine, WorkerConfig), DynamoError> {
-    let endpoint = args.sidecar.grpc_endpoint.clone();
-    let transport = args.sidecar.grpc.config();
-    let mode = args.sidecar.common.disaggregation_mode;
+async fn discover(options: LpxEngineOptions) -> Result<(LpxEngine, WorkerConfig), DynamoError> {
+    let endpoint = options.endpoint.clone();
+    let transport = options.transport;
+    let mode = options.worker.disaggregation_mode;
     // One budget for connecting and for waiting until the engine is ready.
     let deadline = startup_deadline(transport.startup_deadline)?;
     tracing::info!(%endpoint, startup_deadline = ?transport.startup_deadline,
@@ -215,7 +192,7 @@ async fn discover(args: Args) -> Result<(LpxSidecarEngine, WorkerConfig), Dynamo
         .await?;
     let server_info = probe.server_info(deadline).await?;
     let discovered = DiscoveredEngine::check(server_info, model_info, mode)?;
-    discovered.check_served_name(args.served_model_name.as_deref())?;
+    discovered.check_served_name(options.served_model_name.as_deref())?;
     let load = probe
         .load(deadline.min(Instant::now() + load::GET_LOAD_TIMEOUT))
         .await?;
@@ -223,13 +200,13 @@ async fn discover(args: Args) -> Result<(LpxSidecarEngine, WorkerConfig), Dynamo
 
     let discovered = discovered.with_load(load)?;
     let engine_config = discovered.engine_config();
-    let worker_config = discovered.worker_config(args);
-    let engine = LpxSidecarEngine::new(endpoint, transport, discovered, engine_config);
+    let worker_config = discovered.worker_config(options);
+    let engine = LpxEngine::new(endpoint, transport, discovered, engine_config);
     Ok((engine, worker_config))
 }
 
 #[async_trait]
-impl LLMEngine for LpxSidecarEngine {
+impl LLMEngine for LpxEngine {
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
         if self.client.initialized() {
             return Err(engine_shutdown(ALREADY_STARTED));

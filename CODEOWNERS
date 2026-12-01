@@ -369,6 +369,7 @@
 
 # === lpx  (@ai-dynamo/dynamo-lpx-codeowners) ===
 /lib/sidecar/lpx/                                                                                       @ai-dynamo/dynamo-lpx-codeowners
+/lib/backends/lpx/                                                                                      @ai-dynamo/dynamo-lpx-codeowners
 
 # === gms  (@ai-dynamo/dynamo-gms-codeowners) ===
 /lib/gpu_memory_service/                                                                                @ai-dynamo/dynamo-gms-codeowners
@@ -583,6 +584,7 @@ requirements.txt                                                                
 /tests/deploy/                                                                                          @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-operator-codeowners
 /deploy/**/*lpx*                                                                                        @ai-dynamo/dynamo-operator-codeowners
 /lib/sidecar/lpx/                                                                                       @ai-dynamo/dynamo-lpx-codeowners @ai-dynamo/dynamo-sidecar-codeowners
+/lib/backends/lpx/                                                                                      @ai-dynamo/dynamo-lpx-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /lib/sidecar/vllm/                                                                                      @ai-dynamo/dynamo-backend-vllm-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /benchmarks/router/                                                                                     @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-router-codeowners
 /lib/backends/vllm/                                                                                     @ai-dynamo/dynamo-backend-vllm-codeowners @ai-dynamo/dynamo-sidecar-codeowners

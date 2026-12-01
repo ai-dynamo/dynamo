@@ -3124,14 +3124,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "dynamo-lpx-sidecar"
+name = "dynamo-lpx"
 version = "1.8.0"
 dependencies = [
- "anyhow",
  "async-stream",
  "async-trait",
- "axum 0.8.4",
- "clap",
  "dynamo-backend-common",
  "dynamo-runtime",
  "dynamo-sidecar-common",
@@ -3139,13 +3136,30 @@ dependencies = [
  "futures",
  "prost-types 0.13.5",
  "serde_json",
- "tempfile",
  "tokio",
  "tokio-stream",
  "tokio-util",
  "tonic 0.13.1",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "dynamo-lpx-sidecar"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "axum 0.8.4",
+ "clap",
+ "dynamo-backend-common",
+ "dynamo-lpx",
+ "dynamo-runtime",
+ "dynamo-sidecar-common",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -3661,6 +3675,7 @@ dependencies = [
  "dynamo-kv-hashing",
  "dynamo-kv-indexer",
  "dynamo-llm",
+ "dynamo-lpx",
  "dynamo-lpx-sidecar",
  "dynamo-mocker",
  "dynamo-runtime",

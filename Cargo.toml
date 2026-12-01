@@ -39,6 +39,7 @@ members = [
     "lib/backends/sglang",
     "lib/backends/vllm",
     "lib/backends/trtllm",
+    "lib/backends/lpx",
     "examples/router/custom-policy-example/soft-pin-repin",
     "examples/router/custom-policy-example/simple-filter-score-pick",
     "examples/router/custom-policy-example/catalog",
@@ -91,6 +92,7 @@ dynamo-lora = { path = "lib/lora", version = "1.8.0" }
 dynamo-sglang = { path = "lib/backends/sglang", version = "1.8.0" }
 dynamo-vllm = { path = "lib/backends/vllm", version = "1.8.0" }
 dynamo-trtllm = { path = "lib/backends/trtllm", version = "1.8.0" }
+dynamo-lpx = { path = "lib/backends/lpx", version = "1.8.0" }
 dynamo-rl = { path = "lib/rl", version = "1.8.0" }
 dynamo-tokenizers = { version = "=4.3.1" }
 dynamo-renderer = { version = "=10.4.3" }

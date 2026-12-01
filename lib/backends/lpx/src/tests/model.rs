@@ -3,10 +3,7 @@
 
 //! Identifying the server and mapping it onto Dynamo's registration.
 
-use clap::Parser;
-
 use super::*;
-use crate::args::Args;
 use crate::pb;
 
 /// Applies `mutate` to a healthy server in `mode` and expects a rejection
@@ -30,8 +27,11 @@ fn assert_rejected(
     }
 }
 
-fn parse(extra: &[&str]) -> Args {
-    Args::try_parse_from(argv("127.0.0.1:50051", extra)).expect("arguments parse")
+/// Options for an engine at a fixed endpoint, with `worker` applied.
+fn with_worker(worker: impl FnOnce(&mut WorkerConfig)) -> LpxEngineOptions {
+    let mut options = options("127.0.0.1:50051");
+    worker(&mut options.worker);
+    options
 }
 
 /// Any engine name is served as reported, trimmed, and names the engine in the
@@ -90,7 +90,9 @@ fn a_served_model_name_must_be_the_one_the_engine_reports() {
         .check_served_name(Some(" llama32-1b "))
         .expect("surrounding spaces");
     // The worker registers the engine's name, not the flag's spaced one.
-    let config = identified.worker_config(parse(&["--served-model-name", " llama32-1b "]));
+    let mut options = options("127.0.0.1:50051");
+    options.served_model_name = Some(" llama32-1b ".to_string());
+    let config = identified.worker_config(options);
     assert_eq!(config.served_model_name, None);
 
     // An alias is served too, but it is not the name the worker registers.
@@ -160,19 +162,17 @@ fn an_explicit_dynamo_parser_wins_over_an_advertised_one() {
     model.reasoning_parser = " ".to_string();
     let discovered = DiscoveredEngine::check(fake::server_info(AGG), model, AGG).expect("accepted");
 
-    let config = discovered.worker_config(parse(&[]));
+    let config = discovered.worker_config(with_worker(|_| {}));
     assert_eq!(config.tool_call_parser.as_deref(), Some("llama3_json"));
     assert_eq!(
         config.reasoning_parser, None,
         "an empty parser is no parser"
     );
 
-    let config = discovered.worker_config(parse(&[
-        "--dyn-tool-call-parser",
-        "hermes",
-        "--dyn-reasoning-parser",
-        "deepseek_r1",
-    ]));
+    let config = discovered.worker_config(with_worker(|worker| {
+        worker.tool_call_parser = Some("hermes".to_string());
+        worker.reasoning_parser = Some("deepseek_r1".to_string());
+    }));
     assert_eq!(config.tool_call_parser.as_deref(), Some("hermes"));
     assert_eq!(config.reasoning_parser.as_deref(), Some("deepseek_r1"));
 }
@@ -181,7 +181,9 @@ fn an_explicit_dynamo_parser_wins_over_an_advertised_one() {
 /// the decode role's is invisible to the frontend's prefill router.
 #[test]
 fn the_role_decides_where_the_worker_registers() {
-    let config = discovered(AGG).worker_config(parse(&["--component", "operator-chosen"]));
+    let config = discovered(AGG).worker_config(with_worker(|worker| {
+        worker.component = "operator-chosen".to_string();
+    }));
     assert_eq!(config.component, "operator-chosen");
     assert_eq!(config.disaggregation_mode, AGG);
     assert_eq!(config.model_name, MODEL_PATH);
@@ -194,12 +196,10 @@ fn the_role_decides_where_the_worker_registers() {
     // The router would otherwise expect this worker to answer KV recovery.
     assert!(!config.enable_local_indexer, "LPX hosts no KV indexer");
 
-    let config = discovered(DECODE).worker_config(parse(&[
-        "--component",
-        "operator-chosen",
-        "--disaggregation-mode",
-        "decode",
-    ]));
+    let config = discovered(DECODE).worker_config(with_worker(|worker| {
+        worker.component = "operator-chosen".to_string();
+        worker.disaggregation_mode = DECODE;
+    }));
     assert_eq!(config.component, "backend");
     assert_eq!(config.disaggregation_mode, DECODE);
 }

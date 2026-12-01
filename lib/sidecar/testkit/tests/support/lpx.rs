@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
 use dynamo_llm::model_card::ModelDeploymentCard;
-use dynamo_lpx_sidecar::LpxSidecarEngine;
+use dynamo_lpx::LpxEngine;
 use dynamo_mocker::common::protocols::EngineType;
 use dynamo_sidecar_common::{DEFAULT_MAX_GRPC_MESSAGE_SIZE, struct_to_json, struct_to_json_v14};
 use dynamo_sidecar_testkit::control::{Controller, RequestHandle};
@@ -64,7 +64,7 @@ impl Fixture {
 }
 
 impl SidecarFixture for Fixture {
-    type Engine = LpxSidecarEngine;
+    type Engine = LpxEngine;
     type Protocol = Adapter;
     const GENERATE_OPENING: GenerateOpening = GenerateOpening::WaitsForHeaders;
     // A refusal is deterministic, so the sidecar delivers it as the stream's
@@ -142,8 +142,11 @@ impl SidecarFixture for Fixture {
             "--grpc-startup-deadline-secs".into(),
             "5".into(),
         ];
-        let (_, bootstrap) = LpxSidecarEngine::try_from_args_async(argv).unwrap();
-        bootstrap.await.unwrap().0
+        let args = <dynamo_lpx_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
+        LpxEngine::connect(args.unwrap().engine_options())
+            .await
+            .unwrap()
+            .0
     }
 
     fn eof_error() -> BackendError {

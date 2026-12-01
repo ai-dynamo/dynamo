@@ -17,7 +17,7 @@ async fn sidecar(
     load: Load,
 ) -> (
     FakeServer,
-    LpxSidecarEngine,
+    LpxEngine,
     WorkerConfig,
     EngineMetrics,
     MetricsBindings,
@@ -25,7 +25,7 @@ async fn sidecar(
     let fake = FakeEngine::new(AGG);
     fake.set_load(load);
     let server = FakeServer::start(fake).await;
-    let (engine, config) = discover(argv(&server.endpoint, &[]))
+    let (engine, config) = discover(options(&server.endpoint))
         .await
         .expect("bootstrap");
     engine.start(0).await.expect("start");

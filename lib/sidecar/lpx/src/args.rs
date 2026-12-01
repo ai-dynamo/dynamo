@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+//! Command-line arguments for the LPX sidecar.
+
+use dynamo_backend_common::WorkerConfig;
+use dynamo_lpx::LpxEngineOptions;
 use dynamo_sidecar_common::SidecarArgs;
 
 #[derive(clap::Parser, Clone, Debug)]
@@ -8,7 +12,7 @@ use dynamo_sidecar_common::SidecarArgs;
     name = "dynamo-lpx-sidecar",
     about = "Run a Dynamo worker against an LPX engine's OpenEngine gRPC server"
 )]
-pub(crate) struct Args {
+pub struct Args {
     #[command(flatten)]
     pub sidecar: SidecarArgs,
 
@@ -33,4 +37,25 @@ pub(crate) struct Args {
     // which would give the engine a second serving rank 0.
     #[arg(long = "node-rank", env = "DYNAMO_RANK", default_value_t = 0)]
     pub node_rank: u32,
+}
+
+impl Args {
+    /// The engine options these arguments describe. `--node-rank` is the
+    /// sidecar's, not the engine's.
+    pub fn engine_options(self) -> LpxEngineOptions {
+        let common = self.sidecar.common;
+        // Structural tags are off unless the flag turns them on, which the
+        // engine then rejects.
+        let structural_tag = common.structural_tag(false);
+        LpxEngineOptions {
+            endpoint: self.sidecar.grpc_endpoint,
+            transport: self.sidecar.grpc.config(),
+            model_path: self.model_path,
+            served_model_name: self.served_model_name,
+            worker: WorkerConfig {
+                structural_tag,
+                ..common.worker_config()
+            },
+        }
+    }
 }
