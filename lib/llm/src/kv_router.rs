@@ -14,7 +14,7 @@ use dynamo_kv_hashing::routing::{BlockHashOptions, TokensWithHashes, compute_blo
 use dynamo_kv_hints::KvHint;
 use dynamo_kv_indexer::host::{
     ApproximateLruIncarnation, ApproximateLruStats, KvRouterError, RoutingDecisionHashes,
-    SessionPrefixIndexer,
+    SessionPrefixIndexer, TieredMatchDetails,
 };
 use dynamo_kv_router::config::{KvRouterConfig, min_initial_workers_from_env};
 use dynamo_kv_router::plugins::experimental::resident_blocks::RESIDENT_BLOCKS;
@@ -1152,7 +1152,7 @@ impl KvRouter {
 
     fn cache_hit_estimates_from_tiered_matches(
         &self,
-        tiered_matches: &indexer::TieredMatchDetails,
+        tiered_matches: &TieredMatchDetails,
     ) -> CacheHitEstimates {
         cache_hit_estimates_from_tiered_matches(
             &CacheHitWeights::from(&self.kv_router_config),

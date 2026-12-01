@@ -16,11 +16,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
 
-// Re-export tiered-match types so internal callers (`indexer::TieredMatchDetails`)
-// keep working after these types moved to `dynamo-kv-router`.
-#[allow(unused_imports)]
-pub(crate) use dynamo_kv_indexer::host::WireTieredMatchDetails;
-pub use dynamo_kv_indexer::host::{ApproximateRequestLease, TieredMatchDetails};
+pub(crate) use dynamo_kv_indexer::host::TieredMatchDetails;
 pub use dynamo_kv_indexer::host::{Indexer, RemotePrimary, SideIndexer};
 use dynamo_runtime::component::Component;
 use dynamo_runtime::pipeline::ModeSelectors;

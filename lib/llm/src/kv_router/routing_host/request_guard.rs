@@ -27,7 +27,9 @@ use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_kv_hashing::routing::{
     BlockHashOptions, compute_block_hash_for_seq, compute_next_seq_hash,
 };
-use dynamo_kv_indexer::host::{ApproximateAcquireMode, ApproximateLruBlock, RoutingDecisionHashes};
+use dynamo_kv_indexer::host::{
+    ApproximateAcquireMode, ApproximateLruBlock, ApproximateRequestLease, RoutingDecisionHashes,
+};
 use dynamo_kv_router::plugins::experimental::decode_progress::DECODE_PROGRESS;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_runtime::{
@@ -39,7 +41,6 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::{BookingHandle, RequestLifecycle};
 use dynamo_session_affinity::host::AffinityLease;
 use dynamo_slot_tracker::host::DecodeProgressUpdate;
-use dynamo_state_sync::indexer::ApproximateRequestLease;
 
 fn decode_progress_output_limit(request: &PreprocessedRequest, phase: RequestPhase) -> Option<u32> {
     let limit = request
