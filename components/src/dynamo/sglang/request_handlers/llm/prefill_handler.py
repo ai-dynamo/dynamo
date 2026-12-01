@@ -114,13 +114,6 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         """
         validate_disagg_parallel_sampling(request)
         logging.debug(f"New Request ID: {context.id()}")
-        sglang_request_id = new_sglang_request_id()
-        logging.debug(
-            "Submitted SGLang Request ID: %s, Context: %s",
-            sglang_request_id,
-            context.id(),
-        )
-
         if "request" in request:
             # DisaggPreprocessedRequest format
             inner_request = request["request"]
@@ -146,9 +139,18 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                 self._default_sampling_params,
                 self.config.dynamo_args.enable_rl,
             )
-        # Both PD producers publish to the shared scorer under their bootstrap room.
-        # Decode returns its own request ID, which the scorer registers as an alias.
-        _score_handle_for_request(self, inner_request, sglang_request_id)
+        sglang_request_id = new_sglang_request_id()
+        score_handle = _score_handle_for_request(
+            self, inner_request, sglang_request_id, disaggregated=True
+        )
+        if score_handle:
+            sglang_request_id = score_handle["rid"]
+        logging.debug(
+            "Submitted SGLang Request ID: %s, Context: %s",
+            sglang_request_id,
+            context.id(),
+        )
+
         native_payload = native_generate_payload(inner_request)
         has_thinking_budget = False
         if native_payload is None:
@@ -194,6 +196,9 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             "bootstrap_port": bootstrap_port,
             "bootstrap_room": bootstrap_room,
         }
+
+        if score_handle:
+            bootstrap_info["handoff_id"] = sglang_request_id
 
         input_param = self._get_input_param(inner_request)
         # Native requests forward client stop IDs to the prefill engine; rejecting here
