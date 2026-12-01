@@ -476,7 +476,6 @@ impl MatchObserver for ForwardDeviceEvaluator<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hybrid_prefix::HybridPrefixEvaluator;
     use crate::prelude::{ResidencyOwner, StorageTier};
 
     #[test]
@@ -500,7 +499,7 @@ mod tests {
         assert!(!cleared.overlap_scores.scores.contains_key(&worker));
 
         store_device_checkpoint(&table, worker, 1);
-        let (restored, _) = forward_and_legacy(&table, &raw, None, 1);
+        let restored = forward_details(&table, &raw, None, 1);
         assert_eq!(restored.hybrid_resume_caps.get(&worker), Some(&1));
     }
 
@@ -537,8 +536,7 @@ mod tests {
         store_device_checkpoint(&table, second, 4);
         store_device_checkpoint(&table, second, 5);
         let raw = raw_device([(first, 6), (second, 6)].into_iter());
-        let (actual, expected) = forward_and_legacy(&table, &raw, None, 6);
-        assert_forward_parity(&actual, &expected);
+        let actual = forward_details(&table, &raw, None, 6);
         for (worker, position) in [(first, 2), (second, 5)] {
             assert_eq!(actual.overlap_scores.scores.get(&worker), Some(&position));
             assert_eq!(actual.hybrid_resume_caps.get(&worker), Some(&position));
@@ -549,63 +547,120 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sparse_forward_results_match_independent_checkpoint_oracle() {
-        for seed in 0u64..12 {
-            let table = KvCacheGroupResidency::new();
-            let mut checkpoints = FxHashMap::default();
-            let mut raw = MatchDetails::default();
-            for id in 1u64..=24 {
+    /// The forward evaluator through the tree, against an oracle that knows
+    /// nothing of it. Every worker stored a prefix of one query, some with a
+    /// branch off it, and a hybrid worker holds checkpoints at random
+    /// positions of the query and one off it. A hybrid worker is credited up
+    /// to its deepest checkpoint within what it holds of the query and the
+    /// limit; a dense worker keeps its attention match. With 640 workers, half
+    /// of them holding the whole query, the walk shares filter bits between
+    /// workers, carries more than 256 survivors to the end and reads the
+    /// bound they share.
+    #[tokio::test]
+    async fn forward_device_through_the_tree_matches_an_independent_oracle() {
+        use crate::prelude::{LocalBlockHash, compute_seq_hash_for_block};
+        use crate::{ConcurrentRadixTreeCompressed, ThreadPoolIndexer};
+
+        const WORKERS: u64 = 640;
+        const DEPTH: usize = 24;
+        for seed in 0u64..3 {
+            let mut state = 0x9e37_79b9_7f4a_7c15 ^ (seed + 1);
+            let mut next = |bound: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % bound
+            };
+            let query: Vec<u64> = (1..=DEPTH as u64)
+                .map(|block| seed * 1000 + block)
+                .collect();
+            let query_hashes: Vec<LocalBlockHash> =
+                query.iter().copied().map(LocalBlockHash).collect();
+            let chain = compute_seq_hash_for_block(&query_hashes);
+            let residency = KvCacheGroupResidency::new();
+            let primary = ThreadPoolIndexer::new(ConcurrentRadixTreeCompressed::new(), 2, 4);
+            // Per worker: the blocks of the query it holds, whether it is
+            // hybrid, and its checkpoint positions on the query.
+            let mut workers = Vec::new();
+            for id in 1..=WORKERS {
                 let worker = WorkerWithDpRank::new(id, (id % 3) as u32);
-                table.declare_layout(ResidencyOwner::worker(worker), true, 1);
-                let bound = 1 + ((id * 7 + seed * 3) % 32) as u32;
-                raw.overlap_scores.scores.insert(worker, bound);
-                raw.last_matched_hashes
-                    .insert(worker, ExternalSequenceBlockHash(bound as u64));
-                let points: Vec<_> = (1u64..=32)
-                    .filter(|&p| (p * 13 + id * 11 + seed * 5).is_multiple_of(7))
-                    .collect();
-                for &point in &points {
-                    store_device_checkpoint(&table, worker, point);
+                let held = if next(2) == 0 {
+                    DEPTH
+                } else {
+                    1 + next(DEPTH as u64) as usize
+                };
+                let mut stored = query[..held].to_vec();
+                if held < DEPTH && next(2) == 0 {
+                    stored.push(900_000 + id);
                 }
-                checkpoints.insert(worker, points);
+                primary
+                    .apply_event_and_wait(crate::testing::make_store_event_with_dp_rank(
+                        id,
+                        &stored,
+                        worker.dp_rank,
+                    ))
+                    .await
+                    .unwrap();
+                let hybrid = next(8) != 0;
+                let mut points = Vec::new();
+                if hybrid {
+                    residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
+                    for position in 1..=DEPTH {
+                        if next(5) == 0 {
+                            store_device_checkpoint(&residency, worker, chain[position - 1]);
+                            points.push(position);
+                        }
+                    }
+                    store_device_checkpoint(&residency, worker, 7_000_000 + id);
+                }
+                workers.push((worker, held, hybrid, points));
             }
-            let unknown = WorkerWithDpRank::new(99, 0);
-            raw.overlap_scores.scores.insert(unknown, 32);
-            for limit in [0, 3, 17, 32] {
-                let (actual, _) = forward_and_legacy(&table, &raw, Some(limit), 32);
-                for (&worker, points) in &checkpoints {
-                    let bound = (raw.overlap_scores.scores[&worker] as usize).min(limit);
-                    let expected = points
-                        .iter()
-                        .copied()
-                        .filter(|&p| p as usize <= bound)
-                        .max()
-                        .unwrap_or(0) as u32;
-                    assert_eq!(
-                        actual.hybrid_resume_caps.get(&worker),
-                        Some(&expected),
-                        "seed={seed} limit={limit} worker={worker:?}"
+
+            for limit in [None, Some(0), Some(7), Some(DEPTH)] {
+                let mut forward = ForwardDeviceEvaluator::new(&residency, limit);
+                let mut actual = primary.backend().find_match_details_impl_with_observer(
+                    &query_hashes,
+                    false,
+                    false,
+                    &mut forward,
+                );
+                forward.finish(&mut actual);
+                for (worker, held, hybrid, points) in &workers {
+                    let credit = if *hybrid {
+                        let bound = limit.map_or(*held, |limit| limit.min(*held));
+                        points
+                            .iter()
+                            .copied()
+                            .filter(|&position| position <= bound)
+                            .max()
+                            .unwrap_or(0)
+                    } else {
+                        *held
+                    };
+                    let context = format!(
+                        "seed={seed} limit={limit:?} worker={worker:?} held={held} \
+                         hybrid={hybrid} points={points:?}"
                     );
                     assert_eq!(
                         actual
                             .overlap_scores
                             .scores
-                            .get(&worker)
+                            .get(worker)
                             .copied()
-                            .unwrap_or(0),
-                        expected
+                            .unwrap_or(0) as usize,
+                        credit,
+                        "{context}"
                     );
                     assert_eq!(
-                        actual.last_matched_hashes.get(&worker).copied(),
-                        (expected > 0).then_some(ExternalSequenceBlockHash(expected as u64))
+                        actual.last_matched_hashes.get(worker).copied(),
+                        (credit > 0).then(|| ExternalSequenceBlockHash(chain[credit - 1])),
+                        "{context}"
                     );
                 }
-                assert_eq!(actual.hybrid_resume_caps.get(&unknown), None);
-                assert_eq!(actual.overlap_scores.scores.get(&unknown), Some(&32));
             }
         }
     }
+
     fn store_device_checkpoint(
         residency: &KvCacheGroupResidency,
         worker: WorkerWithDpRank,
@@ -618,31 +673,25 @@ mod tests {
         ));
     }
 
-    fn forward_and_legacy(
+    /// What the forward evaluator makes of a hand-built raw match whose
+    /// block at position `p` has hash `p`.
+    fn forward_details(
         residency: &KvCacheGroupResidency,
         raw: &MatchDetails,
         max_blocks: Option<usize>,
         visited: usize,
-    ) -> (MatchDetails, MatchDetails) {
+    ) -> MatchDetails {
         let mut forward = ForwardDeviceEvaluator::new(residency, max_blocks);
-        let mut legacy = HybridPrefixEvaluator::new(residency, max_blocks);
         begin_forward(&mut forward, raw, visited);
-        legacy.reserve_workers(raw.overlap_scores.scores.len());
         for &worker in raw.overlap_scores.scores.keys() {
             forward.observe_worker(worker);
-            legacy.observe_worker(worker);
         }
         for position in 1..=visited {
-            let hash = ExternalSequenceBlockHash(position as u64);
-            forward.observe_block(position, hash);
-            legacy.observe_block(position, hash);
+            forward.observe_block(position, ExternalSequenceBlockHash(position as u64));
         }
         let mut actual = raw.clone();
-        let mut expected = raw.clone();
         forward.finish(&mut actual);
-        legacy.prepare_device(&expected);
-        legacy.finish(&mut expected, &mut Default::default(), &Default::default());
-        (actual, expected)
+        actual
     }
 
     fn begin_forward(
@@ -676,103 +725,6 @@ mod tests {
             }
         }
         raw
-    }
-
-    fn assert_forward_parity(actual: &MatchDetails, expected: &MatchDetails) {
-        assert_eq!(actual.overlap_scores.scores, expected.overlap_scores.scores);
-        assert_eq!(actual.last_matched_hashes, expected.last_matched_hashes);
-        assert_eq!(actual.hybrid_resume_caps, expected.hybrid_resume_caps);
-    }
-
-    #[test]
-    fn forward_device_dense_worker_set_matches_legacy_with_off_chain_missing_workers_and_limits() {
-        let workers: Vec<_> = (1..=64).map(|id| WorkerWithDpRank::new(id, 0)).collect();
-        let unknown = WorkerWithDpRank::new(65, 0);
-        for missing in [1, 32, 63, 64] {
-            let residency = KvCacheGroupResidency::new();
-            for (index, &worker) in workers.iter().enumerate() {
-                residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
-                if index >= workers.len() - missing {
-                    store_device_checkpoint(&residency, worker, 999);
-                } else {
-                    for position in 1..=8 {
-                        store_device_checkpoint(&residency, worker, position);
-                    }
-                }
-            }
-            let raw = raw_device(
-                workers
-                    .iter()
-                    .copied()
-                    .map(|worker| (worker, 8))
-                    .chain([(unknown, 8)]),
-            );
-            for limit in [None, Some(0), Some(7), Some(8)] {
-                let (actual, expected) = forward_and_legacy(&residency, &raw, limit, 8);
-                assert_forward_parity(&actual, &expected);
-                assert_eq!(actual.hybrid_resume_caps.len(), 64);
-                assert_eq!(actual.hybrid_resume_caps.get(&unknown), None);
-                assert_eq!(actual.overlap_scores.scores.get(&unknown), Some(&8));
-            }
-        }
-    }
-
-    #[test]
-    fn forward_device_selects_earlier_checkpoint_inside_worker_raw_bounds() {
-        let residency = KvCacheGroupResidency::new();
-        let first = WorkerWithDpRank::new(1, 0);
-        let second = WorkerWithDpRank::new(1, 1);
-        for worker in [first, second] {
-            residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
-        }
-        for position in [2, 6] {
-            store_device_checkpoint(&residency, first, position);
-        }
-        for position in [4, 8] {
-            store_device_checkpoint(&residency, second, position);
-        }
-        for raw_first in [1, 3, 5, 8] {
-            let raw = raw_device([(first, raw_first), (second, 8)].into_iter());
-            for limit in [None, Some(4), Some(7)] {
-                let (actual, expected) = forward_and_legacy(&residency, &raw, limit, 8);
-                assert_forward_parity(&actual, &expected);
-            }
-        }
-
-        let worker_set = KvCacheGroupResidency::new();
-        for worker in [first, second] {
-            worker_set.declare_layout(ResidencyOwner::worker(worker), true, 1);
-            for position in [4, 8] {
-                store_device_checkpoint(&worker_set, worker, position);
-            }
-        }
-        let raw = raw_device([(first, 3), (second, 8)].into_iter());
-        let (actual, expected) = forward_and_legacy(&worker_set, &raw, None, 8);
-        assert_forward_parity(&actual, &expected);
-        assert_eq!(actual.hybrid_resume_caps.get(&first), Some(&0));
-        assert_eq!(actual.hybrid_resume_caps.get(&second), Some(&8));
-    }
-
-    #[test]
-    fn forward_device_freezes_a_shared_worker_set_at_each_attention_cutoff() {
-        let residency = KvCacheGroupResidency::new();
-        let short = WorkerWithDpRank::new(1, 0);
-        let long = WorkerWithDpRank::new(2, 0);
-        for worker in [short, long] {
-            residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
-            for position in [4, 8] {
-                store_device_checkpoint(&residency, worker, position);
-            }
-        }
-        let raw = raw_device([(short, 4), (long, 8)].into_iter());
-        let (actual, expected) = forward_and_legacy(&residency, &raw, None, 8);
-        assert_forward_parity(&actual, &expected);
-        assert_eq!(actual.hybrid_resume_caps.get(&short), Some(&4));
-        assert_eq!(actual.hybrid_resume_caps.get(&long), Some(&8));
-        assert_eq!(
-            actual.last_matched_hashes[&short],
-            ExternalSequenceBlockHash(4)
-        );
     }
 
     #[test]
@@ -811,32 +763,6 @@ mod tests {
         assert_eq!(raw.hybrid_resume_caps.get(&dropped), Some(&0));
         assert_eq!(raw.hybrid_resume_caps.get(&surviving), Some(&8));
         assert!(!raw.overlap_scores.scores.contains_key(&dropped));
-    }
-
-    #[test]
-    fn forward_device_shared_worker_set_preserves_many_distinct_worker_cutoffs() {
-        let residency = KvCacheGroupResidency::new();
-        let workers: Vec<_> = (1..=64).map(|id| WorkerWithDpRank::new(id, 0)).collect();
-        for &worker in &workers {
-            residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
-            for position in 1..=64 {
-                store_device_checkpoint(&residency, worker, position);
-            }
-        }
-        let raw = raw_device(
-            workers
-                .iter()
-                .enumerate()
-                .map(|(index, &worker)| (worker, index as u32 + 1)),
-        );
-        let (actual, expected) = forward_and_legacy(&residency, &raw, None, 64);
-        assert_forward_parity(&actual, &expected);
-        for (index, worker) in workers.iter().enumerate() {
-            assert_eq!(
-                actual.hybrid_resume_caps.get(worker),
-                Some(&(index as u32 + 1))
-            );
-        }
     }
 
     #[test]
@@ -888,58 +814,6 @@ mod tests {
     }
 
     #[test]
-    fn forward_device_updates_overlapping_worker_sets_without_revising_frozen_points() {
-        let residency = KvCacheGroupResidency::new();
-        let short = WorkerWithDpRank::new(1, 0);
-        let shared = WorkerWithDpRank::new(2, 0);
-        let other = WorkerWithDpRank::new(3, 0);
-        for worker in [short, shared, other] {
-            residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
-        }
-        for position in [4, 8] {
-            for worker in [short, shared] {
-                store_device_checkpoint(&residency, worker, position);
-            }
-        }
-        for worker in [shared, other] {
-            store_device_checkpoint(&residency, worker, 6);
-        }
-        let raw = raw_device([(short, 4), (shared, 8), (other, 8)].into_iter());
-        let (actual, expected) = forward_and_legacy(&residency, &raw, None, 8);
-        assert_forward_parity(&actual, &expected);
-        assert_eq!(actual.hybrid_resume_caps.get(&short), Some(&4));
-        assert_eq!(actual.hybrid_resume_caps.get(&shared), Some(&8));
-        assert_eq!(actual.hybrid_resume_caps.get(&other), Some(&6));
-    }
-
-    #[test]
-    fn forward_device_rotating_sparse_worker_sets_respect_candidate_cutoffs() {
-        let residency = KvCacheGroupResidency::new();
-        let workers: Vec<_> = (1..=64).map(|id| WorkerWithDpRank::new(id, 0)).collect();
-        for &worker in &workers {
-            residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
-            store_device_checkpoint(&residency, worker, 999);
-        }
-        for position in 1..=8 {
-            store_device_checkpoint(&residency, workers[(position as usize - 1) % 4], position);
-        }
-        let raw = raw_device(
-            workers
-                .iter()
-                .enumerate()
-                .map(|(index, &worker)| (worker, if index == 0 { 3 } else { 8 })),
-        );
-        let (actual, expected) = forward_and_legacy(&residency, &raw, None, 8);
-        assert_forward_parity(&actual, &expected);
-        for (index, cap) in [1, 6, 7, 8].into_iter().enumerate() {
-            assert_eq!(actual.hybrid_resume_caps.get(&workers[index]), Some(&cap));
-        }
-        for worker in &workers[4..] {
-            assert_eq!(actual.hybrid_resume_caps.get(worker), Some(&0));
-        }
-    }
-
-    #[test]
     fn forward_device_gives_no_credit_for_an_unsupported_alignment() {
         let residency = KvCacheGroupResidency::new();
         let worker = WorkerWithDpRank::new(1, 0);
@@ -947,8 +821,7 @@ mod tests {
         event.kv_cache_group.as_mut().unwrap().alignment_blocks = Some(2);
         residency.apply(&event);
         let raw = raw_device([(worker, 3)].into_iter());
-        let (actual, expected) = forward_and_legacy(&residency, &raw, None, 3);
-        assert_forward_parity(&actual, &expected);
+        let actual = forward_details(&residency, &raw, None, 3);
         assert_eq!(actual.hybrid_resume_caps.get(&worker), Some(&0));
     }
 
@@ -1031,7 +904,6 @@ mod tests {
                 ]
                 .into_iter(),
             );
-            let (_, expected) = forward_and_legacy(&residency, &raw, limit, 8);
             let mut evaluator = ForwardDeviceEvaluator::new(&residency, limit);
             begin_forward(&mut evaluator, &raw, 8);
             for position in 1..=8 {
@@ -1053,7 +925,6 @@ mod tests {
                     .is_none()
             );
             evaluator.finish(&mut details);
-            assert_forward_parity(&details, &expected);
             assert_eq!(details.hybrid_resume_caps.len(), 2);
             assert_eq!(details.hybrid_resume_caps.get(&partial), Some(&0));
             assert_eq!(details.hybrid_resume_caps.get(&unknown_partial), None);
@@ -1079,23 +950,13 @@ mod tests {
             for limit in [None, Some(0)] {
                 for retain in [false, true] {
                     let mut forward = ForwardDeviceEvaluator::new(&residency, limit);
-                    let mut legacy = HybridPrefixEvaluator::new(&residency, limit);
                     let mut actual = primary.backend().find_match_details_impl_with_observer(
                         &query,
                         false,
                         retain,
                         &mut forward,
                     );
-                    let mut expected = primary.backend().find_match_details_impl_with_observer(
-                        &query,
-                        false,
-                        retain,
-                        &mut legacy,
-                    );
                     forward.finish(&mut actual);
-                    legacy.prepare_device(&expected);
-                    legacy.finish(&mut expected, &mut Default::default(), &Default::default());
-                    assert_forward_parity(&actual, &expected);
                     assert!(actual.overlap_scores.scores.is_empty());
                     assert!(actual.last_matched_hashes.is_empty());
                     assert!(actual.hybrid_resume_caps.is_empty());
