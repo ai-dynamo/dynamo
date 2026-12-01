@@ -106,6 +106,20 @@ def supports_disagg_prefill_cancel_anytime(engine: Any) -> bool:
     return "api_server_dispatch_finish_time" in fields
 
 
+def sglang_request_token_limit(tokenizer_manager: Any) -> int:
+    """Return the token limit SGLang checks one request's prompt plus output against.
+
+    SGLang #53454 replaced ``TokenizerManager.context_len`` with ``max_req_len``, the
+    scheduler's request length limit (the context length capped by the KV-cache
+    capacity), which the engine sets once the scheduler is up. Remove the legacy
+    branch when the minimum supported SGLang release contains that change.
+    """
+    max_req_len = getattr(tokenizer_manager, "max_req_len", None)
+    if max_req_len is not None:
+        return max_req_len
+    return tokenizer_manager.context_len
+
+
 def get_sglang_model_config(server_args: Any) -> Any:
     """Return the resolved model config across SGLang ServerArgs APIs.
 
@@ -197,13 +211,13 @@ def sglang_dsa_supports_decode_context_parallel(server_args: Any) -> bool | None
     prefill = getattr(resolved, "dsa_prefill_backend", None)
     decode = getattr(resolved, "dsa_decode_backend", None)
     if any(
-        kernel is not None and kernel not in {"trtllm", "flashmla_kv"}
+        kernel is not None and kernel not in {"trtllm", "flashmla_kv", "prims_ts"}
         for kernel in (prefill, decode)
     ):
         return False
     if prefill is not None and decode is not None and prefill != decode:
         return False
-    # K3.1's sharded DCP path adds FlashMLA and Rubin TRT-LLM support.
+    # K3.1's sharded DCP path adds FlashMLA, Prims-TS and Rubin TRT-LLM support.
     model_config = get_sglang_model_config(server_args)
     hf_config = getattr(model_config, "hf_config", None)
     kimi_k31 = "KimiK31ForConditionalGeneration" in (
@@ -211,10 +225,17 @@ def sglang_dsa_supports_decode_context_parallel(server_args: Any) -> bool | None
     )
     sharded = kimi_k31 and _sglang_has_dsa_dcp_module(_SGLANG_DSA_SHARDED_DCP_MODULE)
     if not sharded:
-        if "flashmla_kv" in (prefill, decode):
+        if {"flashmla_kv", "prims_ts"} & {prefill, decode}:
             return False
         if sglang_get_platform().device_sm not in (100, 103):
             return False
+    elif "prims_ts" in (prefill, decode) and sglang_get_platform().device_sm not in (
+        100,
+        103,
+        107,
+    ):
+        # SGLang checks the Prims-TS GPU only at backend init.
+        return False
     # K3.1's native validator owns its model-specific platform constraints.
     if prefill is None or decode is None:
         return None

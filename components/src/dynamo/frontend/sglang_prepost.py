@@ -28,6 +28,7 @@ from dynamo.common.utils.guided_json import admits_only_empty_object
 from dynamo.llm.exceptions import InvalidArgument
 
 from .responses_history import responses_history_recipients, responses_tools_request
+from .sglang_deepseek import RenderedDeepSeekPrompt
 from .sglang_prompt_renderer import (
     KimiK3PromptRenderer,
     PromptRenderer,
@@ -43,10 +44,13 @@ from .sglang_tool_call_markers import (
 )
 from .structural_tag_policy import (
     ToolChoiceKind,
-    effective_tool_strict,
+    guidance_tool_schema,
     should_attempt_structural_tag,
 )
-from .thinking import apply_default_thinking_mode_to_template_kwargs
+from .thinking import (
+    apply_default_thinking_mode_to_template_kwargs,
+    glm_prompt_reasoning_open,
+)
 from .utils import PreprocessError, legacy_guided_decoding, random_call_id
 
 logger = logging.getLogger(__name__)
@@ -69,6 +73,8 @@ class SglangPreprocessResult:
     request: dict[str, Any]
     force_reasoning: bool = False
     named_zero_arg_tool: str | None = None
+    rendered_image_urls: list[str] | None = None
+    positional_tool_history: list[dict[str, Any]] | None = None
 
 
 # --- force_reasoning detection (mirrors sglang's template_manager) -------
@@ -196,7 +202,7 @@ def _client_wants_separate_reasoning(request: dict[str, Any]) -> bool:
     Matches sglang's ChatCompletionRequest.separate_reasoning: a client
     sending ``separate_reasoning=False`` asks for thinking text to land in
     ``delta.content`` instead of ``delta.reasoning_content``. We implement
-    that by skipping reasoning-parser creation entirely for the request.
+    that without disabling the boundary needed for forced tool calls.
     """
     value = request.get("separate_reasoning", True)
     if isinstance(value, bool):
@@ -204,6 +210,23 @@ def _client_wants_separate_reasoning(request: dict[str, Any]) -> bool:
     if isinstance(value, str):
         return value.lower() not in ("0", "false", "no", "off")
     return bool(value)
+
+
+def _effective_reasoning_parser_name(
+    request: dict[str, Any], parser_name: str | None, force_reasoning: bool
+) -> str | None:
+    """Keep a tool response's reasoning boundary even when reasoning is content."""
+    tool_choice = request.get("tool_choice", "auto")
+    needs_tool_boundary = (
+        force_reasoning
+        and bool(request.get("tools"))
+        and (tool_choice == "required" or _is_named_tool_choice(tool_choice))
+    )
+    return (
+        parser_name
+        if _client_wants_separate_reasoning(request) or needs_tool_boundary
+        else None
+    )
 
 
 def convert_tools(
@@ -227,8 +250,14 @@ def convert_tools(
         if defer_loading is None:
             defer_loading = tool.get("defer_loading")
         strict = func.get("strict", False)
+        parameters = func.get("parameters")
         if structural_tag_schema is not None:
-            strict = effective_tool_strict(func.get("strict"), structural_tag_schema)
+            parameters, strict = guidance_tool_schema(
+                func.get("strict"),
+                structural_tag_schema,
+                parameters,
+                tool_name=func.get("name"),
+            )
         sglang_tools.append(
             SglangTool(
                 type=tool.get("type", "function"),
@@ -236,7 +265,7 @@ def convert_tools(
                 function=SglangFunction(
                     name=func.get("name", ""),
                     description=func.get("description"),
-                    parameters=func.get("parameters"),
+                    parameters=parameters,
                     strict=strict,
                     defer_loading=defer_loading,
                 ),
@@ -313,14 +342,17 @@ def create_parsers(
     Shared by both the single-process preprocessing path and the pool path
     (which must recreate non-picklable parsers in the main process).
 
-    If ``sglang_tools`` is provided, reuses them; otherwise converts from
-    the request's ``tools`` field.
+    Output recognition uses the declared catalog when ``allowed_tools``
+    restricts generation. This lets the HTTP allowlist reject a parsed call
+    to a declared tool outside the subset.
 
     Required and named choices use the model-specific :class:`FunctionCallParser`
     when the effective guidance is a structural tag. Their JSON fallback keeps
     :class:`JsonArrayParser`. Automatic choices use :class:`FunctionCallParser`.
     """
-    if sglang_tools is None:
+    if catalog := request.get("chat_template_tools"):
+        sglang_tools = convert_tools(catalog)
+    elif sglang_tools is None:
         sglang_tools = convert_tools(request.get("tools"))
     tool_choice = request.get("tool_choice", "auto")
 
@@ -554,11 +586,9 @@ def build_tool_call_guided_decoding(
     tool_choice_kind: ToolChoiceKind = (
         "required"
         if tool_choice == "required"
-        else "named"
-        if is_named_choice
-        else "auto"
-        if tool_choice == "auto"
-        else "other"
+        else (
+            "named" if is_named_choice else "auto" if tool_choice == "auto" else "other"
+        )
     )
     raw_tools = request.get("tools") or []
     attempt_structural_tag = should_attempt_structural_tag(
@@ -758,16 +788,6 @@ def preprocess_chat_request(
         request = responses_tools_request(request, resolved_responses_template)
     request = _with_thinking_template_kwargs(request, default_thinking_mode)
     legacy_guidance = legacy_guided_decoding(request)
-    messages = _materialize_messages(request.get("messages", []))
-    # Materialization copied caller-owned messages. Restore Responses phases by
-    # assistant ordinal, including tool-only messages, before template rendering.
-    recipients = responses_history_recipients(request.get("responses_history_phases"))
-    for index, message in enumerate(
-        m for m in messages if m.get("role") == "assistant"
-    ):
-        if recipient := recipients.get(str(index)):
-            message["recipient"] = recipient
-
     if prompt_renderer is None:
         prompt_renderer = build_prompt_renderer(
             tokenizer,
@@ -776,6 +796,23 @@ def preprocess_chat_request(
         )
     prompt_renderer = resolve_prompt_renderer(prompt_renderer, request)
     kimi_k3_bridge = isinstance(prompt_renderer, KimiK3PromptRenderer)
+    positional_tool_history = (
+        request.get("positional_tool_history") if kimi_k3_bridge else None
+    )
+    history = (
+        positional_tool_history
+        if positional_tool_history is not None
+        else request.get("messages", [])
+    )
+    messages = _materialize_messages(history)
+    # Phases use assistant ordinals because materialization may split media.
+    recipients = responses_history_recipients(request.get("responses_history_phases"))
+    for index, message in enumerate(
+        m for m in messages if m.get("role") == "assistant"
+    ):
+        if recipient := recipients.get(str(index)):
+            message["recipient"] = recipient
+
     if kimi_k3_bridge and _is_named_tool_choice(request.get("tool_choice")):
         # K3's encoder cannot express a named choice. Its Rust formatter disables
         # thinking and emits a typed ``tool-choice`` XTML system message; the
@@ -800,9 +837,6 @@ def preprocess_chat_request(
         request,
         reasoning_parser_name,
         template_force_reasoning,
-    )
-    effective_reasoning_parser_name = (
-        reasoning_parser_name if _client_wants_separate_reasoning(request) else None
     )
 
     # Convert tools to SGLang format (done once, shared with parser creation)
@@ -834,19 +868,48 @@ def preprocess_chat_request(
             "structural_tag response format"
         )
 
+    catalog = request.get("chat_template_tools")
     template_tools = _filter_template_tools(
         request,
-        sglang_tools=sglang_tools,
+        sglang_tools=convert_tools(catalog) if catalog else sglang_tools,
         exclude_tools_when_tool_choice_none=exclude_tools_when_tool_choice_none,
         filter_named_choice=not kimi_k3_bridge,
     )
 
-    prompt_token_ids = prompt_renderer.render(
+    rendered = prompt_renderer.render(
         request,
         messages=messages,
         template_tools=template_tools,
         resolved_responses_template=resolved_responses_template,
     )
+    if isinstance(rendered, RenderedDeepSeekPrompt):
+        prompt_token_ids = rendered.token_ids
+        rendered_image_urls = rendered.image_urls
+    else:
+        prompt_token_ids = rendered
+        rendered_image_urls = None
+
+    # A known GLM prompt state overrides the thinking flags, as in the Rust
+    # preprocessor; the request's template kwargs stay as rendered.
+    if _normalize_sglang_parser_name(reasoning_parser_name) == "glm45":
+        template_kwargs = (
+            request.get("chat_template_kwargs")
+            or request.get("chat_template_args")
+            or {}
+        )
+        glm_open = glm_prompt_reasoning_open(
+            prompt_token_ids,
+            tokenizer,
+            # The renderer always adds a generation prompt unless the template
+            # kwargs override it, and has no continue_final_message mode.
+            add_generation_prompt=template_kwargs.get("add_generation_prompt", True)
+            is not False,
+            continue_final_message=bool(
+                template_kwargs.get("continue_final_message", False)
+            ),
+        )
+        if glm_open is not None:
+            force_reasoning = glm_open
 
     response_format_guided_decoding = build_response_format_guided_decoding(request)
     tool_call_guided_decoding = build_tool_call_guided_decoding(
@@ -907,7 +970,9 @@ def preprocess_chat_request(
     tool_call_parser, reasoning_parser = create_parsers(
         request,
         tool_call_parser_name=tool_call_parser_name,
-        reasoning_parser_name=effective_reasoning_parser_name,
+        reasoning_parser_name=_effective_reasoning_parser_name(
+            request, reasoning_parser_name, force_reasoning
+        ),
         sglang_tools=sglang_tools,
         force_reasoning=force_reasoning,
         guided_decoding=guided_decoding,
@@ -920,7 +985,9 @@ def preprocess_chat_request(
         reasoning_parser=reasoning_parser,
         guided_decoding=guided_decoding,
         request=request,
+        rendered_image_urls=rendered_image_urls,
         force_reasoning=force_reasoning,
+        positional_tool_history=positional_tool_history,
         named_zero_arg_tool=(
             named_closed_zero_arg_tool(request)
             if guided_decoding == {"regex": r"\{\}"}
@@ -1054,10 +1121,12 @@ class SglangStreamingPostProcessor:
         stop_token_ids: set[int] | None = None,
         skip_special_tokens: bool | None = None,
         guided_json_is_content: bool = False,
+        separate_reasoning: bool = True,
     ) -> None:
         self.tokenizer = tokenizer
         self.tool_call_parser = tool_call_parser
         self.reasoning_parser = reasoning_parser
+        self._separate_reasoning = separate_reasoning
         self.history_tool_calls_count = history_tool_calls_count
         self._sglang_tools = sglang_tools or []
         self._tool_call_parser_name = _normalize_sglang_parser_name(
@@ -1568,17 +1637,16 @@ class SglangStreamingPostProcessor:
             return None, ""
 
         self._pending_guided_reasoning_parts = None
-        if finish_reason and _try_parse_json_array(buffered) is not None:
-            return None, buffered
-
         if finish_reason and stripped and stripped[0] in "[{" and not starts_reasoning:
-            reasoning_text, normal_text = self.reasoning_parser.parse_non_stream(
-                buffered
-            )
-        else:
-            reasoning_text, normal_text = self.reasoning_parser.parse_stream_chunk(
-                buffered
-            )
+            # Accept only a complete bare JSON value. Substring recovery can
+            # turn a tool-shaped array inside reasoning into an actual call.
+            try:
+                json.loads(buffered)
+            except json.JSONDecodeError:
+                pass
+            else:
+                return None, buffered
+        reasoning_text, normal_text = self.reasoning_parser.parse_stream_chunk(buffered)
         return reasoning_text or None, normal_text or ""
 
     def process_output(self, engine_response: dict[str, Any]) -> dict[str, Any] | None:
@@ -1950,7 +2018,10 @@ class SglangStreamingPostProcessor:
             delta["content"] = content_text
             has_content = True
         if reasoning_text:
-            delta["reasoning_content"] = reasoning_text
+            if self._separate_reasoning:
+                delta["reasoning_content"] = reasoning_text
+            else:
+                delta["content"] = reasoning_text + (delta.get("content") or "")
             has_content = True
 
         # On finish, re-parse the full accumulated text to recover tool
@@ -2119,7 +2190,7 @@ class SglangStreamingPostProcessor:
                 # so restore it when no zero-argument tool call was recovered.
                 fallback_content = "".join(self._tool_text_parts)
                 if fallback_content.strip() != "{}":
-                    delta["content"] = fallback_content
+                    delta["content"] = (delta.get("content") or "") + fallback_content
                     has_content = True
 
         if finish_reason and self._tool_call_names:

@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use dynamo_backend_common::error::{backend_error, invalid_argument, stream_incomplete};
 use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
 
 #[derive(Debug)]
@@ -50,38 +51,11 @@ impl From<DynamoError> for SidecarStartupError {
     }
 }
 
-fn backend(kind: BackendError, message: impl Into<String>) -> DynamoError {
-    DynamoError::builder()
-        .error_type(ErrorType::Backend(kind))
-        .message(message)
-        .build()
-}
-
-pub fn invalid_argument(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::InvalidArgument, message)
-}
-
 pub fn protocol_error(peer: &str, message: impl Into<String>) -> DynamoError {
-    backend(
+    backend_error(
         BackendError::Unknown,
         format!("invalid {peer} gRPC response: {}", message.into()),
     )
-}
-
-pub fn engine_shutdown(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::EngineShutdown, message)
-}
-
-pub fn stream_incomplete(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::StreamIncomplete, message)
-}
-
-pub fn cannot_connect(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::CannotConnect, message)
-}
-
-pub fn connection_timeout(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::ConnectionTimeout, message)
 }
 
 fn typed(kind: ErrorType, message: impl Into<String>) -> DynamoError {
@@ -149,13 +123,18 @@ pub fn stream_status_to_dynamo_v14(rpc: &str, status: tonic_v14::Status) -> Dyna
 }
 
 fn disconnected(rpc: &str, message: &str, code: tonic::Code) -> DynamoError {
-    backend(
+    backend_error(
         BackendError::Disconnected,
         format!("{rpc}: stream broke: {message} ({code:?})"),
     )
 }
 
 fn status_to_dynamo_parts(rpc: &str, message: &str, code: tonic::Code) -> DynamoError {
+    let message = format!("{rpc}: {message} ({code:?})");
+    if code == tonic::Code::Unimplemented {
+        return typed(ErrorType::NotImplemented, message);
+    }
+
     let kind = match code {
         tonic::Code::InvalidArgument
         | tonic::Code::NotFound
@@ -167,7 +146,7 @@ fn status_to_dynamo_parts(rpc: &str, message: &str, code: tonic::Code) -> Dynamo
         tonic::Code::DeadlineExceeded => BackendError::ConnectionTimeout,
         _ => BackendError::Unknown,
     };
-    backend(kind, format!("{rpc}: {message} ({code:?})"))
+    backend_error(kind, message)
 }
 
 #[cfg(test)]
@@ -188,7 +167,6 @@ mod tests {
             ),
             (tonic::Code::AlreadyExists, BackendError::InvalidArgument),
             (tonic::Code::Unknown, BackendError::Unknown),
-            (tonic::Code::Unimplemented, BackendError::Unknown),
             (tonic::Code::ResourceExhausted, BackendError::Unknown),
             (tonic::Code::PermissionDenied, BackendError::Unknown),
             (tonic::Code::Unauthenticated, BackendError::Unknown),
@@ -222,6 +200,26 @@ mod tests {
                 assert_eq!(v14.error_type(), error.error_type());
                 assert_eq!(v14.to_string(), error.to_string());
             }
+        }
+    }
+
+    #[test]
+    fn maps_unimplemented_to_not_implemented() {
+        let error = status_to_dynamo(
+            "Test",
+            tonic::Status::new(tonic::Code::Unimplemented, "failure"),
+        );
+        assert_eq!(error.error_type(), ErrorType::NotImplemented);
+        assert!(error.to_string().contains("Test: failure (Unimplemented)"));
+
+        #[cfg(feature = "tonic-v14")]
+        {
+            let error = crate::error::status_to_dynamo_v14(
+                "Test",
+                tonic_v14::Status::new(tonic_v14::Code::Unimplemented, "failure"),
+            );
+            assert_eq!(error.error_type(), ErrorType::NotImplemented);
+            assert!(error.to_string().contains("Test: failure (Unimplemented)"));
         }
     }
 

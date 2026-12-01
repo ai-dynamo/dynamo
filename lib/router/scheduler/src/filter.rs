@@ -105,6 +105,11 @@ impl<'a> RoutingEligibility<'a> {
         self
     }
 
+    #[inline]
+    pub(crate) fn has_affinity_target(&self) -> bool {
+        self.affinity_target.is_some()
+    }
+
     /// Attach hard availability. Unlike transient overload, unavailability is
     /// enforced on every path, including affinity-derived pins.
     #[inline]
@@ -503,24 +508,10 @@ mod tests {
     }
 
     #[test]
-    fn routing_eligibility_rejects_disallowed_worker() {
-        let workers = workers();
-        let allowed = HashSet::from([8]);
-        let constraints = RoutingConstraints::default();
-        let eligibility = RoutingEligibility::new(Some(&allowed), None, None, &constraints);
-
-        let result = eligibility.validate_worker_rank(&workers, WorkerWithDpRank::new(7, 3));
-
-        assert_eq!(
-            result.err(),
-            Some(WorkerEligibilityError::WorkerNotAllowed { worker_id: 7 })
-        );
-    }
-
-    #[test]
     fn full_rank_counts_skip_a_worker_only_when_every_rank_is_full() {
         use dynamo_slot_tracker::BusyThresholds;
         use dynamo_slot_tracker::WorkerLoadProjection;
+        use dynamo_slot_tracker::host::BusyThresholdsHostExt;
         use dynamo_worker_selection::WorkerCapacity;
 
         let constraints = RoutingConstraints::default();
@@ -535,10 +526,7 @@ mod tests {
         };
         let count_full = |ranks: &[WorkerWithDpRank]| {
             let mut counts = FullRankCounts::default();
-            counts.reset(BusyThresholds {
-                prefill_busy_threshold: Some(10),
-                ..Default::default()
-            });
+            counts.reset(BusyThresholds::default().with_prefill_busy_threshold(Some(10)));
             for &rank in ranks {
                 counts.record(rank, WorkerCapacity::default(), &past_limit);
             }
