@@ -783,7 +783,7 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
                 request=request,
                 sampling_params=sampling_params,
                 score_rid=score_rid,
-            ).model_dump_json(exclude_none=True),
+            ).model_dump_json(),
             context=context,
         )
 
