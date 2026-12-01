@@ -31,6 +31,7 @@ areas:
   - lib/llm/src/lora.rs
   - lib/llm/src/discovery/lora.rs
   - lib/llm/src/discovery/lora/
+  - lib/llm/src/discovery/pipeline.rs
   - lib/router-host/src/lora_routing.rs
   - lib/lora/
   - lib/preprocessor/src/lib.rs

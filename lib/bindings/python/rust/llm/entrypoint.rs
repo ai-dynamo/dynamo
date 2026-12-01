@@ -20,9 +20,10 @@ use dynamo_kv_router::config::{
     KvRouterConfig as RsKvRouterConfig, apply_deprecated_overlap_score_weight_override,
 };
 use dynamo_llm::admission_gate::WorkerAdmissionGate;
+use dynamo_llm::discovery::{ChatEngineFactoryCallback, PrefillRoutedEngine};
 use dynamo_llm::entrypoint::EngineConfig as RsEngineConfig;
+use dynamo_llm::entrypoint::HttpFrontend;
 use dynamo_llm::entrypoint::input::Input;
-use dynamo_llm::entrypoint::{ChatEngineFactoryCallback, HttpFrontend, PrefillRoutedEngine};
 use dynamo_llm::mocker::make_mocker_engine;
 use dynamo_model_card::frontend_config::{
     ChatTemplateDefaults, FrontendApiConfig, MediaRejectionConfig, MetricsConfig,

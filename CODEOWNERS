@@ -542,6 +542,7 @@ requirements.txt                                                                
 /lib/router-host/src/migration.rs                                                                       @ai-dynamo/dynamo-runtime-codeowners
 /tests/fault_tolerance/migration/                                                                       @ai-dynamo/dynamo-fault-tolerance-codeowners
 /tests/gpu_memory_service/common/                                                                       @ai-dynamo/dynamo-gms-codeowners
+/lib/llm/src/discovery/pipeline.rs                                                                      @ai-dynamo/dynamo-frontend-codeowners
 /components/src/dynamo/common/http/                                                                     @ai-dynamo/dynamo-frontend-codeowners
 /lib/model-card/src/media_config.rs                                                                     @ai-dynamo/dynamo-multimodal-codeowners
 /lib/model-card/src/tensor_model.rs                                                                     @ai-dynamo/dynamo-frontend-codeowners

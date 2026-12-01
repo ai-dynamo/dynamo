@@ -22,10 +22,7 @@ use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use dynamo_renderer::PromptFormatter;
 
-use crate::{
-    discovery::WorkerSet,
-    entrypoint::{self, ChatEngineFactoryCallback},
-};
+use crate::discovery::WorkerSet;
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::types::generic::realtime::{
     DynamoRealtimeClientEvent, RealtimeServerEvent,
@@ -71,6 +68,9 @@ use dynamo_state_sync::{
     runtime_configs::RuntimeConfigWatch,
 };
 
+use super::pipeline::{
+    ChatEngineFactoryCallback, build_preprocessed_routing_with_session_affinity_mode,
+};
 use super::readiness::normalize_legacy_prefill_topology;
 use super::{
     ModelManager,
@@ -787,7 +787,7 @@ impl ModelWatcher {
 
             let preprocessed_routing = if needs_preprocessed_routing {
                 Some(
-                    entrypoint::input::build_preprocessed_routing_with_session_affinity_mode(
+                    build_preprocessed_routing_with_session_affinity_mode(
                         &client,
                         self.manager.clone(),
                         router_config.router_mode,
