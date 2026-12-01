@@ -35,31 +35,29 @@ use super::{
     metrics::process_chat_response_and_observe_metrics as process_response_and_observe_metrics,
     service_v2::{self, BackendErrorCheck},
 };
-use crate::engines::ValidateRequest;
-use crate::frontend_config::ChatTemplateDefaults;
-use crate::protocols::anthropic::stream_converter::AnthropicStreamConverter;
-use crate::protocols::anthropic::types::{
+use dynamo_frontend_protocols::ValidateRequest;
+use dynamo_frontend_protocols::agents::input_trigger::classify_anthropic_request;
+use dynamo_frontend_protocols::anthropic::stream_converter::AnthropicStreamConverter;
+use dynamo_frontend_protocols::anthropic::types::{
     AnthropicContentBlock, AnthropicCountTokensRequest, AnthropicCountTokensResponse,
     AnthropicCreateMessageRequest, AnthropicErrorBody, AnthropicErrorResponse, AnthropicMessage,
     AnthropicMessageContent, AnthropicTool, SystemContent, chat_completion_to_anthropic_response,
 };
-use crate::protocols::common::extensions::{
+use dynamo_frontend_protocols::nvext::{
     AGENT_CONTEXT_CONTEXT_KEY, SESSION_AFFINITY_CONTEXT_KEY, agent_context_from_headers,
     apply_cache_salt_header_override, apply_header_routing_overrides,
     has_non_cache_salt_routing_headers, session_affinity_from_headers,
 };
-use crate::protocols::common::input_trigger::classify_anthropic_request;
-use crate::protocols::openai::chat_completions::{
+use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
     NvCreateChatCompletionStreamResponse, aggregator::ChatCompletionAggregator,
 };
-use crate::protocols::unified::UnifiedRequest;
-use crate::request_template::{RequestTemplate, resolve_request_model};
-use crate::types::Annotated;
-use dynamo_http_server::{
-    disconnect::{ConnectionHandle, create_connection_monitor},
-    metrics::{CancellationLabels, Endpoint, ErrorType, InflightGuard},
-};
+use dynamo_frontend_protocols::types::Annotated;
+use dynamo_frontend_protocols::unified::UnifiedRequest;
+use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
+use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType, InflightGuard};
+use dynamo_model_card::frontend_config::ChatTemplateDefaults;
+use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
 
 // Re-use helpers from the openai module (sibling under service/)
 use super::error::{
@@ -748,7 +746,9 @@ async fn anthropic_messages(
     // Clients get `tool_use_id`s, not backend IDs; request traces record them.
     request.insert(
         crate::request_trace::CLIENT_TOOL_CALL_IDS_CONTEXT_KEY,
-        crate::request_trace::ClientToolCallIds(crate::protocols::anthropic::types::tool_use_id),
+        crate::request_trace::ClientToolCallIds(
+            dynamo_frontend_protocols::anthropic::types::tool_use_id,
+        ),
     );
 
     // Computed before `request` moves into `generate`. Only a stream that can
@@ -761,7 +761,7 @@ async fn anthropic_messages(
         );
 
     let mut response_collector = inflight_guard.response_collector();
-    inflight_guard.request_metrics().attach_to(&mut request);
+    crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     tracing::trace!("Issuing generate call for Anthropic messages");
 
@@ -770,20 +770,19 @@ async fn anthropic_messages(
         // keeps the deadline outcome, matching the OpenAI surface: HTTP 429
         // (`rate_limit_error`) with a `Cancelled` metric label and no
         // rejection accounting.
-        if let Some(error) = dynamo_http_server::metrics::queue_deadline_error(e.as_ref()) {
-            dynamo_http_server::metrics::record_failure(error);
-            inflight_guard.mark_error(dynamo_http_server::metrics::ErrorType::Cancelled);
+        if let Some(error) = dynamo_metrics::request::queue_deadline_error(e.as_ref()) {
+            dynamo_metrics::request::record_failure(error);
+            inflight_guard.mark_error(dynamo_metrics::request::ErrorType::Cancelled);
             return anthropic_error_unrecorded(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
-                dynamo_http_server::metrics::REQUEST_DEADLINE_EXCEEDED_MESSAGE,
+                dynamo_metrics::request::REQUEST_DEADLINE_EXCEEDED_MESSAGE,
             );
         }
-        if dynamo_http_server::metrics::request_was_rejected(e.as_ref()) {
-            state.metrics_clone().inc_rejection(
-                &model,
-                dynamo_http_server::metrics::Endpoint::AnthropicMessages,
-            );
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+            state
+                .metrics_clone()
+                .inc_rejection(&model, dynamo_metrics::request::Endpoint::AnthropicMessages);
             return AnthropicHandlerError::sanitized(
                 SanitizedError::Overloaded,
                 format!("{e:#}"),
@@ -791,7 +790,7 @@ async fn anthropic_messages(
             )
             .into_marked_response(&mut inflight_guard);
         }
-        if dynamo_http_server::metrics::request_was_cancelled(e.as_ref()) {
+        if dynamo_metrics::request::request_was_cancelled(e.as_ref()) {
             return AnthropicHandlerError::sanitized(
                 SanitizedError::Cancelled,
                 format!("{e:#}"),
@@ -805,7 +804,7 @@ async fn anthropic_messages(
             inflight_guard.mark_error(super::openai::metric_error_type_for_class(error.class()));
             return response;
         }
-        if dynamo_http_server::metrics::request_was_unavailable(e.as_ref()) {
+        if dynamo_metrics::request::request_was_unavailable(e.as_ref()) {
             return AnthropicHandlerError::sanitized(
                 SanitizedError::Unavailable,
                 format!("{e:#}"),
@@ -1035,8 +1034,8 @@ async fn anthropic_messages(
             NvCreateChatCompletionResponse::from_annotated_stream(stream, aggregation_options)
                 .await
                 .map_err(|error| {
-                    let error_type = if dynamo_http_server::metrics::request_was_cancelled(&error) {
-                        dynamo_http_server::metrics::ErrorType::Cancelled
+                    let error_type = if dynamo_metrics::request::request_was_cancelled(&error) {
+                        dynamo_metrics::request::ErrorType::Cancelled
                     } else {
                         super::openai::metric_error_type_for_class(error.class())
                     };
@@ -1380,7 +1379,7 @@ fn apply_anthropic_template_args(
     }
     // After the thinking decision, so the defaults' thinking keys yield to it, and
     // before the history fallback, so a default can still set that key.
-    chat_template_defaults.apply_to_request(request);
+    super::apply_chat_template_defaults(chat_template_defaults, request);
     if prompt_injected_reasoning {
         // Preserve reasoning from prior turns. Some templates (Nemotron)
         // strip historical <think> content by default to save context.
@@ -1497,7 +1496,7 @@ fn anthropic_stream_error_body(error: &dynamo_runtime::error::DynamoError) -> An
 }
 
 fn anthropic_non_streaming_aggregation_error(error: DynamoError) -> Response {
-    if dynamo_http_server::metrics::request_was_cancelled(&error) {
+    if dynamo_metrics::request::request_was_cancelled(&error) {
         return anthropic_sanitized_error_with_details(SanitizedError::Cancelled, error);
     }
     anthropic_semantic_error(&error)
@@ -1513,7 +1512,7 @@ fn anthropic_semantic_error(error: &dynamo_runtime::error::DynamoError) -> Optio
         return None;
     };
 
-    dynamo_http_server::metrics::record_failure(error);
+    dynamo_metrics::request::record_failure(error);
     if matches!(
         error.class(),
         dynamo_runtime::error::ErrorClass::Internal
@@ -1631,7 +1630,7 @@ pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocols::common::extensions::parse_nvext;
+    use dynamo_frontend_protocols::nvext::parse_nvext;
 
     fn request_with_nvext() -> AnthropicCreateMessageRequest {
         serde_json::from_value(serde_json::json!({
@@ -1657,7 +1656,7 @@ mod tests {
             .class(ErrorClass::BackendProtocol)
             .diagnostic("PRIVATE_BACKEND_DIAGNOSTIC")
             .build();
-        let counter = dynamo_http_server::metrics::DYNAM_FAILURES_TOTAL
+        let counter = dynamo_metrics::request::DYNAM_FAILURES_TOTAL
             .with_label_values(&[error.class().as_str(), error.reason().as_str()]);
         let before = counter.get();
         let event = Annotated::<NvCreateChatCompletionStreamResponse> {
