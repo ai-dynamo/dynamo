@@ -18,7 +18,7 @@ If your GPU nodes have taints, add matching tolerations to every Pod template th
 <Steps toc={true}>
   <Step title="Install the Dynamo Kubernetes Platform" id="install-the-dynamo-kubernetes-platform">
 
-Follow [Install Dynamo on Kubernetes](../../../kubernetes/installation/install-dynamo.md). The guide also covers the GPU Operator that provides the `nvidia.com/gpu` resource. The Slime and Dynamo images use CUDA 13, so the GPU nodes need NVIDIA driver 580 or later. These pages were validated with platform version 1.6.1.
+Follow [Install Dynamo on Kubernetes](../../../kubernetes/installation/install-dynamo.md). The guide also covers the GPU Operator that provides the `nvidia.com/gpu` resource. The Slime and Dynamo images use CUDA 13, so the GPU nodes need NVIDIA driver 580 or later. Use platform version 1.7.0, to match the Dynamo images on these pages.
 
   </Step>
   <Step title="Install KubeRay" id="install-kuberay">
@@ -174,9 +174,7 @@ Qwen3-0.6B_torch_dist
 You don't build, install, or clone Slime, Megatron-LM, SGLang, or Ray. The images that these pages use already include them:
 
 - The Slime image, `slimerl/slime:nightly-dev-20261027a-cu130`, has Slime 0.4.0 at `/root/slime`, Megatron-LM at `/root/Megatron-LM`, SGLang 0.5.21, PyTorch 2.13, and Ray 2.59.0. KubeRay runs `ray job submit` from this image, so you don't need Ray on your workstation.
-- The Dynamo 1.6.1 `dynamo-frontend` image runs the Dynamo frontend, and the 1.6.1 `sglang-runtime` image has SGLang 0.5.21 and the Dynamo SGLang sidecar.
-
-These pages were validated with these images on Azure Kubernetes Service (AKS) with Kubernetes 1.34, H100 80 GB GPUs, and an Azure Managed Lustre volume for shared storage.
+- The Dynamo 1.7.0 `dynamo-frontend` image runs the Dynamo frontend, and the 1.7.0 `sglang-runtime` image has SGLang 0.5.23 and the Dynamo SGLang sidecar.
 
 Clone [Slime](https://github.com/THUDM/slime) only to change Slime itself, and use a revision that includes [THUDM/slime#2272](https://github.com/THUDM/slime/pull/2272).
 

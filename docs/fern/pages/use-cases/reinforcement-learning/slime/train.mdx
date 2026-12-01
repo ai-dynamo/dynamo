@@ -9,11 +9,14 @@ A KubeRay `RayJob` describes a Ray cluster and the job to run on it. KubeRay cre
 
 Each training step sends a batch of rollouts through the Dynamo frontend, trains the policy with Megatron-LM, and syncs the new weights to both engines through the shared volume.
 
+<Warning>
+The Ray head's dashboard and Jobs API accept requests without authentication, so anyone who can reach the Pod can run code in it. Restrict network access to the Ray head with a NetworkPolicy that your cluster's network plugin enforces, or run the tutorial in an isolated cluster that only trusted users and workloads can reach. See [Current Limitations](#current-limitations).
+</Warning>
+
 ## Prerequisites
 
 - Complete [Serve Inference with Dynamo](serve-inference.mdx), so that both engines are ready.
 - Have one free GPU for the Ray head, on a node with 16 CPUs and 200 GiB of memory free.
-- Restrict network access to the Ray head, with a NetworkPolicy that your cluster's network plugin enforces, or run the tutorial in an isolated cluster that only trusted users and workloads can reach. The head's dashboard and Jobs API accept requests without authentication, so anyone who can reach the Pod can run code in it. See [Current Limitations](#current-limitations).
 
 ## Start Training
 
@@ -187,7 +190,7 @@ These flags connect Slime to Dynamo:
 | `--rollout-external-engine-addrs` | Uses the two Dynamo-managed engines instead of launching SGLang. Slime reads each engine's `/server_info` and registers the engine with its own router. |
 | `--custom-generate-function-path` | Loads `dynamo_generate.generate_streaming`, so rollouts go to the Dynamo frontend instead of that router. |
 | `--sglang-incremental-streaming-output` | Matches the engines' `--incremental-streaming-output` setting. |
-| `--update-weight-transport disk` | Syncs weights through files instead of NCCL. For each sync, Slime writes a full Hugging Face checkpoint, about 1.2 GB for this model, and each engine reloads it through `/update_weights_from_disk`. The default NCCL transport fails with the SGLang 0.5.21 engines in Dynamo 1.6 images. See [Known Issues](../../../reference/general/releases/known-issues.mdx#v160). |
+| `--update-weight-transport disk` | Syncs weights through files instead of NCCL. For each sync, Slime writes a full Hugging Face checkpoint, about 1.2 GB for this model, and each engine reloads it through `/update_weights_from_disk`. The default NCCL transport fails with the SGLang engines in the Dynamo images that these pages use. See [Known Issues](../../../reference/general/releases/known-issues.mdx#v170). |
 | `--update-weight-disk-dir` | Writes each sync to a new directory under `/data/weight-updates`, which the engines also mount. Slime deletes the directory after the engines load it. |
 | `--custom-update-weight-post-write-path` | Runs `weight_permissions.make_weights_readable` after each sync is written. |
 
@@ -306,7 +309,7 @@ kubectl delete namespace "$NAMESPACE"
 | Symptom | Fix |
 |---|---|
 | The job fails at the first weight sync with `HTTPError: 500 Server Error` for `/update_weights_from_disk`, both engine containers restart, and the engine logs show `FileNotFoundError` for a `.safetensors` file | The engines can't read the weight files. Check that the RayJob passes `--custom-update-weight-post-write-path` and that the `slime-functions` ConfigMap includes `weight_permissions.py`. |
-| `update_weights_from_distributed` returns HTTP 400 | Slime is using NCCL weight updates, which the SGLang 0.5.21 engines reject. Keep `--update-weight-transport disk`. |
+| `update_weights_from_distributed` returns HTTP 400 | Slime is using NCCL weight updates, which the engines reject. Keep `--update-weight-transport disk`. |
 | The job fails with `ModuleNotFoundError: No module named 'dynamo_generate'` | Check that the ConfigMap is mounted at `/opt/slime-functions` and that `PYTHONPATH` in `runtimeEnvYAML` includes that path. A variable set only in the entrypoint doesn't reach the Ray actors. |
 | The driver log shows `OSError: libcuda.so.1: cannot open shared object file` | The Ray head has no GPU. Keep the `nvidia.com/gpu` request on the head container. |
 | The job fails during startup with an `AssertionError` that names an engine setting, such as `name='enable_memory_saver'` | Slime checks each engine's `/server_info` against the settings that it would have launched the engine with. Remove Slime flags that change engine settings, such as `--offload-rollout`, or apply the same setting to the DGD workers. |
@@ -314,7 +317,7 @@ kubectl delete namespace "$NAMESPACE"
 
 ## Current Limitations
 
-- Weight syncs write full checkpoints to disk. Slime's default NCCL transport fails with the SGLang 0.5.21 engines in Dynamo 1.6 images; see [Known Issues](../../../reference/general/releases/known-issues.mdx#v160). Delta disk updates need the `/pull_weights` route from Slime's SGLang patch, which the Dynamo images don't include.
+- Weight syncs write full checkpoints to disk. Slime's default NCCL transport fails with the SGLang engines in the Dynamo images that these pages use; see [Known Issues](../../../reference/general/releases/known-issues.mdx#v170). Delta disk updates need the `/pull_weights` route from Slime's SGLang patch, which the Dynamo images don't include.
 - The engines and the trainer use separate GPUs, so Slime's `--colocate` mode doesn't apply.
 - Slime's streaming generator, which `dynamo_generate.py` calls, doesn't support score centering (`--use-score-centering`).
 - The Ray head's dashboard and Jobs API on port 8265 accept requests without authentication. Anyone who can reach the Pod can run code in it as root, with the `slime-data` volume mounted. Restrict access to the Ray head, for example with a NetworkPolicy.
