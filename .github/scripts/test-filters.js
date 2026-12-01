@@ -227,6 +227,16 @@ const testCases = [
     desc: 'sidecar proto contracts trigger Rust checks without backend E2E'
   },
   {
+    file: 'lib/backends/sglang/src/engine.rs',
+    expect: { sidecar: true, rust: true, core: true, frontend: true },
+    desc: 'the SGLang engine crate serves both the sidecar and the frontend'
+  },
+  {
+    file: 'lib/backends/vllm/src/engine.rs',
+    expect: { sidecar: true, rust: true, core: true, frontend: true },
+    desc: 'the vLLM engine crate serves both the sidecar and the frontend'
+  },
+  {
     file: 'lib/sidecar/sglang/src/lib.rs',
     expect: { sidecar: true, rust: true, core: false, frontend: false, vllm: false, sglang: false, trtllm: false },
     desc: 'sglang sidecar source avoids backend E2E'
