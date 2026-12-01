@@ -1769,6 +1769,8 @@ pub fn chat_completion_to_response(
             let mut phase = None;
             let mut text = String::new();
             let mut open = false;
+            // A backend ID can repeat; each event takes the next unused call with it.
+            let mut consumed = vec![false; replay_calls.len()];
             // Scores are consumed from the aggregated record in event order, so each
             // message carries the scores generated while it was open; scores from
             // reasoning or tool calls between messages ride on the next message.
@@ -1870,7 +1872,12 @@ pub fn chat_completion_to_response(
                             &mut open,
                             &mut pending_scores,
                         );
-                        if let Some(index) = replay_calls.iter().position(|call| call.id == id) {
+                        if let Some(index) = replay_calls
+                            .iter()
+                            .zip(&consumed)
+                            .position(|(call, consumed)| !consumed && call.id == id)
+                        {
+                            consumed[index] = true;
                             let call = &replay_calls[index];
                             output.push(params.tool_output(
                                 tool_call_item_id(

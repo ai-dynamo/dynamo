@@ -46,6 +46,8 @@ use crate::unified::ResponsesContext;
 /// State machine that converts a chat completion stream into Responses API events.
 pub struct ResponseStreamConverter {
     response_id: String,
+    /// The chat completion ID of the stream, which tool-call item IDs derive from.
+    chat_id: String,
     model: String,
     params: ResponseParams,
     reasoning_plaintext_enabled: bool,
@@ -172,6 +174,7 @@ impl ResponseStreamConverter {
 
         Self {
             response_id: format!("resp_{}", Uuid::new_v4().simple()),
+            chat_id: String::new(),
             model,
             tool_names,
             allowed_names,
@@ -591,6 +594,9 @@ impl ResponseStreamConverter {
         if self.terminal_failure_emitted {
             return false;
         }
+        if self.chat_id.is_empty() {
+            self.chat_id.clone_from(&chunk.inner.id);
+        }
 
         // Capture usage stats from the final chunk (sent when stream_options.include_usage=true)
         if let Some(ref u) = chunk.inner.usage {
@@ -868,18 +874,6 @@ impl ResponseStreamConverter {
 
                     // Update call_id and name if provided
                     if let Some(id) = &tc.id {
-                        let state = &self.function_call_items[tc_index];
-                        if !state.started && !state.deferred && state.call_id.is_empty() {
-                            // Derive the item ID as the unary conversion and the
-                            // request trace do, so they agree on the public call_id.
-                            let occurrence = self
-                                .function_call_items
-                                .iter()
-                                .filter(|call| call.call_id == *id)
-                                .count() as u32;
-                            self.function_call_items[tc_index].item_id =
-                                tool_call_item_id(&chunk.inner.id, id, occurrence);
-                        }
                         self.function_call_items[tc_index].call_id = id.clone();
                     }
                     if let Some(func) = &tc.function {
@@ -912,7 +906,12 @@ impl ResponseStreamConverter {
 
                     // Identity and arguments can arrive in either order. Custom
                     // items have no incomplete status, so defer their publication
-                    // and preserve the order of any following parallel calls.
+                    // and preserve the order of any following parallel calls. A
+                    // call also waits for every lower-index call's ID, which its
+                    // public call_id counts.
+                    let lower_id_missing = self.function_call_items[..tc_index]
+                        .iter()
+                        .any(|call| call.call_id.is_empty());
                     let (should_start, should_defer, disallowed_name) = {
                         let state = &self.function_call_items[tc_index];
                         let has_identity = state.has_identity();
@@ -922,7 +921,9 @@ impl ResponseStreamConverter {
                             && state.output_status.is_none()
                             && has_identity
                             && is_allowed;
-                        let defer = state.custom || !self.deferred_tool_calls.is_empty();
+                        let defer = state.custom
+                            || lower_id_missing
+                            || !self.deferred_tool_calls.is_empty();
                         (
                             new_call && !defer,
                             new_call && defer,
@@ -989,6 +990,17 @@ impl ResponseStreamConverter {
         tc_index: usize,
         events: &mut Vec<Result<Event, anyhow::Error>>,
     ) {
+        if !self.function_call_items[tc_index].started {
+            // Derive the item ID as the unary conversion and the request trace
+            // do, so they agree on the public call_id.
+            let call_id = &self.function_call_items[tc_index].call_id;
+            let occurrence = self.function_call_items[..tc_index]
+                .iter()
+                .filter(|call| call.call_id == *call_id)
+                .count() as u32;
+            self.function_call_items[tc_index].item_id =
+                tool_call_item_id(&self.chat_id, call_id, occurrence);
+        }
         let state = &mut self.function_call_items[tc_index];
         let item_added = if !state.started {
             let output_index = self.next_output_index;
@@ -1050,7 +1062,9 @@ impl ResponseStreamConverter {
         output_status: OutputStatus,
         only_terminal_is_incomplete: bool,
     ) {
-        let deferred = std::mem::take(&mut self.deferred_tool_calls);
+        let mut deferred = std::mem::take(&mut self.deferred_tool_calls);
+        // A call deferred for a lower-index ID joins the list before that call.
+        deferred.sort_unstable();
         let last = deferred.len().saturating_sub(1);
         let interrupted = self.incomplete_reason.is_some();
         let mut dropped_terminal = false;
@@ -3813,7 +3827,24 @@ mod tests {
         };
         assert_eq!(call_ids(&conv.completed_output()), expected);
 
-        let unary: crate::openai::chat_completions::NvCreateChatCompletionResponse =
+        // Index 0's name arrives first and its ID last. The IDs still follow
+        // tool-call index order, as in the request trace.
+        let mut conv = ResponseStreamConverter::new("test-model".into(), params.clone());
+        let _ = conv.emit_start_events();
+        let _ = conv.process_chunk(&tool_call_chunk(0, None, Some(calls[0].1), Some("{}")));
+        for (index, (id, name)) in calls.iter().enumerate().skip(1) {
+            let _ = conv.process_chunk(&tool_call_chunk(
+                index as u32,
+                Some(id),
+                Some(name),
+                Some("{}"),
+            ));
+        }
+        let _ = conv.process_chunk(&tool_call_chunk(0, Some(calls[0].0), None, None));
+        let _ = conv.process_chunk(&finish_chunk(FinishReason::ToolCalls));
+        assert_eq!(call_ids(&conv.completed_output()), expected);
+
+        let mut unary: crate::openai::chat_completions::NvCreateChatCompletionResponse =
             serde_json::from_value(serde_json::json!({
                 "id":"chat-1", "object":"chat.completion", "created":0, "model":"m",
                 "choices":[{"index":0, "finish_reason":"tool_calls", "message":{
@@ -3824,6 +3855,18 @@ mod tests {
                 }}]
             }))
             .unwrap();
+        let response =
+            super::super::chat_completion_to_response(unary.clone(), &params, None).unwrap();
+        assert_eq!(call_ids(&response.inner.output), expected);
+
+        // Ordered parser events name each call by backend ID; a repeated ID
+        // takes the next call that carries it.
+        unary.response_events = calls
+            .iter()
+            .map(|(id, _)| {
+                crate::openai::chat_completions::ResponseOutputEvent::ToolCall((*id).to_owned())
+            })
+            .collect();
         let response = super::super::chat_completion_to_response(unary, &params, None).unwrap();
         assert_eq!(call_ids(&response.inner.output), expected);
     }

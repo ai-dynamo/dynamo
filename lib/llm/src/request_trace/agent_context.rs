@@ -392,21 +392,26 @@ pub(crate) fn request_metrics_from_agent_state(
         client_tool_call_ids,
         metrics.finish_reason_metadata.as_mut(),
     ) {
-        // The same derivation as the endpoint: every observed call counts
-        // toward a repeated backend ID, whether or not the endpoint emitted it.
+        // The same derivation as the endpoint: every observed call at a lower
+        // tool-call index counts toward a repeated backend ID, whether or not
+        // the endpoint emitted it. Index order does not depend on which of a
+        // call's name and ID arrived first.
         let chat_id = format!("chatcmpl-{}", metrics.request_id);
-        let backend_ids: Vec<Option<String>> = metadata
+        let backend_ids: Vec<((u32, u32), Option<String>)> = metadata
             .tool_calls
             .iter()
-            .map(|call| call.id.clone())
+            .map(|call| ((call.choice_index, call.tool_call_index), call.id.clone()))
             .collect();
-        for (index, call) in metadata.tool_calls.iter_mut().enumerate() {
+        for call in metadata.tool_calls.iter_mut() {
             let Some(id) = call.id.as_mut() else {
                 continue;
             };
-            let occurrence = backend_ids[..index]
+            let key = (call.choice_index, call.tool_call_index);
+            let occurrence = backend_ids
                 .iter()
-                .filter(|earlier| earlier.as_deref() == Some(id.as_str()))
+                .filter(|(earlier, earlier_id)| {
+                    *earlier < key && earlier_id.as_deref() == Some(id.as_str())
+                })
                 .count() as u32;
             // The backend name: names are decoded below.
             *id = derive(&chat_id, id, occurrence, call.name.as_deref());
@@ -725,7 +730,10 @@ mod tests {
         let finish_reason_metadata = SharedFinishReasonMetadata::default();
         {
             let mut metadata = finish_reason_metadata.lock();
-            for (index, (id, name)) in calls.iter().enumerate() {
+            // Index 1 arrives before index 0; occurrences still follow
+            // tool-call index order.
+            for index in [1, 0, 2] {
+                let (id, name) = calls[index];
                 metadata.record_tool_call_chunk(0, index as u32, Some(id), Some(name));
             }
             // A call with no name keeps its backend ID.
@@ -749,7 +757,8 @@ mod tests {
 
         let (_, request) = request_metrics_from_agent_state(trace_state, "r1".to_string());
 
-        let metadata = request.finish_reason_metadata.expect("finish metadata");
+        let mut metadata = request.finish_reason_metadata.expect("finish metadata");
+        metadata.tool_calls.sort_by_key(|call| call.tool_call_index);
         let mut traced: Vec<_> = metadata
             .tool_calls
             .iter()
