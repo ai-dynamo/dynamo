@@ -48,7 +48,7 @@ You create a partition through the control daemon, then point a client at it:
 - **v3:** run `sm-partition create`. A partition belongs to a server and a GPU, not to a namespace, so clients of one namespace can run on different partitions.
 
 ```bash
-nvidia-cuda-mps-control -p 3 sm-partition create model-a --server=gpu0 --device=0 --chunks=11
+nvidia-cuda-mps-control -p 3 sm-partition create model_a --server=gpu0 --device=<GPU UUID> --chunks=11
 ```
 
 Either command prints the partition's identifier as a `CUDA_MPS_SM_PARTITION=<GPU UUID>/<partition ID>` setting. A client started with that variable runs only on the partition's SMs. Memory bandwidth and the L2 cache are still shared.

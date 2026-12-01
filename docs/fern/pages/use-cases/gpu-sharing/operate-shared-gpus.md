@@ -44,7 +44,7 @@ MPS v3 enforces limits only for clients that actually connect to their namespace
 - **A configuration error can stop MPS without an error.** A namespace name the daemon can't parse, such as one with a hyphen, or a server whose allowed devices name a GPU that isn't on the node, leaves no server running, while the start command still succeeds. Check `server list` and the MPS logs after every start.
 - **One bad per-GPU memory entry removes every memory cap.** If any entry in a client's `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT` names a GPU the client can't see, the client drops every pinned memory limit, including its namespace's. Its compute limit still applies.
 - **A root container can raise its own limits.** Run every fractional worker as non-root, and enforce it with Pod Security Admission or a policy engine.
-- **The reported total memory is the whole GPU.** Under a pinned memory limit, `cudaMemGetInfo` reports the whole GPU as total memory. Set the engine's memory fraction from the cap explicitly, such as vLLM's `--gpu-memory-utilization`, as [Size Each Model's Share](size-each-models-share.mdx#work-out-each-engines-memory-setting) shows.
+- **The reported total memory is the whole GPU.** Under a pinned memory limit, `cudaMemGetInfo` reports the whole GPU as total memory. Set the engine's memory fraction from the cap explicitly, such as vLLM's `--gpu-memory-utilization`, as [Deploy Models with GPU Sharing](deploy-models-with-gpu-sharing.mdx#fractions-set-the-engines-memory-setting) shows.
 
 ## Risks and Mitigations
 

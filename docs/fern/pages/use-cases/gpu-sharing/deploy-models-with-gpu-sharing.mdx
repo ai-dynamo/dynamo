@@ -7,16 +7,9 @@ subtitle: Give each Dynamo worker a share of a GPU, deploy two models onto one G
 
 This guide deploys two Qwen3-4B models, each in its own DynamoGraphDeployment (DGD), onto one GPU, with each worker getting half of the GPU. Along the way it explains every field that gives a worker its share, so you can apply the same fields to your own models. Pick the tab for the stack you installed in [Enable GPU Sharing](enable-gpu-sharing.mdx).
 
-The commands use the manifests and scripts in [`examples/gpu-sharing`](https://github.com/ai-dynamo/dynamo/tree/main/examples/gpu-sharing). Run them from that directory in a checkout of the Dynamo repository.
+The commands use the manifests and scripts in [`examples/gpu-sharing`](https://github.com/ai-dynamo/dynamo/tree/main/examples/gpu-sharing). Run them from that directory in a checkout of the Dynamo repository. The commands were written for an A100 40GB; the memory step in each tab shows what to change for other GPUs.
 
-## Prerequisites
-
-- GPU fractions or HAMi, installed as described in [Enable GPU Sharing](enable-gpu-sharing.mdx).
-- A GPU node with at least one free GPU. The commands below were written for an A100 40GB; the memory step in each tab shows what to change for other GPUs.
-- `kubectl` and `helm` with cluster-admin, and egress to Hugging Face and `nvcr.io`.
-- Pods in the target namespace may mount `hostPath` volumes, and the model download runs a root init container. If your cluster enforces the `baseline` or `restricted` Pod Security Standard, use a namespace labeled `pod-security.kubernetes.io/enforce=privileged`, and set `NAMESPACE` for every command.
-
-Pick the GPU node. Every later step uses it:
+Pick a GPU node with at least one free GPU. Every later step uses it:
 
 ```bash
 kubectl get nodes -L nvidia.com/gpu.product,nvidia.com/gpu.count

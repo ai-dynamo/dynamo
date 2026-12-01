@@ -262,48 +262,6 @@ Two stacks can place several pods on one GPU. GPU fractions caps each pod's comp
     kubectl delete pod fraction-smoke-a fraction-smoke-b
     ```
 
-    </Step>
-    <Step title="Prove the compute share is enforced" id="prove-the-compute-share-is-enforced">
-
-    The checks above show what was requested. To show that a pod can't take more than its share, run CUDA's `deviceQuery` sample as a half-GPU pod that tries to raise its own share to 100%:
-
-    ```bash
-    cat <<EOF | kubectl apply -f -
-    apiVersion: v1
-    kind: Pod
-    metadata:
-      name: fraction-devicequery
-      labels:
-        kai.scheduler/queue: default-queue
-      annotations:
-        gpu-fraction: "0.5"
-        nvidia.com/container.main.gpu-compute.mode: sm-sharing
-    spec:
-      schedulerName: kai-scheduler
-      runtimeClassName: nvidia
-      restartPolicy: Never
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 1000
-      containers:
-      - name: main
-        image: nvcr.io/nvidia/k8s/cuda-sample:devicequery
-        env:
-        - name: CUDA_MPS_ACTIVE_THREAD_PERCENTAGE
-          value: "100"
-        securityContext:
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop: ["ALL"]
-    EOF
-
-    kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/fraction-devicequery --timeout=180s
-    kubectl logs fraction-devicequery | grep -E 'Multiprocessors|Result'
-    kubectl delete pod fraction-devicequery
-    ```
-
-    The `Multiprocessors` count must be half the GPU's SMs, despite the override: `(054) Multiprocessors` on an A100 with 108 SMs. The node agent replaces the variable when the container starts, and the MPS server caps the namespace whatever the client asks for.
-
     <Warning>
     Keep `runAsNonRoot: true` on every fractional pod. In multi-user mode the MPS server is owned by root, and a pod running as root can raise its own share or delete a neighbor's namespace. Enforce it with Pod Security Admission or a policy engine.
     </Warning>
@@ -315,7 +273,7 @@ Two stacks can place several pods on one GPU. GPU fractions caps each pod's comp
 
     - Built KAI-Scheduler and the GPU fractioning node agents from their pinned commits.
     - Installed both, with MPS running in multi-user mode on every GPU node.
-    - Proved that two pods share one GPU, and that each pod's compute share holds even when the pod tries to raise it.
+    - Proved that two pods share one GPU, each with its own compute share and memory cap.
 
     ## Uninstall
 
