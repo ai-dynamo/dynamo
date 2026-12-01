@@ -744,7 +744,14 @@ async def get_runtime_config(
     bootstrap_host, bootstrap_port = (
         _get_bootstrap_info_for_config(engine) if engine is not None else (None, None)
     )
-    if bootstrap_host and bootstrap_port:
+    if bootstrap_host and bootstrap_port and dynamo_args.late_bind_decode:
+        # The prefill router reads the bootstrap info from this worker's output.
+        logging.info(
+            "Late-bound decode: not publishing disaggregated endpoint %s:%s",
+            bootstrap_host,
+            bootstrap_port,
+        )
+    elif bootstrap_host and bootstrap_port:
         runtime_config.set_disaggregated_endpoint(bootstrap_host, bootstrap_port)
         logging.info(
             f"Publishing disaggregated endpoint to discovery: "
