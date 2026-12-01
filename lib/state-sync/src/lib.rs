@@ -28,9 +28,3 @@ pub mod membership;
 pub mod metrics;
 pub mod runtime_configs;
 pub mod sequence;
-
-// Only the tracing guard of the shared test helpers is used here.
-#[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../runtime/src/test_utils.rs"]
-mod test_utils;
