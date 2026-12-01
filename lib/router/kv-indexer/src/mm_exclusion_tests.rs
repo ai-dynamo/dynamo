@@ -292,7 +292,12 @@ async fn exclusion_overflow_preserves_the_relay_source_and_text_evictions() {
 
         // Unknown image removals must not hide evictions of text indexed before
         // overflow, including the continuation whose replay was suppressed.
-        let evict = run(&mut normalizer, A, 7, removed(&[E_IX, 4, 5, E_KX, E_T, 7, 6]));
+        let evict = run(
+            &mut normalizer,
+            A,
+            7,
+            removed(&[E_IX, 4, 5, E_KX, E_T, 7, 6]),
+        );
         let mut expected = vec![4, 5, text_ids[1], text_ids[0], text_ids[2], text_ids[3]];
         if capacity == 0 {
             expected.insert(0, E_IX);
