@@ -2391,7 +2391,6 @@ dependencies = [
  "async-trait",
  "bytes",
  "clap",
- "dynamo-discovery",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
@@ -3111,7 +3110,6 @@ name = "dynamo-llm"
 version = "1.8.0"
 dependencies = [
  "anyhow",
- "arc-swap",
  "async-nats",
  "async-stream",
  "async-trait",
@@ -3134,7 +3132,6 @@ dependencies = [
  "dynamo-http-server",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
- "dynamo-kv-indexer",
  "dynamo-kv-router",
  "dynamo-lora",
  "dynamo-metrics",
@@ -3182,7 +3179,6 @@ dependencies = [
  "temp-env",
  "tempfile",
  "thiserror 2.0.18",
- "tmq",
  "tokenizers",
  "tokio",
  "tokio-rustls",

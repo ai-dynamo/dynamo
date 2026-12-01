@@ -52,7 +52,6 @@ dynamo-admission = { workspace = true }
 dynamo-error = { workspace = true, features = ["http"] }
 dynamo-kv-events = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
-dynamo-kv-indexer = { workspace = true, features = ["export"] }
 dynamo-kv-router = { workspace = true, features = ["metrics", "ingest-zmq"] }
 dynamo-lora = { workspace = true }
 dynamo-discovery = { workspace = true }
@@ -70,7 +69,6 @@ dynamo-renderer = { workspace = true }
 
 # workspace
 anyhow = { workspace = true }
-arc-swap = "1.9.1"
 dynamo-protocols = { workspace = true, features = ["protocol-schema"] }
 dynamo-decisions = { workspace = true }
 dynamo-parsers = { workspace = true }
@@ -91,7 +89,6 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-tmq = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true }
