@@ -22,7 +22,7 @@ the raw path alongside the LLM `chat`/`completions`/`embedding`/etc.
 
 ## Worker-Side Services
 
-Besides the engine contract and `Worker`, this crate owns the worker-side services moved out of `dynamo-llm` (`admission_gate`, `first_token`, `kv_publisher`, `fpm_publisher`) so workers do not link the frontend.
+Besides the engine contract and `Worker`, this crate owns the worker-side services moved out of `dynamo-llm` and `dynamo-state-sync` (`admission_gate`, `first_token`, `kv_publisher` including `worker_query_endpoint`, `fpm_publisher`) so workers do not link the frontend.
 
 - **Layering.** Must not depend on `dynamo-llm`, `dynamo-kv-state-agent`, or any crate above it, even in `[dev-dependencies]`; `dynamo-llm` and `dynamo-kv-state-agent` depend on this crate. Verify with `cargo tree -p dynamo-backend-common | grep dynamo-llm` (must print nothing).
 - **No re-exports in `dynamo-llm`.** Callers import `dynamo_backend_common::{admission_gate, first_token, fpm_publisher, kv_publisher}` directly; `dynamo-backend-common` keeps its own engine-facing re-exports (`FirstTokenNotifier`, `KvEventPublisher`).

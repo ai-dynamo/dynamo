@@ -16,7 +16,8 @@ autoexamples = false
 [features]
 # Enables the conformance test kit (testing.rs) and test-only handles used by
 # cross-crate tests (`first_token::FirstTokenSource::from_publisher`,
-# `direct::DirectDispatch::stopped`, `direct::serve_direct_engines_with_shutdown_drain`).
+# `direct::DirectDispatch::stopped`, `direct::serve_direct_engines_with_shutdown_drain`,
+# `kv_publisher::KvStateAgentStatusCell::snapshot`).
 # Intended for `[dev-dependencies]` — adds no weight to production binaries.
 testing = []
 # Enables NATS-backed integration tests (e.g. the on_endpoint_ready handoff).
@@ -40,6 +41,7 @@ dynamo-rl = { workspace = true }
 dynamo-router-protocol = { workspace = true }
 
 anyhow = { workspace = true }
+arc-swap = "1.9.1"
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }

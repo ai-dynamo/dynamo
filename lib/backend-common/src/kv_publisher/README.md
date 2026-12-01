@@ -19,6 +19,7 @@ processor publishes normalized events through the configured event plane.
 - `sinks.rs`: applies events to the local worker indexer and publishes them
   externally.
 - `worker_metrics.rs`: emits worker-local runtime metrics.
+- `worker_query_endpoint.rs`: serves the local worker indexer to routers for KV index recovery (client is `dynamo-state-sync`, `indexer/recovery/worker_query.rs`; shared stream item is `dynamo_state_sync::indexer::WorkerKvQueryReply`).
 
 The KV state agent (`lib/kv-state-agent`, crate `dynamo-kv-state-agent`) reuses the decode step of `zmq_listener.rs`, `PlacementEventCoalescer` in `batching.rs`, `EventDedupFilter` in `dynamo_kv_events::zmq_wire`, and the local admission and event-plane sink in `sinks.rs`; it does not run `event_processor.rs`.
 
