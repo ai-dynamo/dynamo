@@ -54,8 +54,8 @@ use dynamo_model_card::{
     model_type::{ModelInput, ModelType},
     router_config::RouterConfig,
 };
+use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_preprocessor::backend::Backend;
-use dynamo_preprocessor::{OpenAIPreprocessor, prompt::prompt_formatter_from_mdc};
 use dynamo_router_host::{
     EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, role_routing,
     worker_set_target::CommittedWorkerSetTarget,

@@ -2941,10 +2941,10 @@ mod tests {
 
     #[tokio::test]
     async fn image_omission_follows_selected_deployment_and_pipeline_peers() {
-        use crate::discovery::{CommittedWorkerSetTarget, WorkerSetTarget};
-        use crate::kv_router::prefill_router::PrefillRouterLifecycle;
-        use crate::kv_router::{EncoderRouter, PrefillRouter};
         use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
+        use dynamo_router_host::prefill_router::PrefillRouterLifecycle;
+        use dynamo_router_host::worker_set_target::{CommittedWorkerSetTarget, WorkerSetTarget};
+        use dynamo_router_host::{EncoderRouter, PrefillRouter};
         use dynamo_runtime::distributed::DistributedConfig;
         use dynamo_runtime::pipeline::network::Ingress;
         use dynamo_runtime::{DistributedRuntime, Runtime};
@@ -2966,16 +2966,16 @@ mod tests {
         let (_activation_tx, activation_rx) = tokio::sync::oneshot::channel();
         let prefill = PrefillRouter::new(
             activation_rx,
-            Arc::new(crate::discovery::ModelManager::new()),
+            Arc::new(crate::ModelManager::new()),
             dynamo_runtime::pipeline::RouterMode::RoundRobin,
             1,
             None,
             None,
             None,
-            crate::session_affinity::SessionAffinityMode::Hard,
+            dynamo_router_host::session_affinity::SessionAffinityMode::Hard,
             "test".to_string(),
             "text".to_string(),
-            crate::discovery::LoadThresholdHandle::new(Default::default()),
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
             tokio_util::sync::CancellationToken::new(),
         );
         let encoder = EncoderRouter::new("test".into(), "text".into());

@@ -1754,7 +1754,7 @@ mod tests {
                 value,
             );
         }
-        desired.excludes_images = crate::discovery::worker_set::card_excludes_images(card);
+        desired.excludes_images = crate::worker_set::card_excludes_images(card);
         desired.mdc_checksum = card.mdcsum().to_string();
         desired
     }

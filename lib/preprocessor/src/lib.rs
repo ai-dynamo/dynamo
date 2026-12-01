@@ -3045,7 +3045,11 @@ impl OpenAIPreprocessor {
         mdc: ModelDeploymentCard,
         tokenizer: dynamo_tokenizers::Tokenizer,
         speculative_prefill_cancel: Option<CancellationToken>,
-        runtime_configs: Option<RuntimeConfigWatch>,
+        runtime_configs: Option<
+            tokio::sync::watch::Receiver<
+                HashMap<u64, dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig>,
+            >,
+        >,
     ) -> Result<Arc<Self>> {
         let (PromptFormatter::OAI(formatter), prompt_tool_history) =
             prompt_formatter_with_history_from_mdc(&mdc)?;

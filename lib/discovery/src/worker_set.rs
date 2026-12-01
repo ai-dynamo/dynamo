@@ -34,7 +34,8 @@ use dynamo_frontend_protocols::types::{
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_router_host::{
-    EncoderRouter, prefill_router::PrefillRouterLifecycle,
+    EncoderRouter,
+    prefill_router::PrefillRouterLifecycle,
     worker_set_target::{CommittedWorkerSetTarget, RouterTargetState, WorkerSetTarget},
 };
 use dynamo_state_sync::load::{LoadThresholdHandle, RoutingLoadContext};

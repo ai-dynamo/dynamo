@@ -708,9 +708,7 @@ mod tests {
     #[test]
     fn local_load_observation_sets_worker_gauges() {
         let sink = SenderLoadSink {
-            sender: dynamo_state_sync::load::SchedulerLoadSender::disabled(
-                CancellationToken::new(),
-            ),
+            sender: dynamo_state_sync::load::SchedulerLoadSender::disabled(CancellationToken::new()),
             worker_type: "decode",
         };
         sink.observe_local_load(

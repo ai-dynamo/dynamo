@@ -20,8 +20,8 @@ use dynamo_frontend_protocols::types::{
 use dynamo_frontend_protocols::worker::llm_backend::{BackendOutput, PreprocessedRequest};
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::{model_card::ModelDeploymentCard, request_template::RequestTemplate};
+use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_preprocessor::backend::{Backend, ExecutionContext};
-use dynamo_preprocessor::{OpenAIPreprocessor, prompt::prompt_formatter_from_mdc};
 use dynamo_runtime::{
     DistributedRuntime,
     engine::{AsyncEngineStream, Data},
