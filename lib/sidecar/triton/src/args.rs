@@ -209,7 +209,9 @@ pub(crate) struct Args {
 }
 
 impl Args {
-    /// Fold `--grpc-endpoint` and `--http-endpoint` into `--grpc` and `--http`, trim model names, and reject a model passed to both `--classify` and `--embeddings`.
+    /// Fold `--grpc-endpoint` and `--http-endpoint` into `--grpc` and `--http`, and trim model names.
+    ///
+    /// The engine options' `validate()` rejects a model passed to both `--classify` and `--embeddings`.
     pub(crate) fn validate(&mut self) -> Result<(), String> {
         self.validate_with_env(|name| std::env::var(name).ok())
     }
@@ -274,15 +276,6 @@ impl Args {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-        }
-        if let Some(model) = self
-            .classify_models
-            .iter()
-            .find(|model| self.embeddings_models.contains(model))
-        {
-            return Err(format!(
-                "Triton model '{model}' is passed to both --classify and --embeddings; serve it through one"
-            ));
         }
         Ok(())
     }
@@ -816,7 +809,8 @@ mod tests {
             "b",
         ])
         .unwrap();
-        let error = args.validate_with_env(no_env).unwrap_err();
+        args.validate_with_env(no_env).unwrap();
+        let error = args.engine_options().validate().unwrap_err().to_string();
         assert!(error.contains("'b'"), "{error}");
         for removed in ["--task", "--classify-input-name"] {
             assert!(

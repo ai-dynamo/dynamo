@@ -27,13 +27,14 @@ pub fn run() -> anyhow::Result<()> {
     let matches = Args::command().get_matches();
     let mut args = Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     args.validate().map_err(anyhow::Error::msg)?;
+    let options = args.engine_options();
+    options.validate()?;
     // Logging starts with the runtime, after parsing, so `run` logs these.
     let parsed_values = args.parsed_values(&matches);
     for (name, value) in args.endpoint_env() {
         // SAFETY: `main` calls `run` first, and this runs before `run_with_drt` starts the Tokio runtime, while the process has one thread.
         unsafe { std::env::set_var(name, value) };
     }
-    let options = args.engine_options();
     // The shared runner races `bootstrap` against SIGTERM and SIGINT, so a signal stops the sidecar while it is still connecting to Triton.
     dynamo_sidecar_common::run_with_drt(
         options.worker.runtime.clone(),
