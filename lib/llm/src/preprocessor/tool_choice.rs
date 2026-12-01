@@ -13,7 +13,6 @@ use crate::preprocessor::structural_tag::{
 use crate::preprocessor::{OpenAIPreprocessor, PromptReasoningPrefill};
 use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
 use dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::is_beam_parser;
-#[cfg(test)]
 use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
 use dynamo_frontend_protocols::openai::common_ext::CommonExtProvider;
 use dynamo_frontend_protocols::openai::tools::{
