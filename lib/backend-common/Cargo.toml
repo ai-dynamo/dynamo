@@ -47,6 +47,7 @@ tracing-opentelemetry = { workspace = true }
 
 [dev-dependencies]
 dynamo-metrics = { workspace = true }
+dynamo-discovery = { workspace = true }
 reqwest = { workspace = true }
 rmp-serde = { workspace = true }
 serde_json = { workspace = true }

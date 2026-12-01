@@ -49,9 +49,10 @@ depend on is in [`../AGENTS.md`](../AGENTS.md).
 - `lora_routing.rs`, `routing_policy.rs`: the hosted candidate policy and the KV admission
   policy hooks, and their LoRA implementations.
 
-Two neighbours stay in `dynamo-llm` under `lib/llm/src/kv_router/`: `publisher/`, the
-worker-side KV event publisher, and `shared_cache.rs`, the HiCache shared KV cache client
-(SGLang + Mooncake), which the model manager builds and hands `KvRouter` as a `SharedKvCache`.
+Two neighbours live elsewhere: the worker-side KV event publisher stays in `dynamo-llm`
+(`lib/llm/src/kv_router/publisher/`), and `lib/discovery/src/shared_cache.rs` in
+`dynamo-discovery` is the HiCache shared KV cache client (SGLang + Mooncake), which the model
+manager builds and hands `KvRouter` as a `SharedKvCache`.
 
 The state these stages read is kept up to date by the crate `dynamo-state-sync`
 ([`lib/state-sync`](../../state-sync/AGENTS.md)), not by this crate:
@@ -67,7 +68,7 @@ The state these stages read is kept up to date by the crate `dynamo-state-sync`
   runtime configs.
 - `metrics.rs`: Prometheus metrics of the above.
 
-`lib/llm/src/scheduler_load.rs` publishes the router's scheduler load for the Pool Relay.
+`lib/discovery/src/scheduler_load.rs` publishes the router's scheduler load for the Pool Relay.
 
 ## Guardrails
 
@@ -94,10 +95,10 @@ The state these stages read is kept up to date by the crate `dynamo-state-sync`
   cancellation, or prefill activation.
 - `dynamo-state-sync` is below this crate and cannot import it. Pass what it needs in, as `KvRouter`
   does with the router-mode selectors of the remote indexer.
-- This crate does not depend on `dynamo-llm`: not on `discovery`, `entrypoint`, `http`,
-  `pool_relay`, `scheduler_load` or the publisher. Discovery builds the routers and passes in
-  what they need from above: the model manager as `PrefillEndpointProvider`, and the Pool
-  Relay's scheduler-load publisher as `SchedulerLoadPublisher`.
+- This crate does not depend on `dynamo-discovery` or `dynamo-llm`: not on the model catalog,
+  `entrypoint`, `http`, `pool_relay` or the publisher. The catalog builds the routers and passes
+  in what they need from above: the model manager as `PrefillEndpointProvider`, and its
+  scheduler-load publisher as `SchedulerLoadPublisher`.
 
 ## Performance
 

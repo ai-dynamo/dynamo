@@ -7,10 +7,7 @@
 //! distributed LLM inference solutions.
 
 pub mod admission_gate;
-mod chat_input;
 pub mod common;
-pub mod discovery;
-pub mod engines;
 pub mod entrypoint;
 pub mod first_token;
 pub mod fpm_publisher;
@@ -24,7 +21,6 @@ pub mod lora;
 pub mod mocker;
 pub mod namespace;
 pub mod pool_relay;
-pub mod scheduler_load;
 pub use dynamo_tokenizers as tokenizers;
 pub use dynamo_tokenizers::{file_json_field, log_json_err};
 pub mod utils;

@@ -12,10 +12,8 @@ use std::sync::Arc;
 
 use dynamo_scheduler::host::PrefillLoadEstimator;
 
-use crate::{
-    admission_gate::WorkerAdmissionGate, discovery::ChatEngineFactoryCallback,
-    engines::StreamingEngine,
-};
+use crate::admission_gate::WorkerAdmissionGate;
+use dynamo_discovery::{ChatEngineFactoryCallback, engines::StreamingEngine};
 use dynamo_model_card::local_model::LocalModel;
 use dynamo_preprocessor::backend::ExecutionContext;
 

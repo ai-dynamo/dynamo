@@ -104,7 +104,7 @@ mod tests {
     fn native_policy_follows_the_card_for_token_and_text_input() {
         let mut card = ModelDeploymentCard::load_from_disk(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/data/sample-models/mock-mistral-tekken"),
+                .join("../llm/tests/data/sample-models/mock-mistral-tekken"),
             None,
         )
         .unwrap();

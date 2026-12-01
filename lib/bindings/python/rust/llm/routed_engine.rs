@@ -10,10 +10,10 @@ use tokio_stream::StreamExt;
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+use dynamo_discovery::PrefillRoutedEngine;
 use dynamo_frontend_protocols::nvext::SESSION_AFFINITY_CONTEXT_KEY;
 use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
-use dynamo_llm::discovery::PrefillRoutedEngine;
 use dynamo_runtime::logging::{DistributedTraceContext, otel_parent_context_from_distributed};
 use dynamo_runtime::pipeline::{AsyncEngineContextProvider, SingleIn};
 use dynamo_runtime::protocols::annotated::Annotated as RsAnnotated;

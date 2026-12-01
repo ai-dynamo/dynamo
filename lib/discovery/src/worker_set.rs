@@ -17,7 +17,7 @@ use dynamo_runtime::protocols::EndpointId;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::{chat_input::ChatInputPolicy, discovery::allocator::AllocatorTrimOnDrop};
+use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
 use dynamo_frontend_protocols::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
@@ -758,7 +758,7 @@ mod tests {
         let card = ModelDeploymentCard::load_from_disk(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/tests/data/sample-models/mock-mistral-tekken"
+                "/../llm/tests/data/sample-models/mock-mistral-tekken"
             ),
             None,
         )

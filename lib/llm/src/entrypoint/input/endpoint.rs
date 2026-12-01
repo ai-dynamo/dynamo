@@ -5,10 +5,10 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use crate::{
     admission_gate::AdmissionEngine,
-    engines::StreamingEngineAdapter,
     first_token::{FirstTokenNotifier, FirstTokenSource},
     worker_type::WorkerType,
 };
+use dynamo_discovery::engines::StreamingEngineAdapter;
 use dynamo_frontend_protocols::types::{
     Annotated,
     openai::chat_completions::{
@@ -299,7 +299,7 @@ mod integration_tests {
             .map_err(|e| anyhow::anyhow!("Failed to create distributed runtime: {}", e))?;
 
         let engine_config = EngineConfig::InProcessText {
-            engine: crate::engines::make_echo_engine(),
+            engine: dynamo_discovery::engines::make_echo_engine(),
             model: Box::new(
                 dynamo_model_card::local_model::LocalModelBuilder::default()
                     .model_name(Some("test-model".to_string()))

@@ -1300,7 +1300,7 @@ pub(crate) fn engine_error(error: pb::EngineError) -> DynamoError {
         )),
         // The handoff named a context worker this engine could not reach or
         // whose session is gone. Migration is linked above the prefill router
-        // (`lib/llm/src/discovery/pipeline.rs:306-310`), so a retry would re-run
+        // (`lib/discovery/src/pipeline.rs:306-310`), so a retry would re-run
         // prefill and get a fresh handoff rather than replay this one -- this
         // is recoverable in principle. Kept non-migratable for now because the
         // common cause is a transceiver both engines lack, where retrying

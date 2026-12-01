@@ -633,11 +633,11 @@ fn error(error_type: ErrorType, message: impl Into<String>) -> DynamoError {
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    use dynamo_discovery::{ModelManager, ModelWatcher};
     use dynamo_frontend_protocols::types::openai::chat_completions::{
         NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
     };
     use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
-    use dynamo_llm::discovery::{ModelManager, ModelWatcher};
     use dynamo_metrics::request::Metrics;
     use dynamo_model_card::router_config::RouterConfig;
     use dynamo_runtime::Runtime;

@@ -10,6 +10,7 @@ members = [
     "lib/preprocessor",
     "lib/state-sync",
     "lib/router-host",
+    "lib/discovery",
     "lib/lora",
     "lib/rl",
     "lib/runtime",
@@ -107,6 +108,7 @@ dynamo-telemetry = { path = "lib/telemetry", version = "1.8.0" }
 dynamo-preprocessor = { path = "lib/preprocessor", version = "1.8.0" }
 dynamo-state-sync = { path = "lib/state-sync", version = "1.8.0" }
 dynamo-router-host = { path = "lib/router-host", version = "1.8.0" }
+dynamo-discovery = { path = "lib/discovery", version = "1.8.0" }
 dynamo-metrics = { path = "lib/metrics", version = "1.8.0" }
 dynamo-data-gen = { path = "lib/data-gen", version = "1.8.0" }
 dynamo-admission = { path = "lib/router/admission", version = "1.8.0" }

@@ -4,7 +4,7 @@
 
 ## Rules
 
-- **Layering.** Must not depend on `dynamo-llm` or any crate above it. Discovery (`dynamo_llm::discovery`) builds the routers and passes caller-owned hooks in as arguments (`PrefillEndpointProvider`, `SchedulerLoadPublisher`, `SharedKvCache`). The worker-side KV event publisher (`dynamo_llm::kv_router::publisher`) and HiCache client (`dynamo_llm::kv_router::shared_cache`) stay in `dynamo-llm`.
+- **Layering.** Must not depend on `dynamo-discovery`, `dynamo-llm`, or any crate above them. The model catalog (`dynamo-discovery`, `lib/discovery`) builds the routers and passes caller-owned hooks in as arguments (`PrefillEndpointProvider`, `SchedulerLoadPublisher`, `SharedKvCache`). The HiCache client is `dynamo_discovery::shared_cache`; the worker-side KV event publisher (`dynamo_llm::kv_router::publisher`) stays in `dynamo-llm`.
 - **No re-exports.** Hosts (`dynamo-llm`, Python bindings, Runtime EPP) import `dynamo_router_host` directly; `dynamo-llm` does not re-export it.
 - **Contracts.** Preserve selection, booking/release ordering, cancellation budgets, session affinity, migration, and hop activation semantics across refactors. Prometheus metric names/labels, log message text, and environment variables defined here are operational contracts.
 - **Log targets.** Module-path log statements report `dynamo_router_host::...` (the crate root logs as `dynamo_router_host`). Use `DYN_LOG=dynamo_router_host=debug` for `[ROUTING]` diagnostics.

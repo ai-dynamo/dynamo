@@ -90,7 +90,7 @@ pub async fn completion_response_stream(
         .manager()
         .get_completions_engine_with_parsing(model)
         .map_err(|e| match e {
-            crate::discovery::ModelManagerError::ModelUnavailable(_) => {
+            dynamo_discovery::ModelManagerError::ModelUnavailable(_) => {
                 Status::unavailable("model temporarily unavailable")
             }
             _ => Status::not_found("model not found"),
