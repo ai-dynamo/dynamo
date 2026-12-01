@@ -2502,9 +2502,6 @@ dependencies = [
  "dynamo-discovery",
  "dynamo-error",
  "dynamo-frontend-protocols",
- "dynamo-global-common",
- "dynamo-global-discovery-client",
- "dynamo-global-view-broadcaster",
  "dynamo-http-server",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
@@ -2529,7 +2526,6 @@ dependencies = [
  "dynamo-telemetry",
  "dynamo-tokenizers",
  "futures",
- "futures-util",
  "half",
  "http-body-util",
  "image",
@@ -2544,7 +2540,6 @@ dependencies = [
  "rmp-serde",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
  "tmq",
@@ -2555,8 +2550,6 @@ dependencies = [
  "tokio-util",
  "tonic 0.13.1",
  "tonic-build 0.13.1",
- "tonic-health 0.13.1",
- "tonic-reflection",
  "tower",
  "tower-http",
  "tracing",
@@ -2565,7 +2558,6 @@ dependencies = [
  "utoipa-swagger-ui",
  "uuid",
  "validator",
- "xxhash-rust",
  "zmq",
 ]
 
@@ -2783,6 +2775,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-pool-relay"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "async-stream",
+ "async-trait",
+ "blake3",
+ "bytes",
+ "dynamo-global-common",
+ "dynamo-global-discovery-client",
+ "dynamo-global-view-broadcaster",
+ "dynamo-kv-events",
+ "dynamo-kv-hashing",
+ "dynamo-kv-indexer",
+ "dynamo-metrics",
+ "dynamo-model-card",
+ "dynamo-router-protocol",
+ "dynamo-runtime",
+ "dynamo-slot-tracker",
+ "dynamo-state-sync",
+ "futures",
+ "futures-util",
+ "oneshot",
+ "parking_lot",
+ "prost 0.13.5",
+ "rand 0.9.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic 0.13.1",
+ "tonic-build 0.13.1",
+ "tonic-health 0.13.1",
+ "tonic-reflection",
+ "tracing",
+ "url",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "dynamo-preprocessor"
 version = "1.8.0"
 dependencies = [
@@ -2898,6 +2934,7 @@ dependencies = [
  "dynamo-mocker",
  "dynamo-model-card",
  "dynamo-parsers",
+ "dynamo-pool-relay",
  "dynamo-preprocessor",
  "dynamo-router-host",
  "dynamo-router-policies",

@@ -7,7 +7,7 @@
 - **Layering.** Must not depend on `dynamo-llm`, `dynamo-discovery`, or any crate above them. Callers (router host, `dynamo-discovery`, worker-side publisher, Pool Relay, session affinity, LoRA) pass what this crate needs as arguments, such as the router-mode selectors for the remote indexer.
 - **No re-exports.** Hosts and sidecars import `dynamo_state_sync` directly; `dynamo-llm` does not re-export it.
 - **Wire compatibility.** Workers, routers, and state agents serialize and deserialize wire types and event-plane subjects defined here (`ActiveLoad`, `WorkerKvQueryReply`, `MultimodalEmbeddingCacheEvent`, `KvStateAttachmentIntent`, `KvSourceAdvertisement`, etc.). Treat them as cross-process wire contracts under the [N-2 worker/frontend compatibility rules](../llm/AGENTS.md#n-2-worker--frontend-compatibility). Metric names, labels, and event-plane subjects are operational contracts; do not change them in refactors.
-- **Features.** `ckf-diagnostics` gates pull-only worker query health snapshots (forwarded by `dynamo-llm`). `testing` exports test fixtures and test-only handles for `dynamo-llm`'s tests; enable it only from `[dev-dependencies]`.
+- **Features.** `ckf-diagnostics` gates pull-only worker query health snapshots (forwarded by `dynamo-pool-relay`). `testing` exports test fixtures and test-only handles for `dynamo-llm`'s tests; enable it only from `[dev-dependencies]`.
 - **ZMQ and event-plane tests.** Several tests bind local ports and can fail inside a sandbox or under heavy parallelism; rerun a failing one alone before treating it as a regression.
 
 ## Performance
