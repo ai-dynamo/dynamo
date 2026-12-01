@@ -180,7 +180,9 @@ def _new_decode_handler(engine: Any, serving_mode: DisaggregationMode):
     handler._mm_hashes_supported = False
     handler._routed_experts_kwargs = {}
     _stub_generate_dependencies(handler)
-    handler._build_sampling_params = lambda request: {"max_new_tokens": 1}
+    handler._build_sampling_params = lambda request, input_param=None: {
+        "max_new_tokens": 1
+    }
     handler._build_logprob_kwargs = lambda request: {}
     handler._metadata_uploader_from_request = lambda request: None
 

@@ -2170,7 +2170,7 @@ def test_build_sampling_params_rl_token_in_keeps_existing_limit(extra_args):
     )
 
 
-def _token_request(max_tokens, *, request_type=None, min_tokens=None):
+def _ceiling_request(max_tokens, *, request_type=None, min_tokens=None):
     return {
         "token_ids": [1, 2, 3, 4],
         "sampling_options": {},
@@ -2192,7 +2192,7 @@ def test_token_builder_resolves_ceiling_before_context_validation(requested, exp
     from dynamo.vllm.handlers import build_sampling_params
 
     params = build_sampling_params(
-        _token_request(requested), {}, model_max_len=262_144, max_output_tokens=32
+        _ceiling_request(requested), {}, model_max_len=262_144, max_output_tokens=32
     )
     assert params.max_tokens == expected
     assert params.ignore_eos is True
@@ -2202,7 +2202,7 @@ def test_token_builder_keeps_remaining_context_below_ceiling():
     from dynamo.vllm.handlers import build_sampling_params
 
     params = build_sampling_params(
-        _token_request(None), {}, model_max_len=20, max_output_tokens=32
+        _ceiling_request(None), {}, model_max_len=20, max_output_tokens=32
     )
     assert params.max_tokens == 16
 
@@ -2212,7 +2212,7 @@ def test_token_builder_keeps_completions_default_below_ceiling(requested, expect
     from dynamo.vllm.handlers import build_sampling_params
 
     params = build_sampling_params(
-        _token_request(requested, request_type="completions"),
+        _ceiling_request(requested, request_type="completions"),
         {},
         model_max_len=4096,
         max_output_tokens=32,
@@ -2241,7 +2241,7 @@ def test_worker_ceiling_rejects_incompatible_minimum():
 
     with pytest.raises(InvalidArgument):
         build_sampling_params(
-            _token_request(1_000_000, min_tokens=131073),
+            _ceiling_request(1_000_000, min_tokens=131073),
             {},
             model_max_len=2_000_000,
             max_output_tokens=131072,

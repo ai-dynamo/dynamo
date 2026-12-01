@@ -182,7 +182,9 @@ def decode_cancellation_case(monkeypatch):
     handler._enable_frontend_decoding = False
     handler._mm_hashes_supported = False
     handler._get_input_param = lambda request: {"input_ids": [1]}
-    handler._build_sampling_params = lambda request: {"max_new_tokens": 1}
+    handler._build_sampling_params = lambda request, input_param=None: {
+        "max_new_tokens": 1
+    }
     handler._build_logprob_kwargs = lambda request: {}
     handler._resolve_lora = lambda request: None
     handler._priority_kwargs = lambda priority: {}
@@ -560,7 +562,7 @@ async def test_parallel_sampling_does_not_guess_sglang_child_request_ids(
 ):
     case = decode_cancellation_case
     case.handler.serving_mode = DisaggregationMode.AGGREGATED
-    case.handler._build_sampling_params = lambda request: {
+    case.handler._build_sampling_params = lambda request, input_param=None: {
         "max_new_tokens": 1,
         "n": 3,
     }
