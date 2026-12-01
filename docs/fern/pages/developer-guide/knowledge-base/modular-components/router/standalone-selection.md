@@ -557,7 +557,7 @@ To monitor for lost updates, poll `GET /loads` on each replica every few seconds
 
 | Field | Where | Meaning |
 |---|---|---|
-| `oldest_request_age_secs` | Each worker row; absent when the worker has no active request | Seconds since the oldest request still counted on that worker was admitted. A value well above your longest real request means the load is left over. |
+| `oldest_request_age_secs` | Each worker row with an active request. Treat it as optional: the age is read after the counts, so a request that finishes in between leaves a row with `active_requests` above `0` and no age | Seconds since the oldest request still counted on that worker was admitted. A value well above your longest real request means the load is left over. |
 | `expired_requests` | Each model and routing group | Requests removed by expiry since the selector started. With the expiry set above your longest request, each one is a request whose `DELETE` never arrived, so a rising count means updates are being lost. A count that rises on one replica only suggests that replica is missing updates; a count that rises on every replica suggests the caller is not sending the `DELETE`. The counts are totals, so they point to a cause without proving it. |
 
 Set `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` above your longest expected request. Expiry measures age from admission, so a lower value also removes requests that are still running.
@@ -645,8 +645,8 @@ replica-sync peers. They do not alter the HTTP indexer-recovery peers.
 ## Inspection APIs
 
 - `GET /loads` returns active-load snapshots, optionally filtered by
-  `model_name` and `routing_group`. Each worker row carries
-  `oldest_request_age_secs` and each partition carries `expired_requests`; see
+  `model_name` and `routing_group`. Each worker row with an active request
+  carries `oldest_request_age_secs` and each partition carries `expired_requests`; see
   [When an update is lost](#when-an-update-is-lost).
 - `POST /potential_loads` estimates worker load for a prompt without selection.
 - `POST /overlap_scores` returns per-worker/per-rank tiered overlap rows.

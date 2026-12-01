@@ -900,7 +900,8 @@ pub struct WorkerLoadInspection {
     #[serde(flatten)]
     pub load: PotentialLoad,
     /// Seconds since the oldest request still counted on this worker was admitted. Absent
-    /// when the worker has no active request.
+    /// when the worker has no active request. It is read after `load`, so a request that
+    /// finishes in between leaves a row with `active_requests` above 0 and no age.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oldest_request_age_secs: Option<u64>,
 }
