@@ -1,6 +1,6 @@
 # lib/discovery
 
-`dynamo-discovery` owns the frontend's model catalog: `ModelWatcher` admits discovered workers into WorkerSets through `ModelDiscoveryController` and builds each WorkerSet's routed pipeline (`pipeline`), while `ModelManager` holds the resulting models, WorkerSets, routers, and LoRA state. It also houses the catalog-started neighbors (`shared_cache`, `scheduler_load`, `lora`, `chat_input`, `engines`, and `readiness`). Read [`src/AGENTS.md`](src/AGENTS.md) before changing WorkerSet admission, succession, or readiness.
+`dynamo-discovery` owns the frontend's model catalog: `ModelWatcher` admits discovered workers into WorkerSets through `ModelDiscoveryController` and builds each WorkerSet's routed pipeline (`pipeline`), while `ModelManager` holds the resulting models, WorkerSets, routers, and LoRA state. It also houses the catalog-started neighbors (`shared_cache`, `scheduler_load`, `lora`, `chat_input`, and `engines`). Read [`src/AGENTS.md`](src/AGENTS.md) before changing WorkerSet admission, succession, or readiness.
 
 ## Rules
 

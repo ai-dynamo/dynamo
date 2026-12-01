@@ -71,11 +71,11 @@ use dynamo_state_sync::{
 use super::pipeline::{
     ChatEngineFactoryCallback, build_preprocessed_routing_with_session_affinity_mode,
 };
-use super::readiness::normalize_legacy_prefill_topology;
 use super::{
     ModelManager,
     controller::{ControllerHost, DesiredInstance, GroupKey, GroupSpec, ModelDiscoveryController},
 };
+use dynamo_model_card::readiness::normalize_legacy_prefill_topology;
 use dynamo_runtime::namespace::{NamespaceFilter, NamespacePrefixMode};
 use tokio_util::sync::CancellationToken;
 
