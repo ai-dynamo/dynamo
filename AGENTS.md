@@ -11,7 +11,7 @@ SPDX-License-Identifier: Apache-2.0
 
 | Path | Contents |
 |------|----------|
-| `lib/` | Rust crates, including `runtime`, `llm`, `kv-router`, `kvbm-*`, `mocker`, `sidecar/*` (engine gRPC sidecars), and `bindings/python` (the PyO3 extension, built with maturin, outside the Cargo workspace) |
+| `lib/` | Rust crates, including `runtime`, `llm`, `kv-router`, `mocker`, `backends/*` (the SGLang and vLLM engines and their `/generate` formats), `sidecar/*` (engine gRPC sidecars), and `bindings/python` (the PyO3 extension, built with maturin, outside the Cargo workspace) |
 | `components/src/dynamo/` | Python packages: `frontend`, `planner`, `router`, `vllm`/`sglang`/`trtllm`/`tokenspeed` backends, `mocker`, `profiler`, and more |
 | `deploy/` | Kubernetes `operator`, Helm charts, `inference-gateway` ext-proc, `observability` |
 | `container/` | Dockerfiles and build scripts for runtime and dev images |
@@ -187,15 +187,13 @@ cargo clippy --locked --no-deps -p dynamo-kv-router --all-targets -- -D warnings
 - **Don't set `RUSTFLAGS`.** It replaces the flags in [`.cargo/config.toml`](.cargo/config.toml)
   and rebuilds every dependency, and unsetting it rebuilds them again.
 - **Build the sidecars with one `-p` set:**
-  `-p dynamo-vllm-sidecar -p dynamo-sglang-sidecar -p dynamo-trtllm-sidecar -p dynamo-lpx-sidecar -p dynamo-sidecar-testkit`.
-  A different set changes features and rebuilds `dynamo-llm`.
+  `-p dynamo-vllm-sidecar -p dynamo-sglang-sidecar -p dynamo-trtllm-sidecar -p dynamo-lpx-sidecar -p dynamo-sidecar-testkit -p dynamo-sglang -p dynamo-vllm`.
+  A different set changes features and rebuilds `dynamo-llm`. The last two hold the SGLang and vLLM engines and their unit tests.
 - **Reuse your worktree.** A new one starts with an empty build cache (last row of the table).
 - **Profiling:** `--profile profiling` is release with symbols; `-p dynamo-llm --features nvtx`
   adds NVTX ranges.
 - CI's non-default feature checks are in [`pre-merge.yml`](.github/workflows/pre-merge.yml).
   Each is a separate cold build (about 4 min), so run only the one you touched.
-
-On macOS, build and test `dynamo-llm` with `--no-default-features` unless you need `block-manager`.
 
 ### Python tests
 

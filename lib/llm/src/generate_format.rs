@@ -4,9 +4,9 @@
 //! Engine-native `/generate` formats.
 //!
 //! A [`GenerateFormat`] owns one `/generate` wire format end to end: it turns
-//! a client body into the routed request and assembles the worker's responses
-//! into unary or streamed client output. The frontend reads no request or
-//! response field.
+//! a client body into the routed request, joins the worker's responses into
+//! client responses, and continues migrated requests. The frontend reads no
+//! request or response field.
 //!
 //! Formats are statically linked plugins. A host builds a registry through its
 //! catalog and calls [`install`]; `DYN_GENERATE_FORMAT` selects
@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use dynamo_runtime::error::DynamoError;
 use serde_json::{Value, json};
 
-use crate::protocols::common::llm_backend::{LLMEngineOutput, PreprocessedRequest};
+use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
 
 mod error;
 pub use error::{ErrorPhase, WorkerError};
@@ -91,7 +91,7 @@ impl From<JsonRejection> for ClientError {
     fn from(error: JsonRejection) -> Self {
         // vLLM used Axum's extractor plus the OpenAI 422-to-400 middleware.
         if error.status() == StatusCode::UNPROCESSABLE_ENTITY {
-            crate::http::service::metrics::record_failure(
+            dynamo_metrics::request::record_failure(
                 &DynamoError::builder()
                     .class(dynamo_runtime::error::ErrorClass::InvalidRequest)
                     .build(),
@@ -122,9 +122,15 @@ impl From<JsonRejection> for ClientError {
 /// The worker set chosen to serve a request.
 pub struct Worker<'a> {
     pub model: &'a str,
+    /// What it advertises under
+    /// [`dynamo_model_card::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY`];
+    /// `Null` when nothing.
+    pub engine_info: &'a Value,
     pub kv_cache_block_size: u32,
     pub lora_name: Option<&'a str>,
     pub tower_connector_lora_enabled: bool,
+    /// The workers advertise `VLLM_GENERATE_CONTENT_PARTS_CAPABILITY`.
+    pub supports_content_parts: bool,
 }
 
 /// A started client request.
@@ -148,7 +154,9 @@ pub struct Bound {
     pub exchange: Box<dyn GenerateExchange>,
 }
 
-/// One client request. Output callbacks run in stream order, never concurrently.
+/// One client request across every attempt. Dynamo calls these in stream
+/// order and never concurrently; [`Self::migrate`] runs only after every
+/// delivered output has passed through [`Self::chunk`].
 pub trait GenerateExchange: Send {
     /// One item of the worker stream; `prefill` marks prefill's final output
     /// in P/D. Streaming passes each client chunk to `emit`, which serializes
@@ -159,6 +167,33 @@ pub trait GenerateExchange: Send {
         prefill: bool,
         emit: &mut dyn FnMut(&Value),
     ) -> Result<(), DynamoError>;
+
+    /// `Ok` when a failed attempt may continue on another worker; `Err` says
+    /// why not. Asked once, before dispatch. The default refuses.
+    ///
+    /// The migration guards in Dynamo read only canonical fields. A format
+    /// that keeps structured output or other engine state in its native body
+    /// must refuse those requests here.
+    fn migration(&self) -> Result<(), String> {
+        Err("this format does not migrate".to_string())
+    }
+
+    /// Continue after a failed attempt, atomically: update the engine-native
+    /// body of `request`, whose canonical prompt and budgets Dynamo has already
+    /// rebased onto the `delivered_tokens`, and rebase this exchange so later
+    /// outputs continue the earlier ones. Called only when [`Self::migration`]
+    /// is `Ok`.
+    ///
+    /// After a failed dispatch, Dynamo calls this again with the same
+    /// `delivered_tokens` on a `request` the previous call already updated. So
+    /// derive the native body from the original request, not from `request`.
+    fn migrate(
+        &mut self,
+        _delivered_tokens: usize,
+        _request: &mut PreprocessedRequest,
+    ) -> Result<(), String> {
+        Err("this format does not migrate".to_string())
+    }
 
     /// Unary: the client response. Streaming: an optional final chunk.
     fn finish(&mut self) -> Result<Option<Value>, DynamoError>;
@@ -272,11 +307,11 @@ pub fn named(name: &str) -> anyhow::Result<SharedFormat> {
 #[cfg(test)]
 pub(crate) mod test_formats {
     use super::*;
-    use crate::local_model::runtime_config::{
+    use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_model_card::local_model::runtime_config::{
         SGLANG_GENERATE_CAPABILITY, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
     };
-    use crate::protocols::common::preprocessor::RoutingHints;
-    use crate::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
     /// SGLang-shaped: the body minus `input_ids` is the worker envelope, and
     /// each worker response is a client chunk.
     struct Passthrough;
@@ -373,10 +408,9 @@ pub(crate) mod test_formats {
         }
     }
 
-    /// Mounts a route; readiness tests never dispatch through it.
-    struct Readiness;
+    struct Vllm;
 
-    impl GenerateFormat for Readiness {
+    impl GenerateFormat for Vllm {
         fn name(&self) -> &str {
             "vllm"
         }
@@ -385,8 +419,50 @@ pub(crate) mod test_formats {
             VLLM_INFERENCE_V1_GENERATE_CAPABILITY
         }
 
-        fn open(&self, _: ClientRequest<'_>) -> Result<Opened, ClientError> {
-            unreachable!("route readiness must not parse inference requests")
+        fn open(&self, request: ClientRequest<'_>) -> Result<Opened, ClientError> {
+            let mut body: serde_json::Map<String, Value> = request.json()?;
+            let token_ids: Vec<u32> =
+                serde_json::from_value(body.remove("token_ids").unwrap_or_default())
+                    .map_err(|error| ClientError::new(error.to_string()))?;
+            let request_id = request.default_request_id.to_string();
+            body.insert("request_id".into(), request_id.clone().into());
+            let cache_namespace = body
+                .get("cache_salt")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let max_tokens = body["sampling_params"]["max_tokens"]
+                .as_u64()
+                .map(|tokens| tokens as u32);
+            Ok(Opened {
+                request_id,
+                stream: false,
+                model: None,
+                input_tokens: token_ids.len(),
+                validation: Ok(()),
+                bind: Box::new(move |worker| {
+                    let request = PreprocessedRequest::builder()
+                        .model(worker.model.to_string())
+                        .token_ids(token_ids)
+                        .stop_conditions(StopConditions {
+                            max_tokens,
+                            ..Default::default()
+                        })
+                        .sampling_options(SamplingOptions::default())
+                        .output_options(OutputOptions::default())
+                        .routing(Some(RoutingHints {
+                            cache_namespace,
+                            ..Default::default()
+                        }))
+                        .extra_args(Some(json!({ "vllm_tito": body })))
+                        .annotations(vec![])
+                        .build()
+                        .map_err(|error| ClientError::new(error.to_string()))?;
+                    Ok(Bound {
+                        request,
+                        exchange: Box::new(PassthroughExchange),
+                    })
+                }),
+            })
         }
     }
 
@@ -395,7 +471,7 @@ pub(crate) mod test_formats {
         INSTALL.call_once(|| {
             let mut registry = Registry::default();
             registry.register(Arc::new(Passthrough)).unwrap();
-            registry.register(Arc::new(Readiness)).unwrap();
+            registry.register(Arc::new(Vllm)).unwrap();
             assert!(super::install(registry));
         });
     }
