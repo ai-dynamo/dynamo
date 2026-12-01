@@ -231,11 +231,11 @@ fn prefix_affinity_weight_applies_to_cache_aware_decode_scoring() {
                 prefix_affinity_weight,
                 ..Default::default()
             };
-            dynamo_router_policies::default_factory()(
+            dynamo_router_policies::default_factory()(WorkerSelectionPolicyContext::new(
                 &SelectionConfig::from(&config),
                 role,
                 RoutingPartitionRef::new("model", "default"),
-            )
+            ))
             .select_worker(selection_input(&workers, &request, 64))
             .unwrap()
             .worker
@@ -245,14 +245,15 @@ fn prefix_affinity_weight_applies_to_cache_aware_decode_scoring() {
         assert_eq!(select(1.0), 0, "{role:?}: affinity keeps the cache holder");
     }
 
-    let plain_decode = dynamo_router_policies::default_factory()(
-        &SelectionConfig::from(&KvRouterConfig {
-            prefix_affinity_weight: 1.0,
-            ..Default::default()
-        }),
-        WorkerType::Decode,
-        RoutingPartitionRef::new("model", "default"),
-    );
+    let plain_decode =
+        dynamo_router_policies::default_factory()(WorkerSelectionPolicyContext::new(
+            &SelectionConfig::from(&KvRouterConfig {
+                prefix_affinity_weight: 1.0,
+                ..Default::default()
+            }),
+            WorkerType::Decode,
+            RoutingPartitionRef::new("model", "default"),
+        ));
     assert!(
         !<WorkerSelectionPolicy as WorkerSelector<TestWorker>>::required_worker_inputs(
             &plain_decode

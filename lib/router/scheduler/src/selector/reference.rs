@@ -272,10 +272,10 @@ impl<C: Borrow<SelectionConfig>> DefaultWorkerScorer<C> {
             let mut logit = overlap_adjusted_decode_blocks + active_request_cost_blocks;
             // The credit here only offsets decode load, so it has the same cap as the
             // prefill path below; charge missing prefix blocks the same way.
-            if kv_router_config.prefix_affinity_weight != 0.0 {
+            if kv_router_config.prefix_affinity_weight() != 0.0 {
                 let missing_prefix_blocks =
-                    (context.request_blocks() as f64 - device_overlap_blocks).max(0.0);
-                logit += kv_router_config.prefix_affinity_weight * missing_prefix_blocks;
+                    (request.request_blocks() as f64 - device_overlap_blocks).max(0.0);
+                logit += kv_router_config.prefix_affinity_weight() * missing_prefix_blocks;
             }
             // Stamped for the same reason as the two rows below: this row is emitted from the
             // `SchedulerQueueActor` task, so the logging layer cannot attach request identity to
@@ -311,15 +311,15 @@ impl<C: Borrow<SelectionConfig>> DefaultWorkerScorer<C> {
         let mut logit = prefill_cost_blocks + decode_cost_blocks + active_request_cost_blocks;
         // Load-only decode routing (decode without prefill tracking and with zero overlap
         // credit) ignores the prompt, so it never charges missing prefix blocks.
-        if kv_router_config.prefix_affinity_weight != 0.0
-            && (self.worker_type != "decode" || context.tracks_prefill_tokens())
+        if kv_router_config.prefix_affinity_weight() != 0.0
+            && (self.worker_type != "decode" || request.tracks_prefill_tokens())
         {
             // Charge each prompt block this worker lacks. The overlap credit is capped at the
             // request's own prefill, so it alone cannot outweigh transient decode load on the
             // worker that already holds a resumed prefix.
             let missing_prefix_blocks =
-                (context.request_blocks() as f64 - device_overlap_blocks).max(0.0);
-            logit += kv_router_config.prefix_affinity_weight * missing_prefix_blocks;
+                (request.request_blocks() as f64 - device_overlap_blocks).max(0.0);
+            logit += kv_router_config.prefix_affinity_weight() * missing_prefix_blocks;
         }
 
         // These rows are emitted from the `SchedulerQueueActor` task, which `scheduling::queue`
