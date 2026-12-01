@@ -31,8 +31,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
-// loggedMessages returns the messages of the log entries observed so far,
-// oldest first.
 func loggedMessages(observed *observer.ObservedLogs) []string {
 	var messages []string
 	for _, entry := range observed.All() {
@@ -48,13 +46,10 @@ type secretRequests struct {
 	urls []url.URL
 }
 
-// wrap returns a transport that records requests for Secrets and sends every
-// request on through next.
 func (r *secretRequests) wrap(next http.RoundTripper) http.RoundTripper {
 	return secretRequestTransport{requests: r, next: next}
 }
 
-// recorded returns the URLs of the requests for Secrets sent so far.
 func (r *secretRequests) recorded() []url.URL {
 	r.mu.Lock()
 	defer r.mu.Unlock()
