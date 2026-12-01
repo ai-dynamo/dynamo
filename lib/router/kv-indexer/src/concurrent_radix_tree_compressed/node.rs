@@ -654,50 +654,23 @@ impl Node {
         let edge_len = state.edge.len();
         let walk_len = edge_len.min(input.sequence.len() - input.seq_pos);
 
-        let edge = crate::MatchEdge {
-            full_workers: &state.full_edge_workers,
-            worker_cutoffs: &state.worker_cutoffs,
-            first_node: input.first_node,
-        };
-        let fused = input
-            .observer
-            .as_deref_mut()
-            .is_some_and(|observer| observer.begin_edge(edge));
+        // The child lookup already matched the first block hash.
         let mut edge_match_len = 1;
-        if fused {
-            if let Some(observer) = input.observer.as_deref_mut() {
-                // The child lookup already matched the first block hash.
-                observer.observe_block(input.seq_pos + 1, state.edge[0].1);
-                for i in 1..walk_len {
-                    if state.edge[i].0 != input.sequence.at(input.seq_pos + i) {
-                        break;
-                    }
-                    edge_match_len += 1;
-                    observer.observe_block(input.seq_pos + i + 1, state.edge[i].1);
-                }
+        for i in 1..walk_len {
+            if state.edge[i].0 != input.sequence.at(input.seq_pos + i) {
+                break;
             }
-        } else {
-            for i in 1..walk_len {
-                if state.edge[i].0 != input.sequence.at(input.seq_pos + i) {
-                    break;
-                }
-                edge_match_len += 1;
-            }
+            edge_match_len += 1;
         }
-        if !fused && let Some(observer) = input.observer.as_deref_mut() {
-            if input.first_node {
-                observer
-                    .reserve_workers(state.full_edge_workers.len() + state.worker_cutoffs.len());
-                for &worker in &state.full_edge_workers {
-                    observer.observe_worker(worker);
-                }
-                for &worker in state.worker_cutoffs.keys() {
-                    observer.observe_worker(worker);
-                }
-            }
-            for i in 0..edge_match_len {
-                observer.observe_block(input.seq_pos + i + 1, state.edge[i].1);
-            }
+        // One call per edge, with the matched blocks as a slice.
+        if let Some(observer) = input.observer.as_deref_mut() {
+            observer.observe_edge(crate::MatchEdge {
+                full_workers: &state.full_edge_workers,
+                worker_cutoffs: &state.worker_cutoffs,
+                first_node: input.first_node,
+                first_position: input.seq_pos + 1,
+                blocks: &state.edge[..edge_match_len],
+            });
         }
 
         let edge_hash_at = |depth: usize| -> ExternalSequenceBlockHash {

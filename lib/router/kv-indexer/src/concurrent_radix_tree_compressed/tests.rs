@@ -19,7 +19,7 @@ fn worker(worker_id: u64) -> WorkerWithDpRank {
 }
 
 #[test]
-fn fused_observer_runs_before_comparing_the_next_block() {
+fn an_edge_is_reported_once_after_its_blocks_are_compared() {
     type Trace = Arc<parking_lot::Mutex<Vec<(char, usize)>>>;
 
     struct Sequence {
@@ -41,18 +41,19 @@ fn fused_observer_runs_before_comparing_the_next_block() {
     struct Observer(Trace);
 
     impl MatchObserver for Observer {
-        fn begin_edge(&mut self, edge: crate::MatchEdge<'_>) -> bool {
+        fn observe_edge(&mut self, edge: crate::MatchEdge<'_>) {
             assert!(edge.first_node);
-            self.0.lock().push(('e', 0));
-            true
+            let mut trace = self.0.lock();
+            trace.push(('e', edge.first_position));
+            trace.extend((0..edge.blocks.len()).map(|offset| ('o', edge.first_position + offset)));
         }
 
         fn observe_worker(&mut self, _worker: WorkerWithDpRank) {
-            panic!("begin_edge supplies candidate coverage");
+            panic!("the edge supplies candidate coverage");
         }
 
-        fn observe_block(&mut self, position: usize, _hash: ExternalSequenceBlockHash) {
-            self.0.lock().push(('o', position));
+        fn observe_block(&mut self, _position: usize, _hash: ExternalSequenceBlockHash) {
+            panic!("the edge supplies its blocks");
         }
     }
 
@@ -91,13 +92,13 @@ fn fused_observer_runs_before_comparing_the_next_block() {
     assert_eq!(
         *trace.lock(),
         [
-            ('e', 0),
-            ('o', 1),
             ('c', 1),
-            ('o', 2),
             ('c', 2),
-            ('o', 3),
-            ('c', 3)
+            ('c', 3),
+            ('e', 1),
+            ('o', 1),
+            ('o', 2),
+            ('o', 3)
         ],
     );
 }

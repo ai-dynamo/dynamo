@@ -2,15 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::MatchDetails;
-use crate::prelude::{ExternalSequenceBlockHash, ResidencyOwnerKey, WorkerWithDpRank};
+use crate::prelude::{
+    ExternalSequenceBlockHash, LocalBlockHash, ResidencyOwnerKey, WorkerWithDpRank,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-/// Coverage at the start of a compressed edge, before its blocks are compared.
+/// One compressed edge that matched the request: its coverage, and the blocks
+/// of it that matched.
 #[derive(Clone, Copy)]
 pub struct MatchEdge<'a> {
     pub full_workers: &'a FxHashSet<WorkerWithDpRank>,
     pub worker_cutoffs: &'a FxHashMap<WorkerWithDpRank, usize>,
     pub first_node: bool,
+    /// One-based position of `blocks[0]` from the request root.
+    pub first_position: usize,
+    /// The edge's blocks that matched the request, in order.
+    pub blocks: &'a [(LocalBlockHash, ExternalSequenceBlockHash)],
 }
 
 /// Optional query-local evidence collection during an attention-tree walk.
@@ -21,16 +28,32 @@ pub struct MatchEdge<'a> {
 /// only update query-local state: concurrent trees invoke them under their
 /// existing node read guard.
 ///
-/// Only the concurrent compressed tree calls `begin_edge` and
-/// `emit_match_details`. The single-thread `RadixTree` reports workers and
-/// blocks through the deferred callbacks and emits the credit itself, so an
-/// observer that relies on either hook must not be given to it.
+/// The concurrent compressed tree reports through `observe_edge`, once per
+/// matched edge, and hands the surviving set to `emit_match_details`. The
+/// single-thread `RadixTree` and the lower-tier walks call the per-worker and
+/// per-block callbacks themselves, and that tree emits the credit itself.
+/// `observe_edge` forwards to those callbacks unless an observer overrides it,
+/// so an observer written against them sees the same sequence from either
+/// tree. One that overrides `observe_edge` or `emit_match_details` to take
+/// its candidates from them must not be given to `RadixTree`.
 pub trait MatchObserver: Send {
-    /// Return true to observe each block immediately after it matches and to
-    /// take candidate coverage from `edge`, in place of the deferred per-worker
-    /// and per-block callbacks for this edge.
-    fn begin_edge(&mut self, _edge: MatchEdge<'_>) -> bool {
-        false
+    /// One matched edge of the concurrent tree, reported after its blocks
+    /// were compared and under its node's read guard. Override it to take the
+    /// candidates from `edge` and the blocks as one slice. The default
+    /// announces the first node's workers, then each block.
+    fn observe_edge(&mut self, edge: MatchEdge<'_>) {
+        if edge.first_node {
+            self.reserve_workers(edge.full_workers.len() + edge.worker_cutoffs.len());
+            for &worker in edge.full_workers {
+                self.observe_worker(worker);
+            }
+            for &worker in edge.worker_cutoffs.keys() {
+                self.observe_worker(worker);
+            }
+        }
+        for (offset, &(_, hash)) in edge.blocks.iter().enumerate() {
+            self.observe_block(edge.first_position + offset, hash);
+        }
     }
 
     /// Optional first-node candidate count, delivered before worker callbacks.

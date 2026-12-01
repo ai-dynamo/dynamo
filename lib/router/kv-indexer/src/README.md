@@ -439,11 +439,13 @@ path. Dense workers keep their attention match.
 | `HybridPrefixEvaluator` | Every other lookup: lower tiers, the overlay, or the single-thread tree | Settles Device the same way, then cuts lower-tier hits, predicted credit and transfer hints at a checkpoint of the tier that restores them. |
 
 **Callbacks under the node read guard.** The concurrent tree calls
-`MatchObserver` while it holds the read guard of the node it is matching. A
-callback may only touch state that belongs to the query: no indexer call, no
-lock that an event thread takes. Only the concurrent tree calls `begin_edge` and
-`emit_match_details`; the single-thread `RadixTree` uses the per-worker and
-per-block callbacks and emits the credit itself.
+`MatchObserver::observe_edge` once per matched edge, with the edge's coverage
+and its matched blocks, while it holds the read guard of that node. A callback
+may only touch state that belongs to the query: no indexer call, no lock that
+an event thread takes. Only the concurrent tree calls `observe_edge` and
+`emit_match_details`; the single-thread `RadixTree` and the lower-tier walks
+use the per-worker and per-block callbacks, and that tree emits the credit
+itself.
 
 **Limit.** An engine's prefix lookup excludes the final prompt token, so a
 caller that knows the prompt length passes `max_reusable_blocks` through the

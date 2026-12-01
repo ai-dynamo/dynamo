@@ -431,7 +431,7 @@ impl<'a> ForwardDeviceEvaluator<'a> {
 }
 
 impl MatchObserver for ForwardDeviceEvaluator<'_> {
-    fn begin_edge(&mut self, edge: MatchEdge<'_>) -> bool {
+    fn observe_edge(&mut self, edge: MatchEdge<'_>) {
         if edge.first_node {
             self.start();
             self.chain.clear();
@@ -446,7 +446,12 @@ impl MatchObserver for ForwardDeviceEvaluator<'_> {
                             .is_some_and(|(count, _)| count > 0)
                     });
         }
-        true
+        if !self.needs_checkpoints {
+            return;
+        }
+        for (offset, &(_, hash)) in edge.blocks.iter().enumerate() {
+            self.record_block(edge.first_position + offset, hash);
+        }
     }
 
     fn reserve_workers(&mut self, _count: usize) {
@@ -706,10 +711,12 @@ mod tests {
                 worker_cutoffs.insert(worker, blocks as usize);
             }
         }
-        evaluator.begin_edge(MatchEdge {
+        evaluator.observe_edge(MatchEdge {
             full_workers: &full_workers,
             worker_cutoffs: &worker_cutoffs,
             first_node: true,
+            first_position: 1,
+            blocks: &[],
         });
     }
 
@@ -742,8 +749,10 @@ mod tests {
             full_workers: &first_workers,
             worker_cutoffs: &cutoffs,
             first_node: true,
+            first_position: 1,
+            blocks: &[],
         };
-        assert!(evaluator.begin_edge(first));
+        evaluator.observe_edge(first);
         for position in 1..=4 {
             evaluator.observe_block(position, ExternalSequenceBlockHash(position as u64));
         }
@@ -751,8 +760,10 @@ mod tests {
             full_workers: &last_workers,
             worker_cutoffs: &cutoffs,
             first_node: false,
+            first_position: 1,
+            blocks: &[],
         };
-        assert!(evaluator.begin_edge(last));
+        evaluator.observe_edge(last);
         for position in 5..=8 {
             evaluator.observe_block(position, ExternalSequenceBlockHash(position as u64));
         }
@@ -777,27 +788,33 @@ mod tests {
         let mut evaluator = ForwardDeviceEvaluator::new(&residency, None);
         let full = FxHashSet::from_iter([dropped, surviving]);
         let partial = FxHashMap::default();
-        assert!(evaluator.begin_edge(MatchEdge {
+        evaluator.observe_edge(MatchEdge {
             full_workers: &full,
             worker_cutoffs: &partial,
             first_node: true,
-        }));
+            first_position: 1,
+            blocks: &[],
+        });
         for position in 1..=4 {
             evaluator.observe_block(position, ExternalSequenceBlockHash(position as u64));
         }
-        assert!(evaluator.begin_edge(MatchEdge {
+        evaluator.observe_edge(MatchEdge {
             full_workers: &FxHashSet::from_iter([surviving]),
             worker_cutoffs: &partial,
             first_node: false,
-        }));
+            first_position: 1,
+            blocks: &[],
+        });
         for position in 5..=6 {
             evaluator.observe_block(position, ExternalSequenceBlockHash(position as u64));
         }
-        assert!(evaluator.begin_edge(MatchEdge {
+        evaluator.observe_edge(MatchEdge {
             full_workers: &FxHashSet::from_iter([surviving]),
             worker_cutoffs: &partial,
             first_node: false,
-        }));
+            first_position: 1,
+            blocks: &[],
+        });
         for position in 7..=8 {
             evaluator.observe_block(position, ExternalSequenceBlockHash(position as u64));
         }
@@ -838,11 +855,13 @@ mod tests {
         store_device_checkpoint(&residency, second, 999);
         let workers = FxHashSet::from_iter([first, second]);
         let mut evaluator = ForwardDeviceEvaluator::new(&residency, Some(3));
-        assert!(evaluator.begin_edge(MatchEdge {
+        evaluator.observe_edge(MatchEdge {
             full_workers: &workers,
             worker_cutoffs: &FxHashMap::default(),
             first_node: true,
-        }));
+            first_position: 1,
+            blocks: &[],
+        });
         for position in 1..=8 {
             evaluator.observe_block(position, ExternalSequenceBlockHash(position as u64));
         }
@@ -861,11 +880,13 @@ mod tests {
             let mut evaluator = ForwardDeviceEvaluator::new(&residency, Some(3));
             let full = FxHashSet::from_iter([first]);
             let partial = FxHashMap::from_iter([(second, cutoff)]);
-            assert!(evaluator.begin_edge(MatchEdge {
+            evaluator.observe_edge(MatchEdge {
                 full_workers: &full,
                 worker_cutoffs: &partial,
                 first_node: true,
-            }));
+                first_position: 1,
+                blocks: &[],
+            });
             for position in 1..=8 {
                 evaluator.observe_block(position, ExternalSequenceBlockHash(position as u64));
             }

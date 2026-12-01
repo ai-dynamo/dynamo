@@ -290,6 +290,9 @@ impl<'a> LookupPipeline<'a> {
                 return Ok(details);
             }
             let mut evaluator = HybridPrefixEvaluator::new(residency, max_blocks);
+            if with_side {
+                evaluator.omit_caps();
+            }
             evaluator.reserve_blocks(sequence.as_slice().len());
             let (mut raw, mut evaluator) = self
                 .primary
@@ -365,6 +368,9 @@ impl<'a> LookupPipeline<'a> {
                 });
             }
             let mut evaluator = HybridPrefixEvaluator::new(residency, max_blocks);
+            if with_side {
+                evaluator.omit_caps();
+            }
             evaluator.reserve_blocks(sequence.as_slice().len());
             let (mut raw, mut evaluator) = self
                 .primary

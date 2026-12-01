@@ -10,7 +10,7 @@ use super::forward_prefix::{ForwardDeviceEvaluator, Pending};
 use super::kv_cache_groups::tier_index;
 use super::{
     CheckpointLayout, CheckpointReadView, KvCacheGroupResidency, LowerTierMatchDetails,
-    MatchDetails, MatchObserver,
+    MatchDetails, MatchEdge, MatchObserver,
 };
 use crate::kv_hints::{KvTransferCandidateSource, KvTransferCandidates};
 use crate::prelude::{
@@ -130,6 +130,7 @@ pub(crate) struct HybridPrefixEvaluator {
     /// ascending position. Only a transfer hint asks for an arbitrary owner
     /// and range, so a tier's map is built the first time one does.
     candidates: [OnceCell<TierCandidates>; 4],
+    emit_caps: bool,
 }
 
 impl HybridPrefixEvaluator {
@@ -143,7 +144,14 @@ impl HybridPrefixEvaluator {
             device_prepared: false,
             visited: Default::default(),
             candidates: Default::default(),
+            emit_caps: true,
         }
+    }
+
+    /// Leave `hybrid_resume_caps` empty. Only a caller that answers a remote
+    /// query reads them.
+    pub(crate) fn omit_caps(&mut self) {
+        self.emit_caps = false;
     }
 
     /// Size the block index for a query of `blocks` blocks before the walk
@@ -162,7 +170,8 @@ impl HybridPrefixEvaluator {
 
     fn worker_state(&mut self, worker: WorkerWithDpRank) -> &mut DeviceWorkerState {
         self.workers.entry(worker).or_insert_with(|| {
-            DeviceWorkerState::new(self.view.track_owner(ResidencyOwner::worker(worker)))
+            // Read, not tracked in the view: this map answers for the worker.
+            DeviceWorkerState::new(self.view.capture_layout(ResidencyOwner::worker(worker)))
         })
     }
 
@@ -370,6 +379,9 @@ impl HybridPrefixEvaluator {
             return;
         }
         self.device_prepared = true;
+        // The Device walk registers no worker: its candidates are the scored
+        // workers, and this runs after the walk has released every tree guard.
+        self.workers.reserve(raw.overlap_scores.scores.len());
         let mut pending = Vec::with_capacity(raw.overlap_scores.scores.len());
         for (&worker, &blocks) in &raw.overlap_scores.scores {
             let bound = (blocks as usize).min(self.max_blocks);
@@ -605,6 +617,9 @@ impl HybridPrefixEvaluator {
                 });
             }
         }
+        if !self.emit_caps {
+            return;
+        }
         // Construct the wire map once, retaining pre-existing unrelated entries.
         // Some(0) is evidence for a known hybrid candidate, unlike absent state.
         let cap_count = self
@@ -671,14 +686,30 @@ impl HybridPrefixEvaluator {
     }
 }
 impl MatchObserver for HybridPrefixEvaluator {
-    fn reserve_workers(&mut self, count: usize) {
-        if self.tier == StorageTier::Device && self.workers.is_empty() {
-            self.workers.reserve(count);
+    /// The concurrent tree's walk: note the edge's blocks in one pass.
+    fn observe_edge(&mut self, edge: MatchEdge<'_>) {
+        if edge.first_node && self.tier != StorageTier::Device {
+            for &worker in edge.full_workers.iter().chain(edge.worker_cutoffs.keys()) {
+                self.worker_state(worker);
+            }
+        }
+        let visited = &mut self.visited[tier_index(self.tier)];
+        for (offset, &(_, hash)) in edge.blocks.iter().enumerate() {
+            let position = edge.first_position + offset;
+            if position > self.max_blocks {
+                break;
+            }
+            visited.record(position, hash);
         }
     }
 
+    /// A lower tier announces the owners of its hits. The Device walk's
+    /// candidates are the scored workers, which `prepare_device` registers
+    /// after the walk, outside any tree guard.
     fn observe_worker(&mut self, worker: WorkerWithDpRank) {
-        self.worker_state(worker);
+        if self.tier != StorageTier::Device {
+            self.worker_state(worker);
+        }
     }
 
     fn observe_cache_owner(&mut self, key: ResidencyOwnerKey) {
@@ -874,29 +905,45 @@ mod tests {
         }
     }
 
+    /// The Device walk registers no worker while a tree guard is held:
+    /// `prepare_device` registers the scored ones after it. A lower tier
+    /// still announces the owners of its hits.
     #[test]
-    fn device_worker_reservation_uses_the_hint_without_growing_during_announcements() {
+    fn device_candidates_are_registered_after_the_walk() {
         let residency = KvCacheGroupResidency::new();
         let workers: Vec<_> = (0..64).map(|id| WorkerWithDpRank::new(id, 0)).collect();
+        let full = rustc_hash::FxHashSet::from_iter(workers.iter().copied());
         let mut evaluator = HybridPrefixEvaluator::new(&residency, None);
-        evaluator.reserve_workers(workers.len());
-        let capacity = evaluator.workers.capacity();
-        assert!(capacity >= workers.len());
+        evaluator.observe_edge(MatchEdge {
+            full_workers: &full,
+            worker_cutoffs: &FxHashMap::default(),
+            first_node: true,
+            first_position: 1,
+            blocks: &[(LocalBlockHash(1), ExternalSequenceBlockHash(1))],
+        });
         for worker in &workers {
             evaluator.observe_worker(*worker);
-            assert_eq!(evaluator.workers.capacity(), capacity);
         }
-        assert_eq!(evaluator.workers.len(), workers.len());
-        evaluator.reserve_workers(capacity + 1);
-        assert_eq!(evaluator.workers.capacity(), capacity);
+        assert!(evaluator.workers.is_empty());
+        // The edge's block was noted.
+        assert_eq!(
+            evaluator.visited[tier_index(StorageTier::Device)]
+                .at(1)
+                .collect::<Vec<_>>(),
+            [ExternalSequenceBlockHash(1)]
+        );
 
-        let empty: &[WorkerWithDpRank] = &[];
+        let mut raw = MatchDetails::default();
+        for worker in &workers {
+            raw.overlap_scores.scores.insert(*worker, 1);
+        }
+        evaluator.prepare_device(&raw);
+        assert_eq!(evaluator.workers.len(), workers.len());
+
         let mut evaluator = HybridPrefixEvaluator::new(&residency, None);
-        evaluator.reserve_workers(empty.len());
-        assert_eq!(evaluator.workers.capacity(), 0);
         evaluator.on_tier(StorageTier::HostPinned);
-        evaluator.reserve_workers(workers.len());
-        assert_eq!(evaluator.workers.capacity(), 0);
+        evaluator.observe_worker(workers[0]);
+        assert_eq!(evaluator.workers.len(), 1);
         assert!(
             evaluator
                 .visited
@@ -1413,6 +1460,8 @@ mod tests {
         let dense = WorkerWithDpRank::new(8, 0);
         residency.declare_layout(ResidencyOwner::worker(hybrid), true, 1);
         let mut evaluator = HybridPrefixEvaluator::new(&residency, None);
+        // As the lower-tier walk announces the owner of a hit.
+        evaluator.on_tier(StorageTier::HostPinned);
         evaluator.observe_worker(hybrid);
         let details = LowerTierMatchDetails {
             kv_transfer_extensions: Some(KvTransferExtensions {
