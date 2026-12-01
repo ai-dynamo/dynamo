@@ -9214,7 +9214,7 @@ impl
                     .map(|name| name.as_ref().clone()),
             )
             .await?;
-        if let Some(tracked) = RequestMetrics::from_context(&context) {
+        if let Some(tracked) = request_metrics::from_context(&context) {
             tracked.add_input_tokens(common_request.token_ids.len());
         }
         scope.complete_request(&mut common_request);

@@ -608,7 +608,7 @@ impl NvCreateCompletionRequest {
         self.validate_fields(max_logprobs, self.inner.max_tokens)
     }
 
-    pub(crate) fn validate_route_probe(&self, max_logprobs: u8) -> Result<(), anyhow::Error> {
+    pub fn validate_route_probe(&self, max_logprobs: u8) -> Result<(), anyhow::Error> {
         self.validate_fields(max_logprobs, None)
     }
 

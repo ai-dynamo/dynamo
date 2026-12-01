@@ -1464,7 +1464,7 @@ async fn probe_completion_route(
     request_id: String,
     headers: &HeaderMap,
 ) -> Result<Response, ErrorResponse> {
-    use crate::protocols::openai::completions::get_prompt_batch_size;
+    use dynamo_frontend_protocols::openai::completions::get_prompt_batch_size;
 
     let nvext = request.nvext.as_ref();
     let worker_id = NamedWorkers::from_nvext(nvext)
@@ -8243,17 +8243,16 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn completion_route_probe_checks_unready_target_without_dispatch() {
-        use dynamo_http_server::metrics::{RequestType, Status};
+        use dynamo_metrics::request::{RequestType, Status};
 
         use crate::{
             discovery::{LoadThresholdHandle, WorkerSet},
             entrypoint::input::CompletionRouteProbe,
             kv_router::{RouterLoadSource, RoutingHost, RoutingLoadContext},
-            model_card::ModelDeploymentCard,
-            model_type::ModelType,
             preprocessor::OpenAIPreprocessor,
             worker_type::WorkerType,
         };
+        use dynamo_model_card::{model_card::ModelDeploymentCard, model_type::ModelType};
         use dynamo_runtime::{
             DistributedRuntime, Runtime, distributed::DistributedConfig, pipeline::RouterMode,
         };

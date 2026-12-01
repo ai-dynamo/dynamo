@@ -15,9 +15,8 @@ use serde::Serialize;
 
 use super::ModelManagerError;
 use super::worker_set::WorkerSet;
+use crate::chat_input::ChatInputPolicy;
 use crate::entrypoint::input::CompletionRouteProbe;
-use crate::local_model::runtime_config::VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY;
-use crate::model_card::ModelDeploymentCard;
 use crate::preprocessor::OpenAIPreprocessor;
 use dynamo_frontend_protocols::openai::ParsingOptions;
 use dynamo_model_card::local_model::runtime_config::{
