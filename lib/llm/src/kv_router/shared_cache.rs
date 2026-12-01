@@ -25,11 +25,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    discovery::RuntimeConfigWatch,
-    kv_router::metrics::RoutingOverheadMetrics,
-    utils::zmq::{connect_sub_socket, multipart_message},
-};
+use crate::{discovery::RuntimeConfigWatch, kv_router::metrics::RoutingOverheadMetrics};
 use dynamo_kv_events::residency::StorageTier;
 use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_kv_indexer::host::{
@@ -37,6 +33,7 @@ use dynamo_kv_indexer::host::{
 };
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_router_protocol::worker::WorkerId;
+use dynamo_runtime::transports::zmq::sockets::{connect_sub_socket, multipart_message};
 use dynamo_scheduler::host::SharedKvCache;
 use dynamo_worker_selection::host::SharedCacheHits;
 
@@ -1964,7 +1961,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_subscriber_updates_tenant_and_clears_unavailable_config() {
-        use crate::utils::zmq::{bind_pub_socket, send_multipart};
+        use dynamo_runtime::transports::zmq::sockets::{bind_pub_socket, send_multipart};
         use tmq::AsZmqSocket;
 
         let publisher = bind_pub_socket("tcp://127.0.0.1:*").await.unwrap();
