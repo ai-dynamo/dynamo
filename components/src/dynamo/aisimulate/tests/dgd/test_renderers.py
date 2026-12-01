@@ -291,7 +291,9 @@ spec:
     assert documents[1]["metadata"]["name"] == "sweeper-dgd"
 
 
-def test_patch_manifest_applies_shared_legacy_finalization(monkeypatch) -> None:
+def test_patch_manifest_preserves_generator_resources_during_finalization(
+    monkeypatch,
+) -> None:
     calls = []
 
     def fake_materialize(dgd, *, purpose, runtime_backend, model_name_or_path):
@@ -342,8 +344,8 @@ spec:
     args = container["args"]
     index = args.index("--trtllm.enable_chunked_prefill")
     assert args[index + 1] == "true"
-    assert container["resources"]["limits"]["nvidia.com/gpu"] == "2"
-    assert container["resources"]["requests"]["nvidia.com/gpu"] == "2"
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == "4"
+    assert container["resources"]["requests"]["nvidia.com/gpu"] == "4"
     assert len(calls) == 1
     assert calls[0][0].value == "final output"
     assert calls[0][1:] == ("trtllm", "Qwen/Qwen3-32B")
