@@ -121,7 +121,7 @@ areas:
   - components/src/dynamo/vllm/tests/
   - examples/backends/vllm/
   - lib/sidecar/vllm/
-  - lib/generate-formats/vllm/
+  - lib/backends/vllm/
 - label: backend-trtllm
   github_team: '@ai-dynamo/dynamo-backend-trtllm-codeowners'
   path_globs:
@@ -145,7 +145,7 @@ areas:
   - examples/backends/sglang/
   - lib/mocker/servers/sglang/
   - lib/sidecar/sglang/
-  - lib/generate-formats/sglang/
+  - lib/backends/sglang/
 - label: backend-triton
   github_team: '@ai-dynamo/dynamo-backend-triton-codeowners'
   path_globs:
@@ -157,6 +157,8 @@ areas:
   path_globs:
   - lib/sidecar/AGENTS.md
   - lib/sidecar/CLAUDE.md
+  - lib/backends/AGENTS.md
+  - lib/backends/CLAUDE.md
 - label: kv-memory
   github_team: '@ai-dynamo/dynamo-kv-memory-codeowners'
   path_globs:
@@ -1285,6 +1287,14 @@ shared:
   - backend-trtllm
   - sidecar
 - glob: lib/sidecar/vllm/
+  owners:
+  - backend-vllm
+  - sidecar
+- glob: lib/backends/sglang/
+  owners:
+  - backend-sglang
+  - sidecar
+- glob: lib/backends/vllm/
   owners:
   - backend-vllm
   - sidecar

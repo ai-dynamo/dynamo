@@ -14,6 +14,13 @@ use dynamo_runtime::{
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+/// Snapshot inspected while the router holds its target publication lock.
+pub enum RouterTargetState<'a> {
+    Absent,
+    Pending,
+    Active(Option<&'a WorkerSetTarget>),
+}
+
 /// A topology hop must retain the provider's admission and configuration, even
 /// when other cards share its endpoint or the endpoint is reused by a successor.
 #[derive(Clone)]
@@ -23,6 +30,8 @@ pub struct CommittedWorkerSetTarget {
     pub generation: u64,
     pub card: Arc<ModelDeploymentCard>,
     pub admitted_ids: watch::Receiver<Vec<u64>>,
+    /// Every admitted worker advertised a text-only input contract.
+    pub excludes_images: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

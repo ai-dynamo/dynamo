@@ -40,7 +40,6 @@ blake3 = "1.8"
 dashmap = { workspace = true }
 dynamo-decisions = { workspace = true }
 dynamo-protocols = { workspace = true }
-dynamo-renderer = { workspace = true }
 dynamo-tokenizers = { workspace = true }
 futures = { workspace = true }
 libc = { workspace = true }

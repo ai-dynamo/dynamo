@@ -1711,8 +1711,8 @@ impl PdDeployment {
         id: &str,
         routing: Option<RoutingHints>,
     ) -> (
-        dynamo_sglang_sidecar::proto::GenerateRequest,
-        dynamo_sglang_sidecar::proto::GenerateRequest,
+        dynamo_sglang::proto::GenerateRequest,
+        dynamo_sglang::proto::GenerateRequest,
     ) {
         let prefill = self.prefill_control.request(id, RequestPlan::default());
         let decode = self.decode_control.request(id, RequestPlan::default());
@@ -1752,8 +1752,8 @@ impl PdDeployment {
 }
 
 /// `(bootstrap_port, bootstrap_room)` on the wire.
-fn port_and_room(wire: &dynamo_sglang_sidecar::proto::GenerateRequest) -> (i64, i64) {
-    use dynamo_sglang_sidecar::proto as pb;
+fn port_and_room(wire: &dynamo_sglang::proto::GenerateRequest) -> (i64, i64) {
+    use dynamo_sglang::proto as pb;
     let one = |value: Option<&pb::OptionalInt64OrList>| match value
         .and_then(|value| value.value.as_ref())
     {
@@ -1774,8 +1774,8 @@ fn assert_named_rank(
     id: &str,
     dp_size: u32,
     router_named: bool,
-    prefill: &dynamo_sglang_sidecar::proto::GenerateRequest,
-    decode: &dynamo_sglang_sidecar::proto::GenerateRequest,
+    prefill: &dynamo_sglang::proto::GenerateRequest,
+    decode: &dynamo_sglang::proto::GenerateRequest,
 ) -> u32 {
     let served: Vec<_> = (0..deployment.prefill.len())
         .flat_map(|node| (0..2).map(move |offset| (node, offset)))

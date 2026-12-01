@@ -412,6 +412,8 @@ sidecar:
   # TODO: Expand this to every Dockerfile and composite-action input after the
   # acceptable CI fan-out is agreed. Keep the remaining scope narrow for now.
   - 'lib/sidecar/**'
+  # The engine crates the sidecars host.
+  - 'lib/backends/**'
   - '.github/workflows/shared-build-sidecar.yml'
   - '.github/workflows/shared-test-trtllm-nightly-image.yml'
   - 'tests/serve/test_sidecar.py'

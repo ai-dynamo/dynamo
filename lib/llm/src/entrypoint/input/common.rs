@@ -5,8 +5,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dynamo_renderer::PromptFormatter;
-
 use crate::{entrypoint::EngineConfig, namespace::NamespaceFilter};
 use dynamo_discovery::{ModelManager, ModelWatcher, engines::StreamingEngineAdapter};
 use dynamo_frontend_protocols::types::{
@@ -177,9 +175,8 @@ where
         card.runtime_config.reasoning_parser.as_deref(),
         tokenizer.as_ref(),
     )?;
-    let PromptFormatter::OAI(formatter) = prompt_formatter_from_mdc(card)?;
     let preprocessor =
-        OpenAIPreprocessor::new_with_parts(card.clone(), formatter, tokenizer.clone())?;
+        OpenAIPreprocessor::new_with_model_formatter(card.clone(), tokenizer.clone(), None, None)?;
     link_pipeline(engine, tokenizer, preprocessor)
 }
 

@@ -22,7 +22,8 @@ use dynamo_scheduler::host::{PrefillLoadEstimator, RoutingConstraints};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    GenerateEngineSelection, Model, SystemOneExecutionSelection, SystemOneSelectionError, WorkerSet,
+    ChatEngineSelection, GenerateEngineSelection, Model, SystemOneExecutionSelection,
+    SystemOneSelectionError, WorkerSet,
 };
 use dynamo_model_card::router_config::LoadThresholdConfig;
 use dynamo_state_sync::{
@@ -1657,23 +1658,41 @@ impl ModelManager {
             .get_chat_engine_with_parsing_for_capability(capability)
     }
 
-    pub fn get_chat_completions_engine_with_input_policy(
+    pub fn get_chat_completions_selection(
         &self,
         model: &str,
-    ) -> Result<
-        (
-            OpenAIChatCompletionsStreamingEngine,
-            dynamo_frontend_protocols::openai::ParsingOptions,
-            crate::chat_input::ChatInputPolicy,
-        ),
-        ModelManagerError,
-    > {
-        self.catalog
-            .load()
-            .models
+    ) -> Result<(String, ChatEngineSelection), ModelManagerError> {
+        let catalog = self.catalog.load();
+        let canonical = catalog
+            .aliases
             .get(model)
+            .map(String::as_str)
+            .unwrap_or(model);
+        let selection = catalog
+            .models
+            .get(canonical)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_chat_engine_with_input_policy()
+            .get_chat_engine_with_image_policy()?;
+        Ok((canonical.to_owned(), selection))
+    }
+
+    pub fn get_chat_completions_selection_for_capability(
+        &self,
+        model: &str,
+        capability: &str,
+    ) -> Result<Option<(String, ChatEngineSelection)>, ModelManagerError> {
+        let catalog = self.catalog.load();
+        let canonical = catalog
+            .aliases
+            .get(model)
+            .map(String::as_str)
+            .unwrap_or(model);
+        let selection = catalog
+            .models
+            .get(canonical)
+            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
+            .get_chat_engine_with_image_policy_for_capability(Some(capability))?;
+        Ok(selection.map(|selection| (canonical.to_owned(), selection)))
     }
 
     pub fn get_completions_engine_with_parsing(
@@ -4674,6 +4693,7 @@ mod tests {
                 generation: 1,
                 card: Arc::new(card),
                 admitted_ids: tokio::sync::watch::channel(Vec::new()).1,
+                excludes_images: false,
             },
         );
         if role != WorkerType::Decode {

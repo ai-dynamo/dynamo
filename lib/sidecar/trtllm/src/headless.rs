@@ -62,11 +62,9 @@ pub(crate) async fn relay(
             "Local publisher has no KV block size"
         );
         let common = &args.sidecar.common;
-        let component = if common.disaggregation_mode == DisaggregationMode::Aggregated {
-            common.component.as_str()
-        } else {
-            common.disaggregation_mode.discovery_component()
-        };
+        let component = common
+            .disaggregation_mode
+            .registration_component(&common.component);
         let endpoint = drt
             .namespace(&common.namespace)?
             .component(component)?
