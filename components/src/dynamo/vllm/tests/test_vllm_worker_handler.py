@@ -880,9 +880,10 @@ def _make_decode_handler(
         enable_multimodal=True,
         use_unified_vision_chunk=False,
     )
-    # Real BaseWorkerHandler.__init__ (patched out above) sets this; the
-    # aggregated branch in _generate_token_mode reads it, so mirror the default.
+    # Real BaseWorkerHandler.__init__ (patched out above) sets these; the
+    # aggregated token path and text-mode response formatting read them.
     handler._custom_encoder = None
+    handler._served_model_name = model
     return handler
 
 
@@ -1007,6 +1008,99 @@ async def test_bootstrap_dispatch_to_engine(
     else:
         expected_details = {"cached_tokens": 2} if expected_params is None else None
     assert chunks[-1]["completion_usage"]["prompt_tokens_details"] == expected_details
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "annotations", "has_bootstrap", "has_prefill", "expected_handoff"),
+    [
+        ("DECODE", [], True, False, "bootstrap"),
+        ("DECODE", [], True, True, "prefill"),
+        ("DECODE", [], False, True, None),
+        ("DECODE", [], False, False, None),
+        ("DECODE", [mod.BYPASS_REMOTE_PREFILL_ANNOTATION], True, False, None),
+        ("AGGREGATED", [], True, False, None),
+    ],
+    ids=[
+        "bootstrap",
+        "completed-wins",
+        "prefill-only",
+        "ordinary",
+        "bypass",
+        "aggregated",
+    ],
+)
+async def test_text_mode_handoff(
+    mode, annotations, has_bootstrap, has_prefill, expected_handoff, bootstrap_connector
+):
+    connector = bootstrap_connector if expected_handoff == "bootstrap" else "Unknown"
+    handler = _make_decode_handler(disaggregation_mode=mode, kv_connector=connector)
+    handler.use_vllm_tokenizer = True
+    handler.input_param_manager.get_input_param.return_value = "hello"
+    handler._abort_monitor = MagicMock(return_value=nullcontext())
+    handler.default_sampling_params = {"extra_args": {"other": 7}}
+    handler.engine_client = MagicMock()
+
+    async def output():
+        yield SimpleNamespace(
+            prompt_token_ids=[1, 2],
+            num_cached_tokens=2,
+            outputs=[
+                SimpleNamespace(index=0, text="hi", token_ids=[3], finish_reason="stop")
+            ],
+        )
+
+    handler.engine_client.generate.return_value = output()
+    request = {
+        "prompt": "hello",
+        "annotations": annotations,
+        "kv_hint": {"protocol_version": "1", "message_id": "hint", "actions": []},
+    }
+    if has_bootstrap:
+        request["bootstrap_info"] = _bootstrap_info()
+    if has_prefill:
+        request["prefill_result"] = {
+            "disaggregated_params": {"kv_transfer_params": {"transfer_id": "ready"}},
+            "prompt_tokens_details": {"cached_tokens": 1},
+        }
+    context = MagicMock()
+    chunks = [chunk async for chunk in handler.generate(request, context)]
+
+    handler.engine_client.generate.assert_called_once()
+    _, sampling, _ = handler.engine_client.generate.call_args.args
+    expected_args = {"other": 7}
+    cache_details = {"cached_tokens": 2}
+    if expected_handoff == "bootstrap":
+        expected_args["kv_transfer_params"] = {
+            "bootstrap_info": request["bootstrap_info"]
+        }
+        cache_details = None
+    elif expected_handoff == "prefill":
+        expected_args["kv_transfer_params"] = {"transfer_id": "ready"}
+        cache_details = {"cached_tokens": 1}
+    assert sampling.extra_args == expected_args
+    assert handler.default_sampling_params == {"extra_args": {"other": 7}}
+    assert ("kv_hints" in handler.engine_client.generate.call_args.kwargs) == (
+        expected_handoff is None
+    )
+    assert chunks[-1]["choices"][0]["delta"]["content"] == "hi"
+    assert chunks[-1]["usage"]["prompt_tokens_details"] == cache_details
+    context.notify_first_token.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_text_mode_handoff_rejects_unsupported_before_submission():
+    handler = _make_decode_handler(kv_connector="Unknown")
+    handler.use_vllm_tokenizer = True
+    handler.input_param_manager.get_input_param.return_value = "hello"
+    handler._abort_monitor = MagicMock(return_value=nullcontext())
+    handler.engine_client = MagicMock()
+    with pytest.raises(RuntimeError, match="does not support bootstrap_info"):
+        async for _ in handler.generate(
+            {"prompt": "hello", "bootstrap_info": _bootstrap_info()}, MagicMock()
+        ):
+            pass
+    handler.engine_client.generate.assert_not_called()
 
 
 @pytest.mark.asyncio
