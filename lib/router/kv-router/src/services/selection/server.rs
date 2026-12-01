@@ -219,7 +219,7 @@ async fn ready(State(state): State<Arc<AppState>>) -> Response {
 
 async fn loads(State(state): State<Arc<AppState>>, Query(params): Query<FilterQuery>) -> Response {
     // The age scan walks every active request: run it off the async workers, so a poll at
-    // fleet scale cannot hold up selections.
+    // fleet scale does not occupy one. It still takes each active rank's request lock in turn.
     let inspected = tokio::task::spawn_blocking(move || {
         state.service.inspect_loads(
             params.model_name.as_deref(),
