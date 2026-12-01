@@ -4605,20 +4605,13 @@ fn test_chat_engine_tuple_apis_stay_public() {
         OpenAIChatCompletionsStreamingEngine,
         dynamo_frontend_protocols::openai::ParsingOptions,
     ) = manager
-        .get_chat_completions_engine_with_parsing(
-            "model",
-            dynamo_llm::discovery::NamedWorkers::default(),
-        )
+        .get_chat_completions_engine_with_parsing("model")
         .unwrap();
     let unsupported: Option<(
         OpenAIChatCompletionsStreamingEngine,
         dynamo_frontend_protocols::openai::ParsingOptions,
     )> = manager
-        .get_chat_completions_engine_with_parsing_for_capability(
-            "model",
-            "unsupported",
-            dynamo_llm::discovery::NamedWorkers::default(),
-        )
+        .get_chat_completions_engine_with_parsing_for_capability("model", "unsupported")
         .unwrap();
     assert!(unsupported.is_none());
 }

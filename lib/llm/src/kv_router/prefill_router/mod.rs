@@ -337,6 +337,26 @@ struct PrefillBuildContext {
     task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
 }
 
+/// The request of the prefill hop: the decode request, limited to one token, that names a
+/// prefill worker with `prefill_worker_id` alone.
+///
+/// `backend_instance_id` names the decode worker here: the worker header sets it together
+/// with `decode_worker_id`. The prefill host falls back to it when the request names no
+/// prefill worker, so a request that names only its decode worker would pin the prefill
+/// hop to that ID as well, while engine selection treats the prefill worker as unnamed. A
+/// rank that came without a prefill worker belongs to the decode worker too.
+fn prefill_hop_request(req: &PreprocessedRequest) -> PreprocessedRequest {
+    let mut prefill_req = req.clone();
+    prefill_req.stop_conditions.max_tokens = Some(1);
+    if let Some(routing) = prefill_req.routing.as_mut() {
+        routing.backend_instance_id = None;
+        if routing.prefill_worker_id.is_none() {
+            routing.dp_rank = None;
+        }
+    }
+    prefill_req
+}
+
 pub(crate) trait PrefillRouterLifecycle: Send + Sync {
     fn set_target(&self, target: Option<WorkerSetTarget>);
     fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
@@ -614,8 +634,7 @@ impl
         let prefill_phase_barrier = tracker.set_phase(RequestPhase::Prefill).await;
 
         // Prepare prefill request with max_tokens = 1 (clone after tracker is set)
-        let mut prefill_req = req.clone();
-        prefill_req.stop_conditions.max_tokens = Some(1);
+        let prefill_req = prefill_hop_request(&req);
 
         // Try to resolve prefill worker upfront: if we can get bootstrap info early,
         // spawn prefill in background and proceed to decode immediately.
@@ -645,6 +664,14 @@ impl
                 ActivationSnapshot::Active(binding) => binding,
                 ActivationSnapshot::Pending => {
                     return Err(prefill_activation_pending_error(
+                        &self.model_name,
+                        &self.namespace,
+                    ));
+                }
+                // The target was cleared after the gate above. The decode backend would
+                // answer without the prefill worker that the request names.
+                ActivationSnapshot::Untargeted if preselected_worker.is_some() => {
+                    return Err(prefill_target_missing_error(
                         &self.model_name,
                         &self.namespace,
                     ));
@@ -1300,6 +1327,90 @@ mod tests {
             "expected WorkerUnavailable after a mid-flight target replacement, got: {error}"
         );
         assert_eq!(host.requests.load(Ordering::Relaxed), 0);
+    }
+
+    /// The same gap, with the target cleared instead of replaced. A request that names a
+    /// prefill worker must not be answered by the decode backend alone, and a request that
+    /// names none still passes through.
+    #[tokio::test(start_paused = true)]
+    async fn target_cleared_mid_flight_refuses_a_request_that_names_a_prefill_worker() {
+        for names_prefill_worker in [true, false] {
+            let router = fresh_decode_router();
+            router.lifecycle.store(
+                PrefillLifecycleState::Active as u8,
+                std::sync::atomic::Ordering::Release,
+            );
+            let tracker = Arc::new(RequestTracker::new());
+            let barrier = tracker.set_phase(RequestPhase::Prefill).await;
+            let mut request = inference_request();
+            request.tracker = Some(tracker.clone());
+            if names_prefill_worker {
+                request.routing_mut().prefill_worker_id = Some(8);
+            }
+
+            let host = Arc::new(CountingDecodeHost::default());
+            let in_flight = tokio::spawn({
+                let router = router.clone();
+                let host = host.clone();
+                async move { router.generate(SingleIn::new(request), host).await }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+            router.set_target(None);
+            assert!(matches!(
+                router.activation_snapshot(),
+                ActivationSnapshot::Untargeted
+            ));
+            drop(barrier);
+
+            let result = in_flight.await.unwrap();
+            if names_prefill_worker {
+                let error = match result {
+                    Ok(_) => panic!("decode answered for the named prefill worker"),
+                    Err(error) => error,
+                };
+                assert!(
+                    match_error_chain(error.as_ref(), &[ErrorType::WorkerUnavailable], &[]),
+                    "expected WorkerUnavailable, got: {error}"
+                );
+                assert_eq!(host.requests.load(Ordering::Relaxed), 0);
+            } else {
+                result.expect("a request that names no prefill worker passes through");
+                assert_eq!(host.requests.load(Ordering::Relaxed), 1);
+            }
+        }
+    }
+
+    /// A request that names only its decode worker leaves the prefill hop unpinned, as engine
+    /// selection reads it. The worker header sets `backend_instance_id` too, and the prefill
+    /// host would take that as its own target.
+    #[test]
+    fn prefill_hop_request_names_a_prefill_worker_with_prefill_worker_id_alone() {
+        use crate::session_affinity::explicit_target;
+
+        let mut request = inference_request();
+        let routing = request.routing_mut();
+        routing.backend_instance_id = Some(7);
+        routing.decode_worker_id = Some(7);
+        routing.dp_rank = Some(1);
+
+        let hop = prefill_hop_request(&request);
+        assert_eq!(hop.stop_conditions.max_tokens, Some(1));
+        assert_eq!(explicit_target(&hop, RequestPhase::Prefill).unwrap(), None);
+        // The decode request still names its worker and rank.
+        let decode = explicit_target(&request, RequestPhase::Decode)
+            .unwrap()
+            .unwrap();
+        assert_eq!((decode.worker_id, decode.dp_rank), (7, Some(1)));
+
+        // A prefill worker that the request names stays, with its own rank.
+        let routing = request.routing_mut();
+        routing.prefill_worker_id = Some(8);
+        routing.prefill_dp_rank = Some(2);
+        let prefill = explicit_target(&prefill_hop_request(&request), RequestPhase::Prefill)
+            .unwrap()
+            .unwrap();
+        assert_eq!((prefill.worker_id, prefill.dp_rank), (8, Some(2)));
     }
 
     #[test]

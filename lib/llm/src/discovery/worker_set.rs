@@ -630,12 +630,24 @@ impl WorkerSet {
         self.dispatch_rx = Some(rx);
     }
 
-    /// Whether a request that names `worker_id` can be dispatched to this set. True for a
+    /// Whether a request that names `worker_id` can be dispatched to this set. True for an
     /// unready worker, which [`Self::worker_count`] leaves out.
+    ///
+    /// A set with no dispatch watcher reads its routable workers: a worker that counts for
+    /// automatic routing can also be named, so the two views cannot disagree about it. An
+    /// in-process engine has neither watcher and no worker to name.
     pub(crate) fn has_dispatchable_worker(&self, worker_id: u64) -> bool {
-        self.dispatch_rx
-            .as_ref()
-            .is_some_and(|rx| rx.borrow().contains(worker_id))
+        match (&self.dispatch_rx, &self.instance_count_rx) {
+            (Some(rx), _) => rx.borrow().contains(worker_id),
+            (None, Some(rx)) => rx.borrow().contains(&worker_id),
+            (None, None) => false,
+        }
+    }
+
+    /// Whether this set follows discovered workers. Its engines then go through a routing
+    /// host that checks the worker a request names. An in-process engine does not.
+    pub(crate) fn is_discovered(&self) -> bool {
+        self.dispatch_rx.is_some() || self.instance_count_rx.is_some()
     }
 
     /// Number of workers a request that names its worker can reach, unready ones included.

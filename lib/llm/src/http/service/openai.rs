@@ -639,6 +639,9 @@ impl ErrorMessage {
             crate::discovery::ModelManagerError::ModelUnavailable(model) => {
                 Self::service_unavailable_with_body(model_not_ready_message(model))
             }
+            // The request names a worker that the model does not have. The routing host
+            // answers the same for a discovered worker set.
+            crate::discovery::ModelManagerError::UnknownWorker { .. } => Self::bad_request(e),
             _ => Self::model_not_found(),
         }
     }
@@ -1509,7 +1512,7 @@ async fn completions_single(
     let nvtx_lookup = dynamo_nvtx_range!("frontend.http.completions.engine_lookup");
     let (engine, parsing_options) = state
         .manager()
-        .get_completions_engine_with_parsing(
+        .get_named_completions_engine_with_parsing(
             &model,
             NamedWorkers::from_nvext(request.nvext.as_ref()),
         )
@@ -1824,7 +1827,7 @@ async fn completions_batch(
     let nvtx_lookup = dynamo_nvtx_range!("frontend.http.completions.engine_lookup");
     let (engine, parsing_options) = state
         .manager()
-        .get_completions_engine_with_parsing(
+        .get_named_completions_engine_with_parsing(
             &model,
             NamedWorkers::from_nvext(request.nvext.as_ref()),
         )
@@ -9730,6 +9733,22 @@ mod tests {
         );
     }
 
+    /// A request that names a worker that has left, or that local fault detection has
+    /// inhibited, fails with `CannotConnect` before anything is sent. The client gets a
+    /// retryable 503, not a 500.
+    #[test]
+    fn test_unreachable_named_worker_is_service_unavailable() {
+        use dynamo_runtime::error::{DynamoError, ErrorType};
+
+        let error: anyhow::Error = DynamoError::builder()
+            .error_type(ErrorType::CannotConnect)
+            .message("instance_id=7 not found for endpoint ns/workers/generate")
+            .build()
+            .into();
+        let response = ErrorMessage::from_anyhow(error, BACKUP_ERROR_MESSAGE);
+        assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     /// A transport wrapper and its typed backend cause both use semantic classes.
     /// EngineShutdown and the untyped CannotConnect wrapper normalize to Unavailable.
     #[test]
@@ -11575,6 +11594,16 @@ mod tests {
         assert_eq!(
             ErrorMessage::from_model_error(&unavailable).0,
             StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // A request that names a worker the model does not have is the client's error.
+        let unknown_worker = ModelManagerError::UnknownWorker {
+            model: "x".to_string(),
+            worker: 999,
+        };
+        assert_eq!(
+            ErrorMessage::from_model_error(&unknown_worker).0,
+            StatusCode::BAD_REQUEST
         );
     }
 

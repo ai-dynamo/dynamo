@@ -4516,9 +4516,7 @@ request_classifier:
                 assert!(model.has_chat_engine());
                 assert_eq!(model.has_completions_engine(), completions);
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
-                let (_, parsing_options) = model
-                    .get_chat_engine_with_parsing(NamedWorkers::default())
-                    .unwrap();
+                let (_, parsing_options) = model.get_chat_engine_with_parsing().unwrap();
                 assert!(parsing_options.output_parsed_by_chat_processor);
             } else {
                 let error = prepared
@@ -4869,6 +4867,27 @@ request_classifier:
                 .generate(request(serde_json::json!({"backend_instance_id": 9})))
                 .await
                 .is_err()
+        );
+        assert!(destinations.0.lock().unwrap().is_empty());
+
+        // Local fault detection inhibits worker 7 while discovery still lists it. The named
+        // request fails with `CannotConnect`, which the HTTP service maps to 503, and is not
+        // sent to worker 8.
+        client.report_instance_down(7);
+        let error = match engine
+            .generate(request(serde_json::json!({"backend_instance_id": 7})))
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("a request was sent for inhibited worker 7"),
+        };
+        assert!(
+            dynamo_runtime::error::match_error_chain(
+                error.as_ref(),
+                &[dynamo_runtime::error::ErrorType::CannotConnect],
+                &[]
+            ),
+            "{error:#}"
         );
         assert!(destinations.0.lock().unwrap().is_empty());
 
