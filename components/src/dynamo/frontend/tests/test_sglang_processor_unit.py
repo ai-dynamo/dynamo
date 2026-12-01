@@ -5914,14 +5914,18 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         handle = {"owner": "shard-a", "rid": "worker-id"}
         chunks = self._run_logprob_stream(
             [
-                {"token_ids": [97], "engine_data": {"monitor_scores_handle": handle}},
-                {"token_ids": [98], "finish_reason": "stop"},
+                {"token_ids": [97]},
+                {"token_ids": [98], "engine_data": {"monitor_scores_handle": handle}},
+                {"token_ids": [99]},
+                {"token_ids": [], "finish_reason": "stop"},
             ],
             request={
                 "model": "test-model",
                 "nvext": {"extra_fields": ["monitor_scores_handle"]},
             },
         )
+        scored = [c for c in chunks if c.get("nvext")]
+        assert [c["choices"][0]["delta"]["content"] for c in scored] == ["bc"]
         assert [c["nvext"] for c in chunks if c.get("nvext")] == [
             {"monitor_scores_handle": handle}
         ]

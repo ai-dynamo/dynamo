@@ -296,6 +296,9 @@ without credentials, a path, a query, or a fragment. Dynamo appends `/v1/monitor
 include `{"nvext":{"extra_fields":["monitor_scores_handle"]}}` in the request body.
 For example, the response can contain `{"nvext":{"monitor_scores_handle":{"owner":"a","rid":"r1"}}}`.
 
+Requesting a handle disables worker retries because the score history belongs to one generation attempt.
+If that worker fails, the request fails. A worker that finishes without returning the requested handle also produces an error.
+
 Save the non-streaming response as `response.json` and set `FRONTEND` to the base URL of any
 configured frontend. Read the output scores using the handle from that response.
 

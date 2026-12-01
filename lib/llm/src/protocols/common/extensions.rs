@@ -221,6 +221,13 @@ impl NvExt {
         NvExtBuilder::default()
     }
 
+    pub(crate) fn requests_extra_field(&self, name: &str) -> bool {
+        self.extra_fields
+            .iter()
+            .flatten()
+            .any(|field| field == name)
+    }
+
     pub fn has_query_instance_id_annotation(&self) -> bool {
         self.annotations.as_ref().is_some_and(|annotations| {
             annotations
