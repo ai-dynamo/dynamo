@@ -33,6 +33,40 @@ def log_message(level: str, message: str, module: str, file: str, line: int) -> 
     """
     ...
 
+def nvtx_enabled() -> bool:
+    """True iff built with the `nvtx` feature and DYN_NVTX is on (after runtime init)."""
+    ...
+
+def nvtx_request_mark(
+    stage: str, request_id: str, attrs: Optional[Dict[str, str]] = None
+) -> None:
+    """Record a request-scoped NVTX marker: message `<stage>`, payload `rid_key(request_id)`.
+
+    The payload is FNV-1a-64 of the UTF-8 id with the top bit cleared. A non-empty
+    `attrs` first emits an identity mark `dynamo.request rid=<request_id> [attrs]` (keys
+    in the fixed order trace, xrid, engine_rid, then the rest sorted) with the same
+    payload. No formatting or FFI when NVTX is disabled.
+    """
+    ...
+
+def nvtx_request_range(
+    stage: str, request_id: str, attrs: Optional[Dict[str, str]] = None
+) -> NvtxRange:
+    """Open a request-scoped NVTX start/end range (message `<stage>`, payload
+    `rid_key(request_id)`); non-empty `attrs` also emit the identity mark. Inert when
+    NVTX is disabled."""
+    ...
+
+class NvtxRange:
+    """Handle for a request-scoped NVTX range. Ends on `end()`, `with` exit or drop."""
+
+    def end(self) -> None:
+        """End the range. Idempotent."""
+        ...
+
+    def __enter__(self) -> "NvtxRange": ...
+    def __exit__(self, *exc: Any) -> None: ...
+
 def get_tool_parser_names() -> list[str]:
     """Get list of available tool parser names."""
     ...
@@ -2323,6 +2357,8 @@ class LoRADownloader:
 class MediaDecoder:
     """Media decoder for image and video preprocessing."""
 
+    apply_exif_orientation: bool
+
     def __init__(self) -> None: ...
     def enable_image(self, decoder_options: Dict[str, Any]) -> None: ...
 
@@ -2600,6 +2636,8 @@ def run_mocker_trace_replay(
     agentic_warmup_policy: Optional[
         Literal["repeated_prefixes", "live_trajectory_v1"]
     ] = None,
+    weka_client: Optional[Literal["recorded", "agentx"]] = None,
+    weka_chat_template: Optional[Dict[str, int]] = None,
 ) -> _OfflineReplayResult | Dict[str, Any]:
     """Replay mocker trace files and return the simulation report.
 
@@ -2607,6 +2645,8 @@ def run_mocker_trace_replay(
 
     ``weka_nested_timestamp_basis`` applies only to Weka traces. Omission uses
     AISimulate's automatic selection; explicit absolute or relative overrides it.
+    ``weka_client`` and ``weka_chat_template`` also apply only to Weka traces;
+    omitting them keeps the recorded client and the trace's own token counts.
 
     Offline replay returns an internal native result consumed by
     ``dynamo.replay``; online replay retains the summary dictionary.
