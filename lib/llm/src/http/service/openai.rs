@@ -1516,6 +1516,10 @@ async fn completions_single(
     crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     // prepare to process any annotations
+    let require_handle = request
+        .nvext
+        .as_ref()
+        .is_some_and(|ext| ext.requests_extra_field("monitor_scores_handle"));
     let annotations = request.annotations();
 
     // issue the generate call on the engine
@@ -1535,6 +1539,15 @@ async fn completions_single(
 
     // capture the context to cancel the stream if the client disconnects
     let ctx = stream.context();
+    let stream = super::monitor_scores::require_handle(stream, require_handle, |data| {
+        (
+            &data.nvext,
+            data.inner
+                .choices
+                .iter()
+                .any(|choice| choice.finish_reason.is_some()),
+        )
+    });
 
     let annotations = annotations.map_or(Vec::new(), |annotations| {
         annotations
@@ -4470,6 +4483,10 @@ async fn chat_completions(
     let mut response_collector = inflight_guard.response_collector();
     crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
+    let require_handle = request
+        .nvext
+        .as_ref()
+        .is_some_and(|ext| ext.requests_extra_field("monitor_scores_handle"));
     let annotations = request.annotations();
 
     // issue the generate call on the engine
@@ -4490,6 +4507,15 @@ async fn chat_completions(
 
     // capture the context to cancel the stream if the client disconnects
     let ctx = stream.context();
+    let stream = super::monitor_scores::require_handle(stream, require_handle, |data| {
+        (
+            &data.nvext,
+            data.inner
+                .choices
+                .iter()
+                .any(|choice| choice.finish_reason.is_some()),
+        )
+    });
 
     // prepare any requested annotations
     let annotations = annotations.map_or(Vec::new(), |annotations| {
