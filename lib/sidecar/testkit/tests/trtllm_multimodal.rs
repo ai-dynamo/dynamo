@@ -82,7 +82,7 @@ fn advertise_media(fixture: &Fixture, modalities: &[&str]) {
         supports_text_input: Some(true),
         supports_token_ids_input: Some(true),
         extra: Some(
-            dynamo_sidecar_common::json_to_struct(
+            dynamo_backend_common::transport::json_to_struct(
                 serde_json::json!({"trtllm_supported_modalities": modalities}),
                 "test capabilities",
             )

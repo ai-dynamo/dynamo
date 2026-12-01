@@ -16,7 +16,7 @@ description = "Dynamo's vLLM integration: the engine for vLLM's native gRPC serv
 mm-routing = ["dynamo-llm/mm-routing"]
 
 [dependencies]
-dynamo-backend-common = { workspace = true }
+dynamo-backend-common = { workspace = true, features = ["tonic-v14"] }
 dynamo-error = { workspace = true, features = ["http"] }
 dynamo-frontend-protocols = { workspace = true }
 dynamo-metrics = { workspace = true }
@@ -26,7 +26,6 @@ dynamo-kv-hashing = { workspace = true }
 dynamo-llm = { workspace = true }
 dynamo-protocols = { workspace = true }
 dynamo-runtime = { workspace = true }
-dynamo-sidecar-common = { workspace = true, features = ["tonic-v14"] }
 
 anyhow = { workspace = true }
 async-stream = { workspace = true }

@@ -27,6 +27,7 @@ pub mod telemetry;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod topology;
+pub mod transport;
 #[cfg(debug_assertions)]
 mod validate;
 pub mod worker;

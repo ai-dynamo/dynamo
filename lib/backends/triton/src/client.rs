@@ -9,8 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dynamo_backend_common::DynamoError;
 use dynamo_backend_common::error::connection_timeout;
+use dynamo_backend_common::transport::{
+    GrpcEndpoint, GrpcTransportConfig, HttpEndpoint, protocol_error,
+};
 use dynamo_llm::grpc::service::kserve::inference;
-use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint, protocol_error};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::grpc::GrpcClient;
@@ -175,7 +177,7 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<bool, String>>,
 {
-    let deadline = dynamo_sidecar_common::startup_deadline(transport.startup_deadline)?;
+    let deadline = dynamo_backend_common::transport::startup_deadline(transport.startup_deadline)?;
     let mut last_error = None;
     loop {
         match timeout_at(deadline, probe()).await {
@@ -206,9 +208,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use dynamo_backend_common::transport::GrpcTransportConfig;
     use dynamo_backend_common::{BackendError, ErrorType};
     use dynamo_llm::grpc::service::kserve::inference;
-    use dynamo_sidecar_common::GrpcTransportConfig;
     use serde_json::json;
 
     use super::{Transport, TritonClient, wait_until_ready};

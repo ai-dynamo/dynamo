@@ -23,8 +23,8 @@ tokio = { workspace = true }
 # The SGLang, vLLM, TensorRT-LLM and LPX fixtures parse the sidecars' command lines.
 clap = { version = "4", features = ["derive", "env"] }
 # `tonic-v14`: the PD scenario reads vLLM's prost 0.14 handoff as JSON.
-dynamo-sidecar-common = { workspace = true, features = ["tonic-v14"] }
-dynamo-backend-common = { workspace = true, features = ["testing"] }
+dynamo-backend-common = { workspace = true, features = ["testing", "tonic-v14"] }
+dynamo-sidecar-common = { workspace = true }
 dynamo-mocker = { workspace = true }
 dynamo-vllm-mocker = { path = "../../mocker/servers/vllm" }
 dynamo-sglang-mocker = { path = "../../mocker/servers/sglang" }

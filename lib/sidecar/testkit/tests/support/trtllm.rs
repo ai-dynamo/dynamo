@@ -320,7 +320,7 @@ impl WireFixture for Fixture {
             sampling.frequency_penalty,
             request.sampling_options.frequency_penalty.map(f64::from)
         );
-        let extra = dynamo_sidecar_common::struct_to_json(
+        let extra = dynamo_backend_common::transport::struct_to_json(
             native.extra.unwrap(),
             "TensorRT-LLM",
             "request extensions",

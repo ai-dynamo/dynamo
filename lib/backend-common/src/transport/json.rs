@@ -15,18 +15,18 @@
 //! prost 0.14 while TensorRT-LLM and SGLang are on 0.13 -- and the two
 //! `prost_types::Struct` types are unrelated. Rather than keep a copy of the
 //! codec per version, [`json_codec`] emits it once per `prost_types` path, the
-//! same shape `error::status_to_dynamo_v14` uses for the equivalent problem.
+//! same shape `status::status_to_dynamo_v14` uses for the equivalent problem.
 
 /// Emits the `Struct` <-> JSON codec against one `prost_types` crate.
 macro_rules! json_codec {
     ($prost_types:path) => {
         use $prost_types as prost_types;
 
-        use dynamo_backend_common::DynamoError;
         use prost_types::value::Kind;
+        use $crate::DynamoError;
 
-        use dynamo_backend_common::error::invalid_argument;
-        use $crate::error::protocol_error;
+        use $crate::error::invalid_argument;
+        use $crate::transport::protocol_error;
 
         /// A `Struct` number is an IEEE-754 double, so integers above 2^53
         /// cannot round-trip exactly. Reject them rather than silently
@@ -242,9 +242,7 @@ mod tests {
             let error = json_to_struct(json!({"nested": [number]}), "payload").unwrap_err();
             assert_eq!(
                 error.error_type(),
-                dynamo_backend_common::ErrorType::Backend(
-                    dynamo_backend_common::BackendError::InvalidArgument
-                )
+                crate::ErrorType::Backend(crate::BackendError::InvalidArgument)
             );
             assert!(error.to_string().contains("cannot be represented exactly"));
         }
@@ -270,9 +268,7 @@ mod tests {
             let error = struct_to_json(wire, "test-engine", "payload").unwrap_err();
             assert_eq!(
                 error.error_type(),
-                dynamo_backend_common::ErrorType::Backend(
-                    dynamo_backend_common::BackendError::Unknown
-                )
+                crate::ErrorType::Backend(crate::BackendError::Unknown)
             );
             assert!(error.to_string().contains("NaN or infinity"));
         }

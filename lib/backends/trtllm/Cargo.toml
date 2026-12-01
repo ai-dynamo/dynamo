@@ -20,7 +20,6 @@ mm-routing = ["dynamo-llm/mm-routing"]
 
 [dependencies]
 dynamo-backend-common = { workspace = true }
-dynamo-sidecar-common = { workspace = true }
 dynamo-kv-events = { workspace = true }
 dynamo-llm = { workspace = true }
 dynamo-state-sync = { workspace = true }
