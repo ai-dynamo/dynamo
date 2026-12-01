@@ -1,0 +1,50 @@
+{
+  "captureSources": {
+    "hack/capture_compatibility.py": "830c7f3a5a6bf4069b53d41315290b1deb7dda29631d1cecce220d32c3363921",
+    "hack/capture_multinode_history.py": "d793d5664dcbfe12fd373bed0cb76cb1b92a5683eec91643d3bd1356918b6c26",
+    "hack/normalize_upgrade_snapshot/main.go": "5e8f3247947b384c93c79b4681d6389ca3d00c63aa0b85054a254f4d1ea1192b",
+    "hack/upgrade_capture_test.go.tmpl": "6d2e0b9bcb266ad0b72d719434f06b3686d230423486491493fb52c78e242206",
+    "internal/testing/golden/capture.go": "73425c5e21c3f3da45cb79549f0e1d23ef43eee21a85981c0b4f3703b5d845cd",
+    "internal/testing/golden/snapshot.go": "f63c723b093b2bf6b8fe760e043e09e471cc7e1da80077da3b75b9e636b1db35"
+  },
+  "creation": "1.5.0 CREATE with production mutating admission",
+  "harness": {
+    "1.5.0": "b0ecc4eead22675650579223ce17c7f6a7b2c64aa2383ebfc7bb52a3adfbaef2",
+    "1.6.0": "4f4e9d75b61d50899522783af3412e158842aab73ac7970e6f39506839e32b29",
+    "1.7.0": "4f4e9d75b61d50899522783af3412e158842aab73ac7970e6f39506839e32b29"
+  },
+  "inputSHA256": "cdbab7a04dcc73ac4e2a85d53195d9533f7160bb2f4046d6c2f6b8cc62deb9e2",
+  "observations": {
+    "1.5.0": {
+      "multinodeWorkloads": [
+        "PodCliqueSet"
+      ],
+      "sha256": "032918cd420e2f99c4078ad73969650813572d3878cf06532fa0639ae8e37f3e",
+      "templatesWithoutAliases": 3,
+      "workerHash": "471cd3af"
+    },
+    "1.6.0": {
+      "multinodeWorkloads": [
+        "PodCliqueSet"
+      ],
+      "sha256": "21b306adb2d438f75ce23b386aa478c8aeb695316979952da81ebf50fd4b75af",
+      "templatesWithoutAliases": 3,
+      "workerHash": "471cd3af"
+    },
+    "1.7.0": {
+      "multinodeWorkloads": [
+        "PodCliqueSet"
+      ],
+      "sha256": "21b306adb2d438f75ce23b386aa478c8aeb695316979952da81ebf50fd4b75af",
+      "templatesWithoutAliases": 3,
+      "workerHash": "471cd3af"
+    }
+  },
+  "reconcileBarrierSHA256": "5a2ce05158262546c9950a9a35cdf64b19131dfc7187f29c52c59361efbb6183",
+  "releases": {
+    "1.5.0": "b83b1d9304ebfc624709ac46db32b1b6f1ff1615",
+    "1.6.0": "701da25292ecca8f64d770cc0b17d389200019a1",
+    "1.7.0": "1a96a04cc606e5f36c5a473f5127cf9b860679c2"
+  },
+  "scope": "SGLang aggregated multinode grove; pre-1.6 topology aliases disabled"
+}

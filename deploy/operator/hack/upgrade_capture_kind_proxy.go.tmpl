@@ -1,0 +1,85 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+    "fmt"
+    "io"
+    "net"
+    "net/url"
+    "os"
+    "os/exec"
+    "strconv"
+    "strings"
+    "testing"
+
+    "github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/operatorenv"
+    "github.com/stretchr/testify/require"
+    "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+    "k8s.io/apimachinery/pkg/runtime/schema"
+)
+
+// captureKindWebhooks connects the owned Kind API server's loopback URLs to envtest's host server.
+func captureKindWebhooks(t *testing.T, env *operatorenv.TestEnv) {
+    t.Helper()
+    node := strings.TrimPrefix(os.Getenv("DYNAMO_CLUSTERTEST_CONTEXT"), "kind-") + "-control-plane"
+    docker := func(arguments ...string) string {
+        output, err := exec.Command("docker", append([]string{"exec", node}, arguments...)...).CombinedOutput()
+        require.NoError(t, err, "%s", output)
+        return string(output)
+    }
+    configurations := &unstructured.UnstructuredList{}
+    configurations.SetGroupVersionKind(schema.GroupVersionKind{Group: "admissionregistration.k8s.io", Version: "v1", Kind: "MutatingWebhookConfigurationList"})
+    require.NoError(t, env.Client().List(t.Context(), configurations))
+    var endpoint *url.URL
+    for _, configuration := range configurations.Items {
+        hooks, _, err := unstructured.NestedSlice(configuration.Object, "webhooks")
+        require.NoError(t, err)
+        for _, hook := range hooks {
+            address, _, err := unstructured.NestedString(hook.(map[string]any), "clientConfig", "url")
+            require.NoError(t, err)
+            if strings.HasPrefix(address, "https://127.0.0.1:") {
+                endpoint, err = url.Parse(address)
+                require.NoError(t, err)
+                break
+            }
+        }
+        if endpoint != nil { break }
+    }
+    require.NotNil(t, endpoint, "missing envtest admission URL")
+
+    // Forward opaque TLS bytes; the API server keeps validating the original loopback certificate.
+    listener, err := net.Listen("tcp4", "0.0.0.0:0")
+    require.NoError(t, err)
+    t.Cleanup(func() { _ = listener.Close() })
+    go func() {
+        for {
+            downstream, err := listener.Accept()
+            if err != nil { return }
+            go func() {
+                defer downstream.Close()
+                upstream, err := net.Dial("tcp", endpoint.Host)
+                if err != nil { return }
+                defer upstream.Close()
+                done := make(chan struct{})
+                go func() { _, _ = io.Copy(upstream, downstream); close(done) }()
+                _, _ = io.Copy(downstream, upstream)
+                _ = downstream.Close(); _ = upstream.Close()
+                <-done
+            }()
+        }
+    }()
+
+    // Only the fresh, exclusively owned control-plane container receives these temporary rules.
+    host := strings.Fields(docker("getent", "ahostsv4", "host.docker.internal"))[0]
+    port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+    docker("sysctl", "-w", "net.ipv4.conf.all.route_localnet=1")
+    output := []string{"OUTPUT", "-p", "tcp", "-d", "127.0.0.1", "--dport", endpoint.Port(), "-j", "DNAT", "--to-destination", net.JoinHostPort(host, port)}
+    postrouting := []string{"POSTROUTING", "-p", "tcp", "-d", host, "--dport", port, "-j", "MASQUERADE"}
+    for _, rule := range [][]string{output, postrouting} {
+        docker(append([]string{"iptables", "-t", "nat", "-A"}, rule...)...)
+        t.Cleanup(func() { docker(append([]string{"iptables", "-t", "nat", "-D"}, rule...)...) })
+    }
+    t.Log(fmt.Sprintf("Connected released admission on port %s through the owned Kind node", endpoint.Port()))
+}
