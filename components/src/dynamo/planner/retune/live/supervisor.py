@@ -86,6 +86,7 @@ from dynamo.planner.config.planner_config import (
     live_retune_min_lease_seconds,
 )
 from dynamo.planner.plugins.orchestrator.engine_adapter import RetuneHooks
+from dynamo.planner.retune.domains import retune_history_seconds
 from dynamo.planner.retune.live.contracts import (
     LABEL_DGD_UID,
     ActuationReport,
@@ -259,6 +260,8 @@ class SupervisorSettings:
     # stop (a blocked filesystem call cannot be interrupted; later rounds
     # wait for it instead of piling up threads).
     reconcile_budget_s: float = 120.0
+    # Scaling sweeps read this much complete trace history before their window.
+    trace_history_s: float = 0.0
     # Legacy clean-up of a removed retune: roll back what it deployed, then
     # delete the Requests and both Leases.
     decommission: bool = False
@@ -320,6 +323,7 @@ class SupervisorSettings:
             router_keys=tuple(sorted(router_keys)),
             lease_duration_s=float(dgdr.lease_duration_seconds),
             actuator_interval_s=float(dgdr.actuator_interval_seconds),
+            trace_history_s=retune_history_seconds(config),
         )
 
 
@@ -693,6 +697,9 @@ class LiveRetuneSupervisor:
         self._canary_ok: Optional[bool] = None
         self._canary_at: Optional[float] = None
         self._last_report: Optional[ActuationReport] = None
+        # A publication gap must not turn a missing report into an unchecked binding.
+        self._trace_storage_observed = False
+        self._trace_ready_since: Optional[float] = None
         # (P12, admin API disabled) as last logged; a change is logged once.
         self._p12_logged: Optional[tuple[bool, bool]] = None
         # (deploy_seq, monotonic since) of a converged rollback.
@@ -877,11 +884,13 @@ class LiveRetuneSupervisor:
         """Whether window ``k`` may launch now; see the module docstring."""
 
         reason: Optional[GateReason]
-        _, end_s, _ = window
+        start_s, end_s, _ = window
         state = self.state
         if not self.is_leader():
             reason = "not_leader"
         elif not self._initialized or state is None or not self.ready():
+            reason = "not_ready"
+        elif not self._trace_window_ready(start_s):
             reason = "not_ready"
         elif (
             state.last_window_end_ms is not None
@@ -896,6 +905,10 @@ class LiveRetuneSupervisor:
                 self._metrics.skipped(reason)
                 if reason == "not_ready":
                     why = self.not_ready_reasons()
+                    if not self._trace_window_ready(start_s):
+                        why.append(
+                            "waiting for a complete post-rollout trace window and history"
+                        )
                     if not self._initialized or state is None:
                         why.insert(0, "state not initialized")
                     logger.warning(
@@ -952,9 +965,12 @@ class LiveRetuneSupervisor:
         decisions = list(effects.retune_decisions or ())
         if not decisions:
             return []
-        if not (self.is_leader() and self._initialized):
+        if not (self.is_leader() and self._initialized) or any(
+            not self._trace_window_ready(decision.window_start_s)
+            for decision in decisions
+        ):
             logger.warning(
-                "retune: dropping %d decision(s) %s: not an initialized leader",
+                "retune: dropping %d decision(s) %s: leadership or complete trace window unavailable",
                 len(decisions),
                 [decision.decision_id for decision in decisions],
             )
@@ -1159,6 +1175,7 @@ class LiveRetuneSupervisor:
 
         old = self._evaluation
         if evaluation.target_pending and old.dgd == evaluation.dgd:
+            self._trace_ready_since = None
             self._evaluation = dataclasses.replace(
                 old, target_pending=True, generation=evaluation.generation
             )
@@ -1321,8 +1338,9 @@ class LiveRetuneSupervisor:
                 self._metrics.failure("state_write")
                 return False
             assert snapshot.state is not None
-            if self._evaluation.target_pending or (
-                not snapshot.state.has_deployment and desired is None
+            if not settings.decommission and (
+                self._evaluation.target_pending
+                or (not snapshot.state.has_deployment and desired is None)
             ):
                 self._snapshot = snapshot
                 return False
@@ -1489,6 +1507,7 @@ class LiveRetuneSupervisor:
         self._rollback_since = None
         # Health is re-established by the next term's first actuator round.
         self._last_report = None
+        self._trace_ready_since = None
         await self._cancel(self._outbox_task)
         self._outbox_task = None
         await self._cancel(self._round_task)
@@ -1701,6 +1720,7 @@ class LiveRetuneSupervisor:
             and entry.term_seq == self._term_seq
             and entry.generation == self._generation
             and entry.fingerprint == self._fingerprint
+            and self._trace_window_ready(entry.decision.window_start_s)
         )
 
     # ----------------------------------------------------------- actuation
@@ -1765,6 +1785,19 @@ class LiveRetuneSupervisor:
         if epoch != self._epoch or self._evaluation.target_pending:
             return None
         self._last_report = report
+        if report.trace_storage_ready is not None:
+            self._trace_storage_observed = True
+        if report.trace_storage_ready is True:
+            if self._trace_ready_since is None:
+                self._trace_ready_since = self._clock()
+        elif report.trace_storage_ready is False:
+            lost_complete_trace = self._trace_ready_since is not None
+            self._trace_ready_since = None
+            if lost_complete_trace:
+                # Fence queued results now; normal reinitialization aborts the sweep.
+                self._epoch += 1
+                self._request_reinit("frontend trace storage changed")
+                return None
         p12 = (self._p12_ok(), bool(report.admin_api_disabled))
         if p12 != self._p12_logged:
             if p12[0]:
@@ -1904,6 +1937,7 @@ class LiveRetuneSupervisor:
         return (
             not self._stopping
             and self._initialized
+            and not self._evaluation.target_pending
             and epoch == self._epoch
             and self.is_leader()
         )
@@ -2135,6 +2169,7 @@ class LiveRetuneSupervisor:
             evaluation.dgd, self._actuator_maps(evaluation.startup), capability
         )
         self._last_report = None
+        self._trace_ready_since = None
         await self._close_actuator(previous)
 
     def _actuator_maps(
@@ -2195,6 +2230,17 @@ class LiveRetuneSupervisor:
             logger.exception("retune: resolving router point %s failed", dict(flat))
             return None
 
+    def _trace_window_ready(self, start_s: float) -> bool:
+        report = self._last_report
+        if not self._trace_storage_observed:
+            return True
+        return (
+            report is not None
+            and report.trace_storage_ready is True
+            and self._trace_ready_since is not None
+            and start_s - self._settings.trace_history_s >= self._trace_ready_since
+        )
+
     def _p12_ok(self) -> bool:
         """P12 from the last actuator round (routers present, admin API on)."""
 
@@ -2202,6 +2248,7 @@ class LiveRetuneSupervisor:
         if (
             report is None
             or report.admin_api_disabled
+            or report.trace_storage_ready is False
             or self._actuator_capability != self._evaluation.capability
         ):
             return False
@@ -2214,6 +2261,8 @@ class LiveRetuneSupervisor:
         report = self._last_report
         if report is None:
             return "P12: no router round yet"
+        if report.trace_storage_ready is False:
+            return "P12: frontend trace storage has not converged to the bound PVC"
         if report.admin_api_disabled:
             return (
                 "P12: a frontend serves no /router_policy the planner can reach: "

@@ -351,7 +351,9 @@ class FrontendPolicyClient:
         return PolicyCallResult(status=200, router=self._info(router))
 
 
-def real_actuators(world: World, writer: str, advisory: bool = False):
+def real_actuators(
+    world: World, writer: str, advisory: bool = False, *, trace_storage: bool = False
+):
     """The ``actuator_factory`` of a process: ``RouterActuator`` over the
     world's frontend."""
 
@@ -361,6 +363,8 @@ def real_actuators(world: World, writer: str, advisory: bool = False):
         dgd,
         maps,
         NullMetrics(),
+        trace_claim_name=capability.claim_name if trace_storage else None,
+        trace_mount_path=capability.mount_path if trace_storage else None,
     )
 
 
@@ -2108,6 +2112,32 @@ async def test_reconciler_runs_only_for_the_leader_of_its_epoch() -> None:
     assert len(reconciler.rounds) == 2
 
 
+async def test_target_publication_pauses_running_and_subsequent_reconciler_rounds():
+    world = World()
+    reconciler = FakeReconciler()
+    process = await leading(world, reconciler=reconciler)
+    sup = process.sup
+    await reconciled(sup)
+    assert len(reconciler.rounds) == 1 and reconciler.rounds[0]()
+    published = sup.evaluation
+    sup._premise_evaluator = lambda obj: sup.evaluation
+
+    # Publication invalidates existing work, including rounds of the new epoch.
+    await sup.apply_evaluation(dataclasses.replace(published, target_pending=True))
+    for _ in range(2):
+        await sup.control_round()
+        await reconciled(sup)
+    assert len(reconciler.rounds) == 1
+    assert not reconciler.rounds[0]()
+
+    # The same immutable binding may resume collection after publication returns.
+    await sup.apply_evaluation(published)
+    await sup.control_round()
+    await reconciled(sup)
+    assert len(reconciler.rounds) == 2 and reconciler.rounds[-1]()
+    assert not reconciler.rounds[0]()
+
+
 async def test_recreated_dgd_moves_the_reconciler_first() -> None:
     world = World()
     reconciler = FakeReconciler()
@@ -2755,6 +2785,27 @@ async def decommissioning(world: World) -> LiveRetuneSupervisor:
     return sup
 
 
+async def test_decommission_resumes_with_only_the_leadership_lease():
+    world = World()
+    previous = await decommissioning(world)
+    await previous.stop()
+    world.kube.delete_lease(STATE_NAME)
+    assert set(world.kube.leases) == {LEADER_NAME}
+    writes = list(world.frontend.writes)
+
+    # Resume cleanup interrupted between deleting state and leadership.
+    sup = decommission_supervisor(world)
+    await sup.start(SimpleNamespace(), background=False)
+    try:
+        await sup.lease_round()
+        await sup.control_round()
+        assert sup.decommissioned
+        assert world.kube.requests == {} and world.kube.leases == {}
+        assert world.frontend.writes == writes
+    finally:
+        await sup.stop()
+
+
 async def test_decommission_never_deletes_after_losing_its_term() -> None:
     world = World()
     sup = await decommissioning(world)
@@ -2832,6 +2883,114 @@ async def test_replica_only_status_lag_pauses_without_rolling_back_deployed_poli
     assert world.shared_state().by_wt == before.by_wt
     assert not world.shared_state().rollback_pending
     assert sup.evaluation.spec_replicas == {"aggregated": 3}
+
+
+@pytest.mark.parametrize("history_s", [0.0, INTERVAL * 1.5])
+async def test_pvc_rollout_requires_a_complete_window_and_history(history_s):
+    world = World()
+    world.kube.pods[FRONTEND_POD] = dataclasses.replace(
+        world.kube.pods[FRONTEND_POD],
+        pvc_mounts={"/trace": PROCESS_CAPABILITY.claim_name},
+    )
+    world.kube.add_pod(
+        "old-frontend", dgd=DGD_NAME, pvc_mounts={"/trace": "previous-traces"}
+    )
+    process = await leading(
+        world,
+        actuator_factory=real_actuators(world, "p1", trace_storage=True),
+        settings=settings_for(trace_history_s=history_s),
+    )
+    sup = process.sup
+    assert not sup.ready()
+    assert sup.last_report.trace_storage_ready is False
+    assert sup.launch_gate(K0 + 1, window(K0 + 1)).reason == "not_ready"
+
+    # A healthy target cannot make traces from the previous PVC complete.
+    world.kube.remove_pod("old-frontend")
+    world.clock.wall += 10.0
+    await sup.control_round()
+    since = world.clock.time()
+    first = math.ceil((since + history_s) / INTERVAL)
+    assert sup.ready()
+    assert sup.launch_gate(first - 1, window(first - 1)).reason == "not_ready"
+    world.clock.wall = window(first)[2]
+    assert sup.launch_gate(first, window(first)).reason is None
+
+    # Restarting with saved state must not reopen an overlapping window.
+    await sup.stop()
+    world.clock.advance(LEASE)
+    replacement = await leading(
+        world,
+        name="replacement",
+        actuator_factory=real_actuators(world, "replacement", trace_storage=True),
+        settings=settings_for(trace_history_s=history_s),
+    )
+    assert replacement.sup.state.last_window_end_ms is not None
+    assert replacement.sup.launch_gate(first, window(first)).reason == "not_ready"
+
+
+async def test_trace_storage_loss_aborts_the_sweep_and_fences_old_decisions():
+    world = World()
+    world.kube.pods[FRONTEND_POD] = dataclasses.replace(
+        world.kube.pods[FRONTEND_POD],
+        pvc_mounts={"/trace": PROCESS_CAPABILITY.claim_name},
+    )
+    process = await leading(
+        world, actuator_factory=real_actuators(world, "p1", trace_storage=True)
+    )
+    sup, controller = process.sup, process.controller
+    world.clock.wall = window(K0 + 1)[2]
+    await controller.on_tick(world.clock.time(), SPEC_COUNTS)
+    pending = controller._pending
+    assert pending is not None
+    assert enqueue(process, make_decision(K0 + 1, "kept"))
+
+    # An old draining Pod invalidates queued and still-running work immediately.
+    world.kube.add_pod(
+        "old-frontend",
+        dgd=DGD_NAME,
+        ready=False,
+        terminating=True,
+        pvc_mounts={"/trace": "previous-traces"},
+    )
+    await sup.control_round()
+    assert not sup.initialized
+    await sup.outbox_round()
+    assert sup.outbox_size == 0
+    assert not sup.state.history
+    await sup.lease_round()
+    assert pending.abort.is_set() and controller._pending is None
+
+    # Recovery does not validate a delayed decision from the old window.
+    world.kube.remove_pod("old-frontend")
+    await sup.control_round()
+    assert sup.ready()
+    assert enqueue(process, make_decision(K0 + 1, "applied")) == []
+    assert sup.outbox_size == 0 and not sup.state.history
+
+
+async def test_publication_gap_requires_fresh_trace_evidence_before_deciding():
+    world = World()
+    world.kube.pods[FRONTEND_POD] = dataclasses.replace(
+        world.kube.pods[FRONTEND_POD],
+        pvc_mounts={"/trace": PROCESS_CAPABILITY.claim_name},
+    )
+    process = await leading(
+        world, actuator_factory=real_actuators(world, "p1", trace_storage=True)
+    )
+    sup = process.sup
+    published = sup.evaluation
+    world.clock.wall = window(K0 + 1)[2]
+    assert sup.launch_gate(K0 + 1, window(K0 + 1)).reason is None
+
+    # A missing fresh router report after publication is not an unconfigured actuator.
+    await sup.apply_evaluation(dataclasses.replace(published, target_pending=True))
+    await sup.apply_evaluation(published)
+    assert enqueue(process, make_decision(K0 + 1, "applied")) == []
+    await sup.control_round()
+    assert sup.ready()
+    assert sup.launch_gate(K0 + 1, window(K0 + 1)).reason == "not_ready"
+    assert enqueue(process, make_decision(K0 + 1, "applied")) == []
 
 
 async def test_first_enable_waits_in_claim_only_state_for_target_publication():

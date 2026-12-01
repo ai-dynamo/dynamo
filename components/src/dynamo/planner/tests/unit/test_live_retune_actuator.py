@@ -287,6 +287,7 @@ async def test_observe_latches_initials_and_never_writes() -> None:
     assert report.parity_ok is True
     assert report.parity_mismatches == ()
     assert metrics.converged == [True]
+    assert report.trace_storage_ready is None
 
     # Persisted initials are no longer reported as new.
     report = await actuator.reconcile(
@@ -294,6 +295,99 @@ async def test_observe_latches_initials_and_never_writes() -> None:
     )
     assert report.new_initials == {}
     assert report.converged
+
+
+@pytest.mark.parametrize(
+    ("ready", "terminating", "phase", "claim", "expected"),
+    [
+        (True, False, "Running", "new-traces", True),
+        (True, False, "Running", "old-traces", False),
+        (False, False, "Running", "old-traces", False),
+        (False, True, "Running", "old-traces", False),
+        (False, True, "Succeeded", "old-traces", True),
+        (False, True, "Failed", "old-traces", True),
+        (True, False, "Running", None, False),
+    ],
+    ids=[
+        "bound",
+        "old-ready",
+        "old-not-ready",
+        "old-terminating",
+        "old-succeeded",
+        "old-failed",
+        "unknown",
+    ],
+)
+async def test_trace_storage_covers_all_potential_frontends(
+    ready, terminating, phase, claim, expected
+):
+    current = replace(pod("current"), pvc_mounts={"/trace": "new-traces"})
+    old = replace(
+        pod("old", ready=ready, terminating=terminating, phase=phase),
+        pvc_mounts={} if claim is None else {"/trace": claim},
+    )
+    kube = FakeKube([current, old])
+    client = FakePolicyClient()
+    for frontend in (current, old):
+        client.frontend(frontend.name).add(FakeRouter(frontend.name, STARTUP))
+    actuator = RouterActuator(
+        kube,
+        client,
+        DGD,
+        {"aggregated": dict(STARTUP)},
+        RecordingMetrics(),
+        trace_claim_name="new-traces",
+        trace_mount_path="/trace",
+    )
+
+    report = await actuator.reconcile(OBSERVE, initials={}, expected_frontends=1)
+
+    assert report.trace_storage_ready is expected
+    assert report.routers_present
+    assert not client.writes()
+
+
+@pytest.mark.parametrize("listing", ["empty", "terminal", "failed"])
+async def test_unavailable_trace_frontends_do_not_prove_storage_readiness(listing):
+    kube = FakeKube([pod("old", phase="Succeeded")] if listing == "terminal" else [])
+    if listing == "failed":
+        kube.fail = KubeError("apiserver down")
+    actuator = RouterActuator(
+        kube,
+        FakePolicyClient(),
+        DGD,
+        {"aggregated": dict(STARTUP)},
+        RecordingMetrics(),
+        trace_claim_name="new-traces",
+        trace_mount_path="/trace",
+    )
+
+    report = await actuator.reconcile(OBSERVE, initials={}, expected_frontends=1)
+
+    assert report.trace_storage_ready is False
+
+
+async def test_invalid_target_does_not_prove_trace_storage_readiness():
+    current = replace(pod("current"), pvc_mounts={"/trace": "new-traces"})
+    client = FakePolicyClient()
+    client.frontend(current.name).add(FakeRouter("r1", STARTUP))
+    actuator = RouterActuator(
+        FakeKube([current]),
+        client,
+        DGD,
+        {"aggregated": dict(STARTUP)},
+        RecordingMetrics(),
+        trace_claim_name="new-traces",
+        trace_mount_path="/trace",
+    )
+
+    report = await actuator.reconcile(
+        ActuationTarget(mode="apply"), initials={}, expected_frontends=1
+    )
+
+    assert report.errors == {"invalid_target": 1}
+    assert report.trace_storage_ready is False
+    assert not client.writes()
 
 
 async def test_missing_admin_binding_does_not_prove_router_reset() -> None:

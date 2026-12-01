@@ -337,11 +337,17 @@ class RouterActuator:
         list_timeout_s: float = 10.0,
         admin_disabled_rounds: int = ADMIN_API_DISABLED_ROUNDS,
         frontend_component_name: Optional[str] = None,
+        trace_claim_name: Optional[str] = None,
+        trace_mount_path: Optional[str] = None,
     ) -> None:
         if max_concurrency < 1:
             raise ValueError("max_concurrency must be >= 1")
         if admin_disabled_rounds < 1:
             raise ValueError("admin_disabled_rounds must be >= 1")
+        if (trace_claim_name is None) != (trace_mount_path is None):
+            raise ValueError(
+                "trace_claim_name and trace_mount_path must be supplied together"
+            )
         self._kube = kube
         self._client = client
         self._dgd = dgd
@@ -350,6 +356,8 @@ class RouterActuator:
         self._list_timeout_s = float(list_timeout_s)
         self._admin_disabled_rounds = int(admin_disabled_rounds)
         self._frontend_component_name = frontend_component_name
+        self._trace_claim_name = trace_claim_name
+        self._trace_mount_path = trace_mount_path
         # router_id -> initial configuration latched by this process.
         self._latched: dict[str, dict[str, float]] = {}
         # router_id -> the pod instances it may run on: the one it was last
@@ -432,6 +440,7 @@ class RouterActuator:
                 converged=False,
                 seen_router_ids=frozenset(initials) | frozenset(self._latched),
                 errors={"internal": 1},
+                trace_storage_ready=self._trace_storage_ready(()),
             )
         self._metrics.router_converged(report.converged)
         return report
@@ -469,6 +478,7 @@ class RouterActuator:
                 converged=False,
                 seen_router_ids=frozenset(initials) | frozenset(self._latched),
                 errors=dict(state.errors),
+                trace_storage_ready=self._trace_storage_ready(()),
             )
         self._last_pods = tuple(pods)
 
@@ -554,6 +564,21 @@ class RouterActuator:
                 )
                 for key, value in self._router_hosts.items()
             },
+            trace_storage_ready=self._trace_storage_ready(
+                () if target_error is not None else pods
+            ),
+        )
+
+    def _trace_storage_ready(self, pods: Sequence[PodInfo]) -> Optional[bool]:
+        mount_path = self._trace_mount_path
+        if mount_path is None:
+            return None
+
+        # Terminating and NotReady processes may still finish traced requests.
+        potential = [pod for pod in pods if pod.phase not in _FINISHED_POD_PHASES]
+        return bool(potential) and all(
+            pod.pvc_mounts.get(mount_path) == self._trace_claim_name
+            for pod in potential
         )
 
     def _routers_present(

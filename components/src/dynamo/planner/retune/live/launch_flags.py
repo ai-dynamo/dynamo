@@ -68,6 +68,9 @@ def launch_flag_errors(components: Sequence[Mapping[str, Any]]) -> list[str]:
         default_router_mode=None, include_frontend_only=True, env=empty_env
     ).add_arguments(parser)
     KvRouterArgGroup(env=empty_env).add_arguments(parser)
+
+    # Distinguish an explicit synchronization opt-out from an absent switch.
+    parser.set_defaults(router_replica_sync=None)
     parser.add_argument("--tls-cert-path")
     parser.add_argument("--tls-key-path")
     worker_parser = _Parser(add_help=False)
@@ -124,13 +127,25 @@ def launch_flag_errors(components: Sequence[Mapping[str, Any]]) -> list[str]:
                 continue
             try:
                 parsed = vars(
-                    parser.parse_args(_literal_flags(tokens, parser, checked))
+                    parser.parse_args(
+                        _literal_flags(
+                            tokens, parser, checked | {"router_replica_sync"}
+                        )
+                    )
                 )
             except ValueError as error:
                 errors.append(
                     f"P4: frontend component {label} has invalid explicit router flags: {error}"
                 )
                 continue
+
+            # A literal opt-out overrides the binding's synchronized startup.
+            replicas = component.get("replicas") or 1
+            if replicas > 1 and parsed["router_replica_sync"] is False:
+                errors.append(
+                    f"P4: frontend component {label} disables router_replica_sync; "
+                    "replicated frontends require synchronized routers for replay"
+                )
             for field in sorted(checked):
                 if parsed[field] != defaults[field]:
                     errors.append(

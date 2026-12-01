@@ -75,8 +75,11 @@ Live retune searches the three router knobs a DGDR Request can express,
 
 Windows are aligned to `retune.dgdr.phase_seconds + k × interval_seconds` in epoch time, so a
 restarted Planner continues the same windows. Leadership and state live in two Leases owned by
-the DGD, `<dgd>-planner-retune` and `<dgd>-planner-retune-state`. The first window after retune is
-first enabled is skipped, since its trace is incomplete.
+the DGD, `<dgd>-planner-retune` and `<dgd>-planner-retune-state`. Before launching a sweep, the
+Planner checks the actual frontend Pods' writable PVC mounts. Every nonterminal frontend,
+including a terminating or NotReady Pod, must use the bound trace claim. After startup, a trace
+storage change, or a target-publication gap, tuning waits for a complete window and any required
+predictor history recorded after storage convergence. Overlapping windows are not replayed.
 
 Every DGDR trace Run replays with common random numbers: ordinal request ids and a fixed router
 seed. A Run's score therefore does not depend on the other candidates or the Run's parallelism.
@@ -138,8 +141,9 @@ spec:
 ```
 
 This normal component API is not under `experimental`. It requests deployment wiring, not a
-search strategy or replica-scaling mode. Exactly one frontend and at most one enabled Retune
-Planner are supported. An enabled standalone DCD cannot provide this graph-wide wiring.
+search strategy or replica-scaling mode. Exactly one frontend and exactly one Planner component
+are supported in a Retune-enabled DGD. Without enabled Retune, multiple ordinary Planners remain
+allowed. An enabled standalone DCD cannot provide this graph-wide wiring.
 
 The optional `router` fields must be finite, non-negative numbers. The operator supplies them
 through existing frontend environment variables, enables KV routing and replica synchronization,

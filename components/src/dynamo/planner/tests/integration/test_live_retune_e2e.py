@@ -378,8 +378,9 @@ class PolicyWrite:
 class FakeFrontends:
     """The DGD's frontend pods and their routers."""
 
-    def __init__(self, kube: FakeRetuneKube) -> None:
+    def __init__(self, kube: FakeRetuneKube, mount_path: Path) -> None:
         self.kube = kube
+        self.pvc_mounts = {str(mount_path): CLAIM}
         self.routers: dict[str, list[FakeRouter]] = {}
         self.writes: list[PolicyWrite] = []
         self.probes: list[str] = []
@@ -391,6 +392,7 @@ class FakeFrontends:
             component_type="frontend",
             ready=True,
             labels={"nvidia.com/dynamo-component": component},
+            pvc_mounts=self.pvc_mounts,
         )
         self._register(pod)
 
@@ -653,6 +655,8 @@ class Planner:
                 frontend_component_name=(
                     None if capability is None else capability.frontend_component_name
                 ),
+                trace_claim_name=None if capability is None else capability.claim_name,
+                trace_mount_path=None if capability is None else capability.mount_path,
             ),
             reconciler=reconciler,
             context_factory=context_factory,
@@ -736,10 +740,10 @@ class World:
         self.kube = FakeRetuneKube(K8S_NAMESPACE, now=self.clock.time)
         self.kube.put_dgd(dgd_object(mount_path=str(tmp_path / "claim")))
         self.dgd_ref = DgdRef(DGD_NAME, K8S_NAMESPACE, DGD_UID, DYNAMO_NAMESPACE)
-        self.frontends = FakeFrontends(self.kube)
+        self.claim = TraceClaim(tmp_path / "claim")
+        self.frontends = FakeFrontends(self.kube, self.claim.mount)
         for pod in FRONTENDS:
             self.frontends.start(pod)
-        self.claim = TraceClaim(tmp_path / "claim")
         # window end ms -> the router point (live names) the replay favours.
         self.preferences: dict[int, Mapping[str, float]] = {}
         self.operator = FakeDgdrOperator(self.kube, evaluate=self._evaluate)
@@ -1003,11 +1007,16 @@ async def test_apply_restart_handover_and_advisory_rollback(make_world):
     unrelated = "unrelated-frontend"
     world.frontends.start(unrelated, component="unrelated")
     applied_1 = {CREDIT: 0.5, LOAD: 1.0, TEMP: 0.0}
-    applied_3 = {CREDIT: 0.5, LOAD: 1.0, TEMP: 0.2}
+    applied_6 = {CREDIT: 0.5, LOAD: 1.0, TEMP: 0.2}
+    kept_window = 3
+    interrupted_window = 4
+    handover_window = 6
+    advisory_window = 8
     world.prefer(1, applied_1)
-    world.prefer(2, applied_1)
-    world.prefer(3, applied_3)
-    world.prefer(4, applied_1)
+    world.prefer(kept_window, applied_1)
+    world.prefer(interrupted_window, applied_6)
+    world.prefer(handover_window, applied_6)
+    world.prefer(advisory_window, applied_1)
     pods = sorted(FRONTENDS)
 
     # ---------------------------------------- active: apply a better point
@@ -1117,65 +1126,92 @@ async def test_apply_restart_handover_and_advisory_rollback(make_world):
     assert sorted(world.created()) == sorted(window_1_requests)
     assert [cut[0] for cut in world.cuts] == [end_ms(1)]
 
-    # Window 2: the restarted planner keeps the applied point.
+    # Window 2 began before the replacement observed the running trace binding.
     await world.run_until(launch_s(2) + SCALE_INTERVAL + 2 * STEP)
-    kept = p2.decision(2)
+    assert p2.decisions == [] and world.created(2) == []
+    assert [cut[0] for cut in world.cuts] == [end_ms(1)]
+    converged_to(world, applied_1, revision=1)
+
+    # Window 3 is complete under this leader; it keeps the applied point.
+    await world.run_until(launch_s(kept_window) + SCALE_INTERVAL + 2 * STEP)
+    kept = p2.decision(kept_window)
     assert kept.outcome == "kept", kept
     assert kept.previous.router == applied_1 and kept.chosen.router == applied_1
     assert kept.best_score == kept.baseline_score
     state = world.state()
-    assert state.deploy_seq == 2 and state.last_window_end_ms == end_ms(2)
+    assert state.deploy_seq == 2 and state.last_window_end_ms == end_ms(kept_window)
     assert len(world.frontends.writes) == writes_before
     # Window 1's Requests and window file are gone (keep_requests: 1).
-    assert world.request_windows() == {end_ms(2)}
+    assert world.request_windows() == {end_ms(kept_window)}
     assert window_1_requests <= world.deleted()
-    assert world.claim.window_files() == {end_ms(2)}
-    window_2_requests = set(world.requests_of(2))
+    assert world.claim.window_files() == {end_ms(kept_window)}
+    kept_window_requests = set(world.requests_of(kept_window))
 
     # ---------------------------- leadership handover (holder crashes)
     p3 = await world.boot("planner-c")
-    await world.run_until(launch_s(3))
-    # The leader launched window 3 (its Requests all succeeded); the
+    await world.run_until(launch_s(interrupted_window))
+    # The leader launched window 4 (its Requests all succeeded); the
     # standby never launched anything.
     assert not p3.supervisor.is_leader() and not p3.supervisor.initialized
     assert p3.decisions == [] and "not_leader" in p3.metrics.of("skipped")
-    window_3_requests = set(world.requests_of(3))
-    assert window_3_requests and set(world.created(3)) == window_3_requests
-    assert [d.decision_id for d in p2.decisions] == [decision_id(2)]
+    interrupted_requests = set(world.requests_of(interrupted_window))
+    assert interrupted_requests
+    assert set(world.created(interrupted_window)) == interrupted_requests
+    assert [d.decision_id for d in p2.decisions] == [decision_id(kept_window)]
     transitions = world.lease_spec()["leaseTransitions"]
     p2.crash()
-    await world.run_until(launch_s(3) + LEASE + 2 * SCALE_INTERVAL + 2 * STEP)
+    await world.run_until(
+        launch_s(interrupted_window) + LEASE + 2 * SCALE_INTERVAL + 2 * STEP
+    )
     assert p3.supervisor.is_leader() and p3.supervisor.initialized
     assert world.lease_spec()["holderIdentity"] == p3.identity
     assert world.lease_spec()["leaseTransitions"] == transitions + 1
 
-    decision = p3.decision(3)
+    # A new leader cannot prove trace coverage of the interrupted window.
+    assert p3.decisions == []
+    assert world.state().deploy_seq == 2
+    converged_to(world, applied_1, revision=1)
+    await world.run_until(launch_s(handover_window) - STEP)
+    assert p3.decisions == [] and world.created(handover_window - 1) == []
+    assert len(world.frontends.writes) == writes_before
+
+    # Window 6 starts after acquisition and observation of all trace mounts.
+    await world.run_until(launch_s(handover_window) + SCALE_INTERVAL + 2 * STEP)
+    decision = p3.decision(handover_window)
     assert decision.outcome == "applied", decision
     assert decision.previous.router == applied_1
-    assert decision.chosen.router == applied_3
+    assert decision.chosen.router == applied_6
     assert decision.num_requests == ROWS_PER_WINDOW
-    # The new leader adopted the crashed leader's Requests: no new create,
-    # no second cut.
-    assert all(shard["adopted"] for shard in decision.details["shards"].values())
-    assert decision.details["window"]["cut"] is False
-    assert set(world.created(3)) == window_3_requests
-    assert [cut[0] for cut in world.cuts] == [end_ms(1), end_ms(2), end_ms(3)]
+    assert [item.decision_id for item in p3.decisions] == [decision_id(handover_window)]
+    assert all(not shard["adopted"] for shard in decision.details["shards"].values())
+    assert decision.details["window"]["cut"] is True
+    assert set(world.created(interrupted_window)) == interrupted_requests
+    assert [cut[0] for cut in world.cuts] == [
+        end_ms(1),
+        end_ms(kept_window),
+        end_ms(interrupted_window),
+        end_ms(handover_window),
+    ]
+    handover_requests = set(world.requests_of(handover_window))
 
     state = world.state()
     assert state.leader_term.startswith(f"{transitions + 1}/{p3.identity}/")
     assert (state.mode, state.deploy_seq) == ("active", 3)
-    assert state.flat == applied_3 and state.by_wt == by_wt(applied_3)
+    assert state.flat == applied_6 and state.by_wt == by_wt(applied_6)
+    assert decision_id(interrupted_window) not in {
+        entry["decision_id"] for entry in state.history
+    }
     new_writes = world.frontends.writes[writes_before:]
     assert sorted(
         (w.pod, w.kind, w.expected_revision, w.parameters, w.status) for w in new_writes
     ) == [(pod, "patch", 1, {TEMP: 0.2}, 200) for pod in pods]
     assert all(
-        w.writer == "planner-c" and w.state.flat == applied_3 for w in new_writes
+        w.writer == "planner-c" and w.state.flat == applied_6 for w in new_writes
     )
-    converged_to(world, applied_3, revision=2)
+    converged_to(world, applied_6, revision=2)
 
     # ----------------------- switch to advisory: two-phase rollback
-    switch_at = launch_s(3) + 600.0
+    switch_at = launch_s(handover_window) + 600.0
     await world.run_until(switch_at)
     await p3.stop()
     writes_before = len(world.frontends.writes)
@@ -1216,27 +1252,38 @@ async def test_apply_restart_handover_and_advisory_rollback(make_world):
     assert p4.supervisor.target().mode == "observe"
     assert len(world.frontends.writes) == writes_before + len(pods)
 
-    # Window 4 under advisory: a recommendation, no write.
-    await world.run_until(launch_s(4) + SCALE_INTERVAL + 2 * STEP)
-    decision = p4.decision(4)
+    # The advisory replacement also skips its partially observed window 7.
+    await world.run_until(launch_s(advisory_window - 1) + SCALE_INTERVAL + 2 * STEP)
+    assert p4.decisions == [] and world.created(advisory_window - 1) == []
+    assert len(world.frontends.writes) == writes_before + len(pods)
+
+    # Window 8 under advisory: a recommendation from complete traces, no write.
+    await world.run_until(launch_s(advisory_window) + SCALE_INTERVAL + 2 * STEP)
+    decision = p4.decision(advisory_window)
     assert decision.outcome == "advisory", decision
     assert decision.previous.router == STARTUP
     assert decision.chosen.router == applied_1
     state = world.state()
-    assert state.flat == STARTUP and state.last_window_end_ms == end_ms(4)
+    assert state.flat == STARTUP and state.last_window_end_ms == end_ms(advisory_window)
     assert len(world.frontends.writes) == writes_before + len(pods)
     converged_to(world, STARTUP, revision=3)
 
-    # Clean-up across the four windows: only the newest window's Requests
-    # and window file remain, and old segments are gone (the newest of each
-    # pod is never deleted).
-    assert world.request_windows() == {end_ms(4)}
-    assert window_1_requests | window_2_requests | window_3_requests <= world.deleted()
-    assert world.claim.window_files() == {end_ms(4)}
+    # After four decisions and an interrupted sweep, only the newest window's
+    # Requests and window file remain. Old segments are gone; the newest of
+    # each pod is never deleted.
+    assert world.request_windows() == {end_ms(advisory_window)}
+    assert (
+        window_1_requests
+        | kept_window_requests
+        | interrupted_requests
+        | handover_requests
+        <= world.deleted()
+    )
+    assert world.claim.window_files() == {end_ms(advisory_window)}
     for pod in FRONTENDS:
         assert world.claim.segment_files(pod) == [
-            "req.000003.jsonl.gz",
-            "req.000004.jsonl.gz",
+            f"req.{advisory_window - 1:06d}.jsonl.gz",
+            f"req.{advisory_window:06d}.jsonl.gz",
         ]
     assert unrelated not in world.frontends.probes
     assert all(write.pod != unrelated for write in world.frontends.writes)

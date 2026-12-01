@@ -264,6 +264,8 @@ class PodInfo:
     # ``restartCount`` of the ``main`` container, if reported. A restarted
     # frontend registers new routers (new router ids).
     restarts: Optional[int] = None
+    # Writable, unshadowed PVC mounts of the actual main container, by path.
+    pvc_mounts: Mapping[str, str] = field(default_factory=dict)
 
 
 # A frontend process is replaced by a new Pod UID or main-container restart.
@@ -473,6 +475,9 @@ class ActuationReport:
     # worker type, whatever their values. Gates launches; convergence does not.
     routers_present: Optional[bool] = None
     router_hosts: dict[str, tuple[PodInstance, ...]] = field(default_factory=dict)
+    # All potentially running frontends record to the expected trace PVC.
+    # None means this actuator was not configured with an expected binding.
+    trace_storage_ready: Optional[bool] = None
 
 
 # ----------------------------------------------------------- reconciler

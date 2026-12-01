@@ -337,6 +337,65 @@ def test_list_pods_builds_pod_info(kube):
     assert not hasattr(pods[2], "admin_port")  # no raw Pod-env interpretation
 
 
+@pytest.mark.parametrize(
+    ("mount", "claim", "obscuring_mounts", "expected"),
+    [
+        ({}, {}, [], {"/trace": "traces"}),
+        ({"readOnly": True}, {}, [], {}),
+        ({}, {"readOnly": True}, [], {}),
+        ({"subPath": "somewhere"}, {}, [], {}),
+        ({"subPathExpr": "$(POD_NAME)"}, {}, [], {}),
+        ({}, {}, [{"name": "nested", "mountPath": "/trace/segments"}], {}),
+        ({}, {}, [{"name": "nested", "mountPath": "/trace"}], {}),
+        (
+            {},
+            {},
+            [{"name": "nested", "mountPath": "/trace-other"}],
+            {"/trace": "traces"},
+        ),
+    ],
+    ids=[
+        "writable",
+        "mount-readonly",
+        "claim-readonly",
+        "subpath",
+        "subpath-expr",
+        "shadowed-child",
+        "shadowed-root",
+        "neighbor",
+    ],
+)
+def test_list_pods_projects_actual_main_pvc_mounts(
+    kube, mount, claim, obscuring_mounts, expected
+):
+    retune_kube, transport = kube
+    target = _pod(
+        "p",
+        containers=[
+            {
+                "name": "sidecar",
+                "volumeMounts": [{"name": "nested", "mountPath": "/trace"}],
+            },
+            {
+                "name": "main",
+                "volumeMounts": [
+                    {"name": "capture", "mountPath": "/trace", **mount},
+                    *obscuring_mounts,
+                ],
+            },
+        ],
+    )
+    target["spec"]["volumes"] = [
+        {"name": "capture", "persistentVolumeClaim": {"claimName": "traces", **claim}},
+        {"name": "nested", "emptyDir": {}},
+    ]
+    transport.reply({"kind": "PodList", "apiVersion": "v1", "items": [target]})
+
+    (actual,) = retune_kube.list_pods("x=y")
+
+    assert actual.pvc_mounts == expected
+
+
 def _admin_pod(*env: dict) -> dict:
     return _pod("p", containers=[{"name": "main", "env": list(env)}])
 

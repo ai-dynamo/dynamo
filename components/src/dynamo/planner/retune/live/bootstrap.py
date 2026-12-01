@@ -387,6 +387,8 @@ def default_actuator_factory(
             frontend_component_name=(
                 None if capability is None else capability.frontend_component_name
             ),
+            trace_claim_name=None if capability is None else capability.claim_name,
+            trace_mount_path=None if capability is None else capability.mount_path,
         )
 
     return factory

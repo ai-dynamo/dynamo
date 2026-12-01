@@ -108,7 +108,6 @@ def test_injected_flags_are_not_settings_sources_or_reparsed():
                     "name": "main",
                     "args": [
                         "--router-mode=unknown",
-                        "--no-router-replica-sync",
                         "--router-kv-overlap-score-credit=not-a-number",
                         "--router-prefill-load-scale=$(SCALE)",
                         "--router-temperature=99",
@@ -121,6 +120,31 @@ def test_injected_flags_are_not_settings_sources_or_reparsed():
         fc.evaluate_premises(graph, planner_config=live_config(), capability=launch)
         == before
     )
+
+
+@pytest.mark.parametrize(
+    "replicas,args,allowed",
+    [
+        (1, ["--no-router-replica-sync"], True),
+        (2, [], True),
+        (2, ["--router-replica-sync"], True),
+        (2, ["--no-router-replica-sync"], False),
+        (2, ["--no-router-replica-s"], False),
+        (2, ["--no-router-replica-sync", "--router-replica-sync"], True),
+        (2, ["--router-replica-sync", "--no-router-replica-sync"], False),
+    ],
+)
+def test_replicated_frontend_cannot_disable_replica_sync(replicas, args, allowed):
+    graph = deployment()
+    frontend = graph["spec"]["components"][0]
+    frontend["replicas"] = replicas
+    frontend["podTemplate"] = {"spec": {"containers": [{"name": "main", "args": args}]}}
+    report = fc.evaluate_premises(
+        graph, planner_config=live_config(), capability=capability()
+    )
+    assert report.p4_ok is allowed
+    if not allowed:
+        assert any("router_replica_sync" in reason for reason in report.reasons)
 
 
 @pytest.mark.parametrize("role_templates", [False, True])

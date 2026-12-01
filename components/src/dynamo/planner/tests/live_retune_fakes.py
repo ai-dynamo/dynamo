@@ -593,6 +593,7 @@ class FakeRetuneKube:
         ip: str | None = None,
         labels: Mapping[str, str] | None = None,
         restarts: int | None = 0,
+        pvc_mounts: Mapping[str, str] | None = None,
     ) -> PodInfo:
         all_labels = dict(labels or {})
         if dgd is not None:
@@ -607,6 +608,7 @@ class FakeRetuneKube:
             terminating=terminating,
             labels=all_labels,
             restarts=restarts,
+            pvc_mounts=dict(pvc_mounts or {}),
         )
         with self._lock:
             self.pods[name] = pod
