@@ -13,7 +13,7 @@ IMAGE_FETCH_ERROR_MESSAGES: Final = {
 }
 
 # Must match `MAX_LOGPROBS_RUNTIME_KEY` in
-# `lib/llm/src/local_model/runtime_config.rs`.
+# `lib/model-card/src/local_model/runtime_config.rs`.
 MAX_LOGPROBS_RUNTIME_KEY = "max_logprobs"
 
 # TODO: Rename these constants and wire values with the matching KVCC names.
