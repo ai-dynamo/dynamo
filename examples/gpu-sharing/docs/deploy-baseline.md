@@ -156,6 +156,9 @@ For each concurrency in `1 2 4 8 16 32`, the script sends `max(40, 10 * c)` requ
 | `NUM_MODELS` | `16` | Number of frontends to drive. Use `8` for the baseline |
 | `NAME_PREFIX` | `qwen3-4b` | DGD name prefix. The script targets Service `<NAME_PREFIX>-<NN>-frontend` |
 | `NAMESPACE` | `default` | Namespace of the frontend Services |
+| `SERVED_MODEL` | `Qwen/Qwen3-4B` | Model name the frontends serve, sent with each request |
+| `TOKENIZER` | `Qwen/Qwen3-4B` | Hugging Face tokenizer AIPerf uses to build prompts |
+| `TOKENIZER_REVISION` | The pinned Qwen3-4B revision for the default tokenizer; none otherwise | Tokenizer revision to download |
 | `CLUSTER_DOMAIN` | `cluster.local` | Cluster DNS domain, for `dns` mode |
 | `RESULTS_DIR` | `./results` | Output root |
 | `CONCURRENCIES` | `1 2 4 8 16 32` | Space-separated per-model concurrency points |

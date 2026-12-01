@@ -27,7 +27,15 @@ Three properties of v3 make this work. Each namespace has its own limits, so a m
 
 ## Prepare the Cluster
 
-These steps are the same for both stacks. The commands use the manifests and scripts in [`examples/gpu-sharing`](https://github.com/ai-dynamo/dynamo/tree/main/examples/gpu-sharing). Run them from that directory in a checkout of the Dynamo repository. They were written for an A100 40GB; the memory step in each tab shows what to change for other GPUs.
+These steps are the same for both stacks. The commands use the manifests and scripts in [`examples/gpu-sharing`](https://github.com/ai-dynamo/dynamo/tree/main/examples/gpu-sharing), and were written for an A100 40GB; the memory step in each tab shows what to change for other GPUs.
+
+Start in the root of a checkout of the Dynamo repository. Change into `examples/gpu-sharing`, record it so later steps can return to it, and choose the namespace for the models. The scripts read `NAMESPACE`, and every command on this page uses it:
+
+```bash
+cd examples/gpu-sharing
+export EXAMPLES="$PWD"
+export NAMESPACE=default
+```
 
 Pick a GPU node with at least one free GPU. Every later step uses it:
 
@@ -39,7 +47,6 @@ export GPU_NODE=<node-name>
 Install the Dynamo platform:
 
 ```bash
-cd examples/gpu-sharing
 common/install-dynamo-platform.sh
 ```
 
@@ -114,7 +121,7 @@ Pick the tab for the stack you plan to use.
     Clone both repositories at their pinned commits:
 
     ```bash
-    mkdir kai-forks && cd kai-forks
+    mkdir -p ~/kai-forks && cd ~/kai-forks
 
     git clone https://github.com/kai-scheduler/KAI-Scheduler.git
     git -C KAI-Scheduler fetch origin pull/2368/head
@@ -174,7 +181,7 @@ Pick the tab for the stack you plan to use.
     <Step title="Install KAI-Scheduler" id="fractions-install-kai-scheduler">
 
     ```bash
-    cd KAI-Scheduler
+    cd ~/kai-forks/KAI-Scheduler
     helm dependency build ./deployments/kai-scheduler
 
     helm upgrade --install kai-scheduler ./deployments/kai-scheduler \
@@ -183,12 +190,21 @@ Pick the tab for the stack you plan to use.
       --set global.registry="$REGISTRY/kai-scheduler" \
       --set global.tag="$TAG" \
       --set binder.runtimeClassName=nvidia
-    cd ..
+    cd "$EXAMPLES"
     ```
 
     - `global.gpuSharingMode=NvFractions` turns on GPU fractions. The value is case-sensitive.
     - `binder.runtimeClassName=nvidia` lets KAI's GPU reservation pod load NVML. Without it, every fractional pod stays `Pending`.
     - Leave `global.nvFractions.set` at its default, `false`. Setting it installs the upstream node agents instead of your build.
+    - If your registry needs credentials, create a pull secret in the scheduler's namespace and in the agents' namespace before you install either chart, then add `--set 'global.imagePullSecrets[0].name=regcred'` to the command above. The agents chart takes its own setting, in the next step:
+
+      ```bash
+      for ns in kai-scheduler gpu-fractioning; do
+        kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
+        kubectl -n "$ns" create secret docker-registry regcred \
+          --docker-server=<registry> --docker-username=<user> --docker-password=<token>
+      done
+      ```
 
     Wait for the scheduler, then check that every deployment runs your image:
 
@@ -204,7 +220,7 @@ Pick the tab for the stack you plan to use.
     <Step title="Install the GPU fractioning agents" id="fractions-install-the-gpu-fractioning-agents">
 
     ```bash
-    cd kai-gpu-fractioning
+    cd ~/kai-forks/kai-gpu-fractioning
     helm upgrade --install gpu-fractioning ./operator/charts \
       -n gpu-fractioning --create-namespace \
       --set images.operator.repository="$REGISTRY/kai-gpu-fractioning/operator" \
@@ -215,7 +231,7 @@ Pick the tab for the stack you plan to use.
       --set images.fractiond.tag="$TAG" \
       --set images.metricsd.tag="$TAG" \
       --set images.mpsd.tag="$TAG"
-    cd ..
+    cd "$EXAMPLES"
     ```
 
     Add a value if your cluster needs it:
@@ -224,7 +240,7 @@ Pick the tab for the stack you plan to use.
     |---|---|
     | k3s or RKE2 | `--set fractioningAgent.criSocketPath=/run/k3s/containerd/containerd.sock` |
     | More than 16 GPUs on a node | `--set mpsDaemon.resources.limits.memory=<larger>`, about 50 MiB per GPU |
-    | Private registry | `--set 'imagePullSecrets[0].name=<secret>'` |
+    | Private registry | `--set 'imagePullSecrets[0].name=regcred'`, with the secret from the previous step |
     | MicroK8s | The socket paths in the [full build guide](https://github.com/ai-dynamo/dynamo/blob/main/examples/gpu-sharing/docs/build-gpu-fractioning-forks.md#step-4-install-kai-gpu-fractioning) |
 
     Wait for the operator and the DaemonSets it creates, then check that every GPU node is ready:
@@ -296,8 +312,11 @@ Pick the tab for the stack you plan to use.
     # 2. What the node agent gave the container
     kubectl exec fraction-smoke-a -- env | grep -E 'CUDA_MPS|NVIDIA_VISIBLE_DEVICES'
 
-    # 3. What the MPS server enforces
-    kubectl -n gpu-fractioning exec ds/gpu-fractioning-mpsd -- \
+    # 3. What the MPS server on the smoke pods' node enforces
+    SMOKE_NODE=$(kubectl get pod fraction-smoke-a -o jsonpath='{.spec.nodeName}')
+    MPSD_POD=$(kubectl -n gpu-fractioning get pods -l app.kubernetes.io/component=mpsd \
+      --field-selector spec.nodeName="$SMOKE_NODE" -o name)
+    kubectl -n gpu-fractioning exec "$MPSD_POD" -- \
       nvidia-cuda-mps-control -p 3 namespace list --server=shared
     ```
 
@@ -383,7 +402,7 @@ Pick the tab for the stack you plan to use.
 
     ```bash
     NUM_MODELS=2 NODE_NAME="$GPU_NODE" kai-gpu-fractions/gen-dgds.sh | kubectl apply -f -
-    kubectl get dgd -n default -w      # wait until qwen3-4b-01 and qwen3-4b-02 are Ready
+    kubectl get dgd -n "$NAMESPACE" -w      # wait until qwen3-4b-01 and qwen3-4b-02 are Ready
     ```
 
     For a GPU other than an A100 40GB, render to a file first, change `"0.40"` after `--gpu-memory-utilization` to your value, and apply the file.
@@ -403,18 +422,20 @@ Pick the tab for the stack you plan to use.
     Check that both workers landed on the same GPU, each with its share:
 
     ```bash
-    for p in $(kubectl get pods -n default -l experiment.nvidia.com/role=worker -o name); do
+    for p in $(kubectl get pods -n "$NAMESPACE" -l experiment.nvidia.com/role=worker -o name); do
       echo "$p"
-      kubectl exec -n default "${p#pod/}" -- env | grep -E 'NVIDIA_VISIBLE_DEVICES|CUDA_MPS_ACTIVE_THREAD_PERCENTAGE|CUDA_MPS_PINNED_DEVICE_MEM_LIMIT'
+      kubectl exec -n "$NAMESPACE" "${p#pod/}" -- env | grep -E 'NVIDIA_VISIBLE_DEVICES|CUDA_MPS_ACTIVE_THREAD_PERCENTAGE|CUDA_MPS_PINNED_DEVICE_MEM_LIMIT'
     done
     ```
 
     Both workers report the same `NVIDIA_VISIBLE_DEVICES` GPU UUID, `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=50`, and, on an A100 40GB, `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=0=19968M`.
 
-    Then check what the MPS server enforces, which is the ground truth:
+    Then check what the MPS server on `$GPU_NODE` enforces, which is the ground truth:
 
     ```bash
-    kubectl -n gpu-fractioning exec ds/gpu-fractioning-mpsd -- \
+    MPSD_POD=$(kubectl -n gpu-fractioning get pods -l app.kubernetes.io/component=mpsd \
+      --field-selector spec.nodeName="$GPU_NODE" -o name)
+    kubectl -n gpu-fractioning exec "$MPSD_POD" -- \
       nvidia-cuda-mps-control -p 3 namespace list --server=shared
     ```
 
@@ -569,7 +590,7 @@ Pick the tab for the stack you plan to use.
         in_limits = 0
       }' > hami-dgds.yaml
     kubectl apply -f hami-dgds.yaml
-    kubectl get dgd -n default -w      # wait until qwen3-4b-01 and qwen3-4b-02 are Ready
+    kubectl get dgd -n "$NAMESPACE" -w      # wait until qwen3-4b-01 and qwen3-4b-02 are Ready
     ```
 
     While the DGDs start, this is what happens to each worker:
@@ -587,10 +608,10 @@ Pick the tab for the stack you plan to use.
     Check that both workers landed on the same GPU, each with its share:
 
     ```bash
-    for p in $(kubectl get pods -n default -l experiment.nvidia.com/role=worker -o name); do
+    for p in $(kubectl get pods -n "$NAMESPACE" -l experiment.nvidia.com/role=worker -o name); do
       echo "$p"
-      kubectl get -n default "$p" -o jsonpath='{.metadata.annotations.hami\.io/vgpu-devices-allocated}{"\n"}'
-      kubectl exec -n default "${p#pod/}" -- nvidia-smi --query-gpu=memory.total --format=csv,noheader
+      kubectl get -n "$NAMESPACE" "$p" -o jsonpath='{.metadata.annotations.hami\.io/vgpu-devices-allocated}{"\n"}'
+      kubectl exec -n "$NAMESPACE" "${p#pod/}" -- nvidia-smi --query-gpu=memory.total --format=csv,noheader
     done
     ```
 
@@ -606,7 +627,7 @@ Pick the tab for the stack you plan to use.
 Forward the first model's frontend to your workstation:
 
 ```bash
-kubectl port-forward -n default svc/qwen3-4b-01-frontend 8000:8000
+kubectl port-forward -n "$NAMESPACE" svc/qwen3-4b-01-frontend 8000:8000
 ```
 
 In another terminal, list the model and send a chat request:
@@ -672,13 +693,15 @@ The [full build guide](https://github.com/ai-dynamo/dynamo/blob/main/examples/gp
 Delete the DGDs with the generator you deployed them with, and the download Job:
 
 ```bash
+cd "$EXAMPLES"
+
 # GPU fractions
 NUM_MODELS=2 NODE_NAME="$GPU_NODE" kai-gpu-fractions/gen-dgds.sh | kubectl delete -f -
 
 # HAMi
 kubectl delete -f hami-dgds.yaml
 
-kubectl delete job download-qwen3-4b -n default --ignore-not-found
+kubectl delete job download-qwen3-4b -n "$NAMESPACE" --ignore-not-found
 ```
 
 The model cache stays in `/opt/hf-cache` on `$GPU_NODE`.

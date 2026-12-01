@@ -53,7 +53,7 @@ Compared with MPS, HAMi caps memory the same way but doesn't let the models run 
 
 ![Without MPS, process A and process B each have their own context and take turns on the GPU. With MPS, both connect to one MPS server, and their kernels run on the GPU at the same time.](../../../assets/img/gpu-sharing-mps-server.svg)
 
-MPS puts a server between the processes and the GPU. Every model connects to it as a client, and the server submits all of their work through one shared context, so kernels from different models run on the GPU at the same time. Each model gets two limits:
+With MPS, every model connects as a client to an MPS server, which schedules the clients' work together, so kernels from different models run on the GPU at the same time. On Volta and newer GPUs, each client submits its work to the GPU directly, and the server only arbitrates the resources the clients share. Each model gets two limits:
 
 - **Active thread percentage:** a ceiling on its share of the SMs, such as 30%. It is a ceiling, not a reservation: when the percentages add up to more than 100, the models compete for the same SMs.
 - **Pinned memory limit:** a cap on the memory it can allocate. An allocation past the cap fails with an out-of-memory error.

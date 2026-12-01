@@ -78,11 +78,11 @@ kubectl exec aiperf-client -- bash /work/common/setup-aiperf.sh
 </Step>
 <Step title="Run the sweep" id="run-the-sweep">
 
-Start the sweep as a detached process, so it keeps running if your `kubectl exec` session drops, then follow its log:
+Start the sweep as a detached process, so it keeps running if your `kubectl exec` session drops, then follow its log. The command first removes the completion marker from any earlier run:
 
 ```bash
 kubectl exec aiperf-client -- bash -c \
-  'cd /work && setsid bash -c "ENDPOINT_MODE=dns NUM_MODELS=16 RESULTS_DIR=/work/results \
+  'cd /work && rm -f sweep.exit && setsid bash -c "ENDPOINT_MODE=dns NUM_MODELS=16 RESULTS_DIR=/work/results \
      bash common/run-sweep.sh kai-fractions-16x-sweep > sweep.log 2>&1; echo \$? > sweep.exit" \
    < /dev/null > /dev/null 2>&1 &'
 kubectl exec aiperf-client -- tail -f /work/sweep.log
@@ -105,7 +105,7 @@ Results land in `results/kai-fractions-16x-sweep/c<N>/worker-NN/`, one directory
 </Step>
 </Steps>
 
-To benchmark your own models, deploy them with their own shares and run the same sweep with `NUM_MODELS` and `NAME_PREFIX` set to match your DGDs. Those two variables select the endpoints only: the script sends requests for `Qwen/Qwen3-4B` with that model's tokenizer, so check `common/run-sweep.sh` and change the model name and tokenizer to match your models before you run it. The sweep loads every model at once, which is how each model's share should be measured.
+To benchmark your own models, deploy them with their own shares and run the same sweep with `NUM_MODELS` and `NAME_PREFIX` set to match your DGDs, `SERVED_MODEL` set to the model name the frontends serve, and `TOKENIZER` set to its Hugging Face tokenizer, with `TOKENIZER_REVISION` to pin a revision. All five default to the Qwen3-4B setup above. The sweep loads every model at once, which is how each model's share should be measured.
 
 **Throughput**
 
@@ -392,7 +392,7 @@ Choose the table that matches how your traffic arrives.
 **% of Baseline** answers the deployment question directly: when you put several models on one GPU instead of giving each its own, how much of that GPU's throughput do you keep? Base decisions on the percentage columns for three reasons:
 
 1. **They cancel out the setup.** Model size, GPU type, and sequence lengths shift every configuration together. A ratio against a dedicated baseline at the same load isolates the cost of sharing, which makes it the number most likely to transfer to your workload.
-2. **They map to a GPU-count decision.** In the A100 benchmark, at one request per model, GPU fractions keeps 63.5%: one GPU serves two distinct models at about 63% of the throughput a dedicated GPU would deliver, rising to 87.9% at 16 requests per model. For every pair of models that can tolerate that, you free a whole GPU. In that benchmark, 16 models run on 8 GPUs instead of 16.
+2. **They feed a GPU-count decision, once you hold each model's load fixed.** The percentage columns compare one GPU with one GPU at the same requests per GPU. To decide whether to pack two models onto one GPU, compare at the same requests per model instead: the shared GPU against the two dedicated GPUs the models would otherwise use. In the A100 benchmark, one shared GPU delivered 64.8% of what two dedicated GPUs delivered at one request per model, and 54.0% at 16 requests per model. In exchange, every pair of models frees a GPU, and the cost table shows when that trade pays: 22.9% cheaper per output token at one request per model, and no cheaper at 32. In that benchmark, 16 models run on 8 GPUs instead of 16.
 3. **They separate how the GPU is shared from the fact that it is shared.** HAMi and GPU fractions both pay the cost of splitting a GPU. The 15 to 19 point gap between them in the A100 benchmark is the gain from limiting each model's share of compute with MPS instead of time-slicing it. Under time-slicing, one model's kernels wait behind the other's. With MPS limits, both models' kernels can run at the same time. The limit caps a model's share of SMs but does not guarantee that its kernels start immediately when its neighbor is busy.
 
 ### Why Sharing Costs Throughput

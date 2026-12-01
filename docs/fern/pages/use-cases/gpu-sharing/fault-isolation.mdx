@@ -9,7 +9,7 @@ A GPU fault is an error a kernel can't recover from, such as a write to an addre
 
 ## What a Fault Reaches
 
-Time-slicing and HAMi give each process its own CUDA context, so a fault stops only the model that caused it. MIG gives each instance its own fault domain. Under MPS, the clients on a GPU submit work through one MPS server, and what a fault reaches depends on how the server separates the models:
+Time-slicing and HAMi give each process its own CUDA context, so a fault stops only the model that caused it. MIG gives each instance its own fault domain. Under MPS, the clients on a GPU share one MPS server, and what a fault reaches depends on how the server separates the models:
 
 ![What a fault in model B reaches. Namespace per model, the GPU fractions layout: concurrent; a memory fault, trap, or breakpoint reaches every model; a device-side assert stays with B. SM partition per model: concurrent; a memory fault stays with B's partition; a trap or breakpoint reaches every model; an assert stays with B. MPS server per model: the models take turns; every fault stays with B. MIG, for comparison and not measured: concurrent; every fault stays with B.](../../../assets/img/gpu-sharing-mps-faults.svg)
 
@@ -53,7 +53,7 @@ A static SM partition gives a model an exact set of SMs instead of a percentage 
 
 Partitions cost flexibility:
 
-- **SMs come in fixed chunks.** On Hopper and newer, a partition is a whole number of chunks of 8 SMs, so sizes are rounded, and SMs left over after the last chunk can go unused. A partition can't lend idle SMs to a busy neighbor, unlike an active thread percentage, which is only a ceiling.
+- **SMs come in fixed chunks.** A partition is a whole number of chunks: 8 SMs on Hopper and newer GPUs, and on earlier GPUs 4 SMs with the MPS v2 interface or 2 SMs with v3. Sizes are rounded, and SMs left over after the last chunk can go unused. A partition can't lend idle SMs to a busy neighbor, unlike an active thread percentage, which is only a ceiling.
 - **Traps and breakpoints still reach every model.** A trap resets the GPU, partitions or not.
 - **The rest stays shared.** Memory bandwidth, the L2 cache, and power are still shared, and models in the same partition share its faults.
 
@@ -84,7 +84,18 @@ active_thread_percentage = "100"
 </Step>
 <Step title="Create one partition per model" id="create-one-partition-per-model">
 
-A partition belongs to the server and the GPU, not to a namespace, and its size is a number of chunks:
+A partition belongs to the server and the GPU, not to a namespace, and its size is a number of chunks. Check how many chunks the GPU has free before you choose the sizes. Before any partition exists, the `unallocated` row lists every chunk:
+
+```bash
+nvidia-cuda-mps-control -p 3 sm-partition list --all
+```
+
+```text
+SERVER  DEVICE                                    NAME  CHUNKS  SM COUNT  INCLUDE REMAINDER  STATUS       VISIBLE UUID
+gpu0    GPU-cc97390c-c189-71f5-1bb7-5b0af481fa0d  -     22      188       -                  unallocated  -
+```
+
+This 188-SM GPU has 22 chunks, so the sizes below, 12 and 6 chunks, fit with 4 to spare. On a smaller GPU, such as an H100 PCIe with 114 SMs, choose sizes whose sum fits its `unallocated` count:
 
 ```bash
 GPU=GPU-cc97390c-c189-71f5-1bb7-5b0af481fa0d
@@ -104,7 +115,7 @@ gpu0    GPU-cc97390c-c189-71f5-1bb7-5b0af481fa0d  model_b  6       48        fal
 gpu0    GPU-cc97390c-c189-71f5-1bb7-5b0af481fa0d  -        4       44        -                  unallocated  -
 ```
 
-Each `create` prints a `CUDA_MPS_SM_PARTITION` setting for the clients of that partition. The `unallocated` row shows the chunks left. On this 188-SM GPU there are 22 chunks, and a request for more than are free fails with `Not enough free chunks`.
+Each `create` prints a `CUDA_MPS_SM_PARTITION` setting for the clients of that partition, and the `unallocated` row shows the chunks left. A request for more chunks than are free fails with `Not enough free chunks`.
 
 </Step>
 <Step title="Run each client on its partition" id="run-each-client-on-its-partition">
@@ -123,7 +134,7 @@ Expect each client's SM count to be its partition's size, 96 and 48 here, and it
 </Step>
 </Steps>
 
-The MPS v2 interface supports partitions too: start the daemon with `-S`, then send it `sm_partition add <GPU UUID> <chunks>`. It prints the same `CUDA_MPS_SM_PARTITION` setting.
+The MPS v2 interface supports partitions too: start the daemon with `-S`, then send it `sm_partition add <GPU UUID> <chunks>`. It prints only the partition's identifier, `<GPU UUID>/<partition ID>`, so start each client with `CUDA_MPS_SM_PARTITION=<GPU UUID>/<partition ID>`.
 
 ## Next Steps
 
