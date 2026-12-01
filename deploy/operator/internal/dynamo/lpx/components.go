@@ -53,9 +53,7 @@ func agentRuntimeSidecar(component *dynamov1beta1.DynamoComponentDeploymentShare
 }
 
 // ServesEndpoint reports whether component serves its own endpoint, through a
-// conductor role or through its agent runtime sidecar. Admission accepts an LPX
-// component that does neither only as the draft of a target that does.
-// component must be non-nil.
+// conductor role or through its agent runtime sidecar. component must be non-nil.
 func ServesEndpoint(component *dynamov1beta1.DynamoComponentDeploymentSharedSpec) bool {
 	return component.ComponentRole(dynamov1beta1.ComponentRoleLPXConductor) != nil || agentRuntimeSidecar(component) != nil
 }
@@ -73,7 +71,7 @@ func ComponentGroups(dgd *dynamov1beta1.DynamoGraphDeployment) map[string][]stri
 	for _, component := range components {
 		groupName := component.ComponentName
 
-		// Admission makes the target unambiguous for agent-only members.
+		// ResolveWorkloads permits at most one target for a member that serves no endpoint.
 		if !ServesEndpoint(component) {
 			for _, targetComponent := range components {
 				if ServesEndpoint(targetComponent) {

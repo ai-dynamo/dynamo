@@ -816,7 +816,7 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 				setBetaLPXSpecDec(dgd, new(int32(8)))
 				dgd.Spec.Components[0].MinAvailable = new(int32(1))
 			}),
-			wantWarnings: []string{`spec.components[0].minAvailable ("draft") is deprecated; remove this field and configure minimum availability on the shared target component; the draft's effective minimum remains 1`, `spec.components[1].minAvailable ("target") is deprecated; use spec.components[1].providerOverride.value.minAvailable and migrate all component minima together without changing their effective values`},
+			wantWarnings: []string{`spec.components[0].minAvailable ("draft") is deprecated; use spec.components[0].providerOverride.value.minAvailable, or remove this field when the component is the draft of a speculative pair, whose minimum belongs to the target component`, `spec.components[1].minAvailable ("target") is deprecated; use spec.components[1].providerOverride.value.minAvailable and migrate all component minima together without changing their effective values`},
 		},
 		{
 			name: "LPX rejects draft endpoint and minimum availability at authored indices",
@@ -831,7 +831,7 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 				"spec.components[1].modelRef: Forbidden: the shared target owns the serving endpoint",
 				"spec.components[1].minAvailable: Forbidden: draft minAvailable must be omitted or 1; the shared target owns minimum availability",
 			},
-			wantWarnings: []string{`spec.components[0].minAvailable ("target") is deprecated; use spec.components[0].providerOverride.value.minAvailable and migrate all component minima together without changing their effective values`, `spec.components[1].minAvailable ("draft") is deprecated; remove this field and configure minimum availability on the shared target component; the draft's effective minimum remains 1`},
+			wantWarnings: []string{`spec.components[0].minAvailable ("target") is deprecated; use spec.components[0].providerOverride.value.minAvailable and migrate all component minima together without changing their effective values`, `spec.components[1].minAvailable ("draft") is deprecated; use spec.components[1].providerOverride.value.minAvailable, or remove this field when the component is the draft of a speculative pair, whose minimum belongs to the target component`},
 		},
 		{
 			name: "LPX admits singleton minimum availability",

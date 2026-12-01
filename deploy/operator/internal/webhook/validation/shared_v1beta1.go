@@ -254,7 +254,7 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 	if spec.MinAvailable != nil && options.grovePathway && (options.oldComponent == nil || !k8sptr.Equal(spec.MinAvailable, options.oldComponent.MinAvailable)) {
 		minimumPath := fldPath.Child("minAvailable")
 		if spec.IsLPX() && !dynamolpx.ServesEndpoint(spec) {
-			v.warnf("%s (%q) is deprecated; remove this field and configure minimum availability on the shared target component; the draft's effective minimum remains 1", minimumPath.String(), spec.ComponentName)
+			v.warnf("%s (%q) is deprecated; use %s, or remove this field when the component is the draft of a speculative pair, whose minimum belongs to the target component", minimumPath.String(), spec.ComponentName, groveNativeMinimumPath(spec, fldPath).String())
 		} else {
 			replacement := groveNativeMinimumPath(spec, fldPath)
 			v.warnf("%s (%q) is deprecated; use %s and migrate all component minima together without changing their effective values", minimumPath.String(), spec.ComponentName, replacement.String())
