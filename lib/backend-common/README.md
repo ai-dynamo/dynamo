@@ -400,7 +400,7 @@ lib/backend-common/
         run.rs           # `pub fn run(engine, config) -> anyhow::Result<()>`
         adapter.rs       # EngineAdapter — bridges LLMEngine to AsyncEngine;
                          #   cancellation monitor + debug stream validator
-        args.rs          # CommonArgs — shared CLI flags every engine flattens
+        structural_tag.rs # StructuralTagFlag + resolve_structural_tag
         disagg.rs        # DisaggregationMode enum + clap value-parser
         error.rs         # Re-exports DynamoError / ErrorType / BackendError
         transport.rs     # Engine connection: endpoints, gRPC channel pool,

@@ -25,8 +25,8 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use dynamo_backend_common::error::{engine_shutdown, invalid_argument};
 use dynamo_backend_common::{
-    AsyncEngineContext, CommonArgs, ComponentSnapshot, DisaggregationMode, DynamoError,
-    EngineConfig, GenerateContext, HEALTH_CHECK_KEY, KvEventSource, LLMEngine, LLMEngineOutput,
+    AsyncEngineContext, ComponentSnapshot, DisaggregationMode, DynamoError, EngineConfig,
+    GenerateContext, HEALTH_CHECK_KEY, KvEventSource, LLMEngine, LLMEngineOutput,
     LLMEngineOutputExt, LlmRegistration, MetricsBindings, MetricsCtx, PreprocessedRequest,
     SnapshotPublisher, TopLogprob, WorkerConfig, chunk, usage,
 };
@@ -35,6 +35,7 @@ use dynamo_mocker::common::protocols::{
 };
 use dynamo_mocker::engine::create_engine;
 use dynamo_mocker::scheduler::SchedulerHandle;
+use dynamo_sidecar_common::CommonArgs;
 use futures::stream::BoxStream;
 use rand::Rng;
 use tokio::sync::{OnceCell, mpsc};

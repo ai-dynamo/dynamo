@@ -902,6 +902,8 @@ path = "src/main.rs"
 # Replace <SHA> with the dynamo commit you want to build against.
 # `branch = "main"` works too but moves under you on every rebuild.
 dynamo-backend-common = { git = "https://github.com/ai-dynamo/dynamo.git", rev = "<SHA>" }
+# `CommonArgs`, the shared command-line flags.
+dynamo-sidecar-common = { git = "https://github.com/ai-dynamo/dynamo.git", rev = "<SHA>" }
 
 anyhow = "1"
 async-stream = "0.3"
@@ -980,9 +982,10 @@ use async_trait::async_trait;
 use dynamo_backend_common::engine::GenerateContext;
 use dynamo_backend_common::error::invalid_argument;
 use dynamo_backend_common::{
-    CommonArgs, DynamoError, EngineConfig, FinishReason, LLMEngine, LLMEngineOutput,
+    DynamoError, EngineConfig, FinishReason, LLMEngine, LLMEngineOutput,
     LLMEngineOutputExt, LlmRegistration, PreprocessedRequest, WorkerConfig, chunk, usage,
 };
+use dynamo_sidecar_common::CommonArgs;
 use futures::stream::BoxStream;
 use tokio::sync::RwLock;
 
@@ -1007,7 +1010,7 @@ also works — pick whichever fits your shutdown semantics.
 ### Rust Step 3: Wire up CLI arguments
 
 Every backend's CLI shares a common base (`--namespace`, `--component`,
-`--endpoint`, etc.) provided by `CommonArgs`. Flatten that into your
+`--endpoint`, etc.) provided by `dynamo_sidecar_common::CommonArgs`. Flatten that into your
 engine's `Args` struct and add your engine-specific flags.
 
 ```rust

@@ -247,7 +247,7 @@ aggregates it when present. `usage(prompt, completion)` computes
 
 `DisaggregationMode` (`disagg.rs`) is metadata carried on `WorkerConfig`.
 `Aggregated` is the default and keeps existing callers unchanged.
-`CommonArgs` exposes the `--disaggregation-mode` flag (env
+`dynamo_sidecar_common::CommonArgs` exposes the `--disaggregation-mode` flag (env
 `DYN_DISAGGREGATION_MODE`) so engines that flatten `CommonArgs` get the
 flag automatically.
 
@@ -557,7 +557,7 @@ Also available: `testing::mock_context()` and
 | `worker.rs` | `Worker` — runtime lifecycle: create `DistributedRuntime`, register model (with `disaggregation_mode` adjustments), serve endpoint, orchestrate drain + cleanup. `WorkerConfig` lives here. |
 | `adapter.rs` | `EngineAdapter` — bridges `LLMEngine` to `AsyncEngine` (token telemetry, disagg first-token, debug validator). `RawEngineAdapter` — bridges `RawEngine` to `AsyncEngine` (JSON passthrough, cancellation monitor; no token telemetry/disagg). `JsonProbeAdapter` — JSON health-check wrapper for the LLM path (the raw path is already JSON-shaped). |
 | `run.rs` | `pub fn run(engine, config)` (LLM) and `pub fn run_raw(engine, config)` (raw media) — entry points used by per-backend `main.rs`. Non-generic. |
-| `args.rs` | `CommonArgs` — shared CLI flags (`--namespace`, `--component`, `--disaggregation-mode`, etc.) that every engine's `Args` flattens in. `worker_config()` builds the `WorkerConfig` they describe. |
+| `structural_tag.rs` | `StructuralTagFlag` (the `--dyn-structural-tag` value), its parser, and `resolve_structural_tag`. The shared command line, `CommonArgs`, is in `dynamo-sidecar-common`. |
 | `disagg.rs` | `DisaggregationMode` enum (`Aggregated` / `Prefill` / `Decode` / `Encode`) with `clap::ValueEnum` derive. `registration_component()` is the component a role registers under. |
 | `error.rs` | Re-exports `DynamoError`, `ErrorType`, `BackendError` from `dynamo-runtime`, and the constructors `backend_error`, `invalid_argument`, `engine_shutdown`, `cannot_connect`, `connection_timeout`, `stream_incomplete`. No custom error types. |
 | `transport.rs`, `transport/` | The connection to an engine's native server: `GrpcEndpoint`, `HttpEndpoint`, `GrpcTransportConfig`, `GrpcChannelPool`, `startup_deadline`, gRPC status mapping (`status_to_dynamo`, `stream_status_to_dynamo`, `protocol_error`) and `Struct` <-> JSON (`json_to_struct`, `struct_to_json`). The `tonic-v14` feature adds `transport::v14` and the `_v14` codecs for engines generated against prost 0.14. |

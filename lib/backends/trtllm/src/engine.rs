@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use dynamo_backend_common::args::{StructuralTagFlag, resolve_structural_tag};
+use dynamo_backend_common::structural_tag::{StructuralTagFlag, resolve_structural_tag};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, startup_deadline};
 use dynamo_backend_common::{
     AsyncEngineContext, ComponentSnapshot, DisaggregationMode, DynamoError, EngineConfig,

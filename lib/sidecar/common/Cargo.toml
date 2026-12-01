@@ -13,6 +13,7 @@ description = "Command line and runner shared by Dynamo sidecars"
 
 [dependencies]
 dynamo-backend-common = { workspace = true }
+dynamo-model-card = { workspace = true }
 dynamo-runtime = { workspace = true }
 
 anyhow = { workspace = true }
@@ -30,6 +31,7 @@ tikv-jemallocator = { version = "0.6", default-features = false, optional = true
 [dev-dependencies]
 async-trait = { workspace = true }
 futures = { workspace = true }
+serial_test = "3"
 temp-env = { version = "0.3.6", features = ["async_closure"] }
 
 [features]

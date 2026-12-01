@@ -13,7 +13,6 @@
 //! See `CLAUDE.md` in this crate for the design contract.
 
 mod adapter;
-pub mod args;
 pub mod direct;
 pub mod disagg;
 pub mod engine;
@@ -23,6 +22,7 @@ mod publisher;
 mod rl;
 pub mod run;
 pub mod snapshot_publisher;
+pub mod structural_tag;
 pub mod telemetry;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -32,7 +32,6 @@ pub mod transport;
 mod validate;
 pub mod worker;
 
-pub use args::CommonArgs;
 pub use disagg::DisaggregationMode;
 pub use dynamo_model_card::model_type::ModelInput;
 pub use engine::{

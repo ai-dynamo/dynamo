@@ -3105,6 +3105,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dynamo-backend-common",
+ "dynamo-model-card",
  "dynamo-runtime",
  "tokio",
  "tokio-util",
