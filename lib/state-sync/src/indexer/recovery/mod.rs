@@ -25,7 +25,6 @@ pub(crate) use target::IndexerRecoveryTarget;
 pub use target::{RecoveryResetReason, RecoveryTarget};
 pub use worker_query::DEFAULT_RECOVERY_ATTEMPT_TIMEOUT;
 pub use worker_query::TargetFaultDisposition;
-#[cfg(any(test, feature = "testing"))]
 pub use worker_query::WorkerQueryClient;
 #[cfg(feature = "ckf-diagnostics")]
 pub use worker_query::WorkerQueryHealthSnapshot;

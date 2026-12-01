@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use dynamo_kv_indexer::host::ApproximateRequestLease;
 use dynamo_router_protocol::attempt::AttemptId;
 use dynamo_scheduler::host::SchedulerBookingCleanup;
 use dynamo_slot_tracker::host::{
@@ -19,7 +20,6 @@ use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use dynamo_frontend_protocols::request_state::migration::PrefillBookingRelease;
-use dynamo_state_sync::indexer::ApproximateRequestLease;
 
 const LEASE_QUIET: u8 = 0;
 const LEASE_TOUCHED: u8 = 1;

@@ -61,7 +61,7 @@ pub(crate) struct EmbeddedSelectionArgs {
     pub ingress: Arc<dyn KvEventIngress>,
     /// Scheduler-owned load snapshots for the worker monitor's overload
     /// detection.
-    pub scheduler_load: dynamo_state_sync::load::routing_load::SchedulerLoadSender,
+    pub scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
     /// Endpoint whose event plane carries replica sync when
     /// `router_replica_sync` is set.
     pub endpoint: dynamo_runtime::component::Endpoint,
@@ -204,7 +204,7 @@ pub(crate) struct EmbeddedSelection {
 /// `SchedulerLoadSender`, which feeds `KvWorkerMonitor`, and its per-worker
 /// load to the frontend gauges.
 struct SenderLoadSink {
-    sender: dynamo_state_sync::load::routing_load::SchedulerLoadSender,
+    sender: dynamo_state_sync::load::SchedulerLoadSender,
     worker_type: &'static str,
 }
 
@@ -708,7 +708,7 @@ mod tests {
     #[test]
     fn local_load_observation_sets_worker_gauges() {
         let sink = SenderLoadSink {
-            sender: dynamo_state_sync::load::routing_load::SchedulerLoadSender::disabled(
+            sender: dynamo_state_sync::load::SchedulerLoadSender::disabled(
                 CancellationToken::new(),
             ),
             worker_type: "decode",

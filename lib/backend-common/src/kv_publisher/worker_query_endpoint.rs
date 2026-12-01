@@ -67,6 +67,7 @@ impl KvStateAgentStatusCell {
         self.snapshot.store(Arc::new(status));
     }
 
+    #[inline]
     pub fn store_outbound_cursor(&self, cursor: u64) {
         self.outbound_cursor.store(cursor, Ordering::Release);
     }
