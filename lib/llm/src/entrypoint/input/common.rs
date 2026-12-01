@@ -5,7 +5,6 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use dynamo_renderer::PromptFormatter;
 
 use crate::{
     backend::{Backend, ExecutionContext},
@@ -16,7 +15,7 @@ use crate::{
     kv_router::{EncoderRouter, KvRouter, PrefillRouter, RoutingHost, RoutingLoadContext},
     migration::Migration,
     namespace::NamespaceFilter,
-    preprocessor::{OpenAIPreprocessor, prompt::prompt_formatter_from_mdc},
+    preprocessor::OpenAIPreprocessor,
     session_affinity::{SessionAffinityMode, create_affinity_coordinator},
     shadow::ShadowOrigin,
 };
@@ -410,9 +409,8 @@ where
         card.runtime_config.reasoning_parser.as_deref(),
         tokenizer.as_ref(),
     )?;
-    let PromptFormatter::OAI(formatter) = prompt_formatter_from_mdc(card)?;
     let preprocessor =
-        OpenAIPreprocessor::new_with_parts(card.clone(), formatter, tokenizer.clone())?;
+        OpenAIPreprocessor::new_with_model_formatter(card.clone(), tokenizer.clone(), None, None)?;
     link_pipeline(engine, tokenizer, preprocessor, shadow_taps)
 }
 

@@ -410,6 +410,10 @@ impl ActiveSequences {
         self.decode_progress.summary(self.requests.len())
     }
 
+    pub(super) fn oldest_request_started_at(&self) -> Option<Instant> {
+        self.requests.values().map(|state| state.started_at).min()
+    }
+
     pub(super) fn worker_load_snapshot(&self) -> WorkerLoadSnapshot {
         WorkerLoadSnapshot {
             active_blocks: self.active_blocks(),
