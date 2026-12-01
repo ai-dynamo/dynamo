@@ -834,18 +834,26 @@ def test_should_register_model_fetch_weights_for_default_load_format():
     assert should_register_model_ignore_weights(config) is False
 
 
-@pytest.mark.parametrize("shared_embedding", [False, True])
+@pytest.mark.parametrize(
+    "shared_embedding, start_method",
+    [(False, "spawn"), (True, "spawn"), (False, "fork")],
+)
 @pytest.mark.parametrize(
     "qualification",
     ["disabled", "qualified", "architecture", "scheduler"],
 )
 def test_setup_vllm_engine_qualifies_resolved_config_before_factory(
-    monkeypatch, tmp_path, shared_embedding, qualification
+    monkeypatch, tmp_path, shared_embedding, start_method, qualification
 ):
     from dynamo.vllm import main as vllm_main
 
     monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
+    # setup_vllm_engine writes the start method into the environment.
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "unset")
     order = []
+    monkeypatch.setattr(
+        vllm_main, "check_fork_safe", lambda: order.append("check_fork_safe")
+    )
 
     # Isolate NIXL env so allow_nixl_telemetry_capture() cannot leak into later tests.
     for var in (
@@ -956,6 +964,7 @@ def test_setup_vllm_engine_qualifies_resolved_config_before_factory(
         multimodal_embedding_cache_capacity_gb=0,
         route_to_encoder=False,
         served_model_name="Qwen/Qwen3-0.6B",
+        worker_start_method=start_method,
     )
 
     errors = {
@@ -967,17 +976,35 @@ def test_setup_vllm_engine_qualifies_resolved_config_before_factory(
             vllm_main.setup_vllm_engine(config)
         assert "engine_factory" not in order
         assert "shared_engine_factory" not in order
+        assert "check_fork_safe" not in order
         assert order[0] == "create_engine_config"
     else:
         _, _, default_sampling_params, _, _ = vllm_main.setup_vllm_engine(config)
 
         assert default_sampling_params == {"temperature": 0.7}
+        assert os.environ["VLLM_WORKER_MULTIPROC_METHOD"] == start_method
         factory_name = "shared_engine_factory" if shared_embedding else "engine_factory"
-        assert order == (
-            ["create_engine_config", factory_name]
-            if qualification == "disabled"
-            else ["create_engine_config", "qualify", factory_name]
-        )
+        expected = ["create_engine_config"]
+        if qualification != "disabled":
+            expected.append("qualify")
+        if start_method == "fork":
+            expected.append("check_fork_safe")
+        assert order == expected + [factory_name]
+
+
+def test_worker_start_method_fork_is_validated_when_arguments_are_parsed(
+    mock_vllm_cli,
+):
+    mock_vllm_cli(
+        "--model",
+        "Qwen/Qwen3-0.6B",
+        "--worker-start-method",
+        "fork",
+        "--disaggregation-mode",
+        "encode",
+    )
+    with pytest.raises(ValueError, match="--worker-start-method fork cannot be"):
+        parse_args()
 
 
 # --disaggregation-mode tests
