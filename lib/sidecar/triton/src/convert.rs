@@ -7,7 +7,8 @@ use dynamo_llm::grpc::service::kserve::inference;
 use dynamo_llm::grpc::service::tensor::dynamo_param_to_kserve;
 use validator::Validate;
 
-use dynamo_sidecar_common::{invalid_argument, protocol_error};
+use dynamo_backend_common::error::invalid_argument;
+use dynamo_sidecar_common::protocol_error;
 
 pub(crate) fn to_triton_request(
     request: NvCreateTensorRequest,

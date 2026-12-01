@@ -7,11 +7,13 @@ mod codec;
 
 use std::collections::BTreeSet;
 
-use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
+use dynamo_backend_common::error::{
+    backend_error, cannot_connect, connection_timeout, invalid_argument,
+};
+use dynamo_backend_common::{BackendError, DynamoError};
 use dynamo_llm::grpc::service::kserve::inference;
 use dynamo_sidecar_common::{
-    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcTransportConfig, HttpEndpoint, cannot_connect,
-    connection_timeout, format_error_chain, invalid_argument,
+    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcTransportConfig, HttpEndpoint, format_error_chain,
 };
 use reqwest::{RequestBuilder, Response, StatusCode, header};
 use serde::Deserialize;
@@ -236,13 +238,6 @@ async fn read_body(operation: &str, mut response: Response) -> Result<Vec<u8>, D
         body.extend_from_slice(&chunk);
     }
     Ok(body)
-}
-
-fn backend_error(kind: BackendError, message: impl Into<String>) -> DynamoError {
-    DynamoError::builder()
-        .error_type(ErrorType::Backend(kind))
-        .message(message)
-        .build()
 }
 
 pub(crate) fn protocol_error(message: impl Into<String>) -> DynamoError {
