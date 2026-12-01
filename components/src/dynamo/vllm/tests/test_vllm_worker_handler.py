@@ -29,6 +29,7 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
 from dynamo.health_check import HEALTH_CHECK_KEY
 from dynamo.llm.exceptions import HttpError, InvalidArgument
 from dynamo.vllm.health_check import VllmPrefillHealthCheckPayload
+from dynamo.vllm.kv_connector_protocols import NixlConnectorProtocol
 from dynamo.vllm.multimodal_utils.protocol import (
     PatchedTokensPrompt,
     vLLMMultimodalRequest,
@@ -125,6 +126,7 @@ def _make_handler(
     config: MagicMock | None = None,
     encode_worker_client: MagicMock | None = None,
     decode_worker_client: MagicMock | None = None,
+    kv_connector: str | None = None,
 ) -> mod.DecodeWorkerHandler:
     """Construct a handler with BaseWorkerHandler.__init__ bypassed."""
     if config is None:
@@ -134,7 +136,11 @@ def _make_handler(
         handler = mod.DecodeWorkerHandler(
             runtime=MagicMock(),
             config=config,
-            engine=MagicMock(),
+            engine=MagicMock(
+                vllm_config=SimpleNamespace(
+                    kv_transfer_config=SimpleNamespace(kv_connector=kv_connector)
+                )
+            ),
             default_sampling_params={},
             model_config=model_config,
             encode_worker_client=encode_worker_client,
@@ -844,6 +850,7 @@ class TestGenerateDisagg:
 def _make_decode_handler(
     model: str = "test-model",
     disaggregation_mode: str = "DECODE",
+    kv_connector: str | None = None,
 ) -> mod.DecodeWorkerHandler:
     """Construct a DecodeWorkerHandler with mocked internals."""
     config = _make_config(model=model, disaggregation_mode=disaggregation_mode)
@@ -852,7 +859,11 @@ def _make_decode_handler(
         handler = mod.DecodeWorkerHandler(
             runtime=MagicMock(),
             config=config,
-            engine=MagicMock(),
+            engine=MagicMock(
+                vllm_config=SimpleNamespace(
+                    kv_transfer_config=SimpleNamespace(kv_connector=kv_connector)
+                )
+            ),
             default_sampling_params={},
             model_config=model_config,
         )
@@ -873,6 +884,142 @@ def _make_decode_handler(
     # aggregated branch in _generate_token_mode reads it, so mirror the default.
     handler._custom_encoder = None
     return handler
+
+
+def _bootstrap_info():
+    return {"bootstrap_host": "prefill", "bootstrap_port": 8998, "bootstrap_room": 17}
+
+
+@pytest.fixture
+def bootstrap_connector(monkeypatch):
+    monkeypatch.setattr(NixlConnectorProtocol, "supports_bootstrap_handoff", True)
+    return "NixlConnector"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "annotations", "prefill_result", "expected_params"),
+    [
+        (
+            "DECODE",
+            [],
+            None,
+            {"bootstrap_info": _bootstrap_info()},
+        ),
+        (
+            "DECODE",
+            [],
+            {
+                "disaggregated_params": {"kv_transfer_params": {}},
+                "prompt_tokens_details": {"cached_tokens": 1},
+            },
+            {},
+        ),
+        ("DECODE", [], {"disaggregated_params": None}, None),
+        ("DECODE", [], {}, None),
+        ("DECODE", [mod.BYPASS_REMOTE_PREFILL_ANNOTATION], None, None),
+        ("AGGREGATED", [], None, None),
+    ],
+    ids=[
+        "bootstrap",
+        "completed",
+        "prefill-error",
+        "empty-result",
+        "bypass",
+        "aggregated",
+    ],
+)
+async def test_bootstrap_dispatch_to_engine(
+    mode, annotations, prefill_result, expected_params, monkeypatch, bootstrap_connector
+):
+    # Existing setups can still serve completed prefills with an unknown connector.
+    connector = "Unknown"
+    if prefill_result is None and mode == "DECODE" and not annotations:
+        connector = bootstrap_connector
+    handler = _make_decode_handler(disaggregation_mode=mode, kv_connector=connector)
+    handler._resolve_lora_request = MagicMock(return_value=None)
+    handler._abort_monitor = MagicMock(return_value=nullcontext())
+    handler.dp_range = (4, 2)
+    handler.engine_client = MagicMock()
+    monkeypatch.setattr(
+        mod,
+        "bootstrap_handoff_supported",
+        MagicMock(
+            side_effect=AssertionError("unexpected per-request capability lookup")
+        ),
+    )
+
+    async def engine_output():
+        yield RequestOutput(
+            request_id="req",
+            prompt=None,
+            prompt_token_ids=[2, 3],
+            prompt_logprobs=None,
+            num_cached_tokens=2,
+            outputs=[
+                CompletionOutput(
+                    index=0,
+                    text="",
+                    token_ids=[42],
+                    cumulative_logprob=None,
+                    logprobs=None,
+                    finish_reason="stop",
+                )
+            ],
+            finished=True,
+        )
+
+    handler.engine_client.generate.return_value = engine_output()
+    handler.use_vllm_tokenizer = False
+    context = MagicMock()
+    context.id.return_value = "req"
+    request = {
+        "token_ids": [2, 3],
+        "bootstrap_info": _bootstrap_info(),
+        "prefill_result": prefill_result,
+        "annotations": annotations,
+        "routing": {"dp_rank": 5},
+        "sampling_options": {"vllm_xargs": {"custom_arg": 1}},
+        "stop_conditions": {"max_tokens": 1},
+    }
+    chunks = [chunk async for chunk in handler.generate(request, context)]
+    handler.engine_client.generate.assert_called_once()
+    prompt, sampling, request_id = handler.engine_client.generate.call_args.args
+    assert prompt["prompt_token_ids"] == [2, 3]
+    assert request_id == "req"
+    assert handler.engine_client.generate.call_args.kwargs["data_parallel_rank"] == 1
+    expected_args = {"custom_arg": 1}
+    if expected_params is not None:
+        expected_args["kv_transfer_params"] = expected_params
+    assert sampling.extra_args == expected_args
+    if expected_params and "bootstrap_info" in expected_params:
+        assert (
+            sampling.extra_args["kv_transfer_params"]["bootstrap_info"]
+            is request["bootstrap_info"]
+        )
+    assert chunks[-1]["token_ids"] == [42]
+    context.notify_first_token.assert_called_once_with()
+    assert ("kv_cache_hit" in chunks[-1].get("engine_data", {})) == (
+        expected_params is None
+    )
+    if prefill_result is not None:
+        expected_details = prefill_result.get("prompt_tokens_details")
+    else:
+        expected_details = {"cached_tokens": 2} if expected_params is None else None
+    assert chunks[-1]["completion_usage"]["prompt_tokens_details"] == expected_details
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connector", ["NixlConnector", "Unknown"])
+async def test_unsupported_bootstrap_never_submits_to_engine(connector):
+    handler = _make_decode_handler(kv_connector=connector)
+    handler.engine_client = MagicMock()
+    with pytest.raises(RuntimeError, match="does not support bootstrap_info"):
+        async for _ in handler._generate_token_mode(
+            {"token_ids": [1], "bootstrap_info": _bootstrap_info()}, MagicMock(), "req"
+        ):
+            pass
+    handler.engine_client.generate.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1591,14 +1738,19 @@ class TestDecodeWorkerMultimodalBranching:
             async for _ in handler.generate(request_payload, MagicMock()):
                 pass
 
-    async def test_decode_only_qwen_with_mm_data_no_prefill_result_errors(self):
+    @pytest.mark.parametrize("bootstrap_info", [None, _bootstrap_info()])
+    async def test_decode_only_qwen_with_mm_data_no_prefill_result_errors(
+        self, bootstrap_info, bootstrap_connector
+    ):
         """Decode-only Qwen worker receiving mm request without prefill_result -> error."""
         handler = _make_decode_handler(
             model="Qwen/Qwen3-VL-2B-Instruct",
             disaggregation_mode="DECODE",
+            kv_connector=bootstrap_connector,
         )
         request = {
             "token_ids": [1, 2, 3],
+            "bootstrap_info": bootstrap_info,
             "multi_modal_data": {"image_url": [{"Url": "http://img.png"}]},
             "sampling_options": {},
             "stop_conditions": {},
@@ -2409,12 +2561,15 @@ class TestAbortMonitor:
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(5)
+    @pytest.mark.parametrize("bootstrap_info", [None, _bootstrap_info()])
     async def test_generate_token_mode_aborts_before_first_token_in_decode_mode(
         self,
+        bootstrap_info,
+        bootstrap_connector,
     ):
         """A DECODE request whose generator never yields is aborted on cancellation."""
         config = _make_config(disaggregation_mode="DECODE")
-        handler = _make_handler(config=config)
+        handler = _make_handler(config=config, kv_connector=bootstrap_connector)
         handler.engine_client = MagicMock()
         aborted = asyncio.Event()
 
@@ -2452,6 +2607,7 @@ class TestAbortMonitor:
             "stop_conditions": {},
             "output_options": {},
             "prefill_result": None,
+            "bootstrap_info": bootstrap_info,
             "routing": {},
             "model": "test-model",
         }
