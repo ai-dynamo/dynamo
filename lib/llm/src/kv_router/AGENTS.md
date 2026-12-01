@@ -39,19 +39,19 @@ and the booking lifecycle these rules protect.
 - `plugins.rs`: installs the linked router plugin registry.
 - `shared_cache.rs`: the HiCache shared KV cache client (SGLang + Mooncake).
 
-The state these stages read is kept up to date by [`../sync`](../sync.rs), not by this module:
+The state these stages read is kept up to date by the crate `dynamo-sync`
+([`lib/sync`](../../../sync/AGENTS.md)), not by this module:
 
-- `sync/indexer/`: tracks which KV-cache blocks each worker holds; lookups run in
+- `indexer/`: tracks which KV-cache blocks each worker holds; lookups run in
   `lib/router/kv-router`.
-- `sync/sequence.rs`, `sync/sequence/`: runtime glue for active-sequence tracking and its
-  replica sync.
-- `sync/load/`: `ActiveLoad`, the load message workers publish on the event plane (written by
+- `sequence.rs`, `sequence/`: runtime glue for active-sequence tracking and its replica sync.
+- `load/`: `ActiveLoad`, the load message workers publish on the event plane (written by
   `publisher/`, read by `metrics_subscriber.rs`, `worker_monitor.rs`, and `pool_relay/`); the
   subscription to it; the worker monitor; and `routing_load.rs`, the load context shared by a
   worker set's scheduler and its load metrics.
-- `sync/membership/`, `sync/runtime_configs.rs`: KV event-source membership and the watch of
-  per-worker runtime configs.
-- `sync/metrics.rs`: Prometheus metrics of the above.
+- `membership/`, `runtime_configs.rs`: KV event-source membership and the watch of per-worker
+  runtime configs.
+- `metrics.rs`: Prometheus metrics of the above.
 
 `../scheduler_load.rs` publishes the router's scheduler load for the Pool Relay.
 
@@ -78,38 +78,20 @@ The state these stages read is kept up to date by [`../sync`](../sync.rs), not b
   `prefill_router/mod.rs`, or the two hosts score decode differently.
 - Keep `README.md` in step with changes to the layer map, per-stage roles, booking lifecycle,
   cancellation, or prefill activation.
-- `../sync` must not import this module, `discovery`, or any other module of this crate. Pass
-  what it needs in, as `KvRouter` does with the router-mode selectors of the remote indexer.
+- `dynamo-sync` is below this crate and cannot import it. Pass what it needs in, as `KvRouter`
+  does with the router-mode selectors of the remote indexer.
 
 ## Performance
 
-PR numbers point to worked examples; open one only when you need to see how a rule was
-applied.
-
-The selection path's rules are in `lib/router/scheduler/AGENTS.md` and the index's in
-`lib/router/kv-indexer/AGENTS.md`. These cover the host's ingest and sync paths.
-
-- **Adding a stage to KV event ingest.** Keep per-publisher work off the shared reader. On the
-  brokered path, give each publisher a bounded lane and drop the newest batch from a full one,
-  as `../sync/indexer/recovery/broker_zmq.rs` does. On the direct path a full lane makes its socket's
-  reader wait instead of dropping, so a slow stage stalls every publisher on that socket, and
-  once the stall fills the ZMQ high-water marks the publishers drop. On neither path raise a
-  channel capacity or a ZMQ high-water mark to hide a slow stage (#14167, #16568).
-- **Adding state that every request or load event touches.** If they write it, shard it by
-  worker as `ACTIVE_LOAD_SHARDS` does. If they only read it, publish a copy-on-write snapshot.
-  One mutex there is contended by every task on the path (#16118).
-- **Reacting to a discovery change.** Do work for the workers that changed, not for all of
-  them. Work over the whole fleet on each change is quadratic at startup (#16568).
-- **Publishing per-request events to peer routers.** Enqueue synchronously into the bounded
-  queue in `../sync/sequence.rs`; don't spawn a task per event. Exclude your own publisher where the
-  events are received (`excluded_publisher_id`): the `router_id` check at apply still pays to
-  receive and decode each one (#11920, #11992, #17114).
+The selection path's rules are in `lib/router/scheduler/AGENTS.md`, the index's in
+`lib/router/kv-indexer/AGENTS.md`, and the ingest and sync path's in
+[`lib/sync/AGENTS.md`](../../../sync/AGENTS.md#performance).
 
 ## Testing
 
 - Unit tests live beside the code: `routing_host/tests.rs` and the tests in `prefill_router/`.
   On macOS run `cargo test -p dynamo-llm --no-default-features --lib kv_router::` (and
-  `sync::` for the state sync).
+  `cargo test -p dynamo-sync` for the state sync).
 - Some ZMQ, event-plane, and replica-sync tests bind local ports and can fail inside a sandbox
   or in a full parallel run. Rerun a failing one alone before treating it as a regression.
 - End-to-end router tests are described in the

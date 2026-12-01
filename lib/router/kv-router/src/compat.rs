@@ -20,7 +20,7 @@
 //! files.
 //!
 //! Gone with no replacement here: the dummy shared-cache server (`services::shared_cache`);
-//! `protocols::ActiveLoad`, which lives in `dynamo_llm::sync::load::ActiveLoad` (this crate cannot
+//! `protocols::ActiveLoad`, which lives in `dynamo_sync::load::ActiveLoad` (this crate cannot
 //! depend on `dynamo-llm`); and `protocols::RouterRequest` and `protocols::RouterResponse`, the
 //! wire of the removed `AsyncEngine` impl on `dynamo_llm::kv_router::KvRouter`.
 

@@ -34,10 +34,10 @@ use crate::{
     lora::{LoadEstimator, LoraFilter},
     routing_policy::HostedCandidatePolicy,
     session_affinity::AffinityCoordinator,
-    sync::load::RoutingLoadContext,
 };
 use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_sync::load::RoutingLoadContext;
 
 /// The transport a [`RoutingHost`] sends through.
 type LlmPushRouter = PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>;
