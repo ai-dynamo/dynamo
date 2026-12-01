@@ -196,7 +196,7 @@ def _nvext_extra_field_requested(request: Dict[str, Any], field: str) -> bool:
 
 
 def _score_handle_for_request(
-    handler: BaseWorkerHandler, request: Dict[str, Any], rid: str
+    handler: BaseWorkerHandler, request: Dict[str, Any], rid: str | None = None
 ) -> dict[str, str] | None:
     inline = _nvext_extra_field_requested(request, "activation_scores")
     if not inline and not _nvext_extra_field_requested(
@@ -216,7 +216,9 @@ def _score_handle_for_request(
         handler.config.server_args, "activation_monitor_sidecar_probes", None
     ):
         unsupported = "monitor_scores_handle requires SGLang sidecar probes"
-    return monitor_scores_handle(rid, required=not inline, unsupported=unsupported)
+    return monitor_scores_handle(
+        rid or new_sglang_request_id(), required=not inline, unsupported=unsupported
+    )
 
 
 def _is_token_in_request(request: Dict[str, Any]) -> bool:
