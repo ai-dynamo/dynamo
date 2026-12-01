@@ -487,7 +487,9 @@ mod tests {
                         default_request_id: "id",
                     })
                     .unwrap();
-                let mut exchange = bind(&crate::testkit::worker()).unwrap().exchange;
+                let mut exchange = bind(&crate::generate_format::testkit::worker())
+                    .unwrap()
+                    .exchange;
                 let mut emitted = Vec::new();
                 if let Some(prefill) = prefill {
                     let output = LLMEngineOutput {
