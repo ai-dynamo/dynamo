@@ -144,18 +144,18 @@
         "cases_with_tied_configurations": 13
       },
       "seed1": {
-        "picks_with_seed1_run": 29,
+        "picks_with_seed1_run": 30,
         "picks_with_seed1_run_by_regime": {
-          "HT": 14,
+          "HT": 15,
           "LC": 15
         },
         "picks_with_seed1_run_by_planner_code": {
-          "final": 16,
+          "final": 17,
           "previous": 7,
           "earlier": 6
         },
-        "mean_rank_seed1": 1.4655172413793103,
-        "mean_rank_seed0_same_cases": 1.4655172413793103,
+        "mean_rank_seed1": 1.4833333333333334,
+        "mean_rank_seed0_same_cases": 1.4833333333333334,
         "cases_with_another_rank": [],
         "max_relative_goodput_difference": 0.0037363794935443284
       }
@@ -248,31 +248,31 @@
         "cases_with_tied_configurations": 7
       },
       "seed1": {
-        "picks_with_seed1_run": 26,
+        "picks_with_seed1_run": 30,
         "picks_with_seed1_run_by_regime": {
-          "HT": 11,
+          "HT": 15,
           "LC": 15
         },
         "picks_with_seed1_run_by_planner_code": {
           "final": 0,
-          "previous": 11,
+          "previous": 15,
           "earlier": 15
         },
-        "mean_rank_seed1": 1.3076923076923077,
-        "mean_rank_seed0_same_cases": 1.3076923076923077,
+        "mean_rank_seed1": 1.3666666666666667,
+        "mean_rank_seed0_same_cases": 1.3666666666666667,
         "cases_with_another_rank": [],
         "max_relative_goodput_difference": 0.013464597888731444
       }
     }
   },
   "seed_check": {
-    "shortlist_runs_with_both_seeds": 170,
+    "shortlist_runs_with_both_seeds": 175,
     "by_regime": {
-      "HT": 25,
+      "HT": 30,
       "LC": 145
     },
-    "same_goodput_per_gpu": 78,
-    "median_relative_goodput_difference": 9.27291606439562e-05,
+    "same_goodput_per_gpu": 79,
+    "median_relative_goodput_difference": 0.00011260059009243761,
     "relative_goodput_difference_above_1_percent": 7,
     "max_relative_goodput_difference": 0.06256379063270479,
     "max_at": {
@@ -841,9 +841,9 @@
         "cloudAI-MPC"
       ],
       "best_rival_goodput_per_gpu": 1.0091583394739807,
-      "rank_seed1": null,
-      "goodput_per_gpu_seed1": null,
-      "planner_code_seed1": null,
+      "rank_seed1": 2.0,
+      "goodput_per_gpu_seed1": 0.9707167625814057,
+      "planner_code_seed1": "final",
       "configurations_compared": 14,
       "same_score_configurations": [],
       "untuned": {
@@ -1889,9 +1889,9 @@
         "cloudAI-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.7362292151155019,
-      "rank_seed1": null,
-      "goodput_per_gpu_seed1": null,
-      "planner_code_seed1": null,
+      "rank_seed1": 2.0,
+      "goodput_per_gpu_seed1": 0.7247653727085343,
+      "planner_code_seed1": "final",
       "configurations_compared": 12,
       "same_score_configurations": [],
       "untuned": {
@@ -2115,9 +2115,9 @@
         "cloudAI-MPC"
       ],
       "best_rival_goodput_per_gpu": 0.2000893558413894,
-      "rank_seed1": null,
-      "goodput_per_gpu_seed1": null,
-      "planner_code_seed1": null,
+      "rank_seed1": 2.0,
+      "goodput_per_gpu_seed1": 0.194425223264437,
+      "planner_code_seed1": "final",
       "configurations_compared": 14,
       "same_score_configurations": [],
       "untuned": {
@@ -2361,9 +2361,9 @@
         "cloudAI-MPC"
       ],
       "best_rival_goodput_per_gpu": 1.9757071073485206,
-      "rank_seed1": null,
-      "goodput_per_gpu_seed1": null,
-      "planner_code_seed1": null,
+      "rank_seed1": 1.0,
+      "goodput_per_gpu_seed1": 1.9829317433255742,
+      "planner_code_seed1": "final",
       "configurations_compared": 13,
       "same_score_configurations": [],
       "untuned": {
@@ -2603,9 +2603,9 @@
         "Static"
       ],
       "best_rival_goodput_per_gpu": 0.4087858096651992,
-      "rank_seed1": null,
-      "goodput_per_gpu_seed1": null,
-      "planner_code_seed1": null,
+      "rank_seed1": 2.0,
+      "goodput_per_gpu_seed1": 0.3948446561263072,
+      "planner_code_seed1": "final",
       "configurations_compared": 12,
       "same_score_configurations": [],
       "untuned": {

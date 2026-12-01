@@ -62,15 +62,13 @@ runs.
 - **Per-case configuration** uses the picks listed under
   [Per-case configuration](#per-case-configuration).
 
-**Seed 1.** Aggregated: 29 of the 30 picks have a seed-1 run. Their mean rank is
-1.466 with seed 1 and 1.466 with seed 0; every rank is the same, and goodput per
-GPU differs by at most 0.37%. Disaggregated: 26 of the 30 picks have a seed-1
-run. Their mean rank is 1.308 with seed 1 and 1.308 with seed 0; every rank is
-the same, and goodput per GPU differs by at most 1.35%. Seed-1 runs exist for 30
-of the 30 LC picks and 25 of the 30 HT picks, and for 16 of the 17 picks that
-ran on the final state of the overlay (see Code state below). The seed-1 runs of
-18 HT picks were made on the final state of the overlay, their seed-0 runs on
-the state before it.
+**Seed 1.** Aggregated: 30 of the 30 picks have a seed-1 run. Their mean rank is
+1.483 with seed 1 and 1.483 with seed 0; every rank is the same, and goodput per
+GPU differs by at most 0.37%. Disaggregated: 30 of the 30 picks have a seed-1
+run. Their mean rank is 1.367 with seed 1 and 1.367 with seed 0; every rank is
+the same, and goodput per GPU differs by at most 1.35%. The seed-1 runs of 22 HT
+picks were made on the final state of the overlay, their seed-0 runs on the
+state before it.
 
 ## How the runs were made
 
@@ -341,11 +339,10 @@ configuration, the `planner_config` of its LC runs and, in `ht_runs_add` and
   registers the engine's KV capacity per rank, as the pull request does, while
   the leaderboard row uses the gym's default model: goodput per GPU differs by
   between -55.6% and +35.0%.
-- **Seed 1 is incomplete.** 5 of the 60 picks have no seed-1 run yet; their
-  `rank_seed1` is `null` in the JSON. Two seeds are two runs, not a
-  distribution. Of all shortlist runs, picks or not, 170 have both seeds (145 on
-  LC and 25 on HT cases). Between the two seeds their goodput per GPU is the
-  same in 78, differs by more than 1% in 7 and by at most 6.3%
+- **Two seeds only.** All 60 picks have a seed-1 run. Two seeds are two runs,
+  not a distribution. Of all shortlist runs, picks or not, 175 have both seeds
+  (145 on LC and 30 on HT cases). Between the two seeds their goodput per GPU is
+  the same in 79, differs by more than 1% in 7 and by at most 6.3%
   (`sens=100 hold=0.5 spacing=1 ratio=0.7 thr=feedforward pred=constant int=15 util=0.85 eligible`
   on D-LC-L03), so a lead of under 1% may not hold with another seed. Repeating
   the selection with seed 1 among the shortlist runs that have one gives the
