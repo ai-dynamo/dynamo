@@ -126,6 +126,18 @@ with `"2000-01-01T00:00:00Z"`. It omits `metadata.managedFields`. These are conc
 values, not golden directives. Generation, generation annotations, origins,
 hashes, workload templates and status remain unchanged by recording.
 
+At publication, an existing non-headless Service keeps its previous concrete
+`spec.clusterIP` and `spec.clusterIPs` when its identity and entire remaining
+spec are unchanged. This removes allocation noise from recapture; replay already
+reallocates those addresses. New Services, headless Services and changed specs
+retain the captured values. Export provenance records the pinned predecessor,
+raw and published input digests, and the number of preserved Services. Raw release
+observations remain unchanged; no golden field is ignored by this policy.
+
+`hack/normalize_upgrade_service_ips.py --baseline-ref <pinned-ref> --check`
+reports address-only export changes; `--apply` publishes them with updated
+locks. `--audit-dir` can retain the original exports outside the fixture tree.
+
 Snapshot restoration identifies owners by namespace, API version, kind and name,
 then replaces their placeholder UIDs with the referenced objects' actual API
 UIDs. Missing owners and duplicate object identities are rejected. Several
@@ -186,8 +198,9 @@ Two additional `history/1.5.0/sglang/aggregated/multi/{grove,component}` cases
 cover the disabled side of `MultinodeTopologyAliases`. Each DGD was created
 by the published 1.5.0 operator, then reconciled on the same API server by
 published 1.6.0 and 1.7.0. Their origin stays 1.5.0 and runtime images stay
-1.5.0. The active history now contains 45 inputs; the original 43 inputs from
-the formal 1.7 capture are unchanged.
+1.5.0. The active history now contains 45 inputs. The 16 historical and two
+compatibility inputs already present before the 1.7 capture are byte-identical
+to their predecessor after the address-export policy above.
 
 The Grove graph contains distinct frontend, worker-leader and worker templates.
 The Component graph contains a frontend Deployment and both templates of a
@@ -197,12 +210,13 @@ hashes. Full strict goldens and the independent replay safety checks enforce
 those expectations on the current operator.
 
 Each directory includes authored `create.yaml` and `provenance.json` with the
-three released revisions, observation hashes and harness hashes. Reproduce
-the staging capture from `deploy/operator` in an exclusive disposable Kind cluster:
+three released revisions, observation hashes, harness hashes and capture mode.
+The recorded Grove case uses isolated envtest; Component uses an exclusive
+disposable Kind cluster. Reproduce the staging captures from `deploy/operator`:
 
 ```bash
-make clustertest-upgrade-multinode-capture \
-  UPGRADE_CAPTURE_PROGRAM=grove UPGRADE_CAPTURE_OUTPUT=/new/grove-capture
+KUBEBUILDER_ASSETS=/absolute/path/to/envtest/bin \
+  python3 hack/capture_multinode_history.py grove --output /new/grove-capture
 make clustertest-upgrade-multinode-capture \
   UPGRADE_CAPTURE_PROGRAM=component UPGRADE_CAPTURE_OUTPUT=/new/lws-capture
 ```
@@ -214,6 +228,9 @@ the released operator's lowering or rewrite any captured origin or hash.
 The LWS capture blocks runtime workloads with the replay's ResourceQuota and
 waits for the real Deployment controller's quota condition. Its status is
 recorded concretely, matching the replay environment without relaxing goldens.
+Kind transport is explicit and independent of child stages reusing an envtest
+API server. Before installing release CRDs, the Kind path validates the named
+context against the owned node and uses a private, minimized kubeconfig.
 
 ## Scoped v1.6.0 capture
 
