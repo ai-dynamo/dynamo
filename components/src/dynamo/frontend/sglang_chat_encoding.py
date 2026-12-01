@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Native SGLang chat conversion and token-ID output for adapter models.
+"""Native SGLang chat conversion and token-ID output for Ergo.
 
-Only registered adapters not already handled by Dynamo's existing renderers use
-this path. SGLang's serving modules are loaded when the bridge is selected: they
-are optional on older supported SGLang builds and publish process-wide config.
+Other model families retain Dynamo's existing renderer and parser paths.
+SGLang's serving modules are loaded when the bridge is selected: they are
+optional on older supported SGLang builds and publish process-wide config.
 Configuration is explicit and picklable so the pool and inline paths agree.
 """
 
@@ -30,10 +30,6 @@ logger = logging.getLogger(__name__)
 
 # The worker-side key for a native SGLang request (dynamo.sglang.engine_generate).
 NATIVE_PAYLOAD_KEY = "sglang_tito"
-
-# Specs Dynamo already renders itself (sglang_prompt_renderer); ``auto`` leaves
-# them on that path.
-DYNAMO_RENDERED_SPECS = frozenset({"dsv4", "dsv41", "kimi_k3"})
 
 # GenerateReqInput fields the worker owns: it replaces the prompt with the routed
 # token ids, the request id with its own, and sets streaming and PD bootstrap.
@@ -100,7 +96,7 @@ def resolve_bridge_config(
     context_length: int | None = None,
     default_thinking_mode: str | None = None,
 ) -> ChatEncodingBridgeConfig | None:
-    """The bridge config when SGLang serves this model through an adapter."""
+    """Select the token-native Ergo adapter without rerouting other models."""
     if chat_template_override is not None:
         # A Jinja override asks for the template path explicitly.
         return None
@@ -126,9 +122,7 @@ def resolve_bridge_config(
     spec = chat_encoding.resolve_chat_encoding_spec(
         hf_config=hf_config, tokenizer=tokenizer, tool_call_parser=tool_call_parser
     )
-    if spec is None or not chat_encoding_adapters.has_chat_encoding_adapter(spec):
-        return None
-    if spec in DYNAMO_RENDERED_SPECS:
+    if spec != "ergo" or not chat_encoding_adapters.has_chat_encoding_adapter(spec):
         return None
     native_reasoning, native_tools = chat_encoding_adapters.ADAPTER_OUTPUT_PARSERS.get(
         spec, (None, None)

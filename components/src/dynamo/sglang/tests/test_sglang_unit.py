@@ -71,14 +71,6 @@ from dynamo.sglang.request_handlers.llm.decode_handler import DecodeWorkerHandle
 from dynamo.sglang.tests.conftest import make_cli_args_fixture
 
 try:
-    from sglang.srt.utils.device import get_device as _sglang_get_device
-    from sglang.srt.utils.device import is_cpu as _sglang_is_cpu
-except ImportError:
-    # SGLang releases before the device-utility split expose these in common.
-    from sglang.srt.utils.common import get_device as _sglang_get_device
-    from sglang.srt.utils.common import is_cpu as _sglang_is_cpu
-
-try:
     from sglang.multimodal_gen.runtime.loader.utils import checkpoint_component_sizes
 except ImportError:
     # SGLang 0.5.22 has no sizing check. Remove when minimum is 0.5.23+.
@@ -534,6 +526,17 @@ def _cpu_engine_when_no_accelerator(monkeypatch):
     if torch.cuda.is_available():
         yield
         return
+
+    # Marker-only collection stubs SGLang without backend device modules.
+    # Defer these runtime imports until the CPU fixture actually executes.
+    try:
+        from sglang.srt.utils.device import get_device as _sglang_get_device
+        from sglang.srt.utils.device import is_cpu as _sglang_is_cpu
+    except ImportError:
+        # SGLang releases before the device-utility split expose these in common.
+        from sglang.srt.utils.common import get_device as _sglang_get_device
+        from sglang.srt.utils.common import is_cpu as _sglang_is_cpu
+
     monkeypatch.setenv("SGLANG_USE_CPU_ENGINE", "1")
     _sglang_is_cpu.cache_clear()
     _sglang_get_device.cache_clear()
@@ -1237,7 +1240,9 @@ async def test_parse_args_accepts_sparse_mla_dcp_when_engine_supports_it(
         dsa_decode_backend="trtllm",
     )
     monkeypatch.setattr(sglang_args.ServerArgs, "from_cli_args", lambda _: server_args)
-    mock_sglang_cli(model=str(tmp_path), attention_backend=backend)
+    # Exercise both resolved engine names without requiring the legacy CLI
+    # spelling, which SGLang 1.0 rejects before our validation runs.
+    mock_sglang_cli(model=str(tmp_path))
 
     config = await parse_args(sys.argv[1:])
 

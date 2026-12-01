@@ -940,15 +940,21 @@ mod tests {
             // representation instead of silently reinterpreting Serde markers.
             assert_eq!(decoded.structural_tag, expected);
             assert!(decoded.structural_tag.contains("\"trigger_tokens\":[10]"));
-            assert!(decoded
-                .structural_tag
-                .contains("\"maximum\":9007199254740993"));
-            assert!(decoded
-                .structural_tag
-                .contains("340282366920938463463374607431768211473"));
-            assert!(decoded
-                .structural_tag
-                .contains("{\"$serde_json::private::Number\":\"10\"}"));
+            assert!(
+                decoded
+                    .structural_tag
+                    .contains("\"maximum\":9007199254740993")
+            );
+            assert!(
+                decoded
+                    .structural_tag
+                    .contains("340282366920938463463374607431768211473")
+            );
+            assert!(
+                decoded
+                    .structural_tag
+                    .contains("{\"$serde_json::private::Number\":\"10\"}")
+            );
             let mut into = Vec::new();
             codec.encode_into(&opts, &mut into).unwrap();
             assert_eq!(bytes, into);

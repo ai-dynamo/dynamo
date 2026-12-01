@@ -9,10 +9,10 @@ use derive_builder::Builder;
 use dynamo_admission::host::AbortCause;
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 pub use dynamo_kv_hints::{
-    KvHint, KvHintAction, KvSourceLocationsPayload, KV_HINT_TRANSFER_CAPABILITY_KEY,
+    KV_HINT_TRANSFER_CAPABILITY_KEY, KvHint, KvHintAction, KvSourceLocationsPayload,
 };
 use dynamo_router_protocol::worker::WorkerId;
-use dynamo_runtime::error::{match_error_chain, DynamoError, ErrorType};
+use dynamo_runtime::error::{DynamoError, ErrorType, match_error_chain};
 use dynamo_scheduler::host::{RequestLifecycle, RouterConfigOverride, RoutingConstraints};
 use serde::{Deserialize, Serialize};
 
@@ -1032,10 +1032,10 @@ mod tests {
             serde_json::from_slice::<MultimodalData>(&serde_json::to_vec(&malformed).unwrap())
                 .is_err()
         );
-        assert!(rmp_serde::from_slice::<MultimodalData>(
-            &rmp_serde::to_vec_named(&malformed).unwrap()
-        )
-        .is_err());
+        assert!(
+            rmp_serde::from_slice::<MultimodalData>(&rmp_serde::to_vec_named(&malformed).unwrap())
+                .is_err()
+        );
         assert!(matches!(
             serde_json::from_value::<MultimodalData>(serde_json::json!({"RawUrl":"raw"})).unwrap(),
             MultimodalData::RawUrl(_)
@@ -1102,7 +1102,7 @@ mod tests {
         use dynamo_runtime::pipeline::network::{
             IngressRequestDecoder, RequestPlanePayloadCodec, SerdeIngressPayloadAdapter,
         };
-        use serde_json::{json, Value};
+        use serde_json::{Value, json};
 
         let body = |routing: Option<Value>| {
             let mut body = json!({
@@ -1408,10 +1408,12 @@ mod tests {
             .unwrap();
 
         let normal = serde_json::to_value(&req).unwrap();
-        assert!(!normal
-            .as_object()
-            .unwrap()
-            .contains_key("require_reasoning"));
+        assert!(
+            !normal
+                .as_object()
+                .unwrap()
+                .contains_key("require_reasoning")
+        );
         let back: PreprocessedRequest = serde_json::from_value(normal).unwrap();
         assert!(!back.require_reasoning);
 

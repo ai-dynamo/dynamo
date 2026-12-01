@@ -4,8 +4,8 @@
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
 
-pub use super::preprocessor::PreprocessedRequest;
 pub use super::FinishReason;
+pub use super::preprocessor::PreprocessedRequest;
 use crate::protocols::TokenIdType;
 use dynamo_protocols::types::CompletionUsage;
 use dynamo_protocols::types::StopReason;

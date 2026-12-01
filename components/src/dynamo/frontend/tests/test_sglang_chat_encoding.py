@@ -185,8 +185,11 @@ def test_native_payload_excludes_only_worker_fields_and_preserves_json():
         ("dsv4", False),
         ("dsv41", False),
         ("kimi_k3", False),
+        ("inkling", False),
+        ("inkling2", False),
+        ("ernie45", False),
         ("ergo", True),
-        ("future", True),
+        ("future", False),
     ],
 )
 def test_capability_gate_keeps_existing_renderers(
