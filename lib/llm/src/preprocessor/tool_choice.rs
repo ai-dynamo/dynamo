@@ -2619,6 +2619,210 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn minimax_m2_preprocessor_fallback_preserves_xml_strings() {
+        use crate::preprocessor::ResponseGrammarContext;
+        use dynamo_frontend_protocols::openai::ParsingOptions;
+        use dynamo_frontend_protocols::openai::chat_completions::{
+            NvCreateChatCompletionResponse, NvCreateChatCompletionStreamResponse,
+            aggregator::ChatCompletionAggregator,
+        };
+        use dynamo_runtime::protocols::annotated::Annotated;
+        use futures::{StreamExt, stream};
+
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::minimax_m2_preprocessor_fallback_preserves_xml_strings"
+            ),
+            &[(env_llm::DYN_PARSER_VERSION, "1")],
+        ) {
+            return;
+        }
+        let preprocessor = preprocessor("minimax_m2", StructuralTagMode::On);
+        for literal in ["sunny", "</invoke>", "&amp;"] {
+            for constant in [false, true] {
+                let value_schema = if constant {
+                    json!({"type":"string","const":literal})
+                } else {
+                    json!({"type":"string"})
+                };
+                let parameters = json!({"type":"object","properties":{"days":value_schema},
+                    "required":["days"],"additionalProperties":false});
+                for named in [false, true] {
+                    let request = request(json!({
+                        "tools":[{"type":"function","function":{
+                            "name":"weather","strict":true,"parameters":parameters,
+                        }}],
+                        "tool_choice":if named {
+                            json!({"type":"function","function":{"name":"weather"}})
+                        } else { json!("required") },
+                        "parallel_tool_calls":false,
+                    }));
+                    let (mut backend, _, prefill) = preprocessor
+                        .preprocess_request(&request, None)
+                        .await
+                        .unwrap();
+                    let constraint = preprocessor
+                        .apply_tool_choice_guided_decoding(&request, &mut backend, prefill.clone())
+                        .unwrap();
+                    let guidance = backend.sampling_options.guided_decoding.as_ref().unwrap();
+                    if constant && literal == "sunny" {
+                        assert_eq!(
+                            constraint,
+                            GuidedToolConstraint::StructuralTag,
+                            "the real MiniMax native builder must be reachable"
+                        );
+                        assert!(
+                            guidance
+                                .structural_tag
+                                .as_ref()
+                                .unwrap()
+                                .to_string()
+                                .contains("minimax_xml")
+                        );
+                        assert!(guidance.json.is_none());
+                        continue;
+                    }
+                    assert_eq!(
+                        constraint,
+                        if named {
+                            GuidedToolConstraint::GuidedJsonNamed {
+                                tool_name: "weather".into(),
+                            }
+                        } else {
+                            GuidedToolConstraint::GuidedJsonRequired
+                        }
+                    );
+                    assert!(guidance.structural_tag.is_none());
+                    let schema = guidance
+                        .json
+                        .as_ref()
+                        .expect("preprocessor generated fallback schema");
+                    let expected = json!({"days":literal});
+                    let payload = if named {
+                        assert_eq!(schema, &parameters);
+                        expected.clone()
+                    } else {
+                        assert_eq!(
+                            schema.pointer("/items/anyOf/0/properties/parameters"),
+                            Some(&parameters)
+                        );
+                        assert_eq!(schema["minItems"], 1);
+                        assert_eq!(schema["maxItems"], 1);
+                        json!([{"name":"weather","parameters":expected}])
+                    };
+                    let validator = jsonschema::validator_for(schema).unwrap();
+                    validator
+                        .validate(&payload)
+                        .expect("generated schema accepts exact literal");
+                    if constant {
+                        let mut changed = payload.clone();
+                        if named {
+                            changed["days"] = json!("changed");
+                        } else {
+                            changed[0]["parameters"]["days"] = json!("changed");
+                        }
+                        assert!(
+                            !validator.is_valid(&changed),
+                            "fallback must preserve const enforcement"
+                        );
+                    }
+                    let payload = serde_json::to_string(&payload).unwrap();
+                    for split in 0..=payload.len() {
+                        let chunk = |content: &str, terminal: bool| {
+                            Annotated::from_data(
+                            serde_json::from_value::<NvCreateChatCompletionStreamResponse>(json!({
+                                "id":"minimax-fallback", "object":"chat.completion.chunk", "created":0,
+                                "model":"test-model", "choices":[{"index":0,"delta":{"content":content},
+                                    "finish_reason":if terminal {Some("stop")} else {None}}],
+                            })).unwrap()
+                        )
+                        };
+                        let source = stream::iter(vec![
+                            chunk(&payload[..split], false),
+                            chunk(&payload[split..], false),
+                            chunk("", true),
+                        ]);
+                        let route = preprocessor
+                            .tool_processing_route(&request, &constraint)
+                            .unwrap();
+                        let parsed = preprocessor
+                            .postprocessor_parsing_stream_with_constraint(
+                                source,
+                                &request,
+                                prefill.clone(),
+                                constraint.clone(),
+                                route,
+                                ResponseGrammarContext::default(),
+                            )
+                            .unwrap()
+                            .collect::<Vec<_>>()
+                            .await;
+                        let choices: Vec<_> = parsed
+                            .iter()
+                            .filter_map(|item| item.data.as_ref())
+                            .flat_map(|item| &item.inner.choices)
+                            .collect();
+                        assert!(
+                            choices.iter().all(|choice| match &choice.delta.content {
+                                None => true,
+                                Some(
+                                    dynamo_protocols::types::ChatCompletionMessageContent::Text(
+                                        text,
+                                    ),
+                                ) => text.is_empty(),
+                                _ => false,
+                            }),
+                            "JSON leaked as text at split {split}"
+                        );
+                        let mut arguments = String::new();
+                        let mut names = Vec::new();
+                        for call in choices
+                            .iter()
+                            .flat_map(|choice| choice.delta.tool_calls.iter().flatten())
+                        {
+                            assert_eq!(call.index, 0);
+                            if let Some(function) = &call.function {
+                                if let Some(name) = &function.name {
+                                    names.push(name.as_str());
+                                }
+                                if let Some(fragment) = &function.arguments {
+                                    arguments.push_str(fragment);
+                                }
+                            }
+                        }
+                        assert_eq!(names, ["weather"], "split {split}");
+                        assert_eq!(
+                            serde_json::from_str::<Value>(&arguments).unwrap(),
+                            expected,
+                            "split {split}"
+                        );
+                        let options = ParsingOptions::new(Some("minimax_m2".into()), None)
+                            .with_guided_tool_constraint(constraint.clone());
+                        let response = NvCreateChatCompletionResponse::from_annotated_stream(
+                            stream::iter(parsed),
+                            options,
+                        )
+                        .await
+                        .unwrap();
+                        let calls = response.inner.choices[0]
+                            .message
+                            .tool_calls
+                            .as_ref()
+                            .unwrap();
+                        assert_eq!(calls.len(), 1);
+                        assert_eq!(calls[0].function.name, "weather");
+                        assert_eq!(
+                            serde_json::from_str::<Value>(&calls[0].function.arguments).unwrap(),
+                            expected
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn minimax_m3_native_tags_and_relaxed_schema_fallback() {
         if crate::test_utils::run_isolated(

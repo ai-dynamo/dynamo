@@ -86,6 +86,13 @@ impl SelectedStructuralTagBuilder {
             return Some(builder);
         }
 
+        // Tool-only families can share a v2 grammar while the legacy jail
+        // still owns response parsing. Unified families keep their selected route.
+        if dynamo_parsers_v2::canonical_unified_family(parser_name).is_none()
+            && let Some(builder) = v2::StructuralTagBuilder::for_parser(parser_name)
+        {
+            return Some(Self::V2(builder));
+        }
         v1::StructuralTagBuilder::for_parser(parser_name).map(Self::V1)
     }
 
