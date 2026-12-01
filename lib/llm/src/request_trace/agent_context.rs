@@ -13,18 +13,18 @@ use dynamo_runtime::protocols::annotated::Annotated;
 use dynamo_runtime::transports::event_plane::EventSubscriber;
 use parking_lot::Mutex;
 
-use crate::local_model::LocalModel;
-use crate::protocols::common::FinishReason as BackendFinishReason;
-use crate::protocols::common::extensions::AgentContext;
-use crate::protocols::common::preprocessor::PreprocessedRequest;
-use crate::protocols::common::timing::RequestTracker;
-use crate::protocols::openai::{
-    chat_completions::NvCreateChatCompletionStreamResponse, completions::NvCreateCompletionResponse,
-};
 use crate::request_trace::{
     DEFAULT_TOOL_EVENTS_TOPIC, FinishReasonMetadata, RequestReplayMetrics, RequestTraceMetrics,
     RequestTraceWorkerInfo, ToolCallMetadata, tool_relay::ToolEventRelay,
 };
+use dynamo_frontend_protocols::openai::{
+    chat_completions::NvCreateChatCompletionStreamResponse, completions::NvCreateCompletionResponse,
+};
+use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
+use dynamo_frontend_protocols::worker::FinishReason as BackendFinishReason;
+use dynamo_frontend_protocols::worker::preprocessor::AgentContext;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_model_card::local_model::LocalModel;
 
 #[derive(Clone, Debug, Default)]
 pub struct SharedFinishReasonMetadata {
@@ -151,6 +151,7 @@ impl FinishReasonMetadataState {
                 tool_call_index,
                 id: pending.id.clone(),
                 name: pending.name.clone(),
+                namespace: None,
             });
         }
     }
@@ -239,28 +240,34 @@ pub(crate) struct AgentContextTraceState {
     pub request_tracker: Option<Arc<RequestTracker>>,
     pub x_request_id: Option<String>,
     pub finish_reason_metadata: SharedFinishReasonMetadata,
+    /// Set when the client receives other tool-call IDs than the backend's.
+    pub client_tool_call_ids: Option<super::ClientToolCallIds>,
+    /// Set when the client receives other tool names than the backend's.
+    pub client_tool_names: Option<super::ClientToolNames>,
 }
 
 pub(crate) fn build_agent_context_trace_state(
     common_request: &PreprocessedRequest,
     tracker: &Option<Arc<RequestTracker>>,
     context: &Context<()>,
+    request_model: String,
+    x_request_id: Option<String>,
 ) -> Option<AgentContextTraceState> {
     let agent_context = common_request.agent_context.clone()?;
-    let x_request_id = dynamo_runtime::logging::get_distributed_tracing_context()
-        .and_then(|c| c.x_request_id)
-        .or_else(|| {
-            context
-                .get::<String>(super::X_REQUEST_ID_CONTEXT_KEY)
-                .ok()
-                .map(|v| v.as_ref().clone())
-        });
     Some(AgentContextTraceState {
         agent_context,
-        request_model: common_request.model.clone(),
+        request_model,
         request_tracker: tracker.clone(),
         x_request_id,
         finish_reason_metadata: SharedFinishReasonMetadata::default(),
+        client_tool_call_ids: context
+            .get::<super::ClientToolCallIds>(super::CLIENT_TOOL_CALL_IDS_CONTEXT_KEY)
+            .ok()
+            .map(|ids| *ids),
+        client_tool_names: context
+            .get::<super::ClientToolNames>(super::CLIENT_TOOL_NAMES_CONTEXT_KEY)
+            .ok()
+            .map(|names| names.as_ref().clone()),
     })
 }
 
@@ -364,6 +371,8 @@ pub(crate) fn request_metrics_from_agent_state(
         request_tracker,
         x_request_id,
         finish_reason_metadata,
+        client_tool_call_ids,
+        client_tool_names,
     } = trace_state;
 
     if request_tracker.is_none() {
@@ -379,6 +388,43 @@ pub(crate) fn request_metrics_from_agent_state(
         request_tracker.as_deref(),
     );
     metrics.finish_reason_metadata = snapshot_finish_reason_metadata(&finish_reason_metadata);
+    if let (Some(super::ClientToolCallIds(derive)), Some(metadata)) = (
+        client_tool_call_ids,
+        metrics.finish_reason_metadata.as_mut(),
+    ) {
+        // The same derivation as the endpoint: every observed call counts
+        // toward a repeated backend ID, whether or not the endpoint emitted it.
+        let chat_id = format!("chatcmpl-{}", metrics.request_id);
+        let backend_ids: Vec<Option<String>> = metadata
+            .tool_calls
+            .iter()
+            .map(|call| call.id.clone())
+            .collect();
+        for (index, call) in metadata.tool_calls.iter_mut().enumerate() {
+            let Some(id) = call.id.as_mut() else {
+                continue;
+            };
+            let occurrence = backend_ids[..index]
+                .iter()
+                .filter(|earlier| earlier.as_deref() == Some(id.as_str()))
+                .count() as u32;
+            *id = derive(&chat_id, id, occurrence);
+        }
+    }
+    if let (Some(super::ClientToolNames(names)), Some(metadata)) =
+        (client_tool_names, metrics.finish_reason_metadata.as_mut())
+    {
+        // The same decode as the Responses stream converter, so the trace
+        // records the identity the client received.
+        for call in &mut metadata.tool_calls {
+            let Some(name) = call.name.as_deref() else {
+                continue;
+            };
+            let (namespace, leaf) = names.decode(name);
+            call.namespace = namespace.map(str::to_owned);
+            call.name = Some(leaf.to_owned());
+        }
+    }
     (agent_context, metrics)
 }
 
@@ -523,13 +569,13 @@ fn tool_events_namespace(local_model: &LocalModel) -> String {
 mod tests {
     use std::{thread, time::Duration};
 
-    use crate::protocols::common::{
-        self,
-        timing::{RequestTracker, WORKER_TYPE_DECODE},
-    };
-    use crate::protocols::openai::{
+    use dynamo_frontend_protocols::openai::{
         chat_completions::NvCreateChatCompletionStreamResponse,
         completions::NvCreateCompletionResponse,
+    };
+    use dynamo_frontend_protocols::{
+        request_state::tracker::{RequestTracker, WORKER_TYPE_DECODE},
+        worker,
     };
     use dynamo_protocols::types::{
         ChatChoiceStream, ChatCompletionMessageToolCallChunk, ChatCompletionStreamResponseDelta,
@@ -543,7 +589,113 @@ mod tests {
         record_chat_finish_reason_metadata, record_completion_finish_reason_metadata,
         request_metrics, request_metrics_from_agent_state,
     };
-    use crate::protocols::common::extensions::AgentContext;
+    use dynamo_frontend_protocols::worker::preprocessor::AgentContext;
+
+    #[test]
+    fn request_end_records_client_tool_call_ids() {
+        let finish_reason_metadata = SharedFinishReasonMetadata::default();
+        {
+            let mut metadata = finish_reason_metadata.lock();
+            metadata.record_tool_call_chunk(0, 0, Some("call_1"), Some("shell"));
+            // A parser that repeats backend IDs: the second call is a repeat.
+            metadata.record_tool_call_chunk(0, 1, Some("call_1"), Some("shell"));
+            metadata.record_tool_call_chunk(0, 2, Some("call_2"), Some("shell"));
+        }
+        let trace_state = AgentContextTraceState {
+            agent_context: AgentContext {
+                session_id: "client-ids".to_string(),
+                parent_session_id: None,
+                session_final: None,
+                agent_headers: Default::default(),
+                input_trigger: None,
+            },
+            request_model: "test-model".to_string(),
+            request_tracker: None,
+            x_request_id: None,
+            finish_reason_metadata,
+            client_tool_call_ids: Some(super::super::ClientToolCallIds(
+                |chat_id, backend_id, occurrence| {
+                    format!("client-{chat_id}-{backend_id}-{occurrence}")
+                },
+            )),
+            client_tool_names: None,
+        };
+
+        let (_, request) = request_metrics_from_agent_state(trace_state, "r1".to_string());
+
+        let metadata = request.finish_reason_metadata.expect("finish metadata");
+        let ids: Vec<_> = metadata
+            .tool_calls
+            .iter()
+            .map(|call| call.id.as_deref())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                Some("client-chatcmpl-r1-call_1-0"),
+                Some("client-chatcmpl-r1-call_1-1"),
+                Some("client-chatcmpl-r1-call_2-0"),
+            ]
+        );
+    }
+    #[test]
+    fn request_end_records_public_responses_tool_names() {
+        let tools: Vec<dynamo_protocols::types::responses::Tool> =
+            serde_json::from_value(serde_json::json!([
+                {"type":"namespace", "name":"crm", "description":"CRM",
+                 "tools":[{"type":"function", "name":"lookup"}]},
+                {"type":"namespace", "name":"billing", "description":"Billing",
+                 "tools":[{"type":"function", "name":"lookup"}]},
+                {"type":"function", "name":"shell"}
+            ]))
+            .unwrap();
+        let names = dynamo_frontend_protocols::openai::responses::ToolNameMap::new(&tools, None);
+        let finish_reason_metadata = SharedFinishReasonMetadata::default();
+        {
+            let mut metadata = finish_reason_metadata.lock();
+            // A collision alias, a native qualified name, and a plain name.
+            metadata.record_tool_call_chunk(0, 0, Some("call_1"), Some("crm__lookup"));
+            metadata.record_tool_call_chunk(0, 1, Some("call_2"), Some("billing.lookup"));
+            metadata.record_tool_call_chunk(0, 2, Some("call_3"), Some("shell"));
+        }
+        let trace_state = AgentContextTraceState {
+            agent_context: AgentContext {
+                session_id: "client-names".to_string(),
+                parent_session_id: None,
+                session_final: None,
+                agent_headers: Default::default(),
+                input_trigger: None,
+            },
+            request_model: "test-model".to_string(),
+            request_tracker: None,
+            x_request_id: None,
+            finish_reason_metadata,
+            client_tool_call_ids: None,
+            client_tool_names: Some(super::super::ClientToolNames(std::sync::Arc::new(names))),
+        };
+
+        let (_, request) = request_metrics_from_agent_state(trace_state, "r1".to_string());
+
+        let metadata = request.finish_reason_metadata.expect("finish metadata");
+        let identities: Vec<_> = metadata
+            .tool_calls
+            .iter()
+            .map(|call| (call.name.as_deref(), call.namespace.as_deref()))
+            .collect();
+        assert_eq!(
+            identities,
+            vec![
+                (Some("lookup"), Some("crm")),
+                (Some("lookup"), Some("billing")),
+                (Some("shell"), None),
+            ]
+        );
+        let value = serde_json::to_value(&metadata.tool_calls).unwrap();
+        assert_eq!(value[0]["namespace"], "crm");
+        assert!(value[2].get("namespace").is_none());
+        // IDs are not rewritten without `client_tool_call_ids`.
+        assert_eq!(metadata.tool_calls[0].id.as_deref(), Some("call_1"));
+    }
 
     #[test]
     fn test_request_metrics_from_tracker() {
@@ -626,7 +778,7 @@ mod tests {
         record_backend_finish_reason_metadata(
             Some(&finish_reason_metadata),
             Some(0),
-            Some(&common::FinishReason::Stop),
+            Some(&worker::FinishReason::Stop),
             Some(&StopReason::String("END".to_string())),
         );
 
@@ -642,6 +794,8 @@ mod tests {
             request_tracker: None,
             x_request_id: Some("llm-call-1".to_string()),
             finish_reason_metadata,
+            client_tool_call_ids: None,
+            client_tool_names: None,
         };
 
         let responses = vec![
@@ -682,6 +836,7 @@ mod tests {
                 prompt_logprobs: None,
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
+                model_eos: Vec::new(),
             }),
             Annotated::from_data(NvCreateChatCompletionStreamResponse {
                 message_boundary: None,
@@ -711,6 +866,7 @@ mod tests {
                 prompt_logprobs: None,
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
+                model_eos: Vec::new(),
             }),
         ];
         for response in &responses {
@@ -733,6 +889,18 @@ mod tests {
         assert_eq!(metadata.tool_calls[0].tool_call_index, 0);
         assert_eq!(metadata.tool_calls[0].id.as_deref(), Some("call-1"));
         assert_eq!(metadata.tool_calls[0].name.as_deref(), Some("web_search"));
+        // Without a Responses name map, chat rows keep the raw name and gain no key.
+        assert_eq!(metadata.tool_calls[0].namespace, None);
+        let tool_call = serde_json::to_value(&metadata.tool_calls[0]).unwrap();
+        assert_eq!(
+            tool_call,
+            serde_json::json!({
+                "choice_index": 0,
+                "tool_call_index": 0,
+                "id": "call-1",
+                "name": "web_search"
+            })
+        );
         assert_eq!(metadata.choices.len(), 1);
         assert_eq!(metadata.choices[0].choice_index, 0);
         assert_eq!(
@@ -751,7 +919,7 @@ mod tests {
         record_backend_finish_reason_metadata(
             Some(&finish_reason_metadata),
             Some(0),
-            Some(&common::FinishReason::Stop),
+            Some(&worker::FinishReason::Stop),
             Some(&StopReason::String("END".to_string())),
         );
 
@@ -767,6 +935,8 @@ mod tests {
             request_tracker: None,
             x_request_id: Some("completion-call-1".to_string()),
             finish_reason_metadata,
+            client_tool_call_ids: None,
+            client_tool_names: None,
         };
 
         let responses = vec![Annotated::from_data(NvCreateCompletionResponse {

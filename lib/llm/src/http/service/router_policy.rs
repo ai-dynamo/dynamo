@@ -71,6 +71,8 @@ fn policy_error(error_value: RuntimePolicyError) -> Response {
             StatusCode::UNPROCESSABLE_ENTITY
         }
         RuntimePolicyError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        // An error this endpoint has no status for is the server's, not the caller's.
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     error(status, error_value)
 }
@@ -174,16 +176,17 @@ mod tests {
         body::{Body, to_bytes},
         http::Request,
     };
-    use dynamo_kv_router::services::selection::{
-        SelectionCacheConfig, SelectionCore, WorkerRequest,
-    };
-    use dynamo_kv_router::{KvRouterConfig, RoutingPartitionId, WorkerType};
+    use dynamo_kv_router::config::KvRouterConfig;
+    use dynamo_kv_router::services::selection::local_selection_core;
     use dynamo_router_policies::default_factory;
+    use dynamo_router_protocol::identity::RoutingPartitionId;
+    use dynamo_router_protocol::worker_type::WorkerType;
     use dynamo_runtime::protocols::EndpointId;
+    use dynamo_scheduler::host::{SelectionCacheConfig, SelectionCore, WorkerRequest};
     use tower::ServiceExt;
 
     async fn fixture(manager: Arc<ModelManager>) -> (Router, SelectionCore, Uuid, Uuid) {
-        let core = SelectionCore::try_new_local(
+        let core = local_selection_core(
             KvRouterConfig {
                 use_kv_events: false,
                 ..Default::default()
@@ -243,7 +246,8 @@ mod tests {
 
     #[tokio::test]
     async fn busy_threshold_subresource_and_legacy_route_share_model_state() {
-        use crate::discovery::{LoadThresholdConfig, LoadThresholdHandle, WorkerSet};
+        use crate::discovery::{LoadThresholdHandle, WorkerSet};
+        use dynamo_model_card::router_config::LoadThresholdConfig;
 
         let manager = Arc::new(ModelManager::new());
         let mut first_handles = Vec::new();
@@ -351,7 +355,8 @@ mod tests {
     /// to the other WorkerSets and reports their thresholds.
     #[tokio::test]
     async fn busy_threshold_writes_skip_direct_routing_worker_sets() {
-        use crate::discovery::{LoadThresholdConfig, LoadThresholdHandle, WorkerSet};
+        use crate::discovery::{LoadThresholdHandle, WorkerSet};
+        use dynamo_model_card::router_config::LoadThresholdConfig;
 
         let manager = Arc::new(ModelManager::new());
         let add = |model: &str, namespace: &str, thresholds: LoadThresholdHandle| {

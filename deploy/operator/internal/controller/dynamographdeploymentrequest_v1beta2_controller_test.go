@@ -156,7 +156,7 @@ func dgdrV1beta2Request(withHardware bool) *nvidiacomv1beta2.DynamoGraphDeployme
 		Name: "search", Namespace: "default", UID: "request-uid", Generation: 1,
 	}
 	request.Spec.Model = &nvidiacomv1beta2.ModelSpec{Name: "Qwen/Qwen3-0.6B"}
-	request.Spec.AISimulate = &nvidiacomv1beta2.AISimulateSpec{
+	request.Spec.AISim = &nvidiacomv1beta2.AISimSpec{
 		InputOverrides: &runtime.RawExtension{Raw: []byte(`{"optimizer":{"max_trials":7}}`)},
 	}
 	if withHardware {
@@ -193,8 +193,8 @@ func TestV1beta2RequestControllerCreatesTheRunOfTheCurrentGeneration(t *testing.
 	if !apiequality.Semantic.DeepEqual(run.Spec.NativeSearchInput, *requestInput) {
 		t.Fatalf("run input = %#v, want the admitted Request snapshot %#v", run.Spec.NativeSearchInput, *requestInput)
 	}
-	if run.Status.AISimulate != nil {
-		t.Fatalf("status.aisimulate = %#v, want the Run controller to lower and record it", run.Status.AISimulate)
+	if run.Status.AISim != nil {
+		t.Fatalf("status.aisim = %#v, want the Run controller to lower and record it", run.Status.AISim)
 	}
 
 	t.Log("The status records the accepted generation and the active Run")
@@ -251,6 +251,42 @@ func TestV1beta2RequestControllerCancelsTheActiveRunBeforeStartingTheNext(t *tes
 	}
 	if len(request.Status.RecentRunRefs) != 1 || request.Status.RecentRunRefs[0].Name != "search-1" {
 		t.Fatalf("recentRunRefs = %v, want the canceled Run retained in terminal history", request.Status.RecentRunRefs)
+	}
+}
+
+func TestV1beta2RequestControllerRerunIntentStartsANewRunWithTheSameSearchInput(t *testing.T) {
+	request := dgdrV1beta2Request(true)
+	originalInput := request.Spec.NativeSearchInput.DeepCopy()
+	f := newDGDRV1beta2Fixture(t, request)
+	f.reconcile()
+
+	t.Log("Set only explicit rerun intent and simulate the API server advancing the generation")
+	updated := f.request()
+	updated.Spec.Rerun = &nvidiacomv1beta2.RerunSpec{Reason: "repeat after catalog refresh"}
+	updated.Generation = 2
+	if err := f.client.Update(t.Context(), updated); err != nil {
+		t.Fatalf("update rerun intent: %v", err)
+	}
+
+	t.Log("The normal generation lifecycle requests cancellation of the active Run")
+	f.reconcile()
+	if got := f.run("search-1").Annotations[dgdrV1beta2CancelRequestedByGenerationAnnotation]; got != "2" {
+		t.Fatalf("cancellation generation = %q, want 2", got)
+	}
+
+	t.Log("Completing cancellation creates a replacement that freezes the rerun reason")
+	f.updateRunStatus(setCompletedForTest)
+	f.reconcile()
+	f.reconcile()
+	replacement := f.run("search-2")
+	if replacement.Spec.Rerun == nil || replacement.Spec.Rerun.Reason != "repeat after catalog refresh" {
+		t.Fatalf("replacement rerun = %#v, want explicit reason", replacement.Spec.Rerun)
+	}
+
+	t.Log("The replacement preserves every other search and publication input")
+	replacement.Spec.Rerun = nil
+	if !apiequality.Semantic.DeepEqual(replacement.Spec.NativeSearchInput, *originalInput) {
+		t.Fatalf("replacement input = %#v, want original input %#v", replacement.Spec.NativeSearchInput, *originalInput)
 	}
 }
 
@@ -725,22 +761,31 @@ func TestV1beta2RequestControllerDoesNotAdoptARunOfAnotherOwner(t *testing.T) {
 func TestV1beta2RequestControllerPreservesInputOverridesForRunLowering(t *testing.T) {
 	request := dgdrV1beta2Request(true)
 	const overrides = `{"traffic":{"source":{"input_tokens":null}},"optimizer":{"max_trials":null}}`
-	request.Spec.AISimulate.InputOverrides = &runtime.RawExtension{Raw: []byte(overrides)}
+	request.Spec.AISim.InputOverrides = &runtime.RawExtension{Raw: []byte(overrides)}
+	const dgdOverrides = `{"apiVersion":"nvidia.com/v1beta1","kind":"DynamoGraphDeployment","spec":{"components":[{"name":"worker","replicas":2}]}}`
+	request.Spec.Overrides = &nvidiacomv1beta2.OverridesSpec{DGD: &runtime.RawExtension{Raw: []byte(dgdOverrides)}}
 	f := newDGDRV1beta2Fixture(t, request)
 
 	run, err := f.reconciler.buildRun(request)
 	if err != nil {
 		t.Fatalf("build run: %v", err)
 	}
-	if run.Spec.AISimulate == nil || run.Spec.AISimulate.InputOverrides == nil {
-		t.Fatal("Run lost spec.aisimulate.inputOverrides")
+	if run.Spec.AISim == nil || run.Spec.AISim.InputOverrides == nil {
+		t.Fatal("Run lost spec.aisim.inputOverrides")
 	}
-	if got := string(run.Spec.AISimulate.InputOverrides.Raw); got != overrides {
+	if got := string(run.Spec.AISim.InputOverrides.Raw); got != overrides {
 		t.Fatalf("Run inputOverrides = %s, want %s", got, overrides)
 	}
-	request.Spec.AISimulate.InputOverrides.Raw[0] = '['
-	if got := string(run.Spec.AISimulate.InputOverrides.Raw); got != overrides {
+	request.Spec.AISim.InputOverrides.Raw[0] = '['
+	if got := string(run.Spec.AISim.InputOverrides.Raw); got != overrides {
 		t.Fatalf("Run inputOverrides changed with the Request: %s", got)
+	}
+	if run.Spec.Overrides == nil || run.Spec.Overrides.DGD == nil {
+		t.Fatal("Run lost spec.overrides.dgd")
+	}
+	request.Spec.Overrides.DGD.Raw[0] = '['
+	if got := string(run.Spec.Overrides.DGD.Raw); got != dgdOverrides {
+		t.Fatalf("Run DGD override changed with the Request: %s", got)
 	}
 }
 

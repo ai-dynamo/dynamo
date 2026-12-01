@@ -27,6 +27,8 @@ var (
 	engineBackendChoices = []string{"engine", "backend", "choices"}
 	engineHardware       = []string{"engine", "hardware"}
 	engineWorkers        = []string{"engine", "workers"}
+	engineKVTransfer     = []string{"engine", "kv_transfer"}
+	engineKVTransferBW   = []string{"engine", "kv_transfer", "bandwidth_gb_per_second"}
 
 	optimizationTarget         = []string{"optimization", "target"}
 	optimizationHardwareBudget = []string{"optimization", "constraints", "max_candidate_gpus"}
@@ -49,11 +51,8 @@ var (
 	trafficStopRequests          = []string{"traffic", "stop", "requests"}
 )
 
-// TargetPareto is optimization.target for a multi-objective search.
-const TargetPareto = "pareto"
-
 // has reports whether obj contains the path, even with a null value. Applied to
-// spec.aisimulate.inputOverrides it tells whether the caller named a key, including to delete
+// spec.aisim.inputOverrides it tells whether the caller named a key, including to delete
 // it.
 func has(obj map[string]any, path ...string) bool {
 	_, found, _ := unstructured.NestedFieldNoCopy(obj, path...)

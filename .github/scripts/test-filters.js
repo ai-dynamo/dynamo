@@ -185,6 +185,16 @@ const testCases = [
     desc: 'any docs/tests descendant triggers recipe check without core'
   },
   {
+    file: 'docs/fern/pages/recipes/_catalog/recipes/kimi-k3.yaml',
+    expect: { core: false, docs: true, examples: true },
+    desc: 'recipe catalog entry triggers the catalog validator in recipe check'
+  },
+  {
+    file: 'docs/fern/pages/recipes/feature-benchmarks/_catalog/schema.json',
+    expect: { core: false, docs: true, examples: true },
+    desc: 'benchmark catalog triggers the catalog validator in recipe check'
+  },
+  {
     file: 'deploy/operator/config/crd/bases/nvidia.com_dynamomodels.yaml',
     expect: { core: false, docs: false, examples: true, operator: true },
     desc: 'every operator CRD base triggers generated recipe OpenAPI checks'
@@ -215,6 +225,16 @@ const testCases = [
     file: 'lib/sidecar/trtllm/proto/openengine/v1/generation.proto',
     expect: { sidecar: true, rust: true, core: false, frontend: false, vllm: false, sglang: false, trtllm: false },
     desc: 'sidecar proto contracts trigger Rust checks without backend E2E'
+  },
+  {
+    file: 'lib/backends/sglang/src/engine.rs',
+    expect: { sidecar: true, rust: true, core: true, frontend: true },
+    desc: 'the SGLang engine crate serves both the sidecar and the frontend'
+  },
+  {
+    file: 'lib/backends/vllm/src/engine.rs',
+    expect: { sidecar: true, rust: true, core: true, frontend: true },
+    desc: 'the vLLM engine crate serves both the sidecar and the frontend'
   },
   {
     file: 'lib/sidecar/sglang/src/lib.rs',
@@ -540,6 +560,16 @@ const testCases = [
     file: 'deploy/helm/charts/platform/components/operator/templates/deployment.yaml',
     expect: { snapshot: true, deploy: true, operator: true },
     desc: 'Operator Helm changes trigger snapshot integration'
+  },
+  {
+    file: 'lib/router/kv-router/README.md',
+    expect: { rust: false, core: false, frontend: false, ignore: true },
+    desc: 'router crate docs do not run the Rust jobs'
+  },
+  {
+    file: 'lib/router/kv-router/tests/data/router-settings.yaml',
+    expect: { rust: true, core: true, frontend: true },
+    desc: 'router test data compiled in with include_str! runs the Rust jobs'
   },
 ];
 

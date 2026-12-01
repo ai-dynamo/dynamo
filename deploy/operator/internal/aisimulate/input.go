@@ -22,14 +22,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 
 	v1beta2 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta2"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
 // Lower returns the effective public recommendation input: the typed underlay and derived defaults, merged
-// with spec.aisimulate.inputOverrides. The spec must already carry its structural defaults;
+// with spec.aisim.inputOverrides. The spec must already carry its structural defaults;
 // lowering repeats none of them.
 func Lower(spec *v1beta2.NativeSearchInput) (map[string]any, error) {
 	return LowerWithUnderlay(spec, nil)
@@ -39,9 +42,9 @@ func Lower(spec *v1beta2.NativeSearchInput) (map[string]any, error) {
 // static underlay beneath the typed API fields and derived defaults. InputOverrides remains the
 // final merge patch, so it may override or delete fields from either underlay.
 func LowerWithUnderlay(spec *v1beta2.NativeSearchInput, staticUnderlay map[string]any) (map[string]any, error) {
-	overrides, err := InputOverrides(spec)
-	if err != nil {
-		return nil, err
+	overrides, overrideErrs := InputOverrides(spec, field.NewPath("spec", "aisim", "inputOverrides"))
+	if len(overrideErrs) != 0 {
+		return nil, overrideErrs.ToAggregate()
 	}
 	typedUnderlay, err := Underlay(spec)
 	if err != nil {
@@ -67,16 +70,20 @@ func LowerWithUnderlay(spec *v1beta2.NativeSearchInput, staticUnderlay map[strin
 	return input, nil
 }
 
-// InputOverrides returns spec.aisimulate.inputOverrides as a JSON object, or nil when absent.
-func InputOverrides(spec *v1beta2.NativeSearchInput) (map[string]any, error) {
-	if spec.AISimulate == nil || spec.AISimulate.InputOverrides == nil {
+// InputOverrides returns spec.aisim.inputOverrides as a JSON object, expanding exact
+// {"$null":true} object-field values outside arrays to native nulls. Other uses of $null
+// return typed errors at fldPath. An absent or native-null document returns nil.
+// Invalid objects are retained so admission can report independent errors; callers must not
+// merge the result when errors are present. spec and fldPath must not be nil.
+func InputOverrides(spec *v1beta2.NativeSearchInput, fldPath *field.Path) (map[string]any, field.ErrorList) {
+	if spec.AISim == nil || spec.AISim.InputOverrides == nil {
 		return nil, nil
 	}
-	raw := spec.AISimulate.InputOverrides.Raw
-	if len(raw) == 0 && spec.AISimulate.InputOverrides.Object != nil {
+	raw := spec.AISim.InputOverrides.Raw
+	if len(raw) == 0 && spec.AISim.InputOverrides.Object != nil {
 		var err error
-		if raw, err = json.Marshal(spec.AISimulate.InputOverrides.Object); err != nil {
-			return nil, fmt.Errorf("spec.aisimulate.inputOverrides: %w", err)
+		if raw, err = json.Marshal(spec.AISim.InputOverrides.Object); err != nil {
+			return nil, field.ErrorList{field.Invalid(fldPath, "<redacted>", err.Error())}
 		}
 	}
 	if len(raw) == 0 {
@@ -86,19 +93,61 @@ func InputOverrides(spec *v1beta2.NativeSearchInput) (map[string]any, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	if err := decoder.Decode(&value); err != nil {
-		return nil, fmt.Errorf("spec.aisimulate.inputOverrides: %w", err)
+		return nil, field.ErrorList{field.Invalid(fldPath, "<redacted>", err.Error())}
 	}
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		return nil, fmt.Errorf("spec.aisimulate.inputOverrides: trailing JSON value")
+		return nil, field.ErrorList{field.Invalid(fldPath, "<redacted>", "trailing JSON value")}
 	}
 	switch typed := value.(type) {
 	case nil:
 		return nil, nil
 	case map[string]any:
-		return typed, nil
+		_, allErrs := expandNullSentinels(typed, fldPath, true, false)
+		return typed, allErrs
 	default:
-		return nil, fmt.Errorf("spec.aisimulate.inputOverrides: must be a JSON object, got %T", value)
+		return nil, field.ErrorList{field.Invalid(fldPath, "<redacted>", fmt.Sprintf("must be a JSON object, got %T", value))}
 	}
+}
+
+// expandNullSentinels validates and expands object-field deletion markers in decoded JSON.
+// atRoot identifies the document root; inArray stays true below any array. Native null is nil.
+// It mutates the decoded maps and slices, never the spec. fldPath must not be nil.
+func expandNullSentinels(value any, fldPath *field.Path, atRoot, inArray bool) (any, field.ErrorList) {
+	allErrs := field.ErrorList{}
+	switch typed := value.(type) {
+	case map[string]any:
+		// A reserved directive must be an exact marker outside the root and arrays.
+		if marker, found := typed["$null"]; found {
+			switch {
+			case atRoot:
+				allErrs = append(allErrs, field.Forbidden(fldPath, "$null is not allowed at the document root"))
+			case inArray:
+				allErrs = append(allErrs, field.Forbidden(fldPath, "$null is not allowed inside arrays"))
+			case len(typed) != 1 || marker != true:
+				allErrs = append(allErrs, field.Invalid(fldPath, "<redacted>", "$null must be the boolean true and the only object field"))
+			default:
+				return nil, nil
+			}
+		}
+
+		// Visit keys in a stable order so multiple invalid directives report deterministically.
+		for _, key := range slices.Sorted(maps.Keys(typed)) {
+			if key == "$null" {
+				continue
+			}
+			expanded, errs := expandNullSentinels(typed[key], fldPath.Key(key), false, inArray)
+			allErrs = append(allErrs, errs...)
+			typed[key] = expanded
+		}
+	case []any:
+		// Reject directives anywhere below an array while preserving native array values.
+		for i, member := range typed {
+			expanded, errs := expandNullSentinels(member, fldPath.Index(i), false, true)
+			allErrs = append(allErrs, errs...)
+			typed[i] = expanded
+		}
+	}
+	return value, allErrs
 }
 
 // Underlay translates the typed spec into the public CoreRecommendationConfig input consumed by
@@ -117,14 +166,7 @@ func Underlay(spec *v1beta2.NativeSearchInput) (map[string]any, error) {
 		}
 		b.setStrings(backends, engineBackendChoices)
 	}
-	if spec.Hardware != nil && spec.Hardware.GPU != nil {
-		if sku := spec.Hardware.GPU.SKU; sku != nil && *sku != "" {
-			b.set(*sku, engineHardware)
-		}
-		if budget := spec.Hardware.GPU.Budget; budget != nil {
-			b.set(int64(*budget), optimizationHardwareBudget)
-		}
-	}
+	b.setHardware(spec.Hardware)
 
 	if spec.Workload != nil && spec.Workload.Static != nil {
 		static := spec.Workload.Static
@@ -165,8 +207,8 @@ func Underlay(spec *v1beta2.NativeSearchInput) (map[string]any, error) {
 
 	if objective := spec.Objective; objective != nil {
 		if objective.Mode == v1beta2.ObjectiveModePareto {
-			if len(objective.Metrics) > 0 && !isDefaultParetoMetrics(objective.Metrics) {
-				b.err = fmt.Errorf("spec.objective.metrics: the AISimulate public recommendation input only exposes its default Pareto objectives")
+			if err := validateParetoMetrics(objective.Metrics); err != nil {
+				b.err = err
 			} else {
 				b.set(TargetPareto, optimizationTarget)
 			}
@@ -193,6 +235,26 @@ func Underlay(spec *v1beta2.NativeSearchInput) (map[string]any, error) {
 	return b.root, b.err
 }
 
+// setHardware lowers the accelerator identity, the candidate GPU budget, and the prefill-to-decode
+// KV-transfer bandwidth. hardware may be nil; unset fields lower nothing. numGpusPerNode is not
+// lowered here: the Run controller writes it as an operator-owned execution value.
+func (b *builder) setHardware(hardware *v1beta2.HardwareSpec) {
+	if hardware == nil {
+		return
+	}
+	if gpu := hardware.GPU; gpu != nil {
+		if gpu.SKU != nil && *gpu.SKU != "" {
+			b.set(*gpu.SKU, engineHardware)
+		}
+		if gpu.Budget != nil {
+			b.set(int64(*gpu.Budget), optimizationHardwareBudget)
+		}
+	}
+	if interconnect := hardware.Interconnect; interconnect != nil && interconnect.KVTransferBandwidthGBps != nil {
+		b.set(*interconnect.KVTransferBandwidthGBps, engineKVTransferBW)
+	}
+}
+
 // setTraceWorkload lowers workload.trace: it replays the recorded arrival times, scaled by the
 // speedup only when one is set. workload may be nil; a workload without a trace lowers nothing.
 func (b *builder) setTraceWorkload(workload *v1beta2.WorkloadSpec) {
@@ -214,17 +276,6 @@ func (b *builder) setTraceWorkload(workload *v1beta2.WorkloadSpec) {
 
 func hasStaticWorkloadFields(static *v1beta2.StaticWorkloadSpec) bool {
 	return static.InputTokens != nil || static.OutputTokens != nil || static.Load != nil
-}
-
-func isDefaultParetoMetrics(metrics []v1beta2.ObjectiveMetric) bool {
-	if len(metrics) != 2 {
-		return false
-	}
-	found := map[v1beta2.ObjectiveMetric]bool{}
-	for _, metric := range metrics {
-		found[metric] = true
-	}
-	return found[v1beta2.ObjectiveMetric("ThroughputPerGPU")] && found[v1beta2.ObjectiveMetric("ThroughputPerUser")]
 }
 
 // builder writes public input values, remembering the first failure so the translation reads
@@ -251,6 +302,29 @@ func (b *builder) setStrings(values []string, path []string) {
 	if err := unstructured.SetNestedStringSlice(b.root, values, path...); err != nil {
 		b.err = fmt.Errorf("set %s: %w", strings.Join(path, "."), err)
 	}
+}
+
+// defaultParetoMetrics is the only pair that maps to the AISimulate "pareto" target.
+// Any other non-empty Metrics slice names objectives the public input does not expose.
+var defaultParetoMetrics = map[v1beta2.ObjectiveMetric]struct{}{
+	v1beta2.ObjectiveMetric("ThroughputPerGPU"):  {},
+	v1beta2.ObjectiveMetric("ThroughputPerUser"): {},
+}
+
+// validateParetoMetrics returns an error when metrics names a pair that cannot be
+// lowered to the AISimulate "pareto" target. An empty slice uses the default pair.
+func validateParetoMetrics(metrics []v1beta2.ObjectiveMetric) error {
+	if len(metrics) == 0 {
+		return nil
+	}
+	if len(metrics) == 2 {
+		_, ok0 := defaultParetoMetrics[metrics[0]]
+		_, ok1 := defaultParetoMetrics[metrics[1]]
+		if ok0 && ok1 && metrics[0] != metrics[1] {
+			return nil
+		}
+	}
+	return fmt.Errorf("spec.objective.metrics: unsupported Pareto metrics pair; omit to use the default [ThroughputPerGPU, ThroughputPerUser]")
 }
 
 // publicMetric maps each public API metric to its explicit AISimulate optimization target.

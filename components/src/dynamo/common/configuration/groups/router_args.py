@@ -45,6 +45,9 @@ _ROUTER_FIELDS: tuple[str, ...] = (
     "session_affinity_mode",
 )
 
+# Matches MAX_SESSION_AFFINITY_ENTRIES in lib/router/session-affinity.
+DEFAULT_SESSION_AFFINITY_MAX_ENTRIES = 65_536
+
 # TODO(v1.7): Remove --active-prefill-tokens-threshold.
 _ABSOLUTE_PREFILL_THRESHOLD_DEPRECATION = (
     "--active-prefill-tokens-threshold is deprecated and will be removed in v1.7; "
@@ -92,11 +95,12 @@ class _DeprecatedEnforceDisaggAction(argparse.BooleanOptionalAction):
 class RouterConfigBase(ConfigBase):
     """Mixin carrying the shared router configuration fields."""
 
-    router_mode: str
+    router_mode: Optional[str]
     min_initial_workers: int
     enforce_disagg: bool
     session_affinity_ttl_secs: Optional[int]
     session_affinity_mode: str
+    session_affinity_max_entries: int
     active_decode_blocks_threshold: Optional[float]
     active_prefill_tokens_threshold: Optional[int]
     active_prefill_tokens_threshold_frac: Optional[float]
@@ -170,9 +174,10 @@ class RouterArgGroup(ArgGroup):
 
     Args:
         default_router_mode: Default for ``--router-mode``. The frontend passes
-            the historical ``"round-robin"``; a worker set passes ``None`` so
-            that omitting the flag advertises nothing and inherits the
-            frontend's configuration.
+            ``None`` and resolves it with ``resolve_router_mode``, which needs
+            to tell an omitted flag from an explicit one. A worker set passes
+            ``None`` so that omitting the flag advertises nothing and inherits
+            the frontend's configuration.
         include_frontend_only: Whether to register arguments the frontend alone
             consumes. ``--router-min-initial-workers`` gates frontend startup
             and is not carried on the model card, so a worker registering it
@@ -254,18 +259,24 @@ class RouterArgGroup(ArgGroup):
                 env=self.env,
             )
 
+        mode_help = (
+            "How to route the request. least-loaded routes to the worker with the "
+            "fewest active requests. device-aware-weighted routes based on worker "
+            "device type (CPU/CUDA). In disaggregated prefill mode, least-loaded "
+            "skips bootstrap optimization and falls back to the synchronous prefill "
+            "path."
+        )
+        if self.include_frontend_only:
+            mode_help += (
+                " Defaults to round-robin, or to kv when --router-policy-config is "
+                "given. A policy file with any other --router-mode is an error."
+            )
         add_argument(
             g,
             flag_name="--router-mode",
             env_var="DYN_ROUTER_MODE",
             default=self.default_router_mode,
-            help=(
-                "How to route the request. least-loaded routes to the worker with the "
-                "fewest active requests. device-aware-weighted routes based on worker "
-                "device type (CPU/CUDA). In disaggregated prefill mode, least-loaded "
-                "skips bootstrap optimization and falls back to the synchronous prefill "
-                "path."
-            ),
+            help=mode_help,
             choices=[
                 "round-robin",
                 "random",
@@ -291,6 +302,29 @@ class RouterArgGroup(ArgGroup):
             dest="session_affinity_ttl_secs",
             env=self.env,
         )
+        if self.include_frontend_only:
+            # Sizes this frontend's affinity table, so it is not advertised on a
+            # worker's model card.
+            add_argument(
+                g,
+                flag_name="--router-session-affinity-max-entries",
+                env_var="DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES",
+                default=DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,
+                help=(
+                    "Most sessions each session-affinity table holds at once; the "
+                    "frontend keeps one table per worker set. A request that would start a "
+                    "new session past this limit is rejected as resource exhausted (HTTP "
+                    "529 by default) until an idle session expires. Replica sync copies "
+                    "bindings to every frontend, so size it for the sessions live across "
+                    "all frontends. Has no effect unless "
+                    "--router-session-affinity-ttl-secs is set. This is exported as "
+                    "DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES, where every affinity table "
+                    "reads it."
+                ),
+                arg_type=int,
+                dest="session_affinity_max_entries",
+                env=self.env,
+            )
         add_argument(
             g,
             flag_name="--router-session-affinity-mode",
@@ -361,6 +395,35 @@ ROUTER_MODE_MAP: dict[str, str] = {
 }
 
 
+def resolve_router_mode(
+    router_mode: Optional[str], router_policy_config: Optional[str]
+) -> str:
+    """Resolve the frontend's ``--router-mode`` against ``--router-policy-config``.
+
+    - No mode: ``kv`` when a policy file is given, so the file selects each
+      role's policy; otherwise ``round-robin``.
+    - ``kv``: a policy file may accompany it.
+    - Any other routing mode: a policy file is an error, because only the KV
+      router reads it.
+
+    A value that is not a routing mode is returned as it is, for
+    ``build_router_config`` to reject.
+    """
+    if router_mode is None:
+        return "kv" if router_policy_config is not None else "round-robin"
+    if (
+        router_policy_config is not None
+        and router_mode != "kv"
+        and router_mode in ROUTER_MODE_MAP
+    ):
+        raise ValueError(
+            f"--router-mode {router_mode} and --router-policy-config are mutually "
+            "exclusive: the policy file selects each role's policy. Remove "
+            "--router-mode, or name the type under worker_selection in the file"
+        )
+    return router_mode
+
+
 class WorkerRouterConfig(RouterConfigBase, KvRouterConfigBase):
     """Router configuration a worker set advertises in its model card.
 
@@ -372,6 +435,7 @@ class WorkerRouterConfig(RouterConfigBase, KvRouterConfigBase):
     # leaving the attributes absent on a worker's config object.
     min_initial_workers: int = 0
     enforce_disagg: bool = False
+    session_affinity_max_entries: int = DEFAULT_SESSION_AFFINITY_MAX_ENTRIES
 
 
 def add_worker_router_arguments(
@@ -434,6 +498,9 @@ class RouterConfigSource(Protocol):
     def kv_router_kwargs(self) -> dict:
         ...
 
+    def hint_policy_roles(self) -> list[str]:
+        ...
+
 
 def build_router_config(
     config: Optional[RouterConfigSource],
@@ -443,8 +510,8 @@ def build_router_config(
     ``None`` means no mode was requested, leaving ``router_config`` off the card
     so the worker inherits the frontend's configuration. A ``None`` config means
     the same thing, so a backend can pass its optional advertisement directly.
-    The frontend passes its own config here too; it always has a mode, so it
-    never gets ``None`` back.
+    The frontend passes its own config here too, after ``resolve_router_mode``
+    has given it a mode, so it never gets ``None`` back.
     """
     if config is None:
         return None
@@ -474,8 +541,18 @@ def build_router_config(
         ) from error
 
     mode = getattr(RouterMode, mode_attr)
+    if mode != RouterMode.KV and (roles := config.hint_policy_roles()):
+        # Hints run when the KV path books a worker; other modes would drop them.
+        raise ValueError(
+            f"the hints in worker_selection for {', '.join(roles)} run only on the KV "
+            f"path, but --router-mode {router_mode} routes without it; use --router-mode "
+            "kv, or remove "
+            + ", ".join(f"worker_selection.{role}.hints" for role in roles)
+            + " from --router-policy-config"
+        )
     # Only KV routing consults KvRouterConfig; passing it for other modes would
-    # imply tuning that is never read.
+    # imply tuning that is never read. The frontend rejects a policy file with
+    # any other mode, so nothing it was given is dropped here.
     kv_router_config = (
         KvRouterConfig(**config.kv_router_kwargs()) if mode == RouterMode.KV else None
     )

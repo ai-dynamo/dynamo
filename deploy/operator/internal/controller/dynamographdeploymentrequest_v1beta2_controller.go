@@ -361,7 +361,7 @@ func (r *DynamoGraphDeploymentRequestV1beta2Reconciler) markRunCreated(
 }
 
 // buildRun freezes the accepted Request input into an immutable Run spec. The Run reconciler lowers
-// this snapshot once, records the effective public recommendation input in status.aisimulate.input,
+// this snapshot once, records the effective public recommendation input in status.aisim.input,
 // and passes that same document to the Job.
 func (r *DynamoGraphDeploymentRequestV1beta2Reconciler) buildRun(
 	request *nvidiacomv1beta2.DynamoGraphDeploymentRequest,
@@ -559,8 +559,8 @@ func requireDGDRV1beta2RESTMappings(mapper meta.RESTMapper) error {
 	} {
 		_, err := mapper.RESTMapping(schema.GroupKind{Group: group, Kind: kind}, version)
 		if meta.IsNoMatchError(err) {
-			return fmt.Errorf("--dgdr-v1beta2-enabled is set but the cluster does not serve %s/%s %s; "+
-				"install the v1beta2 CRDs (dgdrV1Beta2.enabled)", group, version, kind)
+			return fmt.Errorf("the cluster does not serve %s/%s %s; "+
+				"install the CRDs from the matching operator image", group, version, kind)
 		}
 		if err != nil {
 			return fmt.Errorf("check that %s/%s %s is served: %w", group, version, kind, err)
