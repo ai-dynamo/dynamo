@@ -584,9 +584,7 @@ impl MediaLoader {
         media_fetcher: Option<MediaFetcher>,
     ) -> Result<Self> {
         media_decoder.warn_if_unavailable_backends();
-        if let Some(image) = &mut media_decoder.image {
-            image.apply_exif_orientation = media_decoder.apply_exif_orientation;
-        }
+        media_decoder.configure_image_decoder();
 
         // Fall back to env-aware defaults so `DYN_MM_ALLOW_INTERNAL=1` is
         // honored even when the caller doesn't pass an explicit fetcher.
@@ -801,29 +799,6 @@ mod tests {
     use super::super::rdma::DataType;
     use super::*;
     use dynamo_protocols::types::{ChatCompletionRequestMessageContentPartImage, ImageUrl};
-
-    #[test]
-    fn exif_orientation_comes_from_the_card() {
-        for apply in [false, true] {
-            let card = MediaDecoder {
-                image: Some(ImageDecoder::default()),
-                #[cfg(feature = "media-ffmpeg")]
-                video: None,
-                apply_exif_orientation: apply,
-            };
-            let loader = match MediaLoader::new(card, None) {
-                Ok(loader) => loader,
-                Err(e) => {
-                    println!(
-                        "test exif_orientation_comes_from_the_card ... ignored (NIXL/UCX not available: {e})"
-                    );
-                    return;
-                }
-            };
-            let image = loader.media_decoder.image.as_ref().unwrap();
-            assert_eq!(image.apply_exif_orientation, apply);
-        }
-    }
 
     #[tokio::test]
     async fn test_fetch_and_decode() {

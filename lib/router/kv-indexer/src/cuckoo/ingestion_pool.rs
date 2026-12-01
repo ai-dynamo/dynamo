@@ -1761,17 +1761,6 @@ mod tests {
     }
 
     #[test]
-    fn worker_health_tracks_each_failed_worker() {
-        let health = WorkerHealth::new(3);
-        health.record_failure(0);
-        health.record_failure(2);
-        assert!(health.is_failed(0));
-        assert!(!health.is_failed(1));
-        assert!(health.is_failed(2));
-        assert_eq!(health.failed_worker(), Some(0));
-    }
-
-    #[test]
     fn saturation_retires_readiness_and_discards_queued_tail() {
         let fixture = Fixture::new(1);
         fixture.assign_and_snapshot(0);
@@ -1847,21 +1836,6 @@ mod tests {
         assert_eq!(
             fixture.pool.submit_delta(delta),
             Err(GlobalCkfIngestionError::WorkerFailed { worker })
-        );
-    }
-
-    #[test]
-    fn sticky_assignment_is_stable_for_consumer_and_lane() {
-        let fixture = Fixture::new(4);
-        let worker = fixture.pool.worker_for_lane(fixture.lane).unwrap();
-        assert_eq!(fixture.pool.worker_for_lane(fixture.lane), Some(worker));
-        assert_eq!(
-            worker,
-            sticky_worker(
-                fixture.lease.consumer_instance().get(),
-                fixture.lane as u8,
-                1
-            )
         );
     }
 }

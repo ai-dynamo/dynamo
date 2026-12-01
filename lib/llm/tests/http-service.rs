@@ -20,13 +20,10 @@ use dynamo_llm::types::openai::audios::OpenAIAudiosStreamingEngine;
 use dynamo_llm::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_llm::{
     endpoint_type::EndpointType,
-    http::service::{
-        Metrics,
-        metrics::{Endpoint, ErrorType, RequestType, Status},
-        service_v2::{BackendErrorCheck, HttpService},
-    },
+    http::service::service_v2::{BackendErrorCheck, HttpService},
     model_card::ModelDeploymentCard,
 };
+use dynamo_metrics::request::{Endpoint, ErrorType, Metrics, RequestType, Status};
 use dynamo_runtime::metrics::prometheus_names::{frontend_service, name_prefix};
 use dynamo_runtime::{
     CancellationToken,
@@ -2707,7 +2704,7 @@ async fn assert_pre_commit_disconnect_is_recorded_once(on_kill: OnKill) {
         1,
         "one disconnect must be recorded once"
     );
-    let cancellation_labels = dynamo_llm::http::service::metrics::CancellationLabels {
+    let cancellation_labels = dynamo_metrics::request::CancellationLabels {
         model: MODEL.to_string(),
         endpoint: Endpoint::ChatCompletions.to_string(),
         request_type: RequestType::Stream.as_str().to_string(),

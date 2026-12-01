@@ -12,6 +12,7 @@ repository.workspace = true
 description = "vLLM client format for Dynamo /generate"
 
 [dependencies]
+dynamo-metrics = { workspace = true }
 dynamo-kv-events = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
 tracing = { workspace = true }
@@ -23,4 +24,5 @@ axum = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = "0.22"
+xxhash-rust = { workspace = true }
 dynamo-protocols = { workspace = true }

@@ -1051,6 +1051,7 @@ class VllmProcessor:
                 structural_tag_scope=self.structural_tag_scope,
                 structural_tag_schema=self.structural_tag_schema,
                 structural_tag_excludes_reasoning=self.structural_tag_excludes_reasoning,
+                request_id=context.id() if context is not None else request_id,
             )
 
         request_for_sampling = pre.request_for_sampling
@@ -1630,6 +1631,23 @@ class VllmProcessor:
                         pending_terminals[output_idx] = dynamo_out
                     else:
                         envelope["data"] = dynamo_out
+                elif (
+                    request.get("stream", False)
+                    and not raw_finish_reason
+                    and output_request_id not in locally_stopped_requests
+                ):
+                    # The parser is holding output (e.g. a partial tool call); still
+                    # send continuous usage so a cut-off stream reports it.
+                    usage_out: dict[str, Any] = {
+                        "id": request_id,
+                        "choices": [],
+                        "created": int(time.time()),
+                        "model": request["model"],
+                        "object": "chat.completion.chunk",
+                    }
+                    attach_usage(usage_out, finished=False)
+                    if "usage" in usage_out:
+                        envelope["data"] = usage_out
 
                 metrics = {
                     "input_tokens": input_tokens,
@@ -1756,6 +1774,10 @@ class EngineFactory:
             "tokenizer_mode": tokenizer_mode,
             "config_format": config_format,
             "trust_remote_code": trust_remote_code,
+            # No cap here (vLLM's -1). The Rust frontend has already checked
+            # the count against the serving model's limit, which follows
+            # worker membership; a cap fixed at build time would go stale.
+            "max_logprobs": -1,
         }
         context_length = _runtime_config_context_length(mdc)
         if context_length:

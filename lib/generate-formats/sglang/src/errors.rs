@@ -4,7 +4,7 @@
 use axum::http::StatusCode;
 use dynamo_error::http::SanitizedError;
 use dynamo_llm::generate_format::{ErrorPhase, WorkerError};
-use dynamo_llm::http::service::metrics::*;
+use dynamo_metrics::request::*;
 use dynamo_runtime::error::DynamoError;
 
 pub(super) fn classify(
