@@ -293,10 +293,17 @@ repos:
       # The generated models are excluded at the top of this file, so a hand
       # edit of one alone does not trigger this hook. CI runs every hook on
       # every file, which regenerates the models and fails on the diff.
-      files: ^(lib/llm/src/protocols/openai/media_schemas/.*\.json|scripts/generate_media_protocols\.py)$
+      files: ^(lib/frontend-protocols/src/openai/media_schemas/.*\.json|scripts/generate_media_protocols\.py)$
       pass_filenames: false
       additional_dependencies:
         - datamodel-code-generator==0.83.0
+    - id: distroless-base-tags
+      name: Check the planner and operator distroless bases meet their floor
+      entry: python3 tests/dependencies/test_distroless_base_tags.py
+      language: python
+      additional_dependencies: [pytest, pyyaml]
+      pass_filenames: false
+      always_run: true
     - id: DCO check
       name: Checks the commit message for a developer certificate of origin signature
       entry: python3 scripts/dco_check.py

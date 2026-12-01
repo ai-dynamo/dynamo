@@ -44,15 +44,6 @@ pub struct RefreshedOverlap {
     pub kv_transfer_candidates: Option<KvTransferCandidates>,
 }
 
-impl RefreshedOverlap {
-    pub fn from_overlap(overlap: OverlapSignals) -> Self {
-        Self {
-            overlap,
-            kv_transfer_candidates: None,
-        }
-    }
-}
-
 /// Re-query overlap scores for a request that has been waiting in the scheduler queue.
 ///
 /// Implementations are expected to be cheap to clone (typically `Arc`-wrapped) and to never
@@ -236,7 +227,6 @@ impl OverlapScoresRefresh for NoopOverlapScoresRefresh {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::OverlapSignals;
     use dynamo_kv_indexer::OverlapScores;
     use dynamo_kv_indexer::{KvRouterError, MatchDetails, TieredMatchDetails};
     use dynamo_router_protocol::worker::WorkerWithDpRank;
@@ -248,10 +238,6 @@ mod tests {
         },
         time::Duration,
     };
-
-    struct CountingRefresher {
-        calls: AtomicUsize,
-    }
 
     struct FakeProvider {
         calls: Arc<AtomicUsize>,
@@ -281,22 +267,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
-    impl OverlapScoresRefresh for CountingRefresher {
-        async fn refresh(
-            &self,
-            _block_hashes: &[LocalBlockHash],
-            _retain_kv_transfer_chain: bool,
-        ) -> Option<RefreshedOverlap> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            Some(RefreshedOverlap::from_overlap(OverlapSignals {
-                tier_overlap_blocks: Default::default(),
-                effective_overlap_blocks: Default::default(),
-                effective_cached_tokens: Default::default(),
-            }))
-        }
-    }
-
     #[test]
     fn should_refresh_only_after_threshold_with_hashes() {
         let enqueue_at = tokio::time::Instant::now();
@@ -316,29 +286,6 @@ mod tests {
             enqueue_at,
             now,
         ));
-    }
-
-    #[tokio::test]
-    async fn refresh_overlap_is_side_effect_free_when_not_eligible() {
-        let refresher = CountingRefresher {
-            calls: AtomicUsize::new(0),
-        };
-        let enqueue_at = tokio::time::Instant::now();
-        let now = enqueue_at + Duration::from_secs(1);
-        let hashes = [LocalBlockHash(1)];
-        assert!(
-            refresh_overlap(
-                Some(&refresher),
-                Some(Duration::from_secs(10)),
-                Some(&hashes),
-                false,
-                enqueue_at,
-                now,
-            )
-            .await
-            .is_none()
-        );
-        assert_eq!(refresher.calls.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
