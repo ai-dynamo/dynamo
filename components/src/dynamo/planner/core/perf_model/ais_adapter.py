@@ -442,7 +442,7 @@ class PlannerEnginePerfModel:
             self._avg_isl.add_after_first_nonzero(
                 scheduled.sum_prefill_tokens / scheduled.num_prefill_requests
             )
-        elif scheduled.num_decode_requests == 0:
+        elif fpm.is_idle():
             # Decay only when idle; agg workers run many decode-only passes.
             self._avg_isl.add_after_first_nonzero(0.0)
         self._observe_decode_length(scheduled)
