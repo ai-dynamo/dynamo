@@ -416,7 +416,7 @@ status:
       servedModelName: Qwen/Qwen3-0.6B
       updatedReplicas: 0
   conditions:
-    - lastTransitionTime: "2026-12-01T15:29:09Z"
+    - lastTransitionTime: "2026-12-01T16:25:17Z"
       message: 'Resources not ready: workers: frontend: resource not found; worker: resource not found'
       observedGeneration: 1
       reason: some_resources_are_not_ready
@@ -630,9 +630,9 @@ metadata:
   resourceVersion: "1"
   uid: 00000000-0000-0000-0000-000000000000
 spec:
-  clusterIP: 10.0.0.26
+  clusterIP: 10.0.0.203
   clusterIPs:
-    - 10.0.0.26
+    - 10.0.0.203
   internalTrafficPolicy: Cluster
   ipFamilies:
     - IPv4
@@ -674,9 +674,9 @@ metadata:
   resourceVersion: "1"
   uid: 00000000-0000-0000-0000-000000000000
 spec:
-  clusterIP: 10.0.0.119
+  clusterIP: 10.0.0.174
   clusterIPs:
-    - 10.0.0.119
+    - 10.0.0.174
   internalTrafficPolicy: Cluster
   ipFamilies:
     - IPv4

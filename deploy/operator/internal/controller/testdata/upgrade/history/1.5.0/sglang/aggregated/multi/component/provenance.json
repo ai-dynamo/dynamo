@@ -1,26 +1,27 @@
 {
+  "captureMode": "kind",
   "captureSources": {
-    "hack/capture_compatibility.py": "602004b4eb7e0e48b2dbcb283285b13aeb1872e559147acd590b70a40bac147b",
-    "hack/capture_multinode_history.py": "1beda50fab5cacc09869f4b87ddd9c9d63a889d1e5142a7b3154eac09ba5fac2",
+    "hack/capture_compatibility.py": "e0f0aba688d8fa1387e89ab4d87f3b5ab3b8404d7402d821d001dbd740d95dee",
+    "hack/capture_multinode_history.py": "b4c51d62391d63bc1fd9d9c76d738316747b71d415f69e9984468e90f13a52c5",
     "hack/normalize_upgrade_snapshot/main.go": "5e8f3247947b384c93c79b4681d6389ca3d00c63aa0b85054a254f4d1ea1192b",
-    "hack/upgrade_capture_kind_proxy.go.tmpl": "d8bf43e2a791f7a3566234ed9ed5d2f1242152526c34040eb0355016abd59623",
+    "hack/upgrade_capture_kind_proxy.go.tmpl": "f05fda6540c6ef62bfa55be0b8f8538f52cd79169d9934c1d4e80ba5da2b188a",
     "hack/upgrade_capture_test.go.tmpl": "6d2e0b9bcb266ad0b72d719434f06b3686d230423486491493fb52c78e242206",
     "internal/testing/golden/capture.go": "73425c5e21c3f3da45cb79549f0e1d23ef43eee21a85981c0b4f3703b5d845cd",
     "internal/testing/golden/snapshot.go": "f63c723b093b2bf6b8fe760e043e09e471cc7e1da80077da3b75b9e636b1db35"
   },
   "creation": "1.5.0 CREATE with production mutating admission",
   "harness": {
-    "1.5.0": "48b8be618e67326691c6b659ed7e6b63833d1bc73a88bfabb488a689c2775435",
-    "1.6.0": "48b8be618e67326691c6b659ed7e6b63833d1bc73a88bfabb488a689c2775435",
-    "1.7.0": "48b8be618e67326691c6b659ed7e6b63833d1bc73a88bfabb488a689c2775435"
+    "1.5.0": "d134891a081881128a2b3d12c5b0799f5ed6af908aa7a81cda9859542c067075",
+    "1.6.0": "d134891a081881128a2b3d12c5b0799f5ed6af908aa7a81cda9859542c067075",
+    "1.7.0": "d134891a081881128a2b3d12c5b0799f5ed6af908aa7a81cda9859542c067075"
   },
-  "inputSHA256": "272040331b321221e2333e5bbfba285a296b7672f7c322ee9151efa2742c806a",
+  "inputSHA256": "e396e854d251f9319f7d207ab823fbce71b406308537e953aad031e924bedd6b",
   "observations": {
     "1.5.0": {
       "multinodeWorkloads": [
         "LeaderWorkerSet"
       ],
-      "sha256": "50475a77b405d5455024217361965686681678bc173720b79ec74830955943df",
+      "sha256": "bfcee57bb786ba47b24fdb75ecbb5e8e41bce629ef99e5b436f0e95f66fe8b36",
       "templatesWithoutAliases": 2,
       "workerHash": "f20a823d"
     },
@@ -28,7 +29,7 @@
       "multinodeWorkloads": [
         "LeaderWorkerSet"
       ],
-      "sha256": "8294048ce17b11d94bd330cb15d9e9ea66fb9eded7030e129bdc65ec33bbed77",
+      "sha256": "4a2dae0fefc206e161dcaf4c9820173ab5b9f22ca6de16d64880c907a851dbd3",
       "templatesWithoutAliases": 2,
       "workerHash": "f20a823d"
     },
@@ -36,7 +37,7 @@
       "multinodeWorkloads": [
         "LeaderWorkerSet"
       ],
-      "sha256": "8294048ce17b11d94bd330cb15d9e9ea66fb9eded7030e129bdc65ec33bbed77",
+      "sha256": "4a2dae0fefc206e161dcaf4c9820173ab5b9f22ca6de16d64880c907a851dbd3",
       "templatesWithoutAliases": 2,
       "workerHash": "f20a823d"
     }

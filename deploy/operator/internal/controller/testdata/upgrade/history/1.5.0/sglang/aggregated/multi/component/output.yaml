@@ -134,7 +134,7 @@ spec:
 status:
   conditions:
   - lastTransitionTime: $ignore
-    lastUpdateTime: '2026-12-01T15:45:54Z'
+    lastUpdateTime: '2026-12-01T16:25:38Z'
     message: 'Failed to create new replica set "workers-frontend-69df4b6cdb": replicasets.apps
       "workers-frontend-69df4b6cdb" is forbidden: exceeded quota: clusterenv-block-workloads,
       requested: count/replicasets.apps=1, used: count/replicasets.apps=0, limited:

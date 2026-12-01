@@ -1,25 +1,27 @@
 {
+  "captureMode": "envtest",
   "captureSources": {
-    "hack/capture_compatibility.py": "830c7f3a5a6bf4069b53d41315290b1deb7dda29631d1cecce220d32c3363921",
-    "hack/capture_multinode_history.py": "d793d5664dcbfe12fd373bed0cb76cb1b92a5683eec91643d3bd1356918b6c26",
+    "hack/capture_compatibility.py": "e0f0aba688d8fa1387e89ab4d87f3b5ab3b8404d7402d821d001dbd740d95dee",
+    "hack/capture_multinode_history.py": "b4c51d62391d63bc1fd9d9c76d738316747b71d415f69e9984468e90f13a52c5",
     "hack/normalize_upgrade_snapshot/main.go": "5e8f3247947b384c93c79b4681d6389ca3d00c63aa0b85054a254f4d1ea1192b",
+    "hack/upgrade_capture_kind_proxy.go.tmpl": "f05fda6540c6ef62bfa55be0b8f8538f52cd79169d9934c1d4e80ba5da2b188a",
     "hack/upgrade_capture_test.go.tmpl": "6d2e0b9bcb266ad0b72d719434f06b3686d230423486491493fb52c78e242206",
     "internal/testing/golden/capture.go": "73425c5e21c3f3da45cb79549f0e1d23ef43eee21a85981c0b4f3703b5d845cd",
     "internal/testing/golden/snapshot.go": "f63c723b093b2bf6b8fe760e043e09e471cc7e1da80077da3b75b9e636b1db35"
   },
   "creation": "1.5.0 CREATE with production mutating admission",
   "harness": {
-    "1.5.0": "b0ecc4eead22675650579223ce17c7f6a7b2c64aa2383ebfc7bb52a3adfbaef2",
-    "1.6.0": "4f4e9d75b61d50899522783af3412e158842aab73ac7970e6f39506839e32b29",
-    "1.7.0": "4f4e9d75b61d50899522783af3412e158842aab73ac7970e6f39506839e32b29"
+    "1.5.0": "ae3c01160f8792ee9d5a1768b971dfd16c831541b9c781be6e65e08af64a9d56",
+    "1.6.0": "1eb77e128b9db3875caa27885871c6558ed6de21776e3d330fe5a2f514828165",
+    "1.7.0": "1eb77e128b9db3875caa27885871c6558ed6de21776e3d330fe5a2f514828165"
   },
-  "inputSHA256": "cdbab7a04dcc73ac4e2a85d53195d9533f7160bb2f4046d6c2f6b8cc62deb9e2",
+  "inputSHA256": "243c48a34b03671555feb6c7a9d3ff0bbaaedbf0b15de3bfdace4f8e23f434d2",
   "observations": {
     "1.5.0": {
       "multinodeWorkloads": [
         "PodCliqueSet"
       ],
-      "sha256": "032918cd420e2f99c4078ad73969650813572d3878cf06532fa0639ae8e37f3e",
+      "sha256": "0ee4e910039b89b66a493584b6fa94a5c529edc837b18841bb2cf09fd11ef10d",
       "templatesWithoutAliases": 3,
       "workerHash": "471cd3af"
     },
@@ -27,7 +29,7 @@
       "multinodeWorkloads": [
         "PodCliqueSet"
       ],
-      "sha256": "21b306adb2d438f75ce23b386aa478c8aeb695316979952da81ebf50fd4b75af",
+      "sha256": "886097c22721d69e46cba2e89f9ee7245c959647788505247dabeed2495c0f05",
       "templatesWithoutAliases": 3,
       "workerHash": "471cd3af"
     },
@@ -35,7 +37,7 @@
       "multinodeWorkloads": [
         "PodCliqueSet"
       ],
-      "sha256": "21b306adb2d438f75ce23b386aa478c8aeb695316979952da81ebf50fd4b75af",
+      "sha256": "886097c22721d69e46cba2e89f9ee7245c959647788505247dabeed2495c0f05",
       "templatesWithoutAliases": 3,
       "workerHash": "471cd3af"
     }
