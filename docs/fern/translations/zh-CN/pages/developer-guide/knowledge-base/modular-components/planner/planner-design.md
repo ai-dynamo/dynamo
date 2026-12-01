@@ -43,7 +43,7 @@ Pipeline context 是每个 tick 的数据平面：observations、predictions 和
 - **Worker inventory**：当前 ready 的 prefill/decode 数量、expected 数量，以及 prefill 或 decode 扩缩容操作是否仍在进行中。
 - **Perf models**：prefill、decode 或 aggregated `PlannerEnginePerfModel` 实例，包括部署前 benchmark FPM 和在线 FPM 更新。
 - **Throughput lower bounds**：由基于吞吐量的扩缩容产生的当前 prefill/decode floor。基于负载的扩缩容可以扩到这个 floor 之上，但不能缩到这个 floor 之下。
-- **Load gate 和 feedforward 状态**：[load gates](#scale-down-gates-and-cooldown) 的每个池的 cooldown 结束时间、hold 计数、spacing 计时和 request-flow 窗口；以及每个池的 [feedforward 模式](#feedforward-mode)的缩容目标和需求历史。
+- **Load gate 和 feedforward 状态**：[load gates](#scale-down-gates-and-cooldown) 的 request-flow 窗口，以及每个池的 cooldown 结束时间、hold 计数和 spacing 计时；还有 [feedforward 模式](#feedforward-mode)下每个池的缩容目标和整个部署的需求历史。
 - **Runtime metadata**：最近观测到的 KV hit rate 和 speculative accept length。这些值使用 last-value 语义，并作为 capacity estimation 的输入特征。
 - **每个 tick 的 diagnostics scratch**：估算的 TTFT/ITL、预测的流量形状、engine RPS、decision reasons、lower bounds，以及 metrics 和 HTML reports 使用的 execution/audit metadata。
 - **Worker capabilities 和 budget 输入**：组件 GPU 数量和运行时能力，用于把最终目标 clamp 到组件有效下限和 GPU budgets。
@@ -227,17 +227,17 @@ Gate 判断的是一个池将要得到的目标值。以下两种请求都算作
 
 一个池的缩减请求按以下顺序检查。第一个适用的 gate 会让这个池 hold，并给出 decision reason：
 
-1. **In-flight veto**（`load_scale_down_min_completion_ratio`）。在 request-flow 窗口内至少有 20 个请求到达，且完成数小于 `ratio × arrivals` 时 hold：in-flight 的工作还在增长，fleet 尚未看到稳态负载。Reason：`scale_down_refused_inflight_growing`。Idle 的池不受限制；部署中其他的池都会 hold。
+1. **In-flight veto**（`load_scale_down_min_completion_ratio`）。在 request-flow 窗口内至少有 20 个请求到达，且完成数小于 `ratio × arrivals` 时 hold：in-flight 的工作还在增长，fleet 尚未看到稳态负载。Reason：`scale_down_refused_inflight_growing`。Idle 的池不受限制；其他池的缩减都会被 hold。
 2. **Spacing**（`load_scale_down_spacing_request_factor`）。该池上一次基于负载的缩容距今不足 `min(factor × mean request duration, 600 s)` 时 hold。Reason：`scale_down_spacing`。Idle 的池不受限制。
 3. **Hold**（`load_scale_down_hold_share_ticks`）。该池必须连续 `floor(k × G / g)` 个 load tick 都提出缩减才会放行，`k` 是字段的值。Reason：`scale_down_pending_consecutive`。Idle 的池不受限制。以下情况会让计数重新开始：veto 或 spacing 让该池 hold、某个 tick 没有缩减请求、任意一个池发生了变更、该池在某个 tick 上没有被评估（例如没有 FPM 数据，或扩缩容正在进行）。Hold 随 fleet 规模增大，因为 fleet 越大，一个副本占的份额越小：多保留几个 tick 的成本很低，而因为一次有噪声的延迟估算就移除它，可能让很多请求违反 SLA。结果为 0 或 1 时没有延迟。
 
-之后，**cooldown**（`load_scale_cooldown_seconds`）作用于剩下的任何变更，包括扩容和 idle 缩容：距离基于负载的扩缩容上一次对该池发出的变更不足配置的时间时 hold。Reason：`scale_cooldown`。每个池有自己的 cooldown，所以在 disaggregated 部署中，一个池的变更不会让另一个池 hold。变更仍在执行的过程中，无论是否设置 cooldown，基于负载的扩缩容对两个池都不做决策（`scaling_in_progress`）。
+之后，**cooldown**（`load_scale_cooldown_seconds`）作用于剩下的任何变更，包括扩容和 idle 缩容：距离基于负载的扩缩容上一次对该池发出的变更不足配置的时间时 hold。Reason：`scale_cooldown`。每个池有自己的 cooldown，所以在 disaggregated 部署中，一个池的变更不会让另一个池 hold。之前的变更仍在执行的过程中，无论是否设置 cooldown，基于负载的扩缩容都不会为任何一个池发出扩容决策，也不会把池抬高到 endpoint floor 或 throughput lower bound。如果环境上报了仍在启动的副本，它仍然可以缩容或放弃这些副本；否则它不做任何决策（`scaling_in_progress`）。
 
 被 hold 的池在这个 tick 上没有决策：副本数不变，正在启动的副本继续启动。Endpoint floor 和 throughput lower bound 对被 hold 的池仍然生效，所以抬高到这两个值的变更不会被 hold；它是一次变更，会重新启动该池的 cooldown。有一条路径例外：aggregated 部署在 `optimization_target` 不是 `sla` 时，只有在产生 load 决策的 tick 上才应用 endpoint floor 和 GPU budget，所以被 hold 的 tick 也会推迟它们，除非 managed allocation 把这次 hold 发布出去。
 
 Gate 的 reason 就是这个 tick 的 load decision reason。在 disaggregated 部署中，每个池还有自己的 reason：另一个池发生变更的 tick 上，被 hold 的池仍然上报它的 gate，而汇总的 reason 上报的是那次变更。两个池被不同的 gate hold 时，汇总的 reason 取 prefill 池的。启用 Global Planner managed allocation（`global_planner_managed_allocation`）时，被 hold 的 tick 与 Planner 的其他 hold 一样发布，即按当前副本数发出一个决策；只要部署中还有副本正在启动，就不发布任何内容。
 
-一次发出的变更会重置 hold 计数，为每个被缩小的池启动 spacing 计时，并为每个发生变更的池启动 cooldown。变更是相对于就绪副本数加上正在启动的副本数来衡量的。如果环境完全没有执行某次变更，这次变更启动的 cooldown 会被取消；spacing 计时和 hold 计数不会退回。Managed allocation 是例外，因为被 hold 的 tick 在那里会作为当前副本数的 hold 发布，从而取代缩容需求。如果到下一个 load tick 时 Global Planner 完全没有批准某次缩容，并且没有副本正在启动或退出，hold 计数和 spacing 计时会回到这次缩容之前的值，于是只要 tick 仍然要求缩容，Planner 就会在每个 tick 上再次发布这次缩容。不再要求缩容的 tick 发布 hold，并重置 hold 计数。无法评估该池的 load tick（例如缺少它的 ForwardPassMetrics）同样重置 hold 计数，之后的 tick 会把这次缩容再 hold 一个 hold 周期。只有一个池获得批准的缩容不会退回。
+一次发出的变更会重置 hold 计数，为每个被缩小的池启动 spacing 计时，并为基于负载的扩缩容变更的每个池启动 cooldown（feedforward 的 step-down 不启动 cooldown）。变更是相对于就绪副本数加上正在启动的副本数来衡量的。如果环境完全没有执行某次变更，这次变更启动的 cooldown 会被取消；spacing 计时和 hold 计数不会退回。Managed allocation 是例外，因为被 hold 的 tick 在那里会作为当前副本数的 hold 发布，从而取代缩容需求。如果到下一个 load tick 时 Global Planner 完全没有批准某次缩容，并且没有副本正在启动或退出，hold 计数和 spacing 计时会回到这次缩容之前的值，于是只要 tick 仍然要求缩容，Planner 就会在每个 tick 上再次发布这次缩容。不再要求缩容的 tick 发布 hold，并重置 hold 计数。无法评估该池的 load tick（例如缺少它的 ForwardPassMetrics）同样重置 hold 计数，之后的 tick 会把这次缩容再 hold 一个 hold 周期。只有一个池获得批准的缩容不会退回。
 
 In-flight veto 和 spacing 读取 request flow：一个时间段内到达和完成的请求数，以及已完成请求的平均时长（大约最近 200 个完成请求的滑动平均）。Request flow 由宿主随 tick 提供：
 
@@ -289,7 +289,7 @@ Prefill 池和 aggregated 池只有 lift 规则。
 - 这个池在该 tick 上经过 gates 之后的 load 决策不是扩容。
 - 对于 disaggregated 部署的 decode 池，residence 规则通过。
 
-目标背后的到达速率不包含仍在处理中的请求的信息，所以 step-down 只在整个部署 idle 时执行。它跳过 cooldown、hold 和 spacing，这三者防范的是单次有噪声的延迟估算，而目标来自按需求计算的结果。如果 step-down 是该 tick 上唯一的变更，reason 为 `throughput_scale_down`，不启动 cooldown，但会启动该池的 spacing 计时。Lift 是基于负载的扩缩容的普通变更：reason 为 `scale_up`，并启动该池的 cooldown。
+目标背后的到达速率不包含仍在处理中的请求的信息，所以 step-down 只在整个部署 idle 时执行。它跳过 cooldown、hold 和 spacing，这三者防范的是单次有噪声的延迟估算，而目标来自按需求计算的结果。Step-down 对被它缩小的池报告 reason `throughput_scale_down`，不启动该池的 cooldown，但会启动该池的 spacing 计时。Lift 是基于负载的扩缩容的普通变更：reason 为 `scale_up`，并启动该池的 cooldown。
 
 Step-down 与 SLA 模式的 idle 缩容有两点不同：它要求整个部署 idle，而不是单个池 idle；它一次决策最多可以移除 `max_throughput_scaling_replicas` 个副本，而不是一个。Idle 状态从 FPM heartbeat 读取：vLLM 在 scheduler 仍有工作时会抑制空 heartbeat，但其他 backend 的 publisher 可能在 engine 工作时发出空 heartbeat，使 busy 的 engine 被读成 idle。
 

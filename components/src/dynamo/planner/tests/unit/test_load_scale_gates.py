@@ -324,6 +324,15 @@ def test_cooldown_of_one_pool_does_not_hold_the_other():
     assert fleet.st._load_cooldown_until_s == {"prefill": 65.0, "decode": 70.0}
 
 
+def test_reset_of_the_load_gates_ends_the_cooldown():
+    fleet = _fleet(COOLDOWN)
+    assert fleet.tick(p=UP).decision == (5, 4)  # t = 5: prefill until 35
+
+    fleet.st.reset_load_gates()
+
+    assert fleet.tick(p=UP).decision == (6, 4)
+
+
 def test_dropped_change_gives_back_the_cooldown_of_its_own_pools_only():
     fleet = _fleet(COOLDOWN)
     assert fleet.tick(d=UP).changed  # t = 5: decode until 35

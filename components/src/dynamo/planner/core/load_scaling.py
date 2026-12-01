@@ -1651,9 +1651,10 @@ class LoadScalingMixin:
     def _after_load_decision(self, decision: Optional[ScalingDecision]) -> None:
         """Start the clocks of the pools an emitted change moves.
 
-        That is the cooldown of each pool it changes and the spacing clock
-        of each pool it shrinks; the scale-down streaks start over. A change
-        is measured against the ready replicas plus the ones still starting.
+        That is the cooldown of each pool that load scaling changes and the
+        spacing clock of each pool the change shrinks; the scale-down streaks
+        start over. A change is measured against the ready replicas plus the
+        ones still starting.
         """
         starting = self._pending_num_p + self._pending_num_d
         moved = (
@@ -1676,7 +1677,8 @@ class LoadScalingMixin:
             if decision is not None
             else {}
         )
-        by_throughput_target = self._settle_throughput_scale_down(moved)
+        # A step to the throughput target is not a change of the load loop.
+        by_load = set(moved) - self._settle_throughput_scale_down(moved)
         # "Consecutive" means consecutive load ticks: a pool the gates did not
         # evaluate on this tick (no FPM data, worker-count mismatch, scaling
         # in progress, pool without FPMs) starts its streak over.
@@ -1699,8 +1701,7 @@ class LoadScalingMixin:
         for pool, delta in moved.items():
             if delta < 0:
                 self._last_scale_down_s[pool] = self._clock_now_s
-        # A step to the throughput target is not a change of the load loop.
-        starts_cooldown = not by_throughput_target and (
+        starts_cooldown = bool(by_load) and (
             self._config.load_scale_cooldown_seconds > 0
         )
         # A change emitted while replicas are starting gives nothing back:
@@ -1716,7 +1717,7 @@ class LoadScalingMixin:
         if starts_cooldown:
             # Per pool: a change of one pool does not hold the other.
             until_s = self._clock_now_s + self._config.load_scale_cooldown_seconds
-            for pool in moved:
+            for pool in by_load:
                 self._load_cooldown_until_s[pool] = until_s
 
     # ------------------------------------------------------------------
@@ -1833,10 +1834,9 @@ class LoadScalingMixin:
                 return True
         return False
 
-    def _settle_throughput_scale_down(self, moved: dict[str, int]) -> bool:
-        """Label the pools the emitted decision shrinks because of the
-        throughput target (``moved``: replica delta per changed pool); True
-        when it changes no other pool."""
+    def _settle_throughput_scale_down(self, moved: dict[str, int]) -> set[str]:
+        """Label and return the pools the emitted decision shrinks because of
+        the throughput target (``moved``: replica delta per changed pool)."""
         by_target = {
             pool
             for pool, delta in moved.items()
@@ -1854,4 +1854,4 @@ class LoadScalingMixin:
             "scale_down_capped_by_throughput",
         ):
             self._diag_load_reason = "throughput_scale_down"
-        return only_target
+        return by_target

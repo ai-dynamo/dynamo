@@ -205,6 +205,23 @@ def test_target_rounds_like_the_lower_bound():
     assert (idle.decision, idle.reason) == ((None, 4), STEP)
 
 
+def test_target_rounding_decides_the_step_when_the_lower_bound_is_capped():
+    fleet = agg(
+        1,
+        capacity=1.0,
+        throughput_target_utilization=0.7,
+        max_throughput_scaling_replicas=2,
+    )
+
+    # The bound rises by at most 2 per throughput tick (1 -> 3, target 4).
+    fleet.tick(arrivals=rps(2.1))
+    fleet.decode = 5
+    idle = fleet.tick(idle=ALL)
+
+    assert (fleet.floors[1], fleet.targets[1]) == (3, 4)
+    assert (idle.decision, idle.reason) == ((None, 4), STEP)
+
+
 @pytest.mark.parametrize(
     ("idle", "straggler", "no_fpm", "decision"),
     [
@@ -334,11 +351,27 @@ def test_step_skips_the_cooldown():
 
     tick = fleet.tick(arrivals=rps(10), idle=ALL)
 
-    # The cooldown holds the one less the idle path asks for, not the step,
-    # and the step starts no cooldown.
+    # The cooldown holds the one less the idle path asks for, not the step.
+    # The step starts no cooldown, but it starts the spacing clock.
     assert tick.gate_reason() == "scale_cooldown"
     assert (tick.decision, tick.reason) == ((None, 5), STEP)
     assert fleet.st._load_cooldown_until_s["decode"] == start.t + 600
+    assert fleet.st._last_scale_down_s["decode"] == tick.t
+
+
+def test_step_next_to_a_load_change_of_the_other_pool_starts_no_cooldown():
+    fleet = disagg(12, 4, load_scale_cooldown_seconds=600)
+
+    # Decode requests do not fit in the throughput interval: prefill is
+    # stepped to its target, decode loses the one replica of the idle path.
+    mixed = fleet.tick(arrivals=rps(10), idle=ALL, osl=1201.0)
+    after = fleet.tick(p=UP, d=UP)
+
+    # Only decode waits out a cooldown.
+    assert mixed.decision == (5, 3)
+    assert (mixed.reason_prefill, mixed.reason_decode) == (STEP, "scale_down")
+    assert after.decision == (6, 3)
+    assert after.gate_reason("decode") == "scale_cooldown"
 
 
 @pytest.mark.parametrize(
