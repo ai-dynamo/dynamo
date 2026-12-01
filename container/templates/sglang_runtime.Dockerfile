@@ -508,6 +508,15 @@ RUN set -eux; \
     python3 -c 'import soundfile, torchaudio; from PIL import Image'
 {% endif %}
 
+{% if preserve_sglang_stack and context.sglang[device_key].runtime_image_tag.startswith("ergo@sha256:") and target not in ("dev", "local-dev") %}
+# The published Ergo development image includes desktop/debug/build packages
+# rejected by the shipped runtime's license policy. Remove them after every
+# installation, preserving the native/JIT stack and checking APT's actual
+# architecture-specific dependency plan before it can remove anything.
+RUN --mount=type=bind,source=./container/deps/sglang/prune_runtime_packages.py,target=/tmp/prune_runtime_packages.py \
+    python3 /tmp/prune_runtime_packages.py --apply
+{% endif %}
+
 {% if preserve_sglang_stack %}
 RUN --mount=type=bind,source=./container/check_sglang_stack.py,target=/tmp/check_sglang_stack.py \
     python3 /tmp/check_sglang_stack.py verify /opt/dynamo-sglang-base-stack.json \
