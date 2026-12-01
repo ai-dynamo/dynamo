@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Per-step decode regulation: policy, identity plumbing, and the
+"""Per-step decode regulation: policy, request classification, and the
 skip mixin driven by a fake scheduler with vLLM's running-loop rules."""
 
 import subprocess
@@ -12,14 +12,13 @@ import pytest
 
 from dynamo.vllm.decode_regulation import (
     DECODE_REGULATION_METRIC_PREFIX,
-    EXTRA_ARGS_KEY,
     Cand,
     DecodeRegulationConfig,
     DecodeRegulationMixin,
     DecodeRegulationPolicy,
-    attach_identity,
     cand_from_request,
-    identity_from_request,
+    interactive_from_request,
+    request_fields,
     vllm_skip_unsupported,
 )
 from dynamo.vllm.decode_regulation_fit import fit, load
@@ -33,24 +32,34 @@ pytestmark = [
 
 
 class FakeRequest:
-    def __init__(self, rid, ctx, ident=None, prompt=None, decoded=1):
+    """The vLLM ``Request`` fields regulation reads; ``session_id`` and
+    ``priority`` (Dynamo's, negated) are what Dynamo passes to the engine."""
+
+    def __init__(self, rid, ctx, session_id=None, prompt=None, decoded=1, priority=0):
         self.request_id = rid
         self.num_prompt_tokens = ctx if prompt is None else prompt
         self.num_computed_tokens = ctx
         self.num_output_tokens = decoded
         self.is_prefill_chunk = self.num_computed_tokens < self.num_prompt_tokens
         self.next_decode_eligible_step = 0
-        extra = {EXTRA_ARGS_KEY: ident} if ident is not None else None
-        self.sampling_params = SimpleNamespace(extra_args=extra)
+        self.session_id = session_id
+        self.priority = priority
+        self.arrival_time = None
+        self.sampling_params = SimpleNamespace(max_tokens=None)
 
 
 class FakeV031Scheduler:
     """The parts of vLLM v0.31.0 Scheduler.schedule() the skip relies on."""
 
+    _bench_active = False  # as InstrumentedScheduler outside benchmark mode
+    max_num_scheduled_tokens = 8192
+
     def __init__(self, running):
         self.running = list(running)
+        self.waiting = []
         self.current_step = 0
         self.preempted = []
+        self.left_out = set()  # requests vLLM itself does not schedule
 
     def schedule(self):
         self.current_step += 1  # first statement of the real schedule()
@@ -58,6 +67,8 @@ class FakeV031Scheduler:
         for req in self.running:
             if self.current_step < req.next_decode_eligible_step:
                 continue  # the real loop's decode-skip `continue`
+            if req.request_id in self.left_out:
+                continue  # e.g. no token budget left
             if req.is_prefill_chunk:
                 tokens[req.request_id] = req.num_prompt_tokens - req.num_computed_tokens
             else:
@@ -92,7 +103,7 @@ def cfg(mode="class_blind", **kw):
     return c
 
 
-AGENT = {"interactive": False}
+AGENT = "root"  # an agent session id: no interactive prefix
 
 
 def overloaded(n_subs=8, ctx=100_000):
@@ -163,6 +174,43 @@ def test_progress_bound_every_k_steps(k):
     assert (skipped > 0) == (k > 1)  # K=1 forces every decode
 
 
+def test_requests_vllm_leaves_out_count_toward_the_progress_bound():
+    reqs = overloaded(n_subs=16)
+    s = Sched(reqs, cfg(k=3))
+    s._reg_policy.observe = lambda *_: None
+    s.left_out = {"s0"}  # vLLM itself skips s0 (say, no token budget)
+    step(s)
+    step(s)
+    assert s._reg_policy.skip_run("s0") == 2
+    d = s._reg_apply()  # K - 1 steps without a decode: forced now
+    assert "s0" not in d.skip
+    assert d.n_forced >= 1
+
+
+def test_agent_only_steps_build_no_per_request_state(monkeypatch):
+    import dynamo.vllm.decode_regulation as reg
+
+    def no_cands(*_):
+        raise AssertionError("built a Cand with no interactive request decoding")
+
+    monkeypatch.setattr(reg, "_cand", no_cands)
+    reqs = overloaded(n_subs=16)[1:]
+    s = Sched(reqs, cfg())
+    assert step(s) == {r.request_id for r in reqs}
+    assert "interactive=0 regulated=17 " in s._reg_stats.summary_and_reset(1.0)
+
+
+def test_trace_file_per_data_parallel_rank(tmp_path):
+    path = tmp_path / "t.jsonl"
+    for rank in (0, 1):
+        s = Sched([], cfg(trace_path=str(path)))
+        s._reg_init(cfg(trace_path=str(path)), dp_rank=rank)
+        s.running = overloaded()
+        step(s)
+        s._reg_close()
+    assert path.exists() and (tmp_path / "t.jsonl.dp1").exists()
+
+
 def test_prefill_requests_are_never_skipped():
     reqs = overloaded() + [FakeRequest("p", 100_000, AGENT, prompt=200_000)]
     s = Sched(reqs, cfg())
@@ -192,22 +240,39 @@ def test_any_regulated_request_may_be_skipped():
     assert "chat" not in skipped
 
 
+def _with_tau(tau_ms, n_subs=12):
+    cs = cands(n_subs=n_subs)
+    for c in cs:
+        if c.interactive:
+            c.tau_ms = tau_ms
+    return cs
+
+
 def test_residual_target_sets_the_step_budget():
     p = DecodeRegulationPolicy(cfg("class_blind"))
     fixed = p.decide(cands(n_subs=12))
-    loose = cands(n_subs=12)
-    tight = cands(n_subs=12)
-    for c in loose:
-        if c.interactive:
-            c.tau_ms = 2 * p.cfg.tau_interactive_ms
-    for c in tight:
-        if c.interactive:
-            c.tau_ms = 0.0  # already late: nothing opportunistic
-    d_loose = DecodeRegulationPolicy(cfg("class_blind")).decide(loose)
-    d_tight = DecodeRegulationPolicy(cfg("class_blind")).decide(tight)
+    d_loose = DecodeRegulationPolicy(cfg()).decide(
+        _with_tau(2 * p.cfg.tau_interactive_ms)
+    )
+    d_tight = DecodeRegulationPolicy(cfg()).decide(_with_tau(8.0))  # nearly late
     assert d_loose.tau_ms == 2 * p.cfg.tau_interactive_ms
     assert len(d_loose.skip) < len(fixed.skip) < len(d_tight.skip)
     assert d_tight.n_opp == 0
+
+
+@pytest.mark.parametrize("tau_ms", [0.0, -40.0])
+def test_late_interactive_request_falls_back_to_the_fixed_target(tau_ms):
+    fixed = DecodeRegulationPolicy(cfg()).decide(cands(n_subs=12))
+    late = DecodeRegulationPolicy(cfg()).decide(_with_tau(tau_ms))
+    assert late.tau_ms == fixed.tau_ms == cfg().tau_interactive_ms
+    assert late.skip == fixed.skip
+
+
+def test_interactive_request_without_a_residual_keeps_the_fixed_target():
+    cs = cands(n_subs=12) + [Cand("chat2", 20_000)]  # chat2: no tau_ms
+    cs[0].tau_ms = 3 * cfg().tau_interactive_ms
+    d = DecodeRegulationPolicy(cfg()).decide(cs)
+    assert d.tau_ms == cfg().tau_interactive_ms
 
 
 def test_deadline_target_from_arrival_and_max_tokens():
@@ -220,7 +285,7 @@ def test_deadline_target_from_arrival_and_max_tokens():
     # 200 ms in: (500 + 18.48 * 64 - 200) ms left for 60 tokens
     got = cand_from_request(r, c, now=100.2).tau_ms
     assert abs(got - (500 + 18.48 * 64 - 200) / 60) < 1e-6
-    agent = FakeRequest("a", 20_000, ident=AGENT)
+    agent = FakeRequest("a", 20_000, session_id=AGENT)
     agent.arrival_time, agent.sampling_params.max_tokens = 100.0, 64
     assert cand_from_request(agent, c, now=100.2).tau_ms is None
     plain = DecodeRegulationConfig(mode="class_blind")
@@ -248,53 +313,57 @@ def test_coarse_guard_caps_opportunistic_context():
 def test_bias_tracks_slower_steps_and_is_clamped():
     p = DecodeRegulationPolicy(cfg())
     for _ in range(200):
-        p.observe(10.0 * p.bias, 30.0)
+        p.observe(10.0, 30.0)
     assert p.bias == 2.0
     before = p.decide(cands()).n_opp
     p.bias = 1.0
     assert p.decide(cands()).n_opp >= before
 
 
-# --- identity plumbing -------------------------------------------------------
+def test_bias_moves_toward_actual_over_raw_prediction():
+    p = DecodeRegulationPolicy(cfg())
+    p.bias = 1.5
+    p.observe(10.0, 10.0)  # the coefficients alone were right
+    assert p.bias < 1.5
+
+
+# --- classification ----------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("ctx", "expected"),
+    ("session_id", "expected"),
     [
-        (None, {"interactive": True}),
-        ({"session_id": "interactive-3"}, {"interactive": True}),
-        ({"session_id": "root"}, {"interactive": False}),
+        (None, True),
+        ("", True),
+        ("interactive-3", True),
+        ("root", False),
     ],
 )
-def test_identity_from_request(ctx, expected):
-    req = {} if ctx is None else {"agent_context": ctx}
-    assert identity_from_request(req, "interactive-") == expected
+def test_interactive_from_session_id(session_id, expected):
+    req = SimpleNamespace(session_id=session_id, priority=0)
+    assert interactive_from_request(req, cfg()) is expected
 
 
 @pytest.mark.parametrize(
-    ("req", "expected"),
+    ("dynamo_priority", "session_id", "expected"),
     [
-        ({"routing": {"priority": 5}}, {"interactive": True}),
-        ({"routing": {"priority": 1}}, {"interactive": True}),
-        ({}, {"interactive": False}),  # unset priority is 0
-        ({"routing": {"priority": "x"}}, {"interactive": False}),
-        (
-            {"routing": {"priority": 5}, "agent_context": {"session_id": "root"}},
-            {"interactive": True},
-        ),
+        (5, None, True),
+        (1, "root", True),
+        (0, None, False),  # unset priority is 0
+        (-2, None, False),
         # the session prefix rule does not apply in priority mode
-        ({"agent_context": {"session_id": "interactive-3"}}, {"interactive": False}),
+        (0, "interactive-3", False),
     ],
 )
-def test_identity_from_priority(req, expected):
-    assert identity_from_request(req, "interactive-", priority_min=1) == expected
+def test_interactive_from_priority(dynamo_priority, session_id, expected):
+    req = SimpleNamespace(session_id=session_id, priority=-dynamo_priority)
+    assert interactive_from_request(req, cfg(priority_min=1)) is expected
 
 
 def test_summary_counts_both_classes():
     reqs = overloaded(n_subs=2, ctx=10_000)
+    reqs[0].priority = -1  # Dynamo priority 1
     s = Sched(reqs, cfg("class_blind", priority_min=1))
-    for r in reqs[1:]:
-        r.sampling_params.extra_args = {EXTRA_ARGS_KEY: {"interactive": False}}
     step(s)
     line = s._reg_stats.summary_and_reset(1.0)
     assert "interactive=1 regulated=3 " in line
@@ -376,14 +445,27 @@ def test_config_priority_from_env():
     )
 
 
-def test_attach_identity_keeps_other_extra_args():
-    sp = SimpleNamespace(extra_args={"kv_transfer_params": {"x": 1}})
-    attach_identity(sp, {"agent_context": {"session_id": "root"}}, cfg())
-    assert sp.extra_args["kv_transfer_params"] == {"x": 1}
-    assert sp.extra_args[EXTRA_ARGS_KEY] == {"interactive": False}
-    sp = SimpleNamespace(extra_args=None)
-    attach_identity(sp, {}, cfg("off"))
-    assert sp.extra_args is None
+@pytest.mark.parametrize(
+    ("value", "mode"),
+    [("true", "class_blind"), ("on", "class_blind"), ("false", "off"), ("no", "off")],
+)
+def test_config_mode_accepts_booleans(value, mode):
+    c = DecodeRegulationConfig.from_env({"DYN_DECODE_REGULATION_MODE": value})
+    assert c.mode == mode
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"DYN_DECODE_REGULATION_RHO": "1.5"},
+        {"DYN_DECODE_REGULATION_RHO": "-0.1"},
+        {"DYN_DECODE_REGULATION_SLACK_MARGIN": "0"},
+        {"DYN_DECODE_REGULATION_SLACK_MARGIN": "1.2"},
+    ],
+)
+def test_config_rejects_out_of_range_shares(env):
+    with pytest.raises(ValueError):
+        DecodeRegulationConfig.from_env({"DYN_DECODE_REGULATION_MODE": "on", **env})
 
 
 def test_config_from_env():
@@ -433,8 +515,8 @@ def test_identity_cache_follows_running_set():
     s = Sched(reqs, cfg("class_blind"))
     step(s)
     assert set(s._reg_static) == {r.request_id for r in reqs}
-    # identity is read once: a later change to extra_args is not seen
-    reqs[1].sampling_params.extra_args = None
+    # identity is read once: a later change to the request is not seen
+    reqs[1].session_id = None
     assert s._reg_static["main"].interactive is False
     for k in range(10):  # finished requests are dropped, in batches
         s.running = [FakeRequest(f"n{k}-{i}", 1_000) for i in range(20)]
@@ -486,6 +568,13 @@ class _Req:
 class _ReqWithoutField:
     def __init__(self):
         self.num_computed_tokens = 0
+
+
+class _ReqWithClassFields(_Req):
+    def __init__(self):
+        super().__init__()
+        self.priority: int = 0
+        self.session_id = None
 
 
 class _PluginReq(_Req):
@@ -544,6 +633,15 @@ def test_skip_support_check_disables_on_changed_vllm(sched, req, reason):
     assert reason in vllm_skip_unsupported(sched, req)
 
 
+def test_skip_support_check_covers_the_classification_fields():
+    priority_fields = request_fields(cfg(priority_min=1))
+    session_fields = request_fields(cfg())
+    assert "priority" in priority_fields and "session_id" in session_fields
+    for fields in (priority_fields, session_fields):
+        assert vllm_skip_unsupported(_Sched, _ReqWithClassFields, fields) == ""
+        assert "has no" in vllm_skip_unsupported(_Sched, _Req, fields)
+
+
 def test_requests_without_the_field_disable_regulation():
     reqs = overloaded()
     s = Sched(reqs, cfg())
@@ -558,7 +656,8 @@ from vllm.plugins import load_general_plugins
 load_general_plugins()  # as the engine does; vLLM-Omni swaps in a Request subclass
 import vllm.v1.core.sched.scheduler as s, vllm.v1.request as r
 from dynamo.vllm.decode_regulation import vllm_skip_unsupported
-print("RESULT=" + vllm_skip_unsupported(s.Scheduler, r.Request))
+fields = ("next_decode_eligible_step", "priority", "session_id")
+print("RESULT=" + vllm_skip_unsupported(s.Scheduler, r.Request, fields))
 """
 
 

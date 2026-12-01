@@ -12,10 +12,12 @@ Policy, once per ``schedule()`` call, over running requests in the decode phase:
   interactive   never skipped. With DYN_DECODE_REGULATION_PRIORITY_MIN set:
                 Dynamo request priority (nvext.agent_hints.priority) >= that
                 value; every lower-priority request is regulated. Unset: a
-                request without agent context, or whose session id starts with
-                DYN_DECODE_REGULATION_INTERACTIVE_PREFIX
-  forced        regulated, skipped K - 1 steps in a row; decodes this step
-                (progress bound)
+                request without agent session id, or whose session id starts
+                with DYN_DECODE_REGULATION_INTERACTIVE_PREFIX. Both are read
+                from the vLLM request (``priority``, Dynamo's negated;
+                ``session_id``), which every Dynamo handler path fills
+  forced        regulated, left out of the last K - 1 steps (by this policy
+                or by vLLM itself); decodes this step (progress bound)
   opportunistic the other regulated requests; first-fit while the predicted
                 step time stays inside T0 + rho * (tau - T0), most-skipped
                 first, then cheapest context
@@ -37,7 +39,8 @@ against a fake scheduler; ``decode_regulation_scheduler.DecodeRegulationSchedule
 binds the mixin to Dynamo's ``InstrumentedScheduler``.
 
 Environment (prefix DYN_DECODE_REGULATION_):
-  MODE              off | observe | class_blind (default off). class_blind
+  MODE              off | observe | class_blind (default off; a boolean such
+                    as true / false maps to class_blind / off). class_blind
                     regulates; observe makes the same decisions but never
                     skips: the summary, metrics and trace show what regulation
                     would do, and the trace calibrates COEFFS
@@ -46,8 +49,9 @@ Environment (prefix DYN_DECODE_REGULATION_):
   PREFILL_COEFFS    q,p: a step with P > 0 prefill tokens adds q + p*P ms
                     (default 0,0: prefill ignored)
   TAU_INTERACTIVE_MS  fixed per-token target when DEADLINE is unset
-  RHO               share of the slack opportunistic decodes may use
-  K                 a request decodes at least once every K steps
+  RHO               share of the slack opportunistic decodes may use, 0 to 1
+  K                 a request is forced to decode after K - 1 steps without
+                    one
   MAX_OPP_CTX       coarse guard: opportunistic context per step (0 = off)
   PRIORITY_MIN      requests with Dynamo priority >= this are interactive
   INTERACTIVE_PREFIX  session-id prefix marking interactive sessions when
@@ -59,18 +63,23 @@ Environment (prefix DYN_DECODE_REGULATION_):
                     deadline-aware target (residual budget):
                     margin x (arrival + ttft_ms + per_token_ms x max_tokens -
                     now) / (max_tokens - generated). The step target is the
-                    tightest; unset: the fixed TAU_INTERACTIVE_MS
-  SLACK_MARGIN      the margin above (default 0.9)
-  TRACE             JSONL path for per-step records
+                    tightest; a request past its deadline, or without
+                    max_tokens, gets the fixed TAU_INTERACTIVE_MS. Unset: the
+                    fixed TAU_INTERACTIVE_MS for every interactive request
+  SLACK_MARGIN      the margin above, above 0 and at most 1 (default 0.9)
+  TRACE             JSONL path for per-step records; data-parallel rank r > 0
+                    writes <TRACE>.dp<r>
   LOG_S             seconds between summary log lines
 """
 
 from __future__ import annotations
 
+import argparse
 import inspect
 import json
 import logging
 import os
+import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -78,14 +87,15 @@ from typing import TYPE_CHECKING, Any, Iterable, Mapping, Optional
 
 from prometheus_client import CollectorRegistry, Counter, Gauge
 
+from dynamo.common.configuration.utils import parse_bool
+from dynamo.prometheus_names import name_prefix
+
 logger = logging.getLogger(__name__)
 
 MODES = ("off", "observe", "class_blind")
-EXTRA_ARGS_KEY = "dynamo_decode_regulation"
-# Prometheus family (dynamo.prometheus_names.name_prefix.COMPONENT + suffix),
-# written from the EngineCore process through PROMETHEUS_MULTIPROC_DIR and
+# Written from the EngineCore process through PROMETHEUS_MULTIPROC_DIR and
 # forwarded by the worker's /metrics like the embedding-cache connector's.
-DECODE_REGULATION_METRIC_PREFIX = "dynamo_component_decode_regulation"
+DECODE_REGULATION_METRIC_PREFIX = f"{name_prefix.COMPONENT}_decode_regulation"
 
 
 @dataclass
@@ -116,12 +126,14 @@ class DecodeRegulationConfig:
         env = os.environ if env is None else env
         c = cls()
         mode = env.get("DYN_DECODE_REGULATION_MODE", "off").strip().lower() or "off"
-        if mode in ("1", "true", "on"):
-            mode = "class_blind"
         if mode not in MODES:
-            raise ValueError(
-                f"DYN_DECODE_REGULATION_MODE={mode!r}: expected one of {MODES}"
-            )
+            try:
+                mode = "class_blind" if parse_bool(mode) else "off"
+            except argparse.ArgumentTypeError:
+                raise ValueError(
+                    f"DYN_DECODE_REGULATION_MODE={mode!r}: expected one of {MODES} "
+                    "or a boolean"
+                ) from None
         c.mode = mode
         if mode == "off":
             # Off must not depend on the other settings: a bad value cannot break a
@@ -147,6 +159,8 @@ class DecodeRegulationConfig:
             env.get("DYN_DECODE_REGULATION_TAU_INTERACTIVE_MS", c.tau_interactive_ms)
         )
         c.rho = float(env.get("DYN_DECODE_REGULATION_RHO", c.rho))
+        if not 0.0 <= c.rho <= 1.0:
+            raise ValueError("DYN_DECODE_REGULATION_RHO must be between 0 and 1")
         c.k = int(env.get("DYN_DECODE_REGULATION_K", c.k))
         if c.k < 1:
             raise ValueError("DYN_DECODE_REGULATION_K must be >= 1")
@@ -169,61 +183,36 @@ class DecodeRegulationConfig:
         c.slack_margin = float(
             env.get("DYN_DECODE_REGULATION_SLACK_MARGIN", c.slack_margin)
         )
+        if not 0.0 < c.slack_margin <= 1.0:
+            raise ValueError(
+                "DYN_DECODE_REGULATION_SLACK_MARGIN must be above 0 and at most 1"
+            )
         c.trace_path = env.get("DYN_DECODE_REGULATION_TRACE", "")
         c.log_s = float(env.get("DYN_DECODE_REGULATION_LOG_S", c.log_s))
         return c
 
 
 # ---------------------------------------------------------------------------
-# Identity: handler side (agent context -> SamplingParams.extra_args)
+# Identity: from the vLLM request
 # ---------------------------------------------------------------------------
 
 
-def request_priority(request: Mapping[str, Any]) -> int:
-    """Dynamo semantic priority (higher is more important; unset is 0)."""
-    routing = request.get("routing")
-    p = routing.get("priority") if isinstance(routing, Mapping) else None
-    try:
-        return int(p) if p is not None else 0
-    except (TypeError, ValueError):
-        return 0
+def interactive_from_request(req: Any, cfg: DecodeRegulationConfig) -> bool:
+    """Whether a vLLM request is interactive (never skipped).
 
-
-def identity_from_request(
-    request: Mapping[str, Any],
-    interactive_prefix: str,
-    priority_min: Optional[int] = None,
-) -> dict:
-    """{"interactive": bool} for the engine.
-
-    With ``priority_min``, a request is interactive iff its Dynamo priority is
-    at least ``priority_min``. Without it, a request is interactive unless it
-    carries an agent session id that does not start with ``interactive_prefix``."""
-    if priority_min is not None:
-        return {"interactive": request_priority(request) >= priority_min}
-    ctx = request.get("agent_context")
-    sid = ctx.get("session_id") if isinstance(ctx, Mapping) else None
+    Reads what every Dynamo handler path already passes to ``engine.generate``:
+    ``priority`` (Dynamo's priority, negated, as vLLM schedules by it) and
+    ``session_id`` (``agent_context.session_id``). With ``priority_min``, a
+    request is interactive iff its Dynamo priority is at least ``priority_min``.
+    Without it, a request is interactive unless it has a session id that does
+    not start with ``interactive_prefix``."""
+    if cfg.priority_min is not None:
+        return -req.priority >= cfg.priority_min
+    sid = req.session_id
     if not isinstance(sid, str) or not sid.strip():
-        return {"interactive": True}
-    prefix = interactive_prefix
-    return {"interactive": bool(prefix) and sid.strip().startswith(prefix)}
-
-
-def attach_identity(
-    sampling_params: Any, request: Mapping[str, Any], cfg: DecodeRegulationConfig
-) -> None:
-    """Copy the request's regulation class into ``sampling_params.extra_args``.
-
-    ``extra_args`` reaches the engine ``Request`` unchanged in vLLM (the
-    KV-connector transfer params ride the same field)."""
-    if not cfg.enabled:
-        return
-    extra = sampling_params.extra_args
-    extra = dict(extra) if isinstance(extra, dict) else {}
-    extra[EXTRA_ARGS_KEY] = identity_from_request(
-        request, cfg.interactive_prefix, cfg.priority_min
-    )
-    sampling_params.extra_args = extra
+        return True
+    prefix = cfg.interactive_prefix
+    return bool(prefix) and sid.strip().startswith(prefix)
 
 
 # ---------------------------------------------------------------------------
@@ -241,7 +230,8 @@ class Cand:
     decoded: int = 0
     skip_run: int = 0
     # Per-token time this request can still afford (ms): its remaining deadline
-    # over its remaining tokens. None: the fixed class target applies.
+    # over its remaining tokens. None, or not positive (past its deadline): the
+    # fixed class target applies.
     tau_ms: Optional[float] = None
 
 
@@ -265,10 +255,19 @@ class DecodeRegulationPolicy:
         self.cfg = cfg
         self.bias = 1.0  # EWMA of actual / predicted on decode-only steps
         self._skip_run: dict = {}
+        # The last decision, for note_unscheduled(): the regulated requests it
+        # considered, those it skipped, and their skip runs before it.
+        self._last_managed: set = set()
+        self._last_skip: set = set()
+        self._prev_run: dict = {}
+
+    def predict_raw(self, n: int, ctx: int) -> float:
+        """Step time from the coefficients alone, before the bias correction."""
+        a, b, c = self.cfg.coeffs
+        return max(0.0, a + b * n + c * ctx)
 
     def predict(self, n: int, ctx: int) -> float:
-        a, b, c = self.cfg.coeffs
-        return self.bias * max(0.0, a + b * n + c * ctx)
+        return self.bias * self.predict_raw(n, ctx)
 
     def predict_prefill(self, tokens: int) -> float:
         """Extra step time for a prefill chunk of ``tokens`` scheduled with the decodes."""
@@ -277,12 +276,12 @@ class DecodeRegulationPolicy:
         q, p = self.cfg.prefill_coeffs
         return self.bias * max(0.0, q + p * tokens)
 
-    def observe(
-        self, predicted_ms: float, actual_ms: float, alpha: float = 0.05
-    ) -> None:
-        if predicted_ms <= 0 or actual_ms <= 0:
+    def observe(self, raw_ms: float, actual_ms: float, alpha: float = 0.05) -> None:
+        """Move the bias toward actual / raw for a step predicted ``raw_ms`` by
+        ``predict_raw`` (independent of the bias in force when it was made)."""
+        if raw_ms <= 0 or actual_ms <= 0:
             return
-        r = actual_ms / (predicted_ms / self.bias)
+        r = actual_ms / raw_ms
         self.bias = min(2.0, max(0.5, (1 - alpha) * self.bias + alpha * r))
 
     def decide(self, cands: Iterable[Cand], prefill_tokens: int = 0) -> Decision:
@@ -302,10 +301,15 @@ class DecodeRegulationPolicy:
             # nothing to regulate, or no interactive request to protect: every
             # skip would only slow the regulated requests down
             return self._commit(d, cands)
-        d.tau_ms = self.cfg.tau_interactive_ms
-        residual = [c.tau_ms for c in cands if c.interactive and c.tau_ms is not None]
-        if residual:
-            d.tau_ms = min(residual)
+        # The tightest interactive target. A request without a residual budget, or
+        # already past its deadline, keeps the fixed target: protecting a late
+        # request harder cannot make it on time, and would only starve agents.
+        fixed = self.cfg.tau_interactive_ms
+        d.tau_ms = min(
+            c.tau_ms if c.tau_ms is not None and c.tau_ms > 0 else fixed
+            for c in cands
+            if c.interactive
+        )
         extra = self.predict_prefill(prefill_tokens)
         d.pred_all_ms = self.predict(len(cands), sum(c.ctx for c in cands)) + extra
         if d.pred_all_ms <= d.tau_ms:
@@ -342,9 +346,27 @@ class DecodeRegulationPolicy:
         return self._commit(d, cands)
 
     def _commit(self, d: Decision, cands: list) -> Decision:
+        self._prev_run = {c.req_id: c.skip_run for c in cands if not c.interactive}
+        self._last_managed = set(self._prev_run)
+        self._last_skip = set(d.skip)
         for c in cands:
             self._skip_run[c.req_id] = c.skip_run + 1 if c.req_id in d.skip else 0
         return d
+
+    def idle(self, n_interactive: int, n_managed: int) -> Decision:
+        """The decision for a step with nothing to protect or nothing to regulate,
+        made without per-request state: nothing is skipped and skip runs restart."""
+        self._skip_run.clear()
+        self._last_managed, self._last_skip, self._prev_run = set(), set(), {}
+        return Decision(n_managed=n_managed, n_interactive=n_interactive)
+
+    def note_unscheduled(self, scheduled: Iterable[str]) -> None:
+        """Count a regulated decode that vLLM itself left out of the step (token
+        budget, preemption) toward the progress bound, as if it were skipped."""
+        missing = self._last_managed - self._last_skip - set(scheduled)
+        for rid in missing:
+            if rid in self._skip_run:
+                self._skip_run[rid] = self._prev_run.get(rid, 0) + 1
 
     def skip_run(self, req_id: str) -> int:
         return self._skip_run.get(req_id, 0)
@@ -364,28 +386,27 @@ class _Static:
     arrival_ms: float = 0.0
 
 
-def _static_from_request(req: Any, cfg: Optional[DecodeRegulationConfig]) -> _Static:
-    sp = getattr(req, "sampling_params", None)
-    extra = getattr(sp, "extra_args", None) if sp is not None else None
-    ident = extra.get(EXTRA_ARGS_KEY) if isinstance(extra, dict) else None
-    if isinstance(ident, dict) and not ident.get("interactive", True):
+def _static_from_request(req: Any, cfg: DecodeRegulationConfig) -> _Static:
+    if not interactive_from_request(req, cfg):
         return _Static(interactive=False)
     st = _Static()
-    if cfg is not None and cfg.deadline is not None:
-        max_tokens = getattr(sp, "max_tokens", None) if sp is not None else None
-        arrival = getattr(req, "arrival_time", None)
-        if max_tokens and arrival is not None:
-            st.max_tokens, st.arrival_ms = int(max_tokens), arrival * 1e3
+    if cfg.deadline is not None:
+        sp = req.sampling_params
+        max_tokens = sp.max_tokens if sp is not None else None
+        if max_tokens and req.arrival_time is not None:
+            st.max_tokens, st.arrival_ms = int(max_tokens), req.arrival_time * 1e3
     return st
+
+
+def _decoding(req: Any) -> bool:
+    """Whether a running request is in the decode phase (prefill done)."""
+    return not req.is_prefill_chunk and req.num_computed_tokens >= req.num_prompt_tokens
 
 
 def _cand(
     req: Any, st: _Static, cfg: Optional[DecodeRegulationConfig], now_ms: float
 ) -> Optional[Cand]:
-    if (
-        getattr(req, "is_prefill_chunk", False)
-        or req.num_computed_tokens < req.num_prompt_tokens
-    ):
+    if not _decoding(req):
         return None
     c = Cand(
         req.request_id,
@@ -402,51 +423,73 @@ def _cand(
 
 
 def cand_from_request(
-    req: Any, cfg: Optional[DecodeRegulationConfig] = None, now: Optional[float] = None
+    req: Any, cfg: DecodeRegulationConfig, now: Optional[float] = None
 ) -> Optional[Cand]:
     """A ``Cand`` for a running vLLM request in the decode phase, else None.
 
     With ``cfg.deadline`` set, an interactive request also gets ``tau_ms``: the
     per-token time it can still afford against its end-to-end deadline, taken
-    at ``max_tokens`` (``now``: wall-clock seconds, as ``req.arrival_time``)."""
+    at ``max_tokens`` (``now``: wall-clock seconds, as ``req.arrival_time``).
+    It is not positive once the deadline has passed."""
     now_ms = (time.time() if now is None else now) * 1e3
     return _cand(req, _static_from_request(req, cfg), cfg, now_ms)
 
 
-def vllm_skip_unsupported(scheduler_cls: Any, request_cls: Any) -> str:
-    """Why vLLM's scheduler cannot carry the skip, or "" if it can.
+def request_fields(cfg: DecodeRegulationConfig) -> tuple:
+    """The vLLM ``Request`` fields regulation reads or writes under ``cfg``."""
+    fields = ("next_decode_eligible_step",)
+    if cfg.priority_min is not None:
+        return fields + ("priority",)
+    return fields + ("session_id",)
+
+
+def _request_sets(request_cls: Any, attr: str) -> str:
+    """ "" if ``request_cls.__init__`` (or one it calls through ``super()``) sets
+    ``self.<attr>``, else why not."""
+    assign = re.compile(rf"self\.{attr}\b\s*(:[^=\n]*)?=(?!=)")
+    for cls in request_cls.__mro__:
+        if cls is object:
+            break
+        init = cls.__dict__.get("__init__")
+        if init is None:
+            continue
+        src = inspect.getsource(init)
+        if assign.search(src):
+            return ""
+        if "super().__init__" not in src and "super(" not in src:
+            return (
+                f"vLLM Request has no {attr} "
+                f"({cls.__module__}.{cls.__qualname__}.__init__ "
+                "does not call super().__init__)"
+            )
+    return f"vLLM Request has no {attr}"
+
+
+def vllm_skip_unsupported(
+    scheduler_cls: Any,
+    request_cls: Any,
+    fields: Iterable[str] = ("next_decode_eligible_step",),
+) -> str:
+    """Why vLLM's scheduler cannot carry regulation, or "" if it can.
 
     The skip relies on vLLM internals that are not a public API: ``Request`` sets
     ``next_decode_eligible_step``, and ``Scheduler.schedule()`` increments
-    ``current_step`` before its running loop compares the two. A vLLM upgrade that
-    changes either disables regulation (stock scheduling) instead of failing.
+    ``current_step`` before its running loop compares the two. Classification
+    reads ``Request.priority`` or ``Request.session_id`` (``fields``, from
+    ``request_fields``). A vLLM upgrade that changes any of these disables
+    regulation (stock scheduling) instead of failing.
 
     ``request_cls`` may be a plugin's subclass of vLLM's ``Request`` (vLLM-Omni
-    swaps in ``OmniRequest``): the field is checked on the class that sets it, and
+    swaps in ``OmniRequest``): each field is checked on the class that sets it, and
     every subclass ``__init__`` above it must call ``super().__init__``."""
     try:
         sched_src = inspect.getsource(scheduler_cls.schedule)
-        owner = None
-        for cls in request_cls.__mro__:
-            if cls is object:
-                break
-            init = cls.__dict__.get("__init__")
-            if init is None:
-                continue
-            src = inspect.getsource(init)
-            if "self.next_decode_eligible_step" in src:
-                owner = cls
-                break
-            if "super().__init__" not in src and "super(" not in src:
-                return (
-                    "vLLM Request has no next_decode_eligible_step "
-                    f"({cls.__module__}.{cls.__qualname__}.__init__ "
-                    "does not call super().__init__)"
-                )
+        for attr in fields:
+            missing = _request_sets(request_cls, attr)
+            if missing:
+                return missing
     except (OSError, TypeError, AttributeError) as e:
         return f"cannot read the vLLM scheduler source to verify the skip ({e})"
-    if owner is None:
-        return "vLLM Request has no next_decode_eligible_step"
     inc = sched_src.find("self.current_step += 1")
     cmp = sched_src.find("self.current_step < request.next_decode_eligible_step")
     if inc < 0 or cmp < 0:
@@ -467,8 +510,9 @@ else:
 class DecodeRegulationMixin(_SchedulerHost):
     """Applies ``DecodeRegulationPolicy`` to a vLLM (Async)Scheduler; mix in before the scheduler.
 
-    Expects the host to provide ``running``, ``current_step``, ``schedule()`` and
-    ``update_from_output()`` with vLLM semantics."""
+    Expects the host to provide ``running``, ``waiting``, ``current_step``,
+    ``max_num_scheduled_tokens``, ``schedule()`` and ``update_from_output()`` with
+    vLLM semantics, and ``_bench_active`` as ``InstrumentedScheduler`` does."""
 
     def _reg_init(
         self,
@@ -491,12 +535,17 @@ class DecodeRegulationMixin(_SchedulerHost):
         self._reg_policy = DecodeRegulationPolicy(self._reg_cfg)
         self._reg_pending: deque = (
             deque()
-        )  # (output id, t_sched, pred_ms, decode_only, decision)
+        )  # (output id, t_sched, raw_ms, pred_ms, decode_only, decision, n, ctx)
         self._reg_last_update = 0.0
         self._reg_trace = None
         if self._reg_cfg.enabled and self._reg_cfg.trace_path:
+            # One file per data-parallel rank: concurrent appends from several
+            # EngineCores would interleave and tear lines.
+            path = self._reg_cfg.trace_path
+            if dp_rank:
+                path = f"{path}.dp{dp_rank}"
             try:
-                self._reg_trace = open(self._reg_cfg.trace_path, "a")
+                self._reg_trace = open(path, "a")
             except OSError as e:
                 logger.warning("decode_regulation trace disabled: %s", e)
         self._reg_stats = _Stats()
@@ -524,26 +573,37 @@ class DecodeRegulationMixin(_SchedulerHost):
                 )
 
     def _reg_apply(self) -> Optional[Decision]:
-        if not self._reg_cfg.enabled or getattr(self, "_bench_active", False):
+        if not self._reg_cfg.enabled or self._bench_active:
             return None
         t_start = time.perf_counter()
-        by_id = {}
-        cands = []
         cfg, static = self._reg_cfg, self._reg_static
-        now_ms = time.time() * 1e3
+        n_interactive = n_managed = 0
         for req in self.running:
             st = static.get(req.request_id)
             if st is None:
                 st = static[req.request_id] = _static_from_request(req, cfg)
-            c = _cand(req, st, cfg, now_ms)
-            if c is not None:
-                cands.append(c)
-                by_id[c.req_id] = req
+            if _decoding(req):
+                if st.interactive:
+                    n_interactive += 1
+                else:
+                    n_managed += 1
         if len(static) > 2 * len(self.running) + 64:
             live = {req.request_id for req in self.running}
             for rid in [r for r in static if r not in live]:
                 del static[rid]
-        d = self._reg_policy.decide(cands, self._reg_prefill_estimate())
+        by_id = {}
+        if not n_interactive or not n_managed:
+            # The common case under agent-only load: decide without per-request state.
+            d = self._reg_policy.idle(n_interactive, n_managed)
+        else:
+            cands = []
+            now_ms = time.time() * 1e3
+            for req in self.running:
+                c = _cand(req, static[req.request_id], cfg, now_ms)
+                if c is not None:
+                    cands.append(c)
+                    by_id[c.req_id] = req
+            d = self._reg_policy.decide(cands, self._reg_prefill_estimate())
         if d.skip and self._reg_cfg.mode != "observe":
             # schedule() increments current_step first, so this skips exactly one step.
             nxt = self.current_step + 2
@@ -566,7 +626,7 @@ class DecodeRegulationMixin(_SchedulerHost):
         then waiting prompts, capped at the step's token budget."""
         if not any(self._reg_cfg.prefill_coeffs):
             return 0
-        budget = getattr(self, "max_num_scheduled_tokens", 0) or 8192
+        budget = self.max_num_scheduled_tokens
         tokens = 0
         for req in self.running:
             if req.num_computed_tokens < req.num_prompt_tokens:
@@ -580,7 +640,10 @@ class DecodeRegulationMixin(_SchedulerHost):
         return tokens
 
     def _reg_after_schedule(self, output: Any, d: Optional[Decision]) -> None:
-        if d is None or output.total_num_scheduled_tokens <= 0:
+        if d is None:
+            return
+        self._reg_policy.note_unscheduled(output.num_scheduled_tokens)
+        if output.total_num_scheduled_tokens <= 0:
             return
         running = {r.request_id: r for r in self.running}
         n = ctx = 0
@@ -592,9 +655,10 @@ class DecodeRegulationMixin(_SchedulerHost):
             r = running.get(rid)
             if r is not None:
                 n, ctx = n + 1, ctx + r.num_computed_tokens
-        pred = self._reg_policy.predict(n, ctx)
+        raw = self._reg_policy.predict_raw(n, ctx)
+        pred = self._reg_policy.bias * raw
         self._reg_pending.append(
-            (id(output), time.monotonic(), pred, decode_only, d, n, ctx)
+            (id(output), time.monotonic(), raw, pred, decode_only, d, n, ctx)
         )
         self._reg_stats.on_decision(d, self._reg_policy)
 
@@ -606,11 +670,11 @@ class DecodeRegulationMixin(_SchedulerHost):
             return  # an empty output (never recorded)
         while self._reg_pending[0][0] != id(output):
             self._reg_pending.popleft()
-        _, t_sched, pred, decode_only, d, n, ctx = self._reg_pending.popleft()
+        _, t_sched, raw, pred, decode_only, d, n, ctx = self._reg_pending.popleft()
         actual = (now - max(t_sched, self._reg_last_update)) * 1e3
         self._reg_last_update = now
         if decode_only and n:
-            self._reg_policy.observe(pred, actual)
+            self._reg_policy.observe(raw, actual)
             if self._reg_metrics is not None:
                 self._reg_metrics.bias.set(self._reg_policy.bias)
             self._reg_stats.on_step(pred, actual)

@@ -23,6 +23,7 @@ from vllm.v1.request import Request
 from dynamo.vllm.decode_regulation import (
     DecodeRegulationConfig,
     DecodeRegulationMixin,
+    request_fields,
     vllm_skip_unsupported,
 )
 from dynamo.vllm.instrumented_scheduler import InstrumentedScheduler
@@ -33,23 +34,25 @@ logger = logging.getLogger(__name__)
 class DecodeRegulationScheduler(DecodeRegulationMixin, InstrumentedScheduler):
     def __init__(self, vllm_config, *args, **kwargs) -> None:
         super().__init__(vllm_config, *args, **kwargs)
+        cfg = DecodeRegulationConfig.from_env()
         unsupported = []
-        skip_unsupported = vllm_skip_unsupported(Scheduler, Request)
+        skip_unsupported = vllm_skip_unsupported(
+            Scheduler, Request, request_fields(cfg)
+        )
         if skip_unsupported:
             unsupported.append(skip_unsupported)
-        if getattr(self, "use_pp", False):
+        # Read directly: a vLLM rename must fail here, not pass as "supported".
+        if self.use_pp:
             unsupported.append(
                 "pipeline parallelism (placeholders may be non-zero on rejoin)"
             )
-        if getattr(vllm_config, "speculative_config", None) is not None:
+        if vllm_config.speculative_config is not None:
             unsupported.append(
                 "speculative decoding (skipped requests keep draft placeholders)"
             )
-        model = getattr(
-            getattr(vllm_config, "model_config", None), "served_model_name", ""
-        )
+        model = vllm_config.model_config.served_model_name
         self._reg_init(
-            DecodeRegulationConfig.from_env(),
+            cfg,
             unsupported="; ".join(unsupported),
             model_name=model if isinstance(model, str) else str(model),
             # InstrumentedScheduler resolves the rank vLLM zeroes under external DP.
