@@ -37,8 +37,8 @@ use dynamo_runtime::traits::DistributedRuntimeProvider;
 use crate::kv_router::{
     KV_EVENT_SUBJECT, WORKER_KV_INDEXER_BUFFER_SIZE, metrics::KvPublisherMetrics,
 };
-use dynamo_sync::indexer::start_worker_kv_query_endpoint;
-use dynamo_sync::membership::KvEventSource as DiscoveredKvEventSource;
+use dynamo_state_sync::indexer::start_worker_kv_query_endpoint;
+use dynamo_state_sync::membership::KvEventSource as DiscoveredKvEventSource;
 
 mod attachment_owner;
 mod batching;
@@ -57,7 +57,7 @@ pub use zmq_recovery::{KvStreamCommand, KvStreamStatus, ZmqRecoveryConfig};
 pub use attachment_owner::{KvStateAttachmentDescriptor, KvStateAttachmentOwner};
 
 use dynamo_kv_events::zmq_wire::EventDedupPolicy;
-pub use dynamo_sync::membership::kv_state_agent::KvStateIngressProtocol;
+pub use dynamo_state_sync::membership::kv_state_agent::KvStateIngressProtocol;
 #[cfg(test)]
 use event_processor::run_event_processor_loop;
 use event_processor::start_event_processor;

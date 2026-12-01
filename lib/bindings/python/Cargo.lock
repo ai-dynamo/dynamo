@@ -2482,7 +2482,7 @@ dependencies = [
  "dynamo-scheduler",
  "dynamo-session-affinity",
  "dynamo-slot-tracker",
- "dynamo-sync",
+ "dynamo-state-sync",
  "dynamo-tokenizers",
  "dynamo-tokens",
  "dynamo-worker-selection",
@@ -2828,7 +2828,7 @@ dependencies = [
  "dynamo-scheduler",
  "dynamo-sglang-sidecar",
  "dynamo-sidecar-common",
- "dynamo-sync",
+ "dynamo-state-sync",
  "dynamo-trtllm-sidecar",
  "dynamo-vllm-sidecar",
  "dynamo-worker-selection",
@@ -3137,20 +3137,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "dynamo-structural-tag"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8350d3089f5f140c6f8dfcdbdf77b2c1e97b0bcc1b67b4d32a06a41426ea7085"
-dependencies = [
- "anyhow",
- "jsonschema",
- "regex",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "dynamo-sync"
+name = "dynamo-state-sync"
 version = "1.8.0"
 dependencies = [
  "anyhow",
@@ -3181,6 +3168,19 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "dynamo-structural-tag"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8350d3089f5f140c6f8dfcdbdf77b2c1e97b0bcc1b67b4d32a06a41426ea7085"
+dependencies = [
+ "anyhow",
+ "jsonschema",
+ "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3237,7 +3237,7 @@ dependencies = [
  "dynamo-model-card",
  "dynamo-runtime",
  "dynamo-sidecar-common",
- "dynamo-sync",
+ "dynamo-state-sync",
  "futures",
  "hmac 0.12.1",
  "prost 0.13.5",

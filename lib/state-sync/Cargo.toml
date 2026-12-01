@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [package]
-name = "dynamo-sync"
+name = "dynamo-state-sync"
 description = "Keeps a Dynamo router's view of its workers up to date: KV index ingest and recovery, slot-tracker replica sync, worker load, and KV event-source membership"
 version.workspace = true
 edition.workspace = true

@@ -59,7 +59,7 @@ use crate::{
     kv_router::{WORKER_KV_INDEXER_BUFFER_SIZE, metrics::kv_publisher_metrics},
     utils::zmq::{MultipartMessage, SubSocket, connect_sub_socket, multipart_message},
 };
-use dynamo_sync::{
+use dynamo_state_sync::{
     direct_zmq_sub_pool::{DirectZmqSubPool, DirectZmqSubRegistration, RawZmqFrames},
     indexer::{KvStateAgentStatusCell, start_worker_kv_query_endpoint_with_status},
     membership::kv_state_agent::{

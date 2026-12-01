@@ -32,7 +32,7 @@ use dynamo_frontend_protocols::worker::llm_backend::{
 };
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::{model_card::ModelDeploymentCard, request_template::RequestTemplate};
-use dynamo_sync::{
+use dynamo_state_sync::{
     indexer::{preprocessed_multimodal_cache_keys, try_build_cache_indexer},
     load::RoutingLoadContext,
 };
@@ -637,8 +637,8 @@ mod tests {
             .unwrap();
         let load_context = RoutingLoadContext::start(
             client.clone(),
-            dynamo_sync::load::RouterLoadSource::Aggregated,
-            dynamo_sync::load::LoadThresholdHandle::new(Default::default()),
+            dynamo_state_sync::load::RouterLoadSource::Aggregated,
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
             &distributed.child_token(),
             None,
         )

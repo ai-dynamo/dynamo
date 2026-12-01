@@ -80,7 +80,7 @@ pub use routing_host::{
 
 use crate::worker_type::WorkerType;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
-use dynamo_sync::{
+use dynamo_state_sync::{
     indexer::{self, Indexer, KvEventSourceRequirement},
     load::SchedulerLoadSender,
     membership::KvSourceMembershipWatch,
@@ -917,7 +917,7 @@ impl KvRouter {
         });
 
         let client_for_registration = client.clone();
-        let registration_availability_provider: dynamo_sync::metrics::RegistrationAvailabilityProvider =
+        let registration_availability_provider: dynamo_state_sync::metrics::RegistrationAvailabilityProvider =
             Arc::new(move || client_for_registration.available_instance_ids());
 
         let client_for_availability = client.clone();
@@ -2864,7 +2864,7 @@ mod tests {
         let endpoint = component.endpoint("backend");
         let client = endpoint.client().await.unwrap();
         let (_tx, workers) = watch::channel(HashMap::from([(7, ModelRuntimeConfig::default())]));
-        let membership = dynamo_sync::membership::KvSourceMembershipCoordinator::start(
+        let membership = dynamo_state_sync::membership::KvSourceMembershipCoordinator::start(
             endpoint.id(),
             workers.clone(),
             component.drt().discovery(),

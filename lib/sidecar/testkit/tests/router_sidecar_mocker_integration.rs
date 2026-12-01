@@ -20,7 +20,7 @@ use dynamo_sidecar_testkit::{
         StreamPoint,
     },
 };
-use dynamo_sync::load::LoadThresholdHandle;
+use dynamo_state_sync::load::LoadThresholdHandle;
 use futures::StreamExt;
 use serde_json::{Value, json};
 

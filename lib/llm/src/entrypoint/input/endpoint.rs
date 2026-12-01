@@ -218,7 +218,7 @@ mod tests {
 
     use super::*;
     use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
-    use dynamo_sync::sequence::ActiveSequenceEventPublisher;
+    use dynamo_state_sync::sequence::ActiveSequenceEventPublisher;
 
     struct SyntheticExecutionContext;
 

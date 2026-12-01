@@ -37,7 +37,7 @@ use crate::{
 };
 use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
-use dynamo_sync::load::RoutingLoadContext;
+use dynamo_state_sync::load::RoutingLoadContext;
 
 /// The transport a [`RoutingHost`] sends through.
 type LlmPushRouter = PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>;

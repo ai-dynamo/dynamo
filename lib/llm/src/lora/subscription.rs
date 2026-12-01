@@ -3,7 +3,7 @@
 
 use dynamo_lora::LoadEstimator;
 use dynamo_runtime::{component::Endpoint, traits::DistributedRuntimeProvider};
-use dynamo_sync::sequence::{RuntimeSequenceSubscriber, SequenceSubscriber};
+use dynamo_state_sync::sequence::{RuntimeSequenceSubscriber, SequenceSubscriber};
 use std::{sync::Arc, time::Duration};
 
 pub trait LoadEstimatorSubscription {
@@ -80,7 +80,7 @@ mod tests {
     use dynamo_slot_tracker::host::{
         ActiveSequenceEvent, ActiveSequenceEventBatch, ActiveSequenceEventData,
     };
-    use dynamo_sync::sequence::ACTIVE_SEQUENCES_SUBJECT;
+    use dynamo_state_sync::sequence::ACTIVE_SEQUENCES_SUBJECT;
     fn lora_event(
         request_id: &str,
         lora_name: Option<&str>,

@@ -21,7 +21,7 @@ use crate::{
 };
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
-use dynamo_sync::runtime_configs::RuntimeConfigWatch;
+use dynamo_state_sync::runtime_configs::RuntimeConfigWatch;
 
 fn policy(request: &PreprocessedRequest) -> RequestPolicy {
     let version = request.routing.as_ref().and_then(|routing| {

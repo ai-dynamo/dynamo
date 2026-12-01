@@ -76,13 +76,13 @@ use crate::scheduler_load::SCHEDULER_LOAD_SUBJECT;
 use crate::utils::retry::{Backoff, FailureStreak};
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 #[cfg(feature = "ckf-diagnostics")]
-use dynamo_sync::indexer::WorkerQueryHealthSnapshot;
-use dynamo_sync::indexer::{
+use dynamo_state_sync::indexer::WorkerQueryHealthSnapshot;
+use dynamo_state_sync::indexer::{
     DEFAULT_RECOVERY_ATTEMPT_TIMEOUT, RecoverySupervisor, TargetFaultDisposition,
     start_target_subscriber,
 };
-use dynamo_sync::load::metrics_subscriber::KvMetricsSubscriber;
-use dynamo_sync::membership::{
+use dynamo_state_sync::load::metrics_subscriber::KvMetricsSubscriber;
+use dynamo_state_sync::membership::{
     KvSourceMembershipCoordinator, KvSourceMembershipView, KvSourceMembershipWatch,
 };
 
@@ -2763,7 +2763,7 @@ mod tests {
 
     use super::super::actor::ActorFaultCategory;
     use super::*;
-    use dynamo_sync::membership::{KvEventSource, KvSourceMembership};
+    use dynamo_state_sync::membership::{KvEventSource, KvSourceMembership};
 
     #[test]
     fn publication_capacity_rejects_ckf_larger_than_cbi1() {
@@ -2893,7 +2893,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let source = dynamo_sync::membership::KvEventSource {
+        let source = dynamo_state_sync::membership::KvEventSource {
             kv_state_endpoint: endpoint.clone(),
             worker,
             publisher_id: publisher.publisher_id(),
