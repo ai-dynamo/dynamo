@@ -1054,6 +1054,17 @@ pub struct RouterLookupResult {
     /// Every request was recorded as a routing decision on a predict-on-route side indexer.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub records_decisions: bool,
+    /// Slots in the checkpoint table's Device filter at the end of a hybrid run. The table
+    /// starts at 262,144 slots and is rebuilt larger as Device checkpoints crowd it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_filter_slots: Option<usize>,
+}
+
+/// What a routed run was, read from its router before the router is dropped.
+struct RoutedRun {
+    hybrid: bool,
+    records_decisions: bool,
+    device_filter_slots: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1432,9 +1443,13 @@ pub async fn run_open_loop<T: SyncIndexer>(
         aggregate_issuer_outputs(issuer_outputs, operation_count, producer_stop_ns);
     let backend_timing_report = KvIndexerInterface::timing_report(indexer.as_ref());
     // The lower tier's footprint, measured with CRTC already dropped. The router shares both.
-    let routed = router
-        .as_deref()
-        .map(|router| (router.hybrid, router.records_decisions));
+    let routed = router.as_deref().map(|router| RoutedRun {
+        hybrid: router.hybrid,
+        records_decisions: router.records_decisions,
+        device_filter_slots: router
+            .checkpoint_table()
+            .map(|table| table.group_residency().device_filter_slots()),
+    });
     drop(router);
     drop(indexer);
     let lower_tier = match lower_tier.map(Arc::into_inner) {
@@ -1501,8 +1516,7 @@ fn analyze_result(
     snapshot: dynamo_kv_indexer::host::ThreadPoolObservationSnapshot,
     backend_timing_report: String,
     lower_tier: Option<(Footprint, u64)>,
-    // A routed run: whether it is hybrid, and whether it records routing decisions.
-    routed: Option<(bool, bool)>,
+    routed: Option<RoutedRun>,
 ) -> OpenLoopResult {
     let IssuerAnalysisInput {
         records,
@@ -1702,13 +1716,14 @@ fn analyze_result(
         }
     });
 
-    let router_lookup = routed.map(|(hybrid, records_decisions)| {
+    let router_lookup = routed.map(|run| {
         let completions = query_completions.iter().flatten();
         RouterLookupResult {
             device_hit_queries: completions.clone().filter(|c| c.device_blocks > 0).count(),
             device_blocks: completions.map(|c| c.device_blocks).sum(),
-            checkpoints: hybrid.then_some(totals.checkpoints),
-            records_decisions,
+            checkpoints: run.hybrid.then_some(totals.checkpoints),
+            records_decisions: run.records_decisions,
+            device_filter_slots: run.device_filter_slots,
         }
     });
 

@@ -1425,6 +1425,16 @@ async fn mooncake_hybrid_open_loop_credits_only_checkpointed_prefixes() -> anyho
             .router_lookup
             .expect("a routed run reports its lookups");
         assert!(!router.records_decisions);
+        // A hybrid run reports its filter: built with the first Device checkpoint.
+        let published_device = matches!(
+            policy,
+            Some(CheckpointPolicy::StoreEnd | CheckpointPolicy::EveryBlock)
+        );
+        assert_eq!(
+            router.device_filter_slots,
+            policy.map(|_| if published_device { 1 << 18 } else { 0 }),
+            "{policy:?}"
+        );
         assert_eq!(router.device_blocks > 0, credited, "{policy:?}");
         assert_eq!(router.device_hit_queries > 0, credited, "{policy:?}");
         let published = router

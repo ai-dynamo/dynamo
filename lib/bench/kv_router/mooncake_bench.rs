@@ -576,6 +576,9 @@ fn print_open_loop_result(result: &OpenLoopResult) {
                 checkpoints.stored_events, checkpoints.removed_events, checkpoints.live_memberships,
             );
         }
+        if let Some(slots) = router.device_filter_slots {
+            println!("Checkpoint filter: {slots} slots at the end");
+        }
         if router.records_decisions {
             println!("Routing decisions: every request recorded on the side indexer");
         }

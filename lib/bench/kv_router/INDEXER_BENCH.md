@@ -312,7 +312,9 @@ cargo bench --package dynamo-bench --bench mooncake_bench \
 
 `router_lookup.checkpoints` in the result reports the checkpoint stream: its
 events and blocks, one event per checkpoint change, and the checkpoints live on device at the
-end. The `total_*` fields and throughputs stay attention-only. For the cost of
+end. `router_lookup.device_filter_slots` is the size of the checkpoint table's
+Device filter at the end: it starts at 262,144 slots and is rebuilt larger as
+Device checkpoints crowd it. The `total_*` fields and throughputs stay attention-only. For the cost of
 the checkpoint logic, compare against a `--router-lookup` run of the same
 trace without the flag.
 
