@@ -230,7 +230,6 @@ def test_sglang_disagg_max_logprobs_keeps_vocab_below_cap():
 
 
 def test_disagg_max_logprobs_matches_sglang_metadata_buffer():
-    # Fails when an SGLang bump changes the disaggregation buffer size.
     disagg_utils = pytest.importorskip("sglang.srt.disaggregation.utils")
     default = (
         inspect.signature(disagg_utils.MetadataBuffers.__init__)
