@@ -8,10 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dynamo_backend_common::DynamoError;
+use dynamo_backend_common::error::connection_timeout;
 use dynamo_llm::grpc::service::kserve::inference;
-use dynamo_sidecar_common::{
-    GrpcEndpoint, GrpcTransportConfig, HttpEndpoint, connection_timeout, protocol_error,
-};
+use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint, protocol_error};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::grpc::GrpcClient;
@@ -91,7 +90,7 @@ impl TritonClient {
             .chain(http.map(Transport::Http))
             .collect();
         if transports.is_empty() {
-            return Err(dynamo_sidecar_common::invalid_argument(
+            return Err(dynamo_backend_common::error::invalid_argument(
                 "at least one of `--grpc` and `--http` is required",
             ));
         }

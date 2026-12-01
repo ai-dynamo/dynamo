@@ -4,6 +4,8 @@
 [workspace]
 members = [
     "lib/llm",
+    "lib/frontend-protocols",
+    "lib/model-card",
     "lib/lora",
     "lib/rl",
     "lib/runtime",
@@ -36,8 +38,8 @@ members = [
     "lib/router-plugins/catalog",
     "lib/router-plugins/builtin",
     "lib/generate-format-catalog",
-    "lib/generate-formats/sglang",
-    "lib/generate-formats/vllm",
+    "lib/backends/sglang",
+    "lib/backends/vllm",
     "examples/router/custom-policy-example/soft-pin-repin",
     "examples/router/custom-policy-example/simple-filter-score-pick",
     "examples/router/custom-policy-example/catalog",
@@ -87,14 +89,16 @@ dynamo-runtime = { path = "lib/runtime", version = "1.8.0" }
 dynamo-global-discovery-client = { path = "lib/global-discovery-client", version = "1.8.0" }
 dynamo-llm = { path = "lib/llm", version = "1.8.0", default-features = false }
 dynamo-lora = { path = "lib/lora", version = "1.8.0" }
-dynamo-sglang-generate = { path = "lib/generate-formats/sglang", version = "1.8.0" }
-dynamo-vllm-generate = { path = "lib/generate-formats/vllm", version = "1.8.0" }
+dynamo-sglang = { path = "lib/backends/sglang", version = "1.8.0" }
+dynamo-vllm = { path = "lib/backends/vllm", version = "1.8.0" }
 dynamo-rl = { path = "lib/rl", version = "1.8.0" }
 dynamo-tokenizers = { version = "=4.3.1" }
 dynamo-renderer = { version = "=10.4.3" }
 dynamo-tokens = { path = "lib/tokens", version = "1.8.0" }
 dynamo-truthy = { path = "lib/truthy", version = "1.8.0" }
 dynamo-error = { path = "lib/error", version = "1.8.0" }
+dynamo-frontend-protocols = { path = "lib/frontend-protocols", version = "1.8.0" }
+dynamo-model-card = { path = "lib/model-card", version = "1.8.0" }
 dynamo-metrics = { path = "lib/metrics", version = "1.8.0" }
 dynamo-data-gen = { path = "lib/data-gen", version = "1.8.0" }
 dynamo-admission = { path = "lib/router/admission", version = "1.8.0" }
