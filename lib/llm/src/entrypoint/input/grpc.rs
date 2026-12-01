@@ -7,14 +7,16 @@ use std::sync::Arc;
 use crate::{
     discovery::{ModelManager, ModelWatcher},
     engines::StreamingEngineAdapter,
-    entrypoint::{EngineConfig, RouterConfig, input::common},
+    entrypoint::{EngineConfig, input::common},
     grpc::service::kserve,
-    http::service::metrics::Metrics,
-    local_model::runtime_config::TokenizerBackend,
     namespace::NamespaceFilter,
-    types::openai::chat_completions::{
-        NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
-    },
+};
+use dynamo_frontend_protocols::types::openai::chat_completions::{
+    NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
+};
+use dynamo_metrics::request::Metrics;
+use dynamo_model_card::{
+    local_model::runtime_config::TokenizerBackend, router_config::RouterConfig,
 };
 use dynamo_runtime::DistributedRuntime;
 
@@ -23,8 +25,14 @@ pub async fn run(
     distributed_runtime: DistributedRuntime,
     engine_config: EngineConfig,
 ) -> anyhow::Result<()> {
+    let router_config = engine_config.local_model().router_config();
     crate::kv_router::plugins::RouterPluginBuilder::default()
-        .validate_config(&engine_config.local_model().router_config().kv_router_config)?;
+        .validate_config(&router_config.kv_router_config)?;
+    crate::kv_router::check_hint_policies_route_on_kv_path(
+        router_config.router_mode,
+        &router_config.kv_router_config,
+        &crate::kv_router::EVERY_ROLE,
+    )?;
 
     let mut grpc_service_builder = kserve::KserveService::builder()
         .port(engine_config.local_model().http_port()) // [WIP] generalize port..
@@ -167,7 +175,7 @@ async fn run_watcher(
     let discovery = runtime.discovery();
     let discovery_stream = discovery
         .list_and_watch(
-            dynamo_runtime::discovery::DiscoveryQuery::AllModels,
+            namespace_filter.model_query(),
             Some(runtime.primary_token()),
         )
         .await?;
@@ -188,7 +196,8 @@ async fn run_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{engines::make_echo_engine, local_model::LocalModelBuilder};
+    use crate::engines::make_echo_engine;
+    use dynamo_model_card::local_model::LocalModelBuilder;
     use dynamo_runtime::{Runtime, distributed::DistributedConfig};
     use std::time::Duration;
 

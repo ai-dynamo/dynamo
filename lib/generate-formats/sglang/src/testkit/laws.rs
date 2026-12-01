@@ -10,8 +10,8 @@
 use std::sync::Arc;
 
 use crate::response_merge::{Assembler, RuleSet};
+use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_llm::generate_format::{ClientRequest, Opened, SharedFormat};
-use dynamo_llm::protocols::common::llm_backend::LLMEngineOutput;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
@@ -291,7 +291,7 @@ impl Harness {
                 let mut exchange = bound.exchange;
                 for value in values {
                     let output = LLMEngineOutput {
-                        engine_data: Some(json!({ crate::RESPONSE_KEY: value })),
+                        engine_data: Some(Box::new(json!({ crate::RESPONSE_KEY: value }))),
                         ..Default::default()
                     };
                     let _ = exchange.chunk(output, prefill, &mut |_| {});

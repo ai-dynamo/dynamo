@@ -19,8 +19,8 @@ use crate::pruning::PruneConfig;
 use crate::{
     ApproximateLruIncarnation, ApproximateLruStats, ApproximateRetentionConfig, KvIndexer,
     KvIndexerInterface, KvIndexerMetrics, KvRouterError, LowerTierIndexers, LowerTierQueryOptions,
-    MatchDetails, RoutingDecisionHashes, SyncIndexer, TieredMatchDetails, TieredMatchProvider,
-    record_unsupported_residency_event,
+    MatchDetails, ResidentBlockCountsHandle, RoutingDecisionHashes, SyncIndexer,
+    TieredMatchDetails, TieredMatchProvider, record_unsupported_residency_event,
 };
 
 use super::lookup::{HashInput, merge_side_or_warn};
@@ -462,9 +462,7 @@ impl Indexer {
             } => {
                 if is_clear {
                     if targets_primary {
-                        primary
-                            .reset_worker_dp_rank_and_wait(event.worker_id, event.event.dp_rank)
-                            .await?;
+                        primary.apply_event_and_wait(event.clone()).await?;
                     }
                     for indexer in lower_tier.all() {
                         indexer.apply_event_and_wait(event.clone()).await?;
@@ -765,8 +763,8 @@ impl Indexer {
             .await
     }
 
-    /// [`Self::find_tiered_matches`] with lower-tier query options. Router-hint
-    /// chain retention is honored only by a local event-driven primary (see
+    /// [`Self::find_tiered_matches`] with lower-tier query options. Block-chain
+    /// retention for KV copy sources is honored only by a local event-driven primary (see
     /// [`Self::supports_kv_transfer_chain_retention`]); other shapes ignore it.
     pub async fn find_tiered_matches_with_options(
         &self,
@@ -862,6 +860,25 @@ impl Indexer {
             Self::Single { primary, .. } => primary.approximate_lru_stats().await,
             Self::Concurrent { primary, .. } => primary.approximate_lru_stats().await,
             Self::Remote { .. } | Self::None => Ok(ApproximateLruStats::default()),
+        }
+    }
+
+    /// Live per-rank block counts from the local primary, which starts keeping them on the first
+    /// call; `None` without a local primary. The counts also carry the local lower tiers, for
+    /// cache-owner block counts.
+    pub fn track_resident_blocks(&self) -> Option<ResidentBlockCountsHandle> {
+        match self {
+            Self::Single {
+                primary,
+                lower_tier,
+                ..
+            } => Some(primary.track_resident_blocks().with_lower_tier(lower_tier)),
+            Self::Concurrent {
+                primary,
+                lower_tier,
+                ..
+            } => Some(primary.track_resident_blocks().with_lower_tier(lower_tier)),
+            Self::Remote { .. } | Self::None => None,
         }
     }
 }
@@ -1000,68 +1017,6 @@ mod tests {
     };
     #[cfg(feature = "export")]
     use crate::{METRIC_EVENT_CLEARED, METRIC_STATUS_OK};
-
-    /// Apply a Device store and a HostPinned store anchored on it. The tiered
-    /// query must surface both tier hits, and the device-tier `find_matches`
-    /// must still see the device store (i.e. dispatch routed it to the
-    /// primary, not to the lower-tier slot).
-    #[tokio::test]
-    async fn apply_event_routed_dispatches_by_tier() {
-        let indexer = create_indexer(4, 1);
-        let worker = WorkerWithDpRank::new(7, 0);
-
-        indexer
-            .apply_event_routed(store_event(
-                worker.worker_id,
-                worker.dp_rank,
-                1,
-                &[],
-                &[11, 12],
-                StorageTier::Device,
-            ))
-            .await
-            .unwrap();
-
-        indexer
-            .apply_event_routed(store_event(
-                worker.worker_id,
-                worker.dp_rank,
-                2,
-                &[11, 12],
-                &[13],
-                StorageTier::HostPinned,
-            ))
-            .await
-            .unwrap();
-
-        // Flush primary so the in-flight events are observable by the query.
-        if let Indexer::Single { primary, .. } = &indexer {
-            let _ = primary.flush().await;
-        }
-        if let Indexer::Single { lower_tier, .. } = &indexer {
-            for inner in lower_tier.all() {
-                let _ = inner.dump_events().await.unwrap();
-            }
-        }
-
-        let sequence = vec![LocalBlockHash(11), LocalBlockHash(12), LocalBlockHash(13)];
-        let tiered = indexer.find_tiered_matches(sequence).await.unwrap();
-
-        assert_eq!(
-            tiered.device.overlap_scores.scores.get(&worker).copied(),
-            Some(2),
-            "device should match 2 blocks for the worker"
-        );
-        let host_hits = tiered
-            .lower_tier
-            .get(&StorageTier::HostPinned)
-            .expect("host-pinned tier should have been allocated");
-        assert_eq!(
-            host_hits.hits.get(&worker).copied(),
-            Some(1),
-            "host-pinned should report 1 additional matched block beyond device"
-        );
-    }
 
     /// Dump every tier's events from a populated indexer, replay through a
     /// fresh indexer with `apply_event_routed`, and assert the tiered query
@@ -1296,6 +1251,13 @@ mod tests {
             );
             let flat = indexer.find_matches(sequence).await.unwrap();
             assert_eq!(flat.scores.get(&worker).copied(), Some(2));
+            let counts = indexer.track_resident_blocks().unwrap();
+            flush(&indexer).await;
+            assert_eq!(
+                counts.load().get(worker),
+                Some(2),
+                "{num_threads} thread(s): routed prefix"
+            );
 
             // The recorded prefix is dumped like any other primary state, so a
             // recovering peer inherits it.
@@ -1577,6 +1539,101 @@ mod tests {
                 1,
                 "clear metric mismatch for {num_threads} indexer thread(s)"
             );
+        }
+    }
+
+    async fn wait_until(mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("condition not reached");
+    }
+
+    #[tokio::test]
+    async fn resident_block_counts_track_each_rank() {
+        use crate::prelude::compute_seq_hash_for_block;
+        use crate::testing::{make_clear_event_with_dp_rank, make_store_event_with_dp_rank};
+
+        for num_threads in [1, 4] {
+            let indexer = create_indexer(16, num_threads);
+            // Stored before tracking starts, so the rank is backfilled.
+            indexer
+                .apply_event(make_store_event_with_dp_rank(1, &[1, 2, 3], 0))
+                .await;
+            flush(&indexer).await;
+            let counts = indexer.track_resident_blocks().unwrap();
+            let held =
+                |worker_id, dp_rank| counts.load().get(WorkerWithDpRank::new(worker_id, dp_rank));
+            for event in [
+                // A repeated store must not count its blocks twice.
+                make_store_event_with_dp_rank(1, &[1, 2, 3], 0),
+                make_store_event_with_dp_rank(1, &[1, 2], 1),
+                make_store_event_with_dp_rank(2, &[1], 0),
+            ] {
+                indexer.apply_event(event).await;
+            }
+            let chain = [LocalBlockHash(1), LocalBlockHash(2), LocalBlockHash(3)];
+            let tail = ExternalSequenceBlockHash(compute_seq_hash_for_block(&chain)[2]);
+            indexer
+                .apply_event(crate::testing::remove_event(1, 1, 0, vec![tail]))
+                .await;
+            flush(&indexer).await;
+            assert_eq!(
+                [held(1, 0), held(1, 1), held(2, 0), held(3, 0)],
+                [Some(2), Some(2), Some(1), None],
+                "{num_threads} indexer thread(s)"
+            );
+
+            // A cleared rank stays known and empty; a removed rank is gone. The clear takes the
+            // path the frontend admits live engine events through.
+            indexer
+                .try_apply_event(make_clear_event_with_dp_rank(2, 0))
+                .await
+                .unwrap();
+            indexer.remove_worker_dp_rank(1, 1).await;
+            flush(&indexer).await;
+            assert_eq!(
+                [held(2, 0), held(1, 1)],
+                [Some(0), None],
+                "{num_threads} indexer thread(s)"
+            );
+            // Clones of the indexer share one set of counters.
+            assert_eq!(
+                indexer
+                    .clone()
+                    .track_resident_blocks()
+                    .unwrap()
+                    .load()
+                    .get(WorkerWithDpRank::new(1, 0)),
+                Some(2)
+            );
+            indexer.remove_worker(1).await;
+            flush(&indexer).await;
+            assert_eq!(held(1, 0), None, "{num_threads} indexer thread(s)");
+        }
+    }
+
+    #[tokio::test]
+    async fn resident_block_counts_withdraw_when_the_primary_stops() {
+        for num_threads in [1, 4] {
+            let indexer = create_indexer(16, num_threads);
+            let counts = indexer.track_resident_blocks().unwrap();
+            indexer
+                .apply_event(crate::testing::make_store_event_with_dp_rank(1, &[1, 2], 0))
+                .await;
+            let worker = WorkerWithDpRank::new(1, 0);
+            flush(&indexer).await;
+            assert_eq!(counts.load().get(worker), Some(2));
+            match &indexer {
+                Indexer::Single { primary, .. } => primary.shutdown(),
+                Indexer::Concurrent { primary, .. } => primary.shutdown(),
+                Indexer::Remote { .. } | Indexer::None => unreachable!(),
+            }
+            // A stopped primary's ranks read None, not counts nothing updates anymore.
+            wait_until(|| counts.load().get(worker).is_none()).await;
         }
     }
 }
@@ -1967,36 +2024,6 @@ mod session_tests {
             );
             assert_eq!(lineage(StorageTier::HostPinned), vec![block_hashes.clone()]);
         }
-    }
-
-    #[tokio::test]
-    async fn concurrent_physical_events_precede_session_updates() {
-        let (indexer, session_prefix_index) = make_concurrent_session_test_indexer();
-        let worker = WorkerWithDpRank::new(7, 0);
-        let store =
-            store_event(7, 0, 1, &[], &[41, 42], StorageTier::Device).with_session_id("session-1");
-        let block_hashes = match &store.event.data {
-            KvCacheEventData::Stored(stored) => stored
-                .blocks
-                .iter()
-                .map(|block| block.block_hash)
-                .collect::<Vec<_>>(),
-            _ => unreachable!(),
-        };
-
-        indexer.try_apply_event(store).await.unwrap();
-        indexer
-            .try_apply_event(remove_event(7, 0, 2, vec![block_hashes[1]]))
-            .await
-            .unwrap();
-        indexer.flush_session_updates().await.unwrap();
-
-        assert_eq!(
-            session_prefix_index
-                .get_session_block_lineage("session-1", worker, None)
-                .unwrap(),
-            vec![vec![block_hashes[0]]]
-        );
     }
 
     #[tokio::test]

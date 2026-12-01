@@ -9,7 +9,7 @@ use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_kv_hints::KvHint;
 use dynamo_kv_indexer::host::RoutingDecisionHashes;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
-use dynamo_runtime::{dynamo_nvtx_range, pipeline::Error};
+use dynamo_runtime::{dynamo_nvtx_keyed_range, nvtx, pipeline::Error};
 use dynamo_scheduler::host::{
     AdvisoryWorkerLoad, BookingHandle, RequestLifecycle, RouterConfigOverride, RoutingConstraints,
     RoutingEligibility,
@@ -18,12 +18,11 @@ use dynamo_session_affinity::host::WorkerAffinityTarget;
 
 use crate::{
     kv_router::{FindBestMatchAdmission, FindBestMatchOutcome, routing_host::RoutingHost},
-    preprocessor::PreprocessedRequest,
-    protocols::{
-        TokenIdType,
-        common::{preprocessor::RoutingHints, timing::RequestPhase},
-    },
     session_affinity::AffinityTarget,
+};
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_frontend_protocols::{
+    TokenIdType, request_state::tracker::RequestPhase, worker::preprocessor::RoutingHints,
 };
 
 #[cfg(test)]
@@ -46,6 +45,8 @@ pub(super) struct WorkerSelection {
     pub(super) routing_hashes: Option<RoutingDecisionHashes>,
     pub(super) kv_hint: Option<KvHint>,
     pub(super) request_lifecycle: Option<Box<RequestLifecycle>>,
+    /// Set by the request classifier; replaces the request's `priority` on dispatch.
+    pub(super) backend_priority: Option<i32>,
 }
 
 // Transient return value; `Routed` is moved into `WorkerSelection` right away.
@@ -103,6 +104,7 @@ struct BestMatchArgs<'a> {
     policy_class: Option<String>,
     session_context: Option<dynamo_router_protocol::session::SessionContext>,
     expected_output_tokens: Option<u32>,
+    needs_uncached_prefill: bool,
     affinity_target: Option<WorkerAffinityTarget>,
     pinned_worker: Option<WorkerWithDpRank>,
     allowed_worker_ids: Option<HashSet<WorkerId>>,
@@ -168,6 +170,7 @@ impl RoutingHost {
                 args.routing_constraints,
                 args.admission,
                 args.accounting_attribution,
+                args.needs_uncached_prefill,
             )
             .await?;
         match admitted.outcome {
@@ -194,6 +197,7 @@ impl RoutingHost {
                 routing_hashes,
                 kv_hint,
                 request_lifecycle: None,
+                backend_priority: admitted.backend_priority,
             })),
             FindBestMatchOutcome::QueueRejected { rejection } => {
                 Ok(SelectionOutcome::QueueRejected(rejection))
@@ -211,7 +215,8 @@ impl RoutingHost {
         is_query_only: bool,
         options: SelectionOptions,
     ) -> Result<SelectionOutcome, Error> {
-        let _nvtx_select = dynamo_nvtx_range!("route.select_worker");
+        let nvtx_key = nvtx::request_key(context_id);
+        let _nvtx_select = dynamo_nvtx_keyed_range!("route.select_worker", nvtx_key);
         let routing = request.routing.as_ref();
         let explicit_pin = pinned_worker_hint(phase, routing);
         let lora_name = routing.and_then(|routing| routing.lora_name.clone());
@@ -223,6 +228,8 @@ impl RoutingHost {
             .and_then(|routing| routing.strict_priority)
             .unwrap_or(0);
         let expected_output_tokens = routing.and_then(|routing| routing.expected_output_tokens);
+        let needs_uncached_prefill =
+            phase == RequestPhase::Aggregated && request.output_options.prompt_logprobs.is_some();
         let routing_constraints = routing
             .and_then(|routing| routing.routing_constraints.clone())
             .unwrap_or_default();
@@ -337,7 +344,7 @@ impl RoutingHost {
             },
         };
         let Some(pinned_worker) = pinned_worker else {
-            let _nvtx_kv = dynamo_nvtx_range!("route.kv_match");
+            let _nvtx_kv = dynamo_nvtx_keyed_range!("route.kv_match", nvtx_key);
             let selection = self
                 .select_best_match(BestMatchArgs {
                     accounting_attribution: crate::routing_policy::execution_requirements(request)
@@ -354,6 +361,7 @@ impl RoutingHost {
                     policy_class,
                     session_context,
                     expected_output_tokens,
+                    needs_uncached_prefill,
                     affinity_target: affinity_target
                         .map(|target| WorkerAffinityTarget::new(target.worker_id, target.dp_rank)),
                     pinned_worker: None,
@@ -424,6 +432,7 @@ impl RoutingHost {
             policy_class,
             session_context,
             expected_output_tokens,
+            needs_uncached_prefill,
             affinity_target: pin_is_affinity_only.then(|| pinned_worker.into()),
             pinned_worker: Some(pinned_worker),
             allowed_worker_ids,
@@ -513,13 +522,13 @@ mod tests {
     use dynamo_scheduler::host::{RoutingConstraints, RoutingEligibility, WorkerEligibilityError};
 
     use super::*;
-    use crate::{
-        local_model::runtime_config::ModelRuntimeConfig,
-        lora::{
-            filter::LoraFilter, routing::table::LoraRoutingTable, state_tracker::LoraStateTracker,
-        },
-        protocols::common::{preprocessor::RoutingHints, timing::RequestPhase},
+    use crate::lora::{
+        filter::LoraFilter, routing::table::LoraRoutingTable, state_tracker::LoraStateTracker,
     };
+    use dynamo_frontend_protocols::{
+        request_state::tracker::RequestPhase, worker::preprocessor::RoutingHints,
+    };
+    use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 
     fn runtime_config(capability: &str, scheme: &str) -> ModelRuntimeConfig {
         let mut config = ModelRuntimeConfig::default();

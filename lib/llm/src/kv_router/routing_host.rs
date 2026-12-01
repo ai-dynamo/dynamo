@@ -34,19 +34,20 @@ use crate::{
         KvRouter, metrics::RouterRequestMetrics, request_lease::RequestAttemptRelease,
         to_worker_selection_session_context,
     },
-    preprocessor::PreprocessedRequest,
-    protocols::common::{
-        FinishReason,
-        extensions::SessionAffinityId,
-        llm_backend::LLMEngineOutput,
-        preprocessor::owned_abort_error,
-        timing::{RequestPhase, RoutingData, WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL},
-    },
     routing_policy::{HostedCandidatePolicy, check_candidate_policy},
     session_affinity::{
         AffinityCoordinator, AffinityTarget, Hold, SessionAffinityMode, affinity_id,
         explicit_target, from_table, invalid_argument, subagent_group_affinity_id,
     },
+};
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_frontend_protocols::{
+    nvext::SessionAffinityId,
+    request_state::{
+        migration::owned_abort_error,
+        tracker::{RequestPhase, WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL},
+    },
+    worker::{FinishReason, llm_backend::LLMEngineOutput, timing::RoutingData},
 };
 
 mod builder;
@@ -57,7 +58,7 @@ mod kv_selection;
 mod occupancy;
 mod request_guard;
 
-pub(crate) use builder::hosted_picker;
+pub(crate) use builder::{EVERY_ROLE, check_hint_policies_route_on_kv_path, hosted_picker};
 pub use builder::{LlmDispatch, MultimodalCache, RoutingHostBuilder};
 use cancellation::{CleanupBudget, DispatchCancellation, StagedKv, await_with_cleanup_policy};
 pub(crate) use hosted::hosted_request;
@@ -787,11 +788,11 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             );
 
             let output = LLMEngineOutput {
-                routing_data: Some(RoutingData {
+                routing_data: Some(Box::new(RoutingData {
                     worker_id: worker_id_info,
                     token_ids: Some(request.token_ids.as_ref().clone()),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             };
             let response = Annotated::from_data(output);

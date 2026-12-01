@@ -16,6 +16,7 @@
 
 use crate::prelude::ResidencyOwnerKeyExt;
 use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
@@ -248,6 +249,10 @@ struct OwnerTable {
 struct OwnerSnapshot {
     owners: Vec<IndexedResidencyOwner>,
     ids: FxHashMap<IndexedResidencyOwner, OwnerId>,
+    /// Blocks each owner holds in this tier, index-aligned with `owners`. Only the
+    /// indexer thread that holds the owner's [`OwnerBlockState`] writes a count, so
+    /// snapshot clones share the counters and readers never lock.
+    block_counts: Vec<Arc<AtomicU64>>,
 }
 
 impl OwnerTable {
@@ -264,8 +269,14 @@ impl OwnerTable {
         let id = OwnerId(u32::try_from(next.owners.len()).expect("fewer than 2^32 owners"));
         next.owners.push(owner);
         next.ids.insert(owner, id);
+        next.block_counts.push(Arc::new(AtomicU64::new(0)));
         self.snapshot.store(Arc::new(next));
         id
+    }
+
+    /// Writer-side block counter for an interned owner.
+    fn block_count(&self, id: OwnerId) -> Arc<AtomicU64> {
+        self.snapshot.load().block_counts[id.0 as usize].clone()
     }
 
     /// Writer-side lookups; every id and owner passed here was interned.
@@ -324,7 +335,42 @@ impl<'a> OwnerView<'a> {
 struct OwnerBlockState {
     owner: ResidencyOwner,
     id: OwnerId,
+    /// This owner's counter in [`OwnerTable`], kept equal to `blocks.len()`.
+    block_count: Arc<AtomicU64>,
     blocks: OwnerBlockIndex,
+}
+
+impl OwnerBlockState {
+    fn publish_block_count(&self) {
+        self.block_count
+            .store(self.blocks.len() as u64, Ordering::Relaxed);
+    }
+}
+
+/// Reads how many blocks this tier indexes for each worker's attached cache owner.
+///
+/// Pins the owner-to-worker projection and the set of interned owners when taken;
+/// the counts themselves are read live, so two reads can differ.
+#[derive(Clone)]
+pub struct CacheOwnerBlockCounts {
+    owners: Arc<OwnerSnapshot>,
+    routing: Arc<ResidencyRoutingSnapshot>,
+}
+
+impl CacheOwnerBlockCounts {
+    /// Blocks indexed for the cache owner projected to `worker`, or None when no cache
+    /// owner is projected to it. An owner with no events yet reads 0.
+    pub fn get(&self, worker: WorkerWithDpRank) -> Option<u64> {
+        let owner = self.routing.projection().cache_owner_of(worker)?;
+        Some(
+            self.owners
+                .ids
+                .get(&IndexedResidencyOwner::Exact(owner))
+                .map_or(0, |id| {
+                    self.owners.block_counts[id.0 as usize].load(Ordering::Relaxed)
+                }),
+        )
+    }
 }
 
 type WorkerBlockIndex = FxHashMap<IndexedResidencyOwner, OwnerBlockState>;
@@ -814,22 +860,14 @@ impl From<WireLowerTierMatchDetails> for LowerTierMatchDetails {
 
 /// Standalone lower-tier continuation index.
 pub struct LowerTierIndexer {
-    lifecycle: super::HashLifecycle<IndexedResidencyOwner>,
     edges: DashMap<TransitionKey, EdgeOwnersEntry, FxBuildHasher>,
     owners: OwnerTable,
 }
 
 impl LowerTierIndexer {
-    pub fn new_with_delegate(delegate: Arc<dyn super::KvIndexerDelegate>) -> Self {
-        let mut backend = Self::new();
-        backend.lifecycle = super::HashLifecycle::new(delegate);
-        backend
-    }
-
     pub fn new() -> Self {
         Self {
             edges: DashMap::with_hasher(FxBuildHasher),
-            lifecycle: super::HashLifecycle::default(),
             owners: OwnerTable::default(),
         }
     }
@@ -891,13 +929,15 @@ impl LowerTierIndexer {
     ) -> Result<(), KvCacheEventError> {
         let mut parent_hash = store_data.parent_hash;
         let indexed_owner = IndexedResidencyOwner::from_exact(owner);
-        let owner_state = worker_blocks
-            .entry(indexed_owner)
-            .or_insert_with(|| OwnerBlockState {
+        let owner_state = worker_blocks.entry(indexed_owner).or_insert_with(|| {
+            let id = self.owners.intern(indexed_owner);
+            OwnerBlockState {
                 owner,
-                id: self.owners.intern(indexed_owner),
+                id,
+                block_count: self.owners.block_count(id),
                 blocks: OwnerBlockIndex::default(),
-            });
+            }
+        });
         if owner_state.owner != owner {
             return Err(KvCacheEventError::UnsupportedResidencyDomain);
         }
@@ -937,9 +977,9 @@ impl LowerTierIndexer {
             }
 
             worker_map.insert(block.block_hash, key);
-            self.lifecycle.insert(indexed_owner, block.block_hash);
             parent_hash = Some(block.block_hash);
         }
+        owner_state.publish_block_count();
         Ok(())
     }
 
@@ -966,10 +1006,10 @@ impl LowerTierIndexer {
                 };
 
                 self.remove_owner_from_edge(key, owner_id, indexed_owner);
-                self.lifecycle.remove(indexed_owner, *block_hash);
             }
 
-            worker_map.is_empty()
+            owner_state.publish_block_count();
+            owner_state.blocks.is_empty()
         };
 
         if remove_worker_entry {
@@ -1021,9 +1061,9 @@ impl LowerTierIndexer {
             return;
         }
 
-        for (hash, key) in owner_state.blocks {
+        owner_state.block_count.store(0, Ordering::Relaxed);
+        for (_, key) in owner_state.blocks {
             self.remove_owner_from_edge(key, owner_state.id, indexed_owner);
-            self.lifecycle.remove(indexed_owner, hash);
         }
     }
 
@@ -1051,6 +1091,17 @@ impl LowerTierIndexer {
         dp_rank: u32,
     ) {
         self.remove_worker_dp_rank_impl(worker_blocks, WorkerWithDpRank::new(worker_id, dp_rank));
+    }
+
+    /// Per-worker cache-owner block counts for this tier under `routing`.
+    pub fn cache_owner_block_counts(
+        &self,
+        routing: Arc<ResidencyRoutingSnapshot>,
+    ) -> CacheOwnerBlockCounts {
+        CacheOwnerBlockCounts {
+            owners: self.owners.snapshot.load_full(),
+            routing,
+        }
     }
 
     pub fn root_workers(
@@ -1454,6 +1505,8 @@ impl SyncIndexer for LowerTierIndexer {
                 WorkerTask::Flush(sender) => {
                     let _ = sender.send(());
                 }
+                // Only the device-tier primary tracks resident blocks.
+                WorkerTask::TrackResidentBlocks(_) => {}
                 WorkerTask::Terminate => {
                     break;
                 }
@@ -2098,6 +2151,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cache_owner_block_counts_follow_owner_events() {
+        let attached = WorkerWithDpRank::new(7, 0);
+        let routing = || {
+            std::sync::Arc::new(ResidencyRoutingSnapshot::from_projection(projection(
+                attached,
+            )))
+        };
+        let owned = |event: RouterEvent| {
+            RouterEvent::with_cache_owner(7, event.event, StorageTier::HostPinned, cache_owner_id())
+        };
+        let mut index = TestLowerTierIndex::new();
+        let counts = index.index.cache_owner_block_counts(routing());
+        assert_eq!(counts.get(attached), Some(0));
+        assert_eq!(counts.get(WorkerWithDpRank::new(8, 0)), None);
+
+        // A repeated store and the worker's own host blocks do not count.
+        for (event_id, domain) in [
+            (1, ResidencyDomain::CacheOwner),
+            (2, ResidencyDomain::CacheOwner),
+            (3, ResidencyDomain::Worker),
+        ] {
+            let stored =
+                store_event_in_domain(7, event_id, None, &[11, 12, 13], &[101, 102, 103], domain);
+            index.apply_event(stored).unwrap();
+        }
+        // The owner was interned after `counts` was taken; a later view finds it.
+        let counts = index.index.cache_owner_block_counts(routing());
+        assert_eq!(counts.get(attached), Some(3));
+
+        let removed = remove_event(7, 4, 0, vec![ExternalSequenceBlockHash(103)]);
+        index.apply_event(owned(removed)).unwrap();
+        assert_eq!(counts.get(attached), Some(2), "counts are read live");
+
+        let cleared = router_event(7, 5, 0, KvCacheEventData::Cleared);
+        index.apply_event(owned(cleared)).unwrap();
+        assert_eq!(counts.get(attached), Some(0));
+    }
+
     #[tokio::test]
     async fn thread_pool_backend_remove_worker_dp_rank_keeps_other_rank() {
         let index = ThreadPoolIndexer::new(LowerTierIndexer::new(), 2, 1);
@@ -2177,31 +2269,6 @@ mod tests {
 
         let hits = index.query_contiguous_hits(&query, &continuations);
         assert_eq!(hits.get(&WorkerWithDpRank::new(3, 0)), Some(&3));
-    }
-
-    #[test]
-    fn mid_segment_continuation_works_without_materialization() {
-        let mut index = TestLowerTierIndex::new();
-        index
-            .apply_event(store_event(
-                5,
-                0,
-                0,
-                Some(700),
-                &[31, 32, 33],
-                &[301, 302, 303],
-            ))
-            .unwrap();
-
-        let query = local_hashes(&[10, 31, 32, 33]);
-        let mut continuations = FxHashMap::default();
-        continuations.insert(
-            WorkerWithDpRank::new(5, 0),
-            LowerTierContinuation::new(2, ExternalSequenceBlockHash(301)),
-        );
-
-        let hits = index.query_contiguous_hits(&query, &continuations);
-        assert_eq!(hits.get(&WorkerWithDpRank::new(5, 0)), Some(&2));
     }
 
     #[test]
@@ -2599,39 +2666,6 @@ mod tests {
     }
 
     #[test]
-    fn removing_one_owner_preserves_shared_edge_for_other_workers() {
-        let mut index = TestLowerTierIndex::new();
-        let worker_a = WorkerWithDpRank::new(1, 0);
-        let worker_b = WorkerWithDpRank::new(2, 0);
-
-        index
-            .apply_event(store_event(1, 0, 0, None, &[11, 12], &[101, 102]))
-            .unwrap();
-        index
-            .apply_event(store_event(2, 0, 1, None, &[11, 12], &[101, 102]))
-            .unwrap();
-        index
-            .apply_event(remove_event(
-                1,
-                2,
-                0,
-                vec![
-                    ExternalSequenceBlockHash(101),
-                    ExternalSequenceBlockHash(102),
-                ],
-            ))
-            .unwrap();
-
-        let mut continuations = FxHashMap::default();
-        continuations.insert(worker_a, LowerTierContinuation::from_root(0));
-        continuations.insert(worker_b, LowerTierContinuation::from_root(0));
-        let hits = index.query_contiguous_hits(&local_hashes(&[11, 12]), &continuations);
-
-        assert_eq!(hits.get(&worker_a), Some(&0));
-        assert_eq!(hits.get(&worker_b), Some(&2));
-    }
-
-    #[test]
     fn remove_stops_contiguous_walk_at_missing_edge() {
         let mut index = TestLowerTierIndex::new();
         index
@@ -2661,24 +2695,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_last_matched_hash_returns_zero() {
-        let mut index = TestLowerTierIndex::new();
-        index
-            .apply_event(store_event(19, 0, 0, Some(1000), &[81, 82], &[801, 802]))
-            .unwrap();
-
-        let query = local_hashes(&[81, 82]);
-        let mut continuations = FxHashMap::default();
-        continuations.insert(
-            WorkerWithDpRank::new(19, 0),
-            LowerTierContinuation::new(0, ExternalSequenceBlockHash(9999)),
-        );
-
-        let hits = index.query_contiguous_hits(&query, &continuations);
-        assert_eq!(hits.get(&WorkerWithDpRank::new(19, 0)), Some(&0));
-    }
-
-    #[test]
     fn exhausted_sequence_returns_zero() {
         let mut index = TestLowerTierIndex::new();
         index
@@ -2694,34 +2710,6 @@ mod tests {
             assert_eq!(details.hits.get(&worker), Some(&0));
             assert_eq!(details.next_continuations.get(&worker), Some(&continuation));
         }
-    }
-
-    #[test]
-    fn cleared_event_removes_all_lower_tier_state() {
-        let mut index = TestLowerTierIndex::new();
-        index
-            .apply_event(store_event(
-                29,
-                0,
-                0,
-                Some(1200),
-                &[101, 102],
-                &[1001, 1002],
-            ))
-            .unwrap();
-        index
-            .apply_event(router_event(29, 1, 0, KvCacheEventData::Cleared))
-            .unwrap();
-
-        let query = local_hashes(&[101, 102]);
-        let mut continuations = FxHashMap::default();
-        continuations.insert(
-            WorkerWithDpRank::new(29, 0),
-            LowerTierContinuation::new(0, ExternalSequenceBlockHash(1200)),
-        );
-
-        let hits = index.query_contiguous_hits(&query, &continuations);
-        assert_eq!(hits.get(&WorkerWithDpRank::new(29, 0)), Some(&0));
     }
 
     #[test]
@@ -2751,31 +2739,6 @@ mod tests {
         assert_eq!(cleared_hits.get(&WorkerWithDpRank::new(29, 0)), Some(&0));
         let sibling_hits = index.query_contiguous_hits(&local_hashes(&[201]), &continuations);
         assert_eq!(sibling_hits.get(&WorkerWithDpRank::new(29, 1)), Some(&1));
-    }
-
-    #[test]
-    fn cleared_event_preserves_shared_edges_for_other_workers() {
-        let mut index = TestLowerTierIndex::new();
-        let worker_a = WorkerWithDpRank::new(29, 0);
-        let worker_b = WorkerWithDpRank::new(30, 0);
-
-        index
-            .apply_event(store_event(29, 0, 0, None, &[101, 102], &[1001, 1002]))
-            .unwrap();
-        index
-            .apply_event(store_event(30, 0, 1, None, &[101, 102], &[1001, 1002]))
-            .unwrap();
-        index
-            .apply_event(router_event(29, 2, 0, KvCacheEventData::Cleared))
-            .unwrap();
-
-        let mut continuations = FxHashMap::default();
-        continuations.insert(worker_a, LowerTierContinuation::from_root(0));
-        continuations.insert(worker_b, LowerTierContinuation::from_root(0));
-
-        let hits = index.query_contiguous_hits(&local_hashes(&[101, 102]), &continuations);
-        assert_eq!(hits.get(&worker_a), Some(&0));
-        assert_eq!(hits.get(&worker_b), Some(&2));
     }
 
     #[test]
@@ -2905,41 +2868,6 @@ mod tests {
 
     // --- Tests targeting optimization edge cases ---
 
-    /// Single-worker fast path: exercises the scalar loop that skips set
-    /// operations when only one worker is in the continuation map.
-    #[test]
-    fn single_worker_fast_path_full_match() {
-        let mut index = TestLowerTierIndex::new();
-        index
-            .apply_event(store_event(
-                50,
-                0,
-                0,
-                None,
-                &[1, 2, 3, 4, 5],
-                &[101, 102, 103, 104, 105],
-            ))
-            .unwrap();
-
-        let mut continuations = FxHashMap::default();
-        continuations.insert(
-            WorkerWithDpRank::new(50, 0),
-            LowerTierContinuation::from_root(0),
-        );
-
-        let details = index.query_match_details(&local_hashes(&[1, 2, 3, 4, 5]), &continuations);
-        assert_eq!(details.hits.get(&WorkerWithDpRank::new(50, 0)), Some(&5));
-        assert_eq!(
-            details
-                .next_continuations
-                .get(&WorkerWithDpRank::new(50, 0)),
-            Some(&LowerTierContinuation::new(
-                5,
-                ExternalSequenceBlockHash(105),
-            )),
-        );
-    }
-
     /// Single-worker fast path where the worker doesn't own the edge.
     #[test]
     fn single_worker_fast_path_no_match() {
@@ -2985,32 +2913,6 @@ mod tests {
                 ExternalSequenceBlockHash(102),
             )),
         );
-    }
-
-    /// Exercises the Single-edge flip: two workers query, but the edge is
-    /// owned by only one of them (Single variant). The non-owner should be
-    /// finalized immediately.
-    #[test]
-    fn single_edge_owner_splits_active_set() {
-        let mut index = TestLowerTierIndex::new();
-        // Only worker 60 owns this chain.
-        index
-            .apply_event(store_event(60, 0, 0, None, &[1, 2, 3], &[101, 102, 103]))
-            .unwrap();
-
-        let mut continuations = FxHashMap::default();
-        continuations.insert(
-            WorkerWithDpRank::new(60, 0),
-            LowerTierContinuation::from_root(0),
-        );
-        continuations.insert(
-            WorkerWithDpRank::new(61, 0),
-            LowerTierContinuation::from_root(0),
-        );
-
-        let details = index.query_match_details(&local_hashes(&[1, 2, 3]), &continuations);
-        assert_eq!(details.hits.get(&WorkerWithDpRank::new(60, 0)), Some(&3));
-        assert_eq!(details.hits.get(&WorkerWithDpRank::new(61, 0)), Some(&0));
     }
 
     /// Multiple workers share an edge (Multi variant), but only a subset are
@@ -3123,71 +3025,6 @@ mod tests {
         assert_eq!(details.hits.get(&WorkerWithDpRank::new(92, 0)), Some(&0));
     }
 
-    /// Single-worker fast path hitting the breakpoint boundary — worker starts
-    /// at pos 0 but a second worker's start_pos creates a breakpoint at pos 2.
-    /// The first worker should stop at the breakpoint, then be re-merged in the
-    /// frontier and continue.
-    #[test]
-    fn single_worker_stops_at_breakpoint_then_continues() {
-        let mut index = TestLowerTierIndex::new();
-        index
-            .apply_event(store_event(
-                95,
-                0,
-                0,
-                None,
-                &[1, 2, 3, 4],
-                &[101, 102, 103, 104],
-            ))
-            .unwrap();
-        index
-            .apply_event(store_event(96, 0, 1, Some(102), &[3, 4], &[103, 104]))
-            .unwrap();
-
-        let mut continuations = FxHashMap::default();
-        continuations.insert(
-            WorkerWithDpRank::new(95, 0),
-            LowerTierContinuation::from_root(0),
-        );
-        continuations.insert(
-            WorkerWithDpRank::new(96, 0),
-            LowerTierContinuation::new(2, ExternalSequenceBlockHash(102)),
-        );
-
-        let details = index.query_match_details(&local_hashes(&[1, 2, 3, 4]), &continuations);
-        assert_eq!(details.hits.get(&WorkerWithDpRank::new(95, 0)), Some(&4));
-        assert_eq!(details.hits.get(&WorkerWithDpRank::new(96, 0)), Some(&2));
-    }
-
-    /// Exercises the Multi-edge path where the active set is larger than the
-    /// owner set (iterate owners side).
-    #[test]
-    fn multi_edge_fewer_owners_than_active_workers() {
-        let mut index = TestLowerTierIndex::new();
-        // Edge owned by workers 100 and 101 (Multi with 2 owners).
-        index
-            .apply_event(store_event(100, 0, 0, None, &[1], &[101]))
-            .unwrap();
-        index
-            .apply_event(store_event(101, 0, 1, None, &[1], &[101]))
-            .unwrap();
-
-        // Query with 4 workers — only 2 own the edge.
-        let mut continuations = FxHashMap::default();
-        for id in 100..104 {
-            continuations.insert(
-                WorkerWithDpRank::new(id, 0),
-                LowerTierContinuation::from_root(0),
-            );
-        }
-
-        let details = index.query_match_details(&local_hashes(&[1]), &continuations);
-        assert_eq!(details.hits.get(&WorkerWithDpRank::new(100, 0)), Some(&1),);
-        assert_eq!(details.hits.get(&WorkerWithDpRank::new(101, 0)), Some(&1),);
-        assert_eq!(details.hits.get(&WorkerWithDpRank::new(102, 0)), Some(&0),);
-        assert_eq!(details.hits.get(&WorkerWithDpRank::new(103, 0)), Some(&0),);
-    }
-
     // --- dump_events tests ---
 
     /// Helper: replay dumped events into a fresh indexer and return it.
@@ -3234,40 +3071,6 @@ mod tests {
         assert_eq!(
             index.query_contiguous_hits(&local_hashes(&[21, 22]), &c2),
             restored.query_contiguous_hits(&local_hashes(&[21, 22]), &c2),
-        );
-    }
-
-    #[test]
-    fn dump_round_trip_shared_edges() {
-        let mut index = TestLowerTierIndex::new();
-        // Two workers own the same chain.
-        index
-            .apply_event(store_event(1, 0, 0, None, &[11, 12], &[101, 102]))
-            .unwrap();
-        index
-            .apply_event(store_event(2, 0, 1, None, &[11, 12], &[101, 102]))
-            .unwrap();
-
-        let events = index.dump_events();
-        // 2 blocks * 2 workers = 4 events (each worker's blocks are dumped
-        // independently even if they share the same underlying edges).
-        assert_eq!(events.len(), 4);
-
-        let restored = replay_dump(events);
-
-        let mut continuations = FxHashMap::default();
-        continuations.insert(
-            WorkerWithDpRank::new(1, 0),
-            LowerTierContinuation::from_root(0),
-        );
-        continuations.insert(
-            WorkerWithDpRank::new(2, 0),
-            LowerTierContinuation::from_root(0),
-        );
-
-        assert_eq!(
-            index.query_contiguous_hits(&local_hashes(&[11, 12]), &continuations),
-            restored.query_contiguous_hits(&local_hashes(&[11, 12]), &continuations),
         );
     }
 

@@ -8,8 +8,8 @@ use dynamo_runtime::error::{DynamoError, ErrorType};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::protocols::common::FinishReason;
-use crate::protocols::common::llm_backend::{LLMEngineOutput, PreprocessedRequest};
+use dynamo_frontend_protocols::worker::FinishReason;
+use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
 
 const PAYLOAD_KEY: &str = "sglang_tito";
 const MAX_CANDIDATE_TOKEN_IDS: usize = 255;
@@ -95,7 +95,17 @@ pub(super) fn adapt(
     if let Some(count) = *cached_tokens {
         response["meta_info"]["cached_tokens"] = json!(count);
     }
-    output.engine_data = Some(json!({"sglang_response": response}));
+    // Keep sibling keys such as `kv_cache_hit`, which the router reads beside the response.
+    match output
+        .engine_data
+        .as_deref_mut()
+        .and_then(Value::as_object_mut)
+    {
+        Some(engine_data) => {
+            engine_data.insert("sglang_response".to_string(), response);
+        }
+        None => output.engine_data = Some(Box::new(json!({"sglang_response": response}))),
+    }
 }
 
 fn native_finish_reason(reason: &FinishReason) -> Value {
@@ -127,7 +137,7 @@ fn invalid_argument(message: impl Into<String>) -> DynamoError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
 
     fn request(extra_args: Option<Value>) -> PreprocessedRequest {
         PreprocessedRequest::builder()
