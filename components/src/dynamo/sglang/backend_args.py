@@ -194,10 +194,11 @@ class DynamoSGLangArgGroup(ArgGroup):
             default=False,
             help=(
                 "Prefill worker: do not publish the SGLang bootstrap endpoint to "
-                "discovery. The prefill router then sends the prefill request without "
-                "bootstrap info and binds decode from the bootstrap_host, "
-                "bootstrap_port and bootstrap_room in the prefill worker's "
-                "disaggregated_params, so the SGLang prefill engine must return them."
+                "discovery. The prefill router then chooses the decode worker when "
+                "this worker's first response (bootstrap host, port and room) "
+                "arrives, instead of when it dispatches the request. With stock "
+                "SGLang that response comes as soon as the engine accepts the "
+                "request; it comes after prefill only if the SGLang engine delays it."
             ),
         )
         add_negatable_bool_argument(
