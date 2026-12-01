@@ -15,7 +15,7 @@ type EdgeEntry = (LocalBlockHash, ExternalSequenceBlockHash);
 /// lines read in order, while a table probe pays two dependent random reads (slot, then
 /// edge entry) and every new node pays an allocation and a hash insert per block. The
 /// scan starts at the tail, where store parents and evictions usually land.
-pub(super) const SCAN_MAX_LEN: usize = 16;
+pub(crate) const SCAN_MAX_LEN: usize = 16;
 
 /// Free table slot. Every stored position is smaller.
 const EMPTY: u32 = u32::MAX;
@@ -26,7 +26,7 @@ const MAX_INDEXED_LEN: usize = EMPTY as usize;
 /// Maps each hash in an edge to its last position in that edge. Every method takes the
 /// edge the index describes.
 #[derive(Debug, Default)]
-pub(super) struct EdgeIndex {
+pub(crate) struct EdgeIndex {
     /// Empty while lookups scan the edge. Otherwise a power-of-two table of edge positions,
     /// probed linearly from a Fibonacci hash of the key and at most 3/4 full. Every
     /// position the table was built or extended with keeps its slot, so a repeated hash
@@ -39,7 +39,7 @@ pub(super) struct EdgeIndex {
 }
 
 impl EdgeIndex {
-    pub(super) fn build(edge: &[EdgeEntry]) -> Self {
+    pub(crate) fn build(edge: &[EdgeEntry]) -> Self {
         let mut index = Self::default();
         index.rebuild(edge);
         index
@@ -108,13 +108,13 @@ impl EdgeIndex {
     /// Whether a neighbor match is known to be a hash's only position: the edge keeps a
     /// table that saw no repeated hash. A scanning edge's own lookup is already short.
     #[inline]
-    pub(super) fn neighbors_are_unique(&self) -> bool {
+    pub(crate) fn neighbors_are_unique(&self) -> bool {
         !self.slots.is_empty() && !self.repeats
     }
 
     /// The last position of `hash` in `edge`.
     #[inline]
-    pub(super) fn position(
+    pub(crate) fn position(
         &self,
         edge: &[EdgeEntry],
         hash: ExternalSequenceBlockHash,
@@ -141,7 +141,7 @@ impl EdgeIndex {
     }
 
     /// Indexes `edge[old_len..]` after a tail append.
-    pub(super) fn extend(&mut self, edge: &[EdgeEntry], old_len: usize) {
+    pub(crate) fn extend(&mut self, edge: &[EdgeEntry], old_len: usize) {
         // Only leaves append, and a split leaves its prefix internal for good, so no
         // tombstone can come back to life as a second slot for a live position.
         debug_assert!(
@@ -161,12 +161,12 @@ impl EdgeIndex {
     }
 
     /// Drops the positions a split moved out of `edge`, the prefix that remains.
-    pub(super) fn truncate(&mut self, edge: &[EdgeEntry]) {
-        // A split runs under the node's exclusive shape gate and state write lock, so keep
-        // the table in O(1) and leave the moved positions as tombstones: the prefix never
-        // grows again, and its probe runs stay as short as before the split. Rebuild only
-        // when a table half the size would still fit, which bounds the slack at 2x. By
-        // then the edge holds under half the positions the table was sized for, so the
+    pub(crate) fn truncate(&mut self, edge: &[EdgeEntry]) {
+        // A split holds the node exclusively (the concurrent tree's shape gate and state write
+        // lock), so keep the table in O(1) and leave the moved positions as tombstones: the
+        // prefix never grows again, and its probe runs stay as short as before the split.
+        // Rebuild only when a table half the size would still fit, which bounds the slack at
+        // 2x. By then the edge holds under half the positions the table was sized for, so the
         // O(prefix) rebuild is paid for by the larger number of blocks split off since.
         if Self::capacity_for(edge.len()) * 2 >= self.slots.len() {
             return;
@@ -175,7 +175,7 @@ impl EdgeIndex {
     }
 
     #[cfg(test)]
-    pub(super) fn capacity(&self) -> usize {
+    pub(crate) fn capacity(&self) -> usize {
         self.slots.len()
     }
 }
