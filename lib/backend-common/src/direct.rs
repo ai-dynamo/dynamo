@@ -92,8 +92,8 @@ pub struct DirectDispatch {
 impl DirectDispatch {
     /// Resolves once runtime shutdown has drained, withdrawn and released
     /// every engine.
-    #[cfg(test)]
-    async fn stopped(&self) {
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn stopped(&self) {
         self.supervisors.wait().await;
     }
 }
@@ -206,6 +206,18 @@ pub async fn serve_direct_engines(
     factory: DirectEngineFactory,
 ) -> Result<Arc<DirectDispatch>, DynamoError> {
     let shutdown_drain = dynamo_runtime::config::http_graceful_shutdown_timeout();
+    serve_engines(drt, config, specs, factory, shutdown_drain).await
+}
+
+/// [`serve_direct_engines`] with an explicit shutdown drain window, for cross-crate tests.
+#[cfg(any(test, feature = "testing"))]
+pub async fn serve_direct_engines_with_shutdown_drain(
+    drt: &DistributedRuntime,
+    config: WorkerConfig,
+    specs: Vec<DirectEngineSpec>,
+    factory: DirectEngineFactory,
+    shutdown_drain: Duration,
+) -> Result<Arc<DirectDispatch>, DynamoError> {
     serve_engines(drt, config, specs, factory, shutdown_drain).await
 }
 
