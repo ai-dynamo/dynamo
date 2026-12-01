@@ -216,7 +216,7 @@ def python_log_level_mapping(filters: str) -> int:
     return min(levels, default=logging.INFO)
 
 
-def _sglang_logging_config_is_broken() -> bool:
+def sglang_logging_config_is_broken() -> bool:
     """Return whether SGLang crashes when SGLANG_LOGGING_CONFIG_PATH is set.
 
     SGLang 1.0.0 calls logging.config.dictConfig without importing
@@ -236,7 +236,7 @@ def configure_sglang_logging(dyn_level: int) -> None:
     SGLang allows us to create a custom logging config file
     """
 
-    if _sglang_logging_config_is_broken():
+    if sglang_logging_config_is_broken():
         # An inherited value would still crash SGLang's subprocesses, so drop it;
         # SGLang then uses its default log format.
         os.environ.pop("SGLANG_LOGGING_CONFIG_PATH", None)

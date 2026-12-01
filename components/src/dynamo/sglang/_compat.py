@@ -765,3 +765,36 @@ __all__ = [
     "sglang_uses_engine_owned_mm_identity",
     "sglang_has_wide_mm_pad_values",
 ]
+
+
+def keep_dynamo_root_logging() -> None:
+    """Keep Dynamo's root logging when SGLang 1.0.0 configures the engine.
+
+    SGLang 1.0.0 runs without SGLANG_LOGGING_CONFIG_PATH (see
+    ``dynamo.runtime.logging.sglang_logging_config_is_broken``), so the
+    engine's main-process ``configure_logger`` falls back to
+    ``logging.basicConfig(force=True)``, which replaces the worker's Dynamo
+    root handler and level. Restore them after that call. Engine subprocesses
+    import their own ``configure_logger`` and keep SGLang's default format.
+    Remove together with that check once Dynamo pins an SGLang release that
+    includes sgl-project/sglang#50803.
+    """
+    from dynamo.runtime.logging import sglang_logging_config_is_broken
+
+    if not sglang_logging_config_is_broken():
+        return
+    from sglang.srt.entrypoints import engine
+
+    sglang_configure_logger = engine.configure_logger
+
+    def configure_logger(server_args, prefix: str = "") -> None:
+        root = logging.getLogger()
+        handlers, level = list(root.handlers), root.level
+        sglang_configure_logger(server_args, prefix)
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+        for handler in handlers:
+            root.addHandler(handler)
+        root.setLevel(level)
+
+    engine.configure_logger = configure_logger
