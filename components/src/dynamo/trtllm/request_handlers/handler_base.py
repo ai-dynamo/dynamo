@@ -1752,6 +1752,13 @@ class HandlerBase(BaseGenerativeHandler):
             )
         if "top_k" in overrides:
             overrides["top_k"] = normalize_top_k_for_trtllm(overrides["top_k"])
+        # Request-level watermark policy needs a TRT-LLM release whose
+        # SamplingParams has `watermarking`; fail the request cleanly on
+        # older releases instead of surfacing a TypeError from replace().
+        if "watermarking" in overrides and not hasattr(sampling_params, "watermarking"):
+            raise InvalidArgument(
+                "watermarking is not supported by this TensorRT-LLM version"
+            )
 
         # Convert guided_decoding dict (from Rust serialization) to GuidedDecodingParams.
         # Explicit field mapping avoids breakage if either side adds fields the other

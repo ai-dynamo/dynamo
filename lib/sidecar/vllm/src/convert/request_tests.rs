@@ -1384,3 +1384,22 @@ fn frontend_router_metadata_rejects_non_array_fields() {
         "InvalidRequest: extra_args.nvext.extra_fields must be an array"
     );
 }
+
+#[test]
+fn watermarking_policy_reaches_generate_request() {
+    for (value, expected) in [
+        (None, None),
+        (Some(false), Some(false)),
+        (Some(true), Some(true)),
+    ] {
+        for mode in [DisaggregationMode::Aggregated, DisaggregationMode::Prefill] {
+            let mut request = minimal_request();
+            request.sampling_options = SamplingOptions {
+                watermarking: value,
+                ..Default::default()
+            };
+            let wire = build_generate_request(request, "id".into(), mode).unwrap();
+            assert_eq!(wire.watermarking, expected, "{mode:?}");
+        }
+    }
+}

@@ -11,6 +11,13 @@ use crate::protocols::common::GuidedDecodingOptions;
 /// but are commonly needed across different request types.
 #[derive(ToSchema, Serialize, Deserialize, Builder, Validate, Debug, Clone, Default)]
 pub struct CommonExt {
+    /// Per-request text watermark policy for engines that support it. `false` asks
+    /// the engine to skip its watermark when its policy permits request opt-out;
+    /// `true` and omission keep the engine's configured policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[builder(default, setter(strip_option))]
+    pub watermarking: Option<bool>,
+
     /// If true, the model will ignore the end of string token and generate to max_tokens.
     /// This field can also be specified in nvext, but the root-level value takes precedence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,6 +205,7 @@ mod tests {
     fn test_validation_min_tokens() {
         // Test that min_tokens with 0 is valid
         let common_ext = CommonExt {
+            watermarking: None,
             ignore_eos: None,
             min_tokens: Some(0), // Should be valid (min = 0)
             top_k: None,

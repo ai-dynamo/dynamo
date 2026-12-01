@@ -1018,6 +1018,35 @@ and response size grows with the count. Other workers publish no limit. To
 publish one from a custom backend, see
 [Writing unified backends](../../developer-guide/advanced-customizations/writing-custom-backends/writing-unified-backends.md).
 
+### Request watermark policy
+
+**Experimental.** `/v1/chat/completions` and `/v1/completions` accept an
+optional top-level boolean `watermarking` that carries a per-request text
+watermark policy to the worker, for streaming and non-streaming requests. The
+engine owns watermark generation and decides whether a request may opt out.
+
+| Value | Behavior |
+| --- | --- |
+| Omitted or `null` | Keep the engine's configured watermark policy. No field is sent to the worker. |
+| `false` | Ask the engine to skip its watermark for this request. The engine applies this only if its policy allows request opt-out. |
+| `true` | Apply the engine's configured watermark. This does not enable watermarking on an engine that has none configured. |
+
+Send the field at the request root, for example `"watermarking": false`. The
+frontend rejects non-boolean values and rejects `watermarking` inside `nvext`.
+`/v1/responses` and `/v1/messages` do not carry the field, so those requests
+use the engine's configured policy.
+
+Worker support:
+
+| Worker | Behavior |
+| --- | --- |
+| TensorRT-LLM (`dynamo.trtllm`) | Sets `SamplingParams.watermarking`; requires a TensorRT-LLM release that has it (1.4.0rc4 or later). On older releases, a request with `true` or `false` fails with an invalid-argument error. See the [TensorRT-LLM watermarking docs](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/features/watermarking.md). |
+| vLLM native gRPC sidecar | Sets the `watermarking` field of vLLM's gRPC `GenerateRequest`, which has the same omitted/`false`/`true` meaning. |
+| Other workers (vLLM Python worker, SGLang, TensorRT-LLM gRPC sidecar) | Not wired or tested by Dynamo. Rely on the engine's configured policy. |
+
+Requests that omit the field keep the worker payload unchanged, so rolling
+upgrades are unaffected until clients start sending it.
+
 ### Image API Compatibility
 
 **Experimental.** Image editing requires a backend and model that support
