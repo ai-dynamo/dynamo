@@ -85,6 +85,8 @@ struct SglangCollectors {
     num_running_reqs: IntGaugeVec,
     num_queue_reqs: IntGaugeVec,
     cache_hit_rate: GaugeVec,
+    token_usage: GaugeVec,
+    full_token_usage: GaugeVec,
     num_requests_total: IntCounterVec,
     time_to_first_token_seconds: HistogramVec,
     inter_token_latency_seconds: HistogramVec,
@@ -127,6 +129,8 @@ struct SglangSchedulerHandles {
     num_running_reqs: IntGauge,
     num_queue_reqs: IntGauge,
     cache_hit_rate: Gauge,
+    token_usage: Gauge,
+    full_token_usage: Gauge,
 }
 
 #[derive(Clone)]
@@ -232,6 +236,12 @@ impl NativeMockerMetrics {
                             / metrics.sglang_cache_total_tokens as f64,
                     );
                 }
+                // SGLang exports the full pool as is and the max over its pools rounded to 2
+                // decimals. The mocker models only the full pool, so both use the same value.
+                scheduler.full_token_usage.set(metrics.sglang_token_usage);
+                scheduler
+                    .token_usage
+                    .set(round_like_python(metrics.sglang_token_usage, 2));
             }
             None => {}
         }
@@ -352,6 +362,10 @@ impl NativeMockerMetrics {
                                 .with_label_values(&values),
                             num_queue_reqs: collectors.num_queue_reqs.with_label_values(&values),
                             cache_hit_rate: collectors.cache_hit_rate.with_label_values(&values),
+                            token_usage: collectors.token_usage.with_label_values(&values),
+                            full_token_usage: collectors
+                                .full_token_usage
+                                .with_label_values(&values),
                         };
                         (dp_rank, handles)
                     })
@@ -390,6 +404,12 @@ impl NativeMockerMetrics {
             }
         }
     }
+}
+
+/// Python's `round(value, digits)`: exact ties go to the even digit, so 0.125 becomes 0.12.
+fn round_like_python(value: f64, digits: i32) -> f64 {
+    let scale = 10f64.powi(digits);
+    (value * scale).round_ties_even() / scale
 }
 
 fn label_names(engine_labels: &[&'static str]) -> Vec<&'static str> {
@@ -579,6 +599,17 @@ impl SglangCollectors {
                 Opts::new("sglang:cache_hit_rate", "The prefix cache hit rate."),
                 &scheduler_labels,
             )?,
+            token_usage: GaugeVec::new(
+                Opts::new("sglang:token_usage", "The token usage."),
+                &scheduler_labels,
+            )?,
+            full_token_usage: GaugeVec::new(
+                Opts::new(
+                    "sglang:full_token_usage",
+                    "The token usage for full attention layers.",
+                ),
+                &scheduler_labels,
+            )?,
             num_requests_total: IntCounterVec::new(
                 Opts::new("sglang:num_requests_total", "Number of requests processed."),
                 &request_labels,
@@ -622,6 +653,8 @@ impl SglangCollectors {
         registry.add_metric(Box::new(self.num_running_reqs.clone()))?;
         registry.add_metric(Box::new(self.num_queue_reqs.clone()))?;
         registry.add_metric(Box::new(self.cache_hit_rate.clone()))?;
+        registry.add_metric(Box::new(self.token_usage.clone()))?;
+        registry.add_metric(Box::new(self.full_token_usage.clone()))?;
         registry.add_metric(Box::new(self.num_requests_total.clone()))?;
         registry.add_metric(Box::new(self.time_to_first_token_seconds.clone()))?;
         registry.add_metric(Box::new(self.inter_token_latency_seconds.clone()))?;
@@ -915,6 +948,8 @@ mod tests {
             "sglang:num_running_reqs",
             "sglang:num_queue_reqs",
             "sglang:cache_hit_rate",
+            "sglang:token_usage",
+            "sglang:full_token_usage",
         ] {
             let family = gather_family(&registry, name);
             assert_eq!(family.get_metric().len(), 1);
@@ -968,6 +1003,46 @@ mod tests {
 
         metrics.update_scheduler_snapshot(&MockerMetrics::from_parts(0, 0, 10, 0, 0, 0, 0, 8));
         assert_values("sglang:cache_hit_rate", [0.0, 0.25]);
+    }
+
+    fn with_token_usage(dp_rank: u32, sglang_token_usage: f64) -> MockerMetrics {
+        MockerMetrics {
+            sglang_token_usage,
+            ..MockerMetrics::from_parts(dp_rank, 0, 10, 0, 0, 0, 0, 0)
+        }
+    }
+
+    #[test]
+    fn sglang_token_usage_is_tracked_per_rank_and_rounded_like_sglang() {
+        let (registry, metrics) = register_for_test(EngineType::Sglang, 2, "unified");
+        let assert_values = |name: &str, expected: [f64; 2]| {
+            let family = gather_family(&registry, name);
+            assert_eq!(family.get_field_type(), MetricType::GAUGE, "{name}");
+            assert_eq!(family.get_metric().len(), 2, "{name}");
+            for (rank, value) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    gauge_value(metric_with_label(&family, "dp_rank", &rank.to_string())),
+                    value,
+                    "{name}, rank={rank}"
+                );
+            }
+        };
+        assert_values("sglang:full_token_usage", [0.0, 0.0]);
+        assert_values("sglang:token_usage", [0.0, 0.0]);
+
+        // `sglang:full_token_usage` is unrounded; `sglang:token_usage` is rounded to 2 decimals.
+        metrics.update_scheduler_snapshot(&with_token_usage(0, 0.126));
+        metrics.update_scheduler_snapshot(&with_token_usage(1, 0.5));
+        assert_values("sglang:full_token_usage", [0.126, 0.5]);
+        assert_values("sglang:token_usage", [0.13, 0.5]);
+
+        // Python's `round` sends exact ties to the even digit: round(0.125, 2) == 0.12.
+        metrics.update_scheduler_snapshot(&with_token_usage(0, 0.125));
+        assert_values("sglang:full_token_usage", [0.125, 0.5]);
+        assert_values("sglang:token_usage", [0.12, 0.5]);
+
+        metrics.update_scheduler_snapshot(&with_token_usage(1, 0.0));
+        assert_values("sglang:token_usage", [0.12, 0.0]);
     }
 
     #[test]

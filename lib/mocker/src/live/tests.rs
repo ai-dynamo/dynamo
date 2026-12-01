@@ -191,6 +191,52 @@ async fn sglang_live_metrics_retain_the_last_prefill_cache_observation() {
     engine.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn sglang_live_token_usage_counts_tokens_held_for_a_handoff() {
+    let mut engine_args = args(EngineType::Sglang);
+    // Reserve only the prompt, so the held token count is exact.
+    engine_args.sglang.num_reserved_decode_tokens = 0;
+    let engine = LiveEngine::start(engine_args, 0).unwrap();
+    let (control, mut events) = engine.register_handoff(HandoffId::new()).unwrap();
+    let (registration, _request) = engine
+        .prepare_request(DirectRequest {
+            tokens: vec![1; 12],
+            max_output_tokens: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    control.reserve_destination(registration).await.unwrap();
+    assert!(matches!(
+        events.recv().await,
+        Some(LiveHandoffEvent::DestinationReserved { .. })
+    ));
+
+    let held = engine
+        .metrics_receiver()
+        .wait_for(|snapshot| snapshot.active_decode_blocks == 3)
+        .await
+        .unwrap()
+        .clone();
+    // 12 held tokens in a pool of 128 blocks of 4 tokens.
+    assert_eq!(held.sglang_token_usage, 12.0 / 512.0);
+    assert_eq!(held.gpu_cache_usage_perc, 3.0 / 128.0);
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sglang_live_token_usage_counts_cached_prefixes_as_free() {
+    let engine = LiveEngine::start(args(EngineType::Sglang), 0).unwrap();
+
+    submit_and_finish(&engine, (1..=8).collect(), Uuid::from_u128(40)).await;
+
+    // The finished prompt stays in the radix cache as evictable tokens: the legacy page
+    // occupancy still counts it, SGLang's token usage does not.
+    let idle = engine.metrics_receiver().borrow().clone();
+    assert!(idle.gpu_cache_usage_perc > 0.0);
+    assert_eq!(idle.sglang_token_usage, 0.0);
+    engine.shutdown().await.unwrap();
+}
+
 async fn assert_mtp_lifecycle_drains_through_live_boundary(engine_type: EngineType) {
     let mut mtp_args = args(engine_type);
     mtp_args.aic_nextn = Some(2);
