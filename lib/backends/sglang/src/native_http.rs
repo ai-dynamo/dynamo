@@ -10,7 +10,7 @@ use dynamo_backend_common::{
     DisaggregationMode, DynamoError, FirstTokenNotifier, GenerateContext, LLMEngineOutput,
     PreprocessedRequest,
 };
-use dynamo_llm::protocols::response_merge::PREFILL_OUTPUT_ANNOTATION;
+use dynamo_frontend_protocols::response_merge::PREFILL_OUTPUT_ANNOTATION;
 use dynamo_sidecar_common::{GrpcEndpoint, HttpEndpoint};
 use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream::BoxStream};
 use reqwest::{Response, StatusCode, header};

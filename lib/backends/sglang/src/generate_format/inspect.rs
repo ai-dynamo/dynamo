@@ -16,7 +16,7 @@ pub struct Inspected {
     pub terminal: bool,
     pub has_output: bool,
 }
-use dynamo_llm::protocols::common::llm_backend::LLMEngineOutput;
+use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 
 /// The router counts decode output from `token_ids`; clients get the opaque
 /// response in `engine_data`. Prefill reports no tokens and fails on backend
@@ -127,7 +127,7 @@ pub fn inspect(response: Value, is_prefill: bool) -> Result<Inspected, DynamoErr
 mod tests {
     use super::*;
     use dynamo_backend_common::error::ErrorType;
-    use dynamo_llm::protocols::common::FinishReason;
+    use dynamo_frontend_protocols::worker::FinishReason;
     use serde_json::json;
 
     #[test]

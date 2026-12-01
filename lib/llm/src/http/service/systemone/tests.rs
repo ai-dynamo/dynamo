@@ -7,10 +7,10 @@ use std::{
     time::Duration,
 };
 
-use crate::protocols::systemone::ScoringBackend;
 use async_trait::async_trait;
 use axum::{body::to_bytes, http::StatusCode, response::Response};
 use base64::Engine as _;
+use dynamo_model_card::model_card::ScoringBackend;
 use dynamo_runtime::{
     engine::{AsyncEngine, AsyncEngineContext, AsyncEngineContextProvider},
     pipeline::{Context, Error, ManyOut, ResponseStream, SingleIn},
@@ -185,20 +185,17 @@ use super::{
     Placement, PreparedBranch, StartedBranch, add_input_tokens, bind_native, dispatch,
     finish_branch, pin_to_placement, resolve_dp_rank,
 };
-use crate::{
-    discovery::SystemOneExecutionSelection,
-    model_card::ModelDeploymentCard,
-    preprocessor::OpenAIPreprocessor,
-    protocols::{
-        Annotated,
-        common::{
-            llm_backend::LLMEngineOutput,
-            preprocessor::{PreprocessedRequest, RoutingHints},
-            timing::RequestTracker,
-        },
-        systemone::build_native_score_request,
+use crate::{discovery::SystemOneExecutionSelection, preprocessor::OpenAIPreprocessor};
+use dynamo_frontend_protocols::{
+    Annotated,
+    request_state::tracker::RequestTracker,
+    systemone::build_native_score_request,
+    worker::{
+        llm_backend::LLMEngineOutput,
+        preprocessor::{PreprocessedRequest, RoutingHints},
     },
 };
+use dynamo_model_card::model_card::ModelDeploymentCard;
 
 #[test]
 fn cumulative_input_limit_is_checked_without_overflow() {
