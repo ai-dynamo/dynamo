@@ -230,7 +230,10 @@ async fn loads(State(state): State<Arc<AppState>>, Query(params): Query<FilterQu
     match inspected {
         Ok(loads) => Json(loads).into_response(),
         // The scan panicked, or the runtime is shutting down.
-        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "load inspection failed"),
+        Err(error) => {
+            tracing::error!(error = %error, "load inspection task failed");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "load inspection failed")
+        }
     }
 }
 
