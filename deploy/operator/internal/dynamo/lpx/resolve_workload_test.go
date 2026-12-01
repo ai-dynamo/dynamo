@@ -145,8 +145,14 @@ func TestResolveWorkloadDerivesRuntimeShapeFromExecutionDevices(t *testing.T) {
 	require.ErrorIs(t, err, ErrUnsupportedRuntime)
 	require.EqualError(t, err, `unsupported LPX runtime: component "LPX" conductor requires a hybrid build; an LPU-only engine serves from its agent role through the "runtime" sidecar`)
 
-	t.Log("Require the LPX sidecar on the hybrid conductor")
+	t.Log("Require the conductor role on a hybrid build")
 	source := staticModelRegistry{"build": acquireHybridTestSnapshot(t)}
+	agentOnly := dgd.DeepCopy()
+	agentOnly.Spec.Components[0].Roles = agentOnly.Spec.Components[0].Roles[:1]
+	_, err = resolveSoleWorkload(t, reader, agentOnly, source)
+	require.EqualError(t, err, `unsupported LPX runtime: component "LPX" has a hybrid build, which requires the conductor role`)
+
+	t.Log("Require the LPX sidecar on the hybrid conductor")
 	_, err = resolveSoleWorkload(t, reader, dgd, source)
 	require.ErrorIs(t, err, ErrUnsupportedRuntime)
 	require.EqualError(t, err, `unsupported LPX runtime: component "LPX" conductor of a hybrid build requires the LPX sidecar; declare the "runtime" init container`)

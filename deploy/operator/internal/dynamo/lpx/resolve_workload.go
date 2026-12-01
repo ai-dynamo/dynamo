@@ -222,6 +222,9 @@ func validateWorkloadConductor(
 		if pipeline == PipelineSpecDecode {
 			return fmt.Errorf("%w: the shared speculative runtime requires LPU-only builds", ErrUnsupportedRuntime)
 		}
+		if conductor == nil {
+			return fmt.Errorf("%w: component %q has a hybrid build, which requires the conductor role", ErrUnsupportedRuntime, component.ComponentName)
+		}
 		template := conductor.PodTemplate
 		// The hybrid GPU engine serves only through the LPX sidecar.
 		if common.FindContainerByName(template.Spec.InitContainers, commonconsts.RuntimeContainerName) == nil {
