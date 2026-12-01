@@ -63,13 +63,13 @@ use prometheus::{
     HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
 };
 
-use crate::http::service::metrics::generate_log_buckets;
-use crate::protocols::common::timing::RequestPhase;
+use dynamo_frontend_protocols::request_state::tracker::RequestPhase;
+use dynamo_metrics::request::generate_log_buckets;
 
 mod worker_registered;
-use crate::protocols::common::timing::WORKER_TYPE_PREFILL;
-use dynamo_kv_router::indexer::ApproximateLruStats;
-use dynamo_kv_router::sequences::LocalWorkerLoad;
+use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL;
+use dynamo_kv_indexer::host::ApproximateLruStats;
+use dynamo_slot_tracker::host::LocalWorkerLoad;
 use worker_registered::RouterWorkerRegistered;
 pub(crate) use worker_registered::{RegistrationAvailabilityProvider, RouterWorkerRegistration};
 
@@ -496,9 +496,7 @@ impl ActiveSequenceIngressMetrics {
     }
 }
 
-impl dynamo_kv_router::services::selection::ReplicaIngressObserver
-    for ActiveSequenceIngressMetricHandles
-{
+impl dynamo_scheduler::host::ReplicaIngressObserver for ActiveSequenceIngressMetricHandles {
     fn observe_drain(&self, queue_depth: usize, applied: usize) {
         self.queue_depth.set(queue_depth as i64);
         self.events_applied_total.inc_by(applied as u64);
@@ -1171,7 +1169,7 @@ impl RouterRequestMetrics {
         let shared_cache_beyond_blocks = metrics
             .create_histogram(
                 &router_metric(frontend_service::SHARED_CACHE_BEYOND_BLOCKS),
-                "Shared cache blocks beyond device overlap for the selected worker",
+                "Shared cache blocks the selected worker can load past its local prefix",
                 extra_labels,
                 Some(prometheus::exponential_buckets(1.0, 2.0, 12).unwrap()),
             )
@@ -1692,7 +1690,7 @@ dynamo_frontend_worker_active_requests{dp_rank=\"0\",request_phase=\"prefill\",w
         let (workers_tx, workers_rx) =
             tokio::sync::watch::channel(std::collections::HashMap::from([(
                 123,
-                crate::local_model::runtime_config::ModelRuntimeConfig::default(),
+                dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig::default(),
             )]));
         let _registration = metrics.watch_workers(
             workers_rx,
