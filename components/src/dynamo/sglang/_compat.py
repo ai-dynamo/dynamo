@@ -453,6 +453,20 @@ def filter_supported_async_generate_kwargs(
     return {key: value for key, value in kwargs.items() if key in supported_kwarg_names}
 
 
+def _sglang_multimodal_data_item_fields() -> tuple[str, ...]:
+    # Deferred: these modules import torch and other SGLang runtime modules.
+    # SGLang 1.0 moved the data item to req_types and dropped its re-export.
+    # Keep the old location for the separately pinned older CUDA/XPU releases.
+    try:
+        from sglang.srt.managers.req_types import MultimodalDataItem
+    except ImportError:
+        try:
+            from sglang.srt.managers.schedule_batch import MultimodalDataItem
+        except ImportError:
+            return ()
+    return MultimodalDataItem.__struct_fields__
+
+
 def sglang_has_wide_mm_pad_values() -> bool:
     """Detect the wide event-token format introduced by sglang#43043.
 
@@ -460,18 +474,18 @@ def sglang_has_wide_mm_pad_values() -> bool:
     """
     # Compatibility with SGLang <= 0.5.22. Remove the probe once the minimum
     # supported CUDA and XPU SGLang versions are both 0.5.23+.
-    try:
-        # Deferred: schedule_batch imports torch and other SGLang runtime modules.
-        from sglang.srt.managers.schedule_batch import MultimodalDataItem
-    except ImportError:
-        return False
-    return "pad_values" in MultimodalDataItem.__struct_fields__
+    return "pad_values" in _sglang_multimodal_data_item_fields()
 
 
 def sglang_uses_engine_owned_mm_identity(mm_processor: Any = None) -> bool:
     """Whether the active processor rejects caller-supplied image identities."""
-    if not sglang_has_wide_mm_pad_values():
+    fields = _sglang_multimodal_data_item_fields()
+    if "pad_values" not in fields:
         return False
+    # SGLang 1.0 binds every media item to its full encoder-input identity.
+    # It ignores caller hashes regardless of which processor produced the item.
+    if "identity" in fields:
+        return True
     # Unknown processors on wide-pad builds must not receive identity overrides.
     return mm_processor is None or bool(
         getattr(mm_processor, "uses_wide_image_identity", False)

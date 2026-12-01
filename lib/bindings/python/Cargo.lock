@@ -7378,6 +7378,7 @@ checksum = "81dc750465ccfd42f746835ba6d9001f9fb780249d7e6acdb4f76244000045b2"
 dependencies = [
  "pyo3",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -54,6 +54,7 @@ from dynamo.frontend.sglang_prepost import (
     _guided_output_requires_reasoning,
     _normalize_assistant_tool_call_arguments,
     _normalize_sglang_parser_name,
+    _normalize_sglang_tool_parser_name,
     _parse_json_array_buffer,
     build_response_format_guided_decoding,
     build_tool_call_guided_decoding,
@@ -1237,6 +1238,32 @@ def test_normalize_sglang_parser_name_accepts_minimax_m3_aliases():
     assert _normalize_sglang_parser_name("kimi_k2") == "kimi_k2"
     assert _normalize_sglang_parser_name("kimi-k3") == "kimi_k3"
     assert _normalize_sglang_parser_name("gemma-4") == "gemma4"
+
+
+@pytest.mark.parametrize(
+    "registered,requested,expected",
+    [
+        (("qwen", "glm"), "qwen25", "qwen"),
+        (("qwen", "glm"), "glm45", "glm"),
+        (("qwen25", "glm45"), "qwen", "qwen25"),
+        (("qwen25", "glm45"), "glm", "glm45"),
+        (("qwen", "qwen25"), "qwen25", "qwen25"),
+        (("glm", "glm45"), "glm45", "glm45"),
+        (("hermes",), "unknown", "unknown"),
+        (("hermes",), None, None),
+    ],
+)
+def test_tool_parser_aliases_follow_the_installed_registry(
+    monkeypatch, registered, requested, expected
+):
+    monkeypatch.setattr(
+        FunctionCallParser,
+        "ToolCallParserEnum",
+        {name: object for name in registered},
+    )
+    assert _normalize_sglang_tool_parser_name(requested) == expected
+    # The tool parser's canonical name must not rename the reasoning parser.
+    assert _normalize_sglang_parser_name("glm45") == "glm45"
 
 
 def test_minimax_m3_force_reasoning_uses_thinking_mode():

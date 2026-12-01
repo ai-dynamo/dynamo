@@ -139,7 +139,7 @@ pyo3-async-runtimes = { version = "0.30.0", default-features = false, features =
   "unstable-streams",
 ] }
 
-pythonize = "0.30"
+pythonize = { version = "0.30", features = ["arbitrary_precision"] }
 
 
 [target.'cfg(target_os = "linux")'.dependencies]

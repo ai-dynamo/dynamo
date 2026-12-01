@@ -72,6 +72,19 @@ def test_runtime_overrides_do_not_change_shared_engine_input(monkeypatch):
     assert runtime.bootstrap_host == "127.0.0.1"
 
 
+@pytest.mark.parametrize("backend", ["vllm", "sglang", "trtllm"])
+def test_normalized_default_capacity_is_a_python_integer_for_runtime(backend):
+    # serde_json's arbitrary-precision representation must not leak its private
+    # Number wrapper through pythonize into the runtime's integer setters.
+    config = CONFIG.build_mocker_engine_args(parse_args(["--engine-type", backend]))
+    rank = config["engine"]
+    assert type(rank["num_gpu_blocks"]) is int
+    assert type(rank["block_size"]) is int
+    block_size, runtime = CONFIG.build_runtime_config(config)
+    assert block_size == rank["block_size"]
+    assert runtime.total_kv_blocks == rank["num_gpu_blocks"]
+
+
 @pytest.mark.parametrize(
     "legacy_flags",
     [

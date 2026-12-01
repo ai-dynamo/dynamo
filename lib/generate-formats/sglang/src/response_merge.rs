@@ -404,6 +404,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn prefill_weight_versions_keep_the_final_decode_snapshot() {
+        let mut assembler = Assembler::new(crate::rules());
+        assembler.set_prefill(json!({"meta_info": {
+            "prefill_weight_versions": [{"version": "stale", "start": 0, "end": 1}]
+        }}));
+        assembler.push(json!({"meta_info": {}}));
+        let spans = json!([{"version": "prefill-v1", "start": 0, "end": 8}]);
+        assembler.push(json!({"meta_info": {"prefill_weight_versions": spans}}));
+        assert_eq!(
+            assembler
+                .finish()
+                .unwrap()
+                .pointer("/meta_info/prefill_weight_versions"),
+            Some(&spans),
+        );
+        for return_b64 in [false, true] {
+            let request = json!({
+                "return_sampling_mask": true,
+                "return_flat_raw_sampling_mask": true,
+                "return_flat_raw_sampling_mask_b64": return_b64,
+            });
+            assert_eq!(
+                crate::rules().prefill_need(request.as_object().unwrap()),
+                PrefillNeed::None,
+            );
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
 
