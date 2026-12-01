@@ -762,6 +762,8 @@ mod tests {
     fn engine_options_carry_every_argument() {
         let mut args = Args::try_parse_from([
             "dynamo-triton-sidecar",
+            "--request-plane",
+            "tcp",
             "--namespace",
             "ns",
             "--component",
@@ -799,7 +801,7 @@ mod tests {
         assert_eq!(options.embeddings_models, ["embedder", "other_embedder"]);
         assert_eq!(options.worker.namespace, "ns");
         assert_eq!(options.worker.component, "models");
-        assert_eq!(options.worker.runtime, args.runtime);
+        assert_eq!(options.worker.runtime.request_plane.as_deref(), Some("tcp"));
     }
 
     #[test]
