@@ -7,6 +7,7 @@ from contextlib import aclosing, asynccontextmanager
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, create_autospec
+from uuid import UUID
 
 import pytest
 from pydantic import ValidationError
@@ -3237,6 +3238,7 @@ async def test_supported_sampling_reaches_engine(
         is_stopped=lambda: False,
         notify_first_token=lambda: None,
     )
+    handoff_id = UUID("f931e717-9093-4f35-b14a-c326f65268b6")
     request = {
         "sampling_options": {"n": n},
         "stop_conditions": {"max_tokens": 1},
@@ -3244,7 +3246,7 @@ async def test_supported_sampling_reaches_engine(
             "bootstrap_host": "prefill.invalid",
             "bootstrap_port": 1234,
             "bootstrap_room": 123,
-            "handoff_id": "f931e717-9093-4f35-b14a-c326f65268b6",
+            "handoff_id": handoff_id.bytes,
         },
     }
 
@@ -3280,7 +3282,7 @@ async def test_supported_sampling_reaches_engine(
         if with_owner:
             expected_rid = kwargs["rid"]
             if mode == DisaggregationMode.DECODE:
-                expected_rid = request["bootstrap_info"]["handoff_id"].replace("-", "")
+                expected_rid = handoff_id.hex
                 assert kwargs["rid"] != expected_rid
             assert handles.pop(0) == {"owner": "scorer-a", "rid": expected_rid}
     assert all(handle is None for handle in handles)

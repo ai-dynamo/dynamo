@@ -229,8 +229,12 @@ def _score_handle_for_request(
         and disaggregated
         and (handoff_id := (request.get("bootstrap_info") or {}).get("handoff_id"))
     ):
-        # Prefill registers this alias before decode starts.
-        handle["rid"] = UUID(handoff_id).hex
+        # UUIDs arrive as 16 bytes over MessagePack and as text over JSON.
+        handle["rid"] = (
+            UUID(bytes=handoff_id)
+            if isinstance(handoff_id, bytes)
+            else UUID(str(handoff_id))
+        ).hex
     return handle
 
 
