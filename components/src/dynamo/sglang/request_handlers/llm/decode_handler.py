@@ -5,6 +5,7 @@ import asyncio
 import logging
 import time
 from typing import Any, AsyncGenerator, AsyncIterator, Dict, Mapping, Optional
+from uuid import UUID
 
 import numpy as np
 import sglang as sgl
@@ -196,7 +197,11 @@ def _nvext_extra_field_requested(request: Dict[str, Any], field: str) -> bool:
 
 
 def _score_handle_for_request(
-    handler: BaseWorkerHandler, request: Dict[str, Any], rid: str | None = None
+    handler: BaseWorkerHandler,
+    request: Dict[str, Any],
+    rid: str | None = None,
+    *,
+    disaggregated: bool = False,
 ) -> dict[str, str] | None:
     inline = _nvext_extra_field_requested(request, "activation_scores")
     if not inline and not _nvext_extra_field_requested(
@@ -216,9 +221,17 @@ def _score_handle_for_request(
         handler.config.server_args, "activation_monitor_sidecar_probes", None
     ):
         unsupported = "monitor_scores_handle requires SGLang sidecar probes"
-    return monitor_scores_handle(
+    handle = monitor_scores_handle(
         rid or new_sglang_request_id(), required=not inline, unsupported=unsupported
     )
+    if (
+        handle
+        and disaggregated
+        and (handoff_id := (request.get("bootstrap_info") or {}).get("handoff_id"))
+    ):
+        # Prefill registers this alias before decode starts.
+        handle["rid"] = UUID(handoff_id).hex
+    return handle
 
 
 def _is_token_in_request(request: Dict[str, Any]) -> bool:
@@ -835,7 +848,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             self._first_token_source.bind(context, routing.get("dp_rank"))
         _raise_if_conditional_disagg_bypass(request)
         sglang_request_id = new_sglang_request_id()
-        score_handle = _score_handle_for_request(self, request, sglang_request_id)
+        score_handle = _score_handle_for_request(
+            self,
+            request,
+            sglang_request_id,
+            disaggregated=self.serving_mode == DisaggregationMode.DECODE,
+        )
         input_param = self._get_input_param(request)
         _validate_stop_token_ids(self, request)
         priority = (request.get("routing") or {}).get("priority")

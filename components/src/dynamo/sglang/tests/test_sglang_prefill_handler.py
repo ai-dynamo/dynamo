@@ -4,6 +4,8 @@
 import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 
@@ -305,6 +307,37 @@ def prefill_responses():
             }
         }
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_router", [False, True])
+@pytest.mark.parametrize("field", ["monitor_scores_handle", "activation_scores"])
+async def test_prefill_registers_handoff_score_id(
+    monkeypatch, prefill_responses, from_router, field
+):
+    handler = _kv_hit_prefill_handler(monkeypatch, prefill_responses, cancelled=False)
+    handler.engine.async_generate = AsyncMock(wraps=handler.engine.async_generate)
+    handler.config.server_args.activation_monitor_sidecar_probes = [{"name": "probe"}]
+    monkeypatch.setenv("DYN_MONITOR_SCORES_OWNER", "scorer-a")
+    context = SimpleNamespace(
+        id=lambda: "client-id", trace_id=None, trace_headers=lambda: {}
+    )
+    request = {
+        "token_ids": [1, 2, 3],
+        "nvext": {"extra_fields": [field]},
+    }
+    if from_router:
+        request["bootstrap_info"] = {
+            "handoff_id": "f931e717-9093-4f35-b14a-c326f65268b6"
+        }
+    chunks = await _drain(
+        handler.generate({"request": request, "sampling_params": {}}, context)
+    )
+    rid = handler.engine.async_generate.await_args.kwargs["rid"]
+    assert UUID(rid).version == 4
+    assert chunks[0]["disaggregated_params"]["handoff_id"] == rid
+    if from_router:
+        assert rid == UUID(request["bootstrap_info"]["handoff_id"]).hex
 
 
 @pytest.mark.asyncio

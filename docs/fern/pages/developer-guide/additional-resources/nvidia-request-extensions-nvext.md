@@ -287,6 +287,7 @@ See the [upstream SGLang setup instructions](https://github.com/sgl-project/sgla
 Set `DYN_MONITOR_SCORES_OWNER=a` on workers that export to this scorer. Each owner
 identifies one logical score store. For disaggregated serving, use an engine that supports
 disaggregated scoring and point each eligible prefill/decode pair at the same store.
+SGLang uses the prefill lookup ID for both prompt and generated scores across handoff.
 
 Set the same owner map on every frontend, for example `DYN_MONITOR_SCORES_ENDPOINTS='{"a":"http://scorer-a:8001"}'`.
 Setting this variable enables `GET /v1/monitor_scores`. Each value must be a bare HTTP(S) origin
