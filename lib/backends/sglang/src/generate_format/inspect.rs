@@ -3,8 +3,8 @@
 
 //! What a worker reads from one SGLang `/generate` response.
 
+use dynamo_backend_common::error::{BackendError, DynamoError, backend_error};
 use dynamo_protocols::types::{CompletionUsage, PromptTokensDetails};
-use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -18,13 +18,6 @@ pub struct Inspected {
 }
 use dynamo_llm::protocols::common::llm_backend::LLMEngineOutput;
 
-fn backend(kind: BackendError, message: String) -> DynamoError {
-    DynamoError::builder()
-        .error_type(ErrorType::Backend(kind))
-        .message(message)
-        .build()
-}
-
 /// The router counts decode output from `token_ids`; clients get the opaque
 /// response in `engine_data`. Prefill reports no tokens and fails on backend
 /// errors, since decode would never start.
@@ -32,7 +25,7 @@ pub fn inspect(response: Value, is_prefill: bool) -> Result<Inspected, DynamoErr
     let prefill = is_prefill;
     let token_ids = match response.get("output_ids") {
         Some(ids) if !prefill => Vec::<u32>::deserialize(ids).map_err(|error| {
-            backend(
+            backend_error(
                 BackendError::Unknown,
                 format!("invalid SGLang output_ids: {error}"),
             )
@@ -76,7 +69,7 @@ pub fn inspect(response: Value, is_prefill: bool) -> Result<Inspected, DynamoErr
                 } else {
                     BackendError::Unknown
                 };
-                return Err(backend(kind, detail));
+                return Err(backend_error(kind, detail));
             }
             _ => LLMEngineOutput::stop(),
         },
@@ -133,6 +126,7 @@ pub fn inspect(response: Value, is_prefill: bool) -> Result<Inspected, DynamoErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dynamo_backend_common::error::ErrorType;
     use dynamo_llm::protocols::common::FinishReason;
     use serde_json::json;
 
