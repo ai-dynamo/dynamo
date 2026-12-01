@@ -23,6 +23,7 @@ import (
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/clusterenv"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/operatorchart"
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -424,7 +425,7 @@ func awaitClusterTestRun(
 // startClusterTestDGDRV1beta2Controllers starts the production Request and Run controllers for env.
 func startClusterTestDGDRV1beta2Controllers(t *testing.T, env *clusterenv.TestEnv, plannerImage, operatorImage string) {
 	t.Helper()
-	operatorVersion, err := clusterTestOperatorVersion()
+	operatorVersion, err := operatorchart.AppVersion()
 	require.NoError(t, err)
 	parsedOperatorVersion, err := semver.NewVersion(operatorVersion)
 	require.NoError(t, err)

@@ -24,6 +24,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/clusterenv"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/golden"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/operatorchart"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -32,7 +33,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
-	"sigs.k8s.io/yaml"
 )
 
 const upgradeRoot = "testdata/upgrade"
@@ -193,7 +193,7 @@ func TestClusterOperatorUpgrade(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, historical)
 	require.NotEmpty(t, latest)
-	version, err := clusterTestOperatorVersion()
+	version, err := operatorchart.AppVersion()
 	require.NoError(t, err)
 
 	// Capturing also admits each latest scenario in its final historical namespace.
@@ -411,20 +411,4 @@ func TestClusterOperatorUpgrade(t *testing.T) {
 	t.Run("disaggregatedset-replay", testUpgradeDisaggregatedSetReplay)
 	t.Run("environment", testClusterEnvironment)
 	runUpgradeCompatibilityScenarios(t)
-}
-
-// Upgrade capture and replay use the same version source as production admission.
-func clusterTestOperatorVersion() (string, error) {
-	data, err := os.ReadFile("../../../helm/charts/platform/components/operator/Chart.yaml")
-	if err != nil {
-		return "", err
-	}
-	var chart struct{ AppVersion string }
-	if err := yaml.Unmarshal(data, &chart); err != nil {
-		return "", err
-	}
-	if chart.AppVersion == "" {
-		return "", fmt.Errorf("operator chart has no appVersion")
-	}
-	return chart.AppVersion, nil
 }

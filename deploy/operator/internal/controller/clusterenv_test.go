@@ -20,6 +20,7 @@ import (
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	nvidiacomv1beta2 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta2"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
@@ -72,7 +73,7 @@ func runClusterTests(m *testing.M, prepare func(context.Context, client.Client) 
 	} else {
 		logf.SetLogger(logr.Discard())
 	}
-	operatorVersion, err := clusterTestOperatorVersion()
+	operatorVersion, err := operatorchart.AppVersion()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "derive cluster-test operator version: %v\n", err)
 		return 1
@@ -194,7 +195,7 @@ func TestClusterDynamoGraphDeploymentManifests(t *testing.T) {
 				env.Client(),
 				env.Namespace(),
 				filepath.Join(scenarioDir, "output.yaml"),
-				workerHashGoldenVariables(t, liveDGD),
+				clusterTestGoldenVariables(t, liveDGD),
 			)
 		})
 	}
@@ -337,7 +338,7 @@ func TestClusterDynamoGraphDeploymentRequestProfilesAndCreatesWorkloadManifests(
 				env.Client(),
 				env.Namespace(),
 				filepath.Join(scenarioDir, "output.yaml"),
-				workerHashGoldenVariables(t, &liveDGD),
+				clusterTestGoldenVariables(t, &liveDGD),
 			)
 		})
 	}
@@ -353,7 +354,7 @@ func TestClusterDynamoGraphDeploymentRequestV1beta2ProducesCandidates(t *testing
 	}
 	plannerImage := clusterenv.RequireEnv(t, "DYNAMO_CLUSTERTEST_PROFILER_IMAGE")
 	operatorImage := clusterenv.RequireEnv(t, "DYNAMO_CLUSTERTEST_OPERATOR_IMAGE")
-	operatorVersion, err := clusterTestOperatorVersion()
+	operatorVersion, err := operatorchart.AppVersion()
 	require.NoError(t, err)
 	parsedOperatorVersion, err := semver.NewVersion(operatorVersion)
 	require.NoError(t, err)
@@ -602,10 +603,16 @@ func getOnlyClusterDGD(t *testing.T, ctx context.Context, c client.Client, names
 	return &dgds.Items[0]
 }
 
-func workerHashGoldenVariables(t *testing.T, dgd *nvidiacomv1beta1.DynamoGraphDeployment) golden.Variables {
+func clusterTestGoldenVariables(t *testing.T, dgd *nvidiacomv1beta1.DynamoGraphDeployment) golden.Variables {
 	t.Helper()
 
+	t.Log("Verify admission stamped the chart's operator version before deriving golden bindings")
+	operatorVersion, err := operatorchart.AppVersion()
+	require.NoError(t, err)
+	require.Equal(t, operatorVersion, dgd.Annotations[consts.KubeAnnotationDynamoOperatorOriginVersion])
+
+	// Bind version-dependent values only after checking the independently selected origin.
 	workerHash, err := dynamo.ComputeDGDWorkersSpecHash(dgd)
 	require.NoError(t, err)
-	return golden.Variables{"worker-hash": workerHash}
+	return golden.Variables{"worker-hash": workerHash, "operator-version": operatorVersion}
 }
