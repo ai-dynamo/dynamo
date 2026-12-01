@@ -562,6 +562,7 @@ requirements.txt                                                                
 /components/src/dynamo/common/protocols/                                                                @ai-dynamo/dynamo-frontend-codeowners
 /deploy/operator/internal/observability/                                                                @ai-dynamo/dynamo-observability-codeowners
 /lib/state-sync/src/load/routing_load.rs                                                                @ai-dynamo/dynamo-router-codeowners
+/lib/state-sync/src/load/serving_load.rs                                                                @ai-dynamo/dynamo-router-codeowners
 /components/src/dynamo/common/multimodal/                                                               @ai-dynamo/dynamo-multimodal-codeowners
 /components/src/dynamo/trtllm/multimodal/                                                               @ai-dynamo/dynamo-multimodal-codeowners
 /deploy/operator/internal/controller/lpx/                                                               @ai-dynamo/dynamo-lpx-codeowners
@@ -723,6 +724,7 @@ requirements.txt                                                                
 /deploy/operator/internal/observability/                                                                @ai-dynamo/dynamo-observability-codeowners @ai-dynamo/dynamo-operator-codeowners
 /lib/runtime/src/system_status_server.rs                                                                @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-observability-codeowners
 /lib/state-sync/src/load/routing_load.rs                                                                @ai-dynamo/dynamo-router-codeowners @ai-dynamo/dynamo-epp-codeowners
+/lib/state-sync/src/load/serving_load.rs                                                                @ai-dynamo/dynamo-router-codeowners @ai-dynamo/dynamo-global-router-codeowners
 /recipes/nemotron-3-nano-omni/Dockerfile                                                                @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-ops-codeowners
 /components/src/dynamo/sglang/protocol.py                                                               @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-diffusion-codeowners
 /components/src/dynamo/sglang/snapshot.py                                                               @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-gms-codeowners

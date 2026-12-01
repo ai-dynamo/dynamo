@@ -1,6 +1,6 @@
 # lib/state-sync
 
-`dynamo-state-sync` keeps a router's view of its workers up to date: KV index ingest, recovery, and the remote indexer (`indexer`), active-sequence replica sync (`sequence`), worker load (`load`), KV event-source membership and state-agent vocabulary (`membership`), per-worker runtime-config watches (`runtime_configs`), their Prometheus metrics (`metrics`), and shared direct-ZMQ subscriptions (`direct_zmq_fan_in`, `direct_zmq_sub_pool`). It selects no worker, books nothing, and dispatches nothing.
+`dynamo-state-sync` keeps a router's view of its workers up to date: KV index ingest, recovery, and the remote indexer (`indexer`), active-sequence replica sync (`sequence`), worker load and serving-load stream vocabulary (`load`), KV event-source membership and state-agent vocabulary (`membership`), per-worker runtime-config watches (`runtime_configs`), their Prometheus metrics (`metrics`), and shared direct-ZMQ subscriptions (`direct_zmq_fan_in`, `direct_zmq_sub_pool`). It selects no worker, books nothing, and dispatches nothing.
 
 ## Rules
 

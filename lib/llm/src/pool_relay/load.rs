@@ -11,9 +11,8 @@ use dynamo_runtime::transports::event_plane::EventEnvelope;
 use dynamo_slot_tracker::host::{SchedulerGroup, SchedulerLoad};
 
 use super::serving_load::{SOURCE_RETENTION, freshness};
-use crate::scheduler_load::SCHEDULER_LOAD_PUBLISH_INTERVAL;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
-use dynamo_state_sync::load::ActiveLoad;
+use dynamo_state_sync::load::{ActiveLoad, SCHEDULER_LOAD_PUBLISH_INTERVAL};
 
 /// How long a router scheduler's view counts.
 pub(super) const SCHEDULER_FRESHNESS: Duration = freshness(SCHEDULER_LOAD_PUBLISH_INTERVAL);

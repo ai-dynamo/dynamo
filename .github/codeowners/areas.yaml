@@ -85,6 +85,7 @@ areas:
   - lib/state-sync/src/load/active_load.rs
   - lib/state-sync/src/load/metrics_subscriber.rs
   - lib/state-sync/src/load/routing_load.rs
+  - lib/state-sync/src/load/serving_load.rs
   - lib/state-sync/src/metrics.rs
   - lib/state-sync/src/metrics/
   - lib/llm/src/kv_router/publisher/
@@ -1146,6 +1147,10 @@ shared:
   owners:
   - router
   - epp
+- glob: lib/state-sync/src/load/serving_load.rs
+  owners:
+  - router
+  - global-router
 - glob: lib/llm/src/kv_router/shared_cache.rs
   owners:
   - router
