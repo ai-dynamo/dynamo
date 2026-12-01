@@ -42,10 +42,8 @@ use crate::{
         },
     },
 };
-use dynamo_http_server::{
-    disconnect::create_connection_monitor,
-    metrics::{CancellationLabels, Endpoint, Metrics, SystemOnePhase},
-};
+use dynamo_http_server::disconnect::create_connection_monitor;
+use dynamo_metrics::request::{CancellationLabels, Endpoint, Metrics, SystemOnePhase};
 
 #[path = "systemone/abort.rs"]
 mod abort;
@@ -746,9 +744,11 @@ fn bind_native(
         .map_err(|error| anyhow::anyhow!(error.message))?;
     (opened.bind)(&Worker {
         model,
+        engine_info: &serde_json::Value::Null,
         kv_cache_block_size,
         lora_name: None,
         tower_connector_lora_enabled: false,
+        supports_content_parts: false,
     })
     .map_err(|error| anyhow::anyhow!(error.message))
 }
