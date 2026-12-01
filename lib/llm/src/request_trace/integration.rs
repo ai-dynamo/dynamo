@@ -545,15 +545,17 @@ mod tests {
     #[tokio::test]
     async fn missing_score_handle_preserves_only_the_backend_finish_reason() {
         use crate::protocols::common::{FinishReason, extensions::NvExt};
-        use crate::request_trace::agent_context::snapshot_finish_reason_metadata;
         use serde_json::json;
 
+        BUS.init(64);
+        let mut receiver = BUS.subscribe();
+        let context = Context::new(());
         let mut request = preprocessed_request(SamplingOptions::default());
         request.agent_context = Some(serde_json::from_value(json!({"session_id":"test"})).unwrap());
         let state = build_request_end_trace_state_for_policy(
             &request,
             &Some(Arc::new(RequestTracker::new())),
-            &Context::new(()),
+            &context,
             2,
             true,
         );
@@ -582,7 +584,18 @@ mod tests {
         .await;
         assert_eq!(frames.len(), 1);
         assert!(!frames[0].is_ok());
-        let reasons = snapshot_finish_reason_metadata(&metadata).unwrap();
+        let reasons = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let record = receiver.recv().await.unwrap();
+                if let Some(metrics) = record.request
+                    && metrics.request_id == context.id()
+                {
+                    break metrics.finish_reason_metadata.unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(reasons.backend_finish_reason.as_deref(), Some("stop"));
         assert!(reasons.finish_reason.is_none());
     }
