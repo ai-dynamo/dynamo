@@ -498,6 +498,7 @@ async def _sglang_rejected_results():
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(10)
 async def test_multimodal_prefill_rejects_invalid_request_before_bootstrap():
     handler = MultimodalPrefillWorkerHandler.__new__(MultimodalPrefillWorkerHandler)
     handler.bootstrap_host = "prefill-host"
@@ -586,6 +587,36 @@ async def test_multimodal_worker_rejects_invalid_request(serving_mode):
 
     with pytest.raises(InvalidArgument, match=re.escape(_SGLANG_VALIDATION_ERROR)):
         await anext(handler.generate(request, _FakeContext("request-id")))
+
+
+@pytest.mark.asyncio
+async def test_multimodal_decode_raises_invalid_argument_from_prefill():
+    handler = MultimodalWorkerHandler.__new__(MultimodalWorkerHandler)
+    handler.serving_mode = DisaggregationMode.DECODE
+    handler.config = SimpleNamespace(server_args=SimpleNamespace())
+
+    async def prefill_stream():
+        if False:
+            yield None
+        raise InvalidArgument(_SGLANG_VALIDATION_ERROR)
+
+    handler.prefill_client = SimpleNamespace(
+        generate=AsyncMock(return_value=prefill_stream())
+    )
+    handler.engine = SimpleNamespace(async_generate=AsyncMock())
+    request = SglangMultimodalRequest(
+        request=PreprocessedRequest(
+            token_ids=[1, 2, 3],
+            stop_conditions=StopConditions(max_tokens=1),
+            sampling_options=SamplingOptions(),
+        )
+    )
+
+    with pytest.raises(InvalidArgument, match=re.escape(_SGLANG_VALIDATION_ERROR)):
+        await anext(handler.generate(request, _FakeContext("request-id")))
+
+    handler.prefill_client.generate.assert_awaited_once()
+    handler.engine.async_generate.assert_not_called()
 
 
 @pytest.mark.asyncio
