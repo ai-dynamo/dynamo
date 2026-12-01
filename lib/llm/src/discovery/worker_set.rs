@@ -174,7 +174,7 @@ pub struct WorkerSet {
     card: ModelDeploymentCard,
 
     // Engines — each WorkerSet owns its own pipelines
-    pub(crate) chat_engine: Option<OpenAIChatCompletionsStreamingEngine>,
+    pub chat_engine: Option<OpenAIChatCompletionsStreamingEngine>,
     pub(crate) completions_engine: Option<OpenAICompletionsStreamingEngine>,
     pub(crate) embeddings_engine: Option<OpenAIEmbeddingsStreamingEngine>,
     pub(crate) classify_engine: Option<OpenAIClassifyStreamingEngine>,
@@ -187,16 +187,16 @@ pub struct WorkerSet {
     pub(crate) transcriptions_engine: Option<OpenAITranscriptionsStreamingEngine>,
     pub(crate) tensor_engine: Option<TensorStreamingEngine>,
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
-    pub(crate) generate_engine: Option<GenerateStreamingEngine>,
+    pub generate_engine: Option<GenerateStreamingEngine>,
 
     /// Cached tokenizer and prompt formatter for the System One API.
-    pub(crate) systemone_preprocessor: Option<Arc<OpenAIPreprocessor>>,
+    pub systemone_preprocessor: Option<Arc<OpenAIPreprocessor>>,
 
     /// Owns load monitoring for routed surfaces that do not use `RoutingHost`.
     load_context: Option<Arc<RoutingLoadContext>>,
 
     /// Shared configuration handle for this routing load context.
-    pub(crate) load_thresholds: Option<LoadThresholdHandle>,
+    pub load_thresholds: Option<LoadThresholdHandle>,
 
     /// Prefill router for disaggregated serving. Stored here so the watcher can
     /// deactivate it when all prefill workers die, and reactivate when they rejoin.

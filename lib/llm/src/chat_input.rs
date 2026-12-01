@@ -9,7 +9,7 @@ use dynamo_frontend_protocols::anthropic::types::{
 use dynamo_model_card::model_card::{ModelDeploymentCard, TokenizerKind};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ChatInputPolicy {
+pub enum ChatInputPolicy {
     #[default]
     Standard,
     Mistral,
@@ -37,7 +37,7 @@ impl ChatInputPolicy {
         }
     }
 
-    pub(crate) fn prepare_anthropic(&self, request: &mut AnthropicCreateMessageRequest) {
+    pub fn prepare_anthropic(&self, request: &mut AnthropicCreateMessageRequest) {
         if matches!(self, Self::Mistral) && merge_inline_system_messages(request) {
             static WARN_ONCE: std::sync::Once = std::sync::Once::new();
             WARN_ONCE.call_once(|| {
