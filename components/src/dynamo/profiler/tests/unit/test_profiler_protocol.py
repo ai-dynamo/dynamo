@@ -686,6 +686,30 @@ def test_vllm_parallel_setters_place_from_final_args(setter_name: str) -> None:
     assert worker["multinode"] == {"nodeCount": 2}
 
 
+@pytest.mark.parametrize(
+    "setter_name",
+    ["set_config_tp_size", "set_config_tep_size", "set_config_dep_size"],
+)
+def test_sglang_parallel_setters_place_from_final_args(setter_name: str) -> None:
+    """SGLang setters must not size placement from stale template arguments."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    config = modifier.load_default_config(mode="agg")
+    worker = _component_by_type(config, "worker")
+    _main_container(worker)["args"] = ["--tp", "1"]
+
+    result = getattr(modifier, setter_name)(
+        config,
+        16,
+        num_gpus_per_node=8,
+    )
+
+    worker = _component_by_type(result, "worker")
+    args = _main_container(worker)["args"]
+    assert args[args.index("--tp") + 1] == "16"
+    assert _main_container(worker)["resources"]["limits"]["nvidia.com/gpu"] == "8"
+    assert worker["multinode"] == {"nodeCount": 2}
+
+
 def test_build_dgd_config_sglang_prefill_mrr_one_sets_dp_safe_cuda_graph_bs() -> None:
     """SGLang prefill capture bs must remain valid with DP attention."""
     modifier = CONFIG_MODIFIERS["sglang"]
