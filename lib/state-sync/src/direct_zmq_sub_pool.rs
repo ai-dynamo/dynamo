@@ -1381,31 +1381,17 @@ mod tests {
         pool.shutdown().await;
     }
 
-    fn bind_test_pub_socket(endpoint: &str) -> Result<tmq::publish::Publish> {
-        let ctx = tmq::Context::new();
-        let socket = tmq::publish(&ctx)
-            .set_linger(0)
-            .set_sndtimeo(0)
-            .set_ipv6(dynamo_runtime::transports::zmq::ipv6_option_for(endpoint)?)
-            .bind(endpoint)?;
-        Ok(socket)
-    }
-
-    async fn send_test_multipart(
-        socket: &mut tmq::publish::Publish,
-        frames: RawZmqFrames,
-    ) -> Result<()> {
-        use futures::SinkExt;
-        socket.send(tmq::Multipart::from(frames)).await?;
-        Ok(())
-    }
-
     #[tokio::test]
     async fn raw_topics_route_exact_frames_and_separate_duplicates() {
+        use futures::SinkExt;
         use tmq::AsZmqSocket;
 
         let pool = DirectZmqSubPool::new_raw(4, 128, CancellationToken::new()).unwrap();
-        let mut publisher = bind_test_pub_socket("tcp://127.0.0.1:*").unwrap();
+        let mut publisher = tmq::publish(&tmq::Context::new())
+            .set_linger(0)
+            .set_sndtimeo(0)
+            .bind("tcp://127.0.0.1:*")
+            .unwrap();
         let endpoint = publisher.get_socket().get_last_endpoint().unwrap().unwrap();
         let mut first = pool
             .register_raw(1, &endpoint, "slot-0001", 1)
@@ -1439,10 +1425,12 @@ mod tests {
         let received = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 // Passes the "slot-0001" filter but is not that route's topic.
-                send_test_multipart(&mut publisher, frames("slot-00010", 0))
+                publisher
+                    .send(tmq::Multipart::from(frames("slot-00010", 0)))
                     .await
                     .unwrap();
-                send_test_multipart(&mut publisher, frames("slot-0001", 1))
+                publisher
+                    .send(tmq::Multipart::from(frames("slot-0001", 1)))
                     .await
                     .unwrap();
                 if let Ok(Some(frames)) =
