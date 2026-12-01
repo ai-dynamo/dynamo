@@ -59,7 +59,7 @@ def _qwen_adapter():
             is_multimodal_model=lambda: True,
             architectures=["Qwen3VLForConditionalGeneration"],
             hf_config=SimpleNamespace(
-                vision_config=SimpleNamespace(spatial_merge_size=2),
+                vision_config=SimpleNamespace(spatial_merge_size=2, out_hidden_size=8),
             ),
         ),
         SimpleNamespace(),
