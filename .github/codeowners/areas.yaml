@@ -1105,6 +1105,10 @@ shared:
   owners:
   - runtime
   - epp
+- glob: lib/state-sync/AGENTS.md
+  owners:
+  - runtime
+  - router
 - glob: lib/llm/src/entrypoint.rs
   owners:
   - frontend
