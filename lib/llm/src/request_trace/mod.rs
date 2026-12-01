@@ -75,12 +75,16 @@ pub const CLIENT_TOOL_CALL_IDS_CONTEXT_KEY: &str = "request_trace.client_tool_ca
 
 /// How an endpoint turns a backend tool-call ID into the ID its client
 /// receives, so `request_end` records the client's ID. Called as
-/// `derive(chat_completion_id, backend_id, occurrence)`, where `occurrence`
-/// is how many earlier tool calls in the response, suppressed or not, carried
-/// the same backend ID. Each call's ID depends only on its own identity, so
-/// the endpoint and the trace agree whatever either one filters out.
-#[derive(Clone, Copy)]
-pub struct ClientToolCallIds(pub fn(&str, &str, u32) -> String);
+/// `derive(chat_completion_id, backend_id, occurrence, backend_name)`, where
+/// `occurrence` is how many earlier tool calls in the response, suppressed or
+/// not, carried the same backend ID. Each call's ID depends only on its own
+/// identity, so the endpoint and the trace agree whatever either one filters
+/// out, and whichever of trace emission and unary conversion runs first.
+#[derive(Clone)]
+pub struct ClientToolCallIds(pub Arc<ClientToolCallIdFn>);
+
+/// The derivation behind [`ClientToolCallIds`].
+pub type ClientToolCallIdFn = dyn Fn(&str, &str, u32, Option<&str>) -> String + Send + Sync;
 
 /// Context key for an endpoint that gives clients other tool names than the
 /// backend's; its value is the endpoint's [`ClientToolNames`].

@@ -38,7 +38,7 @@ use dynamo_protocols::types::{ChatChoiceStream, ChatCompletionMessageContent, Fi
 
 use super::{
     ResponseParams, chat_logprobs_to_output_text, output_text_logprobs_to_events,
-    responses_incomplete_reason,
+    responses_incomplete_reason, tool_call_item_id,
 };
 use crate::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use crate::unified::ResponsesContext;
@@ -868,6 +868,18 @@ impl ResponseStreamConverter {
 
                     // Update call_id and name if provided
                     if let Some(id) = &tc.id {
+                        let state = &self.function_call_items[tc_index];
+                        if !state.started && !state.deferred && state.call_id.is_empty() {
+                            // Derive the item ID as the unary conversion and the
+                            // request trace do, so they agree on the public call_id.
+                            let occurrence = self
+                                .function_call_items
+                                .iter()
+                                .filter(|call| call.call_id == *id)
+                                .count() as u32;
+                            self.function_call_items[tc_index].item_id =
+                                tool_call_item_id(&chunk.inner.id, id, occurrence);
+                        }
                         self.function_call_items[tc_index].call_id = id.clone();
                     }
                     if let Some(func) = &tc.function {
@@ -3734,6 +3746,86 @@ mod tests {
             0,
             "finish-reason item completion must not repeat at EOF: {end_types:?}"
         );
+    }
+
+    /// The request trace derives `call_id` with `public_tool_call_id` from the
+    /// backend ID and occurrence alone, so streaming and unary output must agree
+    /// with it for bare-name, repeated and reserved-collision IDs.
+    #[test]
+    fn rewritten_call_ids_match_public_tool_call_id() {
+        let tools = serde_json::from_value(serde_json::json!([
+            {"type":"namespace", "name":"functions", "description":"", "tools":[
+                {"type":"function", "name":"exec", "parameters":{"type":"object"}}
+            ]}
+        ]))
+        .unwrap();
+        let params = ResponseParams {
+            tools: Some(tools),
+            preserve_tool_spelling: true,
+            ..default_params()
+        };
+        let reserved = "dynamo_bare_tool_v2_fc_00000000000040008000000000000001";
+        // A bare name, the same backend ID repeated, and a reserved backend ID.
+        let calls = [
+            ("call_1", "exec"),
+            ("call_1", "exec"),
+            (reserved, "functions.exec"),
+        ];
+        let expected: Vec<String> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (id, name))| {
+                let occurrence = calls[..index].iter().filter(|(e, _)| e == id).count() as u32;
+                params.public_tool_call_id("chat-1", id, occurrence, name)
+            })
+            .collect();
+        for (call_id, prefix) in expected.iter().zip([
+            "dynamo_bare_tool_v2_fc_",
+            "dynamo_bare_tool_v2_fc_",
+            "call_fc_",
+        ]) {
+            // The derived item ID keeps the UUIDv4 form that replay reserves.
+            let uuid = Uuid::parse_str(call_id.strip_prefix(prefix).unwrap()).unwrap();
+            assert_eq!(uuid.get_version_num(), 4);
+            assert_eq!(uuid.get_variant(), uuid::Variant::RFC4122);
+        }
+        assert_ne!(expected[0], expected[1]);
+
+        let mut conv = ResponseStreamConverter::new("test-model".into(), params.clone());
+        let _ = conv.emit_start_events();
+        for (index, (id, name)) in calls.iter().enumerate() {
+            let _ = conv.process_chunk(&tool_call_chunk(
+                index as u32,
+                Some(id),
+                Some(name),
+                Some("{}"),
+            ));
+        }
+        let _ = conv.process_chunk(&finish_chunk(FinishReason::ToolCalls));
+        let call_ids = |output: &[OutputItem]| -> Vec<String> {
+            output
+                .iter()
+                .map(|item| match item {
+                    OutputItem::FunctionCall(call) => call.call_id.clone(),
+                    other => panic!("expected function call, got {other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(call_ids(&conv.completed_output()), expected);
+
+        let unary: crate::openai::chat_completions::NvCreateChatCompletionResponse =
+            serde_json::from_value(serde_json::json!({
+                "id":"chat-1", "object":"chat.completion", "created":0, "model":"m",
+                "choices":[{"index":0, "finish_reason":"tool_calls", "message":{
+                    "role":"assistant", "tool_calls": calls.iter().map(|(id, name)| {
+                        serde_json::json!({"id":id, "type":"function",
+                            "function":{"name":name, "arguments":"{}"}})
+                    }).collect::<Vec<_>>()
+                }}]
+            }))
+            .unwrap();
+        let response = super::super::chat_completion_to_response(unary, &params, None).unwrap();
+        assert_eq!(call_ids(&response.inner.output), expected);
     }
 
     #[test]

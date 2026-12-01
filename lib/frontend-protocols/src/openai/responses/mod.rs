@@ -1703,9 +1703,13 @@ pub fn chat_completion_to_response(
                     disallowed.function.name
                 );
             }
-            for tc in &tool_calls {
+            for (index, tc) in tool_calls.iter().enumerate() {
                 output.push(params.tool_output(
-                    format!("fc_{}", Uuid::new_v4().simple()),
+                    tool_call_item_id(
+                        &chat_resp.id,
+                        &tc.id,
+                        backend_id_occurrence(&tool_calls[..index], &tc.id),
+                    ),
                     tc.id.clone(),
                     &tc.function.name,
                     &tc.function.arguments,
@@ -1862,9 +1866,14 @@ pub fn chat_completion_to_response(
                             &mut open,
                             &mut pending_scores,
                         );
-                        if let Some(call) = replay_calls.iter().find(|call| call.id == id) {
+                        if let Some(index) = replay_calls.iter().position(|call| call.id == id) {
+                            let call = &replay_calls[index];
                             output.push(params.tool_output(
-                                format!("fc_{}", Uuid::new_v4().simple()),
+                                tool_call_item_id(
+                                    &chat_resp.id,
+                                    &call.id,
+                                    backend_id_occurrence(&replay_calls[..index], &call.id),
+                                ),
                                 call.id.clone(),
                                 &call.function.name,
                                 &call.function.arguments,

@@ -263,7 +263,7 @@ pub(crate) fn build_agent_context_trace_state(
         client_tool_call_ids: context
             .get::<super::ClientToolCallIds>(super::CLIENT_TOOL_CALL_IDS_CONTEXT_KEY)
             .ok()
-            .map(|ids| *ids),
+            .map(|ids| ids.as_ref().clone()),
         client_tool_names: context
             .get::<super::ClientToolNames>(super::CLIENT_TOOL_NAMES_CONTEXT_KEY)
             .ok()
@@ -408,7 +408,8 @@ pub(crate) fn request_metrics_from_agent_state(
                 .iter()
                 .filter(|earlier| earlier.as_deref() == Some(id.as_str()))
                 .count() as u32;
-            *id = derive(&chat_id, id, occurrence);
+            // The backend name: names are decoded below.
+            *id = derive(&chat_id, id, occurrence, call.name.as_deref());
         }
     }
     if let (Some(super::ClientToolNames(names)), Some(metadata)) =
@@ -613,11 +614,12 @@ mod tests {
             request_tracker: None,
             x_request_id: None,
             finish_reason_metadata,
-            client_tool_call_ids: Some(super::super::ClientToolCallIds(
-                |chat_id, backend_id, occurrence| {
-                    format!("client-{chat_id}-{backend_id}-{occurrence}")
+            client_tool_call_ids: Some(super::super::ClientToolCallIds(std::sync::Arc::new(
+                |chat_id: &str, backend_id: &str, occurrence: u32, name: Option<&str>| {
+                    let name = name.unwrap_or_default();
+                    format!("client-{chat_id}-{backend_id}-{occurrence}-{name}")
                 },
-            )),
+            ))),
             client_tool_names: None,
         };
 
@@ -632,9 +634,9 @@ mod tests {
         assert_eq!(
             ids,
             vec![
-                Some("client-chatcmpl-r1-call_1-0"),
-                Some("client-chatcmpl-r1-call_1-1"),
-                Some("client-chatcmpl-r1-call_2-0"),
+                Some("client-chatcmpl-r1-call_1-0-shell"),
+                Some("client-chatcmpl-r1-call_1-1-shell"),
+                Some("client-chatcmpl-r1-call_2-0-shell"),
             ]
         );
     }
@@ -695,6 +697,98 @@ mod tests {
         assert!(value[2].get("namespace").is_none());
         // IDs are not rewritten without `client_tool_call_ids`.
         assert_eq!(metadata.tool_calls[0].id.as_deref(), Some("call_1"));
+    }
+
+    #[test]
+    fn request_end_records_public_responses_tool_call_ids() {
+        use dynamo_frontend_protocols::openai::responses::{
+            ResponseParams, chat_completion_to_response,
+        };
+        let tools = serde_json::from_value(serde_json::json!([
+            {"type":"namespace", "name":"functions", "description":"", "tools":[
+                {"type":"function", "name":"exec", "parameters":{"type":"object"}}
+            ]}
+        ]))
+        .unwrap();
+        let params = std::sync::Arc::new(ResponseParams {
+            tools: Some(tools),
+            preserve_tool_spelling: true,
+            ..Default::default()
+        });
+        let reserved = "dynamo_bare_tool_v2_fc_00000000000040008000000000000001";
+        // A bare name, the same backend ID repeated, and a reserved backend ID.
+        let calls = [
+            ("call_1", "exec"),
+            ("call_1", "exec"),
+            (reserved, "functions.exec"),
+        ];
+        let finish_reason_metadata = SharedFinishReasonMetadata::default();
+        {
+            let mut metadata = finish_reason_metadata.lock();
+            for (index, (id, name)) in calls.iter().enumerate() {
+                metadata.record_tool_call_chunk(0, index as u32, Some(id), Some(name));
+            }
+        }
+        let derive_params = params.clone();
+        let trace_state = AgentContextTraceState {
+            agent_context: AgentContext {
+                session_id: "responses-ids".to_string(),
+                parent_session_id: None,
+                session_final: None,
+                agent_headers: Default::default(),
+                input_trigger: None,
+            },
+            request_model: "test-model".to_string(),
+            request_tracker: None,
+            x_request_id: None,
+            finish_reason_metadata,
+            client_tool_call_ids: Some(super::super::ClientToolCallIds(std::sync::Arc::new(
+                move |chat_id: &str, backend_id: &str, occurrence: u32, name: Option<&str>| {
+                    derive_params.public_tool_call_id(
+                        chat_id,
+                        backend_id,
+                        occurrence,
+                        name.unwrap(),
+                    )
+                },
+            ))),
+            client_tool_names: None,
+        };
+
+        let (_, request) = request_metrics_from_agent_state(trace_state, "r1".to_string());
+
+        let metadata = request.finish_reason_metadata.expect("finish metadata");
+        let traced: Vec<_> = metadata
+            .tool_calls
+            .iter()
+            .map(|call| call.id.clone().unwrap())
+            .collect();
+        // The unary conversion runs after the trace and must still agree.
+        let unary = serde_json::from_value(serde_json::json!({
+            "id":"chatcmpl-r1", "object":"chat.completion", "created":0, "model":"m",
+            "choices":[{"index":0, "finish_reason":"tool_calls", "message":{
+                "role":"assistant", "tool_calls": calls.iter().map(|(id, name)| {
+                    serde_json::json!({"id":id, "type":"function",
+                        "function":{"name":name, "arguments":"{}"}})
+                }).collect::<Vec<_>>()
+            }}]
+        }))
+        .unwrap();
+        let response = chat_completion_to_response(unary, &params, None).unwrap();
+        let returned: Vec<_> = response
+            .inner
+            .output
+            .iter()
+            .map(|item| match item {
+                dynamo_protocols::types::responses::OutputItem::FunctionCall(call) => {
+                    call.call_id.clone()
+                }
+                other => panic!("expected function call, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(traced, returned);
+        assert!(traced[0].starts_with("dynamo_bare_tool_v2_fc_"));
+        assert!(traced[2].starts_with("call_fc_"));
     }
 
     #[test]
