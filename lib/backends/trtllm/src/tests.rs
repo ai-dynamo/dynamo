@@ -23,7 +23,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
 
 use crate::client::TrtllmClient;
-use crate::engine::{RoutingSupervision, TrtllmSidecarEngine};
+use crate::engine::{RoutingSupervision, TrtllmEngine, TrtllmEngineOptions};
 use crate::model::ConfiguredModel;
 use crate::proto as pb;
 
@@ -495,15 +495,11 @@ fn impatient_transport() -> GrpcTransportConfig {
     }
 }
 
-fn engine(endpoint: &str, connections: usize) -> TrtllmSidecarEngine {
+fn engine(endpoint: &str, connections: usize) -> TrtllmEngine {
     engine_in_mode(endpoint, connections, AGG)
 }
 
-fn engine_in_mode(
-    endpoint: &str,
-    connections: usize,
-    mode: DisaggregationMode,
-) -> TrtllmSidecarEngine {
+fn engine_in_mode(endpoint: &str, connections: usize, mode: DisaggregationMode) -> TrtllmEngine {
     engine_with(endpoint, transport(connections), None, mode)
 }
 
@@ -515,8 +511,8 @@ fn engine_with(
     transport: GrpcTransportConfig,
     context_length: Option<u32>,
     mode: DisaggregationMode,
-) -> TrtllmSidecarEngine {
-    TrtllmSidecarEngine::new(
+) -> TrtllmEngine {
+    TrtllmEngine::new(
         GrpcEndpoint::parse(endpoint, "--grpc-endpoint").expect("valid test endpoint"),
         transport,
         ConfiguredModel {
@@ -528,8 +524,8 @@ fn engine_with(
     )
 }
 
-fn engine_with_kv_routing(endpoint: &str) -> TrtllmSidecarEngine {
-    TrtllmSidecarEngine::new(
+fn engine_with_kv_routing(endpoint: &str) -> TrtllmEngine {
+    TrtllmEngine::new(
         GrpcEndpoint::parse(endpoint, "--grpc-endpoint").expect("valid test endpoint"),
         transport(1),
         ConfiguredModel {
@@ -543,7 +539,7 @@ fn engine_with_kv_routing(endpoint: &str) -> TrtllmSidecarEngine {
 }
 
 async fn collect(
-    engine: &TrtllmSidecarEngine,
+    engine: &TrtllmEngine,
     request: PreprocessedRequest,
 ) -> Vec<dynamo_backend_common::LLMEngineOutput> {
     let context = dynamo_backend_common::testing::mock_context();
@@ -1201,15 +1197,11 @@ async fn a_cancelled_decode_dispatch_is_not_abandoned_mid_flight() {
 #[tokio::test]
 async fn bootstrap_discovers_once_but_requires_start_before_serving() {
     let server = FakeServer::start(FakeTrtllm::default()).await;
-    let bootstrap = TrtllmSidecarEngine::try_from_args_async(vec![
-        "dynamo-trtllm-sidecar".into(),
-        "--grpc-endpoint".into(),
-        server.endpoint.clone(),
-        "--model-path".into(),
+    let bootstrap = TrtllmEngine::connect(TrtllmEngineOptions::new(
+        GrpcEndpoint::parse(&server.endpoint, "--grpc-endpoint").unwrap(),
         "model-source".into(),
-    ])
-    .unwrap();
-    let (engine, _) = bootstrap.1.await.unwrap();
+    ));
+    let (engine, _) = bootstrap.await.unwrap();
     assert_eq!(server.service.model_info_calls.load(Ordering::SeqCst), 1);
     let context = dynamo_backend_common::testing::mock_context();
     let result = engine

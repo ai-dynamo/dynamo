@@ -22,12 +22,12 @@ use dynamo_sidecar_common::{DEFAULT_MAX_GRPC_MESSAGE_SIZE, struct_to_json, struc
 use dynamo_sidecar_testkit::control::{Controller, RequestHandle};
 use dynamo_sidecar_testkit::fixtures::Outputs;
 use dynamo_sidecar_testkit::server::TestServer;
-use dynamo_trtllm_mocker::{MockerServerConfig, ServerMode, TrtllmMockerService};
-use dynamo_trtllm_sidecar::proto::{
+use dynamo_trtllm::proto::{
     self as pb,
     control_server::{Control, ControlServer},
     inference_server::{Inference, InferenceServer},
 };
+use dynamo_trtllm_mocker::{MockerServerConfig, ServerMode, TrtllmMockerService};
 use futures::stream::BoxStream;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};

@@ -15,26 +15,42 @@ use dynamo_runtime::distributed::DistributedRuntime;
 use futures::stream::{FuturesUnordered, StreamExt};
 use tokio_util::sync::CancellationToken;
 
-use crate::args::Args;
 use crate::client::TrtllmClient;
-use crate::engine::RoutingSupervision;
+use crate::engine::{RoutingSupervision, TrtllmEngineOptions};
 use crate::node::{NODE_METADATA_KEY, NodeMetadata};
 use crate::proto as pb;
 
+/// A follower node of a multi-node TensorRT-LLM engine, from
+/// [`TrtllmNode::connect`](crate::TrtllmNode::connect). It registers no model
+/// and serves no inference: [`relay`](Self::relay) publishes the node's local
+/// KV events under its leader's worker.
+pub struct TrtllmFollower {
+    pub(crate) options: TrtllmEngineOptions,
+    pub(crate) node: NodeMetadata,
+}
+
+impl TrtllmFollower {
+    /// Relay the node's local telemetry until `cancel`, or until the engine,
+    /// its leader or a local publisher changes or stops.
+    pub async fn relay(self, drt: DistributedRuntime, cancel: CancellationToken) -> Result<()> {
+        relay(drt, self.options, self.node, cancel).await
+    }
+}
+
 pub(crate) async fn relay(
     drt: DistributedRuntime,
-    args: Args,
+    options: TrtllmEngineOptions,
     node: NodeMetadata,
     cancel: CancellationToken,
 ) -> Result<()> {
     ensure!(
-        !args.sidecar.common.route_to_encoder && !args.sidecar.common.enable_rl,
+        !options.worker.route_to_encoder && !options.worker.enable_rl,
         "Telemetry-only sidecars cannot register encoder or RL routes"
     );
-    let transport = args.sidecar.grpc.config();
+    let transport = options.transport;
     let supervision = RoutingSupervision::PRODUCTION;
     let initialization = async {
-        let client = TrtllmClient::connect(&args.sidecar.grpc_endpoint, transport).await?;
+        let client = TrtllmClient::connect(&options.endpoint, transport).await?;
         let info = client
             .server_info()
             .await?
@@ -61,7 +77,7 @@ pub(crate) async fn relay(
             sources.is_empty() || block_size > 0,
             "Local publisher has no KV block size"
         );
-        let common = &args.sidecar.common;
+        let common = &options.worker;
         let component = common
             .disaggregation_mode
             .registration_component(&common.component);

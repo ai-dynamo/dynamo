@@ -3099,13 +3099,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "dynamo-trtllm-sidecar"
+name = "dynamo-trtllm"
 version = "1.8.0"
 dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
- "clap",
  "dynamo-backend-common",
  "dynamo-kv-events",
  "dynamo-llm",
@@ -3124,6 +3123,17 @@ dependencies = [
  "tonic-build 0.13.1",
  "tonic-health 0.13.1",
  "tracing",
+]
+
+[[package]]
+name = "dynamo-trtllm-sidecar"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dynamo-backend-common",
+ "dynamo-sidecar-common",
+ "dynamo-trtllm",
 ]
 
 [[package]]

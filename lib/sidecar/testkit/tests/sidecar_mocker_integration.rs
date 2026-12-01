@@ -1024,7 +1024,7 @@ async fn trtllm_native_rejection_recovers_on_same_engine() {
 #[tokio::test]
 async fn trtllm_malformed_terminal_fails_then_recovers() {
     bounded("malformed terminal and recovery", async {
-        use dynamo_trtllm_sidecar::proto as pb;
+        use dynamo_trtllm::proto as pb;
         let control = Controller::<support::trtllm::Adapter>::default();
         let mut fixture =
             support::trtllm::Fixture::start(control.clone(), FixtureConfig::default()).await;
@@ -1695,8 +1695,8 @@ async fn lpx_visible_stop_tokens_preserve_tool_delimiters() {
     bounded("visible tool delimiter", async {
         use dynamo_mocker::live::deterministic_token_id;
         use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Context};
+        use dynamo_trtllm::proto as pb;
         use dynamo_trtllm_mocker::MockerServerConfig;
-        use dynamo_trtllm_sidecar::proto as pb;
         let control = Controller::<support::trtllm::Adapter>::default();
         let mut fixture =
             support::lpx::Fixture::start(control.clone(), FixtureConfig::default()).await;

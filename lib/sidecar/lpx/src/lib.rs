@@ -25,13 +25,13 @@ mod load;
 mod model;
 mod standby;
 
-/// The generated `openengine.v1` types, reused from the TensorRT-LLM sidecar.
+/// The generated `openengine.v1` types, reused from the TensorRT-LLM engine crate.
 ///
 /// Both sidecars speak the same vendored contract, and one set of generated
 /// types lets the TensorRT-LLM Mocker server stand in for the LPX engines in
 /// tests without conversions. Move to a standalone `openengine` protocol crate
 /// once one exists.
-pub(crate) use dynamo_trtllm_sidecar::proto as pb;
+pub(crate) use dynamo_trtllm::proto as pb;
 
 pub use engine::{Launch, LpxSidecarEngine};
 pub use standby::run_standby;

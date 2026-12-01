@@ -16,7 +16,7 @@ use super::*;
 /// ```text
 /// TRTLLM_E2E_PREFILL_ENDPOINT=http://127.0.0.1:30001 \
 /// TRTLLM_E2E_DECODE_ENDPOINT=http://127.0.0.1:30011 \
-///   cargo test -p dynamo-trtllm-sidecar e2e_real_disagg -- --ignored --nocapture
+///   cargo test -p dynamo-trtllm --lib e2e_real_disagg -- --ignored --nocapture
 /// ```
 #[tokio::test]
 #[ignore = "requires two live TensorRT-LLM OpenEngine servers with a KV transceiver"]
@@ -34,13 +34,13 @@ async fn e2e_real_disagg_handoff() {
         context_length: None,
         ..Default::default()
     };
-    let prefill = TrtllmSidecarEngine::new(
+    let prefill = TrtllmEngine::new(
         GrpcEndpoint::parse(&prefill_endpoint, "--grpc-endpoint").expect("valid endpoint"),
         transport(1),
         configured(model.clone()),
         DisaggregationMode::Prefill,
     );
-    let decode = TrtllmSidecarEngine::new(
+    let decode = TrtllmEngine::new(
         GrpcEndpoint::parse(&decode_endpoint, "--grpc-endpoint").expect("valid endpoint"),
         transport(1),
         configured(model.clone()),
@@ -122,7 +122,7 @@ async fn e2e_real_disagg_handoff() {
 /// TRTLLM_E2E_PREFILL_ENDPOINT=http://127.0.0.1:50051 \
 /// TRTLLM_E2E_DECODE_ENDPOINT=http://127.0.0.1:50052 \
 /// TRTLLM_E2E_MODEL=Qwen/Qwen3-VL-2B-Instruct \
-///   cargo test -p dynamo-trtllm-sidecar e2e_real_openengine_image_disagg -- --ignored --nocapture
+///   cargo test -p dynamo-trtllm --lib e2e_real_openengine_image_disagg -- --ignored --nocapture
 /// ```
 #[tokio::test]
 #[ignore = "requires two live image-capable OpenEngine servers with a KV transceiver"]
@@ -138,13 +138,13 @@ async fn e2e_real_openengine_image_disagg() {
         context_length: None,
         ..Default::default()
     };
-    let prefill = TrtllmSidecarEngine::new(
+    let prefill = TrtllmEngine::new(
         GrpcEndpoint::parse(&prefill_endpoint, "--grpc-endpoint").expect("valid endpoint"),
         transport(1),
         configured(model.clone()),
         DisaggregationMode::Prefill,
     );
-    let decode = TrtllmSidecarEngine::new(
+    let decode = TrtllmEngine::new(
         GrpcEndpoint::parse(&decode_endpoint, "--grpc-endpoint").expect("valid endpoint"),
         transport(1),
         configured(model.clone()),
@@ -217,13 +217,13 @@ async fn e2e_real_openengine_image_disagg() {
     );
 }
 
-/// Drives the real `TrtllmSidecarEngine` against a live OpenEngine gRPC server
+/// Drives the real `TrtllmEngine` against a live OpenEngine gRPC server
 /// (a real TensorRT-LLM engine on a GPU). Ignored by default; run explicitly with
 /// a reachable endpoint:
 ///
 /// ```text
 /// TRTLLM_E2E_ENDPOINT=http://127.0.0.1:30001 \
-///   cargo test -p dynamo-trtllm-sidecar e2e_real_openengine -- --ignored --nocapture
+///   cargo test -p dynamo-trtllm --lib e2e_real_openengine -- --ignored --nocapture
 /// ```
 #[tokio::test]
 #[ignore = "requires a live TensorRT-LLM OpenEngine server; set TRTLLM_E2E_ENDPOINT"]
@@ -233,7 +233,7 @@ async fn e2e_real_openengine_server() {
     let model = std::env::var("TRTLLM_E2E_MODEL")
         .unwrap_or_else(|_| "TinyLlama/TinyLlama-1.1B-Chat-v1.0".to_string());
 
-    let engine = TrtllmSidecarEngine::new(
+    let engine = TrtllmEngine::new(
         GrpcEndpoint::parse(&endpoint, "--grpc-endpoint").expect("valid endpoint"),
         transport(2),
         // `start` resolves the context length from `Control.GetModelInfo`.
@@ -439,7 +439,7 @@ async fn image_routing_requests(model: &str, block_size: u32) -> Vec<Preprocesse
 /// ```text
 /// TRTLLM_E2E_ENDPOINT=http://127.0.0.1:50051 \
 /// TRTLLM_E2E_MODEL=Qwen/Qwen3-VL-2B-Instruct \
-///   cargo test -p dynamo-trtllm-sidecar e2e_real_openengine_image -- --ignored --nocapture
+///   cargo test -p dynamo-trtllm --lib e2e_real_openengine_image -- --ignored --nocapture
 /// ```
 #[tokio::test]
 #[ignore = "requires a live image-capable TensorRT-LLM OpenEngine server"]
@@ -449,7 +449,7 @@ async fn e2e_real_openengine_image() {
     let model = std::env::var("TRTLLM_E2E_MODEL")
         .unwrap_or_else(|_| "Qwen/Qwen3-VL-2B-Instruct".to_string());
 
-    let engine = TrtllmSidecarEngine::new(
+    let engine = TrtllmEngine::new(
         GrpcEndpoint::parse(&endpoint, "--grpc-endpoint").expect("valid endpoint"),
         transport(1),
         ConfiguredModel {
@@ -692,7 +692,7 @@ async fn e2e_real_openengine_video() {
         .unwrap_or_else(|_| "Qwen/Qwen3-VL-2B-Instruct".to_string());
     let video = std::env::var("TRTLLM_E2E_VIDEO_DATA_URI")
         .expect("set TRTLLM_E2E_VIDEO_DATA_URI to a video data URI");
-    let engine = TrtllmSidecarEngine::new(
+    let engine = TrtllmEngine::new(
         GrpcEndpoint::parse(&endpoint, "--grpc-endpoint").expect("valid endpoint"),
         transport(1),
         ConfiguredModel {
@@ -787,7 +787,7 @@ async fn e2e_real_openengine_audio() {
     };
     let prompt = std::env::var("TRTLLM_E2E_AUDIO_PROMPT")
         .unwrap_or_else(|_| "<|startoftranscript|><|en|><|transcribe|><|notimestamps|>".into());
-    let engine = TrtllmSidecarEngine::new(
+    let engine = TrtllmEngine::new(
         GrpcEndpoint::parse(&endpoint, "--grpc-endpoint").expect("valid endpoint"),
         transport(1),
         ConfiguredModel {

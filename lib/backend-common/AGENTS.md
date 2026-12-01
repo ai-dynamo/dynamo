@@ -31,7 +31,7 @@ return engine  return metadata  (optional)         (concurrent)   predicate   re
 
 The trait has twelve methods. The constructor is NOT on the trait — each
 backend exposes its own inherent one that returns `(Self, WorkerConfig)`:
-`connect(options)` from typed options in `dynamo-sglang` and `dynamo-vllm`,
+`connect(options)` from typed options in `dynamo-sglang`, `dynamo-vllm` and `dynamo-trtllm`,
 or a sync `from_args(argv)` as in the example.
 This keeps the trait fully object-safe without a `where Self: Sized`
 opt-out and lets `run.rs` stay non-generic.
@@ -282,13 +282,13 @@ dep just to read these fields off `PreprocessedRequest`.
 ## Adding a New Engine
 
 1. Create a new Rust crate depending on `dynamo-backend-common`. Place
-   it under `lib/backends/<backend>/`, beside `dynamo-sglang` and
-   `dynamo-vllm`. Do **not** place Rust crates under
+   it under `lib/backends/<backend>/`, beside `dynamo-sglang`,
+   `dynamo-vllm` and `dynamo-trtllm`. Do **not** place Rust crates under
    `components/src/dynamo/` — that tree is the Python package
    namespace.
 2. In `src/<backend>_engine.rs`: `struct YourEngine; impl LLMEngine for YourEngine`.
    Plus an inherent `impl YourEngine { pub fn from_args(argv) -> Result<(Self, WorkerConfig), DynamoError> }`.
-   Take typed options instead (`connect(options)`, as `dynamo-sglang` and `dynamo-vllm` do) when a caller other than a command line builds the engine. `CommonArgs::worker_config()` gives the `WorkerConfig` the common flags describe, and `DisaggregationMode::registration_component()` the component the role registers under.
+   Take typed options instead (`connect(options)`, as `dynamo-sglang`, `dynamo-vllm` and `dynamo-trtllm` do) when a caller other than a command line builds the engine. `CommonArgs::worker_config()` gives the `WorkerConfig` the common flags describe, and `DisaggregationMode::registration_component()` the component the role registers under.
 3. Implement `start`, `generate`, `cleanup` (required) and `abort` (optional).
 4. Create `src/main.rs`:
    ```rust

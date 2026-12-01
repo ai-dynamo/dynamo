@@ -225,6 +225,8 @@ core:
   # Rust sidecars have their own classification and do not use the framework
   # container or E2E pipelines triggered by `core`.
   - '!lib/sidecar/**'
+  # So does the TensorRT-LLM engine crate, which only its sidecar hosts.
+  - '!lib/backends/trtllm/**'
   - '!components/src/dynamo/artifacts/vllm/**'
   - '!tests/test_generate_kustomize_openapi.py'
   - '!tests/test_kustomize_matrix.py'
@@ -510,6 +512,7 @@ frontend:
   # Sidecars are standalone Rust binaries and are not part of the frontend
   # image or its E2E test pipeline.
   - '!lib/sidecar/**'
+  - '!lib/backends/trtllm/**'
   - '!components/src/dynamo/artifacts/vllm/**'
   - '!**/*.md'
   - '!**/*.rst'
@@ -526,6 +529,7 @@ rust:
   # Sidecar protobuf contracts are compiled by crate build scripts and need the
   # same workspace checks as sidecar Rust sources.
   - 'lib/sidecar/**/*.proto'
+  - 'lib/backends/**/*.proto'
   # The prometheus_names.py sync check runs as part of cargo test in the
   # rust-tests job; trigger it when the generator template or committed output
   # changes.

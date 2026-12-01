@@ -222,7 +222,7 @@ const testCases = [
     desc: 'common sidecar source avoids unrelated build and E2E filters'
   },
   {
-    file: 'lib/sidecar/trtllm/proto/openengine/v1/generation.proto',
+    file: 'lib/backends/trtllm/proto/openengine/v1/generation.proto',
     expect: { sidecar: true, rust: true, core: false, frontend: false, vllm: false, sglang: false, trtllm: false },
     desc: 'sidecar proto contracts trigger Rust checks without backend E2E'
   },
@@ -235,6 +235,11 @@ const testCases = [
     file: 'lib/backends/vllm/src/engine.rs',
     expect: { sidecar: true, rust: true, core: true, frontend: true },
     desc: 'the vLLM engine crate serves both the sidecar and the frontend'
+  },
+  {
+    file: 'lib/backends/trtllm/src/engine.rs',
+    expect: { sidecar: true, sidecar_trtllm_image: false, rust: true, core: false, frontend: false, vllm: false, sglang: false, trtllm: false },
+    desc: 'the TensorRT-LLM engine crate serves only its sidecar'
   },
   {
     file: 'lib/sidecar/sglang/src/lib.rs',

@@ -1,14 +1,16 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use dynamo_backend_common::WorkerConfig;
 use dynamo_sidecar_common::SidecarArgs;
+use dynamo_trtllm::TrtllmEngineOptions;
 
 #[derive(clap::Parser, Clone, Debug)]
 #[command(
     name = "dynamo-trtllm-sidecar",
     about = "Run a Dynamo worker against TensorRT-LLM's OpenEngine gRPC server"
 )]
-pub(crate) struct Args {
+pub struct Args {
     #[command(flatten)]
     pub sidecar: SidecarArgs,
 
@@ -46,43 +48,21 @@ pub(crate) struct Args {
     pub context_length: Option<u32>,
 }
 
-/// Match the shared media policy's enabled default, rejecting invalid startup configuration.
-pub(crate) fn allow_remote_media_urls(
-    value: Option<&str>,
-) -> Result<bool, dynamo_backend_common::DynamoError> {
-    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
-        return Ok(true);
-    };
-    dynamo_runtime::config::parse_bool(value).map_err(|error| {
-        crate::client::invalid_argument(format!("DYN_MM_ALLOW_REMOTE_URLS: {error}"))
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::allow_remote_media_urls;
-
-    #[test]
-    fn remote_url_policy_defaults_and_boolean_vocabulary() {
-        for value in [
-            None,
-            Some(""),
-            Some("  "),
-            Some("1"),
-            Some("TRUE"),
-            Some(" on "),
-            Some("yes"),
-        ] {
-            assert!(allow_remote_media_urls(value).unwrap(), "{value:?}");
+impl Args {
+    /// The engine options these arguments carry.
+    pub fn engine_options(self) -> TrtllmEngineOptions {
+        let mut common = self.sidecar.common;
+        TrtllmEngineOptions {
+            endpoint: self.sidecar.grpc_endpoint,
+            transport: self.sidecar.grpc.config(),
+            model_path: self.model_path,
+            context_length: self.context_length,
+            subagent_affinity_auth_key: self.subagent_affinity_auth_key,
+            structural_tag: common.dyn_structural_tag.take(),
+            worker: WorkerConfig {
+                default_thinking_mode: self.default_thinking_mode,
+                ..common.worker_config()
+            },
         }
-        for value in ["0", "FALSE", " off ", "no"] {
-            assert!(!allow_remote_media_urls(Some(value)).unwrap(), "{value}");
-        }
-        assert!(
-            allow_remote_media_urls(Some("invalid"))
-                .unwrap_err()
-                .to_string()
-                .contains("DYN_MM_ALLOW_REMOTE_URLS")
-        );
     }
 }

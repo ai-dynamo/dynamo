@@ -125,6 +125,7 @@ areas:
   - examples/backends/trtllm/
   - lib/mocker/servers/trtllm/
   - lib/sidecar/trtllm/
+  - lib/backends/trtllm/
 - label: backend-sglang
   github_team: '@ai-dynamo/dynamo-backend-sglang-codeowners'
   path_globs:
@@ -1250,6 +1251,10 @@ shared:
 - glob: lib/backends/vllm/
   owners:
   - backend-vllm
+  - sidecar
+- glob: lib/backends/trtllm/
+  owners:
+  - backend-trtllm
   - sidecar
 - glob: tests/serve/test_sidecar.py
   owners:
