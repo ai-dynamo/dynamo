@@ -3,7 +3,8 @@
 
 use async_trait::async_trait;
 use dynamo_backend_common::{DynamoError, EngineConfig, GenerateContext, RawEngine};
-use dynamo_llm::protocols::tensor::{NvCreateTensorRequest, TensorModelConfig};
+use dynamo_frontend_protocols::tensor::NvCreateTensorRequest;
+use dynamo_model_card::tensor_model::TensorModelConfig;
 use futures::stream::BoxStream;
 
 use crate::client::TritonClient;
@@ -33,7 +34,7 @@ impl TritonModelEngine {
 impl RawEngine for TritonModelEngine {
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
         if !self.client.model_ready(&self.model).await? {
-            return Err(dynamo_sidecar_common::cannot_connect(format!(
+            return Err(dynamo_backend_common::error::cannot_connect(format!(
                 "Triton model '{}' is not ready",
                 self.model
             )));
@@ -51,7 +52,7 @@ impl RawEngine for TritonModelEngine {
         ctx: GenerateContext,
     ) -> Result<BoxStream<'static, Result<serde_json::Value, DynamoError>>, DynamoError> {
         let request: NvCreateTensorRequest = serde_json::from_value(request).map_err(|error| {
-            dynamo_sidecar_common::invalid_argument(format!(
+            dynamo_backend_common::error::invalid_argument(format!(
                 "invalid Dynamo tensor request: {error}"
             ))
         })?;
@@ -89,10 +90,10 @@ impl RawEngine for TritonModelEngine {
 #[cfg(test)]
 mod tests {
     use dynamo_backend_common::{BackendError, ErrorType, GenerateContext, RawEngine};
-    use dynamo_llm::protocols::tensor::{
-        DataType, FlattenTensor, NvCreateTensorRequest, NvCreateTensorResponse, Tensor,
-        TensorMetadata,
+    use dynamo_frontend_protocols::tensor::{
+        FlattenTensor, NvCreateTensorRequest, NvCreateTensorResponse, Tensor,
     };
+    use dynamo_model_card::tensor_model::{DataType, TensorMetadata};
     use futures::StreamExt;
     use serde_json::json;
 

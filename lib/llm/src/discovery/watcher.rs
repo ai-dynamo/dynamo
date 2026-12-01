@@ -20,14 +20,39 @@ use dynamo_runtime::{
 };
 use dynamo_scheduler::host::PrefillLoadEstimator;
 
-use dynamo_renderer::PromptFormatter;
-
 use crate::{
     backend::Backend,
-    discovery::{LoadThresholdHandle, RuntimeConfigWatch, WORKER_TYPE_DECODE, WorkerSet},
-    entrypoint::{self, ChatEngineFactoryCallback, RouterConfig},
+    discovery::{LoadThresholdHandle, RuntimeConfigWatch, WorkerSet},
+    entrypoint::{self, ChatEngineFactoryCallback},
     kv_router::plugins::RouterPluginBuilder,
     kv_router::{EncoderRouter, PrefillRouter, RouterLoadSource, RoutingLoadContext, role_routing},
+    preprocessor::OpenAIPreprocessor,
+    worker_type::WorkerType,
+};
+use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
+use dynamo_frontend_protocols::types::generic::realtime::{
+    DynamoRealtimeClientEvent, RealtimeServerEvent,
+};
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
+use dynamo_frontend_protocols::{
+    openai::{
+        audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
+        chat_completions::{NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse},
+        classify::{NvCreateClassifyRequest, NvCreateClassifyResponse},
+        completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
+        embeddings::{NvCreateEmbeddingRequest, NvCreateEmbeddingResponse},
+        images::{NvCreateImageRequest, NvImagesResponse},
+        pooling::{NvCreatePoolingRequest, NvCreatePoolingResponse},
+        rerank::{NvCreateRerankRequest, NvCreateRerankResponse},
+        transcriptions::{NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest},
+        videos::{NvCreateVideoRequest, NvVideosResponse},
+    },
+    tensor::{NvCreateTensorRequest, NvCreateTensorResponse},
+    worker::llm_backend::EmbeddingsEngineOutput,
+};
+use dynamo_metrics::request::Metrics;
+use dynamo_model_card::{
+    json::canonicalize_json_object_keys,
     local_model::runtime_config::{
         DISAGG_PREFILL_CANCEL_ANYTIME_V1, SGLANG_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
         TokenizerBackend, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
@@ -35,32 +60,8 @@ use crate::{
     },
     model_card::ModelDeploymentCard,
     model_type::{ModelInput, ModelType},
-    preprocessor::{
-        OpenAIPreprocessor, PreprocessedEmbeddingRequest, prompt::prompt_formatter_from_mdc,
-    },
-    protocols::{
-        common::llm_backend::EmbeddingsEngineOutput,
-        openai::{
-            audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
-            chat_completions::{
-                NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
-            },
-            classify::{NvCreateClassifyRequest, NvCreateClassifyResponse},
-            completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
-            embeddings::{NvCreateEmbeddingRequest, NvCreateEmbeddingResponse},
-            images::{NvCreateImageRequest, NvImagesResponse},
-            pooling::{NvCreatePoolingRequest, NvCreatePoolingResponse},
-            rerank::{NvCreateRerankRequest, NvCreateRerankResponse},
-            transcriptions::{NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest},
-            videos::{NvCreateVideoRequest, NvVideosResponse},
-        },
-        tensor::{NvCreateTensorRequest, NvCreateTensorResponse},
-    },
-    types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent},
-    utils::json::canonicalize_json_object_keys,
-    worker_type::WorkerType,
+    router_config::RouterConfig,
 };
-use dynamo_metrics::request::Metrics;
 
 use super::readiness::normalize_legacy_prefill_topology;
 use super::{
@@ -483,6 +484,7 @@ impl ModelWatcher {
         let mut worker_set =
             WorkerSet::new(namespace.clone(), spec.mdc_checksum.clone(), card.clone());
         worker_set.set_input_policy(crate::chat_input::ChatInputPolicy::from_card(card));
+        worker_set.set_excludes_images(spec.excludes_images);
         let mut tokenizer = None;
         check_unified_family_tokens(card, &mut tokenizer)?;
         let allocator_trim = worker_set.initialize_allocator_trim_on_teardown();
@@ -498,6 +500,7 @@ impl ModelWatcher {
             generation: spec.generation,
             card: Arc::new(card.clone()),
             admitted_ids,
+            excludes_images: spec.excludes_images,
         });
         worker_set.set_instance_watcher(instance_watcher);
 
@@ -805,6 +808,7 @@ impl ModelWatcher {
                     anyhow::anyhow!("chat pipeline requires preprocessed routing")
                 })?;
                 let chat_engine = if let Some(ref factory) = self.chat_engine_factory {
+                    worker_set.chat_engine_parses_output = true;
                     let routed_engine = routing
                         .build_preprocessed_pipeline(
                             card,
@@ -1201,7 +1205,7 @@ fn check_unified_family_tokens(
     card: &ModelDeploymentCard,
     tokenizer: &mut Option<crate::tokenizers::Tokenizer>,
 ) -> anyhow::Result<()> {
-    use crate::protocols::openai::chat_completions::unified_parser;
+    use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
     let tool_call_parser = card.runtime_config.tool_call_parser.as_deref();
     let reasoning_parser = card.runtime_config.reasoning_parser.as_deref();
     if !should_validate_parser_version(card)
@@ -1269,6 +1273,7 @@ impl ControllerHost for ModelWatcher {
         let mdc_checksum = card.mdcsum().to_string();
         let projection_fingerprint = lora_projection_fingerprint(&card)?;
         let video_contract = qwen_video_contract_digest(&card);
+        let excludes_images = super::worker_set::card_excludes_images(&card);
         Ok(Some(DesiredInstance {
             key: mcid.to_path(),
             mcid,
@@ -1278,6 +1283,7 @@ impl ControllerHost for ModelWatcher {
             mdc_checksum,
             projection_fingerprint,
             video_contract,
+            excludes_images,
         }))
     }
 
@@ -1598,7 +1604,7 @@ fn validate_card_parser_version(
                 card.runtime_config.reasoning_parser.as_deref(),
             )
         };
-        crate::protocols::openai::chat_completions::tool_parser_v2::validate_parser_version(
+        dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::validate_parser_version(
             tool, reasoning,
         )?;
     }
@@ -1701,27 +1707,24 @@ fn worker_set_chat_preprocessor(
     cancellation: &CancellationToken,
     runtime_configs: RuntimeConfigWatch,
 ) -> anyhow::Result<Arc<OpenAIPreprocessor>> {
-    let PromptFormatter::OAI(formatter) =
-        prompt_formatter_from_mdc(card).context("prompt_formatter_from_mdc")?;
     // A retained pipeline must stop its warmups when its WorkerSet is retired.
-    OpenAIPreprocessor::new_with_parts_and_runtime_configs(
+    OpenAIPreprocessor::new_with_model_formatter(
         card.clone(),
-        formatter,
         tokenizer,
         Some(cancellation.clone()),
-        runtime_configs,
+        Some(runtime_configs),
     )
-    .context("OpenAIPreprocessor.new_with_parts_and_runtime_configs")
+    .context("build chat preprocessor")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::discovery::Model;
-    use crate::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY;
-    use crate::model_card::ModelDeploymentCard;
     use crate::session_affinity::SessionAffinityMode;
     use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
+    use dynamo_model_card::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY;
+    use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_runtime::discovery::DiscoveryEvent;
     use dynamo_runtime::engine::AsyncEngine;
     use dynamo_runtime::pipeline::Error;
@@ -1788,8 +1791,8 @@ mod tests {
         let mut card = ModelDeploymentCard::with_name_only("mistral");
         card.model_type = ModelType::Chat;
         card.runtime_config.tool_call_parser = Some("mistral".to_string());
-        card.tokenizer = Some(crate::model_card::TokenizerKind::TekkenJson(
-            crate::common::checked_file::CheckedFile::from_disk(&path)?,
+        card.tokenizer = Some(dynamo_model_card::model_card::TokenizerKind::TekkenJson(
+            dynamo_model_card::checked_file::CheckedFile::from_disk(&path)?,
         ));
         let mut tokenizer = None;
         check_unified_family_tokens(&card, &mut tokenizer)?;
@@ -1821,7 +1824,7 @@ mod tests {
     async fn unavailable_chat_runtime_config_fixture(
         worker_type: WorkerType,
     ) -> UnavailableChatRuntimeConfigFixture {
-        use crate::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY;
+        use dynamo_model_card::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY;
         use dynamo_runtime::{distributed::DiscoveryBackend, storage::kv};
 
         let store = tempfile::tempdir().unwrap();
@@ -1897,6 +1900,7 @@ mod tests {
             fingerprint: desired.mdc_checksum.clone(),
             generation: 1,
             video_contract: desired.video_contract.clone(),
+            excludes_images: false,
             representative: desired,
         };
         let (admission_tx, admitted) = tokio::sync::watch::channel(vec![worker_id]);
@@ -1916,7 +1920,7 @@ mod tests {
     /// through the representative card's immediate-grammar claim.
     #[tokio::test]
     async fn encode_chat_survives_unavailable_runtime_metadata_without_trusting_representative() {
-        use crate::protocols::common::llm_backend::{
+        use dynamo_frontend_protocols::worker::llm_backend::{
             FinishReason, LLMEngineOutput, PreprocessedRequest,
         };
         use dynamo_protocols::types::ChatCompletionMessageContent;
@@ -2105,7 +2109,7 @@ mod tests {
 
     #[test]
     fn direct_routing_gets_a_threshold_handle_that_ignores_thresholds() {
-        let thresholds = crate::discovery::LoadThresholdConfig {
+        let thresholds = dynamo_model_card::router_config::LoadThresholdConfig {
             active_decode_blocks_threshold: Some(0.9),
             ..Default::default()
         };
@@ -2174,7 +2178,7 @@ mod tests {
 
     #[tokio::test]
     async fn retired_worker_set_prevents_late_prefill_from_retained_chat_pipeline() {
-        use crate::protocols::common::llm_backend::{BackendOutput, PreprocessedRequest};
+        use dynamo_frontend_protocols::worker::llm_backend::{BackendOutput, PreprocessedRequest};
         use dynamo_runtime::engine::AsyncEngineContextProvider;
         use dynamo_runtime::pipeline::ResponseStream;
         use futures::StreamExt;
@@ -2720,7 +2724,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_transition_preserves_the_existing_hf_or_native_cohort() {
-        use crate::model_card::TokenizerKind;
+        use dynamo_model_card::model_card::TokenizerKind;
 
         mod fixture {
             include!(concat!(
@@ -2822,7 +2826,7 @@ mod tests {
     /// log-probability limit, the smallest among its admitted workers.
     #[tokio::test]
     async fn max_logprobs_follows_replicas_joining_and_leaving() {
-        use crate::local_model::runtime_config::MAX_LOGPROBS_RUNTIME_KEY;
+        use dynamo_model_card::local_model::runtime_config::MAX_LOGPROBS_RUNTIME_KEY;
         use dynamo_runtime::discovery::DiscoveryInstanceId;
         let runtime = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
@@ -3089,7 +3093,7 @@ request_classifier:
             card.model_input = ModelInput::Tokens;
             card.kv_cache_block_size = 16;
             card.worker_type = Some(WorkerType::Aggregated);
-            crate::local_model::register_model_card(&endpoint, &card)
+            dynamo_model_card::local_model::register_model_card(&endpoint, &card)
                 .await
                 .unwrap();
             // SelectionCore takes membership from runtime-config discovery,
@@ -3120,6 +3124,7 @@ request_classifier:
                 fingerprint: desired.mdc_checksum.clone(),
                 generation: instance as u64 + 1,
                 video_contract: desired.video_contract.clone(),
+                excludes_images: desired.excludes_images,
                 representative: desired,
             };
             let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![worker_id]);
@@ -3224,7 +3229,7 @@ request_classifier:
             .unwrap();
         let manager = Arc::new(ModelManager::new());
         let router_config = RouterConfig {
-            load_threshold_config: crate::discovery::LoadThresholdConfig {
+            load_threshold_config: dynamo_model_card::router_config::LoadThresholdConfig {
                 active_decode_blocks_threshold: Some(0.8),
                 ..Default::default()
             },
@@ -3266,6 +3271,7 @@ request_classifier:
             mdc_checksum: card.mdcsum().to_string(),
             projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
             video_contract: qwen_video_contract_digest(&card),
+            excludes_images: super::super::worker_set::card_excludes_images(&card),
             card,
             group_key: key.clone(),
         };
@@ -3276,6 +3282,7 @@ request_classifier:
             generation: 1,
             representative: desired.clone(),
             video_contract: desired.video_contract.clone(),
+            excludes_images: desired.excludes_images,
         };
         let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
         let prepared = watcher
@@ -3361,6 +3368,7 @@ request_classifier:
                 mdc_checksum: card.mdcsum().to_string(),
                 projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
                 video_contract: qwen_video_contract_digest(&card),
+                excludes_images: super::super::worker_set::card_excludes_images(&card),
                 card,
                 group_key: key.clone(),
             };
@@ -3371,6 +3379,7 @@ request_classifier:
                 generation: 1,
                 representative: desired.clone(),
                 video_contract: desired.video_contract.clone(),
+                excludes_images: desired.excludes_images,
             };
             let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
             let prepared = watcher
@@ -3586,6 +3595,7 @@ request_classifier:
             mdc_checksum: card.mdcsum().to_string(),
             projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
             video_contract: qwen_video_contract_digest(&card),
+            excludes_images: super::super::worker_set::card_excludes_images(&card),
             card,
             group_key: key.clone(),
         };
@@ -3596,6 +3606,7 @@ request_classifier:
             generation: 1,
             representative: desired,
             video_contract: None,
+            excludes_images: false,
         };
         let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
 
@@ -3621,7 +3632,7 @@ request_classifier:
         watcher.chat_engine_factory = Some(Arc::new(|_, _, _| {
             Box::pin(async {
                 Ok(Arc::new(UncalledEngine)
-                    as crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
+                    as dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
             })
         }));
         assert!(!spec.representative.card.is_systemone_serial_eligible());
@@ -3633,6 +3644,91 @@ request_classifier:
         let workers = prepared.worker_set.as_ref().unwrap();
         assert!(workers.has_chat_engine());
         assert!(!workers.has_generate_engine());
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn prepare_worker_set_respects_cohort_excludes_images_over_representative_card() {
+        use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
+        use dynamo_runtime::{Runtime, distributed::DistributedConfig};
+
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let mut watcher = ModelWatcher::new(
+            drt,
+            Arc::new(ModelManager::new()),
+            RouterConfig::default(),
+            0,
+            None,
+            None,
+            None,
+            Arc::new(Metrics::new_with_prefix(Some(
+                "watcher_cohort_excludes_images_test".to_string(),
+            ))),
+        );
+        watcher.chat_engine_factory = Some(Arc::new(|_, _, _| {
+            Box::pin(async {
+                Ok(Arc::new(UncalledEngine)
+                    as dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
+            })
+        }));
+
+        let mcid = ModelCardInstanceId {
+            namespace: "mixed-cohort-ns".to_string(),
+            component: "workers".to_string(),
+            endpoint: "generate".to_string(),
+            instance_id: 1,
+            model_suffix: None,
+        };
+        let mut card = ModelDeploymentCard::with_name_only("mixed-cohort-model");
+        card.model_input = ModelInput::Text;
+        card.model_type = ModelType::Chat;
+        card.runtime_config.runtime_data.insert(
+            SUPPORTED_INPUT_MODALITIES.to_string(),
+            serde_json::json!(["text"]),
+        );
+        assert!(super::super::worker_set::card_excludes_images(&card));
+
+        let endpoint_id = model_card_endpoint_id(&mcid);
+        let key = GroupKey {
+            model_name: card.name().to_string(),
+            worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
+        };
+        let desired = DesiredInstance {
+            key: mcid.to_path(),
+            mcid,
+            endpoint_id,
+            mdc_checksum: card.mdcsum().to_string(),
+            projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
+            video_contract: qwen_video_contract_digest(&card),
+            excludes_images: true,
+            card,
+            group_key: key.clone(),
+        };
+        // Representative card lists ["text"], but the cohort spec has excludes_images = false
+        // (e.g. a mixed cohort where another worker accepts images or omits the declaration).
+        let spec = GroupSpec {
+            key,
+            mdc_checksum: desired.mdc_checksum.clone(),
+            fingerprint: desired.mdc_checksum.clone(),
+            generation: 1,
+            representative: desired,
+            video_contract: None,
+            excludes_images: false,
+        };
+        let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
+
+        let prepared = watcher
+            .prepare_worker_set(&spec, admission_rx, CancellationToken::new())
+            .await
+            .unwrap();
+        let workers = prepared.worker_set.as_ref().unwrap();
+        assert!(
+            !workers.allows_image_omission(),
+            "mixed cohort must not omit images even when the representative card lists [\"text\"]"
+        );
         runtime.shutdown();
     }
 
@@ -3682,7 +3778,7 @@ request_classifier:
         base_card.worker_type = Some(WorkerType::Aggregated);
         let mut adapter_card = base_card.clone();
         adapter_card.set_name("lora-lifecycle-adapter");
-        adapter_card.lora = Some(crate::model_card::LoraInfo {
+        adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
             name: adapter_card.name().to_string(),
             max_gpu_lora_count: Some(1),
         });
@@ -4187,7 +4283,7 @@ request_classifier:
 
     #[tokio::test]
     async fn parser_validation_respects_engine_factory_ownership() {
-        use crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
+        use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
         use std::sync::atomic::Ordering;
 
         const SCENARIO: &str = "DYNAMO_FACTORY_PARSER_SCENARIO";
@@ -4296,7 +4392,7 @@ request_classifier:
             let worker_id = watcher.drt.discovery().instance_id();
             if accepted {
                 endpoint.register_endpoint_instance().await.unwrap();
-                crate::local_model::register_model_card(&endpoint, &card)
+                dynamo_model_card::local_model::register_model_card(&endpoint, &card)
                     .await
                     .unwrap();
                 let mut workers = manager
@@ -4325,6 +4421,7 @@ request_classifier:
                 fingerprint: desired.mdc_checksum.clone(),
                 generation: index + 1,
                 video_contract: desired.video_contract.clone(),
+                excludes_images: desired.excludes_images,
                 representative: desired.clone(),
             };
             let (_tx, rx) = tokio::sync::watch::channel(vec![worker_id]);
@@ -4340,7 +4437,7 @@ request_classifier:
                         worker_set.input_policy(),
                         crate::chat_input::ChatInputPolicy::Standard
                     );
-                    let mut request: crate::protocols::anthropic::types::AnthropicCreateMessageRequest = serde_json::from_value(serde_json::json!({
+                    let mut request: dynamo_frontend_protocols::anthropic::types::AnthropicCreateMessageRequest = serde_json::from_value(serde_json::json!({
                         "model":"test", "max_tokens":32, "messages":[
                             {"role":"user","content":"hi"}, {"role":"assistant","content":"hello"},
                             {"role":"system","content":"reminder"}
@@ -4365,6 +4462,8 @@ request_classifier:
                 assert!(model.has_chat_engine());
                 assert_eq!(model.has_completions_engine(), completions);
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
+                let (_, parsing_options) = model.get_chat_engine_with_parsing().unwrap();
+                assert!(parsing_options.output_parsed_by_chat_processor);
             } else {
                 let error = prepared
                     .err()
@@ -4489,7 +4588,9 @@ request_classifier:
 
     #[tokio::test]
     async fn discovery_normalizes_legacy_and_future_structural_tag_fields() {
-        use crate::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
+        use dynamo_model_card::local_model::runtime_config::{
+            StructuralTagConfig, StructuralTagScope,
+        };
 
         let runtime = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_llm::protocols::openai::chat_completions::{
+use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
 
@@ -216,7 +216,7 @@ impl PythonAsyncEngine {
 impl PythonAsyncEngine {
     pub(crate) fn chat_engine(
         &self,
-        runtime_config: dynamo_llm::local_model::runtime_config::ModelRuntimeConfig,
+        runtime_config: dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
     ) -> PythonChatEngine {
         PythonChatEngine {
             engine: self.0.clone(),
@@ -241,7 +241,7 @@ impl PythonAsyncEngine {
 /// their normal serialization contract, including the N-2 worker wire.
 pub(crate) struct PythonChatEngine {
     engine: PythonServerStreamingEngine,
-    runtime_config: Arc<dynamo_llm::local_model::runtime_config::ModelRuntimeConfig>,
+    runtime_config: Arc<dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig>,
 }
 
 #[async_trait::async_trait]
@@ -270,6 +270,14 @@ impl
                     let dict = object.cast::<PyDict>()?;
                     if let Some(tools) = &request.chat_template_tools {
                         dict.set_item("chat_template_tools", pythonize(py, tools.as_ref())?)?;
+                    }
+                    let positional_history = request
+                        .python_positional_tool_history(&runtime_config)
+                        .map_err(|error| {
+                            pyo3::exceptions::PyValueError::new_err(error.to_string())
+                        })?;
+                    if let Some(history) = positional_history {
+                        dict.set_item("positional_tool_history", pythonize(py, &history)?)?;
                     }
                     for (key, value) in request.passthrough_extra_fields() {
                         dict.set_item(key, pythonize(py, value)?)?;

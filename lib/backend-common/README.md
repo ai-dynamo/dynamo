@@ -93,6 +93,8 @@ flag, toolchain pin) and write the engine.
 
 ## Implementing a New Backend
 
+This section shows the one-crate layout of a standalone or out-of-tree backend, as in [`examples/mocker`](examples/mocker/). A new engine in this repository goes in a library crate under `lib/backends/<backend>/`, with its command line in a separate binary crate: follow "Adding a New Engine" in [`AGENTS.md`](AGENTS.md).
+
 Implement the `LLMEngine` trait on your engine struct, expose an
 inherent `from_args`, and write a three-line `main.rs`:
 
@@ -174,7 +176,7 @@ Roles and `Worker` behavior:
 | `Decode`     | Resume from a prefill peer's KV | Honors `enable_local_indexer` for declared KV event sources |
 
 The crate re-exports `PrefillResult` and `BootstrapInfo` from
-[`dynamo-llm`'s protocol types](../llm/src/protocols/common/preprocessor.rs);
+[`dynamo-frontend-protocols`](../frontend-protocols/src/worker/preprocessor.rs);
 these decorate `PreprocessedRequest` on decode-bound requests. Prefill
 terminals carry their handoff payload via the engine's terminal chunk
 (e.g. `disaggregated_params`).
@@ -248,9 +250,7 @@ Mid-stream errors have two equivalent terminal forms:
 - **String**: yield `Ok(LLMEngineOutput::error(msg))`. Convenient for
   pure message-level failures. Loses the typed `BackendError` variant.
 
-A tiny helper per backend keeps call sites clean — see the
-[guide's Rust Step 6](../../docs/fern/pages/developer-guide/advanced-customizations/writing-custom-backends/writing-unified-backends.md) for the
-`invalid_arg` pattern.
+Build errors with the constructors in `dynamo_backend_common::error`: `invalid_argument`, `engine_shutdown`, `cannot_connect`, `connection_timeout` and `stream_incomplete`, or `backend_error(kind, message)` for any other category.
 
 ## Conformance Kit
 
