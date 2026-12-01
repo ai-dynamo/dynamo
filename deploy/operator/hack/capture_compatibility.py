@@ -154,7 +154,7 @@ def render_harness(scenario, version):
     )
     template = template.replace(
         "c := env.Client()",
-        'c := env.Client(); if os.Getenv("USE_EXISTING_CLUSTER") == "true" { captureKindWebhooks(t, env) }',
+        'c := env.Client(); if os.Getenv("UPGRADE_CAPTURE_KIND_TRANSPORT") == "true" { captureKindWebhooks(t, env) }',
     )
 
     # Later stages attach to the first stage's API server; each stage knows its successor.
@@ -270,7 +270,7 @@ def render_harness(scenario, version):
         workloads := map[string]int{}
         for _, object := range graph { workloads[object.GetKind()]++ }
         if workloads["LeaderWorkerSet"] != 1 || workloads["Deployment"] != 1 { return false }
-        if os.Getenv("USE_EXISTING_CLUSTER") == "true" {
+        if os.Getenv("UPGRADE_CAPTURE_KIND_TRANSPORT") == "true" {
             // Record the real Deployment controller's quota condition, as the replay does.
             for _, object := range graph {
                 if object.GetKind() != "Deployment" { continue }
@@ -440,6 +440,18 @@ def takeover_safety(objects):
         for o in objects
         if o["kind"] in ("PodCliqueSet", "LeaderWorkerSet", "Deployment")
     ]
+    if not workloads:
+        raise ValueError("Capture contains no immediate workloads")
+    grove = dgd["metadata"].get("annotations", {}).get("nvidia.com/enable-grove")
+    if grove in ("true", "false"):
+        expected = "PodCliqueSet" if grove == "true" else "Deployment"
+        if grove == "false" and any(
+            component.get("multinode", {}).get("nodeCount", 1) > 1
+            for component in dgd["spec"].get("components", [])
+        ):
+            expected = "LeaderWorkerSet"
+        if not any(workload["kind"] == expected for workload in workloads):
+            raise ValueError(f"Capture is missing its expected {expected}")
     return {
         "dgdUID": dgd["metadata"]["uid"],
         "spec": dgd["spec"],
@@ -450,6 +462,96 @@ def takeover_safety(objects):
     }
 
 
+def private_kind_kubeconfig(work):
+    """Select and verify the named local Kind cluster without modifying user configuration."""
+    context = os.environ.get("DYNAMO_CLUSTERTEST_CONTEXT", "")
+    if not context.startswith("kind-") or not context.removeprefix("kind-"):
+        raise ValueError(
+            "DYNAMO_CLUSTERTEST_CONTEXT must select the disposable Kind cluster"
+        )
+    cluster = context.removeprefix("kind-")
+    node = cluster + "-control-plane"
+    labels = json.loads(
+        subprocess.check_output(
+            ["docker", "inspect", "--format", "{{json .Config.Labels}}", node],
+            text=True,
+            timeout=30,
+        )
+    )
+    if (
+        labels.get("io.x-k8s.kind.cluster") != cluster
+        or labels.get("io.x-k8s.kind.role") != "control-plane"
+    ):
+        raise ValueError("Capture context does not identify a Kind control-plane node")
+    kubectl = os.environ.get("KUBECTL", str(OPERATOR / "bin/kubectl"))
+    selected = json.loads(
+        subprocess.check_output(
+            [
+                kubectl,
+                "--context",
+                context,
+                "config",
+                "view",
+                "--minify",
+                "--raw",
+                "--flatten",
+                "-o",
+                "json",
+            ],
+            text=True,
+            timeout=30,
+        )
+    )
+    kind = os.environ.get(
+        "KIND_BIN", os.environ.get("KIND", str(OPERATOR / "bin/kind"))
+    )
+    actual = yaml.safe_load(
+        subprocess.check_output(
+            [kind, "get", "kubeconfig", "--name", cluster],
+            text=True,
+            timeout=30,
+        )
+    )
+    if (
+        selected.get("current-context") != context
+        or actual.get("current-context") != context
+        or len(selected.get("clusters", [])) != 1
+        or len(actual.get("clusters", [])) != 1
+        or selected["clusters"][0]["cluster"] != actual["clusters"][0]["cluster"]
+    ):
+        raise ValueError(
+            "Selected kubeconfig context differs from the disposable Kind cluster"
+        )
+    contexts = [item for item in actual.get("contexts", []) if item["name"] == context]
+    if len(contexts) != 1:
+        raise ValueError("Kind kubeconfig is missing its selected context")
+    users = [
+        item
+        for item in actual.get("users", [])
+        if item["name"] == contexts[0]["context"]["user"]
+    ]
+    if (
+        len(users) != 1
+        or contexts[0]["context"]["cluster"] != actual["clusters"][0]["name"]
+    ):
+        raise ValueError(
+            "Kind kubeconfig has unresolved context credentials or cluster"
+        )
+    private = {
+        "apiVersion": "v1",
+        "kind": "Config",
+        "current-context": context,
+        "contexts": contexts,
+        "clusters": actual["clusters"],
+        "users": users,
+    }
+    # Never pass unrelated contexts or credentials from the user's configuration to capture.
+    path = work / "kind.kubeconfig"
+    path.touch(mode=0o600, exist_ok=False)
+    path.write_text(yaml.safe_dump(private, sort_keys=False))
+    return path
+
+
 def capture(scenario, destination, use_existing_cluster=False):
     if destination.exists():
         raise ValueError("Destination must be a new staging directory")
@@ -458,11 +560,13 @@ def capture(scenario, destination, use_existing_cluster=False):
         "releases": dict(scenario.releases),
         "creation": scenario.creation,
         "scope": scenario.scope,
+        "captureMode": "kind" if use_existing_cluster else "envtest",
     }
     manifest = destination / "create.yaml"
     manifest.write_text(HEADER + yaml.safe_dump(scenario.create(), sort_keys=False))
     with tempfile.TemporaryDirectory(prefix=f"dynamo-{scenario.name}-") as temporary:
         work = Path(temporary)
+        kubeconfig = private_kind_kubeconfig(work) if use_existing_cluster else None
         trees = {
             version: prepare_release_tree(scenario, version, revision, work, provenance)
             for version, revision in scenario.releases.items()
@@ -473,11 +577,14 @@ def capture(scenario, destination, use_existing_cluster=False):
             GOWORK="off",
             GOTOOLCHAIN="auto",
             USE_EXISTING_CLUSTER=str(use_existing_cluster).lower(),
+            UPGRADE_CAPTURE_KIND_TRANSPORT=str(use_existing_cluster).lower(),
             UPGRADE_CAPTURE_ROOT=str(destination),
             UPGRADE_CAPTURE_VERSION=first,
             UPGRADE_CAPTURE_INPUT=str(manifest),
             UPGRADE_CAPTURE_TREES=str(work),
         )
+        if kubeconfig is not None:
+            env["KUBECONFIG"] = str(kubeconfig)
         with (destination / f"{first}.log").open("w") as log:
             subprocess.run(
                 [

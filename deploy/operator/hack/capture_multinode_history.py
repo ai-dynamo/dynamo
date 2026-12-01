@@ -119,7 +119,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--existing-cluster",
         action="store_true",
-        help="Use an explicitly selected, disposable Kind cluster for runtime-controller status",
+        help="Use the disposable Kind context named by DYNAMO_CLUSTERTEST_CONTEXT for runtime-controller status",
     )
     arguments = parser.parse_args()
     destination = arguments.output.resolve()

@@ -134,8 +134,8 @@ spec:
           name: shared-memory
 status:
   conditions:
-    - lastTransitionTime: "2026-12-01T15:45:54Z"
-      lastUpdateTime: "2026-12-01T15:45:54Z"
+    - lastTransitionTime: "2026-12-01T16:25:38Z"
+      lastUpdateTime: "2026-12-01T16:25:38Z"
       message: 'Failed to create new replica set "workers-frontend-69df4b6cdb": replicasets.apps "workers-frontend-69df4b6cdb" is forbidden: exceeded quota: clusterenv-block-workloads, requested: count/replicasets.apps=1, used: count/replicasets.apps=0, limited: count/replicasets.apps=0'
       reason: ReplicaSetCreateError
       status: "False"
@@ -444,12 +444,12 @@ status:
     runtimeNamespace: upgrade-history-1-5-0-sglang-aggregated-multi-component-workers
     updatedReplicas: 0
   conditions:
-    - lastTransitionTime: "2026-12-01T15:45:54Z"
+    - lastTransitionTime: "2026-12-01T16:25:38Z"
       message: Deployment is not ready
       reason: DeploymentNotReady
       status: "False"
       type: Available
-    - lastTransitionTime: "2026-12-01T15:45:54Z"
+    - lastTransitionTime: "2026-12-01T16:25:38Z"
       message: DynamoComponent is not ready
       reason: ComponentNotReady
       status: "False"
@@ -523,12 +523,12 @@ status:
     servedModelName: Qwen/Qwen3-0.6B
     updatedReplicas: 0
   conditions:
-    - lastTransitionTime: "2026-12-01T15:45:54Z"
+    - lastTransitionTime: "2026-12-01T16:25:38Z"
       message: LeaderWorkerSet is not ready
       reason: LeaderWorkerSetNotReady
       status: "False"
       type: Available
-    - lastTransitionTime: "2026-12-01T15:45:54Z"
+    - lastTransitionTime: "2026-12-01T16:25:38Z"
       message: DynamoComponent is not ready
       reason: ComponentNotReady
       status: "False"
@@ -612,7 +612,7 @@ status:
       servedModelName: Qwen/Qwen3-0.6B
       updatedReplicas: 0
   conditions:
-    - lastTransitionTime: "2026-12-01T15:45:54Z"
+    - lastTransitionTime: "2026-12-01T16:25:37Z"
       message: 'Resources not ready: workers-frontend: Component deployment not ready - Available condition not true; workers-worker-f20a823d: Component deployment not ready - Available condition not true'
       observedGeneration: 1
       reason: some_resources_are_not_ready
@@ -829,9 +829,9 @@ metadata:
   resourceVersion: "1"
   uid: 00000000-0000-0000-0000-000000000000
 spec:
-  clusterIP: 10.96.29.176
+  clusterIP: 10.96.220.90
   clusterIPs:
-    - 10.96.29.176
+    - 10.96.220.90
   internalTrafficPolicy: Cluster
   ipFamilies:
     - IPv4
@@ -876,9 +876,9 @@ metadata:
   resourceVersion: "1"
   uid: 00000000-0000-0000-0000-000000000000
 spec:
-  clusterIP: 10.96.52.105
+  clusterIP: 10.96.245.152
   clusterIPs:
-    - 10.96.52.105
+    - 10.96.245.152
   internalTrafficPolicy: Cluster
   ipFamilies:
     - IPv4
