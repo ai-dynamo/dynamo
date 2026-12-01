@@ -735,6 +735,15 @@ clustertest-upgrade-contract-in-cluster: ## Replay in an explicitly selected, ex
 	go test -tags=clustertest ./internal/testing/clusterenv -run '^TestCluster(HistoryStorage|ComponentHistoryBlocksWorkloads)$$' -count=1 -v -timeout=3m
 	go test -tags='clustertest upgradecontract' ./internal/controller -run '^TestClusterOperatorUpgrade$$' -parallel=$(UPGRADE_TEST_PARALLELISM) -count=1 -v -timeout=30m
 
+.PHONY: clustertest-upgrade-multinode-capture clustertest-upgrade-multinode-capture-in-cluster
+clustertest-upgrade-multinode-capture: kind kubectl ## Capture legacy multinode history in an exclusive disposable Kind cluster.
+	@test -n "$(UPGRADE_CAPTURE_OUTPUT)" || { echo "UPGRADE_CAPTURE_OUTPUT is required (new staging directory)"; exit 1; }
+	KIND_BIN='$(KIND)' bash hack/run_upgrade_clustertest.sh clustertest-upgrade-multinode-capture-in-cluster
+
+clustertest-upgrade-multinode-capture-in-cluster:
+	@test -n "$${DYNAMO_CLUSTERTEST_CONTEXT:-}" || { echo "DYNAMO_CLUSTERTEST_CONTEXT is required"; exit 1; }
+	python3 hack/capture_multinode_history.py $(or $(UPGRADE_CAPTURE_PROGRAM),component) --existing-cluster --output "$(UPGRADE_CAPTURE_OUTPUT)"
+
 .PHONY: clustertest-upgrade-fixtures-regen clustertest-upgrade-fixtures-regen-in-cluster
 clustertest-upgrade-fixtures-regen: kind kubectl ## Capture a pinned release tree in a fresh exclusive Kind cluster.
 	python3 hack/generate_upgrade_fixtures.py --check-release-matrix $(if $(UPGRADE_RELEASE_TAG),--release-tag "$(UPGRADE_RELEASE_TAG)")

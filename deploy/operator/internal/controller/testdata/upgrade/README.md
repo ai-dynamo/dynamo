@@ -180,6 +180,41 @@ the release's own harness with only that total timeout increased. Reproduce it
 in a dedicated `v1.7.0` checkout using the same timeout and
 `clustertest-upgrade-fixtures-regen UPGRADE_RELEASE_TAG=v1.7.0`.
 
+## Pre-1.6 multinode history
+
+Two additional `history/1.5.0/sglang/aggregated/multi/{grove,component}` cases
+cover the disabled side of `MultinodeTopologyAliases`. Each DGD was created
+by the published 1.5.0 operator, then reconciled on the same API server by
+published 1.6.0 and 1.7.0. Their origin stays 1.5.0 and runtime images stay
+1.5.0. The active history now contains 45 inputs; the original 43 inputs from
+the formal 1.7 capture are unchanged.
+
+The Grove graph contains distinct frontend, worker-leader and worker templates.
+The Component graph contains a frontend Deployment and both templates of a
+two-node LeaderWorkerSet. Neither graph contains `DYNAMO_LEADER_ADDRESS` or
+`DYNAMO_RANK`. Takeover preserves workload UIDs, generations, specs and worker
+hashes. Full strict goldens and the independent replay safety checks enforce
+those expectations on the current operator.
+
+Each directory includes authored `create.yaml` and `provenance.json` with the
+three released revisions, observation hashes and harness hashes. Reproduce
+the staging capture from `deploy/operator` in an exclusive disposable Kind cluster:
+
+```bash
+make clustertest-upgrade-multinode-capture \
+  UPGRADE_CAPTURE_PROGRAM=grove UPGRADE_CAPTURE_OUTPUT=/new/grove-capture
+make clustertest-upgrade-multinode-capture \
+  UPGRADE_CAPTURE_PROGRAM=component UPGRADE_CAPTURE_OUTPUT=/new/lws-capture
+```
+
+The LWS harness invokes each released DCD reconciler for every child before
+observing the graph. It installs dependency CRDs pinned by that release and
+uses the corresponding upstream LWS admission defaulter. It does not adapt
+the released operator's lowering or rewrite any captured origin or hash.
+The LWS capture blocks runtime workloads with the replay's ResourceQuota and
+waits for the real Deployment controller's quota condition. Its status is
+recorded concretely, matching the replay environment without relaxing goldens.
+
 ## Scoped v1.6.0 capture
 
 `capture-v1.6.0.json` freezes 19 input paths and hashes from main revision

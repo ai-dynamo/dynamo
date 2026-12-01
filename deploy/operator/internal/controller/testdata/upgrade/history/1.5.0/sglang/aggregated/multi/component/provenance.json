@@ -1,0 +1,65 @@
+{
+  "captureSources": {
+    "hack/capture_compatibility.py": "602004b4eb7e0e48b2dbcb283285b13aeb1872e559147acd590b70a40bac147b",
+    "hack/capture_multinode_history.py": "1beda50fab5cacc09869f4b87ddd9c9d63a889d1e5142a7b3154eac09ba5fac2",
+    "hack/normalize_upgrade_snapshot/main.go": "5e8f3247947b384c93c79b4681d6389ca3d00c63aa0b85054a254f4d1ea1192b",
+    "hack/upgrade_capture_kind_proxy.go.tmpl": "d8bf43e2a791f7a3566234ed9ed5d2f1242152526c34040eb0355016abd59623",
+    "hack/upgrade_capture_test.go.tmpl": "6d2e0b9bcb266ad0b72d719434f06b3686d230423486491493fb52c78e242206",
+    "internal/testing/golden/capture.go": "73425c5e21c3f3da45cb79549f0e1d23ef43eee21a85981c0b4f3703b5d845cd",
+    "internal/testing/golden/snapshot.go": "f63c723b093b2bf6b8fe760e043e09e471cc7e1da80077da3b75b9e636b1db35"
+  },
+  "creation": "1.5.0 CREATE with production mutating admission",
+  "harness": {
+    "1.5.0": "48b8be618e67326691c6b659ed7e6b63833d1bc73a88bfabb488a689c2775435",
+    "1.6.0": "48b8be618e67326691c6b659ed7e6b63833d1bc73a88bfabb488a689c2775435",
+    "1.7.0": "48b8be618e67326691c6b659ed7e6b63833d1bc73a88bfabb488a689c2775435"
+  },
+  "inputSHA256": "272040331b321221e2333e5bbfba285a296b7672f7c322ee9151efa2742c806a",
+  "observations": {
+    "1.5.0": {
+      "multinodeWorkloads": [
+        "LeaderWorkerSet"
+      ],
+      "sha256": "50475a77b405d5455024217361965686681678bc173720b79ec74830955943df",
+      "templatesWithoutAliases": 2,
+      "workerHash": "f20a823d"
+    },
+    "1.6.0": {
+      "multinodeWorkloads": [
+        "LeaderWorkerSet"
+      ],
+      "sha256": "8294048ce17b11d94bd330cb15d9e9ea66fb9eded7030e129bdc65ec33bbed77",
+      "templatesWithoutAliases": 2,
+      "workerHash": "f20a823d"
+    },
+    "1.7.0": {
+      "multinodeWorkloads": [
+        "LeaderWorkerSet"
+      ],
+      "sha256": "8294048ce17b11d94bd330cb15d9e9ea66fb9eded7030e129bdc65ec33bbed77",
+      "templatesWithoutAliases": 2,
+      "workerHash": "f20a823d"
+    }
+  },
+  "reconcileBarrierSHA256": "5a2ce05158262546c9950a9a35cdf64b19131dfc7187f29c52c59361efbb6183",
+  "releases": {
+    "1.5.0": "b83b1d9304ebfc624709ac46db32b1b6f1ff1615",
+    "1.6.0": "701da25292ecca8f64d770cc0b17d389200019a1",
+    "1.7.0": "1a96a04cc606e5f36c5a473f5127cf9b860679c2"
+  },
+  "scope": "SGLang aggregated multinode component; pre-1.6 topology aliases disabled",
+  "volcanoCRDs": {
+    "1.5.0": {
+      "sha256": "9aafa60cc01dc7a07fd0ae522edb2740fe21d624907947530bfd63105d6ede72",
+      "url": "https://raw.githubusercontent.com/volcano-sh/volcano/v1.12.2/config/crd/volcano/bases/scheduling.volcano.sh_podgroups.yaml"
+    },
+    "1.6.0": {
+      "sha256": "9aafa60cc01dc7a07fd0ae522edb2740fe21d624907947530bfd63105d6ede72",
+      "url": "https://raw.githubusercontent.com/volcano-sh/volcano/v1.12.2/config/crd/volcano/bases/scheduling.volcano.sh_podgroups.yaml"
+    },
+    "1.7.0": {
+      "sha256": "9aafa60cc01dc7a07fd0ae522edb2740fe21d624907947530bfd63105d6ede72",
+      "url": "https://raw.githubusercontent.com/volcano-sh/volcano/v1.12.2/config/crd/volcano/bases/scheduling.volcano.sh_podgroups.yaml"
+    }
+  }
+}
