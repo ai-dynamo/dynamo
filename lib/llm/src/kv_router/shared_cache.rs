@@ -26,8 +26,8 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    discovery::RuntimeConfigWatch,
     kv_router::metrics::RoutingOverheadMetrics,
+    sync::runtime_configs::RuntimeConfigWatch,
     utils::zmq::{connect_sub_socket, multipart_message},
 };
 use dynamo_kv_events::residency::StorageTier;
