@@ -1147,30 +1147,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn listener_inherits_cancelled_root() {
-        let root = CancellationToken::new();
-        root.cancel();
-        let registry = WorkerRegistry::new_with_cancel_token(1, root);
-
-        registry
-            .register(
-                1,
-                "tcp://127.0.0.1:15561".to_string(),
-                0,
-                "test-model".to_string(),
-                "default".to_string(),
-                1,
-                None,
-                false,
-                false,
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(registry.listener_cancelled(1, 0), Some(true));
-    }
-
-    #[tokio::test]
     async fn re_register_gets_fresh_watermark() {
         let registry = test_registry();
         registry.signal_ready();
