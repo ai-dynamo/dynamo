@@ -25,7 +25,7 @@ bench = ["dynamo-kv-router/bench"]
 # Pull-only CKF Relay stats and snapshots. Keep this separate from `metrics`, which
 # is enabled by normal `dynamo-llm` builds and must not retain diagnostic hot-path work.
 ckf-diagnostics = ["dynamo-state-sync/ckf-diagnostics"]
-kv-router-stress = ["dep:clap", "dep:indicatif", "bench"]
+kv-router-stress = ["dep:clap", "dep:indicatif", "dep:minijinja", "bench"]
 # Multimodal-aware KV routing info, which the preprocessor in dynamo-preprocessor builds.
 mm-routing = ["dynamo-preprocessor/mm-routing"]
 request-trace-bench = ["dynamo-telemetry/request-trace-bench"]
@@ -126,6 +126,7 @@ dialoguer = { version = "0.11", default-features = false, features = [
 # kv_router_bench
 clap = { version = "4.5.49", features = ["derive"], optional = true }
 indicatif = { version = "0.18.0", optional = true }
+minijinja = { version = "2.21.0", features = ["loader", "loop_controls", "preserve_order"], optional = true }
 
 # http-service
 axum = { workspace = true, features = ["multipart"] }

@@ -3071,6 +3071,7 @@ dependencies = [
  "insta",
  "libc",
  "mime",
+ "minijinja",
  "mockito",
  "oneshot",
  "parking_lot",
