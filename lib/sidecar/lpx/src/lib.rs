@@ -20,7 +20,7 @@ use args::Args;
 pub mod args;
 mod standby;
 
-pub use standby::run_standby;
+use standby::run_standby;
 
 /// Parses `argv` and runs the sidecar until SIGTERM or SIGINT. A nonzero
 /// `--node-rank` stands by; only rank 0 serves the engine. When the engine's
