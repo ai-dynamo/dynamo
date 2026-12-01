@@ -1156,6 +1156,27 @@ class VllmProcessor:
 
         # Convert to a Python object that has fields that match our PreprocessedRequest
         sp = vllm_preproc.sampling_params
+        nvext = request.get("nvext")
+        routing = request.get("routing")
+        if isinstance(nvext, dict):
+            # Preserve explicit targets for the router to resolve in the current phase.
+            # Rank zero is a valid target; only absent/null values are omitted.
+            worker_routing = {
+                key: nvext[key]
+                for key in (
+                    "backend_instance_id",
+                    "decode_worker_id",
+                    "prefill_worker_id",
+                    "dp_rank",
+                    "prefill_dp_rank",
+                )
+                if nvext.get(key) is not None
+            }
+            if worker_routing:
+                routing = {
+                    **worker_routing,
+                    **(routing if isinstance(routing, dict) else {}),
+                }
         dynamo_preproc = {
             "model": request["model"],
             "token_ids": tokens,
@@ -1185,7 +1206,7 @@ class VllmProcessor:
             },
             "eos_token_ids": self._get_eos_token_ids(),
             "annotations": [],
-            "routing": request.get("routing"),
+            "routing": routing,
         }
         if cache_salt is not None:
             # The router and worker must use the same public namespace. The
