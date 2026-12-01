@@ -15,7 +15,7 @@ use dynamo_backend_common::{
     BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext, LLMEngine,
     MultimodalData, PrefillResult, PreprocessedRequest, RlAdminBaseUrl, RlWorkerMetadata,
 };
-use dynamo_llm::model_card::ModelDeploymentCard;
+use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_runtime::discovery::{DiscoveryInstance, DiscoveryQuery, DiscoverySpec};
 use dynamo_runtime::distributed::DistributedConfig;
 use dynamo_runtime::traits::DistributedRuntimeProvider;
@@ -1193,7 +1193,7 @@ async fn excludes_reasoning_policy_follows_engine_gating() {
         let config = engine.start(0).await.expect("start");
         assert_eq!(
             config.runtime_data.get(
-                dynamo_llm::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY
+                dynamo_model_card::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY
             ),
             published.then_some(&json!(true))
         );
@@ -1596,7 +1596,8 @@ async fn mixed_multimodal_media_is_forwarded_with_image_uuid_only() {
     let prefill_outputs = collect(&prefill, multimodal_request.clone()).await;
     let handoff = prefill_outputs[0]
         .disaggregated_params
-        .clone()
+        .as_deref()
+        .cloned()
         .expect("multimodal handoff");
 
     let mut decode_request = multimodal_request;
@@ -1686,7 +1687,8 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
     assert_eq!(encode_outputs[0].finish_reason, Some(FinishReason::Stop));
     let encoder_result = encode_outputs[0]
         .encoder_result
-        .clone()
+        .as_deref()
+        .cloned()
         .expect("encoder result");
     assert_eq!(encoder_result, expected_ec);
     assert_eq!(
@@ -1760,7 +1762,8 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
             let mut decode_request = downstream_request;
             let mut disaggregated_params = outputs[0]
                 .disaggregated_params
-                .clone()
+                .as_deref()
+                .cloned()
                 .expect("prefill KV handoff");
             disaggregated_params
                 .as_object_mut()
@@ -2582,7 +2585,8 @@ async fn prefill_decode_handoff_is_opaque_and_repeatable() {
         let prefill_outputs = collect(&prefill, request()).await;
         let handoff = prefill_outputs[0]
             .disaggregated_params
-            .clone()
+            .as_deref()
+            .cloned()
             .expect("handoff");
         assert_eq!(prefill_outputs[0].token_ids, Vec::<u32>::new());
         assert_eq!(handoff["nested"]["flags"], json!([true, null, "opaque"]));

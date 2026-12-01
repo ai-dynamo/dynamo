@@ -7,7 +7,7 @@ use dynamo_backend_common::{
     MultimodalData, OutputOptions, PrefillResult, PreprocessedRequest, SamplingOptions,
     StopConditions,
 };
-use dynamo_llm::protocols::common::preprocessed_mm_routing_hash;
+use dynamo_frontend_protocols::worker::preprocessed_mm_routing_hash;
 use prost_types_v14 as prost_types;
 use serde_json::json;
 
@@ -91,11 +91,18 @@ pub(crate) fn sequence_response(
             ranks: logprobs.then_some(vec![1]).unwrap_or_default(),
             candidate_tokens: logprobs
                 .then_some(vec![pb::CandidateTokenInfo {
-                    tokens: vec![pb::candidate_token_info::TokenInfo {
-                        id: 43,
-                        logprob: -0.5,
-                        rank: 2,
-                    }],
+                    tokens: vec![
+                        pb::candidate_token_info::TokenInfo {
+                            id: 42,
+                            logprob: -0.25,
+                            rank: 1,
+                        },
+                        pb::candidate_token_info::TokenInfo {
+                            id: 43,
+                            logprob: -0.5,
+                            rank: 2,
+                        },
+                    ],
                 }])
                 .unwrap_or_default(),
             finish_info: terminal.then_some(pb::FinishInfo {
