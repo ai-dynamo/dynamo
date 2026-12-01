@@ -284,10 +284,11 @@ dep just to read these fields off `PreprocessedRequest`.
 1. Create the engine as a library crate depending on `dynamo-backend-common`, under `lib/backends/<backend>/`, beside `dynamo-sglang` and `dynamo-vllm`. Do **not** place Rust crates under `components/src/dynamo/` — that tree is the Python package namespace.
 2. In `src/engine.rs`: `struct YourEngine; impl LLMEngine for YourEngine`, plus an inherent constructor that takes typed options: `impl YourEngine { pub async fn connect(options: YourEngineOptions) -> Result<(Self, WorkerConfig), DynamoError> }`. The options carry the caller's base `WorkerConfig`, and `connect` fills in what the engine reports; `DisaggregationMode::registration_component()` gives the component the role registers under. The crate does not parse a command line or use `clap` (see [`lib/backends/AGENTS.md`](../backends/AGENTS.md)).
 3. Implement `start`, `generate`, `cleanup` (required) and `abort` (optional).
-4. Put the command line and `src/main.rs` in a separate binary crate: `lib/sidecar/<backend>/` for an engine that runs behind a sidecar. Its `Args` flatten `SidecarArgs`, and an `engine_options()` method maps them to the engine's options; `CommonArgs::worker_config()` gives the `WorkerConfig` that the common flags describe. `main` hands the runtime settings and the `connect` future to the shared sidecar runner:
+4. Put the command line and `src/main.rs` in a separate binary crate: `lib/sidecar/<backend>/` for an engine that runs behind a sidecar. Its `Args` flatten `SidecarArgs`, and an `engine_options()` method maps them to the engine's options; `CommonArgs::worker_config()` gives the `WorkerConfig` that the common flags describe. `main` validates the options before the runtime starts, then hands the runtime settings and the `connect` future to the shared sidecar runner:
    ```rust
    fn main() -> anyhow::Result<()> {
        let options = <Args as clap::Parser>::parse().engine_options();
+       options.validate()?;
        dynamo_sidecar_common::run((
            options.worker.runtime.clone(),
            YourEngine::connect(options),
