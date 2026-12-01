@@ -281,8 +281,6 @@ dep just to read these fields off `PreprocessedRequest`.
 
 ## Adding a New Engine
 
-The engine is a library crate. Its command line and `main.rs` are a separate binary crate. `dynamo-sglang` and `dynamo-vllm`, with their sidecars in `lib/sidecar/`, are the reference.
-
 1. Create the engine as a library crate depending on `dynamo-backend-common`, under `lib/backends/<backend>/`, beside `dynamo-sglang` and `dynamo-vllm`. Do **not** place Rust crates under `components/src/dynamo/` — that tree is the Python package namespace.
 2. In `src/engine.rs`: `struct YourEngine; impl LLMEngine for YourEngine`, plus an inherent constructor that takes typed options: `impl YourEngine { pub async fn connect(options: YourEngineOptions) -> Result<(Self, WorkerConfig), DynamoError> }`. The options carry the caller's base `WorkerConfig`, and `connect` fills in what the engine reports; `DisaggregationMode::registration_component()` gives the component the role registers under. The crate does not parse a command line or use `clap` (see [`lib/backends/AGENTS.md`](../backends/AGENTS.md)).
 3. Implement `start`, `generate`, `cleanup` (required) and `abort` (optional).
