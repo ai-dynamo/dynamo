@@ -1189,7 +1189,6 @@ mod tests {
                     "{encoded}"
                 );
 
-                // Thinking disabled: keep bare guided JSON.
                 let mut common_no_think = preprocessed_request();
                 common_no_think
                     .sampling_options
