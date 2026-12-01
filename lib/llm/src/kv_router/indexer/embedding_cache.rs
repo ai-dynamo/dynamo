@@ -10,7 +10,7 @@ use std::{
 };
 
 use dashmap::DashMap;
-use dynamo_kv_router::protocols::WorkerId;
+use dynamo_router_protocol::worker::WorkerId;
 use dynamo_runtime::{
     component::Endpoint, pipeline::MultimodalCacheIndex, traits::DistributedRuntimeProvider,
     transports::event_plane::EventSubscriber,
@@ -20,7 +20,9 @@ use tokio::sync::Mutex;
 use crate::kv_router::{
     MULTIMODAL_EMBEDDING_CACHE_SUBJECT, publisher::MultimodalEmbeddingCacheEvent,
 };
-use crate::protocols::common::{llm_backend::PreprocessedRequest, preprocessor::MultimodalData};
+use dynamo_frontend_protocols::worker::{
+    llm_backend::PreprocessedRequest, preprocessor::MultimodalData,
+};
 
 fn multimodal_cache_key_from_url(url: &str) -> String {
     blake3::hash(url.as_bytes()).to_hex().to_string()
@@ -45,7 +47,7 @@ pub fn preprocessed_multimodal_cache_keys(request: &PreprocessedRequest) -> Vec<
                     keys.push(key.to_string());
                 }
             }
-            MultimodalData::UuidOnly(_) => {}
+            MultimodalData::UuidOnly(_) | MultimodalData::Json(_) => {}
         }
     }
     keys.sort();

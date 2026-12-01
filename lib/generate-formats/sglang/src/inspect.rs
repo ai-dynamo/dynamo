@@ -16,7 +16,7 @@ pub struct Inspected {
     pub terminal: bool,
     pub has_output: bool,
 }
-use dynamo_llm::protocols::common::llm_backend::LLMEngineOutput;
+use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 
 fn backend(kind: BackendError, message: String) -> DynamoError {
     DynamoError::builder()
@@ -122,7 +122,7 @@ pub fn inspect(response: Value, is_prefill: bool) -> Result<Inspected, DynamoErr
     output.token_ids = token_ids;
     let mut engine_data = Map::new();
     engine_data.insert(RESPONSE_KEY.to_string(), response);
-    output.engine_data = Some(Value::Object(engine_data));
+    output.engine_data = Some(Box::new(Value::Object(engine_data)));
     Ok(Inspected {
         output,
         terminal,
@@ -133,7 +133,7 @@ pub fn inspect(response: Value, is_prefill: bool) -> Result<Inspected, DynamoErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_llm::protocols::common::FinishReason;
+    use dynamo_frontend_protocols::worker::FinishReason;
     use serde_json::json;
 
     #[test]

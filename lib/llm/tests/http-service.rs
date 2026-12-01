@@ -4,29 +4,23 @@
 use anyhow::Error;
 use async_stream::stream;
 use base64::Engine as _;
-use dynamo_llm::protocols::{
+use dynamo_error::http::HttpError;
+use dynamo_frontend_protocols::types::openai::audios::OpenAIAudiosStreamingEngine;
+use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
+use dynamo_frontend_protocols::{
     Annotated,
     codec::SseLineCodec,
-    common::extensions::NvExt,
     convert_sse_stream,
+    nvext::NvExt,
     openai::{
         audios::{AudioData, NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
         chat_completions::{NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse},
         completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
     },
 };
-use dynamo_llm::types::openai::audios::OpenAIAudiosStreamingEngine;
-use dynamo_llm::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
-use dynamo_llm::{
-    endpoint_type::EndpointType,
-    http::service::{
-        Metrics,
-        error::HttpError,
-        metrics::{Endpoint, ErrorType, RequestType, Status},
-        service_v2::{BackendErrorCheck, HttpService},
-    },
-    model_card::ModelDeploymentCard,
-};
+use dynamo_llm::http::service::service_v2::{BackendErrorCheck, HttpService};
+use dynamo_metrics::request::{Endpoint, ErrorType, Metrics, RequestType, Status};
+use dynamo_model_card::{endpoint_type::EndpointType, model_card::ModelDeploymentCard};
 use dynamo_runtime::metrics::prometheus_names::{frontend_service, name_prefix};
 use dynamo_runtime::{
     CancellationToken,
@@ -2707,7 +2701,7 @@ async fn assert_pre_commit_disconnect_is_recorded_once(on_kill: OnKill) {
         1,
         "one disconnect must be recorded once"
     );
-    let cancellation_labels = dynamo_llm::http::service::metrics::CancellationLabels {
+    let cancellation_labels = dynamo_metrics::request::CancellationLabels {
         model: MODEL.to_string(),
         endpoint: Endpoint::ChatCompletions.to_string(),
         request_type: RequestType::Stream.as_str().to_string(),
@@ -3116,7 +3110,7 @@ async fn test_audio_speech_speed_out_of_range_returns_400() {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder().port(port).build().unwrap();
     service
-        .enable_model_endpoint(dynamo_llm::endpoint_type::EndpointType::Audios, true)
+        .enable_model_endpoint(dynamo_model_card::endpoint_type::EndpointType::Audios, true)
         .unwrap();
 
     let state = service.state_clone();
@@ -3173,23 +3167,23 @@ struct InvalidArgumentAudiosEngine {}
 #[async_trait]
 impl
     AsyncEngine<
-        SingleIn<dynamo_llm::protocols::openai::audios::NvCreateAudioSpeechRequest>,
-        ManyOut<Annotated<dynamo_llm::protocols::openai::audios::NvAudioSpeechResponse>>,
+        SingleIn<dynamo_frontend_protocols::openai::audios::NvCreateAudioSpeechRequest>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::audios::NvAudioSpeechResponse>>,
         Error,
     > for InvalidArgumentAudiosEngine
 {
     async fn generate(
         &self,
-        request: SingleIn<dynamo_llm::protocols::openai::audios::NvCreateAudioSpeechRequest>,
+        request: SingleIn<dynamo_frontend_protocols::openai::audios::NvCreateAudioSpeechRequest>,
     ) -> Result<
-        ManyOut<Annotated<dynamo_llm::protocols::openai::audios::NvAudioSpeechResponse>>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::audios::NvAudioSpeechResponse>>,
         Error,
     > {
         use dynamo_runtime::error::{BackendError, ErrorType as DynErrorType};
         let (_request, context) = request.transfer(());
         let ctx = context.context();
         let stream = stream! {
-            yield Annotated::<dynamo_llm::protocols::openai::audios::NvAudioSpeechResponse> {
+            yield Annotated::<dynamo_frontend_protocols::openai::audios::NvAudioSpeechResponse> {
                 data: None,
                 id: None,
                 event: Some("error".to_string()),
@@ -3220,7 +3214,7 @@ async fn test_audio_speech_backend_invalid_argument_returns_4xx() {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder().port(port).build().unwrap();
     service
-        .enable_model_endpoint(dynamo_llm::endpoint_type::EndpointType::Audios, true)
+        .enable_model_endpoint(dynamo_model_card::endpoint_type::EndpointType::Audios, true)
         .unwrap();
 
     let state = service.state_clone();
@@ -3294,19 +3288,19 @@ struct FailedStatusAudiosEngine {}
 #[async_trait]
 impl
     AsyncEngine<
-        SingleIn<dynamo_llm::protocols::openai::audios::NvCreateAudioSpeechRequest>,
-        ManyOut<Annotated<dynamo_llm::protocols::openai::audios::NvAudioSpeechResponse>>,
+        SingleIn<dynamo_frontend_protocols::openai::audios::NvCreateAudioSpeechRequest>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::audios::NvAudioSpeechResponse>>,
         Error,
     > for FailedStatusAudiosEngine
 {
     async fn generate(
         &self,
-        request: SingleIn<dynamo_llm::protocols::openai::audios::NvCreateAudioSpeechRequest>,
+        request: SingleIn<dynamo_frontend_protocols::openai::audios::NvCreateAudioSpeechRequest>,
     ) -> Result<
-        ManyOut<Annotated<dynamo_llm::protocols::openai::audios::NvAudioSpeechResponse>>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::audios::NvAudioSpeechResponse>>,
         Error,
     > {
-        use dynamo_llm::protocols::openai::audios::NvAudioSpeechResponse;
+        use dynamo_frontend_protocols::openai::audios::NvAudioSpeechResponse;
         let (_request, context) = request.transfer(());
         let ctx = context.context();
         let stream = stream! {
@@ -3328,7 +3322,7 @@ async fn test_audio_speech_failed_status_meters_as_client_error() {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder().port(port).build().unwrap();
     service
-        .enable_model_endpoint(dynamo_llm::endpoint_type::EndpointType::Audios, true)
+        .enable_model_endpoint(dynamo_model_card::endpoint_type::EndpointType::Audios, true)
         .unwrap();
 
     let state = service.state_clone();
@@ -3390,16 +3384,16 @@ struct UncalledPoolingFamilyEngine {}
 #[async_trait]
 impl
     AsyncEngine<
-        SingleIn<dynamo_llm::protocols::openai::classify::NvCreateClassifyRequest>,
-        ManyOut<Annotated<dynamo_llm::protocols::openai::classify::NvCreateClassifyResponse>>,
+        SingleIn<dynamo_frontend_protocols::openai::classify::NvCreateClassifyRequest>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::classify::NvCreateClassifyResponse>>,
         Error,
     > for UncalledPoolingFamilyEngine
 {
     async fn generate(
         &self,
-        _request: SingleIn<dynamo_llm::protocols::openai::classify::NvCreateClassifyRequest>,
+        _request: SingleIn<dynamo_frontend_protocols::openai::classify::NvCreateClassifyRequest>,
     ) -> Result<
-        ManyOut<Annotated<dynamo_llm::protocols::openai::classify::NvCreateClassifyResponse>>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::classify::NvCreateClassifyResponse>>,
         Error,
     > {
         anyhow::bail!("engine must not be reached by a rejected request")
@@ -3409,16 +3403,16 @@ impl
 #[async_trait]
 impl
     AsyncEngine<
-        SingleIn<dynamo_llm::protocols::openai::pooling::NvCreatePoolingRequest>,
-        ManyOut<Annotated<dynamo_llm::protocols::openai::pooling::NvCreatePoolingResponse>>,
+        SingleIn<dynamo_frontend_protocols::openai::pooling::NvCreatePoolingRequest>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::pooling::NvCreatePoolingResponse>>,
         Error,
     > for UncalledPoolingFamilyEngine
 {
     async fn generate(
         &self,
-        _request: SingleIn<dynamo_llm::protocols::openai::pooling::NvCreatePoolingRequest>,
+        _request: SingleIn<dynamo_frontend_protocols::openai::pooling::NvCreatePoolingRequest>,
     ) -> Result<
-        ManyOut<Annotated<dynamo_llm::protocols::openai::pooling::NvCreatePoolingResponse>>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::pooling::NvCreatePoolingResponse>>,
         Error,
     > {
         anyhow::bail!("engine must not be reached by a rejected request")
@@ -3428,19 +3422,19 @@ impl
 #[async_trait]
 impl
     AsyncEngine<
-        SingleIn<dynamo_llm::protocols::openai::rerank::NvCreateRerankRequest>,
-        ManyOut<Annotated<dynamo_llm::protocols::openai::rerank::NvCreateRerankResponse>>,
+        SingleIn<dynamo_frontend_protocols::openai::rerank::NvCreateRerankRequest>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::rerank::NvCreateRerankResponse>>,
         Error,
     > for UncalledPoolingFamilyEngine
 {
     async fn generate(
         &self,
-        request: SingleIn<dynamo_llm::protocols::openai::rerank::NvCreateRerankRequest>,
+        request: SingleIn<dynamo_frontend_protocols::openai::rerank::NvCreateRerankRequest>,
     ) -> Result<
-        ManyOut<Annotated<dynamo_llm::protocols::openai::rerank::NvCreateRerankResponse>>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::rerank::NvCreateRerankResponse>>,
         Error,
     > {
-        use dynamo_llm::protocols::openai::rerank::{NvCreateRerankResponse, RerankResult};
+        use dynamo_frontend_protocols::openai::rerank::{NvCreateRerankResponse, RerankResult};
 
         let (_request, context) = request.transfer(());
         let response_ctx = context.context();
@@ -3473,13 +3467,19 @@ async fn test_pooling_family_validation_errors_are_metered() {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder().port(port).build().unwrap();
     service
-        .enable_model_endpoint(dynamo_llm::endpoint_type::EndpointType::Classify, true)
+        .enable_model_endpoint(
+            dynamo_model_card::endpoint_type::EndpointType::Classify,
+            true,
+        )
         .unwrap();
     service
-        .enable_model_endpoint(dynamo_llm::endpoint_type::EndpointType::Pooling, true)
+        .enable_model_endpoint(
+            dynamo_model_card::endpoint_type::EndpointType::Pooling,
+            true,
+        )
         .unwrap();
     service
-        .enable_model_endpoint(dynamo_llm::endpoint_type::EndpointType::Rerank, true)
+        .enable_model_endpoint(dynamo_model_card::endpoint_type::EndpointType::Rerank, true)
         .unwrap();
 
     let state = service.state_clone();
@@ -3617,9 +3617,9 @@ async fn test_pooling_family_validation_errors_are_metered() {
 // (back to a hardcoded generic 500) fails the 400 test below.
 // =============================================================================
 
-use dynamo_llm::protocols::openai::images::{NvCreateImageRequest, NvImagesResponse};
-use dynamo_llm::protocols::openai::videos::{NvCreateVideoRequest, NvVideosResponse};
-use dynamo_llm::types::openai::images::OpenAIImagesStreamingEngine;
+use dynamo_frontend_protocols::openai::images::{NvCreateImageRequest, NvImagesResponse};
+use dynamo_frontend_protocols::openai::videos::{NvCreateVideoRequest, NvVideosResponse};
+use dynamo_frontend_protocols::types::openai::images::OpenAIImagesStreamingEngine;
 
 /// Images engine whose stream carries a single error annotation, emulating a
 /// worker that raised during generation (Annotated::from_err on the wire).
@@ -3878,10 +3878,10 @@ mod zero_top_logprobs {
 
     use std::time::Duration;
 
-    use dynamo_llm::protocols::{
+    use dynamo_frontend_protocols::{
         Annotated,
-        common::{FinishReason, llm_backend::BackendOutput},
         openai::{DeltaGeneratorExt, chat_completions::NvCreateChatCompletionRequest},
+        worker::{FinishReason, llm_backend::BackendOutput},
     };
     use serde_json::{Value, json};
 
@@ -4043,7 +4043,8 @@ async fn check_reject_media_openai(status: StatusCode) {
         .enable_chat_endpoints(true)
         .enable_responses_endpoints(true)
         .media_rejection(
-            dynamo_llm::frontend_config::MediaRejectionConfig::new(true, status.as_u16()).unwrap(),
+            dynamo_model_card::frontend_config::MediaRejectionConfig::new(true, status.as_u16())
+                .unwrap(),
         )
         .port(port)
         .build()
@@ -4307,7 +4308,8 @@ async fn check_reject_media_anthropic(status: StatusCode) {
     let service = HttpService::builder()
         .enable_anthropic_endpoints(true)
         .media_rejection(
-            dynamo_llm::frontend_config::MediaRejectionConfig::new(true, status.as_u16()).unwrap(),
+            dynamo_model_card::frontend_config::MediaRejectionConfig::new(true, status.as_u16())
+                .unwrap(),
         )
         .port(port)
         .build()
@@ -4462,7 +4464,7 @@ async fn test_reject_media_disabled_preserves_anthropic_model_lookup_precedence(
         .json(&serde_json::json!({
             "model": "unregistered", "max_tokens": 16,
             "messages": [{"role": "user", "content": [{
-                "type": "image", "source": {"type": "url", "url": "https://example.com/a.png", "media_type": "image/png", "data": ""}
+                "type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}
             }]}]
         }))
         .send()

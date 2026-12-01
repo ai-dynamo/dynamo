@@ -44,13 +44,13 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 
 use crate::response_merge::{Assembler, RuleSet};
+use dynamo_frontend_protocols::response_merge::prefill_annotations;
+use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
+use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
+use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
 use dynamo_llm::generate_format::{
     Bound, ClientError, ClientRequest, GenerateExchange, GenerateFormat, Opened,
 };
-use dynamo_llm::protocols::common::llm_backend::{LLMEngineOutput, PreprocessedRequest};
-use dynamo_llm::protocols::common::preprocessor::RoutingHints;
-use dynamo_llm::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
-use dynamo_llm::protocols::response_merge::prefill_annotations;
 
 /// Shared with the SGLang contract test.
 pub(super) const RULES_JSON: &str = include_str!("merge_rules.json");
@@ -423,7 +423,7 @@ mod tests {
             let mut exchange = bind(&crate::testkit::worker()).unwrap().exchange;
             for chunk in fixture["stream"].as_array().unwrap() {
                 let output = LLMEngineOutput {
-                    engine_data: Some(json!({ RESPONSE_KEY: chunk })),
+                    engine_data: Some(Box::new(json!({ RESPONSE_KEY: chunk }))),
                     ..Default::default()
                 };
                 exchange.chunk(output, false, &mut |_| {}).unwrap();

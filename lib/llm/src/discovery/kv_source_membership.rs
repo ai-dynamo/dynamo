@@ -3,12 +3,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use dynamo_kv_router::protocols::{WorkerId, WorkerWithDpRank};
+use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_runtime::{component::Instance, protocols::EndpointId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::local_model::runtime_config::ModelRuntimeConfig;
+use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 
 pub type PublisherId = u64;
 

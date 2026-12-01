@@ -10,9 +10,11 @@ fn routing_metadata(
 ) -> Worker<'_> {
     Worker {
         model: "test-model",
+        engine_info: &Value::Null,
         kv_cache_block_size,
         tower_connector_lora_enabled,
         lora_name,
+        supports_content_parts: true,
     }
 }
 
@@ -25,6 +27,47 @@ fn project(raw: &Value, worker: &Worker<'_>) -> PreprocessedRequest {
         worker,
     )
     .unwrap()
+}
+
+#[test]
+fn causal_scoring_request_survives_the_native_format_boundary() {
+    let native = dynamo_frontend_protocols::systemone::causal_scoring_request(
+        &[1, 2, 3],
+        &[20, 10],
+        "request-cache-scope",
+    )
+    .unwrap();
+    let body = serde_json::to_vec(&native).unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    let opened = VllmFormat
+        .open(ClientRequest {
+            body: &body,
+            headers: &headers,
+            default_request_id: "scoring-request",
+        })
+        .unwrap();
+    opened.validation.unwrap();
+    let bound = (opened.bind)(&routing_metadata(16, false, None)).unwrap();
+    let request = bound.request;
+    assert_eq!(request.token_ids.as_slice(), &[1, 2, 3]);
+    assert_eq!(request.stop_conditions.max_tokens, Some(1));
+    let routing = request.routing.unwrap();
+    assert_eq!(routing.expected_output_tokens, Some(1));
+    assert_eq!(
+        routing.cache_namespace.as_deref(),
+        Some("request-cache-scope")
+    );
+    let envelope = &request.extra_args.unwrap()["vllm_tito"];
+    assert_eq!(
+        envelope["sampling_params"]["logprob_token_ids"],
+        json!([20, 10])
+    );
+    assert_eq!(envelope["sampling_params"]["max_tokens"], 1);
+    assert_eq!(envelope["cache_salt"], "request-cache-scope");
 }
 
 #[test]
@@ -127,18 +170,18 @@ fn multimodal_routing_matches_worker_events_and_preserves_execution_payload() {
     });
     let preprocessed = project(&raw, &routing_metadata(4, false, None));
 
-    let hash_a = dynamo_kv_router::protocols::hash_mm_identifier(&preprocessed_mm_identifier(
+    let hash_a = dynamo_kv_hashing::multimodal::hash_mm_identifier(&preprocessed_mm_identifier(
         "image",
         b"opaque-a",
     ))
     .expect("content-derived hash");
-    let hash_b = dynamo_kv_router::protocols::hash_mm_identifier(&preprocessed_mm_identifier(
+    let hash_b = dynamo_kv_hashing::multimodal::hash_mm_identifier(&preprocessed_mm_identifier(
         "image",
         b"opaque-b",
     ))
     .expect("content-derived hash");
-    let pad_a = dynamo_kv_router::protocols::pad_value_for_mm_hash(hash_a);
-    let pad_b = dynamo_kv_router::protocols::pad_value_for_mm_hash(hash_b);
+    let pad_a = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(hash_a);
+    let pad_b = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(hash_b);
     let mm = preprocessed
         .mm_routing_info
         .as_ref()
@@ -168,8 +211,8 @@ fn multimodal_routing_matches_worker_events_and_preserves_execution_payload() {
             .unwrap()
             .get("dynamo_mm_routing_hashes"),
         Some(&serde_json::json!([
-            dynamo_llm::protocols::common::preprocessed_mm_routing_hash("image", b"opaque-a"),
-            dynamo_llm::protocols::common::preprocessed_mm_routing_hash("image", b"opaque-b")
+            dynamo_frontend_protocols::worker::preprocessed_mm_routing_hash("image", b"opaque-a"),
+            dynamo_frontend_protocols::worker::preprocessed_mm_routing_hash("image", b"opaque-b")
         ]))
     );
 
@@ -198,10 +241,10 @@ fn multimodal_routing_matches_worker_events_and_preserves_execution_payload() {
         .mm_routing_info
         .as_ref()
         .expect("base request keeps exact MM routing");
-    let request_hashes = dynamo_kv_router::protocols::compute_block_hash_for_seq(
+    let request_hashes = dynamo_kv_hashing::routing::compute_block_hash_for_seq(
         &routing.routing_token_ids,
         4,
-        dynamo_kv_router::protocols::BlockHashOptions::default(),
+        dynamo_kv_hashing::routing::BlockHashOptions::default(),
     );
     let marked_identifier = preprocessed
         .extra_args
@@ -214,8 +257,8 @@ fn multimodal_routing_matches_worker_events_and_preserves_execution_payload() {
         .expect("frontend-approved marked MM hash")
         .to_string();
     let event_mm_info =
-        dynamo_kv_router::zmq_wire::extra_keys_to_block_mm_infos(Some(vec![Some(vec![
-            dynamo_kv_router::zmq_wire::ExtraKeyItem::HashWithUnsignedOffset((
+        dynamo_kv_events::zmq_wire::extra_keys_to_block_mm_infos(Some(vec![Some(vec![
+            dynamo_kv_events::zmq_wire::ExtraKeyItem::HashWithUnsignedOffset((
                 marked_identifier,
                 1,
             )),
@@ -225,11 +268,11 @@ fn multimodal_routing_matches_worker_events_and_preserves_execution_payload() {
         .next()
         .flatten()
         .expect("block MM metadata");
-    let event_block = dynamo_kv_router::zmq_wire::create_stored_block_from_parts(
+    let event_block = dynamo_kv_events::zmq_wire::create_stored_block_from_parts(
         4,
         7,
         &[10, 99, 99, 20],
-        dynamo_kv_router::zmq_wire::StoredBlockOptions {
+        dynamo_kv_events::zmq_wire::StoredBlockOptions {
             mm_extra_info: Some(event_mm_info),
             image_token_id: Some(99),
             ..Default::default()
@@ -259,11 +302,11 @@ fn sparse_and_ambiguous_multimodal_layouts_are_handled() {
     let routing = generate_mm_routing_info(&request, 5)
         .expect("valid sparse MM routing metadata")
         .expect("MM routing projection");
-    let mm_hash = dynamo_kv_router::protocols::hash_mm_identifier(&preprocessed_mm_identifier(
+    let mm_hash = dynamo_kv_hashing::multimodal::hash_mm_identifier(&preprocessed_mm_identifier(
         "image", b"sparse",
     ))
     .expect("content-derived identifier");
-    let pad = dynamo_kv_router::protocols::pad_value_for_mm_hash(mm_hash);
+    let pad = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(mm_hash);
     assert_eq!(routing.info.routing_token_ids, vec![10, pad, 42, pad, 20]);
 
     for (name, token_ids, features, expected_error) in [
@@ -623,4 +666,54 @@ fn generate_projects_training_text_controls() {
         Some(&serde_json::json!(-1))
     );
     assert_eq!(preprocessed.output_options.skip_special_tokens, Some(false));
+}
+
+#[test]
+fn content_parts_become_the_workers_multimodal_input() {
+    let screenshot = "data:image/png;base64,AAAA";
+    let raw = json!({
+        "token_ids": [1, 2, 3],
+        "sampling_params": {},
+        "content_parts": [
+            {"type": "image_url", "url": screenshot},
+            {"type": "image_url", "uuid": "seen-before"},
+            {"type": "image_url", "url": "https://example.com/a.png"},
+        ],
+        "return_token_ids": true,
+    });
+    let preprocessed = project(&raw, &routing_metadata(16, false, None));
+
+    let envelope = &preprocessed.extra_args.as_ref().unwrap()["vllm_tito"];
+    assert!(
+        envelope.get("content_parts").is_none(),
+        "media must reach the worker as multimodal input, not in the opaque envelope"
+    );
+    assert_eq!(envelope["return_token_ids"], json!(true));
+    assert_eq!(
+        serde_json::to_value(preprocessed.multi_modal_data.as_ref().unwrap()).unwrap(),
+        json!({"image_url": [
+            {"Url": screenshot},
+            {"UuidOnly": "seen-before"},
+            {"Url": "https://example.com/a.png"},
+        ]})
+    );
+    assert_eq!(
+        preprocessed.multi_modal_uuids,
+        Some(std::collections::HashMap::from([(
+            "image_url".to_string(),
+            vec![
+                data_url_identity(screenshot),
+                Some("seen-before".to_string()),
+                None,
+            ],
+        )]))
+    );
+
+    // Older workers would drop the media and answer without it.
+    let old_worker = Worker {
+        supports_content_parts: false,
+        ..routing_metadata(16, false, None)
+    };
+    let request = serde_json::from_value(raw).unwrap();
+    assert!(preprocessed_from_generate(request, "test-model", None, "id", &old_worker).is_err());
 }

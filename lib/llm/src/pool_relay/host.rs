@@ -27,14 +27,16 @@ use dynamo_global_common::PoolLocation;
 use dynamo_global_discovery_client::{
     Freshness, GlobalDiscoveryClient, RouterCache, RouterReplica,
 };
-use dynamo_kv_router::identity::PoolId;
-use dynamo_kv_router::indexer::cuckoo::{CkfConfig, CkfFailureAction};
-use dynamo_kv_router::protocols::{DpRank, KvCacheEventError, SchedulerLoad, WorkerId};
+use dynamo_kv_events::event::KvCacheEventError;
+use dynamo_kv_indexer::cuckoo::{CkfConfig, CkfFailureAction};
+use dynamo_router_protocol::identity::PoolId;
+use dynamo_router_protocol::worker::{DpRank, WorkerId};
 use dynamo_runtime::component::Component;
 use dynamo_runtime::component::{Client, Instance};
 use dynamo_runtime::protocols::EndpointId;
 use dynamo_runtime::traits::DistributedRuntimeProvider;
 use dynamo_runtime::transports::event_plane::{Codec, EventSubscriber};
+use dynamo_slot_tracker::host::SchedulerLoad;
 use parking_lot::Mutex;
 use rand::TryRngCore;
 use serde::Serialize;
@@ -81,8 +83,8 @@ use crate::kv_router::indexer::{
     start_target_subscriber,
 };
 use crate::kv_router::metrics_subscriber::KvMetricsSubscriber;
-use crate::local_model::runtime_config::ModelRuntimeConfig;
 use crate::utils::retry::{Backoff, FailureStreak};
+use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 
 pub const DEFAULT_EXPECTED_UNIQUE_BLOCKS: usize = 1_048_576;
 const DEFAULT_RECOVERY_FETCH_CONCURRENCY: usize = 16;
@@ -123,7 +125,7 @@ pub enum PoolRelayError {
         message: String,
     },
     #[error(transparent)]
-    Build(#[from] dynamo_kv_router::indexer::cuckoo::CkfBuildError),
+    Build(#[from] dynamo_kv_indexer::cuckoo::CkfBuildError),
     #[error(transparent)]
     Event(#[from] KvCacheEventError),
     #[error("Pool Relay publisher requires a replacement snapshot: {0}")]
@@ -1149,7 +1151,7 @@ fn new_relay_incarnation() -> anyhow::Result<u64> {
 #[allow(clippy::too_many_arguments)]
 async fn run_host_supervisor(
     component: Component,
-    ckf_cluster_id: dynamo_kv_router::ClusterId,
+    ckf_cluster_id: dynamo_router_protocol::identity::ClusterId,
     mut membership_rx: watch::Receiver<DcMembershipView>,
     statuses: Arc<RwLock<HashMap<EndpointId, SharedEndpointStatus>>>,
     pools: Arc<PoolRegistry>,
@@ -1380,7 +1382,7 @@ fn record_host_failure(cancel: &CancellationToken, terminal: &HostTerminalState,
 
 fn reject_duplicate_live_pools(
     view: &mut DcMembershipView,
-    cluster_id: dynamo_kv_router::ClusterId,
+    cluster_id: dynamo_router_protocol::identity::ClusterId,
 ) {
     let mut owners: HashMap<PoolId, Vec<EndpointId>> = HashMap::new();
     for (endpoint, membership) in view.endpoints.iter() {
@@ -1540,7 +1542,7 @@ fn report_producer_fence_trigger(endpoint: &EndpointId, trigger: &ProducerFenceT
 #[allow(clippy::too_many_arguments)]
 async fn run_endpoint_slot(
     component: Component,
-    ckf_cluster_id: dynamo_kv_router::ClusterId,
+    ckf_cluster_id: dynamo_router_protocol::identity::ClusterId,
     endpoint: EndpointId,
     mut metadata_rx: watch::Receiver<Option<EndpointMembership>>,
     status: SharedEndpointStatus,
@@ -2084,7 +2086,7 @@ async fn diagnostic_tick() {
 #[allow(clippy::too_many_arguments)]
 async fn start_endpoint_pool(
     component: Component,
-    ckf_cluster_id: dynamo_kv_router::ClusterId,
+    ckf_cluster_id: dynamo_router_protocol::identity::ClusterId,
     endpoint: EndpointId,
     binding: ActorBinding,
     registrations: Vec<CanonicalModelRegistration>,
@@ -2746,11 +2748,12 @@ mod tests {
         assert_eq!(workers.len(), 1);
     }
 
-    use dynamo_kv_router::{
-        identity::{CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, RoutingScopeId},
-        indexer::cuckoo::{CkfFailureDisposition, CkfFailurePoint},
-        protocols::{KV_EVENT_SUBJECT, WorkerWithDpRank},
+    use dynamo_kv_events::event::KV_EVENT_SUBJECT;
+    use dynamo_kv_indexer::cuckoo::{CkfFailureDisposition, CkfFailurePoint};
+    use dynamo_router_protocol::identity::{
+        CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, RoutingScopeId,
     };
+    use dynamo_router_protocol::worker::WorkerWithDpRank;
     use dynamo_runtime::{
         DistributedRuntime, Runtime,
         discovery::{DiscoveryInstance, DiscoverySpec, EventTransportKind},
@@ -2962,7 +2965,7 @@ mod tests {
         aliases: Vec<String>,
         context_length: Option<u32>,
     ) -> EndpointMembership {
-        let mut card = crate::model_card::ModelDeploymentCard::with_name_only(model);
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only(model);
         card.source_path = Some(artifact.to_string());
         card.kv_cache_block_size = 64;
         card.worker_type = worker_type;

@@ -23,7 +23,7 @@ fn forwarded_router_metadata_reaches_the_tracker_and_leaves_the_payload() {
     let tracker = Arc::new(RequestTracker::new());
     let inflight = state.metrics_clone().create_inflight_guard(
         "model",
-        super::super::metrics::Endpoint::Generate,
+        dynamo_metrics::request::Endpoint::Generate,
         false,
         "router-metadata-test",
     );
@@ -75,10 +75,10 @@ async fn streaming_events_preserve_native_json() {
         "unknown_field": {"value": true}
     });
     let stream = futures::stream::iter([Annotated::from_data(LLMEngineOutput {
-        engine_data: Some(native.clone()),
+        engine_data: Some(Box::new(native.clone())),
         ..Default::default()
     })]);
-    let exchange: Box<dyn GenerateExchange> = Box::new(Passthrough);
+    let exchange: SharedExchange = Arc::new(ExchangeCell(Mutex::new(Box::new(Passthrough))));
     let response = Sse::new(events(stream, exchange)).into_response();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
