@@ -30,6 +30,9 @@
 //! - `batch_result_processor._maybe_update_reasoning_tokens`: after a
 //!   migration inside a reasoning span, `reasoning_tokens` is a lower bound,
 //!   because a retry's think-start tag is in its prompt.
+//! - `rust/sglang-server/src/api_server/core/frame.rs`: `weight_versions`
+//!   spans count from the attempt's first output token. After a migration
+//!   they describe only the last attempt.
 //! - `rust/sglang-server/src/api_server/core/frame.rs`: `CoreOutput::meta_info`
 //!   (which frames carry input logprobs) and `append_delta` (the Rust server's
 //!   own unary join keeps the last non-empty input logprobs).
@@ -50,7 +53,9 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 
 use crate::response_merge::{Assembler, RuleSet};
-use dynamo_frontend_protocols::response_merge::prefill_annotations;
+use dynamo_frontend_protocols::response_merge::{
+    PREFILL_OUTPUT_ANNOTATION, PREFILL_OUTPUT_FIRST_ANNOTATION, prefill_annotations,
+};
 use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
 use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
 use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
@@ -224,9 +229,14 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
             input_tokens,
             validation,
             bind: Box::new(move |worker| {
-                let continuation =
-                    Continuation::new(&REQUEST_RULES, &rules, &body, worker.engine_info);
                 let mut limits = limits?;
+                let continuation = Continuation::new(
+                    &REQUEST_RULES,
+                    &rules,
+                    &body,
+                    input_tokens,
+                    worker.engine_info,
+                );
                 if let Ok(continuation) = &continuation {
                     // The canonical replay rebases these on a retry.
                     (limits.max_tokens, limits.min_tokens) = continuation.budgets();
@@ -266,6 +276,7 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
                 Ok(Bound {
                     request,
                     exchange: Box::new(Exchange {
+                        rules: rules.clone(),
                         assembler: Assembler::with_codec(
                             rules,
                             continuation.is_ok(),
@@ -309,6 +320,7 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
 
 struct Exchange<C: ClientCodec> {
     codec: Arc<C>,
+    rules: Arc<RuleSet>,
     assembler: Assembler<C>,
     continuation: Result<Continuation, String>,
     /// Generated tokens seen across attempts.
@@ -394,9 +406,15 @@ impl<C: ClientCodec> GenerateExchange for Exchange<C> {
         continuation.retry(
             &REQUEST_RULES,
             &request.stop_conditions,
-            self.assembler.prompt_delivered(),
+            self.assembler.has_delivered_prompt(),
             body,
         )?;
+        // A retry that asks for fewer prompt outputs waits less for prefill.
+        let need = self.rules.prefill_need(body);
+        request
+            .annotations
+            .retain(|a| a != PREFILL_OUTPUT_ANNOTATION && a != PREFILL_OUTPUT_FIRST_ANNOTATION);
+        request.annotations.extend(prefill_annotations(need, true));
         self.assembler.migrate(delivered_tokens as u64);
         Ok(())
     }

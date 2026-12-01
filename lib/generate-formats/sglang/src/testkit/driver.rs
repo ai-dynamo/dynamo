@@ -122,11 +122,6 @@ fn drive(
     if *request.token_ids != truth.prompt {
         return Err("the routed request does not carry the client's prompt".into());
     }
-    let annotated = |name| request.annotations.iter().any(|a| a == name);
-    let (wants_prefill, prefill_first) = (
-        annotated(PREFILL_OUTPUT_ANNOTATION),
-        annotated(PREFILL_OUTPUT_FIRST_ANNOTATION),
-    );
     let disaggregated = scenario.topology == Topology::Disaggregated;
     let role = match scenario.topology {
         Topology::Disaggregated => Role::Decode,
@@ -145,6 +140,12 @@ fn drive(
             .ok_or("the routed request carries no engine body")?
             .clone();
         let info = &scenario.engine_info;
+        // A retry may ask for prefill's output differently.
+        let annotated = |name| request.annotations.iter().any(|a| a == name);
+        let (wants_prefill, prefill_first) = (
+            annotated(PREFILL_OUTPUT_ANNOTATION),
+            annotated(PREFILL_OUTPUT_FIRST_ANNOTATION),
+        );
         let mut prefill = None;
         if disaggregated {
             let response = worker

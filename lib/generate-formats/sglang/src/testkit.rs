@@ -29,7 +29,7 @@ pub fn worker() -> Worker<'static> {
 /// The engine settings an SGLang sidecar advertises, without preferred
 /// sampling values.
 pub fn engine_info() -> Value {
-    json!({"skip_tokenizer_init": true})
+    json!({"skip_tokenizer_init": true, "combined_token_limit": 1 << 20})
 }
 
 /// A worker set advertising `engine_info`.

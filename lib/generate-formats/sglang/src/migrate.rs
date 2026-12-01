@@ -150,6 +150,7 @@ impl Continuation {
         rules: &RequestRules,
         flags: &RuleSet,
         body: &Map<String, Value>,
+        input_tokens: usize,
         engine_info: &Value,
     ) -> Result<Self, String> {
         let Some(info) = engine_info.as_object() else {
@@ -182,6 +183,21 @@ impl Continuation {
             // The default is a launch setting that only the engine knows.
             None => return Err("max_new_tokens is omitted and the engine owns its default".into()),
         };
+        // SGLang checks a client's budget against the context window, but
+        // clamps a preferred one. A retry sends the budget explicitly, so it
+        // must fit.
+        let explicit = effective
+            .sampling
+            .is_some_and(|sampling| sampling.get("max_new_tokens").is_some());
+        if !explicit {
+            let limit = info
+                .get("combined_token_limit")
+                .and_then(Value::as_u64)
+                .ok_or("the worker does not report its context window")?;
+            if input_tokens as u64 + u64::from(max_new_tokens) > limit {
+                return Err("the preferred max_new_tokens does not fit the context window".into());
+            }
+        }
         let min_new_tokens = match effective.sampling_field("min_new_tokens") {
             None | Some(Value::Null) => 0,
             Some(value) => value
@@ -203,10 +219,11 @@ impl Continuation {
                 "`{pointer}` keeps engine state a retry cannot rebuild"
             ));
         }
-        if let Some(flag) = body
-            .keys()
-            .find(|key| key.starts_with("return_") && !flags.classifies_request_flag(key))
-        {
+        if let Some((flag, _)) = body.iter().find(|(key, value)| {
+            key.starts_with("return_")
+                && !is_default(value, &Value::Bool(false))
+                && !flags.classifies_request_flag(key)
+        }) {
             return Err(format!("`{flag}` is not classified for migration"));
         }
         Ok(Self {
@@ -227,7 +244,7 @@ impl Continuation {
         &self,
         rules: &RequestRules,
         remaining: &StopConditions,
-        prompt_delivered: bool,
+        has_delivered_prompt: bool,
         body: &mut Map<String, Value>,
     ) -> Result<(), String> {
         let max_new_tokens = remaining
@@ -243,7 +260,7 @@ impl Continuation {
             remaining.min_tokens.unwrap_or(0).into(),
         );
         body.insert("sampling_params".into(), Value::Object(sampling));
-        if prompt_delivered {
+        if has_delivered_prompt {
             for (key, value) in &rules.retry_without_prompt_outputs {
                 body.insert(key.clone(), value.clone());
             }
@@ -270,21 +287,54 @@ mod tests {
     }
 
     fn info(preferred: Value) -> Value {
-        json!({"skip_tokenizer_init": true, "preferred_sampling_params": preferred})
+        json!({
+            "skip_tokenizer_init": true,
+            "preferred_sampling_params": preferred,
+            "combined_token_limit": 64,
+        })
     }
 
     fn continuation(body: Value, engine_info: Value) -> Result<Continuation, String> {
         let body = body.as_object().unwrap();
-        Continuation::new(&REQUEST_RULES, &crate::rules(), body, &engine_info)
+        Continuation::new(&REQUEST_RULES, &crate::rules(), body, 8, &engine_info)
     }
 
     /// A value `default` does not count as.
     fn non_default(default: &Value) -> Value {
         match default {
             Value::Bool(value) => json!(!value),
-            Value::Number(n) => json!(n.as_f64().unwrap() + 0.5),
+            Value::Number(n) => n
+                .as_u64()
+                .map_or_else(|| json!(n.as_f64().unwrap() + 0.5), |n| json!(n + 1)),
             _ => json!("set"),
         }
+    }
+
+    /// A retry states the budget, and SGLang checks a stated budget against
+    /// the context window, so a preferred budget must fit it.
+    #[test]
+    fn preferred_budgets_migrate_only_when_they_fit_the_context() {
+        let preferred = |max: u64| info(json!({"max_new_tokens": max}));
+        assert!(continuation(json!({}), preferred(56)).is_ok());
+        assert!(continuation(json!({}), preferred(57)).is_err());
+        let mut unknown = preferred(4);
+        unknown
+            .as_object_mut()
+            .unwrap()
+            .remove("combined_token_limit");
+        assert!(continuation(json!({}), unknown).is_err());
+        let body = json!({"sampling_params": {"max_new_tokens": 57}});
+        assert!(continuation(body, preferred(4)).is_ok());
+    }
+
+    #[test]
+    fn unset_return_flags_still_migrate() {
+        let body =
+            |flag: Value| json!({"sampling_params": {"max_new_tokens": 4}, "return_new": flag});
+        for unset in [json!(false), Value::Null] {
+            assert!(continuation(body(unset), info(Value::Null)).is_ok());
+        }
+        assert!(continuation(body(json!(true)), info(Value::Null)).is_err());
     }
 
     #[test]
@@ -365,9 +415,10 @@ mod tests {
         let rules = crate::rules()
             .extend([], Default::default())
             .with_request_flags(["return_codec_field".to_owned()]);
-        assert!(Continuation::new(&REQUEST_RULES, &rules, body, &info(Value::Null)).is_ok());
+        assert!(Continuation::new(&REQUEST_RULES, &rules, body, 8, &info(Value::Null)).is_ok());
         assert!(
-            Continuation::new(&REQUEST_RULES, &crate::rules(), body, &info(Value::Null)).is_err()
+            Continuation::new(&REQUEST_RULES, &crate::rules(), body, 8, &info(Value::Null))
+                .is_err()
         );
     }
 

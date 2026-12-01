@@ -28,7 +28,10 @@ use super::{ClientShape, NativeShape, RequestSpec};
 pub fn blocking_fields() -> Vec<(bool, String, Value)> {
     let non_default = |name: &str, default: &Value| match (name, default) {
         (_, Value::Bool(value)) => json!(!value),
-        (_, Value::Number(n)) => json!(n.as_f64().unwrap_or(0.0) + 0.5),
+        (_, Value::Number(n)) => n
+            .as_u64()
+            .map(|n| json!(n + 1))
+            .unwrap_or_else(|| json!(n.as_f64().unwrap_or(0.0) + 0.5)),
         ("sampling_seed" | "max_thinking_tokens", _) => json!(7),
         ("stop" | "stop_regex", _) => json!(["x"]),
         ("custom_params" | "session_params", _) => json!({"id": "s"}),
@@ -200,13 +203,13 @@ fn observed(outcome: &Outcome) -> (Vec<Value>, Option<Value>, Option<&str>) {
     }
 }
 
-/// What a synthetic finish must still get right: the output, its counts,
-/// identity, and termination. It ends an attempt the engine never ran, so it
-/// has no per-attempt or final-chunk values.
+/// What a lost terminal must still get right: everything but per-attempt
+/// values. The retry that ends it runs with `max_new_tokens: 0`, so it adds
+/// one empty chunk, and its own snapshots and counts differ.
 fn essentials(rules: &RuleSet, value: &Value) -> Value {
     let mut kept = json!({});
     for (path, class) in rules.fields() {
-        let keep = matches!(class, FieldClass::Delta | FieldClass::OutputOffset)
+        let keep = !matches!(class, FieldClass::Attempt | FieldClass::Cumulative)
             || path == "/meta_info/id"
             || path == "/meta_info/finish_reason";
         if let Some(found) = value.pointer(path).filter(|_| keep) {
@@ -286,7 +289,7 @@ impl Harness {
         }
     }
 
-    fn migratable(&self, scenario: &Scenario) -> bool {
+    fn is_migratable(&self, scenario: &Scenario) -> bool {
         let Some(body) = self.shape.body(&scenario.request) else {
             return false;
         };
@@ -331,7 +334,9 @@ impl Harness {
     /// Prefill/decode disaggregation returns what aggregated serving returns.
     pub fn disaggregated_equals_aggregated(&self) {
         self.law("P/D equals aggregated", scenarios(), |mut scenario| {
-            // A synthetic finish carries no final-chunk values in either.
+            // Without its finish, a decode chunk that only prefill computed
+            // has no sequence values; `migration_is_invisible` covers the
+            // lost terminal in both topologies.
             scenario.lose_terminal = false;
             let mut aggregated = scenario.clone();
             aggregated.topology = Topology::Aggregated;
@@ -358,7 +363,7 @@ impl Harness {
                 Outcome::Rejected(_) => prop_assert_eq!(&migrated, &baseline),
                 Outcome::Failed { chunks, reason } => {
                     prop_assert!(
-                        !self.migratable(&scenario),
+                        !self.is_migratable(&scenario),
                         "a migratable request failed: {}",
                         reason
                     );
@@ -375,7 +380,7 @@ impl Harness {
                     }
                 }
                 Outcome::Delivered { chunks, unary } if scenario.lose_terminal => {
-                    // The final attempt is a synthetic finish.
+                    // The final attempt generates nothing and sends one chunk.
                     if let Some(n) = base_chunks.len().checked_sub(1) {
                         prop_assert_eq!(chunks.len(), n + 2);
                         prop_assert_eq!(&chunks[..n], &base_chunks[..n]);
@@ -430,7 +435,7 @@ impl Harness {
                 let mut scenario = scenario;
                 prop_assume!(self.shape.body(&scenario.request).is_some());
                 // Only the field under test may keep the request on one worker.
-                prop_assume!(self.migratable(&scenario));
+                prop_assume!(self.is_migratable(&scenario));
                 if sampling && engine_default {
                     let preferred = &mut scenario.engine_info["preferred_sampling_params"];
                     if !preferred.is_object() {
@@ -448,7 +453,11 @@ impl Harness {
                 scenario.failures = vec![at.index(scenario.truth.cuts.len())];
                 scenario.lose_terminal = false;
                 prop_assume!(self.shape.body(&scenario.request).is_some());
-                prop_assert!(!self.migratable(&scenario), "`{}` allows migration", name);
+                prop_assert!(
+                    !self.is_migratable(&scenario),
+                    "`{}` allows migration",
+                    name
+                );
                 match self.outcome(&scenario)? {
                     Outcome::Failed { .. } | Outcome::Rejected(_) => Ok(()),
                     outcome => Err(TestCaseError::fail(format!(

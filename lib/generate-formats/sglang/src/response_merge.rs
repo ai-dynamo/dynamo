@@ -361,6 +361,14 @@ impl RuleSet {
         self.of(class).any(|field| lookup(value, field).is_some())
     }
 
+    fn remove(&self, class: FieldClass, value: &mut Value) {
+        for field in self.of(class) {
+            if let Some(parent) = object(value, &field.parent) {
+                parent.remove(&field.key);
+            }
+        }
+    }
+
     /// Keep `old`'s prompt values in `new`: the first prefill computed them
     /// over the client's prompt.
     fn adopt_prompt(&self, old: &mut Value, new: &mut Value) {
@@ -374,16 +382,16 @@ impl RuleSet {
         }
     }
 
-    fn cumulative_values(&self, chunk: &Value, seen: &mut [Option<u64>]) {
+    fn cumulative_values(&self, chunk: &Value, counters: &mut [Counter]) {
         let cumulative = &self.by_class[FieldClass::Cumulative as usize];
-        for (slot, &index) in seen.iter_mut().zip(cumulative) {
+        for (counter, &index) in counters.iter_mut().zip(cumulative) {
             if let Some(n) = lookup(chunk, &self.fields[index]).and_then(Value::as_u64) {
-                *slot = Some(n);
+                counter.seen = Some(n);
             }
         }
     }
 
-    fn add_offsets(&self, offsets: &[u64], delivered: u64, chunk: &mut Value) {
+    fn add_offsets(&self, counters: &[Counter], delivered: u64, chunk: &mut Value) {
         let add = |field: &Field, chunk: &mut Value, offset: u64| {
             if let Some(value) = object(chunk, &field.parent).and_then(|o| o.get_mut(&field.key))
                 && let Some(n) = value.as_u64()
@@ -392,8 +400,8 @@ impl RuleSet {
             }
         };
         let cumulative = &self.by_class[FieldClass::Cumulative as usize];
-        for (&offset, &index) in offsets.iter().zip(cumulative) {
-            add(&self.fields[index], chunk, offset);
+        for (counter, &index) in counters.iter().zip(cumulative) {
+            add(&self.fields[index], chunk, counter.offset);
         }
         for field in self.of(FieldClass::OutputOffset) {
             add(field, chunk, delivered);
@@ -452,7 +460,7 @@ fn slot<'a>(object: &'a mut Map<String, Value>, key: &str) -> &'a mut Value {
 }
 
 /// Make `target` encode `prefix`'s bytes followed by `target`'s bytes past
-/// that length, in place. Whole 4-character groups are copied as text; only
+/// that length, in place, keeping `target`'s length. Whole 4-character groups are copied as text; only
 /// the group where `prefix`'s bytes end is decoded. Returns false, leaving
 /// `target` unchanged, when either value is not padded standard base64.
 pub(crate) fn overlay_base64_prefix(prefix: &str, target: &mut String) -> bool {
@@ -462,8 +470,18 @@ pub(crate) fn overlay_base64_prefix(prefix: &str, target: &mut String) -> bool {
     if !is_padded_base64(prefix) || !is_padded_base64(target) {
         return false;
     }
-    if decoded_len(target) <= len {
+    let target_len = decoded_len(target);
+    if target_len == len {
         target.replace_range(.., prefix);
+        return true;
+    }
+    // A longer prefix covers a token the target's sequence does not have.
+    if target_len < len {
+        let Ok(mut bytes) = STANDARD.decode(prefix) else {
+            return false;
+        };
+        bytes.truncate(target_len);
+        *target = STANDARD.encode(bytes);
         return true;
     }
     // The 4-character group holding prefix's last bytes and target's next ones.
@@ -522,6 +540,13 @@ enum Pass {
     Finish,
 }
 
+/// One cumulative count: earlier attempts' total, and the current attempt's.
+#[derive(Clone, Copy, Default)]
+struct Counter {
+    offset: u64,
+    seen: Option<u64>,
+}
+
 /// Builds one client response from engine pieces across every attempt.
 pub struct Assembler<C = Native> {
     codec: Arc<C>,
@@ -530,8 +555,11 @@ pub struct Assembler<C = Native> {
     is_migratable: bool,
     /// The first attempt's snapshots are taken.
     has_snapshots: bool,
+    /// The snapshot attempt sent prompt values, without P/D.
+    has_prompt_snapshot: bool,
     prefill: Option<Value>,
-    /// Prompt values from the first attempt, without P/D.
+    /// Prompt values from the first attempt, without P/D, kept only while
+    /// retries may need to repeat them.
     prompt: Option<Snapshot>,
     first: Option<Snapshot>,
     /// Whether the snapshot attempt's later chunks repeat its prompt values,
@@ -541,10 +569,8 @@ pub struct Assembler<C = Native> {
     prompt_repeats: Option<bool>,
     /// The attempt the snapshots come from.
     snapshot_attempt: u32,
-    /// Earlier attempts' cumulative counts, and the current attempt's; empty
-    /// when the request cannot migrate.
-    offsets: Vec<u64>,
-    seen: Vec<Option<u64>>,
+    /// Cumulative counts; empty when the request cannot migrate.
+    counters: Vec<Counter>,
     /// Generated tokens delivered before the current attempt.
     delivered: u64,
     attempt: u32,
@@ -570,13 +596,13 @@ impl<C: ClientCodec> Assembler<C> {
             rules,
             is_migratable: migratable,
             has_snapshots: false,
+            has_prompt_snapshot: false,
             prompt_repeats: None,
             snapshot_attempt: 0,
             prefill: None,
             prompt: None,
             first: None,
-            offsets: vec![0; n],
-            seen: vec![None; n],
+            counters: vec![Counter::default(); n],
             delivered: 0,
             attempt: 0,
             joined: None,
@@ -592,13 +618,13 @@ impl<C: ClientCodec> Assembler<C> {
     }
 
     /// Whether the client has prompt-side values a retry need not recompute.
-    pub fn prompt_delivered(&self) -> bool {
+    pub fn has_delivered_prompt(&self) -> bool {
         let has = |value: &Option<Value>| {
             value
                 .as_ref()
                 .is_some_and(|v| self.rules.has(FieldClass::Prompt, v))
         };
-        self.prompt.is_some() || has(&self.prefill) || has(&self.joined)
+        self.has_prompt_snapshot || has(&self.prefill) || has(&self.joined)
     }
 
     /// End the current attempt after `delivered` generated tokens in total;
@@ -609,8 +635,14 @@ impl<C: ClientCodec> Assembler<C> {
             self.capture_attempt(&mut joined);
             self.joined = Some(joined);
         }
-        for (offset, seen) in self.offsets.iter_mut().zip(&mut self.seen) {
-            *offset = offset.saturating_add(seen.take().unwrap_or(0));
+        for counter in &mut self.counters {
+            counter.offset = counter
+                .offset
+                .saturating_add(counter.seen.take().unwrap_or(0));
+        }
+        // Sequence values cover one attempt; the next prefill sends its own.
+        if let Some(prefill) = &mut self.prefill {
+            self.rules.remove(FieldClass::SequenceFinal, prefill);
         }
         self.delivered = delivered;
         self.attempt += 1;
@@ -625,6 +657,7 @@ impl<C: ClientCodec> Assembler<C> {
             self.first = self.rules.capture(FieldClass::FirstAttempt, chunk);
             if self.prefill.is_none() {
                 self.prompt = self.rules.capture(FieldClass::Prompt, chunk);
+                self.has_prompt_snapshot = self.prompt.is_some();
             }
         }
     }
@@ -632,7 +665,7 @@ impl<C: ClientCodec> Assembler<C> {
     /// Swap the request's joined values into `chunk`; `Pass::Undo` swaps
     /// them back.
     fn apply(&mut self, chunk: &mut Value, pass: Pass) {
-        let retry = self.attempt > 0;
+        let retry = self.has_snapshots && self.attempt > self.snapshot_attempt;
         let undo = pass == Pass::Undo;
         if let Some(prefill) = &mut self.prefill {
             if undo {
@@ -652,19 +685,25 @@ impl<C: ClientCodec> Assembler<C> {
             self.rules.swap_snapshot(first, chunk, pass != Pass::Finish);
         }
         if retry && !undo {
-            self.rules.add_offsets(&self.offsets, self.delivered, chunk);
+            self.rules
+                .add_offsets(&self.counters, self.delivered, chunk);
         }
     }
 
     /// Streaming: `render` sees `chunk` joined with prefill and earlier
     /// attempts; the joined values are swapped back out afterwards.
     pub fn render<T>(&mut self, mut chunk: Value, render: impl FnOnce(&Value) -> T) -> T {
-        self.rules.cumulative_values(&chunk, &mut self.seen);
-        if self.has_snapshots
+        self.rules.cumulative_values(&chunk, &mut self.counters);
+        if self.prompt.is_some()
             && self.prompt_repeats.is_none()
             && self.attempt == self.snapshot_attempt
         {
-            self.prompt_repeats = Some(self.rules.has_nonempty(FieldClass::Prompt, &chunk));
+            let repeats = self.rules.has_nonempty(FieldClass::Prompt, &chunk);
+            self.prompt_repeats = Some(repeats);
+            if !repeats {
+                // Retries send prompt values once too, so none is needed.
+                self.prompt = None;
+            }
         }
         self.apply(&mut chunk, Pass::Join);
         let rendered = render(&chunk);
@@ -676,7 +715,7 @@ impl<C: ClientCodec> Assembler<C> {
 
     /// Unary: join `chunk` onto the response so far.
     pub fn push(&mut self, chunk: Value) {
-        self.rules.cumulative_values(&chunk, &mut self.seen);
+        self.rules.cumulative_values(&chunk, &mut self.counters);
         match &mut self.joined {
             Some(joined) => self.rules.join_step(joined, chunk),
             None => self.joined = Some(chunk),
@@ -851,6 +890,7 @@ mod tests {
             target in prop::collection::vec(any::<u8>(), 0..64),
         ) {
             let mut expected = prefix.clone();
+            expected.truncate(target.len());
             expected.extend_from_slice(target.get(prefix.len()..).unwrap_or_default());
             let mut encoded = STANDARD.encode(&target);
             prop_assert!(overlay_base64_prefix(&STANDARD.encode(&prefix), &mut encoded));
