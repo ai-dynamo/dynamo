@@ -339,10 +339,15 @@ impl RuleSet {
             let Some(to) = object(target, &field.parent) else {
                 continue;
             };
-            if present_only && !to.contains_key(&field.key) {
-                continue;
-            }
-            std::mem::swap(value, slot(to, &field.key));
+            let to = if present_only {
+                match to.get_mut(&field.key) {
+                    Some(to) => to,
+                    None => continue,
+                }
+            } else {
+                slot(to, &field.key)
+            };
+            std::mem::swap(value, to);
         }
     }
 
@@ -506,6 +511,17 @@ fn is_padded_base64(text: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/')
 }
 
+/// How [`Assembler::apply`] treats one value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// Join a streamed chunk before it is rendered.
+    Join,
+    /// Restore the chunk after rendering.
+    Undo,
+    /// Complete the unary response.
+    Finish,
+}
+
 /// Builds one client response from engine pieces across every attempt.
 pub struct Assembler<C = Native> {
     codec: Arc<C>,
@@ -613,10 +629,11 @@ impl<C: ClientCodec> Assembler<C> {
         }
     }
 
-    /// Swap the request's joined values into `chunk`; `undo` swaps them back.
-    /// `whole` is the unary response, which keeps every first-attempt value.
-    fn apply(&mut self, chunk: &mut Value, undo: bool, whole: bool) {
+    /// Swap the request's joined values into `chunk`; `Pass::Undo` swaps
+    /// them back.
+    fn apply(&mut self, chunk: &mut Value, pass: Pass) {
         let retry = self.attempt > 0;
+        let undo = pass == Pass::Undo;
         if let Some(prefill) = &mut self.prefill {
             if undo {
                 self.rules.swap(FieldClass::Prompt, prefill, chunk);
@@ -631,7 +648,8 @@ impl<C: ClientCodec> Assembler<C> {
         }
         // A retry streams these on the same chunks as the first attempt.
         if retry && let Some(first) = &mut self.first {
-            self.rules.swap_snapshot(first, chunk, !whole);
+            // The unary response keeps every first-attempt value.
+            self.rules.swap_snapshot(first, chunk, pass != Pass::Finish);
         }
         if retry && !undo {
             self.rules.add_offsets(&self.offsets, self.delivered, chunk);
@@ -648,9 +666,9 @@ impl<C: ClientCodec> Assembler<C> {
         {
             self.prompt_repeats = Some(self.rules.has_nonempty(FieldClass::Prompt, &chunk));
         }
-        self.apply(&mut chunk, false, false);
+        self.apply(&mut chunk, Pass::Join);
         let rendered = render(&chunk);
-        self.apply(&mut chunk, true, false);
+        self.apply(&mut chunk, Pass::Undo);
         // The chunk is dropped next, so the snapshot can take its values.
         self.capture_attempt(&mut chunk);
         rendered
@@ -668,7 +686,7 @@ impl<C: ClientCodec> Assembler<C> {
     /// Unary: the joined response, or `None` when no chunk arrived.
     pub fn finish(&mut self) -> Option<Value> {
         let mut response = self.joined.take()?;
-        self.apply(&mut response, false, true);
+        self.apply(&mut response, Pass::Finish);
         Some(response)
     }
 }
@@ -773,6 +791,22 @@ mod tests {
             assembler.migrate(2);
             let retry = json!({"meta": {"count": 99, "prompt": []}, "output_ids": [3]});
             prop_assert_eq!(&assembler.render(retry, Clone::clone)["meta"], &second["meta"]);
+        }
+
+        /// Unary: a later empty prompt value keeps the earlier one, whatever
+        /// its type.
+        #[test]
+        fn unary_keeps_prompt_values_over_later_empty_ones(text in ".{1,20}") {
+            let rules = RuleSet::new([
+                ("/meta/prompt".into(), FieldClass::Prompt),
+            ], PrefillFlags::default());
+            for empty in [json!(""), json!([]), Value::Null] {
+                let mut assembler = Assembler::new(Arc::new(rules.extend([], PrefillFlags::default())), false);
+                assembler.push(json!({"meta": {"prompt": text}, "output_ids": [1]}));
+                assembler.push(json!({"meta": {"prompt": empty}, "output_ids": [2]}));
+                let response = assembler.finish().unwrap();
+                prop_assert_eq!(&response["meta"]["prompt"], &json!(text));
+            }
         }
 
         /// Unary keeps a first-attempt value that a retry does not report.

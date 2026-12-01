@@ -66,7 +66,7 @@ const X_DATA_PARALLEL_RANK_HEADER: &str = "x-data-parallel-rank";
 static RULES: LazyLock<Arc<RuleSet>> =
     LazyLock::new(|| Arc::new(RuleSet::from_json(RULES_JSON).expect("valid merge_rules.json")));
 pub(super) static REQUEST_RULES: LazyLock<RequestRules> =
-    LazyLock::new(|| serde_json::from_str(RULES_JSON).expect("valid merge_rules.json"));
+    LazyLock::new(|| RequestRules::from_json(RULES_JSON).expect("valid merge_rules.json"));
 
 /// The response join table.
 pub fn rules() -> Arc<RuleSet> {

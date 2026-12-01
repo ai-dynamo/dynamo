@@ -19,7 +19,7 @@ use crate::response_merge::RuleSet;
 
 /// The `migration` section of `merge_rules.json`.
 #[derive(Deserialize)]
-pub(super) struct RequestRules {
+struct RulesFile {
     migration: MigrationRules,
 }
 
@@ -31,14 +31,68 @@ struct MigrationRules {
     retry_without_prompt_outputs: Map<String, Value>,
 }
 
+/// One block-list field, parsed once from its JSON pointer.
+struct Blocking {
+    pointer: String,
+    location: Location,
+    default: Value,
+}
+
+/// Where a field lives in a request, as unescaped path segments.
+struct Location {
+    in_sampling: bool,
+    path: Vec<String>,
+}
+
+impl Location {
+    fn parse(pointer: &str) -> Option<Self> {
+        let mut path: Vec<String> = pointer
+            .strip_prefix('/')?
+            .split('/')
+            .map(|key| key.replace("~1", "/").replace("~0", "~"))
+            .collect();
+        let in_sampling = path.len() > 1 && path[0] == "sampling_params";
+        if in_sampling {
+            path.remove(0);
+        }
+        Some(Self { in_sampling, path })
+    }
+}
+
+pub(super) struct RequestRules {
+    blocking: Vec<Blocking>,
+    retry_without_prompt_outputs: Map<String, Value>,
+}
+
 impl RequestRules {
+    pub(super) fn from_json(json: &str) -> Result<Self, String> {
+        let file: RulesFile = serde_json::from_str(json).map_err(|error| error.to_string())?;
+        let blocking = file
+            .migration
+            .block_unless_default
+            .into_iter()
+            .map(|(pointer, default)| {
+                let location = Location::parse(&pointer)
+                    .ok_or_else(|| format!("`{pointer}` is not a JSON pointer"))?;
+                Ok(Blocking {
+                    pointer,
+                    location,
+                    default,
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Self {
+            blocking,
+            retry_without_prompt_outputs: file.migration.retry_without_prompt_outputs,
+        })
+    }
+
     /// The fields that block migration, as JSON pointers with their defaults.
     #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn blocking(&self) -> impl Iterator<Item = (&str, &Value)> {
-        self.migration
-            .block_unless_default
+        self.blocking
             .iter()
-            .map(|(pointer, default)| (pointer.as_str(), default))
+            .map(|entry| (entry.pointer.as_str(), &entry.default))
     }
 }
 
@@ -61,29 +115,24 @@ struct Effective<'a> {
 }
 
 impl<'a> Effective<'a> {
-    /// The value SGLang uses for `pointer`: each sampling field of the
-    /// request replaces the engine's preferred one.
-    fn get(&self, pointer: &str) -> Option<&'a Value> {
-        let (top, rest) = split_pointer(pointer)?;
-        if top == "sampling_params" && !rest.is_empty() {
-            let (field, _) = split_pointer(rest)?;
-            let from = match self.sampling {
-                Some(sampling) if sampling.get(&field).is_some() => sampling,
-                _ => self.preferred?,
-            };
-            return from.pointer(rest);
+    /// The sampling field SGLang uses: the request's replaces the engine's
+    /// preferred one as a whole.
+    fn sampling_field(&self, key: &str) -> Option<&'a Value> {
+        match self.sampling.and_then(|sampling| sampling.get(key)) {
+            Some(value) => Some(value),
+            None => self.preferred?.get(key),
         }
-        self.body.get(&top)?.pointer(rest)
     }
-}
 
-/// The first key of a JSON pointer, unescaped, and the rest of the pointer.
-fn split_pointer(pointer: &str) -> Option<(String, &str)> {
-    let pointer = pointer.strip_prefix('/')?;
-    let (key, rest) = pointer
-        .find('/')
-        .map_or((pointer, ""), |i| pointer.split_at(i));
-    Some((key.replace("~1", "/").replace("~0", "~"), rest))
+    fn get(&self, location: &Location) -> Option<&'a Value> {
+        let (first, rest) = location.path.split_first()?;
+        let value = if location.in_sampling {
+            self.sampling_field(first)?
+        } else {
+            self.body.get(first)?
+        };
+        rest.iter().try_fold(value, |value, key| value.get(key))
+    }
 }
 
 /// The remaining budgets of one request, for later attempts.
@@ -123,7 +172,7 @@ impl Continuation {
             sampling: body.get("sampling_params"),
             preferred,
         };
-        let max_new_tokens = match effective.get("/sampling_params/max_new_tokens") {
+        let max_new_tokens = match effective.sampling_field("max_new_tokens") {
             Some(value) => value
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
@@ -131,7 +180,7 @@ impl Continuation {
             // The default is a launch setting that only the engine knows.
             None => return Err("max_new_tokens is omitted and the engine owns its default".into()),
         };
-        let min_new_tokens = match effective.get("/sampling_params/min_new_tokens") {
+        let min_new_tokens = match effective.sampling_field("min_new_tokens") {
             None | Some(Value::Null) => 0,
             Some(value) => value
                 .as_u64()
@@ -139,11 +188,14 @@ impl Continuation {
                 .ok_or("min_new_tokens is not a non-negative integer")?,
         };
         if let Some(pointer) = rules
-            .migration
-            .block_unless_default
+            .blocking
             .iter()
-            .find(|(p, default)| effective.get(p).is_some_and(|v| !is_default(v, default)))
-            .map(|(p, _)| p)
+            .find(|entry| {
+                effective
+                    .get(&entry.location)
+                    .is_some_and(|value| !is_default(value, &entry.default))
+            })
+            .map(|entry| &entry.pointer)
         {
             return Err(format!(
                 "`{pointer}` keeps engine state a retry cannot rebuild"
@@ -190,7 +242,7 @@ impl Continuation {
         );
         body.insert("sampling_params".into(), Value::Object(sampling));
         if prompt_delivered {
-            for (key, value) in &rules.migration.retry_without_prompt_outputs {
+            for (key, value) in &rules.retry_without_prompt_outputs {
                 body.insert(key.clone(), value.clone());
             }
         }
@@ -268,16 +320,22 @@ mod tests {
             preferred: Some(&preferred),
         };
         assert_eq!(
-            effective.get("/sampling_params/custom_params/a"),
+            effective.get(&Location::parse("/sampling_params/custom_params/a").unwrap()),
             Some(&json!(1))
         );
         // The request's map replaces the preferred one as a whole.
-        assert_eq!(effective.get("/sampling_params/custom_params/b"), None);
         assert_eq!(
-            effective.get("/sampling_params/temperature"),
+            effective.get(&Location::parse("/sampling_params/custom_params/b").unwrap()),
+            None
+        );
+        assert_eq!(
+            effective.get(&Location::parse("/sampling_params/temperature").unwrap()),
             Some(&json!(0.5))
         );
-        assert_eq!(effective.get("/x~1y/z"), Some(&json!(2)));
+        assert_eq!(
+            effective.get(&Location::parse("/x~1y/z").unwrap()),
+            Some(&json!(2))
+        );
     }
 
     #[test]
