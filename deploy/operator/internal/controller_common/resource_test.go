@@ -1338,4 +1338,5 @@ func TestSyncResourceCapsEventNote(t *testing.T) {
 	g.Expect(utf8.ValidString(note)).To(gomega.BeTrue())
 	g.Expect(strings.HasPrefix(full, note)).To(gomega.BeTrue())
 	g.Expect(note).To(gomega.HavePrefix("Failed to create "))
+	g.Expect(note).To(gomega.HaveLen(1023))
 }

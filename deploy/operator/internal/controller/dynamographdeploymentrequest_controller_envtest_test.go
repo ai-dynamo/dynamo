@@ -4573,6 +4573,7 @@ var _ = Describe("DGDR Profiling Failure Attribution", func() {
 			Expect(len(note)).Should(BeNumerically("<=", commonController.MaxEventNoteBytes))
 			Expect(utf8.ValidString(note)).Should(BeTrue())
 			Expect(strings.HasPrefix(fullMessage, note)).Should(BeTrue())
+			Expect(note).Should(HaveLen(1023))
 		})
 	})
 })
