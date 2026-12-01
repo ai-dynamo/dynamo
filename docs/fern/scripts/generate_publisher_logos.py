@@ -101,6 +101,7 @@ SOURCES: dict[str, str] = {
     "Red Hat": "www.redhat.com",
     "SambaNova": "sambanova.ai",
     "Cerebras": "cerebras.ai",
+    "MinIO": "min.io",
     "Saturn Cloud": "saturncloud.io",
     "SemiAnalysis / InferenceX": "semianalysis.com",
     "SkyPilot": "skypilot.co",

@@ -74,6 +74,14 @@ export interface Publication {
 
 export const PUBLICATIONS: Publication[] = [
   {
+    title: "MinIO AIStor + NVIDIA ModelExpress: 41x Faster Model Loading with GPUDirect",
+    url: "https://www.min.io/blog/from-object-bucket-to-gpu-41x-faster-minio-aistor-with-nvidia-modelexpress",
+    partner: "MinIO",
+    date: "Dec 1, 2026",
+    iso: "2026-12-01",
+    tags: ["Fast startup", "Storage"],
+  },
+  {
     title: "Cerebras and NVIDIA Collaborate to Accelerate Agentic Inference",
     url: "https://www.cerebras.ai/press-release/cerebras-and-nvidia-collaborate-to-accelerate-agentic-inference",
     partner: "Cerebras",
