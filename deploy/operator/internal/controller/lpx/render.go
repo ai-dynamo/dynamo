@@ -94,7 +94,7 @@ func (r *graphReconciler) renderPodCliqueSet(
 		}
 
 		// Discovery selects only this workload's serving role; all auxiliary roles stay private.
-		// A draft for a verifier outside the LPX workload serves no Dynamo endpoint, so it has none.
+		// A workload whose component serves no Dynamo endpoint has no serving role.
 		component := dgd.GetComponentByName(workload.ServingComponentName())
 		serves := lpx.ServesEndpoint(component)
 		serving := workload.ServingTemplate()

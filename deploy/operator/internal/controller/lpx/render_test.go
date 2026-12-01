@@ -402,7 +402,7 @@ func TestLPXHostNetworkConductorRuntimeSidecarRendering(t *testing.T) {
 	require.Equal(t, readiness, runtime.ReadinessProbe)
 }
 
-func TestLPXDraftWithoutSidecarIsNotDiscoverable(t *testing.T) {
+func TestLPXComponentWithoutEndpointIsNotDiscoverable(t *testing.T) {
 	t.Log("Author one LPX component with no runtime sidecar under Kubernetes discovery")
 	child, dgd, registry := newLPXTestDGD(t, lpx.PipelineSingle)
 	dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXAgent).PodTemplate.Spec.InitContainers = nil

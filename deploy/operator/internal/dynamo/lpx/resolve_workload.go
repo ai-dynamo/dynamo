@@ -44,7 +44,7 @@ var ErrBuildSnapshotAcquisition = errors.New("acquiring immutable LPX build snap
 // Inputs are not mutated.
 func ResolveWorkloads(ctx context.Context, reader client.Reader, dgd *dynamov1beta1.DynamoGraphDeployment, pcsName string, registry ModelRegistry) ([]*Workload, error) {
 	// A component that serves no endpoint is the draft of the one serving component. With no serving
-	// component, it is a draft for a verifier outside the LPX workloads, and it owns its workload.
+	// component, it owns its workload.
 	components := Components(dgd)
 	serving := 0
 	for _, component := range components {
