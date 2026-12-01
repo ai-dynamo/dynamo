@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use dynamo_backend_common::error::connection_timeout;
 use dynamo_backend_common::{
     AsyncEngineContext, ComponentSnapshot, DisaggregationMode, DynamoError, EngineConfig,
     GenerateContext, KvEventSource, LLMEngine, LLMEngineOutput, MetricsBindings, MetricsCtx,
@@ -15,8 +16,7 @@ use dynamo_backend_common::{
 };
 use dynamo_frontend_protocols::worker::preprocessor::REQUIRES_ENCODER_RESULT;
 use dynamo_sidecar_common::{
-    EngineBootstrapResult, GrpcEndpoint, GrpcTransportConfig, SidecarStartupError,
-    connection_timeout, startup_deadline,
+    EngineBootstrapResult, GrpcEndpoint, GrpcTransportConfig, SidecarStartupError, startup_deadline,
 };
 use futures::stream::BoxStream;
 use tokio::sync::OnceCell;
