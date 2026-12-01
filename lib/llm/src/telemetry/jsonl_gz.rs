@@ -1161,6 +1161,7 @@ mod tests {
         assert!(writer.segment_expired(start + Duration::from_secs(10)));
 
         writer.roll_segment();
+        writer.segment_lines = 1;
         assert!(
             !writer.segment_expired(far_future),
             "rolled segment kept its age"
