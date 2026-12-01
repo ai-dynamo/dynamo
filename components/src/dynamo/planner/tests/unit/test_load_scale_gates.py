@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for the load gates of load scaling: the cooldown, the
-fleet-share hold, the scale-down spacing and the in-flight veto, their order
-and the reasons they publish, with and without Global Planner managed
-allocation.
+"""Unit tests for the load gates of load scaling.
+
+The gates are the cooldown, the fleet-share hold, the scale-down spacing and
+the in-flight veto. The tests cover their order and the reasons they
+publish, with and without Global Planner managed allocation.
 
 Only the per-pool latency sub-decisions are stubbed (``scaling_stubs``). The
 request-flow tracker and its feed: ``test_request_flow.py``.
@@ -68,10 +69,12 @@ def _fleet(gate: str, mode: str = "disagg", size=(4, 4), **config: Any) -> StubF
 def _armed(
     gate: str, mode: str, size: tuple[int, int], pool: str, managed: bool = False
 ) -> StubFleet:
-    """A fleet on whose next tick ``gate`` alone holds a scale-down of
-    ``pool``: right after a change (cooldown), on the first tick of the
-    streak (hold, 4 or 8 ticks here), right after a scale-down (spacing,
-    20 s), while completions are 30% of arrivals (in-flight veto)."""
+    """A fleet on whose next tick ``gate`` alone holds a scale-down of ``pool``.
+
+    The cooldown: right after a change. The hold (4 or 8 ticks here): on the
+    first tick of the streak. The spacing (20 s): right after a scale-down.
+    The in-flight veto: while completions are 30% of arrivals.
+    """
     fleet = _fleet(gate, mode, size, **(MANAGED if managed else {}))
     if gate == COOLDOWN:
         assert fleet.tick(**{WISH[pool]: UP}).changed
@@ -119,12 +122,19 @@ def test_default_config_emits_the_raw_wish_on_every_tick(mode, prefill, decode):
 @pytest.mark.parametrize(
     ("path", "gate", "idle", "managed"),
     [
-        (ONLY_DECODE, COOLDOWN, False, False),
-        (DISAGG_PREFILL, PENDING, False, True),
-        (DISAGG_DECODE, SPACING, False, True),
-        (ONLY_PREFILL, INFLIGHT, False, True),
+        pytest.param(ONLY_DECODE, COOLDOWN, False, False, id="decode_only-cooldown"),
+        pytest.param(
+            DISAGG_PREFILL, PENDING, False, True, id="disagg_prefill-hold-managed"
+        ),
+        pytest.param(
+            DISAGG_DECODE, SPACING, False, True, id="disagg_decode-spacing-managed"
+        ),
+        pytest.param(
+            ONLY_PREFILL, INFLIGHT, False, True, id="prefill_only-veto-managed"
+        ),
+        pytest.param(AGG, PENDING, False, True, id="agg-hold-managed"),
         # The cooldown is the one gate that also holds an idle pool.
-        (AGG, COOLDOWN, True, False),
+        pytest.param(AGG, COOLDOWN, True, False, id="agg-cooldown-idle"),
     ],
 )
 def test_gate_holds_a_scale_down_and_publishes_its_reason(path, gate, idle, managed):
@@ -148,10 +158,10 @@ def test_gate_holds_a_scale_down_and_publishes_its_reason(path, gate, idle, mana
 @pytest.mark.parametrize(
     ("path", "gate"),
     [
-        (AGG, PENDING),
-        (DISAGG_PREFILL, SPACING),
-        (DISAGG_DECODE, INFLIGHT),
-        (ONLY_DECODE, PENDING),
+        pytest.param(AGG, PENDING, id="agg-hold"),
+        pytest.param(DISAGG_PREFILL, SPACING, id="disagg_prefill-spacing"),
+        pytest.param(DISAGG_DECODE, INFLIGHT, id="disagg_decode-veto"),
+        pytest.param(ONLY_DECODE, PENDING, id="decode_only-hold"),
     ],
 )
 def test_idle_pool_is_exempt_from_every_gate_but_the_cooldown(path, gate):
@@ -182,10 +192,10 @@ def test_gate_reason_is_the_aggregate_when_the_other_pool_has_no_signal():
 @pytest.mark.parametrize(
     ("path", "gate", "managed"),
     [
-        (AGG, COOLDOWN, True),
-        (DISAGG_PREFILL, PENDING, False),
-        (DISAGG_DECODE, SPACING, False),
-        (ONLY_DECODE, INFLIGHT, True),
+        pytest.param(AGG, COOLDOWN, True, id="agg-cooldown-managed"),
+        pytest.param(DISAGG_PREFILL, PENDING, False, id="disagg_prefill-hold"),
+        pytest.param(DISAGG_DECODE, SPACING, False, id="disagg_decode-spacing"),
+        pytest.param(ONLY_DECODE, INFLIGHT, True, id="decode_only-veto-managed"),
     ],
 )
 def test_gate_holds_a_wish_that_gives_up_pending_startups(path, gate, managed):

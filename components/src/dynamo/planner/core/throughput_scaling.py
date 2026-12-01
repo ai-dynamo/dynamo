@@ -608,10 +608,13 @@ class ThroughputScalingMixin:
         return max(1, resolve_min_endpoint(self._config, pool))
 
     def _left_alone(self, unsized_reason: Optional[str]) -> bool:
-        """A pool not sized for ``unsized_reason`` gets the neutral lower
-        bound and no scale-down target, and does not hold its partner: a
-        capacity that misses the SLA, and in feedforward mode a pool the perf
-        model has no answer for (floor mode then holds both pools)."""
+        """Whether a pool not sized for ``unsized_reason`` is left alone.
+
+        Such a pool gets the neutral lower bound and no scale-down target,
+        and does not hold its partner. That is a capacity that misses the
+        SLA and, in feedforward mode, a pool the perf model has no answer
+        for (floor mode then holds both pools).
+        """
         if unsized_reason is None:
             return False
         return (
@@ -690,10 +693,12 @@ class ThroughputScalingMixin:
             state.target_at = self._clock_now_s
 
     def _observe_throughput_interval(self, demand_rps: float, osl: float) -> None:
-        """Feedforward: record what a throughput tick learns before it sizes
-        the pools: its time, the decode residence time (mean output length x
+        """Feedforward: record what a throughput tick learns before sizing.
+
+        That is its time, the decode residence time (mean output length x
         ITL target) and, per pool, whether the demand is one replica's share
-        above its mean over the earlier ticks of the reference window."""
+        above its mean over the earlier ticks of the reference window.
+        """
         if self._config.throughput_mode != "feedforward":
             return
         if osl > 0:

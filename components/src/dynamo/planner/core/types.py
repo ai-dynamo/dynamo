@@ -70,8 +70,9 @@ class TrafficObservation:
 class RequestFlowObservation:
     """Requests that entered and left the deployment over one interval.
 
-    Kept apart from ``TrafficObservation``, which a host builds for
-    throughput ticks only: the load loop takes a flow on any tick.
+    Kept apart from ``TrafficObservation`` because the load loop takes a
+    flow on any tick. A live planner reports one on its throughput ticks,
+    replay on every tick.
     """
 
     duration_s: float

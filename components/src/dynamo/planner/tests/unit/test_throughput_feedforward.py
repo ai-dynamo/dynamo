@@ -251,6 +251,48 @@ def test_load_scale_up_makes_the_target_stale_until_the_next_sized_tick():
 
 
 @pytest.mark.parametrize(
+    ("wish", "stale", "reasons"),
+    [
+        # The pool that asked for more loses the one replica of the load
+        # loop's idle path; the other pool is stepped to its target.
+        pytest.param(dict(p=UP), (11, 1), ("scale_down", STEP), id="prefill"),
+        pytest.param(dict(d=UP), (5, 3), (STEP, "scale_down"), id="decode"),
+    ],
+)
+def test_load_scale_up_of_a_disagg_pool_makes_its_own_target_stale(
+    wish, stale, reasons
+):
+    fleet = disagg(12, 4)
+    fleet.tick(arrivals=rps(10), apply=False)
+    assert fleet.targets == (5, 1)
+    assert fleet.tick(apply=False, **wish).changed
+
+    idle = fleet.run(2 * fleet.tick_s, idle=ALL, apply=False)
+    renewed = fleet.tick(arrivals=rps(10), idle=ALL, apply=False)
+
+    # Not before the next throughput tick sizes the target again.
+    assert [tick.decision for tick in idle] == [stale] * 2
+    assert (idle[0].reason_prefill, idle[0].reason_decode) == reasons
+    assert renewed.decision == (5, 1)
+
+
+def test_raise_of_an_idle_pool_to_the_endpoint_minimum_makes_the_target_stale():
+    fleet = agg(2, min_endpoint=3)
+    fleet.tick(arrivals=rps(10), apply=False)
+    assert fleet.targets[1] == 5
+    # The idle path asks for the endpoint minimum: one more replica.
+    assert fleet.tick(idle=ALL, apply=False).decision == (None, 3)
+
+    # The host added replicas since.
+    fleet.decode = 12
+    stale = fleet.tick(idle=ALL, apply=False)
+    renewed = fleet.tick(arrivals=rps(10), idle=ALL)
+
+    assert (stale.decision, stale.reason) == ((None, 11), "scale_down")
+    assert (renewed.decision, renewed.reason) == ((None, 5), STEP)
+
+
+@pytest.mark.parametrize(
     ("interval_s", "osl", "acts"),
     [
         (60, 1200.0, True),  # 60 s = throughput_adjustment_interval_seconds

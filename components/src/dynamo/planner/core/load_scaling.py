@@ -1685,8 +1685,9 @@ class LoadScalingMixin:
     def _warn_request_flow_never_fed(self) -> None:
         """Warn once when a gate that reads the request flow runs without it.
 
-        Only a host that fills ``TickInput.request_flow`` feeds it; without
-        it the in-flight veto and the scale-down spacing never apply.
+        Only a host that fills ``TickInput.request_flow`` feeds it: a live
+        planner on its throughput ticks, replay on every tick. Without it
+        the in-flight veto and the scale-down spacing never apply.
         """
         cfg = self._config
         if self._request_flow_warned or self._request_flow.fed:
