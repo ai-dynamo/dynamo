@@ -318,7 +318,7 @@ For example, `"nvext":{"completion_token_ids":[42,42,19],"activation_scores":[{"
 Request both `activation_scores` and `monitor_scores_handle` to retrieve probe output names from the lookup route.
 
 On the frontend, `DYN_MONITOR_SCORES_WAIT_MS` sets the maximum wait for scores in milliseconds (default 50, maximum 5000).
-Streaming applies this budget to each chunk containing output tokens. A non-streaming response waits once after generation.
+Streaming measures this budget from each chunk’s arrival and ends the current score wait early if 16 subsequent frames are buffered. A non-streaming response waits once after generation.
 When the wait expires, the frontend delivers the tokens with `null` for any scores still unavailable.
 
 ### Detailed Finish Reason

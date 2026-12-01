@@ -644,6 +644,7 @@ fn consume_redundant_nvext(
                     Some(
                         "worker_id"
                             | "timing"
+                            | "activation_scores"
                             | "completion_token_ids"
                             | "prompt_token_ids"
                             | "prompt_logprobs"

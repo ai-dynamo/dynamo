@@ -90,7 +90,9 @@ macro_rules! generate {
                     first_frame.data = Some(($project)(generator.choice_from_postprocessor(first).unwrap(), true));
                     yield first_frame;
                     finished.store(true, SeqCst);
-                    yield Annotated::from_data(($project)(generator.choice_from_postprocessor(last).unwrap(), false));
+                    let mut last_frame = LLMMetricAnnotation { input_tokens: 1, output_tokens: 3, chunk_tokens: 1, decode_worker_id: Some(42), decode_dp_rank: Some(0), ..Default::default() }.to_annotation().unwrap();
+                    last_frame.data = Some(($project)(generator.choice_from_postprocessor(last).unwrap(), false));
+                    yield last_frame;
                 };
                 Ok(ResponseStream::new(Box::pin(chunks),ctx))
             }
@@ -121,14 +123,26 @@ generate!(
     |data, _| data
 );
 
-async fn ttft_count(url: &str) -> u64 {
+fn worker_itl() -> f64 {
+    dynamo_http_server::metrics::WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE
+        .with_label_values(&["42", "0", "decode"])
+        .get()
+}
+
+async fn generation_metrics(url: &str) -> (u64, f64, u64) {
     let metrics = reqwest::get(url).await.unwrap().text().await.unwrap();
-    metrics
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("dynamo_frontend_time_to_first_token_seconds_count{model=\"test\"} ")
-        })
-        .map_or(0, |value| value.parse().unwrap())
+    let sample = |metric: &str| {
+        let prefix = format!("dynamo_frontend_{metric}{{model=\"test\"}} ");
+        metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or("0")
+    };
+    (
+        sample("time_to_first_token_seconds_count").parse().unwrap(),
+        sample("inter_token_latency_seconds_sum").parse().unwrap(),
+        sample("inter_token_latency_seconds_count").parse().unwrap(),
+    )
 }
 
 async fn page(
@@ -137,9 +151,10 @@ async fn page(
 ) -> Json<Value> {
     let sample = fixture.expected_ttft.lock().unwrap().take();
     if let Some((url, expected)) = sample {
-        fixture
-            .observed_arrival
-            .store(ttft_count(&url).await == expected, SeqCst);
+        fixture.observed_arrival.store(
+            generation_metrics(&url).await.0 == expected && worker_itl() >= 0.0,
+            SeqCst,
+        );
     }
     fixture.queried.store(true, SeqCst);
     fixture
@@ -281,12 +296,18 @@ async fn aligns_inline_scores_on_chat_and_text_http_routes() -> Result<()> {
             fixture.queried.store(false, SeqCst);
             // Sample the generation histogram inside the scorer, before it can
             // return the first row or the frontend can release the scored chunk.
-            let check_arrival =
-                stream && scorer_state == Scorer::Ready && fields.contains(&"activation_scores");
+            let check_arrival = stream
+                && scorer_state != Scorer::MissingHandle
+                && fields.contains(&"activation_scores");
+            let metrics_url = format!("http://127.0.0.1:{port}/metrics");
+            let mut before_itl = (0.0, 0);
             if check_arrival {
-                let metrics = format!("http://127.0.0.1:{port}/metrics");
-                let next = ttft_count(&metrics).await + 1;
-                *fixture.expected_ttft.lock().unwrap() = Some((metrics, next));
+                dynamo_http_server::metrics::WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE
+                    .with_label_values(&["42", "0", "decode"])
+                    .set(-1.0);
+                let (last, sum, count) = generation_metrics(&metrics_url).await;
+                before_itl = (sum, count);
+                *fixture.expected_ttft.lock().unwrap() = Some((metrics_url.clone(), last + 1));
                 fixture.observed_arrival.store(false, SeqCst);
             }
             let raw = client
@@ -300,8 +321,13 @@ async fn aligns_inline_scores_on_chat_and_text_http_routes() -> Result<()> {
             if check_arrival {
                 assert!(
                     fixture.observed_arrival.load(SeqCst),
-                    "{route} observed TTFT after the score read"
+                    "{route} failed to observe both token arrivals before the first score response"
                 );
+                let (_, sum, count) = generation_metrics(&metrics_url).await;
+                assert_eq!(count, before_itl.1 + 1);
+                // The one new interval was already published to the worker gauge
+                // before the scorer could respond. The histogram must use it too.
+                assert!((sum - before_itl.0 - worker_itl()).abs() < 1e-9);
             }
             let frames: Vec<Value> = if stream {
                 assert!(raw.trim_end().ends_with("data: [DONE]"), "{raw}");

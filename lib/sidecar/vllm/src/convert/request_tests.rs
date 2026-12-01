@@ -1351,6 +1351,8 @@ fn frontend_router_metadata_does_not_require_engine_support() {
             ]),
             true,
         ),
+        (json!(["activation_scores"]), true),
+        (json!(["activation_scores", "monitor_scores_handle"]), false),
         (json!(["worker_id", "engine_data"]), false),
     ] {
         let mut request = request();

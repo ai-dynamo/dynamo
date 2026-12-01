@@ -82,6 +82,7 @@ impl ScoreReader {
         start: usize,
         count: usize,
         deadline: Instant,
+        full: impl std::future::Future<Output = ()>,
     ) -> Vec<Value> {
         if count == 0 {
             return Vec::new();
@@ -133,11 +134,13 @@ impl ScoreReader {
             anyhow::Ok(())
         };
         tokio::select! {
+            biased;
             _ = shutdown.cancelled() => {},
             result = timeout_at(deadline, read) => if let Ok(Err(error)) = result {
                 tracing::debug!(%error, "Inline monitor scores unavailable");
                 self.done = true;
             },
+            _ = full => {},
         }
         rows
     }
@@ -374,12 +377,22 @@ mod tests {
             .reader(&json!({"owner":"owner","rid":"gen/a"}))
             .unwrap();
         let rows = reader
-            .rows(0, 1, Instant::now() + Duration::from_secs(5))
+            .rows(
+                0,
+                1,
+                Instant::now() + Duration::from_secs(5),
+                std::future::pending(),
+            )
             .await;
         assert_eq!(rows, vec![json!({"cyber":[0.0],"other":null})]);
         assert_eq!(
             reader
-                .rows(1, 3, Instant::now() + Duration::from_millis(100))
+                .rows(
+                    1,
+                    3,
+                    Instant::now() + Duration::from_millis(100),
+                    std::future::pending()
+                )
                 .await,
             vec![
                 json!({"cyber":[1.0],"other":null}),
@@ -390,7 +403,12 @@ mod tests {
         ready.store(true, Ordering::SeqCst);
         assert_eq!(
             reader
-                .rows(4, 4, Instant::now() + Duration::from_secs(5))
+                .rows(
+                    4,
+                    4,
+                    Instant::now() + Duration::from_secs(5),
+                    std::future::pending()
+                )
                 .await,
             vec![
                 json!({"cyber":[4.0],"other":null}),
