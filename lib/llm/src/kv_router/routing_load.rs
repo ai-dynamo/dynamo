@@ -17,8 +17,8 @@ use dynamo_runtime::pipeline::WorkerLoadMonitor;
 
 use crate::discovery::{KvWorkerMonitor, LoadThresholdHandle, RoutableThresholds};
 use crate::kv_router::KvRouter;
-use crate::protocols::common::timing::{WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL};
 use crate::worker_type::WorkerType;
+use dynamo_frontend_protocols::request_state::tracker::{WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL};
 
 /// Endpoint role whose scheduler and remote metrics feed one load context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -437,7 +437,7 @@ impl ManagedKvRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discovery::LoadThresholdConfig;
+    use dynamo_model_card::router_config::LoadThresholdConfig;
     use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
 
     fn snapshot(worker_id: u64, active_decode_blocks: u64) -> SchedulerLoadSnapshot {
