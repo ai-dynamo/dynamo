@@ -71,9 +71,14 @@ def render_recipe_prompt(
             "with DeepSeek recipe encoding"
         )
     messages = [
-        {**m, "reasoning_content": "\n".join(s for s in m["reasoning_content"] if s)}
-        if isinstance(m.get("reasoning_content"), list)
-        else m
+        (
+            {
+                **m,
+                "reasoning_content": "\n".join(s for s in m["reasoning_content"] if s),
+            }
+            if isinstance(m.get("reasoning_content"), list)
+            else m
+        )
         for m in messages
     ]
     # The caller already filters template tools; the host enforces tool choice.
@@ -94,14 +99,14 @@ def render_recipe_prompt(
             body["reasoning_effort"] = effort
         rendered_images: list[str] | None = [] if image_urls else None
         tokens = encoder.encode(body, effort_budget=budget, image_urls=rendered_images)
-        if (
-            rendered_images is not None
-            and rendered_images != image_urls
-            and Counter(rendered_images) != Counter(image_urls)
-        ):
+        if rendered_images is None or rendered_images == image_urls:
+            return RenderedDeepSeekPrompt(tokens)
+        if Counter(rendered_images) != Counter(image_urls):
             raise ValueError("DeepSeek recipe images differ from request media")
     except ValueError as exc:
         raise RecipeRequestError(str(exc)) from exc
+    # Reuse the request's URL objects so the pool result pickles each image once.
+    request_urls = {url: url for url in image_urls}
     return RenderedDeepSeekPrompt(
-        tokens, rendered_images if rendered_images != image_urls else None
+        tokens, [request_urls[url] for url in rendered_images]
     )

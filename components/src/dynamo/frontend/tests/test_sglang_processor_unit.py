@@ -5602,17 +5602,16 @@ def test_recipe_image_order_reaches_worker_payload(
         asyncio.run(collect())
         result = engine.requests[0]
     assert result["multi_modal_data"]["image_url"] == [{"Url": url} for url in expected]
-    wire_images = [
-        part["image_url"]["url"]
+    wire_images = {
+        part["image_url"]["url"]: part["image_url"]["url"]
         for message in request["messages"]
         if message["role"] == "tool"
         for part in message["content"]
-    ]
-    if wire_images == expected:
-        assert all(
-            media["Url"] is url
-            for media, url in zip(result["multi_modal_data"]["image_url"], wire_images)
-        )
+    }
+    assert all(
+        media["Url"] is wire_images[url]
+        for media, url in zip(result["multi_modal_data"]["image_url"], expected)
+    )
     image_id = recipe_tokenizer.backend_tokenizer.token_to_id("<｜deepseek_image｜>")
     assert result["token_ids"].count(image_id) == len(expected)
     assert request == original
