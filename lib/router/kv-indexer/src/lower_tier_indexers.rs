@@ -202,12 +202,6 @@ impl From<&TieredMatchDetails> for WireTieredMatchDetails {
     fn from(d: &TieredMatchDetails) -> Self {
         Self {
             device: d.device.overlap_scores.clone().into(),
-            hybrid_resume_caps: d
-                .device
-                .hybrid_resume_caps
-                .iter()
-                .map(|(worker, cap)| (*worker, *cap))
-                .collect(),
             lower_tier: d
                 .lower_tier
                 .iter()
@@ -233,7 +227,6 @@ impl From<WireTieredMatchDetails> for TieredMatchDetails {
         Self {
             device: MatchDetails {
                 overlap_scores: w.device.into(),
-                hybrid_resume_caps: w.hybrid_resume_caps.into_iter().collect(),
                 ..Default::default()
             },
             lower_tier,
@@ -494,7 +487,6 @@ fn query_lower_tiers_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::HybridResumeCaps;
     use crate::KvIndexerInterface;
     use crate::prelude::{
         ExternalSequenceBlockHash, KvCacheEvent, KvCacheEventData, KvCacheStoreData,
@@ -505,31 +497,6 @@ mod tests {
         CacheOwnerId, CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, PoolId,
         RoutingScopeId, StableDpSlotId,
     };
-
-    #[test]
-    fn tiered_wire_caps_preserve_explicit_zero() {
-        let first = WorkerWithDpRank::new(7, 0);
-        let zero = WorkerWithDpRank::new(7, 1);
-        let mut native = TieredMatchDetails::default();
-        native.device.overlap_scores.scores.insert(first, 3);
-        native.device.hybrid_resume_caps = HybridResumeCaps::from_iter([(first, 3), (zero, 0)]);
-        let wire = WireTieredMatchDetails::from(&native);
-        assert_eq!(wire.hybrid_resume_caps.len(), 2);
-        assert!(wire.hybrid_resume_caps.contains(&(zero, 0)));
-        let value = serde_json::to_value(&wire).unwrap();
-        assert!(value["hybrid_resume_caps"].is_array());
-        let decoded = serde_json::from_value::<WireTieredMatchDetails>(value).unwrap();
-        let restored = TieredMatchDetails::from(decoded);
-        assert_eq!(
-            restored.device.hybrid_resume_caps,
-            native.device.hybrid_resume_caps
-        );
-        assert_eq!(restored.device.hybrid_resume_caps.get(&zero), Some(&0));
-        assert_eq!(
-            restored.device.overlap_scores.scores,
-            native.device.overlap_scores.scores
-        );
-    }
 
     #[test]
     fn tiered_matches_json_round_trip_preserves_device_and_lower_tier_scores() {
@@ -683,7 +650,6 @@ mod tests {
             overlap_scores,
             last_matched_hashes: Default::default(),
             kv_transfer_candidates: None,
-            hybrid_resume_caps: Default::default(),
         };
 
         let sequence = vec![LocalBlockHash(1), LocalBlockHash(2)];
@@ -713,7 +679,6 @@ mod tests {
         let device_matches = MatchDetails {
             overlap_scores,
             last_matched_hashes,
-            hybrid_resume_caps: Default::default(),
             kv_transfer_candidates: Some(KvTransferCandidates {
                 block_hashes: vec![ExternalSequenceBlockHash(101)],
                 owner_prefix_blocks: vec![(worker.into(), 1)],
@@ -769,7 +734,6 @@ mod tests {
         let device_matches = MatchDetails {
             overlap_scores,
             last_matched_hashes,
-            hybrid_resume_caps: Default::default(),
             kv_transfer_candidates: Some(KvTransferCandidates {
                 block_hashes: vec![ExternalSequenceBlockHash(101)],
                 owner_prefix_blocks: vec![(worker_1.into(), 1), (worker_2.into(), 1)],

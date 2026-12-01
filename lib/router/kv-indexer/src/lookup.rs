@@ -4,7 +4,7 @@
 //! Match lookups over an [`Indexer`]: primary device tier, lower tiers seeded
 //! from confirmed primary matches, and the predict-on-route side overlay.
 
-use crate::prelude::{LocalBlockHash, OverlapScores};
+use crate::prelude::{LocalBlockHash, OverlapScores, WorkerWithDpRank};
 use crate::{ConcurrentRadixTreeCompressed, ThreadPoolIndexer};
 use crate::{
     KvCacheGroupResidency, KvIndexer, KvRouterError, LowerTierIndexers, LowerTierQueryOptions,
@@ -14,7 +14,7 @@ use crate::{
 
 use super::backend::{Indexer, RemotePrimary, SideIndexer};
 use crate::forward_prefix::ForwardDeviceEvaluator;
-use crate::hybrid_prefix::{HybridPrefixEvaluator, cap_side_overlay};
+use crate::hybrid_prefix::HybridPrefixEvaluator;
 
 /// Block hashes for one lookup, borrowed when the caller keeps them and owned
 /// when it does not, so a borrowed query is copied only at the one boundary
@@ -249,18 +249,35 @@ impl<'a> LookupPipeline<'a> {
         }
     }
 
+    /// Merge the side indexer's scores into a match that no evaluator caps
+    /// afterwards: a remote primary's, or a local one's with no hybrid
+    /// worker. A hybrid worker keeps the score the primary confirmed. The
+    /// side indexer does not know its checkpoints, so its score neither
+    /// raises that worker nor adds it.
     async fn merge_side(&self, primary: MatchDetails, sequence: HashInput<'_>) -> MatchDetails {
-        if self.side.is_none() {
+        let Some(side) = self.side else {
             return primary;
+        };
+        match side.find_matches_input(sequence).await {
+            Ok(side_scores) => {
+                // One registry load for the whole merge.
+                let hybrid = self
+                    .group_residency()
+                    .map(KvCacheGroupResidency::known_worker_read);
+                merge_overlap_scores(primary, side_scores, |worker| {
+                    hybrid
+                        .as_ref()
+                        .is_some_and(|known| known.device_summary(worker).is_some())
+                })
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "predict-on-route side indexer query failed; using primary only"
+                );
+                primary
+            }
         }
-        let needs_cap = self.group_residency().is_some() || !primary.hybrid_resume_caps.is_empty();
-        if !needs_cap {
-            return merge_side_or_warn(self.side, primary, sequence).await;
-        }
-        let confirmed = primary.overlap_scores.scores.clone();
-        let mut merged = merge_side_or_warn(self.side, primary, sequence).await;
-        cap_side_overlay(self.group_residency(), &mut merged, &confirmed);
-        merged
     }
 
     async fn find_match_details(
@@ -285,14 +302,11 @@ impl<'a> LookupPipeline<'a> {
             if (!with_side || self.side.is_none())
                 && let Some(details) = self
                     .primary
-                    .find_forward_device(sequence, retain, max_blocks, residency, !with_side)
+                    .find_forward_device(sequence, retain, max_blocks, residency)
             {
                 return Ok(details);
             }
             let mut evaluator = HybridPrefixEvaluator::new(residency, max_blocks);
-            if with_side {
-                evaluator.omit_caps();
-            }
             evaluator.reserve_blocks(sequence.as_slice().len());
             let (mut raw, mut evaluator) = self
                 .primary
@@ -359,7 +373,6 @@ impl<'a> LookupPipeline<'a> {
                     options.retain_kv_transfer_chain,
                     max_blocks,
                     residency,
-                    !with_side,
                 )
             {
                 return Ok(TieredMatchDetails {
@@ -368,9 +381,6 @@ impl<'a> LookupPipeline<'a> {
                 });
             }
             let mut evaluator = HybridPrefixEvaluator::new(residency, max_blocks);
-            if with_side {
-                evaluator.omit_caps();
-            }
             evaluator.reserve_blocks(sequence.as_slice().len());
             let (mut raw, mut evaluator) = self
                 .primary
@@ -493,16 +503,12 @@ impl<'a> PrimaryLookup<'a> {
         retain: bool,
         max_blocks: Option<usize>,
         residency: &KvCacheGroupResidency,
-        caps: bool,
     ) -> Option<MatchDetails> {
         let Self::Concurrent(primary) = self else {
             return None;
         };
         let mut evaluator = ForwardDeviceEvaluator::new(residency, max_blocks);
         evaluator.reserve_blocks(sequence.as_slice().len());
-        if !caps {
-            evaluator.omit_caps();
-        }
         let mut details = primary.backend().find_match_details_impl_with_observer(
             sequence.as_slice(),
             false,
@@ -626,8 +632,17 @@ impl<'a> PrimaryLookup<'a> {
 /// `query_lower_tiers_with_options`, which assumes the lockstep invariant. The local
 /// arm of `find_matches_by_tier` enforces this by running the lower-tier
 /// query against primary-only `MatchDetails` before merging side scores.
-fn merge_overlap_scores(mut primary: MatchDetails, side: OverlapScores) -> MatchDetails {
+///
+/// A worker that `keeps_confirmed` names takes nothing from the side scores.
+fn merge_overlap_scores(
+    mut primary: MatchDetails,
+    side: OverlapScores,
+    keeps_confirmed: impl Fn(WorkerWithDpRank) -> bool,
+) -> MatchDetails {
     for (worker, side_score) in side.scores {
+        if keeps_confirmed(worker) {
+            continue;
+        }
         primary
             .overlap_scores
             .scores
@@ -663,7 +678,7 @@ pub(super) async fn merge_side_or_warn(
         return primary;
     };
     match side.find_matches_input(sequence).await {
-        Ok(side_scores) => merge_overlap_scores(primary, side_scores),
+        Ok(side_scores) => merge_overlap_scores(primary, side_scores, |_| false),
         Err(error) => {
             tracing::warn!(
                 error = %error,
@@ -841,16 +856,6 @@ mod tests {
                 actual.kv_transfer_candidates,
                 expected.kv_transfer_candidates
             );
-            // Caps are for a remote caller. A local lookup builds none; the
-            // lookup that answers a remote query carries the general
-            // evaluator's.
-            assert!(actual.hybrid_resume_caps.is_empty());
-            let served = indexer
-                .find_primary_matches_by_tier(sequence.clone())
-                .await
-                .unwrap()
-                .device;
-            assert_eq!(served.hybrid_resume_caps, expected.hybrid_resume_caps);
             if !missing {
                 lower_tier.group_residency().clear_worker(workers[0]);
                 let mut observer = ForwardDeviceEvaluator::new(lower_tier.group_residency(), None);
@@ -862,7 +867,6 @@ mod tests {
                 );
                 observer.finish(&mut after_clear);
                 assert!(!after_clear.overlap_scores.scores.contains_key(&workers[0]));
-                assert_eq!(after_clear.hybrid_resume_caps.get(&workers[0]), Some(&0));
             }
         }
     }
@@ -940,16 +944,14 @@ mod tests {
                     actual.kv_transfer_candidates,
                     expected.kv_transfer_candidates
                 );
-                // A local lookup builds no caps; the lookup that answers a
-                // remote query carries the general evaluator's.
-                assert!(actual.hybrid_resume_caps.is_empty());
+                // The lookup that answers a remote query gives the same scores.
                 let served = indexer
                     .find_primary_matches_by_tier_with_limit(sequence.clone(), limit)
                     .await
                     .unwrap()
                     .device;
                 assert_eq!(
-                    served.hybrid_resume_caps, expected.hybrid_resume_caps,
+                    served.overlap_scores.scores, expected.overlap_scores.scores,
                     "dense={with_dense_worker}, limit={limit:?}"
                 );
                 if with_dense_worker {
@@ -1014,13 +1016,6 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(result.device.overlap_scores.scores.get(&worker), Some(&2));
-                // Caps are for a remote caller: the lookup that answers one
-                // carries them with and without the allocated tier.
-                let served = indexer
-                    .find_primary_matches_by_tier(sequence.clone())
-                    .await
-                    .unwrap();
-                assert_eq!(served.device.hybrid_resume_caps.get(&worker), Some(&2));
                 assert_eq!(
                     result.device.last_matched_hashes.get(&worker),
                     Some(&crate::prelude::ExternalSequenceBlockHash(chain[1]))
@@ -2060,8 +2055,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_wire_caps_survive_local_predictions_without_a_local_hybrid_layout() {
+    async fn declared_hybrid_workers_keep_a_remote_primary_s_score_through_the_side_merge() {
         use super::super::backend::{RemotePrimary, SideIndexer};
+        use crate::prelude::ResidencyOwner;
         use crate::{
             KvCacheGroupResidency, LowerTierMatchDetails, MatchDetails, TieredMatchDetails,
             WireTieredMatchDetails,
@@ -2082,7 +2078,7 @@ mod tests {
                 device_only: bool,
             ) -> anyhow::Result<TieredMatchDetails> {
                 // Exercise the transport representation rather than passing the
-                // native caps directly from the server to the caller.
+                // native details directly from the server to the caller.
                 let encoded = serde_json::to_vec(&self.wire)?;
                 let wire: WireTieredMatchDetails = serde_json::from_slice(&encoded)?;
                 let mut details: TieredMatchDetails = wire.into();
@@ -2122,8 +2118,9 @@ mod tests {
         let zero = WorkerWithDpRank::new(8, 0);
         let dense = WorkerWithDpRank::new(9, 0);
         let mut device = MatchDetails::default();
+        // The served indexer credits one hybrid worker one block and the
+        // other none: neither holds a deeper checkpoint.
         device.overlap_scores.scores.insert(capped, 1);
-        device.hybrid_resume_caps.extend([(capped, 1), (zero, 0)]);
         let mut host = LowerTierMatchDetails::default();
         host.hits.extend([(capped, 2), (zero, 3)]);
         let served = TieredMatchDetails {
@@ -2131,8 +2128,13 @@ mod tests {
             lower_tier: [(StorageTier::HostPinned, host)].into_iter().collect(),
         };
         let remote_wire = WireTieredMatchDetails::from(&served);
+        // The frontend learns which workers are hybrid from the layouts their
+        // runtime configuration declares; the served indexer does not repeat
+        // it on each response.
         let local_layouts = Arc::new(KvCacheGroupResidency::new());
-        assert!(!local_layouts.is_active());
+        for worker in [capped, zero] {
+            local_layouts.declare_layout(ResidencyOwner::worker(worker), true, 1);
+        }
         let limits = Arc::new(std::sync::Mutex::new(Vec::new()));
         let indexer = Indexer::Remote {
             primary: Arc::new(WireRemote {
@@ -2174,7 +2176,6 @@ mod tests {
         assert_eq!(result.device.overlap_scores.scores.get(&capped), Some(&1));
         assert!(!result.device.overlap_scores.scores.contains_key(&zero));
         assert_eq!(result.device.overlap_scores.scores.get(&dense), Some(&3));
-        assert_eq!(result.device.hybrid_resume_caps.get(&zero), Some(&0));
         assert_eq!(
             result.lower_tier[&StorageTier::HostPinned]
                 .hits
@@ -2217,18 +2218,28 @@ mod tests {
         );
     }
 
+    /// A worker whose layout the frontend has not reconciled yet is not
+    /// known to it as hybrid, so for that window the side indexer's score
+    /// counts for it as for a dense worker.
     #[test]
-    fn old_tiered_wire_response_defaults_to_no_hybrid_caps() {
-        use crate::{TieredMatchDetails, WireTieredMatchDetails};
+    fn a_side_score_counts_for_a_worker_whose_layout_is_not_declared_yet() {
+        use crate::KvCacheGroupResidency;
+        use crate::prelude::ResidencyOwner;
 
-        let mut old_wire = serde_json::to_value(WireTieredMatchDetails::default()).unwrap();
-        old_wire
-            .as_object_mut()
-            .unwrap()
-            .remove("hybrid_resume_caps");
-        let decoded: WireTieredMatchDetails = serde_json::from_value(old_wire).unwrap();
-        assert!(decoded.hybrid_resume_caps.is_empty());
-        let native: TieredMatchDetails = decoded.into();
-        assert!(native.device.hybrid_resume_caps.is_empty());
+        let declared = WorkerWithDpRank::new(7, 0);
+        let pending = WorkerWithDpRank::new(8, 0);
+        let layouts = KvCacheGroupResidency::new();
+        layouts.declare_layout(ResidencyOwner::worker(declared), true, 1);
+        let known = layouts.known_worker_read();
+        let mut primary = super::MatchDetails::default();
+        primary.overlap_scores.scores.insert(declared, 1);
+        let mut side = super::OverlapScores::default();
+        side.scores.extend([(declared, 3), (pending, 3)]);
+
+        let merged = super::merge_overlap_scores(primary, side, |worker| {
+            known.device_summary(worker).is_some()
+        });
+        assert_eq!(merged.overlap_scores.scores.get(&declared), Some(&1));
+        assert_eq!(merged.overlap_scores.scores.get(&pending), Some(&3));
     }
 }

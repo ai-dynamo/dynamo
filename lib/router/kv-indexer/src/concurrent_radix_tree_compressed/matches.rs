@@ -91,7 +91,6 @@ impl ConcurrentRadixTreeCompressed {
                 overlap_scores: ref mut scores,
                 ref mut last_matched_hashes,
                 kv_transfer_candidates: _,
-                hybrid_resume_caps: _,
             } = details;
             Self::walk_match_path(
                 next_child,

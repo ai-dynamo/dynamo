@@ -90,7 +90,6 @@ pub(crate) struct ForwardDeviceEvaluator<'a> {
     chain: Vec<(usize, ExternalSequenceBlockHash)>,
     needs_checkpoints: bool,
     emitted: bool,
-    emit_caps: bool,
 }
 
 impl<'a> ForwardDeviceEvaluator<'a> {
@@ -102,14 +101,7 @@ impl<'a> ForwardDeviceEvaluator<'a> {
             chain: Vec::new(),
             needs_checkpoints: true,
             emitted: false,
-            emit_caps: true,
         }
-    }
-
-    /// Leave `hybrid_resume_caps` empty. Only a caller that answers a remote
-    /// query reads them.
-    pub(crate) fn omit_caps(&mut self) {
-        self.emit_caps = false;
     }
 
     /// Size the chain for a query of `blocks` blocks before the walk takes
@@ -377,11 +369,6 @@ impl<'a> ForwardDeviceEvaluator<'a> {
         Self::resolve(&records, &self.chain, &mut pending);
 
         let top_cap = top.map_or(0, |index| self.chain[index].0 as u32);
-        let emit_caps = self.emit_caps;
-        let mut caps = super::HybridResumeCaps::default();
-        if emit_caps {
-            caps.reserve(survivors.len() + pending.len() + uncredited.len());
-        }
         if settled_at_top > 0
             && let Some(index) = top
         {
@@ -393,21 +380,14 @@ impl<'a> ForwardDeviceEvaluator<'a> {
                 }
                 scores.insert(worker, top_cap);
                 last_hashes.insert(worker, hash);
-                if emit_caps {
-                    caps.insert(worker, top_cap);
-                }
             }
         }
         for entry in &pending {
             match entry.resolved {
                 Some(index) => {
                     let (position, hash) = self.chain[index as usize];
-                    let cap = position as u32;
-                    scores.insert(entry.worker, cap);
+                    scores.insert(entry.worker, position as u32);
                     last_hashes.insert(entry.worker, hash);
-                    if emit_caps {
-                        caps.insert(entry.worker, cap);
-                    }
                 }
                 None => uncredited.push(entry.worker),
             }
@@ -415,12 +395,8 @@ impl<'a> ForwardDeviceEvaluator<'a> {
         for worker in uncredited {
             scores.remove(&worker);
             last_hashes.remove(&worker);
-            if emit_caps {
-                caps.insert(worker, 0);
-            }
         }
         self.view = None;
-        details.hybrid_resume_caps = caps;
     }
 
     pub(crate) fn finish(&mut self, details: &mut MatchDetails) {
@@ -498,12 +474,11 @@ mod tests {
         table.clear_worker(worker);
         let mut cleared = raw.clone();
         observer.finish(&mut cleared);
-        assert_eq!(cleared.hybrid_resume_caps.get(&worker), Some(&0));
         assert!(!cleared.overlap_scores.scores.contains_key(&worker));
 
         store_device_checkpoint(&table, worker, 1);
         let restored = forward_details(&table, &raw, None, 1);
-        assert_eq!(restored.hybrid_resume_caps.get(&worker), Some(&1));
+        assert_eq!(restored.overlap_scores.scores.get(&worker), Some(&1));
     }
 
     #[test]
@@ -520,8 +495,7 @@ mod tests {
         table.declare_layout(ResidencyOwner::worker(unknown), true, 1);
         store_device_checkpoint(&table, unknown, 1);
         observer.finish(&mut raw);
-        assert_eq!(raw.hybrid_resume_caps.get(&known), Some(&1));
-        assert_eq!(raw.hybrid_resume_caps.get(&unknown), None);
+        assert_eq!(raw.overlap_scores.scores.get(&known), Some(&1));
         assert_eq!(raw.overlap_scores.scores.get(&unknown), Some(&1));
     }
 
@@ -542,7 +516,6 @@ mod tests {
         let actual = forward_details(&table, &raw, None, 6);
         for (worker, position) in [(first, 2), (second, 5)] {
             assert_eq!(actual.overlap_scores.scores.get(&worker), Some(&position));
-            assert_eq!(actual.hybrid_resume_caps.get(&worker), Some(&position));
             assert_eq!(
                 actual.last_matched_hashes.get(&worker),
                 Some(&ExternalSequenceBlockHash(u64::from(position)))
@@ -769,8 +742,7 @@ mod tests {
         }
         let mut raw = raw_device([(dropped, 4), (surviving, 8)].into_iter());
         evaluator.finish(&mut raw);
-        assert_eq!(raw.hybrid_resume_caps.get(&dropped), Some(&0));
-        assert_eq!(raw.hybrid_resume_caps.get(&surviving), Some(&8));
+        assert_eq!(raw.overlap_scores.scores.get(&surviving), Some(&8));
         assert!(!raw.overlap_scores.scores.contains_key(&dropped));
     }
 
@@ -820,8 +792,8 @@ mod tests {
         }
         let mut actual = raw_device([(dropped, 4), (surviving, 8)].into_iter());
         evaluator.finish(&mut actual);
-        assert_eq!(actual.hybrid_resume_caps.get(&dropped), Some(&4));
-        assert_eq!(actual.hybrid_resume_caps.get(&surviving), Some(&8));
+        assert_eq!(actual.overlap_scores.scores.get(&dropped), Some(&4));
+        assert_eq!(actual.overlap_scores.scores.get(&surviving), Some(&8));
         assert_eq!(
             actual.last_matched_hashes[&dropped],
             ExternalSequenceBlockHash(4)
@@ -837,7 +809,7 @@ mod tests {
         residency.apply(&event);
         let raw = raw_device([(worker, 3)].into_iter());
         let actual = forward_details(&residency, &raw, None, 3);
-        assert_eq!(actual.hybrid_resume_caps.get(&worker), Some(&0));
+        assert!(!actual.overlap_scores.scores.contains_key(&worker));
     }
 
     #[test]
@@ -872,8 +844,8 @@ mod tests {
                 .is_none()
         );
         evaluator.finish(&mut details);
-        assert_eq!(details.hybrid_resume_caps.get(&first), Some(&3));
-        assert_eq!(details.hybrid_resume_caps.get(&second), Some(&0));
+        assert_eq!(details.overlap_scores.scores.get(&first), Some(&3));
+        assert!(!details.overlap_scores.scores.contains_key(&second));
 
         store_device_checkpoint(&residency, second, 3);
         for cutoff in [2, 3] {
@@ -892,16 +864,16 @@ mod tests {
             }
             let mut raw = raw_device([(first, 8), (second, cutoff as u32)].into_iter());
             evaluator.finish(&mut raw);
-            assert_eq!(raw.hybrid_resume_caps.get(&first), Some(&3));
+            assert_eq!(raw.overlap_scores.scores.get(&first), Some(&3));
             assert_eq!(
-                raw.hybrid_resume_caps.get(&second),
-                Some(&if cutoff >= 3 { 3 } else { 0 })
+                raw.overlap_scores.scores.get(&second).copied(),
+                (cutoff >= 3).then_some(3)
             );
         }
     }
 
     #[test]
-    fn forward_device_fused_emission_preserves_partial_unknowns_and_caps() {
+    fn forward_device_emission_caps_hybrid_workers_and_leaves_unknown_ones() {
         let residency = KvCacheGroupResidency::new();
         let partial = WorkerWithDpRank::new(1, 0);
         let full = WorkerWithDpRank::new(2, 0);
@@ -944,9 +916,19 @@ mod tests {
                     .is_none()
             );
             evaluator.finish(&mut details);
-            assert_eq!(details.hybrid_resume_caps.len(), 2);
-            assert_eq!(details.hybrid_resume_caps.get(&partial), Some(&0));
-            assert_eq!(details.hybrid_resume_caps.get(&unknown_partial), None);
+            let scores = &details.overlap_scores.scores;
+            // Three blocks end before the hybrid worker's first checkpoint.
+            assert!(!scores.contains_key(&partial), "{limit:?}");
+            // The other hybrid worker resumes at its deepest checkpoint within the limit.
+            let expected = match limit {
+                None | Some(8) => Some(8),
+                Some(7) => Some(4),
+                _ => None,
+            };
+            assert_eq!(scores.get(&full).copied(), expected, "{limit:?}");
+            // Workers that are not hybrid keep what the tree gave them.
+            assert_eq!(scores.get(&unknown_partial), Some(&5), "{limit:?}");
+            assert_eq!(scores.get(&unknown_full), Some(&8), "{limit:?}");
         }
     }
 
@@ -978,7 +960,6 @@ mod tests {
                     forward.finish(&mut actual);
                     assert!(actual.overlap_scores.scores.is_empty());
                     assert!(actual.last_matched_hashes.is_empty());
-                    assert!(actual.hybrid_resume_caps.is_empty());
                     assert!(actual.kv_transfer_candidates.is_none());
                     assert!(forward.view.is_none());
                     assert!(forward.chain.is_empty());

@@ -130,7 +130,6 @@ pub(crate) struct HybridPrefixEvaluator {
     /// ascending position. Only a transfer hint asks for an arbitrary owner
     /// and range, so a tier's map is built the first time one does.
     candidates: [OnceCell<TierCandidates>; 4],
-    emit_caps: bool,
 }
 
 impl HybridPrefixEvaluator {
@@ -144,14 +143,7 @@ impl HybridPrefixEvaluator {
             device_prepared: false,
             visited: Default::default(),
             candidates: Default::default(),
-            emit_caps: true,
         }
-    }
-
-    /// Leave `hybrid_resume_caps` empty. Only a caller that answers a remote
-    /// query reads them.
-    pub(crate) fn omit_caps(&mut self) {
-        self.emit_caps = false;
     }
 
     /// Size the block index for a query of `blocks` blocks before the walk
@@ -617,24 +609,6 @@ impl HybridPrefixEvaluator {
                 });
             }
         }
-        if !self.emit_caps {
-            return;
-        }
-        // Construct the wire map once, retaining pre-existing unrelated entries.
-        // Some(0) is evidence for a known hybrid candidate, unlike absent state.
-        let cap_count = self
-            .workers
-            .values()
-            .filter(|state| state.resume_cap.is_some())
-            .count();
-        device.hybrid_resume_caps.reserve(cap_count);
-        for (&worker, state) in &self.workers {
-            if state.resume_cap.is_some() {
-                device
-                    .hybrid_resume_caps
-                    .insert(worker, state.checkpoint.position as u32);
-            }
-        }
     }
 
     fn source_cap(
@@ -764,21 +738,6 @@ fn trim_candidates(
     }
 }
 
-/// Remote caps survive a caller's prediction merge, including explicit zero.
-pub(crate) fn cap_side_overlay(
-    residency: Option<&KvCacheGroupResidency>,
-    details: &mut MatchDetails,
-    confirmed: &FxHashMap<WorkerWithDpRank, u32>,
-) {
-    details.overlap_scores.scores.retain(|worker, blocks| {
-        if let Some(cap) = details.hybrid_resume_caps.get(worker) {
-            *blocks = (*blocks).min(*cap);
-        } else if residency.is_some_and(|table| table.is_hybrid(*worker)) {
-            *blocks = (*blocks).min(confirmed.get(worker).copied().unwrap_or(0));
-        }
-        *blocks > 0
-    });
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,11 +838,6 @@ mod tests {
                 expected,
                 "{case}"
             );
-            assert_eq!(
-                raw.hybrid_resume_caps.get(&target),
-                Some(&expected),
-                "{case}"
-            );
             if expected == 0 {
                 assert!(!raw.last_matched_hashes.contains_key(&target), "{case}");
                 assert!(raw.kv_transfer_candidates.is_none(), "{case}");
@@ -898,9 +852,6 @@ mod tests {
                     expected as usize,
                     "{case}"
                 );
-            }
-            if case == "dp" {
-                assert!(!raw.hybrid_resume_caps.contains_key(&wrong_dp));
             }
         }
     }
@@ -973,44 +924,10 @@ mod tests {
         evaluator.finish(&mut merged, &mut HashMap::new(), &Default::default());
 
         assert!(!merged.overlap_scores.scores.contains_key(&hybrid));
-        assert_eq!(merged.hybrid_resume_caps.get(&hybrid), Some(&0));
         assert_eq!(merged.overlap_scores.scores.get(&dense), Some(&3));
-        assert!(!merged.hybrid_resume_caps.contains_key(&dense));
         let hints = merged.kv_transfer_candidates.unwrap();
         assert_eq!(hints.owner_prefix_blocks, vec![(dense.into(), 3)]);
         assert_eq!(hints.block_hashes.len(), 3);
-    }
-
-    #[test]
-    fn output_caps_preserve_foreign_entries_without_emitting_unmatched_workers() {
-        let hybrid = WorkerWithDpRank::new(7, 0);
-        let unmatched = WorkerWithDpRank::new(8, 0);
-        let dense = WorkerWithDpRank::new(9, 0);
-        let foreign = WorkerWithDpRank::new(10, 0);
-        let residency = KvCacheGroupResidency::new();
-        for worker in [hybrid, unmatched] {
-            residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
-        }
-        let mut evaluator = HybridPrefixEvaluator::new(&residency, None);
-        for worker in [hybrid, unmatched, dense] {
-            evaluator.observe_worker(worker);
-        }
-        let mut raw = MatchDetails::default();
-        raw.overlap_scores.scores.insert(hybrid, 3);
-        raw.overlap_scores.scores.insert(dense, 3);
-        raw.hybrid_resume_caps.insert(hybrid, 99);
-        raw.hybrid_resume_caps.insert(foreign, 12);
-        evaluator.prepare_device(&raw);
-        evaluator.finish(&mut raw, &mut HashMap::new(), &Default::default());
-
-        assert_eq!(
-            raw.hybrid_resume_caps,
-            FxHashMap::from_iter([(hybrid, 0), (foreign, 12)])
-        );
-        assert_eq!(
-            raw.overlap_scores.scores,
-            FxHashMap::from_iter([(dense, 3)])
-        );
     }
 
     #[test]
@@ -1059,7 +976,6 @@ mod tests {
                 Some(&2),
                 "legacy_first={legacy_first}"
             );
-            assert_eq!(raw.hybrid_resume_caps.get(&worker), Some(&2));
             assert_eq!(lower[&StorageTier::HostPinned].hits[&worker], 2);
         }
     }
@@ -1121,7 +1037,6 @@ mod tests {
                 "{context}"
             );
             assert_eq!(raw.overlap_scores.scores[&worker], 2, "{context}");
-            assert_eq!(raw.hybrid_resume_caps.get(&worker), Some(&2), "{context}");
         }
     }
 
@@ -1208,7 +1123,6 @@ mod tests {
         )]);
         evaluator.finish(&mut raw, &mut lower, &Default::default());
         assert_eq!(raw.overlap_scores.scores.get(&worker), Some(&3));
-        assert!(!raw.hybrid_resume_caps.contains_key(&worker));
         assert_eq!(lower[&StorageTier::HostPinned].hits[&worker], 3);
         assert!(evaluator.workers[&worker].captured.is_none());
     }
@@ -1242,7 +1156,6 @@ mod tests {
                 raw.overlap_scores.scores.get(&worker).copied().unwrap_or(0),
                 expected
             );
-            assert_eq!(raw.hybrid_resume_caps.get(&worker), Some(&expected));
         }
     }
 
@@ -1368,16 +1281,6 @@ mod tests {
                 assert_eq!(
                     raw.overlap_scores.scores.get(&second).copied().unwrap_or(0),
                     second_expected,
-                    "{context}"
-                );
-                assert_eq!(
-                    raw.hybrid_resume_caps.get(&first),
-                    Some(&expected),
-                    "{context}"
-                );
-                assert_eq!(
-                    raw.hybrid_resume_caps.get(&second),
-                    Some(&second_expected),
                     "{context}"
                 );
                 assert_eq!(
@@ -1640,7 +1543,6 @@ mod tests {
                     expected,
                     "concurrent={concurrent} limit={limit:?}"
                 );
-                assert_eq!(result.hybrid_resume_caps.get(&worker), Some(&expected));
             }
             let partial = indexer
                 .find_primary_match_details(locals[..4].to_vec())
