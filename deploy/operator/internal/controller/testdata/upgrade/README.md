@@ -156,6 +156,30 @@ the published, non-draft, non-prerelease GitHub release and rejects tracked or
 untracked production changes. `gh` access is required for capture, not ordinary
 checks. The selected module runs with `GOWORK=off`.
 
+## v1.7.0 capture
+
+The active history was reconciled by published `v1.7.0`, revision
+`1a96a04cc606e5f36c5a473f5127cf9b860679c2`. The released operator advanced all
+16 existing historical inputs and admitted the complete 27-scenario required
+matrix in its final historical namespaces. The resulting 43 inputs and both
+compatibility scenarios record that release in their provenance locks.
+
+The golden writer quotes numeric-looking hash strings, including leading-zero
+decimal values, to preserve their Kubernetes string type in Go's YAML parser.
+The recorded API inputs and their provenance hashes remain frozen.
+
+Operator 1.8 consumes this released 1.7 baseline. Historical origins, their
+absence where applicable, and runtime images remain unchanged. Current `latest`
+goldens use origin 1.8 and its environment ordering; their Grove spec-hash
+bindings use the same origin-gated list-order policy as production.
+
+Formal capture runs the existing history, current CREATE cases, promoted CREATE
+cases, and independent safety checks sequentially. Its overall timeout is
+40 minutes; per-scenario convergence deadlines are unchanged. The capture used
+the release's own harness with only that total timeout increased. Reproduce it
+in a dedicated `v1.7.0` checkout using the same timeout and
+`clustertest-upgrade-fixtures-regen UPGRADE_RELEASE_TAG=v1.7.0`.
+
 ## Scoped v1.6.0 capture
 
 `capture-v1.6.0.json` freezes 19 input paths and hashes from main revision
