@@ -108,6 +108,14 @@ class Config:
         # SGLang chose the value or the user did.
         self.attention_backend_from_cli = attention_backend_from_cli
         self.serving_mode = self._set_serving_strategy()
+        if getattr(server_args, "activation_monitor_sidecar_owners", None) and (
+            dynamo_args.use_sglang_tokenizer
+            or dynamo_args.multimodal_worker
+            or dynamo_args.multimodal_encode_worker
+        ):
+            raise ValueError(
+                "Named scorer routing requires frontend tokenization and the LLM worker"
+            )
         if getattr(dynamo_args, "freeze_gc_after_init", False) and (
             self.serving_mode == DisaggregationMode.PREFILL
             or any(

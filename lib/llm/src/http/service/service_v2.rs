@@ -1434,6 +1434,7 @@ impl HttpServiceConfigBuilder {
         };
 
         // System routes (health, metrics, models) — debug-level spans
+        crate::monitor_scores::admission::configured_pools()?;
         let mut system_routes = vec![
             metrics::router(
                 registry.clone(),

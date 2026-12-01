@@ -31,10 +31,12 @@ use dynamo_runtime::pipeline::{Context as PipelineContext, Error, ManyOut, Singl
 use dynamo_runtime::protocols::annotated::Annotated;
 
 use crate::tokenizers::traits::Tokenizer;
+use dynamo_frontend_protocols::nvext::request_cache_salt;
 use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
 use dynamo_frontend_protocols::worker::llm_backend::{BackendOutput, PreprocessedRequest};
+use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
 use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
 use dynamo_renderer::{OAIChatLikeRequest, OAIPromptFormatter};
 
@@ -107,6 +109,7 @@ impl Drop for PrefillTasks {
 /// Requests a history-only prompt with `add_generation_prompt = false`.
 #[derive(Default)]
 pub struct SpeculativePrefillRequest {
+    cache_salt: Option<String>,
     messages: Vec<ChatCompletionRequestMessage>,
     tools: Option<Value>,
     raw_tools: Option<Value>,
@@ -126,6 +129,7 @@ impl SpeculativePrefillRequest {
 
     fn from_request(request: &NvCreateChatCompletionRequest) -> Self {
         Self {
+            cache_salt: request_cache_salt(request).map(str::to_owned),
             messages: request.inner.messages.clone(),
             tools: request.tools(),
             raw_tools: request.raw_tools(),
@@ -384,6 +388,7 @@ async fn prefill_task(
             ..Default::default()
         });
 
+    let cache_namespace = prefill_request.cache_salt.take();
     prefill_request.messages.push(assistant_msg);
     let preprocessing_cancel = cancel.clone();
     // The tracker token and permit belong to the closure, not its JoinHandle.
@@ -409,6 +414,10 @@ async fn prefill_task(
     let num_tokens = token_ids.len();
     let preprocessed = PreprocessedRequest::builder()
         .model("speculative_prefill".to_string())
+        .routing(cache_namespace.map(|salt| RoutingHints {
+            cache_namespace: Some(salt),
+            ..Default::default()
+        }))
         .token_ids(token_ids)
         .stop_conditions(StopConditions {
             max_tokens: Some(1),
@@ -534,6 +543,7 @@ mod tests {
     struct WindDownBackend {
         generate_calls: AtomicUsize,
         token_ids: Mutex<Arc<Vec<u32>>>,
+        cache_namespace: Mutex<Option<String>>,
         dispatched: tokio::sync::Notify,
         stream_dropped: Arc<AtomicBool>,
         cleanup_ran: Arc<AtomicBool>,
@@ -568,6 +578,7 @@ mod tests {
         ) -> Result<ManyOut<Annotated<BackendOutput>>, Error> {
             self.generate_calls.fetch_add(1, Ordering::SeqCst);
             let (request, context) = request.transfer(());
+            *self.cache_namespace.lock() = request.routing.and_then(|r| r.cache_namespace);
             *self.token_ids.lock() = request.token_ids;
             let ctx = context.context();
             *self.context.lock() = Some(ctx.clone());
@@ -848,6 +859,7 @@ mod tests {
         let formatter: Arc<dyn OAIPromptFormatter> =
             Arc::new(dynamo_renderer::mistral::MistralFormatter::new(13, None).unwrap());
         let mut payload = serde_json::to_value(chat_request(true)).unwrap();
+        payload["nvext"]["cache_salt"] = json!("tenant-a");
         payload["tools"] = json!([{"type": "function", "function": {
             "name": "now", "parameters": {}
         }}]);
@@ -891,6 +903,7 @@ mod tests {
         let items: Vec<_> = wrapped.collect().await;
         assert_eq!(text_of(&items), "everest is 8849 m tall.");
         wait_for_dispatch(&backend.dispatched).await;
+        assert_eq!(backend.cache_namespace.lock().as_deref(), Some("tenant-a"));
         let actual = backend.token_ids.lock().clone();
         drop(tasks);
         tokio::time::timeout(Duration::from_secs(5), tracker.wait())

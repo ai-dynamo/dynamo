@@ -368,7 +368,9 @@ where
     ) -> Result<ManyOut<Annotated<Resp>>> {
         // NOTE: Keep the migration operator in the request path at limit zero. The limit controls
         // replacement attempts; RetryManager continues to own the initial attempt uniformly.
-        let (preprocessed_request, context) = request.transfer(());
+        let (mut preprocessed_request, context) = request.transfer(());
+        crate::monitor_scores::admission::configured_pools()?
+            .admit(&self.model_name, &mut preprocessed_request);
         let engine_ctx = context.context();
         let engine_ctx_ = engine_ctx.clone();
         let session_affinity = context
@@ -1134,7 +1136,7 @@ mod tests {
         request_state::tracker::RequestTracker,
         worker::{
             GuidedDecodingOptions, OutputOptions, SamplingOptions, StopConditions,
-            preprocessor::RoutingHints,
+            preprocessor::{RoutingHints, ScorerAssignment},
         },
     };
     use dynamo_metrics::request::Metrics;
@@ -3923,6 +3925,7 @@ mod tests {
     struct RoutedWorkerEngine {
         calls: AtomicU32,
         fail_at_dispatch: bool,
+        expected_scorer: ScorerAssignment,
     }
 
     #[async_trait]
@@ -3935,6 +3938,10 @@ mod tests {
             request: SingleIn<PreprocessedRequest>,
         ) -> Result<ManyOut<Annotated<BackendOutput>>> {
             let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+            assert_eq!(
+                request.scorer_assignment.as_ref(),
+                Some(&self.expected_scorer)
+            );
             // The replacement has no rank, so the failed worker's rank must not carry over.
             let (worker, rank) = if first { (1, Some(3)) } else { (2, None) };
             let tracker = request.tracker.as_ref().unwrap();
@@ -3964,6 +3971,11 @@ mod tests {
             let tracker = Arc::new(RequestTracker::new());
             let mut request = create_mock_request(4);
             request.tracker = Some(tracker.clone());
+            let scorer = ScorerAssignment {
+                owner: "489c8830ffcaf9b267f8e8036966e212".into(),
+                cache_salt: Some("tenant-a".into()),
+            };
+            request.scorer_assignment = Some(scorer.clone());
             let mut manager = RetryManager::build(
                 Arc::new(Controller::default()),
                 BTreeMap::new(),
@@ -3971,6 +3983,7 @@ mod tests {
                 Arc::new(RoutedWorkerEngine {
                     calls: AtomicU32::new(0),
                     fail_at_dispatch,
+                    expected_scorer: scorer,
                 }),
                 1,
                 None,

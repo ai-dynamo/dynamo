@@ -9,6 +9,7 @@ from uuid import UUID
 
 import pytest
 
+from dynamo.common.constants import DisaggregationMode
 from dynamo.llm import HttpError
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.sglang.request_handlers import cancellation
@@ -198,6 +199,7 @@ async def test_native_batched_prefill_disables_ordered_cancellation(monkeypatch)
 
     handler = PrefillWorkerHandler.__new__(PrefillWorkerHandler)
     handler.engine = SimpleNamespace()
+    handler.config = SimpleNamespace(server_args=SimpleNamespace())
     handler.bootstrap_host = "127.0.0.1"
     handler.bootstrap_port = 1234
     handler.enable_trace = False
@@ -311,12 +313,14 @@ def prefill_responses():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("handoff_format", [None, "json", "msgpack"])
+@pytest.mark.parametrize("named", [False, True])
 @pytest.mark.parametrize("field", ["monitor_scores_handle", "activation_scores"])
 async def test_prefill_registers_handoff_score_id(
-    monkeypatch, prefill_responses, handoff_format, field
+    monkeypatch, prefill_responses, handoff_format, field, named
 ):
     handler = _kv_hit_prefill_handler(monkeypatch, prefill_responses, cancelled=False)
     handler.engine.async_generate = AsyncMock(wraps=handler.engine.async_generate)
+    handler.serving_mode = DisaggregationMode.PREFILL
     handler.config.server_args.activation_monitor_sidecar_probes = [{"name": "probe"}]
     monkeypatch.setenv("DYN_MONITOR_SCORES_OWNER", "scorer-a")
     context = SimpleNamespace(
@@ -326,6 +330,13 @@ async def test_prefill_registers_handoff_score_id(
         "token_ids": [1, 2, 3],
         "nvext": {"extra_fields": [field]},
     }
+    owner = "aec1" * 8
+    if named:
+        handler.config.server_args.activation_monitor_sidecar_owners = {
+            owner: "tcp://scorer:5557",
+        }
+        request["scorer_assignment"] = {"owner": owner, "cache_salt": "tenant"}
+        request["routing"] = {"cache_salt": f"sglang-scorer-v1:{owner}:tenant"}
     handoff_id = UUID("f931e717-9093-4f35-b14a-c326f65268b6")
     if handoff_format:
         request["bootstrap_info"] = {
@@ -336,7 +347,16 @@ async def test_prefill_registers_handoff_score_id(
     chunks = await _drain(
         handler.generate({"request": request, "sampling_params": {}}, context)
     )
-    rid = handler.engine.async_generate.await_args.kwargs["rid"]
+    kwargs = handler.engine.async_generate.await_args.kwargs
+    rid = kwargs["rid"]
+    if named:
+        assert kwargs["scorer_owner"] == owner
+        assert kwargs["cache_salt"] == "tenant"
+    else:
+        assert "scorer_owner" not in kwargs
+    assert (
+        kwargs["bootstrap_room"] == chunks[0]["disaggregated_params"]["bootstrap_room"]
+    )
     assert UUID(rid).version == 4
     assert chunks[0]["disaggregated_params"]["handoff_id"] == rid
     if handoff_format:
