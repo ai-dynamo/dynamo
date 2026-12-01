@@ -291,12 +291,14 @@ impl OpenAIPreprocessor {
         // If the structural-tag layer did not compose this response format with
         // auto tool calls, it remains the sole assistant-output constraint.
         if !is_forced_tool_choice && has_response_format_constraint {
-            if let Some((parser_name @ "gpt_oss", builder)) =
-                SelectedStructuralTagBuilder::for_unified_parser(
-                    self.tool_call_parser.as_deref(),
-                    self.runtime_config.reasoning_parser.as_deref(),
-                )
-            {
+            if let Some((parser_name, builder)) = SelectedStructuralTagBuilder::for_unified_parser(
+                self.tool_call_parser.as_deref(),
+                self.runtime_config.reasoning_parser.as_deref(),
+            )
+            .filter(|(family, _)| {
+                unified_parser::registration(family)
+                    .is_some_and(|entry| entry.descriptor.guidance.frames_structured_output)
+            }) {
                 let schema = match request.inner.response_format.as_ref() {
                     Some(ResponseFormat::JsonSchema { json_schema }) => {
                         Cow::Borrowed(&json_schema.schema)
@@ -306,8 +308,8 @@ impl OpenAIPreprocessor {
                     }
                     Some(ResponseFormat::Text) | None => return Ok(GuidedToolConstraint::None),
                 };
-                // GPT-OSS's engine reasoner does not defer a bare JSON grammar.
-                // The Harmony envelope owns reasoning even without tool-call tags.
+                // The parser's native envelope frames the JSON response even when
+                // tool calls are disabled.
                 if self.apply_structured_output_tag(
                     parser_name,
                     builder,
@@ -1088,6 +1090,26 @@ mod tests {
         ) {
             return;
         }
+        fn factory(
+            tools: &[dynamo_parsers_v2::Tool],
+        ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
+            dynamo_parsers_v2::create_unified_parser_for_family("gpt_oss", tools)
+        }
+        for (family, alias, frames_structured_output) in [
+            ("framed_response_fixture", "framed_response_alias", true),
+            ("plain_response_fixture", "plain_response_alias", false),
+        ] {
+            let mut descriptor = dynamo_parsers_v2::resolve_unified_parser("gpt_oss")
+                .unwrap()
+                .descriptor;
+            descriptor.family = family.into();
+            descriptor.aliases = vec![alias.into()];
+            descriptor.deprecated_aliases.clear();
+            descriptor.legacy_configuration_selectors.clear();
+            descriptor.guidance.frames_structured_output = frames_structured_output;
+            dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory)
+                .unwrap();
+        }
         for format in [
             json!({"type":"json_object"}),
             json!({"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"]}}}),
@@ -1097,6 +1119,10 @@ mod tests {
                 ("harmony", StructuralTagMode::On, "auto"),
                 ("gpt_oss", StructuralTagMode::Off, "none"),
                 ("qwen3", StructuralTagMode::On, "auto"),
+                ("framed_response_fixture", StructuralTagMode::Off, "none"),
+                ("framed_response_alias", StructuralTagMode::Off, "none"),
+                ("plain_response_fixture", StructuralTagMode::Off, "none"),
+                ("plain_response_alias", StructuralTagMode::Off, "none"),
             ] {
                 let preprocessor = preprocessor(parser, mode);
                 let request = request(json!({"response_format":format,"tool_choice":choice}));
@@ -1114,7 +1140,10 @@ mod tests {
                     .apply_tool_choice_guided_decoding(&request, &mut common, false)
                     .unwrap();
                 let guided = common.sampling_options.guided_decoding.unwrap();
-                if parser == "qwen3" {
+                if matches!(
+                    parser,
+                    "qwen3" | "plain_response_fixture" | "plain_response_alias"
+                ) {
                     assert_eq!(constraint, GuidedToolConstraint::None);
                     assert_eq!(guided.json, Some(schema));
                     assert!(guided.structural_tag.is_none());
