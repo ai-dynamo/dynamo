@@ -18,6 +18,7 @@ on:
   push:
     branches:
       - 'release/*.*.*'
+      - 'anants/enterprise-vllm-1.7.1-base-test'
     paths-ignore:
       - 'docs/**'
       - 'fern/**'
