@@ -83,9 +83,8 @@ pub enum KvCacheGroupKind {
     /// linear-attention) cache group of the engine holds its state at the
     /// event's hashes, in the event's storage tier.
     RecurrentCheckpoint,
-    /// Any other value, including the per-group `mamba` events of publishers
-    /// that predate the worker-side join. Consumers drop these: one group's
-    /// state is not a checkpoint.
+    /// Any other value: a kind this consumer does not know. Consumers drop
+    /// these events.
     #[serde(other)]
     Unknown,
 }

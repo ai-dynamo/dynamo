@@ -987,11 +987,15 @@ impl KvRouter {
             let indexer = runtime_ingress.indexer().clone();
             (runtime_ingress.clone(), Some(runtime_ingress), indexer)
         };
-        start_recurrent_layout_reconciler(
-            indexer.clone(),
-            workers_with_configs.clone(),
-            cancellation_token.clone(),
-        );
+        // Without KV events no checkpoint can arrive, so declaring a worker
+        // hybrid would only take away the credit its recorded prefixes earn.
+        if kv_router_config.use_kv_events {
+            start_recurrent_layout_reconciler(
+                indexer.clone(),
+                workers_with_configs.clone(),
+                cancellation_token.clone(),
+            );
+        }
         let approximate_lru_metrics = metrics::ApproximateLruMetrics::from_component(component);
         let configured_policy = kv_router_config.router_approximate_cache_policy.to_string();
         let effective_policy = if matches!(indexer, Indexer::None) {
@@ -2537,6 +2541,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A worker advertising what `RecurrentKvLayout.runtime_metadata()` in
+    /// `components/src/dynamo/vllm/cache_info.py` publishes. The worker's unit
+    /// tests pin the same JSON, and the Python binding parses it the same way.
+    fn vllm_hybrid_worker(dp_size: u32) -> ModelRuntimeConfig {
+        let layout: serde_json::Value =
+            serde_json::from_str(r#"{"recurrent_groups": [0, 1], "alignment_blocks": 1}"#).unwrap();
+        let mut config = ModelRuntimeConfig {
+            data_parallel_size: dp_size,
+            ..Default::default()
+        };
+        config
+            .set_engine_specific("kv_cache_group_layout_v1", layout)
+            .unwrap();
+        config
+    }
+
+    fn is_hybrid(indexer: &Indexer, worker: WorkerWithDpRank) -> bool {
+        match indexer {
+            Indexer::Single { lower_tier, .. } | Indexer::Concurrent { lower_tier, .. } => {
+                lower_tier.group_residency().is_hybrid(worker)
+            }
+            _ => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn advertised_recurrent_layout_declares_every_rank_of_the_worker_hybrid() {
+        let indexer = dynamo_kv_indexer::create_indexer(16, 1);
+        let workers = HashMap::from([
+            (7, vllm_hybrid_worker(2)),
+            (8, ModelRuntimeConfig::default()),
+        ]);
+        reconcile_recurrent_layouts(&indexer, &workers);
+        for rank in 0..2 {
+            assert!(is_hybrid(&indexer, WorkerWithDpRank::new(7, rank)));
+        }
+        assert!(!is_hybrid(&indexer, WorkerWithDpRank::new(8, 0)));
+    }
+
+    #[tokio::test]
+    async fn approximate_router_leaves_an_advertised_hybrid_worker_dense() {
+        let worker = WorkerWithDpRank::from_worker_id(7);
+        let workers = HashMap::from([(7, vllm_hybrid_worker(1))]);
+        let router = make_router(
+            "recurrent-layout-approximate",
+            workers.clone(),
+            16,
+            fixed_policy(None, worker),
+            None,
+            Some(WorkerType::Decode),
+            "decode",
+            KvRouterConfig {
+                use_kv_events: false,
+                skip_initial_worker_wait: true,
+                router_event_threads: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // Time for a reconciler's first pass, had one been started. No
+        // checkpoint event can arrive here, so a hybrid worker would lose the
+        // credit of every prefix the router records for it.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!is_hybrid(&router.indexer, worker));
+        // The declaration would have applied to this index.
+        reconcile_recurrent_layouts(&router.indexer, &workers);
+        assert!(is_hybrid(&router.indexer, worker));
+        router.cancellation_token.cancel();
     }
 
     #[tokio::test]
