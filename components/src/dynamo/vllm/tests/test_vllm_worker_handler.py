@@ -299,52 +299,6 @@ class TestReasoningParserForwarding:
             {"chat_template_kwargs": {"reasoning_effort": "high"}},
         )
 
-    def test_generate_signature_support_is_cached(self, monkeypatch):
-        class EngineClient:
-            def generate(
-                self,
-                prompt,
-                sampling_params,
-                request_id,
-                *,
-                reasoning_ended=None,
-                reasoning_parser_kwargs=None,
-            ):
-                pass
-
-        engine_client = EngineClient()
-        signature_calls = 0
-        original_signature = mod.inspect.signature
-
-        def counting_signature(obj):
-            nonlocal signature_calls
-            signature_calls += 1
-            return original_signature(obj)
-
-        monkeypatch.setattr(mod.inspect, "signature", counting_signature)
-
-        assert mod._engine_generate_reasoning_kwargs(
-            engine_client,
-            False,
-            {"chat_template_kwargs": {"reasoning_effort": "high"}},
-        ) == {
-            "reasoning_ended": False,
-            "reasoning_parser_kwargs": {
-                "chat_template_kwargs": {"reasoning_effort": "high"}
-            },
-        }
-        assert mod._engine_generate_reasoning_kwargs(
-            engine_client,
-            True,
-            {"chat_template_kwargs": {"reasoning_effort": "low"}},
-        ) == {
-            "reasoning_ended": True,
-            "reasoning_parser_kwargs": {
-                "chat_template_kwargs": {"reasoning_effort": "low"}
-            },
-        }
-        assert signature_calls == 1
-
     @pytest.mark.asyncio
     async def test_generate_tokens_forwards_reasoning_parser_metadata(self):
         from vllm.sampling_params import SamplingParams
@@ -392,46 +346,6 @@ class TestReasoningParserForwarding:
                 "chat_template_kwargs": {"reasoning_effort": "high"}
             },
         }
-
-    @pytest.mark.asyncio
-    async def test_generate_tokens_drops_reasoning_metadata_for_old_vllm(self):
-        from vllm.sampling_params import SamplingParams
-
-        handler = _make_handler()
-        calls = {}
-
-        async def fake_generate(
-            prompt,
-            sampling_params,
-            request_id,
-            *,
-            lora_request=None,
-            data_parallel_rank=None,
-            trace_headers=None,
-            priority=0,
-            session_id=None,
-        ):
-            calls["called"] = True
-            if False:
-                yield None
-
-        handler.engine_client = MagicMock()
-        handler.engine_client.generate = fake_generate
-
-        chunks = []
-        async for chunk in handler.generate_tokens(
-            PatchedTokensPrompt(prompt_token_ids=[1]),
-            SamplingParams(max_tokens=1),
-            "req-1",
-            reasoning_ended=True,
-            reasoning_parser_kwargs={
-                "chat_template_kwargs": {"reasoning_effort": "low"}
-            },
-        ):
-            chunks.append(chunk)
-
-        assert chunks == []
-        assert calls == {"called": True}
 
     @pytest.mark.asyncio
     async def test_generate_tokens_emits_routed_experts_on_final_chunk(self):
@@ -1019,6 +933,44 @@ async def test_engine_data_uses_effective_engine_prompt(
         assert metadata["completion_logprobs"] == pytest.approx([-0.1, -0.2])
     else:
         assert "engine_data" not in chunks[-1]
+
+
+@pytest.mark.asyncio
+async def test_tito_images_take_the_multimodal_path():
+    from vllm.multimodal.inputs import PlaceholderRange
+
+    handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
+    tito = {"sampling_params": {"max_tokens": 2}, "return_token_ids": True}
+    request = {
+        "token_ids": [1, 99, 2],
+        "multi_modal_data": {"image_url": [{"Url": "data:image/png;base64,AAAA"}]},
+        "extra_args": {"vllm_tito": tito},
+    }
+    prompt = {"multi_modal_data": {"image": ["loaded-image"]}}
+    prepare_input = handler._multimodal_request_processor.prepare_input = AsyncMock(
+        return_value=PreparedMultimodalInput(request, None, None, prompt)
+    )
+    placeholders = {"image": [PlaceholderRange(offset=1, length=3)]}
+    rendered = {"type": "multimodal", "mm_placeholders": placeholders}
+    handler.engine_client = SimpleNamespace(
+        vllm_config=SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=1)),
+        renderer=SimpleNamespace(render_cmpl_async=AsyncMock(return_value=[rendered])),
+    )
+    handler._resolve_lora_request = MagicMock(return_value=None)
+    handler._abort_monitor = MagicMock(return_value=nullcontext())
+
+    async def generate_tokens(*args, **kwargs):
+        yield {"token_ids": [11]}
+        yield {"token_ids": [12], "finish_reason": "stop"}
+
+    handler.generate_tokens = generate_tokens
+    chunks = [c async for c in handler._generate_token_mode(request, MagicMock(), "r")]
+
+    # The token-only TITO prompt would drop the images.
+    prepare_input.assert_awaited_once()
+    expected = {"image": [{"offset": 1, "length": 3}]}
+    assert chunks[0]["engine_data"]["mm_placeholders"] == expected
+    assert "engine_data" not in chunks[1]
 
 
 @pytest.mark.asyncio

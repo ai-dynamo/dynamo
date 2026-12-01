@@ -4,10 +4,10 @@
 use anyhow::{Ok, Result};
 use dynamo_runtime::config::environment_names::model::huggingface as env_hf;
 
-use dynamo_llm::model_card::ModelDeploymentCard;
+use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
 use dynamo_llm::preprocessor::OpenAIPreprocessor;
 use dynamo_llm::preprocessor::prompt::prompt_formatter_from_mdc;
-use dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_renderer::PromptContextMixin;
 use dynamo_renderer::PromptFormatter;
 use serde::{Deserialize, Serialize};
@@ -299,6 +299,7 @@ impl Request {
 
         NvCreateChatCompletionRequest {
             responses_tools: None,
+            chat_template_tools: None,
             inner,
             common: Default::default(),
             nvext: None,
@@ -679,9 +680,9 @@ mod cached_multimodal_uuid {
     use std::sync::Arc;
 
     use super::Request;
-    use dynamo_llm::model_card::ModelDeploymentCard;
+    use dynamo_frontend_protocols::worker::preprocessor::MultimodalData;
     use dynamo_llm::preprocessor::OpenAIPreprocessor;
-    use dynamo_llm::protocols::common::preprocessor::MultimodalData;
+    use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_runtime::error::{DynamoError, ErrorType};
 
     const MODEL_PATH: &str = "tests/data/sample-models/mock-llama-3.1-8b-instruct";
@@ -762,7 +763,8 @@ mod cached_multimodal_uuid {
 
         #[cfg(feature = "mm-routing")]
         {
-            let mut builder = dynamo_llm::preprocessor::PreprocessedRequest::builder();
+            let mut builder =
+                dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest::builder();
             let mm_image_entries = preprocessor
                 .gather_multi_modal_data(&request, &mut builder, None, &[])
                 .await
@@ -893,9 +895,9 @@ mod media_io_kwargs_forwarding {
     use std::sync::Arc;
 
     use super::Request;
-    use dynamo_llm::model_card::ModelDeploymentCard;
     use dynamo_llm::preprocessor::OpenAIPreprocessor;
-    use dynamo_llm::preprocessor::media::MediaDecoder;
+    use dynamo_model_card::media_config::MediaDecoder;
+    use dynamo_model_card::model_card::ModelDeploymentCard;
     use rstest::rstest;
 
     const MODEL_PATH: &str = "tests/data/sample-models/mock-llama-3.1-8b-instruct";
@@ -976,10 +978,10 @@ mod media_io_kwargs_forwarding {
 }
 
 mod context_length_validation {
-    use dynamo_llm::local_model::runtime_config::{TOKEN_BUDGET_RUNTIME_KEY, TokenBudget};
-    use dynamo_llm::model_card::ModelDeploymentCard;
+    use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
     use dynamo_llm::preprocessor::OpenAIPreprocessor;
-    use dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+    use dynamo_model_card::local_model::runtime_config::{TOKEN_BUDGET_RUNTIME_KEY, TokenBudget};
+    use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_runtime::error::{DynamoError, ErrorType};
 
     // mock-llama has a chat_template in tokenizer_config.json (required for preprocessing)
@@ -1016,6 +1018,7 @@ mod context_length_validation {
         let inner = builder.build().unwrap();
         NvCreateChatCompletionRequest {
             responses_tools: None,
+            chat_template_tools: None,
             inner,
             common: Default::default(),
             nvext: None,
@@ -1096,13 +1099,22 @@ mod context_length_validation {
             "error message should tell user what to do, got: {}",
             dynamo_err.message()
         );
-        let Some(dynamo_runtime::error::PublicDetails::ContextLength { limit, actual }) =
-            dynamo_err.public_details()
+        let Some(dynamo_runtime::error::PublicDetails::ContextLength {
+            limit,
+            actual,
+            prompt_tokens,
+        }) = dynamo_err.public_details()
         else {
             panic!("context overflow should expose structured length details");
         };
         assert_eq!(*limit, 5);
         assert!(actual.is_some_and(|actual| actual > *limit));
+        assert_eq!(*prompt_tokens, *actual);
+        assert_eq!(
+            dynamo_err.public_message(),
+            None,
+            "the producer must not overwrite ContextLength details with a public message"
+        );
     }
 
     #[tokio::test]
@@ -1186,6 +1198,22 @@ mod context_length_validation {
             )),
             "error message should state the requested token budget, got: {}",
             dynamo_err.message()
+        );
+        let Some(dynamo_runtime::error::PublicDetails::ContextLength {
+            limit,
+            actual,
+            prompt_tokens,
+        }) = dynamo_err.public_details()
+        else {
+            panic!("total-overflow rejection must expose structured length details");
+        };
+        assert_eq!(*limit, (prompt_len + 10) as u64);
+        assert_eq!(*actual, Some((prompt_len + 11) as u64));
+        assert_eq!(*prompt_tokens, Some(prompt_len as u64));
+        assert_eq!(
+            dynamo_err.public_message(),
+            None,
+            "the producer must not replace ContextLength details with a public message"
         );
     }
 
@@ -1293,14 +1321,14 @@ mod context_length_validation {
 }
 
 mod embedding_without_chat_template {
-    use dynamo_llm::local_model::runtime_config::TokenizerBackend;
-    use dynamo_llm::model_card::ModelDeploymentCard;
-    use dynamo_llm::model_type::ModelType;
+    use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+    use dynamo_frontend_protocols::openai::embeddings::NvCreateEmbeddingRequest;
+    use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
     use dynamo_llm::preprocessor::OpenAIPreprocessor;
     use dynamo_llm::preprocessor::prompt::prompt_formatter_from_mdc;
-    use dynamo_llm::protocols::common::preprocessor::PreprocessedEmbeddingRequest;
-    use dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionRequest;
-    use dynamo_llm::protocols::openai::embeddings::NvCreateEmbeddingRequest;
+    use dynamo_model_card::local_model::runtime_config::TokenizerBackend;
+    use dynamo_model_card::model_card::ModelDeploymentCard;
+    use dynamo_model_card::model_type::ModelType;
     use dynamo_renderer::PromptFormatter;
     use serde::Deserialize;
     use serde_json::json;
@@ -1398,6 +1426,7 @@ mod embedding_without_chat_template {
             .unwrap();
         NvCreateChatCompletionRequest {
             responses_tools: None,
+            chat_template_tools: None,
             inner,
             common: Default::default(),
             nvext: None,
