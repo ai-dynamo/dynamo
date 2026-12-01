@@ -12,11 +12,12 @@
 use dynamo_tokens::SequenceHash;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::future::Future;
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use tokio::sync::watch;
@@ -386,6 +387,8 @@ pub struct ActiveSequencesMultiWorker<P: SequencePublisher> {
     replica_request_lease_observer: OnceLock<Arc<dyn ReplicaRequestLeaseObserver>>,
     pub(super) pending_worker_events: Mutex<PendingWorkerEvents>,
     worker_type: &'static str,
+    /// Requests the absolute-age expiry guard removed. Lease expiry is not counted.
+    expired_requests: AtomicU64,
 }
 
 impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
@@ -496,6 +499,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             replica_worker_policy: options.replica_worker_policy,
             replica_request_lease_observer: OnceLock::new(),
             pending_worker_events: Mutex::default(),
+            expired_requests: AtomicU64::new(0),
             worker_type,
         }
     }
@@ -1485,6 +1489,41 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         self.prompt_registry.active_request_counts()
     }
 
+    /// Age of the oldest request still counted on `worker`, if it has one.
+    ///
+    /// Scans that worker's active requests under its lock: for inspection endpoints, not the
+    /// selection path or a periodic publisher.
+    pub fn oldest_request_age(&self, worker: WorkerWithDpRank, now: Instant) -> Option<Duration> {
+        let table = self.workers.read();
+        let &index = table.index.get(&worker)?;
+        let started_at = table
+            .slots
+            .get(index)?
+            .sequences
+            .read()
+            .oldest_request_started_at()?;
+        Some(now.saturating_duration_since(started_at))
+    }
+
+    /// Requests the absolute-age expiry guard has removed since this tracker started.
+    ///
+    /// Lease expiry ([`Self::expire_if_booking`]) is not counted, so a tracker built without
+    /// an expiry duration always reports `0`.
+    pub fn expired_requests(&self) -> u64 {
+        self.expired_requests.load(Ordering::Relaxed)
+    }
+
+    /// Count the requests the expiry guard removed and drop them from the request index.
+    /// Every path that drains `expired_request_ids` ends here, so none can skip the count.
+    pub(super) fn forget_expired_requests(&self, expired: &HashSet<RequestId>) {
+        if expired.is_empty() {
+            return;
+        }
+        self.expired_requests
+            .fetch_add(expired.len() as u64, Ordering::Relaxed);
+        self.request_index.remove_requests(expired);
+    }
+
     /// Force expire stale requests across all workers (one-shot).
     ///
     /// This is necessary because worker expiration otherwise only runs as a side-effect
@@ -1507,8 +1546,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                     load,
                 );
                 removed_request_count += outcome.expired_request_ids.len();
-                self.request_index
-                    .remove_requests(outcome.expired_request_ids.iter());
+                self.forget_expired_requests(&outcome.expired_request_ids);
                 self.publish_worker_load_snapshot(slot.worker, load, now);
             }
         }
@@ -1630,8 +1668,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             break (outcome.expired_request_ids, load, attempt_id);
         };
 
-        self.request_index
-            .remove_requests(expired_request_ids.iter());
+        self.forget_expired_requests(&expired_request_ids);
 
         self.publish_worker_load_snapshot(worker, load, decay_now);
 
@@ -2929,6 +2966,83 @@ mod tests {
         assert!(sequences.prompt_registry.is_block_index_empty());
         assert_eq!(sequences.active_blocks().get(&worker).copied(), Some(0));
         assert_eq!(active_request_count(&sequences, worker), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oldest_request_age_is_that_of_the_oldest_request_left() {
+        // A fixed expiry above the 250 s below, whatever the environment sets.
+        let sequences = ActiveSequencesMultiWorker::new_with_options(
+            NoopSequencePublisher,
+            4,
+            HashMap::from([(1_u64, (0_u32, 1_u32))]),
+            false,
+            0,
+            "test",
+            SequenceTrackerOptions {
+                replica_worker_policy: ReplicaWorkerPolicy::LazyRegister,
+                expiry_duration: Some(Duration::from_secs(300)),
+            },
+        );
+        let worker = WorkerWithDpRank::new(1, 0);
+        assert_eq!(sequences.oldest_request_age(worker, Instant::now()), None);
+
+        for (request_id, admitted_after) in [("freed", 0), ("oldest-left", 100), ("newest", 100)] {
+            tokio::time::advance(Duration::from_secs(admitted_after)).await;
+            sequences
+                .add_request(
+                    unloaded_sequence_request(request_id, worker),
+                    Instant::now(),
+                )
+                .unwrap();
+        }
+        sequences
+            .free(&"freed".to_string(), Instant::now())
+            .unwrap();
+
+        // Not the freed request's age (250 s), and not the newest request's (50 s).
+        tokio::time::advance(Duration::from_secs(50)).await;
+        assert_eq!(
+            sequences.oldest_request_age(worker, Instant::now()),
+            Some(Duration::from_secs(150))
+        );
+        // The expiry scans on the two later adds removed nothing, and a free is not an expiry.
+        assert_eq!(sequences.expired_requests(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_expiry_path_counts_the_requests_it_removes() {
+        type Sequences = ActiveSequencesMultiWorker<RecordingPublisher>;
+        type Expire = fn(&Sequences, WorkerWithDpRank);
+        let worker = WorkerWithDpRank::new(1, 0);
+        let paths: [(&str, Expire); 3] = [
+            ("sweep", |sequences, _| {
+                sequences.force_expire_requests_across_all_workers()
+            }),
+            ("local add", |sequences, worker| {
+                sequences
+                    .add_request(unloaded_sequence_request("next", worker), Instant::now())
+                    .unwrap();
+            }),
+            ("replica add", |sequences, worker| {
+                sequences.apply_replica_batch(vec![replica_add("next", worker, vec![1, 2, 3])])
+            }),
+        ];
+        for (path, expire) in paths {
+            let (sequences, _) = make_recording_sequences(HashMap::from([(1, (0, 1))]));
+            sequences
+                .add_request(
+                    unloaded_sequence_request("never-freed", worker),
+                    Instant::now(),
+                )
+                .unwrap();
+            // Past the expiry the tracker was built with, and past its 30 s check interval.
+            tokio::time::advance(active_request_expiry_duration() + Duration::from_secs(31)).await;
+
+            expire(&sequences, worker);
+
+            assert_eq!(sequences.expired_requests(), 1, "{path}");
+            assert_eq!(sequences.request_worker("never-freed"), None, "{path}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
