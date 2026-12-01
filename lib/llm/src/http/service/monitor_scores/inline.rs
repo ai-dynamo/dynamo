@@ -49,22 +49,16 @@ impl ScoreConfig {
         })
     }
 
-    pub(in crate::http::service) fn prepare(
-        &self,
-        ext: Option<&mut NvExt>,
-    ) -> Option<InlineScores> {
+    pub(in crate::http::service) fn prepare(&self, ext: Option<&NvExt>) -> Option<InlineScores> {
         let ext = ext?;
-        ext.prepare_activation_scores().then(|| InlineScores {
-            scorers: self.scorers.clone(),
-            wait: self.wait,
-            return_handle: ext
-                .extra_fields
-                .iter()
-                .flatten()
-                .any(|f| f == "monitor_scores_handle"),
-            reader: None,
-            position: 0,
-        })
+        ext.requests_extra_field("activation_scores")
+            .then(|| InlineScores {
+                scorers: self.scorers.clone(),
+                wait: self.wait,
+                return_handle: ext.requests_extra_field("monitor_scores_handle"),
+                reader: None,
+                position: 0,
+            })
     }
 }
 

@@ -3344,7 +3344,6 @@ class TestRoutedEnginePath:
                 "extra_fields": [
                     "prompt_logprobs",
                     "activation_scores",
-                    "completion_token_ids",
                 ]
             }
         preproc = _base_preproc()

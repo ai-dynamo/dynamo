@@ -57,6 +57,37 @@ fn capture_http_headers_with_list(
 
 const DROP_UNSPECIFIED: &str = "unspecified";
 
+pub(crate) fn capture_active() -> bool {
+    super::config::capture_enabled() && super::policy().emit_request_payload_records()
+}
+
+/// Unary HTTP can project fields after folding the stream. Give it ownership
+/// of the trace record so it records the same response that goes to the wire.
+#[derive(Default)]
+pub(crate) struct UnaryHttpPayload(std::sync::Mutex<Option<RequestPayloadHandle>>);
+
+impl UnaryHttpPayload {
+    pub(crate) const KEY: &str = "dynamo.llm.unary_http_payload";
+
+    pub(crate) fn set(&self, handle: RequestPayloadHandle) {
+        *self.0.lock().unwrap() = Some(handle);
+    }
+
+    pub(crate) fn complete(&self, response: &NvCreateChatCompletionResponse) {
+        if let Some(handle) = self.0.lock().unwrap().take() {
+            handle.emit(Some(Arc::new(response.clone())), None);
+        }
+    }
+}
+
+impl Drop for UnaryHttpPayload {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.get_mut().unwrap().take() {
+            handle.emit(None, Some("unary response incomplete".into()));
+        }
+    }
+}
+
 pub struct RequestPayloadHandle {
     requested_streaming: bool,
     request_id: String,

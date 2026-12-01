@@ -464,15 +464,18 @@ pub fn process_response_using_event_converter_and_observe_metrics<T: Serialize>(
     response_collector: &mut ResponseMetricCollector,
     http_queue_guard: &mut Option<HttpQueueGuard>,
 ) -> Result<Option<Event>, axum::Error> {
-    let mut annotated = annotated.0;
+    let strip = observe_annotation_metrics(&annotated.0, response_collector, http_queue_guard);
+    completion_event(annotated, strip)
+}
 
-    if observe_annotation_metrics(&annotated, response_collector, http_queue_guard) {
-        // Preserve the previous SSE behavior: observe legacy metrics annotation
-        // frames internally, then strip them before building the outbound event.
-        if annotated.event.as_deref() == Some(ANNOTATION_LLM_METRICS) {
-            annotated.event = None;
-            annotated.comment = None;
-        }
+pub(super) fn completion_event<T: Serialize>(
+    annotated: EventConverter<T>,
+    strip: bool,
+) -> Result<Option<Event>, axum::Error> {
+    let mut annotated = annotated.0;
+    if strip && annotated.event.as_deref() == Some(ANNOTATION_LLM_METRICS) {
+        annotated.event = None;
+        annotated.comment = None;
     }
 
     // ANNOTATION_PAYLOAD_USAGE is payload-only and must never reach the client SSE
@@ -496,23 +499,25 @@ pub fn process_chat_response_using_event_converter_and_observe_metrics(
     http_queue_guard: &mut Option<HttpQueueGuard>,
     reasoning_field: ReasoningField,
 ) -> Result<Option<Event>, axum::Error> {
+    process_chat_response_and_observe_metrics(&annotated.0, response_collector, http_queue_guard);
+    chat_event(annotated, reasoning_field)
+}
+
+pub(super) fn chat_event(
+    annotated: EventConverter<NvCreateChatCompletionStreamResponse>,
+    reasoning_field: ReasoningField,
+) -> Result<Option<Event>, axum::Error> {
     let mut annotated = annotated.0;
     if let Some(data) = annotated.data.as_mut() {
         data.tool_call_completion.clear();
         data.model_eos.clear();
     }
-
-    if let Some(metrics) = annotated
-        .data
-        .as_ref()
-        .and_then(|data| data.llm_metrics.as_ref())
+    if annotated.event.as_deref() == Some(ANNOTATION_LLM_METRICS)
+        && matches!(
+            LLMMetricAnnotation::from_annotation(&annotated),
+            Ok(Some(_))
+        )
     {
-        observe_llm_metrics(metrics, response_collector, http_queue_guard);
-    } else if observe_annotation_metrics(&annotated, response_collector, http_queue_guard)
-        && annotated.event.as_deref() == Some(ANNOTATION_LLM_METRICS)
-    {
-        // Legacy compatibility path: annotation frames were never emitted as
-        // client-visible SSE payloads after metrics collection.
         annotated.event = None;
         annotated.comment = None;
     }

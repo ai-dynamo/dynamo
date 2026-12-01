@@ -221,21 +221,6 @@ impl NvExt {
         NvExtBuilder::default()
     }
 
-    /// Inline score rows align with generated token positions. Keep the original
-    /// field so workers can distinguish optional scoring from an explicit lookup.
-    pub(crate) fn prepare_activation_scores(&mut self) -> bool {
-        let Some(fields) = self.extra_fields.as_mut() else {
-            return false;
-        };
-        if !fields.iter().any(|field| field == "activation_scores") {
-            return false;
-        }
-        if !fields.iter().any(|field| field == "completion_token_ids") {
-            fields.push("completion_token_ids".into());
-        }
-        true
-    }
-
     pub(crate) fn requests_extra_field(&self, name: &str) -> bool {
         self.extra_fields
             .iter()
@@ -814,8 +799,10 @@ impl NvExtResponseFieldSelection {
                     "worker_id" => selection.worker_id = true,
                     "timing" => selection.timing = true,
                     "routed_experts" => selection.routed_experts = true,
-                    "monitor_scores_handle" | "activation_scores" => {
-                        selection.monitor_scores_handle = true
+                    "monitor_scores_handle" => selection.monitor_scores_handle = true,
+                    "activation_scores" => {
+                        selection.monitor_scores_handle = true;
+                        selection.completion_token_ids = true;
                     }
                     "engine_data" => selection.engine_data = true,
                     "stop_reason" => selection.stop_reason = true,
@@ -2185,15 +2172,8 @@ mod tests {
     #[test]
     fn inline_scores_opt_into_single_choice_token_ids_and_optional_owner() {
         let mut ext = NvExt::default();
-        assert!(!ext.prepare_activation_scores());
         ext.extra_fields = Some(vec!["activation_scores".into()]);
         assert!(validate_single_choice_delivery(2, Some(&ext)).is_err());
-        assert!(ext.prepare_activation_scores());
-        assert!(ext.prepare_activation_scores());
-        assert_eq!(
-            ext.extra_fields.as_ref().unwrap(),
-            &["activation_scores", "completion_token_ids"]
-        );
         let selected = NvExtResponseFieldSelection::from_nvext(Some(&ext));
         assert!(selected.monitor_scores_handle && selected.completion_token_ids);
     }

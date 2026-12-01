@@ -9046,7 +9046,17 @@ impl
             &request,
             &request_id,
             payload_http_headers,
-        );
+        )
+        .and_then(|handle| {
+            use crate::request_trace::payload::UnaryHttpPayload;
+            if let Ok(Some(slot)) = context.get_optional::<UnaryHttpPayload>(UnaryHttpPayload::KEY)
+            {
+                slot.set(handle);
+                None
+            } else {
+                Some(handle)
+            }
+        });
 
         // For non-streaming requests (stream=false), enable usage by default
         // This ensures compliance with OpenAI API spec where non-streaming responses

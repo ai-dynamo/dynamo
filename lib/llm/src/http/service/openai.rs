@@ -49,7 +49,6 @@ use super::{
     metadata::{attach_x_request_id, extract_metadata_from_http},
     metrics::{
         EventConverter, process_chat_response_and_observe_metrics,
-        process_chat_response_using_event_converter_and_observe_metrics,
         process_response_and_observe_metrics,
         process_response_using_event_converter_and_observe_metrics,
     },
@@ -1460,7 +1459,7 @@ async fn completions_single(
     // Handler body only; for a streaming request the SSE stream outlives this range.
     let _nvtx = dynamo_nvtx_range!("frontend.http.completions.handler");
 
-    let mut inline_scores = state.score_config.prepare(request.nvext.as_mut());
+    let mut inline_scores = state.score_config.prepare(request.nvext.as_ref());
     let request_id = request.id().to_string();
 
     // todo - decide on default
@@ -1574,9 +1573,15 @@ async fn completions_single(
             inflight_guard.mark_error(extract_error_type_from_response(error_response));
         })?;
 
-        let stream = InlineScores::stream(inline_scores, stream, |data| &mut data.nvext);
-        // For streaming, we'll drop the http_queue_guard on the first token
         let mut http_queue_guard = Some(http_queue_guard);
+        let stream = stream.inspect(move |frame| {
+            process_response_and_observe_metrics(
+                frame,
+                &mut response_collector,
+                &mut http_queue_guard,
+            );
+        });
+        let stream = InlineScores::stream(inline_scores, stream, |data| &mut data.nvext);
         let error_signal = StreamErrorSignal::default();
         let producer_error_signal = error_signal.clone();
         let stream = stream
@@ -1598,12 +1603,7 @@ async fn completions_single(
                     data.fold_echo();
                 }
                 let semantic_error = set_stream_semantic_error(&response, &producer_error_signal);
-                // Calls observe_response() on each token
-                let result = process_response_using_event_converter_and_observe_metrics(
-                    EventConverter::from(response),
-                    &mut response_collector,
-                    &mut http_queue_guard,
-                );
+                let result = super::metrics::completion_event(EventConverter::from(response), true);
                 if semantic_error && matches!(result, Ok(Some(_))) {
                     producer_error_signal.mark_terminal_event_emitted();
                 }
@@ -4264,7 +4264,7 @@ async fn chat_completions(
 
     // Apply template values first to resolve the model before creating metrics guards
     apply_chat_completions_request_template(&mut request.inner, template.as_ref());
-    let mut inline_scores = state.score_config.prepare(request.nvext.as_mut());
+    let mut inline_scores = state.score_config.prepare(request.nvext.as_ref());
     // Capture the resolved model after template application for metrics and engine lookup
     // todo - make the protocols be optional for model name
     // todo - when optional, if none, apply a default
@@ -4453,7 +4453,7 @@ async fn chat_completions(
     let stream_can_defer_all_output =
         request_stream_can_defer_all_output(&parsing_options, request.chat_template_args.as_ref());
 
-    let mut response_collector = inflight_guard.response_collector();
+    let mut metrics = Some((inflight_guard.response_collector(), Some(http_queue_guard)));
     inflight_guard.request_metrics().attach_to(&mut request);
 
     let require_handle = request
@@ -4465,9 +4465,23 @@ async fn chat_completions(
     // issue the generate call on the engine
     // Covers preprocessing, routing and the wire handoff to the worker — everything
     // between the validated request and a live response stream.
+    let unary_payload =
+        (!streaming && inline_scores.is_some() && crate::request_trace::payload::capture_active())
+            .then(|| {
+                let slot = Arc::new(crate::request_trace::payload::UnaryHttpPayload::default());
+                request.insert_arc(
+                    crate::request_trace::payload::UnaryHttpPayload::KEY,
+                    slot.clone(),
+                );
+                slot
+            });
     let chat_score_join = if streaming {
         inline_scores.take().map(|join| {
+            let (mut collector, mut queue) = metrics.take().unwrap();
             let hook = Arc::new(InlineChatScoreJoin::new(move |stream| {
+                let stream = stream.inspect(move |frame| {
+                    process_chat_response_and_observe_metrics(frame, &mut collector, &mut queue);
+                });
                 InlineScores::stream(Some(join), stream, |data| &mut data.nvext).boxed()
             }));
             request.insert_arc(InlineChatScoreJoin::KEY, hook.clone());
@@ -4555,7 +4569,6 @@ async fn chat_completions(
             inflight_guard.mark_error(extract_error_type_from_response(err_response));
         })?;
 
-        let mut http_queue_guard = Some(http_queue_guard);
         let reasoning_dispatch_enabled = state.streaming_reasoning_dispatch_enabled();
         let reasoning_field = state.reasoning_field();
         let mut reasoning_buffer: HashMap<u32, String> = HashMap::new();
@@ -4629,11 +4642,9 @@ async fn chat_completions(
                     // first generated one. This already affected multi-byte token
                     // assembly; the Nemotron force_nonempty_content deferral makes
                     // empty chunks common enough to matter.
-                    process_chat_response_and_observe_metrics(
-                        &response,
-                        &mut response_collector,
-                        &mut http_queue_guard,
-                    );
+                    if let Some((collector, queue)) = &mut metrics {
+                        process_chat_response_and_observe_metrics(&response, collector, queue);
+                    }
                     continue;
                 }
 
@@ -4654,12 +4665,10 @@ async fn chat_completions(
 
                 // Convert to SSE event (this consumes the response).
                 // EventConverter will detect `event: "error"` and convert to SSE error events.
-                let sse_result = process_chat_response_using_event_converter_and_observe_metrics(
-                    EventConverter::from(response),
-                    &mut response_collector,
-                    &mut http_queue_guard,
-                    reasoning_field,
-                );
+                if let Some((collector, queue)) = &mut metrics {
+                    process_chat_response_and_observe_metrics(&response, collector, queue);
+                }
+                let sse_result = super::metrics::chat_event(EventConverter::from(response), reasoning_field);
 
                 if semantic_error && matches!(&sse_result, Ok(Some(_))) {
                     producer_error_signal.mark_terminal_event_emitted();
@@ -4741,7 +4750,7 @@ async fn chat_completions(
         // Consequently a request that fails after a leading metrics frame still
         // records that frame, as the streaming path does; payload capture does
         // not change this.
-        let mut http_queue_guard = Some(http_queue_guard);
+        let (mut response_collector, mut http_queue_guard) = metrics.unwrap();
         let stream = stream.inspect(move |response| {
             // Calls observe_response() on each token - drops http_queue_guard on first token
             process_chat_response_and_observe_metrics(
@@ -4801,6 +4810,9 @@ async fn chat_completions(
             inflight_guard.mark_error(ErrorType::Cancelled);
             terminal.finish(TerminalOutcome::Cancelled);
         } else {
+            if let Some(slot) = unary_payload {
+                slot.complete(&response);
+            }
             terminal.finish(TerminalOutcome::Success);
         }
         Ok(Json(crate::reasoning_field::RoutedReasoning::new(

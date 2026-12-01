@@ -1022,7 +1022,7 @@ class SglangProcessor:
         logprobs_count = _request_logprobs_count(request)
         include_completion_ids = nvext_extra_field_requested(
             request, "completion_token_ids"
-        )
+        ) or nvext_extra_field_requested(request, "activation_scores")
         include_prompt_ids = nvext_extra_field_requested(request, "prompt_token_ids")
 
         try:

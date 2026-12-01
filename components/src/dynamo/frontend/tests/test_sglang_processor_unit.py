@@ -5925,11 +5925,18 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
                 "nvext": {"extra_fields": [field]},
             },
         )
-        scored = [c for c in chunks if c.get("nvext")]
-        assert [c["choices"][0]["delta"]["content"] for c in scored] == ["bc"]
-        assert [c["nvext"] for c in chunks if c.get("nvext")] == [
-            {"monitor_scores_handle": handle}
+        handles = [
+            c for c in chunks if "monitor_scores_handle" in (c.get("nvext") or {})
         ]
+        assert len(handles) == 1
+        assert handles[0]["choices"][0]["delta"]["content"] == "bc"
+        assert handles[0]["nvext"]["monitor_scores_handle"] == handle
+        ids = [
+            token
+            for c in chunks
+            for token in (c.get("nvext") or {}).get("completion_token_ids", [])
+        ]
+        assert ids == ([97, 98, 99] if field == "activation_scores" else [])
 
     def test_hidden_eos_keeps_score_and_requested_ids(self):
         """All 48 generated tokens keep a score and ID; only EOS text stays hidden."""

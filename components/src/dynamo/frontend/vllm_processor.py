@@ -1412,7 +1412,10 @@ class VllmProcessor:
         ) or nvext_extra_field_requested(request, "activation_scores")
         score_handle = None
         completion_ids: list[int] | None = (
-            [] if nvext_extra_field_requested(request, "completion_token_ids") else None
+            []
+            if nvext_extra_field_requested(request, "completion_token_ids")
+            or nvext_extra_field_requested(request, "activation_scores")
+            else None
         )
         prompt_logprobs = PromptLogprobsAccumulator(request)
         pending_terminals: dict[int, dict[str, Any]] = {}

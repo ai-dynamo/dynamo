@@ -22,6 +22,7 @@ use dynamo_llm::{
     protocols::{
         Annotated,
         codec::create_message_stream,
+        common::metrics::LLMMetricAnnotation,
         openai::{
             DeltaGeneratorExt,
             chat_completions::{
@@ -57,6 +58,8 @@ struct MonitorFixture {
     queried: AtomicBool,
     early: AtomicBool,
     scorer: Mutex<Scorer>,
+    expected_ttft: Mutex<Option<(String, u64)>>,
+    observed_arrival: AtomicBool,
 }
 
 // Exercise the actual postprocessor projection on both public protocols. A handle arrives once,
@@ -83,7 +86,9 @@ macro_rules! generate {
                 let finished = self.finished.clone();
                 finished.store(false, SeqCst);
                 let chunks = async_stream::stream! {
-                    yield Annotated::from_data(($project)(generator.choice_from_postprocessor(first).unwrap(), true));
+                    let mut first_frame = LLMMetricAnnotation { input_tokens: 1, output_tokens: 2, chunk_tokens: 2, ..Default::default() }.to_annotation().unwrap();
+                    first_frame.data = Some(($project)(generator.choice_from_postprocessor(first).unwrap(), true));
+                    yield first_frame;
                     finished.store(true, SeqCst);
                     yield Annotated::from_data(($project)(generator.choice_from_postprocessor(last).unwrap(), false));
                 };
@@ -116,10 +121,26 @@ generate!(
     |data, _| data
 );
 
+async fn ttft_count(url: &str) -> u64 {
+    let metrics = reqwest::get(url).await.unwrap().text().await.unwrap();
+    metrics
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("dynamo_frontend_time_to_first_token_seconds_count{model=\"test\"} ")
+        })
+        .map_or(0, |value| value.parse().unwrap())
+}
+
 async fn page(
     State(fixture): State<Arc<MonitorFixture>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
+    let sample = fixture.expected_ttft.lock().unwrap().take();
+    if let Some((url, expected)) = sample {
+        fixture
+            .observed_arrival
+            .store(ttft_count(&url).await == expected, SeqCst);
+    }
     fixture.queried.store(true, SeqCst);
     fixture
         .early
@@ -187,6 +208,22 @@ async fn aligns_inline_scores_on_chat_and_text_http_routes() -> Result<()> {
         .no_proxy()
         .timeout(Duration::from_secs(3))
         .build()?;
+    for extra in [
+        json!({"prompt":["a","b"]}),
+        json!({"prompt":"a","n":2}),
+        json!({"prompt":"a","best_of":2}),
+    ] {
+        let mut body = extra;
+        body["model"] = json!("test");
+        body["nvext"] = json!({"extra_fields":["activation_scores"]});
+        let result = client
+            .post(format!("http://127.0.0.1:{port}/v1/completions"))
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(result.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert!(result.text().await?.contains("single prompt"));
+    }
     let expected_rows = json!([{"cyber":[0.125], "second":[1.0]},{"cyber":[0.25],"second":null},{"cyber":[0.375],"second":[3.0]}]);
     for (route, request) in [
         (
@@ -195,6 +232,26 @@ async fn aligns_inline_scores_on_chat_and_text_http_routes() -> Result<()> {
         ),
         ("completions", json!({"prompt":"hi"})),
     ] {
+        *fixture.scorer.lock().unwrap() = Scorer::MissingHandle;
+        for streaming in [false, true] {
+            let mut legacy = request.clone();
+            legacy["model"] = json!("test");
+            legacy["stream"] = json!(streaming);
+            legacy["nvext"] = json!({"extra_fields":["monitor_scores_handle"]});
+            let result = client
+                .post(format!("http://127.0.0.1:{port}/v1/{route}"))
+                .json(&legacy)
+                .send()
+                .await?;
+            if !streaming {
+                assert_eq!(result.status(), reqwest::StatusCode::BAD_REQUEST);
+            }
+            let raw = result.text().await?;
+            assert!(
+                raw.contains("did not return the requested monitor_scores_handle"),
+                "{raw}"
+            );
+        }
         for (stream, fields, scorer_state) in [
             (false, vec!["activation_scores"], Scorer::Ready),
             (true, vec!["activation_scores"], Scorer::Ready),
@@ -222,6 +279,16 @@ async fn aligns_inline_scores_on_chat_and_text_http_routes() -> Result<()> {
             *fixture.scorer.lock().unwrap() = scorer_state;
             fixture.early.store(false, SeqCst);
             fixture.queried.store(false, SeqCst);
+            // Sample the generation histogram inside the scorer, before it can
+            // return the first row or the frontend can release the scored chunk.
+            let check_arrival =
+                stream && scorer_state == Scorer::Ready && fields.contains(&"activation_scores");
+            if check_arrival {
+                let metrics = format!("http://127.0.0.1:{port}/metrics");
+                let next = ttft_count(&metrics).await + 1;
+                *fixture.expected_ttft.lock().unwrap() = Some((metrics, next));
+                fixture.observed_arrival.store(false, SeqCst);
+            }
             let raw = client
                 .post(format!("http://127.0.0.1:{port}/v1/{route}"))
                 .json(&body)
@@ -230,6 +297,12 @@ async fn aligns_inline_scores_on_chat_and_text_http_routes() -> Result<()> {
                 .error_for_status()?
                 .text()
                 .await?;
+            if check_arrival {
+                assert!(
+                    fixture.observed_arrival.load(SeqCst),
+                    "{route} observed TTFT after the score read"
+                );
+            }
             let frames: Vec<Value> = if stream {
                 assert!(raw.trim_end().ends_with("data: [DONE]"), "{raw}");
                 create_message_stream(&raw)
