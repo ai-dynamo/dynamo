@@ -8,7 +8,6 @@ use prometheus::IntCounter;
 use crate::{
     kv_router::{
         KvRouter,
-        indexer::ApproximateRequestLease,
         metrics::RouterRequestMetrics,
         prefill_router::BYPASS_REMOTE_PREFILL_ANNOTATION,
         request_lease::{RequestAttemptLease, RequestAttemptRelease},
@@ -40,6 +39,7 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::{BookingHandle, RequestLifecycle};
 use dynamo_session_affinity::host::AffinityLease;
 use dynamo_slot_tracker::host::DecodeProgressUpdate;
+use dynamo_state_sync::indexer::ApproximateRequestLease;
 
 fn decode_progress_output_limit(request: &PreprocessedRequest, phase: RequestPhase) -> Option<u32> {
     let limit = request
