@@ -242,42 +242,42 @@ mod tests {
     #[serial_test::serial]
     fn worker_config_carries_the_common_settings() {
         // Every flag that `worker_config` maps, at a value that is not its default.
-        let args = TestArgs::try_parse_from([
-            "test",
-            "--request-plane",
-            "tcp",
-            "--namespace",
-            "ns",
-            "--component",
-            "custom",
-            "--endpoint",
-            "tokens",
-            "--endpoint-types",
-            "completions",
-            "--custom-jinja-template",
-            "template.jinja",
-            "--dyn-tool-call-parser",
-            "hermes",
-            "--dyn-reasoning-parser",
-            "qwen3",
-            "--exclude-tools-when-tool-choice-none",
-            "false",
-            "--disaggregation-mode",
-            "decode",
-            "--route-to-encoder",
-            "--enable-rl",
-            // Not mapped: the backend resolves it.
-            "--dyn-structural-tag",
-        ])
-        .unwrap();
+        // The suffix would append to the namespace while the flags are parsed.
+        let args = temp_env::with_vars([("DYN_NAMESPACE_WORKER_SUFFIX", None::<&str>)], || {
+            TestArgs::try_parse_from([
+                "test",
+                "--request-plane",
+                "tcp",
+                "--namespace",
+                "ns",
+                "--component",
+                "custom",
+                "--endpoint",
+                "tokens",
+                "--endpoint-types",
+                "completions",
+                "--custom-jinja-template",
+                "template.jinja",
+                "--dyn-tool-call-parser",
+                "hermes",
+                "--dyn-reasoning-parser",
+                "qwen3",
+                "--exclude-tools-when-tool-choice-none",
+                "false",
+                "--disaggregation-mode",
+                "decode",
+                "--route-to-encoder",
+                "--enable-rl",
+                // Not mapped: the backend resolves it.
+                "--dyn-structural-tag",
+            ])
+            .unwrap()
+        });
         assert!(args.common.structural_tag(false).is_some());
         let config = args.common.worker_config();
         assert!(config.structural_tag.is_none());
         assert_eq!(config.runtime.request_plane.as_deref(), Some("tcp"));
-        // `DYN_NAMESPACE_WORKER_SUFFIX` would append to the namespace.
-        if std::env::var_os("DYN_NAMESPACE_WORKER_SUFFIX").is_none() {
-            assert_eq!(config.namespace, "ns");
-        }
+        assert_eq!(config.namespace, "ns");
         assert_eq!(config.component, "custom");
         assert_eq!(config.endpoint, "tokens");
         assert_eq!(config.endpoint_types, "completions");
