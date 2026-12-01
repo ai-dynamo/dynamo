@@ -2126,10 +2126,10 @@ pub struct OpenAIPreprocessor {
     video_routing_processor: Option<mm_routing::VideoRoutingProcessor>,
     /// Image-placeholder token id the routing-side sequence fills per image.
     /// Resolved from `config.json`'s `image_token_id` field when present,
-    /// otherwise falls back to the `ModelProcessorSpec` registry value. This
-    /// is the id the backend's HF processor emits in the expanded sequence
-    /// (per-patch token for Qwen-VL families, the single placeholder for
-    /// LLaVA), so block hashes align bit-for-bit with the worker.
+    /// otherwise falls back to the image processor's placeholder. This is the
+    /// id the backend's HF processor emits in the expanded sequence (the
+    /// per-patch token for Qwen-VL families), so block hashes align
+    /// bit-for-bit with the worker.
     ///
     /// `None` disables MM-aware routing for this model and the router falls
     /// back to text-prefix routing.
@@ -14216,71 +14216,6 @@ mod tests {
     impl Tokenizer for RoutingTestTokenizer {}
 
     #[cfg(feature = "mm-routing")]
-    struct ReferenceK3Tokenizer;
-
-    #[cfg(feature = "mm-routing")]
-    impl llm_tokenizer::traits::Encoder for ReferenceK3Tokenizer {
-        fn encode(
-            &self,
-            input: &str,
-            _add_special_tokens: bool,
-        ) -> anyhow::Result<llm_tokenizer::Encoding> {
-            Ok(llm_tokenizer::Encoding::Plain(
-                input.bytes().map(|byte| 1000 + u32::from(byte)).collect(),
-            ))
-        }
-
-        fn encode_batch(
-            &self,
-            inputs: &[&str],
-            add_special_tokens: bool,
-        ) -> anyhow::Result<Vec<llm_tokenizer::Encoding>> {
-            inputs
-                .iter()
-                .map(|input| self.encode(input, add_special_tokens))
-                .collect()
-        }
-    }
-
-    #[cfg(feature = "mm-routing")]
-    impl llm_tokenizer::traits::Decoder for ReferenceK3Tokenizer {
-        fn decode(&self, _token_ids: &[u32], _skip_special_tokens: bool) -> anyhow::Result<String> {
-            Ok(String::new())
-        }
-    }
-
-    #[cfg(feature = "mm-routing")]
-    impl llm_tokenizer::traits::Tokenizer for ReferenceK3Tokenizer {
-        fn vocab_size(&self) -> usize {
-            0
-        }
-
-        fn get_special_tokens(&self) -> &llm_tokenizer::SpecialTokens {
-            static EMPTY: std::sync::LazyLock<llm_tokenizer::SpecialTokens> =
-                std::sync::LazyLock::new(llm_tokenizer::SpecialTokens::default);
-            &EMPTY
-        }
-
-        fn token_to_id(&self, token: &str) -> Option<u32> {
-            match token {
-                "<|media_begin|>" => Some(163602),
-                "<|media_content|>" => Some(163603),
-                "<|media_end|>" => Some(163604),
-                "<|media_pad|>" => Some(163605),
-                _ => None,
-            }
-        }
-
-        fn id_to_token(&self, _id: u32) -> Option<String> {
-            None
-        }
-
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-    }
-
-    #[cfg(feature = "mm-routing")]
     #[test]
     fn kimi_k3_routing_replacement_includes_dimensions_and_structural_tokens() {
         let tokenizer = RoutingTestTokenizer {
@@ -14447,65 +14382,6 @@ mod tests {
 
     #[cfg(feature = "mm-routing")]
     #[test]
-    fn kimi_k3_exact_prompt_length_matches_upstream_processor_replacement() {
-        use llm_multimodal::vision::{PreProcessorConfig, VisionProcessorRegistry};
-
-        let config = serde_json::json!({
-            "model_type": "kimi_k3",
-            "media_placeholder_token_id": 163605
-        });
-        let reference_tokenizer = ReferenceK3Tokenizer;
-        let metadata = llm_multimodal::ModelMetadata {
-            model_id: "moonshotai/Kimi-K3",
-            tokenizer: &reference_tokenizer,
-            config: &config,
-        };
-        let registry = llm_multimodal::ModelRegistry::new();
-        let spec = registry.lookup(&metadata).unwrap();
-        let vision_registry = VisionProcessorRegistry::with_defaults();
-        let processor = vision_registry
-            .find("moonshotai/Kimi-K3", Some("kimi_k3"))
-            .unwrap();
-        let image = image::DynamicImage::new_rgb8(320, 240);
-        let processed = processor
-            .preprocess(&[image], &PreProcessorConfig::default())
-            .unwrap();
-        let reference_replacements = spec.prompt_replacements(&metadata, &processed).unwrap();
-        let reference_replacement = &reference_replacements[0];
-
-        let tokenizer = RoutingTestTokenizer {
-            atomic_controls: true,
-            fail_plain_text: false,
-        };
-        let layout = resolve_routing_image_prompt_layout(
-            &tokenizer,
-            mm_routing::image::ImagePromptKind::KimiK3,
-            None,
-        )
-        .unwrap();
-        let image_entry = MmImageEntry {
-            mm_hash: 0x1234,
-            width: 320,
-            height: 240,
-        };
-        let (expanded, expanded_prompt_len) = expand_mm_routing_tokens(
-            &tokenizer,
-            layout,
-            None,
-            163605,
-            &[image_entry],
-            &processed.feature_token_counts,
-            &[7, 163605, 8],
-        )
-        .unwrap();
-
-        let reference_prompt_len = 2 + reference_replacement.tokens.len();
-        assert_eq!(expanded_prompt_len, reference_prompt_len);
-        assert_eq!(expanded.len(), reference_prompt_len);
-    }
-
-    #[cfg(feature = "mm-routing")]
-    #[test]
     fn kimi_k3_plain_text_encode_failure_is_routing_only() {
         let tokenizer = RoutingTestTokenizer {
             atomic_controls: true,
@@ -14590,8 +14466,7 @@ mod tests {
     #[cfg(feature = "mm-routing")]
     #[test]
     fn exact_routing_rejects_image_placeholder_count_mismatch() {
-        let model_dir = tempfile::tempdir().unwrap();
-        std::fs::write(model_dir.path().join("preprocessor_config.json"), "{}").unwrap();
+        let model_dir = mm_routing::dmm::tests::qwen3_vl_model_dir();
         let counter = mm_routing::image::ImageRoutingProcessor::try_new(
             "Qwen/Qwen3-VL-2B-Instruct",
             Some("qwen3_vl"),

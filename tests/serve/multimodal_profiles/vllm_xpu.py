@@ -43,7 +43,7 @@ VLLM_TOPOLOGY_SCRIPTS: dict[str, str] = {
     "agg": "xpu/agg_multimodal_xpu.sh",
     "agg_video": "xpu/agg_multimodal_xpu.sh",
     # Aggregated MM-aware router. Default uses the Rust frontend with the
-    # `lightseek-mm` feature; the `_chat_processor` variant uses the vLLM
+    # `mm-routing` feature; the `_chat_processor` variant uses the vLLM
     # Python preprocessor (`--dyn-chat-processor=vllm`) to enable the
     # DYNAMO_MM_TRANSFER shm/NIXL pre-rendered mm_kwargs delivery channel.
     "agg_router": "xpu/agg_multimodal_router_xpu.sh",

@@ -25,7 +25,7 @@ fn preprocessor(model_dir: &std::path::Path) -> Arc<OpenAIPreprocessor> {
 
 #[test]
 fn glm_routing_matches_shared_layout_and_keeps_delimiters() {
-    let dir = mm_routing::glm5_next::tests::model_dir();
+    let dir = mm_routing::dmm::tests::glm5_next_model_dir();
     let preprocessor = preprocessor(dir.path());
     assert_eq!(preprocessor.routing_image_token_id, Some(154854));
     let ids = [7, 154830, 154854, 154831, 8, 154830, 154854, 154831, 9];
@@ -111,7 +111,7 @@ fn glm_routing_matches_shared_layout_and_keeps_delimiters() {
 
 #[test]
 fn glm_count_and_layout_failures_disable_exact_routing() {
-    let dir = mm_routing::glm5_next::tests::model_dir();
+    let dir = mm_routing::dmm::tests::glm5_next_model_dir();
     let preprocessor = preprocessor(dir.path());
     for (width, height) in [(0, 448), (448, 0), (u32::MAX, u32::MAX)] {
         let entries = [MmRoutingEntry::Image {
@@ -156,7 +156,7 @@ async fn glm_gather_installs_routing_and_hashes_atomically() {
         "uuid",
         "unsupported_config",
     ] {
-        let dir = mm_routing::glm5_next::tests::model_dir();
+        let dir = mm_routing::dmm::tests::glm5_next_model_dir();
         if matches!(case, "count_failure" | "unsupported_config") {
             let path = dir.path().join("processor_config.json");
             let mut config: serde_json::Value =

@@ -56,7 +56,7 @@ def test_registry_miss_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_missing_binding_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(llm_worker, "resolve_routing_image_token_id", None)
 
-    assert _resolve_image_token_id("kimi_k25", _config()) is None
+    assert _resolve_image_token_id("qwen3_vl_moe", _config()) is None
 
 
 @pytest.mark.parametrize("model_type", ["llava_next", "step3p7_vl", "unknown_vlm"])

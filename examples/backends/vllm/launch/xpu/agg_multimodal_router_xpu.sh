@@ -2,16 +2,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Lightseek-powered exact MM-aware routing.
+# Exact MM-aware routing.
 #
 # Architecture:
 #   HTTP client
 #     -> Rust frontend
-#          - resolves the image-placeholder token id via lightseek's
-#            per-model ModelProcessorSpec (Qwen3-VL, Qwen2.5-VL, Qwen2-VL,
-#            LLaVA-NeXT, LLaVA-1.5, Phi-3-vision, Llama-4, Kimi-K2.5);
-#            each spec reads the appropriate config.json field
-#          - lightseek `calculate_num_tokens(W,H)` per image (header-only fetch)
+#          - resolves the image-placeholder token id from the model's
+#            dynamo-multimodal planner (Qwen-VL, Kimi-K3, GLM-5.3-Flash) or
+#            the Nemotron adapter
+#          - per-image token-count math (header-only fetch for W,H)
 #          - expands placeholder -> N copies in routing_token_ids
 #          - hashes URL (xxh3) -> u64 -> 64-char hex -> extra_args["mm_hashes"]
 #          - builds block_mm_infos and feeds the KV router
@@ -21,7 +20,7 @@
 #            the router's routing-side block hashes -> bit-exact cache hits
 #
 # Build prerequisite (run once inside the dynamo dev container):
-#   cd /workspace/lib/bindings/python && maturin develop --release --features lightseek-mm
+#   cd /workspace/lib/bindings/python && maturin develop --release --features mm-routing
 #
 # Run inside the dynamo container that already has /workspace mounted.
 

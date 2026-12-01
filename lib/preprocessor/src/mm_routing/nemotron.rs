@@ -6,7 +6,7 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Result, anyhow, bail, ensure};
-use llm_multimodal::vision::PreProcessorConfig;
+use serde::Deserialize;
 
 use super::{
     NemotronVideoProcessorContract, VideoRoutingInput, VideoRoutingReplacement,
@@ -37,9 +37,17 @@ pub(crate) struct NemotronImageTokenCounter {
     max_num_patches: usize,
 }
 
+/// The `preprocessor_config.json` values that must agree with `config.json`.
+#[derive(Deserialize)]
+pub(crate) struct NemotronProcessorConfig {
+    patch_size: Option<usize>,
+    image_size: Option<usize>,
+    downsample_ratio: Option<f64>,
+}
+
 impl NemotronImageTokenCounter {
     pub(crate) fn try_from_configs(
-        processor_config: &PreProcessorConfig,
+        processor_config: &NemotronProcessorConfig,
         model_config: &serde_json::Value,
     ) -> Result<Self> {
         ensure!(
@@ -84,19 +92,19 @@ impl NemotronImageTokenCounter {
         // These duplicate values are not used by vLLM's dynamic path, but a
         // disagreement is a useful indication that the checkpoint's processor
         // contract changed. Fail closed rather than route approximately.
-        if processor_config.patch_size.is_some() {
+        if let Some(configured_patch_size) = processor_config.patch_size {
             ensure!(
-                processor_config.get_patch_size(0) == patch_size,
+                configured_patch_size == patch_size,
                 "preprocessor and model patch_size values disagree"
             );
         }
-        if let Some(configured_image_size) = processor_config.get_extra::<usize>("image_size") {
+        if let Some(configured_image_size) = processor_config.image_size {
             ensure!(
                 configured_image_size == image_size,
                 "preprocessor and model image_size values disagree"
             );
         }
-        if let Some(configured_ratio) = processor_config.get_extra::<f64>("downsample_ratio") {
+        if let Some(configured_ratio) = processor_config.downsample_ratio {
             ensure!(
                 (configured_ratio - downsample_ratio).abs() < f64::EPSILON,
                 "preprocessor and model downsample_ratio values disagree"
@@ -765,16 +773,13 @@ mod tests {
         })
     }
 
-    fn processor_config() -> PreProcessorConfig {
-        PreProcessorConfig::from_json(
-            &serde_json::json!({
-                "image_processor_type": "NemotronH_Nano_Omni_Reasoning_V3ImageProcessor",
-                "image_size": 512,
-                "patch_size": 16,
-                "downsample_ratio": 0.5
-            })
-            .to_string(),
-        )
+    fn processor_config() -> NemotronProcessorConfig {
+        serde_json::from_value(serde_json::json!({
+            "image_processor_type": "NemotronH_Nano_Omni_Reasoning_V3ImageProcessor",
+            "image_size": 512,
+            "patch_size": 16,
+            "downsample_ratio": 0.5
+        }))
         .unwrap()
     }
 

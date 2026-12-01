@@ -93,7 +93,7 @@ Key settings include:
 | `DYN_HTTP_PORT` | Frontend HTTP port |
 | `DYN_SYSTEM_PORT` | Dynamo runtime port |
 
-The routing path supports Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Kimi K2.5, and Kimi K2.6 model families. Other models fall back to text-prefix routing.
+The routing path supports Qwen2-VL, Qwen2.5-VL, and Qwen3-VL model families. Other models fall back to text-prefix routing.
 
 Current limitations:
 
