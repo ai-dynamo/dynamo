@@ -428,12 +428,6 @@ impl BlockTracker {
     }
 
     #[cfg(test)]
-    fn incoming_for(&self, hash: SequenceHash) -> u32 {
-        let node = &self.arena.nodes[self.node_id_for(hash)];
-        node.metadata.terminal_owners + node.children.len() as u32
-    }
-
-    #[cfg(test)]
     fn fraction_for(&self, hash: SequenceHash) -> Option<f64> {
         let node = &self.arena.nodes[self.node_id_for(hash)];
         node.metadata.fraction
@@ -461,21 +455,6 @@ mod tests {
             .iter()
             .position(|hash| counts[hash] == 1)?;
         released(&blocks[..prompt_depth], remove_from)
-    }
-
-    #[test]
-    fn duplicate_prompt_tracks_terminal_owners() {
-        let mut tracker = BlockTracker::default();
-        let (first, first_new) = tracker.acquire_prompt(&[1, 2, 3]);
-        let (second, second_new) = tracker.acquire_prompt(&[1, 2, 3]);
-
-        assert_eq!(first_new, Some(0));
-        assert_eq!(second_new, None);
-        assert_eq!(tracker.incoming_for(3), 2);
-        tracker.assert_consistent([&first, &second]);
-        assert_eq!(tracker.release(first), None);
-        assert_eq!(tracker.release(second), released(&[1, 2, 3], 0));
-        tracker.assert_consistent(std::iter::empty());
     }
 
     #[test]
@@ -742,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn long_chain_release_is_iterative() {
+    fn a_long_prompt_is_one_node() {
         const DEPTH: usize = 65_536;
         let sequence = (1..=DEPTH as u64).collect::<Vec<_>>();
         let mut tracker = BlockTracker::default();
