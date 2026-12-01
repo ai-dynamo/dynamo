@@ -138,16 +138,6 @@ impl LpxEngine {
         }
     }
 
-    /// Resolves, with the error the sidecar exits with, once the engine's
-    /// load has stayed unavailable for [`load::STALENESS_LIMIT`].
-    pub async fn load_lost(&self) -> DynamoError {
-        self.load_lost.cancelled().await;
-        engine_shutdown(format!(
-            "Routing load remained unavailable for {} seconds; withdrawing worker",
-            load::STALENESS_LIMIT.as_secs_f64()
-        ))
-    }
-
     /// Waits for the engine to be ready, identifies it, and builds the
     /// engine and the worker configuration that serves it. Waits up to
     /// `transport.startup_deadline`.
@@ -414,6 +404,16 @@ impl LLMEngine for LpxEngine {
         }
         tracing::info!("LPX sidecar shutdown complete");
         Ok(())
+    }
+
+    /// Resolves once the engine's load has stayed unavailable for
+    /// [`load::STALENESS_LIMIT`].
+    async fn engine_lost(&self) -> DynamoError {
+        self.load_lost.cancelled().await;
+        engine_shutdown(format!(
+            "Routing load remained unavailable for {} seconds; withdrawing worker",
+            load::STALENESS_LIMIT.as_secs_f64()
+        ))
     }
 
     /// Polls the load of an engine that reported load at startup, publishing
