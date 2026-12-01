@@ -1513,6 +1513,15 @@ impl ModelDeploymentCard {
                     }
                 }
 
+                // A `/generate` format reads engine facts from the selected card,
+                // so workers that report different ones must not share a
+                // WorkerSet. Absent on existing deployments, whose checksums stay.
+                append_runtime_contract_checksum(
+                    &mut bytes_to_hash,
+                    &self.runtime_config,
+                    crate::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY,
+                );
+
                 // Tower/connector LoRA changes vLLM's multimodal cache identity.
                 // Isolate such workers from the default/missing=false WorkerSet
                 // without changing checksums for existing deployments.
@@ -1542,6 +1551,13 @@ impl ModelDeploymentCard {
                     crate::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
                 ) {
                     bytes_to_hash.extend_from_slice(b"\0custom_json_v1\0true");
+                }
+
+                // Nor can Generate content_parts, which older workers drop.
+                if self.runtime_config.runtime_flag_enabled(
+                    crate::local_model::runtime_config::VLLM_GENERATE_CONTENT_PARTS_CAPABILITY,
+                ) {
+                    bytes_to_hash.extend_from_slice(b"\0vllm_generate_content_parts\0true");
                 }
 
                 // The Qwen video contract is resolved per cohort, not per card.
@@ -4140,6 +4156,14 @@ mod ownership_tests {
             .insert(capability.into(), true.into());
         assert_eq!(missing.mdcsum(), disabled.mdcsum());
         assert_ne!(missing.mdcsum(), enabled.mdcsum());
+
+        // Older workers drop Generate content_parts, so they never share a set either.
+        let mut content_parts = ModelDeploymentCard::with_name_only("model");
+        content_parts.runtime_config.runtime_data.insert(
+            crate::local_model::runtime_config::VLLM_GENERATE_CONTENT_PARTS_CAPABILITY.into(),
+            true.into(),
+        );
+        assert_ne!(missing.mdcsum(), content_parts.mdcsum());
     }
 
     #[test]

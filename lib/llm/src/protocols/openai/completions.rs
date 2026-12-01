@@ -597,6 +597,14 @@ impl OpenAIOutputOptionsProvider for NvCreateCompletionRequest {
 /// allowing us to validate the data.
 impl ValidateRequest for NvCreateCompletionRequest {
     fn validate(&self) -> Result<(), anyhow::Error> {
+        self.validate_with_max_logprobs(validate::MAX_LOGPROBS)
+    }
+}
+
+impl NvCreateCompletionRequest {
+    /// [`ValidateRequest::validate`], with `logprobs` checked against
+    /// `max_logprobs` (the serving model's limit) instead of the default.
+    pub fn validate_with_max_logprobs(&self, max_logprobs: u8) -> Result<(), anyhow::Error> {
         validate::validate_no_unsupported_fields(&self.unsupported_fields)?;
         validate::validate_guided_decoding(self)?;
         validate::validate_model(&self.inner.model)?;
@@ -631,7 +639,7 @@ impl ValidateRequest for NvCreateCompletionRequest {
         )?;
         // none for stream
         // none for stream_options
-        validate::validate_logprobs(self.inner.logprobs)?;
+        validate::validate_max_logprobs("Logprobs", self.inner.logprobs, max_logprobs)?;
         // none for echo
         validate::validate_stop(&self.inner.stop)?;
         validate::validate_presence_penalty(self.inner.presence_penalty)?;
@@ -647,7 +655,14 @@ impl ValidateRequest for NvCreateCompletionRequest {
         validate::validate_min_p(self.get_min_p())?;
         validate::validate_top_k(self.get_top_k())?;
         // Cross-field validation
-        validate::validate_n_with_temperature(self.inner.n, self.inner.temperature)?;
+        // `nvext.greed_sampling` runs the request at temperature 0, so check that value.
+        let greedy = self.nvext.as_ref().and_then(|nvext| nvext.greed_sampling) == Some(true);
+        let temperature = if greedy {
+            Some(0.0)
+        } else {
+            self.inner.temperature
+        };
+        validate::validate_n_with_temperature(self.inner.n, temperature)?;
         // total choices validation for completions batch requests
         validate::validate_total_choices(
             get_prompt_batch_size(&self.inner.prompt),

@@ -802,12 +802,24 @@ impl OpenAIOutputOptionsProvider for NvCreateChatCompletionRequest {
 /// allowing us to validate the data.
 impl ValidateRequest for NvCreateChatCompletionRequest {
     fn validate(&self) -> Result<(), anyhow::Error> {
+        self.validate_with_max_top_logprobs(validate::MAX_TOP_LOGPROBS)
+    }
+}
+
+impl NvCreateChatCompletionRequest {
+    /// [`ValidateRequest::validate`], with `top_logprobs` checked against
+    /// `max_top_logprobs` (the serving model's limit) instead of the OpenAI
+    /// limit.
+    pub fn validate_with_max_top_logprobs(
+        &self,
+        max_top_logprobs: u8,
+    ) -> Result<(), anyhow::Error> {
         // Direct Rust callers must obey the same custom-format admission and
         // tool-choice contract as HTTP, without changing their replay payload.
         if self.inner.has_custom_tools() {
             let mut normalized = self.clone();
             normalized.inner.normalize_custom_tools()?;
-            return ValidateRequest::validate(&normalized);
+            return normalized.validate_with_max_top_logprobs(max_top_logprobs);
         }
         validate::validate_no_unsupported_fields(&self.unsupported_fields)?;
         validate::validate_guided_decoding(self)?;
@@ -820,7 +832,7 @@ impl ValidateRequest for NvCreateChatCompletionRequest {
         validate::validate_frequency_penalty(self.inner.frequency_penalty)?;
         validate::validate_logit_bias(&self.inner.logit_bias)?;
         // none for logprobs
-        validate::validate_top_logprobs(self.inner.top_logprobs)?;
+        validate::validate_max_logprobs("Top_logprobs", self.inner.top_logprobs, max_top_logprobs)?;
         // `max_tokens` is deprecated but still accepted as a fallback for
         // `max_completion_tokens`, so it must be validated too.
         #[allow(deprecated)]
@@ -862,7 +874,14 @@ impl ValidateRequest for NvCreateChatCompletionRequest {
         validate::validate_min_p(self.get_min_p())?;
         validate::validate_top_k(self.get_top_k())?;
         // Cross-field validation
-        validate::validate_n_with_temperature(self.inner.n, self.inner.temperature)?;
+        // `nvext.greed_sampling` runs the request at temperature 0, so check that value.
+        let greedy = self.nvext.as_ref().and_then(|nvext| nvext.greed_sampling) == Some(true);
+        let temperature = if greedy {
+            Some(0.0)
+        } else {
+            self.inner.temperature
+        };
+        validate::validate_n_with_temperature(self.inner.n, temperature)?;
         validate::validate_continue_final_message(
             self.common.add_generation_prompt,
             self.common.continue_final_message,
@@ -1018,6 +1037,37 @@ mod tests {
             assert!(
                 sampling.guided_decoding.is_none(),
                 "{extra} sets no constraint, so guided decoding must not be engaged",
+            );
+        }
+    }
+
+    #[test]
+    fn test_greed_sampling_forces_temperature_zero() {
+        for (extra, expected_temperature, expected_top_p) in [
+            (
+                json!({"nvext": {"greed_sampling": true}, "temperature": 0.7, "top_p": 0.9}),
+                Some(0.0),
+                None,
+            ),
+            (
+                json!({"nvext": {"greed_sampling": true}, "temperature": 0.0}),
+                Some(0.0),
+                None,
+            ),
+            (json!({"nvext": {"greed_sampling": true}}), Some(0.0), None),
+            (
+                json!({"nvext": {"greed_sampling": false}, "temperature": 0.7, "top_p": 0.9}),
+                Some(0.7),
+                Some(0.9),
+            ),
+        ] {
+            let sampling = chat_request_with(&extra)
+                .extract_sampling_options()
+                .unwrap_or_else(|e| panic!("{extra} must be valid, got: {e}"));
+            assert_eq!(
+                (sampling.temperature, sampling.top_p),
+                (expected_temperature, expected_top_p),
+                "{extra}"
             );
         }
     }
