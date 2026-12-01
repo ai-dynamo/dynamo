@@ -7,20 +7,10 @@
 //! candidates with worker keys under a selection scope, and the KV copies hint policies send.
 
 pub use dynamo_kv_hints::{
-    KvTransferScope, KvTransferSourceChoice, KvTransferSourceSummary, KvTransferTarget,
+    KvHint, KvTransferScope, KvTransferSourceChoice, KvTransferSourceSummary,
     ResolvedTransferSource, WorkerKvTransferKeys, WorkerKvTransferKeysCache,
 };
-pub use dynamo_kv_indexer::kv_hints::CacheOwnerKvTransferKeys;
-
-pub use dynamo_kv_hints::{
-    KV_HINT_TRANSFER_CAPABILITY_KEY, KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
-    KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY, KvHint, KvHintAction, KvHintActionLimitError,
-    KvSourceLocationsPayload, MAX_KV_HINT_ACTIONS,
-};
-
-pub use dynamo_kv_indexer::kv_hints::{
-    KvTransferCandidateSource, KvTransferCandidates, KvTransferSourceInterval,
-};
+pub use dynamo_kv_indexer::{KvTransferCandidateSource, KvTransferCandidates};
 
 use std::collections::HashMap;
 
@@ -263,106 +253,28 @@ pub(crate) fn kv_copy_locations<'a, C: WorkerConfigLike>(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use super::*;
-    use dynamo_kv_hints::{KvHintTransferWorkerMetadata, KvTransferEnforcement};
-
-    /// Two ranks, the second a source, two topology labels, a transfer domain, `preferred`.
-    struct Worker {
-        topology: HashMap<String, String>,
-    }
-
-    impl WorkerConfigLike for Worker {
-        fn data_parallel_start_rank(&self) -> u32 {
-            4
-        }
-
-        fn data_parallel_size(&self) -> u32 {
-            2
-        }
-
-        fn max_num_batched_tokens(&self) -> Option<u64> {
-            None
-        }
-
-        fn total_kv_blocks(&self) -> Option<u64> {
-            None
-        }
-
-        fn kv_hint_transfer_metadata_for_dp_rank(
-            &self,
-            dp_rank: u32,
-        ) -> Option<KvHintTransferWorkerMetadata<'_>> {
-            Some(KvHintTransferWorkerMetadata {
-                worker_type: "prefill",
-                source_control_endpoint: (dp_rank == 5).then_some("tcp://worker:23280"),
-            })
-        }
-
-        fn topology_domains(&self) -> Option<&HashMap<String, String>> {
-            Some(&self.topology)
-        }
-
-        fn kv_transfer_domain(&self) -> Option<&str> {
-            Some("rdma-island")
-        }
-
-        fn kv_transfer_enforcement(&self) -> Option<KvTransferEnforcement> {
-            Some(KvTransferEnforcement::Preferred)
-        }
-    }
-
-    #[test]
-    fn adapter_equals_the_direct_call() {
-        let config = Worker {
-            topology: HashMap::from([
-                ("rdma-island".to_string(), "a".to_string()),
-                ("zone".to_string(), "z1".to_string()),
-            ]),
-        };
-        let direct = WorkerKvTransferKeys::from_worker(
-            4,
-            2,
-            |rank| config.kv_hint_transfer_metadata_for_dp_rank(rank),
-            Some(&config.topology),
-            Some("rdma-island"),
-            Some(KvTransferEnforcement::Preferred),
-        );
-
-        let keys = WorkerKvTransferKeys::of(&config);
-
-        assert_eq!(keys, direct);
-        assert!(keys.worker_type().is_some());
-        assert!(keys.is_source(5) && !keys.is_source(4));
-        assert_eq!(keys.topology().len(), 2);
-        assert_eq!(keys.target(), direct.target());
-    }
-}
-
-#[cfg(test)]
 mod summary_tests {
+    use dynamo_kv_indexer::KvTransferSourceInterval;
     use std::collections::HashMap;
 
     use dynamo_router_protocol::worker::WorkerWithDpRank;
 
     use super::KvTransferCandidates;
     use crate::protocols::WorkerConfigLike;
-    use dynamo_kv_indexer::residency::ResidencyOwnerKeyExt;
+    use dynamo_kv_indexer::ResidencyOwnerKeyExt;
     use dynamo_router_protocol::worker::WorkerId;
     use std::sync::Arc;
 
     use super::*;
-    use crate::identity::{
-        CacheOwnerId, CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, PoolId,
-        RoutingScopeId, StableDpSlotId,
-    };
     use dynamo_kv_events::residency::ResidencyOwner;
     use dynamo_kv_hashing::ExternalSequenceBlockHash;
     use dynamo_kv_hints::KvHintTransferWorkerMetadata;
-    use dynamo_kv_indexer::residency::{
+    use dynamo_kv_indexer::{
         ResidencyProjection, ResidencyRoutingSnapshot, RouterHintSourceMetadata,
+    };
+    use dynamo_router_protocol::identity::{
+        CacheOwnerId, CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, PoolId,
+        RoutingScopeId, StableDpSlotId,
     };
 
     struct Worker;

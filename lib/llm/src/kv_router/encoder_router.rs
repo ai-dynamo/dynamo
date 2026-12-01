@@ -22,10 +22,10 @@ use dynamo_runtime::{
     protocols::{EndpointId, annotated::Annotated, maybe_error::MaybeError},
 };
 
-use crate::discovery::{WorkerSetTarget, WorkerSetTargetId};
-use crate::protocols::common::{
+use crate::discovery::{RouterTargetState, WorkerSetTarget, WorkerSetTargetId};
+use dynamo_frontend_protocols::worker::{
     llm_backend::{LLMEngineOutput, PreprocessedRequest},
-    preprocessor::TraceLink,
+    preprocessor::{MultimodalData, TraceLink},
 };
 
 type EncodePushRouter = PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>;
@@ -77,6 +77,21 @@ impl Drop for EncoderRouter {
 }
 
 impl EncoderRouter {
+    pub(crate) fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
+        let current_target = self.target.lock();
+        if current_target.is_none() {
+            return inspect(RouterTargetState::Absent);
+        }
+        // Activation and target changes publish under the same lock.
+        if self.lifecycle_state() != EncoderLifecycleState::Active {
+            return inspect(RouterTargetState::Pending);
+        }
+        match &self.target_tx {
+            Some(target_tx) => inspect(RouterTargetState::Active(target_tx.borrow().as_ref())),
+            None => inspect(RouterTargetState::Active(None)),
+        }
+    }
+
     /// Returns `None` when this router does not target the group, and an empty
     /// set when it targets the endpoint but its binding is not yet available.
     pub(crate) fn available_worker_ids_for(
@@ -342,10 +357,13 @@ impl EncoderRouter {
     fn should_encode(request: &PreprocessedRequest) -> bool {
         !request.is_probe
             && request.encoder_result.is_none()
-            && request
-                .multi_modal_data
-                .as_ref()
-                .is_some_and(|media| media.values().any(|items| !items.is_empty()))
+            && request.multi_modal_data.as_ref().is_some_and(|media| {
+                media.values().any(|items| !items.is_empty())
+                    && !media
+                        .values()
+                        .flatten()
+                        .any(|item| matches!(item, MultimodalData::Json(_)))
+            })
     }
 
     async fn consume_encode_stream(
@@ -455,9 +473,9 @@ mod tests {
     };
 
     use crate::discovery::CommittedWorkerSetTarget;
-    use crate::model_card::ModelDeploymentCard;
-    use crate::protocols::common::preprocessor::MultimodalData;
-    use crate::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_frontend_protocols::worker::preprocessor::MultimodalData;
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_model_card::model_card::ModelDeploymentCard;
 
     use super::*;
 
@@ -490,6 +508,17 @@ mod tests {
                 request.context(),
             ))
         }
+    }
+
+    #[test]
+    fn opaque_json_skips_the_encoder_even_when_mixed_with_media() {
+        let mut request = multimodal_request();
+        assert!(EncoderRouter::should_encode(&request));
+        request.multi_modal_data.as_mut().unwrap().insert(
+            "chemistry".into(),
+            vec![MultimodalData::Json(serde_json::json!({"atoms":["C"]}))],
+        );
+        assert!(!EncoderRouter::should_encode(&request));
     }
 
     fn multimodal_request() -> PreprocessedRequest {
@@ -647,6 +676,7 @@ mod tests {
                 generation,
                 card: card.clone(),
                 admitted_ids,
+                excludes_images: false,
             })
         };
         let router = EncoderRouter::new("model".into(), namespace);

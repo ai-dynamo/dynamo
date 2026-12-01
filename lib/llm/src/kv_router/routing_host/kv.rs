@@ -164,7 +164,7 @@ impl RoutingHost {
                         state.store_request_lifecycle(lifecycle);
                     } else {
                         lifecycle.abort(Some(
-                            crate::protocols::common::preprocessor::owned_abort_error(
+                            dynamo_frontend_protocols::request_state::migration::owned_abort_error(
                                 error.as_ref(),
                             ),
                         ));
@@ -536,6 +536,11 @@ impl RoutingHost {
         // The router owns the KV hint: the selection's hint policies composed it for this attempt
         // and worker, so it replaces any hint the request carried, and a retry replaces it again.
         backend_input.kv_hint = selection.kv_hint;
+        // Stamped after admission, so the request's time in the router queue counts too.
+        backend_input.stamp_elapsed_since_arrival();
+        if let Some(priority) = selection.backend_priority {
+            backend_input.routing_mut().priority = Some(priority);
+        }
         let updated_request = context.map(|_| backend_input);
         guard.begin_dispatch(&phase_label, updated_request.content());
 
