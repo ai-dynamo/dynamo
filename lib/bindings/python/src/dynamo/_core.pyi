@@ -397,7 +397,8 @@ class Client:
 
     async def wait_for_instances(self) -> List[int]:
         """
-        Wait for instances to be available for work and return their IDs.
+        Wait for instances that automatic routing can select and return their IDs.
+        An instance that is discovered but unready does not end the wait.
 
         Returns:
             A list of instance IDs that are available for work

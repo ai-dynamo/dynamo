@@ -62,7 +62,7 @@ async fn wait_for_min_initial_workers(
     let mut instances = client.instance_dispatch_watcher();
     let shutdown = client.endpoint.drt().primary_token();
     tokio::select! {
-        result = instances.wait_for(|instances| instances.ids.len() >= min_initial_workers) => {
+        result = instances.wait_for(|instances| instances.ids().len() >= min_initial_workers) => {
             result.map(|_| ()).map_err(|_| {
                 anyhow::anyhow!(
                     "instance watcher closed before {} workers appeared for endpoint {}",

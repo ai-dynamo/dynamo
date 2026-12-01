@@ -32,6 +32,16 @@ impl RoutingHost {
                 let target = target_constraint.ok_or_else(|| {
                     invalid_argument("Direct routing requires an exact affinity or request target")
                 })?;
+                // Direct sends to the worker the caller chose and to no other. A worker that
+                // local fault detection has inhibited is refused like one that has left.
+                self.inner
+                    .ensure_dispatchable(target.worker_id)
+                    .map_err(|error| {
+                        DynamoError::builder()
+                            .error_type(ErrorType::CannotConnect)
+                            .message(error.to_string())
+                            .build()
+                    })?;
                 Ok(HostedSelection {
                     initial_worker: target.worker_id,
                     target_constraint: Some(target),
@@ -176,7 +186,6 @@ impl RoutingHost {
                 policy.select(
                     request.content(),
                     explicit.map(|pin| pin.worker_id),
-                    unready_pin.is_some(),
                     &live_worker_ids,
                     &free_worker_ids,
                 )

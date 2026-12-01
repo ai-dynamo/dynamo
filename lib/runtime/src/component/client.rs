@@ -131,12 +131,33 @@ pub struct RoutingInstanceCounts {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DispatchableInstances {
     /// Sorted IDs of discovered instances that local fault detection has not inhibited.
-    pub ids: Vec<u64>,
+    ids: Vec<u64>,
     /// Sorted subset of `ids` that is unready.
-    pub unready: Vec<u64>,
+    unready: Vec<u64>,
 }
 
 impl DispatchableInstances {
+    /// Build the set from IDs in any order. The IDs are sorted and deduplicated, and an
+    /// unready ID that is not in `ids` is dropped.
+    pub fn new(mut ids: Vec<u64>, mut unready: Vec<u64>) -> Self {
+        ids.sort_unstable();
+        ids.dedup();
+        unready.sort_unstable();
+        unready.dedup();
+        unready.retain(|id| ids.binary_search(id).is_ok());
+        Self { ids, unready }
+    }
+
+    /// The IDs of the dispatchable instances, sorted.
+    pub fn ids(&self) -> &[u64] {
+        &self.ids
+    }
+
+    /// The unready subset of [`Self::ids`], sorted.
+    pub fn unready(&self) -> &[u64] {
+        &self.unready
+    }
+
     pub fn contains(&self, instance_id: u64) -> bool {
         self.ids.binary_search(&instance_id).is_ok()
     }
@@ -938,7 +959,10 @@ impl Client {
         }
     }
 
-    /// Wait for at least one Instance to be available for this Endpoint
+    /// Wait for at least one discovered instance of this endpoint, ready or not.
+    ///
+    /// To wait for an instance that automatic routing can select, use
+    /// [`Self::wait_for_routable_instances`], as the Python `Client.wait_for_instances` does.
     pub async fn wait_for_instances(&self) -> Result<Vec<Instance>> {
         tracing::trace!(
             "wait_for_instances: Starting wait for endpoint: {}",
@@ -963,7 +987,8 @@ impl Client {
         Ok(instances)
     }
 
-    /// Wait for at least one discovered instance to be published as routable.
+    /// Wait for at least one discovered instance to be published as routable. An unready
+    /// instance does not end the wait.
     pub async fn wait_for_routable_instances(&self) -> Result<Vec<Instance>> {
         tracing::trace!(
             endpoint = %self.endpoint.id(),
@@ -1426,6 +1451,18 @@ mod tests {
         })
         .await
         .expect("expected instance availability state was not observed");
+    }
+
+    /// The lookups of `DispatchableInstances` are binary searches, so the set keeps its IDs
+    /// sorted and its unready IDs a subset, whatever a caller builds it from.
+    #[test]
+    fn dispatchable_instances_keep_their_ids_sorted_and_their_unready_ids_a_subset() {
+        let instances = DispatchableInstances::new(vec![8, 7, 7], vec![9, 8]);
+        assert_eq!(instances.ids(), [7, 8]);
+        assert_eq!(instances.unready(), [8]);
+        assert!(instances.contains(7) && instances.contains(8));
+        assert!(instances.is_unready(8));
+        assert!(!instances.contains(9) && !instances.is_unready(9));
     }
 
     #[test]

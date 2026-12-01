@@ -157,21 +157,36 @@ pub async fn runtime_config_watch(
     let (tx, rx) = watch::channel(HashMap::new());
 
     tokio::spawn(async move {
+        // The instance IDs that the last join was built from.
+        let mut joined_ids: Vec<WorkerId> = Vec::new();
         loop {
+            let mut configs_changed = false;
             tokio::select! {
                 _ = cancel_token.cancelled() => break,
                 _ = lifecycle.cancelled() => break,
                 _ = tx.closed() => break,
                 result = instance_ids_rx.changed() => { if result.is_err() { break; } }
-                result = configs_rx.changed() => { if result.is_err() { break; } }
+                result = configs_rx.changed() => {
+                    if result.is_err() { break; }
+                    configs_changed = true;
+                }
             }
 
-            let instances = instance_ids_rx.borrow_and_update().ids.clone();
+            {
+                // A worker that turns ready or unready republishes the instances with the
+                // same IDs. The join does not depend on readiness, so it has not changed.
+                let instances = instance_ids_rx.borrow_and_update();
+                if !configs_changed && instances.ids() == joined_ids {
+                    continue;
+                }
+                joined_ids.clear();
+                joined_ids.extend_from_slice(instances.ids());
+            }
             let configs = configs_rx.borrow_and_update().clone();
 
-            let ready: HashMap<WorkerId, ModelRuntimeConfig> = instances
-                .into_iter()
-                .filter_map(|id| configs.get(&id).map(|cfg| (id, cfg.clone())))
+            let ready: HashMap<WorkerId, ModelRuntimeConfig> = joined_ids
+                .iter()
+                .filter_map(|id| configs.get(id).map(|cfg| (*id, cfg.clone())))
                 .collect();
 
             // Only send if the joined result actually changed, to avoid waking
