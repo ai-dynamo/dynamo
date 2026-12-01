@@ -21,8 +21,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::utils::zmq::multipart_message;
-
 const GROUP_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) const ENDPOINTS_PER_SUB_ENV: &str = "DYN_ROUTER_ZMQ_ENDPOINTS_PER_SUB";
@@ -923,7 +921,7 @@ async fn dispatch_raw_message(
     };
     deliver(
         sender,
-        multipart_message(frames),
+        frames.into_iter().map(|frame| frame.to_vec()).collect(),
         publisher_id,
         route.generation,
         cancellation_token,
@@ -1383,21 +1381,32 @@ mod tests {
         pool.shutdown().await;
     }
 
+    fn bind_test_pub_socket(endpoint: &str) -> Result<tmq::publish::Publish> {
+        let ctx = tmq::Context::new();
+        let socket = tmq::publish(&ctx)
+            .set_linger(0)
+            .set_sndtimeo(0)
+            .set_ipv6(dynamo_runtime::transports::zmq::ipv6_option_for(endpoint)?)
+            .bind(endpoint)?;
+        Ok(socket)
+    }
+
+    async fn send_test_multipart(
+        socket: &mut tmq::publish::Publish,
+        frames: RawZmqFrames,
+    ) -> Result<()> {
+        use futures::SinkExt;
+        socket.send(tmq::Multipart::from(frames)).await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn raw_topics_route_exact_frames_and_separate_duplicates() {
         use tmq::AsZmqSocket;
 
         let pool = DirectZmqSubPool::new_raw(4, 128, CancellationToken::new()).unwrap();
-        let publisher = crate::utils::zmq::bind_pub_socket("tcp://127.0.0.1:*")
-            .await
-            .unwrap();
-        let endpoint = publisher
-            .lock()
-            .await
-            .get_socket()
-            .get_last_endpoint()
-            .unwrap()
-            .unwrap();
+        let mut publisher = bind_test_pub_socket("tcp://127.0.0.1:*").unwrap();
+        let endpoint = publisher.get_socket().get_last_endpoint().unwrap().unwrap();
         let mut first = pool
             .register_raw(1, &endpoint, "slot-0001", 1)
             .await
@@ -1430,10 +1439,10 @@ mod tests {
         let received = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 // Passes the "slot-0001" filter but is not that route's topic.
-                crate::utils::zmq::send_multipart(&publisher, frames("slot-00010", 0))
+                send_test_multipart(&mut publisher, frames("slot-00010", 0))
                     .await
                     .unwrap();
-                crate::utils::zmq::send_multipart(&publisher, frames("slot-0001", 1))
+                send_test_multipart(&mut publisher, frames("slot-0001", 1))
                     .await
                     .unwrap();
                 if let Ok(Some(frames)) =
