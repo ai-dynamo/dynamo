@@ -197,7 +197,7 @@ Run `python -m dynamo.frontend --list-parsers` to see the families linked into y
 
 ## Forced tool choice and structural-tag enforcement
 
-A parser can declare that `required` or named choices need its structural tag (`require_tag_for_forced` or `require_tag_for_named`; built-in Muse Spark is one). For such a choice the request fails with HTTP 400 before generation when:
+A parser can declare through its guidance that `required` or named choices need its structural tag. Built-in Muse Spark is one example. For such a choice the request fails with HTTP 400 before generation when:
 
 - The parser cannot build the tag: its builder fails, or returns no tag.
 - The worker reports that its backend does not enforce `structural_tag`. vLLM reports enforcement for the `auto` and `xgrammar` structured-output backends only. SGLang reports it for the default or `xgrammar` grammar backend, without `--skip-tokenizer-init`, only. TensorRT-LLM and the Rust sidecar workers report nothing, and a worker that reports nothing is treated as enforcing the tag.

@@ -509,6 +509,8 @@ pub(super) fn uses_gpt_oss_required_array(
     tool_choice: &ToolChoice,
     parallel_tool_calls: Option<bool>,
 ) -> bool {
+    // TODO(parser removal): move GPT-OSS required + parallel_tool_calls array guidance
+    // to the frontend-crates descriptor; retain its guided-JSON argument format.
     dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
         parser_name,
         reasoning_parser,

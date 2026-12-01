@@ -3158,8 +3158,8 @@ impl OpenAIPreprocessor {
         };
         let normalize_tool_call_args = mdc.runtime_config.tool_call_arguments_format
             == dynamo_model_card::local_model::runtime_config::ToolCallArgumentsFormat::JsonObject
-            // TODO(frontend-crates): expose GLM47's legacy tool-argument JSON-object
-            // normalization policy in UnifiedParserDescriptor.
+            // TODO(parser removal): move GLM47's implicit tool_call_arguments_format=json_object
+            // normalization to UnifiedParserDescriptor in frontend-crates.
             || mdc.runtime_config.tool_call_parser.as_deref() == Some("glm47");
         let beam_route = mdc.model_type.supports_chat()
             && unified_family
