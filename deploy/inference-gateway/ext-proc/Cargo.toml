@@ -17,6 +17,8 @@ path = "src/bin/dynamo-ext-proc.rs"
 
 [dependencies]
 dynamo-metrics = { workspace = true }
+dynamo-frontend-protocols = { workspace = true }
+dynamo-model-card = { workspace = true }
 dynamo-router-policies = { workspace = true }
 async-trait = { workspace = true }
 dynamo-kv-events = { workspace = true }

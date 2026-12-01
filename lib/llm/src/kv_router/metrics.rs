@@ -65,7 +65,7 @@ use prometheus::{
     HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
 };
 
-use crate::protocols::common::timing::{RequestPhase, WORKER_TYPE_PREFILL};
+use dynamo_frontend_protocols::request_state::tracker::{RequestPhase, WORKER_TYPE_PREFILL};
 use dynamo_metrics::request::generate_log_buckets;
 
 mod worker_registered;
@@ -1736,7 +1736,7 @@ dynamo_frontend_worker_active_requests{dp_rank=\"0\",request_phase=\"prefill\",w
         let (workers_tx, workers_rx) =
             tokio::sync::watch::channel(std::collections::HashMap::from([(
                 123,
-                crate::local_model::runtime_config::ModelRuntimeConfig::default(),
+                dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig::default(),
             )]));
         let _registration = metrics.watch_workers(
             workers_rx,

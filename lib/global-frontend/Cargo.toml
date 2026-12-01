@@ -24,6 +24,7 @@ dynamo-global-router = { workspace = true }
 dynamo-global-router-store-dynamodb = { workspace = true }
 # For the PoolRelay protocol and the session header.
 dynamo-llm = { workspace = true }
+dynamo-frontend-protocols = { workspace = true }
 dynamo-runtime = { workspace = true }
 
 anyhow = { workspace = true }
@@ -50,3 +51,4 @@ url = { workspace = true }
 
 [dev-dependencies]
 dynamo-global-view-broadcaster = { path = "../global-view-broadcaster" }
+dynamo-model-card = { workspace = true }
