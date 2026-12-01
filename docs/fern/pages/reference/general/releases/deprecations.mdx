@@ -232,6 +232,17 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate (Rust):** A crate that imported `dynamo_llm::pool_relay` adds `dynamo-pool-relay` to its `Cargo.toml` and imports from `dynamo_pool_relay` (for example `dynamo_pool_relay::PoolRelay` and `dynamo_pool_relay::wan::grpc::protocol`). The optional `ckf-diagnostics` Cargo feature moved from `dynamo-llm` to `dynamo-pool-relay` (the Python bindings continue to expose `ckf-diagnostics` and forward it to `dynamo-pool-relay`). The shared serving-readiness evaluator moved to `dynamo_model_card::readiness`, and `FRONTEND_LOAD_TOPIC` / `FRONTEND_LOAD_PUBLISH_INTERVAL` moved to `dynamo_state_sync::load`. `dynamo-llm` neither depends on nor re-exports `dynamo-pool-relay`.
 
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Worker-side admission, first-token, KV publisher, and FPM publisher modules moved into `dynamo-backend-common`; Rust imports and log targets follow.** The per-worker admission gate (`admission_gate`), first-token notification (`first_token`), forward-pass-metrics publisher (`fpm_publisher`), and KV event publisher (`kv_router::publisher`) moved out of `dynamo-llm` into `dynamo-backend-common` (under `kv_publisher` for the KV event publisher), so their module-path log lines report `dynamo_backend_common` targets and Rust code imports them from `dynamo-backend-common`.
+
+| Log target before | Log target now |
+| :---- | :---- |
+| `dynamo_llm::{admission_gate, first_token, fpm_publisher}` | `dynamo_backend_common::{admission_gate, first_token, fpm_publisher}` |
+| `dynamo_llm::kv_router::publisher` and its submodules | `dynamo_backend_common::kv_publisher` and the same submodule |
+
+  > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm`, `dynamo_llm::kv_router`, or one of the modules in the table must also name `dynamo_backend_common` or the new target, for example `dynamo_backend_common::kv_publisher=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
+
+  > **Migrate (Rust):** A crate that imported `dynamo_llm::{admission_gate, first_token, fpm_publisher}` or `dynamo_llm::kv_router::publisher` adds `dynamo-backend-common` to its `Cargo.toml` and imports them from `dynamo_backend_common::{admission_gate, first_token, fpm_publisher, kv_publisher}`. `dynamo-llm` does not re-export them.
+
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Selecting `velo` while TLS is configured uses the tcp response plane** ([#17885](https://github.com/ai-dynamo/dynamo/pull/17885)). Velo has no TLS. A process that selects `velo` while any `DYN_TCP_TLS_*` path is set or `DYN_TCP_TLS_INSECURE` is true now runs on tcp and logs one warning, instead of refusing to start.
 
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Frontend HTTP server log targets follow the move into `dynamo-http-server`.** The frontend's listener, service stages, scrape route, and connection monitor moved out of the `dynamo-llm` crate into `dynamo-http-server`, so their log lines report a `dynamo_http_server` target. The request metrics moved into `dynamo-metrics`; see the entry on metrics log targets.

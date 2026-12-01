@@ -79,7 +79,6 @@ areas:
   - lib/router/slot-tracker/
   - lib/router/worker-selection/
   - lib/router-host/
-  - lib/llm/src/kv_router/
   - lib/discovery/src/shared_cache.rs
   - lib/discovery/src/scheduler_load.rs
   - lib/state-sync/src/indexer/
@@ -91,7 +90,7 @@ areas:
   - lib/state-sync/src/load/serving_load.rs
   - lib/state-sync/src/metrics.rs
   - lib/state-sync/src/metrics/
-  - lib/llm/src/kv_router/publisher/
+  - lib/backend-common/src/kv_publisher/
   - tests/router/
   - tests/router/configs/
   - lib/router-plugins/
@@ -834,7 +833,7 @@ shared:
   owners:
   - backend-vllm
   - observability
-- glob: lib/llm/src/fpm_publisher.rs
+- glob: lib/backend-common/src/fpm_publisher.rs
   owners:
   - runtime
   - observability

@@ -3,10 +3,10 @@
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use crate::{
+use crate::worker_type::WorkerType;
+use dynamo_backend_common::{
     admission_gate::AdmissionEngine,
     first_token::{FirstTokenNotifier, FirstTokenSource},
-    worker_type::WorkerType,
 };
 use dynamo_discovery::engines::StreamingEngineAdapter;
 use dynamo_frontend_protocols::types::{

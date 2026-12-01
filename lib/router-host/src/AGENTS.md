@@ -12,7 +12,7 @@ depend on is in [`../AGENTS.md`](../AGENTS.md).
   then asks the scheduler to choose a worker. It selects and books, but never sends a request.
 - `embedded.rs`: connects discovered workers and their load to one `SelectionService` partition
   from `lib/router/kv-router`, and runs each selection through `SelectionCore`.
-- `metrics.rs`: Prometheus metrics of the request path.
+- `metrics.rs`: Prometheus metrics of the request path (worker-side publisher metrics live in `dynamo-backend-common`, `kv_publisher/metrics.rs`).
 - `managed.rs`: `ManagedKvRouter`, a `KvRouter` together with the load context that owns its
   load tasks.
 - `request_lease.rs`: one request-liveness coordinator and reaper per `KvRouter`. Holds booking
@@ -61,7 +61,7 @@ The state these stages read is kept up to date by the crate `dynamo-state-sync`
   `lib/router/kv-router`.
 - `sequence.rs`, `sequence/`: runtime glue for active-sequence tracking and its replica sync.
 - `load/`: `ActiveLoad`, the load message workers publish on the event plane (written by
-  the publisher, read by `metrics_subscriber.rs`, `worker_monitor.rs`, and `dynamo-pool-relay`); the
+  `dynamo_backend_common::kv_publisher`, read by `metrics_subscriber.rs`, `worker_monitor.rs`, and `dynamo-pool-relay`); the
   subscription to it; the worker monitor; and `routing_load.rs`, the load context shared by a
   worker set's scheduler and its load metrics.
 - `membership/`, `runtime_configs.rs`: KV event-source membership and the watch of per-worker

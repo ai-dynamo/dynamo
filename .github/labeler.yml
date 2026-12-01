@@ -45,9 +45,9 @@ router:
   - changed-files:
       - any-glob-to-any-file:
           - components/src/dynamo/router/**
-          - lib/llm/src/kv_router/**
           - lib/discovery/src/shared_cache.rs
           - lib/router-host/**
+          - lib/backend-common/src/kv_publisher/**
           - lib/state-sync/**
 
 frontend:

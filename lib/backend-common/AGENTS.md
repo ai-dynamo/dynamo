@@ -20,6 +20,16 @@ requires `ModelInput::Tokens`; `RawEngine` requires `Text`/`Tensor`.
 `endpoint_types` parses `images`/`videos`/`audios` (→ `ModelType`) for
 the raw path alongside the LLM `chat`/`completions`/`embedding`/etc.
 
+## Worker-Side Services
+
+Besides the engine contract and `Worker`, this crate owns the worker-side services moved out of `dynamo-llm` (`admission_gate`, `first_token`, `kv_publisher`, `fpm_publisher`) so workers do not link the frontend.
+
+- **Layering.** Must not depend on `dynamo-llm` or any crate above it, even in `[dev-dependencies]`; `dynamo-llm` depends on this crate. Verify with `cargo tree -p dynamo-backend-common | grep dynamo-llm` (must print nothing).
+- **No re-exports in `dynamo-llm`.** Callers import `dynamo_backend_common::{admission_gate, first_token, fpm_publisher, kv_publisher}` directly; `dynamo-backend-common` keeps its own engine-facing re-exports (`FirstTokenNotifier`, `KvEventPublisher`).
+- **Wire compatibility.** Workers serialize and publish KV events, worker load, forward-pass metrics, and state-agent advertisements from here (`kv_publisher/`, `fpm_publisher.rs`, `first_token.rs`). Treat cross-process wire formats, subjects, metrics, and env vars as contracts under the [N-2 worker/frontend compatibility rules](../llm/AGENTS.md#n-2-worker--frontend-compatibility). Read [`src/kv_publisher/AGENTS.md`](src/kv_publisher/AGENTS.md) before changing `kv_publisher/`.
+- **Log targets.** Module-path logs report `dynamo_backend_common::...` (for example `DYN_LOG=dynamo_backend_common::kv_publisher=debug`).
+- **Features.** `testing` exports the conformance kit and test-only handles for cross-crate tests; enable it only from `[dev-dependencies]`. `integration` enables NATS-backed tests.
+
 ## Engine Lifecycle
 
 ```text

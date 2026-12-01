@@ -26,9 +26,9 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use tokio::sync::mpsc;
 
+use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
 use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
-use dynamo_llm::admission_gate::WorkerAdmissionGate;
 use dynamo_llm::entrypoint::EngineConfig;
 use dynamo_llm::entrypoint::input::endpoint;
 use dynamo_model_card::local_model::LocalModelBuilder;

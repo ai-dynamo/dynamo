@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The active-load message workers publish on the event plane. Its publisher lives in
-//! `dynamo-llm` (`kv_router::publisher::worker_metrics`), and its readers live here
+//! `dynamo-backend-common` (`kv_publisher::worker_metrics`), and its readers live here
 //! (`load::metrics_subscriber`, `load::worker_monitor`) and in `dynamo-pool-relay`; no router
 //! crate names it.
 
