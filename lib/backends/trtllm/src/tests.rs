@@ -979,7 +979,13 @@ async fn start_fails_at_once_when_the_server_answers_without_a_context_length() 
     let service = FakeTrtllm::default();
     service.empty_model_info.store(true, Ordering::SeqCst);
     let server = FakeServer::start(service).await;
-    let engine = engine_with(&server.endpoint, impatient_transport(), None, AGG);
+    // The answer is final, so the engine fails on it at once; the deadline only
+    // has to outlast a busy test machine reaching the fake server.
+    let transport = GrpcTransportConfig {
+        startup_deadline: Duration::from_secs(5),
+        ..impatient_transport()
+    };
+    let engine = engine_with(&server.endpoint, transport, None, AGG);
 
     let error = engine
         .start(0)
