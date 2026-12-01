@@ -44,8 +44,10 @@ pub(super) fn terminal(
         Outcome::Cancelled | Outcome::Error => {
             output = LLMEngineOutput {
                 finish_reason: Some(match outcome {
-                    Outcome::Cancelled => crate::protocols::common::FinishReason::Cancelled,
-                    _ => crate::protocols::common::FinishReason::Error(
+                    Outcome::Cancelled => {
+                        dynamo_frontend_protocols::worker::FinishReason::Cancelled
+                    }
+                    _ => dynamo_frontend_protocols::worker::FinishReason::Error(
                         "private worker detail".into(),
                     ),
                 }),
@@ -281,7 +283,7 @@ async fn run_causal(
             .acquire_many_owned(3)
             .await
             .unwrap(),
-        Arc::new(super::super::super::metrics::Metrics::new()),
+        Arc::new(dynamo_metrics::request::Metrics::new()),
         Arc::new(request),
     )
     .await;
