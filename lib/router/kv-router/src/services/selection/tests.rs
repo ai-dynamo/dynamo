@@ -932,6 +932,58 @@ async fn select_echoes_selection_id_and_does_not_book_load() {
 }
 
 #[tokio::test]
+async fn loads_reports_request_age_only_while_a_request_is_active() {
+    async fn loads(app: Router) -> serde_json::Value {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/loads")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response_json(response).await
+    }
+    let app = app();
+    assert_eq!(
+        register_worker(app.clone(), None).await.status(),
+        StatusCode::CREATED
+    );
+    let idle = loads(app.clone()).await;
+    assert_eq!(idle[0]["expired_requests"], 0);
+    assert!(idle[0]["loads"][0].get("oldest_request_age_secs").is_none());
+
+    let reserved = post(
+        app.clone(),
+        "/select_and_reserve",
+        r#"{"model_name":"model","token_ids":[1,2,3,4],"selection_id":"req-1"}"#,
+    )
+    .await;
+    assert_eq!(reserved.status(), StatusCode::OK);
+    let active = loads(app.clone()).await;
+    assert_eq!(active[0]["loads"][0]["active_requests"], 1);
+    assert!(active[0]["loads"][0]["oldest_request_age_secs"].is_u64());
+
+    let freed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/reservations/req-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(freed.status(), StatusCode::OK);
+    let idle = loads(app).await;
+    assert_eq!(idle[0]["loads"][0]["active_requests"], 0);
+    assert!(idle[0]["loads"][0].get("oldest_request_age_secs").is_none());
+}
+
+#[tokio::test]
 async fn overlap_scores_returns_all_schedulable_worker_ranks() {
     let app = app();
     assert_eq!(
