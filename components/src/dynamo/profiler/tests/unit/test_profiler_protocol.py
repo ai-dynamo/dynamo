@@ -662,6 +662,32 @@ def test_build_dgd_config_vllm_dep_keeps_multinode_worker_resources() -> None:
     assert prefill_component["multinode"] == {"nodeCount": 2}
 
 
+@pytest.mark.parametrize("setter_name", ["set_config_tp_size", "set_config_tep_size"])
+def test_vllm_parallel_setters_place_from_final_args(setter_name: str) -> None:
+    """vLLM setters must not size placement from stale template arguments."""
+    modifier = CONFIG_MODIFIERS["vllm"]
+    config = modifier.load_default_config(mode="agg")
+    worker = _component_by_type(config, "worker")
+    _main_container(worker)["args"] = [
+        "--tensor-parallel-size",
+        "1",
+        "--data-parallel-size",
+        "1",
+    ]
+
+    result = getattr(modifier, setter_name)(
+        config,
+        16,
+        num_gpus_per_node=8,
+    )
+
+    worker = _component_by_type(result, "worker")
+    args = _main_container(worker)["args"]
+    assert args[args.index("--tensor-parallel-size") + 1] == "16"
+    assert _main_container(worker)["resources"]["limits"]["nvidia.com/gpu"] == "8"
+    assert worker["multinode"] == {"nodeCount": 2}
+
+
 def test_build_dgd_config_sglang_prefill_mrr_one_sets_dp_safe_cuda_graph_bs() -> None:
     """SGLang prefill capture bs must remain valid with DP attention."""
     modifier = CONFIG_MODIFIERS["sglang"]
