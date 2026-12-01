@@ -22,7 +22,7 @@ use dynamo_runtime::{
     protocols::{EndpointId, annotated::Annotated, maybe_error::MaybeError},
 };
 
-use crate::discovery::{WorkerSetTarget, WorkerSetTargetId};
+use crate::kv_router::worker_set_target::{WorkerSetTarget, WorkerSetTargetId};
 use dynamo_frontend_protocols::worker::{
     llm_backend::{LLMEngineOutput, PreprocessedRequest},
     preprocessor::{MultimodalData, TraceLink},
@@ -457,7 +457,7 @@ mod tests {
         storage::kv,
     };
 
-    use crate::discovery::CommittedWorkerSetTarget;
+    use crate::kv_router::worker_set_target::CommittedWorkerSetTarget;
     use dynamo_frontend_protocols::worker::preprocessor::MultimodalData;
     use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
     use dynamo_model_card::model_card::ModelDeploymentCard;

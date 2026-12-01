@@ -26,10 +26,11 @@ pub(super) enum ActivationSnapshot {
     Untargeted,
 }
 use crate::{
-    discovery::{ModelManager, WorkerSetTarget},
+    discovery::ModelManager,
     kv_router::{
         RoutingHost, SelectionPolicySource,
         role_routing::{self, DecodeRouting},
+        worker_set_target::WorkerSetTarget,
     },
     session_affinity::{SessionAffinityMode, create_affinity_coordinator},
 };
@@ -662,8 +663,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::discovery::CommittedWorkerSetTarget;
     use crate::kv_router::prefill_router::PrefillRouterLifecycle;
+    use crate::kv_router::worker_set_target::CommittedWorkerSetTarget;
     use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
     use dynamo_kv_router::config::KvRouterConfig;
     use dynamo_model_card::router_config::RouterConfig;
