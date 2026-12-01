@@ -341,8 +341,8 @@ impl LLMEngine for TrtllmEngine {
         if self.started.initialized() {
             return Err(client::engine_shutdown(ALREADY_STARTED));
         }
-        // Synchronous constructors retain deferred discovery; the CLI and Python
-        // sidecar launcher reuse the connection prepared by their async bootstrap.
+        // `connect` has already discovered the engine. Only this crate's tests,
+        // which build with `new` or `from_options`, discover here.
         let (client, info) = self.connection.get_or_try_init(|| self.discover()).await?;
         let limits = &info.limits;
         self.started
