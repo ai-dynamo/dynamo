@@ -114,8 +114,8 @@ struct BestMatchArgs<'a> {
 }
 
 impl RoutingHost {
-    /// The workers a policy check counts as live: the routable ones, plus the held worker
-    /// the caller names for this phase. Every other held worker stays out, so one that
+    /// The workers a policy check counts as live: the routable ones, plus the unready worker
+    /// the caller names for this phase. Every other unready worker stays out, so one that
     /// advertises a different resolver cannot fail the check for the workers in service.
     fn policy_live_workers(&self, named_worker: Option<WorkerId>) -> HashSet<WorkerId> {
         let client = &self.inner.client;
@@ -123,7 +123,7 @@ impl RoutingHost {
             .instance_ids_avail()
             .into_iter()
             .collect::<HashSet<_>>();
-        // Dispatchable and not routable is held.
+        // Dispatchable and not routable is unready.
         if let Some(worker_id) = named_worker
             && !live.contains(&worker_id)
             && client
@@ -136,7 +136,7 @@ impl RoutingHost {
     }
 
     /// Recheck the selected `worker` against the request's policy. A worker that became
-    /// held after selection passes only when the caller names it for `phase`.
+    /// unready after selection passes only when the caller names it for `phase`.
     pub(super) fn check_current_kv_candidate(
         &self,
         request: &PreprocessedRequest,
@@ -293,14 +293,14 @@ impl RoutingHost {
             let workers = self.kv_router().workers_with_configs.borrow();
             let eligible =
                 allowed_worker_ids.get_or_insert_with(|| workers.keys().copied().collect());
-            // One snapshot of the held workers for the whole filter.
-            let held = self.inner.client.held_instance_ids();
+            // One snapshot of the unready workers for the whole filter.
+            let unready = self.inner.client.unready_instance_ids();
             eligible.retain(|worker_id| {
                 workers.get(worker_id).is_some_and(|config| {
                     routing_constraints.is_compatible_with_worker_taints(&config.taints)
                 }) && !migration_excluded_worker_ids.contains(worker_id)
-                    // A held worker is no migration target: the retry names no worker.
-                    && held.binary_search(worker_id).is_err()
+                    // An unready worker is no migration target: the retry names no worker.
+                    && unready.binary_search(worker_id).is_err()
             });
             if eligible.is_empty()
                 && let Some(error) = request

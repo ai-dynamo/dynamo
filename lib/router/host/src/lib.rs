@@ -938,14 +938,14 @@ impl KvRouter {
         let workers_for_availability = workers_with_configs.clone();
         let policy_for_availability = admission_policy.clone();
         let available_worker_provider: WorkerAvailabilityProvider = Arc::new(move |request| {
-            // A held worker is available only to the request whose caller names it. A pin
+            // An unready worker is available only to the request whose caller names it. A pin
             // is no evidence of that: a route preview and a session binding pin workers the
             // caller never named, and a caller's worker-only choice can reach here unpinned.
             // Every other request shares the routable set.
-            let names_held_worker = request
+            let names_unready_worker = request
                 .named_worker
-                .is_some_and(|worker_id| client_for_availability.is_instance_held(worker_id));
-            let available = if names_held_worker {
+                .is_some_and(|worker_id| client_for_availability.is_instance_unready(worker_id));
+            let available = if names_unready_worker {
                 client_for_availability.dispatchable_instance_ids()
             } else {
                 client_for_availability.available_instance_ids()
@@ -1313,7 +1313,7 @@ impl KvRouter {
     ///
     /// When `pinned_worker` is Some, scheduling and queueing are constrained to
     /// that exact worker/rank. The pin counts as the caller naming that worker, so it
-    /// reaches a held one.
+    /// reaches an unready one.
     ///
     /// When `allowed_worker_ids` is Some, only workers in that set are considered for selection.
     #[allow(clippy::too_many_arguments)]
