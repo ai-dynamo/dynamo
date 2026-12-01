@@ -14,16 +14,16 @@ use rand::Rng;
 use serde::Serialize;
 
 use super::ModelManagerError;
-use super::worker_monitor::LoadThresholdConfig;
 use super::worker_set::WorkerSet;
-use crate::local_model::runtime_config::{
+use crate::preprocessor::OpenAIPreprocessor;
+use dynamo_frontend_protocols::openai::ParsingOptions;
+use dynamo_model_card::local_model::runtime_config::{
     VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY, VLLM_GENERATE_CONTENT_PARTS_CAPABILITY,
 };
-use crate::model_card::ModelDeploymentCard;
-use crate::preprocessor::OpenAIPreprocessor;
-use crate::protocols::openai::ParsingOptions;
+use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_model_card::router_config::LoadThresholdConfig;
 
-use crate::types::{
+use dynamo_frontend_protocols::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
     openai::{
@@ -101,7 +101,7 @@ pub(crate) struct GenerateEngineSelection {
 /// Scoring engine and model assets selected from one WorkerSet snapshot.
 #[derive(Clone)]
 pub(crate) struct SystemOneExecutionSelection {
-    pub(crate) backend: crate::protocols::systemone::ScoringBackend,
+    pub(crate) backend: dynamo_model_card::model_card::ScoringBackend,
     pub(crate) canonical_model: String,
     pub(crate) engine: GenerateStreamingEngine,
     pub(crate) card: ModelDeploymentCard,
@@ -296,7 +296,7 @@ impl Model {
             .filter(|worker_set| worker_set.has_decode_engine() || worker_set.is_prefill_set())
             .map(|worker_set| worker_set.max_logprobs())
             .min()
-            .unwrap_or(crate::protocols::openai::validate::MAX_TOP_LOGPROBS)
+            .unwrap_or(dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS)
     }
 
     /// Check if this model tracks prefill (any WorkerSet is a prefill set).
@@ -829,7 +829,7 @@ impl Model {
                         .card()
                         .runtime_config
                         .runtime_data
-                        .get(crate::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY)
+                        .get(dynamo_model_card::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY)
                         .cloned()
                         .unwrap_or_default(),
                 })
@@ -1123,13 +1123,13 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_model::runtime_config::{
+    use async_trait::async_trait;
+    use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+    use dynamo_frontend_protocols::{Annotated, worker::llm_backend::LLMEngineOutput};
+    use dynamo_model_card::local_model::runtime_config::{
         VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
     };
-    use crate::model_card::{LoraInfo, ModelDeploymentCard};
-    use crate::protocols::common::preprocessor::PreprocessedRequest;
-    use crate::protocols::{Annotated, common::llm_backend::LLMEngineOutput};
-    use async_trait::async_trait;
+    use dynamo_model_card::model_card::{LoraInfo, ModelDeploymentCard};
     use dynamo_runtime::engine::AsyncEngine;
     use dynamo_runtime::pipeline::{Error, ManyOut, SingleIn};
     use tokio::sync::watch;
@@ -1141,16 +1141,18 @@ mod tests {
     #[async_trait]
     impl
         AsyncEngine<
-            SingleIn<crate::protocols::openai::images::NvCreateImageRequest>,
-            ManyOut<Annotated<crate::protocols::openai::images::NvImagesResponse>>,
+            SingleIn<dynamo_frontend_protocols::openai::images::NvCreateImageRequest>,
+            ManyOut<Annotated<dynamo_frontend_protocols::openai::images::NvImagesResponse>>,
             Error,
         > for StubImageEngine
     {
         async fn generate(
             &self,
-            _: SingleIn<crate::protocols::openai::images::NvCreateImageRequest>,
-        ) -> Result<ManyOut<Annotated<crate::protocols::openai::images::NvImagesResponse>>, Error>
-        {
+            _: SingleIn<dynamo_frontend_protocols::openai::images::NvCreateImageRequest>,
+        ) -> Result<
+            ManyOut<Annotated<dynamo_frontend_protocols::openai::images::NvImagesResponse>>,
+            Error,
+        > {
             unreachable!("selection must not generate images")
         }
     }
@@ -1425,10 +1427,10 @@ mod tests {
     struct StubChatEngine;
 
     #[async_trait]
-    impl AsyncEngine<SingleIn<crate::protocols::openai::chat_completions::NvCreateChatCompletionRequest>,
-        ManyOut<Annotated<crate::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse>>, Error> for StubChatEngine {
-        async fn generate(&self, _: SingleIn<crate::protocols::openai::chat_completions::NvCreateChatCompletionRequest>)
-            -> Result<ManyOut<Annotated<crate::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse>>, Error> {
+    impl AsyncEngine<SingleIn<dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse>>, Error> for StubChatEngine {
+        async fn generate(&self, _: SingleIn<dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest>)
+            -> Result<ManyOut<Annotated<dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse>>, Error> {
             unreachable!("selection must not generate")
         }
     }
@@ -1518,7 +1520,7 @@ mod tests {
 
     #[test]
     fn chat_capability_selection_skips_worker_sets_without_the_flag() {
-        use crate::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY;
+        use dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY;
         let chat_set = |namespace: &str, flagged: bool| {
             let mut card = ModelDeploymentCard::default();
             card.worker_type = Some(crate::worker_type::WorkerType::Aggregated);
@@ -1573,8 +1575,8 @@ mod tests {
 
     #[test]
     fn max_logprobs_is_the_smallest_limit_among_admitted_workers() {
-        use crate::local_model::runtime_config::MAX_LOGPROBS_RUNTIME_KEY;
-        use crate::protocols::openai::validate::MAX_TOP_LOGPROBS;
+        use dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS;
+        use dynamo_model_card::local_model::runtime_config::MAX_LOGPROBS_RUNTIME_KEY;
         let card = |published: Option<serde_json::Value>| {
             let mut card = ModelDeploymentCard::default();
             if let Some(published) = published {
@@ -1614,7 +1616,7 @@ mod tests {
         // through the set follows it.
         let raised = set("raised", Some(32.into()), true);
         let mut adapter_card = ModelDeploymentCard::with_name_only("adapter");
-        adapter_card.lora = Some(crate::model_card::LoraInfo {
+        adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
             name: "adapter".to_string(),
             max_gpu_lora_count: None,
         });
@@ -1649,7 +1651,7 @@ mod tests {
         .unwrap();
         card.worker_type = Some(crate::worker_type::WorkerType::Aggregated);
         card.runtime_config.runtime_data.insert(
-            crate::local_model::runtime_config::SGLANG_GENERATE_CAPABILITY.to_string(),
+            dynamo_model_card::local_model::runtime_config::SGLANG_GENERATE_CAPABILITY.to_string(),
             true.into(),
         );
         card.runtime_config
@@ -1717,7 +1719,7 @@ mod tests {
         let selected = model.get_systemone_execution_selection(2).unwrap();
         assert_eq!(
             selected.backend,
-            crate::protocols::systemone::ScoringBackend::Sglang
+            dynamo_model_card::model_card::ScoringBackend::Sglang
         );
     }
 
@@ -1736,9 +1738,9 @@ mod tests {
                 card.runtime_config.max_num_seqs = Some(2);
             },
             |card| {
-                card.runtime_config
-                    .runtime_data
-                    .remove(crate::local_model::runtime_config::SGLANG_GENERATE_CAPABILITY);
+                card.runtime_config.runtime_data.remove(
+                    dynamo_model_card::local_model::runtime_config::SGLANG_GENERATE_CAPABILITY,
+                );
             },
             |card| {
                 card.worker_type = None;
@@ -2041,7 +2043,7 @@ mod tests {
         let mut ws = WorkerSet::new(
             namespace.to_string(),
             "abc".to_string(),
-            crate::model_card::ModelDeploymentCard::default(),
+            dynamo_model_card::model_card::ModelDeploymentCard::default(),
         );
         let pr = PrefillRouter::disabled(
             std::sync::Arc::new(crate::discovery::ModelManager::new()),
@@ -2697,7 +2699,7 @@ mod tests {
         let mut ws = WorkerSet::new(
             "ns1".to_string(),
             "abc".to_string(),
-            crate::model_card::ModelDeploymentCard::default(),
+            dynamo_model_card::model_card::ModelDeploymentCard::default(),
         );
         // Keep the sender bound for the duration of the test so the watcher
         // doesn't close.
@@ -2720,7 +2722,7 @@ mod tests {
         let mut ws = WorkerSet::new(
             "ns1".to_string(),
             "abc".to_string(),
-            crate::model_card::ModelDeploymentCard::default(),
+            dynamo_model_card::model_card::ModelDeploymentCard::default(),
         );
         ws.chat_engine = Some(make_test_chat_engine());
         model.add_worker_set("ns1".to_string(), Arc::new(ws));
@@ -2730,7 +2732,7 @@ mod tests {
 
     /// Build a chat completions engine backed by the in-tree echo engine.
     fn make_test_chat_engine()
-    -> crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine {
+    -> dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine{
         Arc::new(crate::engines::StreamingEngineAdapter::new(
             crate::engines::make_echo_engine(),
         ))
