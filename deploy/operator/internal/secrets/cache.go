@@ -36,7 +36,6 @@ func StartDockerSecretIndex(
 	restrictedNamespace string,
 	logger logr.Logger,
 ) (*DockerSecretIndexer, error) {
-	// Ask the API server for docker config Secrets only, within the restricted namespace when one is set.
 	options := cache.Options{
 		Scheme: scheme,
 		ByObject: map[client.Object]cache.ByObject{
@@ -63,7 +62,6 @@ func StartDockerSecretIndex(
 		return nil, fmt.Errorf("unable to add event handler to secret informer: %w", err)
 	}
 
-	// Start the cache and wait for its initial list of docker config Secrets.
 	go func() {
 		if err := secretCache.Start(ctx); err != nil {
 			logger.Error(err, "docker secret cache stopped")
@@ -99,7 +97,6 @@ func dockerSecretEventHandler(
 				return
 			}
 
-			// Rebuild the index so that it includes the new Secret.
 			logger.Info("refreshing docker secrets index after secret creation...")
 			err := indexer.RefreshIndex(ctx)
 			if err != nil {
@@ -114,7 +111,6 @@ func dockerSecretEventHandler(
 				return
 			}
 
-			// Rebuild the index so that it reflects the changed Secret.
 			logger.Info("refreshing docker secrets index after secret update...")
 			err := indexer.RefreshIndex(ctx)
 			if err != nil {
