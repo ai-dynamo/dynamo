@@ -28,6 +28,7 @@ RUN set -eux; \
 
 FROM ${BASE_IMAGE} AS test_image
 COPY --from=helm_binary --chmod=755 /out/helm /usr/local/bin/helm
+ARG FRAMEWORK
 
 # Install test dependencies on top of runtime image.
 # No uv cache: this image is built from a SHA-tagged base, so the layer is
@@ -35,21 +36,31 @@ COPY --from=helm_binary --chmod=755 /out/helm /usr/local/bin/helm
 # could still meet uv cache entries written by a different uv version. The
 # download is a few seconds against a ~660MB cache, so UV_NO_CACHE keeps it out
 # of the layer rather than trading that for the version hazard.
+# Dynamo and Triton need hub 2.x for newer Transformers. TensorRT-LLM still needs the shared cap.
 USER root
 RUN --mount=type=bind,source=./container/deps/requirements.test.txt,target=/tmp/requirements.test.txt \
     --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     --mount=type=secret,id=pip-index-url,env=PIP_INDEX_URL \
     --mount=type=secret,id=uv-default-index,env=UV_DEFAULT_INDEX \
     --mount=type=secret,id=pypi-netrc,target=/run/secrets/pypi-netrc,mode=0444 \
+    set -e; \
     export NETRC=/run/secrets/pypi-netrc \
-        UV_NO_CACHE=1 UV_GIT_LFS=1 UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=5 && \
-    export PIP_CACHE_DIR=/root/.cache/pip && \
+        UV_NO_CACHE=1 UV_GIT_LFS=1 UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=5; \
+    export PIP_CACHE_DIR=/root/.cache/pip; \
+    requirements=/tmp/requirements.test.txt; \
+    case "$FRAMEWORK" in \
+        dynamo|triton) \
+            requirements=$(mktemp /tmp/requirements.test.XXXXXX); \
+            trap 'rm -f "$requirements"' EXIT; \
+            sed '/^huggingface-hub>=/s/,<2\.0$/,<3.0/' /tmp/requirements.test.txt > "$requirements"; \
+            ;; \
+    esac; \
     if [ -n "$VIRTUAL_ENV" ]; then \
         uv pip install \
-            --requirement /tmp/requirements.test.txt; \
+            --requirement "$requirements"; \
     else \
         pip install --break-system-packages \
-            --requirement /tmp/requirements.test.txt; \
+            --requirement "$requirements"; \
     fi
 
 # Datadog's CI action shells out to `pip`. Images that run from a virtualenv
