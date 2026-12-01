@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for ``load_agg_itl_estimate="expected"``: the mean decode-pass
-duration of an aggregated engine and its fallback.
+"""Unit tests for ``load_agg_itl_estimate="expected"``: the expected
+decode-pass duration of an aggregated engine and its fallback.
 
 With ``s`` the share of the decode passes sampled by the load ticks that
-also carried prefill, the estimate is ``(1 - s) * T_decode_only + s *
-T_mixed``. The forward-pass model is a fake whose fit is 10 ms for a pass
+also carried prefill, the estimate is ``1 / ((1 - s) / T_decode_only + s /
+T_mixed)``. The forward-pass model is a fake whose fit is 10 ms for a pass
 without prefill; a pass with prefill takes 5 ms more plus 0.1 ms per prefill
 token.
 """
@@ -125,11 +125,11 @@ def _load_tick(model: AISCoreEnginePerfModel, tick: list[list[Any]]) -> None:
 QUERY = [_pass("q", decode=5)]
 
 
-def _mean(share: float, decode_only_s: float, mixed_s: float) -> float:
-    return (1.0 - share) * decode_only_s + share * mixed_s
+def _harmonic(share: float, decode_only_s: float, mixed_s: float) -> float:
+    return 1.0 / ((1.0 - share) / decode_only_s + share / mixed_s)
 
 
-def test_expected_itl_is_the_mean_over_decode_only_and_mixed_passes():
+def test_expected_itl_is_the_harmonic_form_over_decode_only_and_mixed_passes():
     model, forward_pass_model = _model()
     # One load tick of four workers: one decode pass that also carried 2
     # prefill requests of 300 tokens, three decode-only passes.
@@ -147,13 +147,17 @@ def test_expected_itl_is_the_mean_over_decode_only_and_mixed_passes():
     # tokens).
     assert worst_case == not_expected == pytest.approx(0.0225)
     # Share 1/4, 10 ms decode-only, 45 ms with the prefill of a mixed pass.
-    assert expected == pytest.approx(_mean(0.25, 0.010, 0.045))
-    assert expected == pytest.approx(0.01875)
+    assert expected == pytest.approx(_harmonic(0.25, 0.010, 0.045))
+    assert expected == pytest.approx(0.012414, rel=1e-4)
     # Consolidation to half the workers doubles the share.
-    assert doubled == pytest.approx(_mean(0.5, 0.010, 0.045))
+    assert doubled == pytest.approx(_harmonic(0.5, 0.010, 0.045))
+    # The scaled share stops at 1: every pass carries prefill.
+    assert model.get_scheduled_decode_itl(
+        QUERY, expected=True, prefill_share_scale=8.0
+    ) == pytest.approx(0.045)
     # One query of the fit per default estimate; an expected one adds a pass
     # without prefill and one with the prefill of the sampled mixed pass.
-    assert forward_pass_model.prefill_tokens_of_calls() == [75, 75] + [75, 0, 300] * 2
+    assert forward_pass_model.prefill_tokens_of_calls() == [75, 75] + [75, 0, 300] * 3
 
 
 def test_mixed_passes_are_averaged_per_pass_over_their_ranks_with_prefill():
@@ -183,7 +187,7 @@ def test_mixed_passes_are_averaged_per_pass_over_their_ranks_with_prefill():
     # (3, 450), which the fit prices at 60 ms.
     mixed = forward_pass_model.estimate_calls[-1][0]["scheduled_requests"]
     assert (mixed["num_prefill_requests"], mixed["sum_prefill_tokens"]) == (3, 450)
-    assert expected == pytest.approx(_mean(0.5, 0.010, 0.060))
+    assert expected == pytest.approx(_harmonic(0.5, 0.010, 0.060))
 
 
 def test_pass_mix_is_sampled_per_worker():
@@ -204,7 +208,7 @@ def test_pass_mix_is_sampled_per_worker():
 
     # One of two worker passes is mixed: a share of one half, not one of the
     # four rank rows.
-    assert expected == pytest.approx(_mean(0.5, 0.010, 0.045))
+    assert expected == pytest.approx(_harmonic(0.5, 0.010, 0.045))
 
 
 def test_no_sampled_decode_pass_falls_back_to_the_default_estimate():
@@ -227,15 +231,17 @@ def test_no_sampled_decode_pass_falls_back_to_the_default_estimate():
 
 def test_a_fit_without_a_pass_duration_falls_back_to_the_default_estimate():
     # One mixed pass in four. The first fit is zero for a pass without
-    # prefill, the second has no answer above 30 ms (the mixed pass). The
-    # wall times the passes report do not stand in for the fit: they do not
-    # follow the decode batch of the query.
+    # prefill, the second has no answer above 30 ms (the mixed pass), the
+    # third is zero there. The wall times the passes report do not stand in
+    # for the fit: they do not follow the decode batch of the query.
     mixed = _pass("w0", prefill_tokens=300, prefill_requests=2, wall_ms=45.0)
     tick = [[mixed]] + [[_clean(f"w{i}", wall_ms=12.0)] for i in (1, 2, 3)]
     no_decode_only, _ = _model(lambda ranks: _fit_ms(ranks) - 10.0)
     no_mixed, _ = _model(lambda ranks: None if _fit_ms(ranks) > 30 else _fit_ms(ranks))
+    zero_mixed, _ = _model(lambda ranks: 0.0 if _fit_ms(ranks) > 30 else _fit_ms(ranks))
+    models = ((no_decode_only, 0.0125), (no_mixed, 0.0225), (zero_mixed, 0.0225))
 
-    for model, default_s in ((no_decode_only, 0.0125), (no_mixed, 0.0225)):
+    for model, default_s in models:
         _load_tick(model, tick)
         # The default estimate: a pass with the average prefill (75 tokens).
         assert model.get_scheduled_decode_itl(QUERY) == pytest.approx(default_s)
@@ -273,7 +279,7 @@ def test_only_a_load_tick_samples_the_pass_mix(monkeypatch):
     mixed = _pass("w0", prefill_tokens=300, prefill_requests=2)
     for latest in [mixed] + [_clean("w0")] * 3:
         model.add_observations({("w0", 0): latest})
-    assert estimate(True) == pytest.approx(_mean(0.25, 0.010, 0.045))
+    assert estimate(True) == pytest.approx(_harmonic(0.25, 0.010, 0.045))
 
     # A changed engine limit rebuilds the model, which is tuned with the four
     # ticks in one call. That call is not a load tick: the estimate is the

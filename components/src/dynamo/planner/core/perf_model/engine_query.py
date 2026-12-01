@@ -202,11 +202,9 @@ class _AggLoadAverages:
 
         A load tick samples each worker's last completed pass, and a pass
         stays the last completed one for as long as the pass after it runs.
-        The share therefore equals the fraction of decode passes that carry
-        prefill when the kind of a pass does not tell how long the next pass
-        runs. Passes with prefill that come in runs (a prompt prefilled over
-        several passes) raise the share above that fraction; passes with
-        prefill that are each followed by a decode-only pass lower it.
+        The share is a share of passes: on average it is below the share of
+        time spent in passes with prefill, and closer to it as passes of one
+        kind come in longer runs (prompts prefilled over several passes).
         ``None`` until a decode pass has been sampled in the window.
         """
         decode_passes = sum(entry.decode_passes for entry in self._pass_mix)
@@ -418,8 +416,8 @@ class AISCoreEnginePerfModel:
     ) -> Optional[float]:
         """Estimate one scheduled decode iteration in seconds.
 
-        ``expected`` (aggregated only) returns the mean duration of a decode
-        pass over the sampled mix of passes with and without prefill, instead
+        ``expected`` (aggregated only) estimates the mean duration of a decode
+        pass from the sampled mix of passes with and without prefill, instead
         of the duration of a pass that carries a typical prefill. See
         ``_expected_decode_itl``.
         """
@@ -438,16 +436,16 @@ class AISCoreEnginePerfModel:
     def _expected_decode_itl(
         self, metrics_by_rank: list[ForwardPassMetrics], prefill_share_scale: float
     ) -> Optional[float]:
-        """Mean decode-pass duration, ``(1 - s) * T_decode_only + s * T_mixed``.
+        """Expected decode-pass duration, ``1 / ((1 - s) / T_decode_only + s / T_mixed)``.
 
         ``s`` is the sampled share of decode passes that also carried prefill
         (``mixed_pass_share``), scaled by ``prefill_share_scale`` (the
         consolidation factor: each survivor takes more prefill work) and
-        clamped to ``[0, 1]``. The result is the mean over decode passes,
-        which is the mean interval between two tokens of a decode request,
-        when ``s`` is the fraction of decode passes that carry prefill;
-        ``mixed_pass_share`` states when the sample is that fraction and in
-        which direction it differs otherwise.
+        clamped to ``[0, 1]``. With ``s`` the share of time spent in passes
+        with prefill, the formula is the mean over decode passes, which is
+        the mean interval between two tokens of a decode request. The sample
+        is a share of passes, so on average the result is at or below that
+        mean, and closer to it as runs of passes with prefill get longer.
 
         ``T_decode_only`` and ``T_mixed`` are the fit's estimates for the
         queried group without prefill and with the prefill of a sampled mixed
@@ -477,7 +475,11 @@ class AISCoreEnginePerfModel:
         )
         if mixed is None or mixed <= 0.0:
             return worst_case
-        return (1.0 - scaled_share) * decode_only + scaled_share * mixed
+        # TODO: the sampled share is a share of passes, not of time, so on
+        # average this form is below the mean inter-token latency, less so
+        # as passes of one kind come in longer runs. An exact estimate needs
+        # the engine to report pass counts by kind.
+        return 1.0 / ((1.0 - scaled_share) / decode_only + scaled_share / mixed)
 
     def _decode_pass_seconds(
         self,

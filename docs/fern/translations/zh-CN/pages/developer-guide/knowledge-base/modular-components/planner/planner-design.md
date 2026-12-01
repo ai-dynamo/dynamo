@@ -302,13 +302,13 @@ Step-down 与 SLA 模式的 idle 缩容有两点不同：它要求整个部署 i
 `load_agg_itl_estimate` 选择 decode 检查中与 ITL 目标比较的 ITL 估算：
 
 - `worst_case`（默认）：同时带有 prefill 工作的 decode pass 的时长。不含 prefill 工作的 decode pass 会按近期 passes 的平均 prefill 工作量来估算，因此每个 pass 都按 mixed pass 计算。
-- `expected`：含 prefill 工作与不含 prefill 工作的 decode pass 时长的平均值，用来估算一个请求的平均 inter-token latency：
+- `expected`：对含 prefill 工作与不含 prefill 工作的 decode pass 平均时长的估算，这个平均时长就是一个请求的平均 inter-token latency：
 
   ```text
-  expected ITL = (1 - s) × T_decode_only + s × T_mixed
+  expected ITL = 1 / ((1 - s) / T_decode_only + s / T_mixed)
   ```
 
-  `T_decode_only` 和 `T_mixed` 是不含和含有 prefill 工作的 pass 的估算时长。`s` 是最近 24 个 load tick 采样到的 decode pass 中同时带有 prefill 的观测比例。每个 load tick 采样每个 engine 最近完成的一个 pass，而在下一个 pass 运行期间，这个 pass 一直是最近完成的 pass。因此，当一个 pass 的类型与它之后那个 pass 的时长无关时，`s` 等于带有 prefill 的 decode pass 所占的比例，上面的公式就是按 decode pass 计的平均值。如果带有 prefill 的 pass 连续出现，例如长度超过 `max_num_batched_tokens` 的 prompt 要分多个 pass 完成 prefill，或者负载高到大多数带有 prefill 的 pass 运行期间都有新的 prompt 到达，`s` 会高于这个比例，估算高于平均值。如果每个带有 prefill 的 pass 之后都是不含 prefill 的 pass，例如请求均匀到达时，`s` 会低于这个比例，估算低于平均值。只有 load tick 会被采样：performance model 被重建时（例如某个 engine limit 发生变化之后），窗口从空开始。缩容检查会用 consolidation factor 放大 `s`，因为剩下的每个副本要承担更多 prefill 工作。`worst_case` 估算不会放大它的 prefill 工作量，所以在副本数很少的池中，这项检查里 `expected` 的估算可能是两者中较高的一个。当窗口内没有采样到 decode pass，或 performance model 对公式需要的某个时长没有正的估算时，估算回退到 `worst_case`。
+  `T_decode_only` 和 `T_mixed` 是不含和含有 prefill 工作的 pass 的估算时长。`s` 是最近 24 个 load tick 采样到的 decode pass 中同时带有 prefill 的比例。每个 load tick 采样每个 engine 最近完成的一个 pass。当 `s` 是 engine 在带有 prefill 的 pass 上花费的时间占比时，上面的公式给出按 decode pass 计的平均值。采样得到的 `s` 是 pass 数量上的占比，只有同一类 pass 连续出现时才等于这个时间占比。因此平均而言，估算不高于平均 inter-token latency。带有 prefill 的 pass 连续出现的段越长（例如 prompt 分多个 pass 完成 prefill），估算越接近平均值。如果每个带有 prefill 的 pass 之后都是不含 prefill 的 pass，估算会偏低，Planner 缩容会早于实测 ITL 所能支持的时机。只有 load tick 会被采样：performance model 被重建时（例如某个 engine limit 发生变化之后），窗口从空开始。缩容检查会用 consolidation factor 放大 `s`，因为剩下的每个副本要承担更多 prefill 工作。`worst_case` 估算不会放大它的 prefill 工作量，所以在副本数很少的池中，这项检查里 `expected` 的估算可能是两者中较高的一个。当窗口内没有采样到 decode pass，或 performance model 对公式需要的某个时长没有正的估算时，估算回退到 `worst_case`。
 
 ## Known Limitations
 

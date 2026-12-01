@@ -1063,8 +1063,8 @@ class LoadScalingMixin:
         d_caps = self._capabilities.decode
         max_kv = d_caps.max_kv_tokens if d_caps else None
         accept_length = self._current_decode_accept_length()
-        # "expected" is the mean over decode passes with and without prefill,
-        # instead of a pass that carries a typical prefill.
+        # "expected" estimates the mean over decode passes with and without
+        # prefill, instead of a pass that carries a typical prefill.
         expected_itl = self._config.load_agg_itl_estimate == "expected"
 
         estimates: list[float] = []

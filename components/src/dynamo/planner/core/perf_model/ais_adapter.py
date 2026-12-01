@@ -604,9 +604,10 @@ class PlannerEnginePerfModel:
     ) -> Optional[float]:
         """Estimate next-request ITL in seconds from scheduled decode work.
 
-        ``expected`` (aggregated only) asks for the mean decode-pass
-        duration instead of a pass that carries a typical prefill; the
-        prefill-pass fraction grows with ``decode_scale`` (consolidation).
+        ``expected`` (aggregated only) asks for an estimate of the mean
+        decode-pass duration instead of a pass that carries a typical
+        prefill; the prefill-pass fraction grows with ``decode_scale``
+        (consolidation).
 
         AIS query failures are treated as unavailable estimates so load
         scaling can skip the current tick.
