@@ -1,6 +1,6 @@
 ---
 name: dynamo-docs
-description: Adds, updates, moves, or removes content on the Dynamo Fern docs site — standard docs pages, catalog-driven recipe and feature-benchmark pages, examples, recipes, and translations — keeping everything in line with the documentation style guide. Use for any change under docs/, recipes/, or examples/ (new page, edit, tab or section move, rename, removal, recipe/benchmark page, .zh-CN translation, version cut), when deciding which docs tab a page belongs in (Deployment, Operations, How Dynamo Works, Reference, or Use Cases), and whenever content needs its frontmatter, headings, links, callouts, or terminology fixed.
+description: Adds, updates, moves, or removes content on the Dynamo Fern docs site — standard docs pages, catalog-driven recipe and feature-benchmark pages, examples, recipes, and translations — keeping everything in line with the documentation style guide. Use for any change under docs/, recipes/, or examples/ (new page, edit, tab or section move, rename, removal, recipe/benchmark page, .zh-CN translation, version cut), when deciding which docs tab a page belongs in (Deployment, Operations, Architecture, Reference, or Use Cases), and whenever content needs its frontmatter, headings, links, callouts, or terminology fixed.
 license: Apache-2.0
 metadata:
   author: NVIDIA
@@ -370,7 +370,7 @@ can list pages from several directories. Pick the directory for a new page from 
 | Deployment (`deployment`) | Installing Dynamo and deploying a model or feature; variants **Kubernetes** and **Local** | `pages/kubernetes/`, `pages/cli/` |
 | Recipes (`recipes`) | Model recipes, deployment templates, feature benchmarks | `pages/recipes/` |
 | Use Cases (`use-cases`) | Workload-shaped guides (agents, multimodal, diffusion, RL) | `pages/use-cases/` |
-| How Dynamo Works (`architecture`) | How each part works, and how to configure, verify, troubleshoot, and extend it | `pages/developer-guide/` |
+| Architecture (`architecture`) | How each part works, and how to configure, verify, troubleshoot, and extend it | `pages/developer-guide/` |
 | Operations (`operations`) | Running an existing deployment: observe, recover, tune, secure | `pages/kubernetes/operations/`, `pages/kubernetes/fault-tolerance/`, `pages/cli/operations/`, `pages/operations/` |
 | Reference (`reference`) | Exact contracts: APIs, CRDs, flags, metrics, releases, compatibility | `pages/reference/` |
 | Blog (`blog`) | Dated posts under a year directory | `pages/blog/` |

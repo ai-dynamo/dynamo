@@ -17,5 +17,5 @@ These pages explain how the parts of Dynamo work together. Read them before a co
 
 ## Related
 
-- [How Dynamo Works](../overview.md): the system diagram and every section.
+- [Architecture](../overview.md): the system diagram and every section.
 - [How Components Connect](system-architecture/how-components-connect.md): the interfaces between components, and which ones you can use on their own.

@@ -5,7 +5,7 @@ title: Fault Tolerance
 subtitle: Choose request-level and worker-level recovery behaviors for production Dynamo deployments.
 ---
 
-This page helps you choose which fault tolerance behaviors a production Kubernetes deployment needs. Dynamo's mechanisms act at three layers: the request, the system as a whole, and the worker. Most production deployments need some from each. For how each mechanism works inside Dynamo, see [Fault Tolerance](../../developer-guide/knowledge-base/concepts/fault-tolerance/overview.md) in How Dynamo Works, which uses the same numbering.
+This page helps you choose which fault tolerance behaviors a production Kubernetes deployment needs. Dynamo's mechanisms act at three layers: the request, the system as a whole, and the worker. Most production deployments need some from each. For how each mechanism works inside Dynamo, see [Fault Tolerance](../../developer-guide/knowledge-base/concepts/fault-tolerance/overview.md) in the Architecture tab, which uses the same numbering.
 
 | Layer | Mechanism | Default | Use it when | Guide |
 | --- | --- | --- | --- | --- |

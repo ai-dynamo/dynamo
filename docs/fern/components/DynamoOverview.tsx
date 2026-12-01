@@ -2,7 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
- * DynamoOverview: the clickable overview diagram on the How Dynamo Works landing page.
+ * DynamoOverview: the clickable overview diagram on the Architecture landing page.
  * assets/img/dynamo-overview.svg is the same diagram (wide layout) as a static image.
  *
  * Two layouts of one diagram: a wide one that fits the content column, and a stacked one for

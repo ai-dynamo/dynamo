@@ -1,7 +1,7 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: How Dynamo Works
+title: Architecture
 subtitle: Serve inference at scale at the Pareto frontier. Run the whole system, or use the parts you need.
 sidebar-title: Overview
 layout: overview

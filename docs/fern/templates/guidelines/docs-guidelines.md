@@ -16,7 +16,7 @@ Give each page one primary reader goal.
 | Content | Reader goal | Typical location | Authoring guide |
 |---|---|---|---|
 | User-facing guide | Get Dynamo running or complete a task | Deployment (Kubernetes or Local) or Use Cases | [Writing User-Facing Guides](user-facing-guides.md) |
-| Knowledge base | Understand architecture, design, or implementation | How Dynamo Works | [Writing Knowledge Base Pages](knowledge-base-pages.md) |
+| Knowledge base | Understand architecture, design, or implementation | Architecture | [Writing Knowledge Base Pages](knowledge-base-pages.md) |
 | Reference | Look up an exact field, flag, API, environment variable, or contract | Reference | [Writing Reference Pages](reference-pages.md) |
 | Home page | Understand what Dynamo is and choose the next action | Home | [Designing the Home Page](home-page.md) |
 | Blog post | Read a dated technical or project article | Blog | [Writing Blog Posts](blog-posts.md) |

@@ -1,7 +1,7 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Dynamo 的工作原理
+title: 架构
 subtitle: 在帕累托前沿上大规模提供推理服务。运行整个系统，或只使用你需要的部分。
 sidebar-title: 概览
 layout: overview

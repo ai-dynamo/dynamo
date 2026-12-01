@@ -25,14 +25,14 @@ directory for a new page, then add it to the tab's section in `docs/fern/index.y
 | Deployment (`deployment`) | Installing Dynamo and deploying a model or feature. Two variants: **Kubernetes** and **Local**. | `kubernetes/` (Kubernetes variant), `cli/` (Local variant) |
 | Recipes (`recipes`) | Model recipes, deployment templates, feature benchmarks | `recipes/` |
 | Use Cases (`use-cases`) | Workload-shaped guides (agents, multimodal, diffusion, RL) | `use-cases/` |
-| How Dynamo Works (`architecture`) | How each part of Dynamo works, how to configure, verify, troubleshoot, and extend it, and design documents | `developer-guide/` (mostly `developer-guide/knowledge-base/`) |
+| Architecture (`architecture`) | How each part of Dynamo works, how to configure, verify, troubleshoot, and extend it, and design documents | `developer-guide/` (mostly `developer-guide/knowledge-base/`) |
 | Operations (`operations`) | Running an existing deployment: observe, recover, tune, secure | `kubernetes/operations/`, `kubernetes/fault-tolerance/`, `cli/operations/`, `operations/` |
 | Reference (`reference`) | Exact contracts: APIs, CRDs, flags, metrics, releases, compatibility | `reference/`, `enterprise/` |
 | Blog (`blog`) | Dated posts under a year directory | `blog/` |
 | Community & Contributing (`community`) | Contributing, governance, community process, agent skills | `community/`, `agent-skills/` |
 
 Some existing pages are listed in a tab other than their directory suggests (for example the
-Tool Calling pages under `use-cases/` appear in How Dynamo Works, and some `reference/observability/`
+Tool Calling pages under `use-cases/` appear in the Architecture tab, and some `reference/observability/`
 pages appear in Operations). Leave them where they are; their URLs come from the nav.
 
 ## The Kubernetes / Local split
@@ -72,7 +72,7 @@ Work down this list and stop at the first match:
 5. Is it organized around a workload rather than a deployment step? → `use-cases/`
 6. Is it about one part of Dynamo (router, KV cache, NIXL, engines, planner, frontend, and so on):
    how it works, or how to configure, verify, troubleshoot, or extend it? → `developer-guide/`,
-   listed in that part's section of How Dynamo Works.
+   listed in that part's section of the Architecture tab.
 7. Does it run against a deployment that already exists (observe, recover, tune, secure)? →
    `kubernetes/operations/`, `kubernetes/fault-tolerance/`, or `cli/operations/`, listed in
    Operations.

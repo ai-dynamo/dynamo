@@ -80,7 +80,7 @@ shortest reliable path to a working result.
 - Choose one representative default instead of presenting configuration decisions.
 - Show the success signal directly.
 - Exclude architecture diagrams, implementation detail, tuning, and optional branches.
-- Link to installation, tutorials, How Dynamo Works, and Reference for additional detail.
+- Link to installation, tutorials, Architecture, and Reference for additional detail.
 
 Quickstarts are few and deliberately curated, so they do not need a generic starter template.
 
@@ -105,7 +105,7 @@ Tutorials are concise, action-oriented walkthroughs for completing a task.
 - Explain the decisions users must make and the configuration values that materially affect the
   result.
 - Keep architecture, implementation detail, exhaustive options, and field definitions in the
-  How Dynamo Works or Reference.
+  Architecture or Reference.
 - End with a request, status check, or other direct verification.
 
 Describe a reusable workflow rather than one narrowly tailored deployment. Keep examples concrete

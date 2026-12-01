@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # Navigation structure for Dynamo docs
-# Tabs: Home, Deployment (Kubernetes and Local sections), Recipes, Use Cases, How Dynamo Works,
+# Tabs: Home, Deployment (Kubernetes and Local sections), Recipes, Use Cases, Architecture,
 # Operations, Reference, Blog, Community.
 # Tabs are skip-slug and sections carry explicit slugs so page URLs stay stable. A URL that
 # moves gets a redirect in docs.yml.
@@ -36,7 +36,7 @@ tabs:
     icon: puzzle-piece
     skip-slug: true
   architecture:
-    display-name: How Dynamo Works
+    display-name: Architecture
     icon: sitemap
     skip-slug: true
   operations:

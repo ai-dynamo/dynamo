@@ -5,7 +5,7 @@ title: Operations
 subtitle: Observe, harden, tune, and secure a Dynamo deployment that is already running
 ---
 
-This tab is for a deployment that already serves traffic: watch it, keep it serving through failures, tune it, and lock it down. To install Dynamo or turn on a feature, use the Deployment tab. To learn how a part works, use How Dynamo Works.
+This tab is for a deployment that already serves traffic: watch it, keep it serving through failures, tune it, and lock it down. To install Dynamo or turn on a feature, use the Deployment tab. To learn how a part works, use the Architecture tab.
 
 ## Observability
 
@@ -22,7 +22,7 @@ This tab is for a deployment that already serves traffic: watch it, keep it serv
 | [Nsight Operator Profiling](../kubernetes/operations/nsight-operator-profiling.mdx) | Profile chosen components on Kubernetes with Nsight Systems. |
 | [Monitor Substrate](../kubernetes/agent-sandboxes/monitor-substrate.mdx) | Collect agent sandbox metrics. |
 
-To install the Kubernetes monitoring stack, see [Install the Observability Stack](../kubernetes/installation/observability.md) in the Deployment tab. To set up alerts, find the metric for a symptom, or follow one request through the logs, see [Set Up Alerts](../developer-guide/knowledge-base/concepts/observability/set-up-alerts.mdx), [Find the Metric for a Symptom](../developer-guide/knowledge-base/concepts/observability/find-the-metric-for-a-symptom.mdx), and [Follow a Request Through the Logs](../developer-guide/knowledge-base/concepts/observability/follow-a-request-through-the-logs.mdx) in How Dynamo Works.
+To install the Kubernetes monitoring stack, see [Install the Observability Stack](../kubernetes/installation/observability.md) in the Deployment tab. To set up alerts, find the metric for a symptom, or follow one request through the logs, see [Set Up Alerts](../developer-guide/knowledge-base/concepts/observability/set-up-alerts.mdx), [Find the Metric for a Symptom](../developer-guide/knowledge-base/concepts/observability/find-the-metric-for-a-symptom.mdx), and [Follow a Request Through the Logs](../developer-guide/knowledge-base/concepts/observability/follow-a-request-through-the-logs.mdx) in the Architecture tab.
 
 ## Fault Tolerance
 
