@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicU64;
 
 use anyhow::{Result, bail};
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use dashmap::mapref::one::Ref;
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -631,56 +632,45 @@ impl WorkerRegistry {
         let key = RoutingPartitionId::new(model_name, routing_group);
         let worker_lock = self.lock_worker(instance_id).await;
 
-        if let Some(entry) = self.workers.get(&instance_id) {
-            if entry.key != key {
+        let entry = match self.workers.entry(instance_id) {
+            Entry::Occupied(entry) if entry.get().key == key => entry.remove(),
+            Entry::Occupied(entry) => {
+                let key = &entry.get().key;
                 bail!(
                     "instance {instance_id} is registered for model={} routing_group={}",
-                    entry.key.model_name,
-                    entry.key.routing_group
+                    key.model_name,
+                    key.routing_group
                 );
             }
-        } else {
-            bail!("instance {instance_id} not found");
-        }
+            Entry::Vacant(_) => bail!("instance {instance_id} not found"),
+        };
 
-        self.remove_worker_entry(worker_lock, instance_id, &key)
+        self.remove_worker_entry(worker_lock, instance_id, entry)
             .await;
         Ok(())
     }
 
-    /// Takes the worker out of the registry, joins its listeners, then removes it from the
-    /// indexer. The maps change before the first await, so no map guard is held across one.
+    /// Joins the listeners of a worker just taken out of the registry, then removes it
+    /// from the indexer. The maps change before the first await.
     async fn remove_worker_entry(
         &self,
         worker_lock: WorkerLockGuard,
         instance_id: WorkerId,
-        key: &RoutingPartitionId,
+        entry: WorkerEntry,
     ) {
-        let (tasks, indexer) = match self.workers.remove(&instance_id) {
-            Some((_, entry)) => {
-                for &dp_rank in entry.listeners.keys() {
-                    self.watermarks.remove(&(instance_id, dp_rank));
-                }
-                // The listeners' own indexer: while they are joined, the partition may be
-                // released or created again.
-                let indexer = entry
-                    .listeners
-                    .values()
-                    .next()
-                    .map(|record| record.indexer());
-                let tasks = entry
-                    .listeners
-                    .iter()
-                    .filter_map(|(&dp_rank, record)| record.retire().map(|task| (dp_rank, task)))
-                    .collect();
-                (tasks, indexer)
-            }
-            None => (Vec::new(), None),
-        };
-        // Registration needs this map's write lock while removal can wait on indexer queues.
-        let indexer = indexer.or_else(|| self.index.indexer(key));
+        let WorkerEntry { key, listeners } = entry;
+        for &dp_rank in listeners.keys() {
+            self.watermarks.remove(&(instance_id, dp_rank));
+        }
+        // The listeners' own indexer: while they are joined, the partition may be
+        // released or created again.
+        let indexer = listeners.values().next().map(|record| record.indexer());
+        let tasks = listeners
+            .into_iter()
+            .filter_map(|(dp_rank, record)| record.retire().map(|task| (dp_rank, task)))
+            .collect();
         join_then_remove(worker_lock, instance_id, tasks, indexer, Removal::Worker).await;
-        self.release_indexer_if_unused(key).await;
+        self.release_indexer_if_unused(&key).await;
     }
 
     pub async fn deregister_dp_rank(
@@ -753,20 +743,20 @@ impl WorkerRegistry {
         model_name: &str,
     ) -> Result<()> {
         let worker_lock = self.lock_worker(instance_id).await;
-        let key = if let Some(entry) = self.workers.get(&instance_id) {
-            if entry.key.model_name != model_name {
+        let entry = match self.workers.entry(instance_id) {
+            Entry::Occupied(entry) if entry.get().key.model_name == model_name => entry.remove(),
+            Entry::Occupied(entry) => {
+                let key = &entry.get().key;
                 bail!(
                     "instance {instance_id} is registered for model={} routing_group={}",
-                    entry.key.model_name,
-                    entry.key.routing_group
+                    key.model_name,
+                    key.routing_group
                 );
             }
-            entry.key.clone()
-        } else {
-            bail!("instance {instance_id} not found");
+            Entry::Vacant(_) => bail!("instance {instance_id} not found"),
         };
 
-        self.remove_worker_entry(worker_lock, instance_id, &key)
+        self.remove_worker_entry(worker_lock, instance_id, entry)
             .await;
         Ok(())
     }
