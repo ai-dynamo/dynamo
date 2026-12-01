@@ -32,16 +32,6 @@ impl RoutingHost {
                 let target = target_constraint.ok_or_else(|| {
                     invalid_argument("Direct routing requires an exact affinity or request target")
                 })?;
-                // Direct sends to the worker the caller chose and to no other. A worker that
-                // local fault detection has inhibited is refused like one that has left.
-                self.inner
-                    .ensure_dispatchable(target.worker_id)
-                    .map_err(|error| {
-                        DynamoError::builder()
-                            .error_type(ErrorType::CannotConnect)
-                            .message(error.to_string())
-                            .build()
-                    })?;
                 Ok(HostedSelection {
                     initial_worker: target.worker_id,
                     target_constraint: Some(target),
@@ -222,6 +212,19 @@ impl RoutingHost {
             )
         } else {
             self.validate_explicit_worker(request.content(), phase)?;
+            // Direct sends to the worker the caller names and to no other. A worker that local
+            // fault detection has inhibited is refused like one that has left. A session's
+            // hard binding is not the caller's choice of a worker, and it keeps its worker.
+            if is_direct && let Some(pin) = explicit {
+                self.inner
+                    .ensure_dispatchable(pin.worker_id)
+                    .map_err(|error| {
+                        DynamoError::builder()
+                            .error_type(ErrorType::CannotConnect)
+                            .message(error.to_string())
+                            .build()
+                    })?;
+            }
             self.select_with_session_affinity(&request, phase, is_query_only, &budget, |target| {
                 let pinned_target = explicit.or(match self.session_affinity_mode {
                     SessionAffinityMode::Hard => target,
