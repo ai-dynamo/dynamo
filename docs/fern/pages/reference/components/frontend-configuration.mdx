@@ -996,6 +996,10 @@ The frontend exposes the following HTTP endpoints.
 | `POST` | `/v1/videos/generations/stream` | Video generation (streaming) |
 | `GET` | `/v1/models` | List available models |
 
+`POST /v1/responses` rejects duplicate JSON object fields in the request body
+with HTTP 400 before dispatching generation. Send each field once, including
+fields inside nested objects.
+
 ### Log-probability limits
 
 `top_logprobs` on `/v1/chat/completions` and `/v1/responses`, and `logprobs` on
@@ -1130,7 +1134,8 @@ recompute the busy set and does not change startup-only router options such as `
 ### Frontend feature switches
 
 Environment variables controlling frontend extensions and protocol admission. The variables below
-are disabled by default. Truthy values are `1`, `true`, `yes`, or `on`, case-insensitive.
+are disabled by default unless their entry says otherwise. Truthy values are `1`, `true`, `yes`,
+or `on`, case-insensitive.
 
 <ParamField path="DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS" type="boolean" default="false">
   When truthy, `/v1/chat/completions` and `/v1/completions` ignore and drop unknown top-level
@@ -1165,12 +1170,66 @@ are disabled by default. Truthy values are `1`, `true`, `yes`, or `on`, case-ins
   these endpoints do not use `x-tenant-id` or `x-dynamo-*` routing headers in either mode.
 </ParamField>
 
+<ParamField path="DYN_REQUEST_CONTROL_TOKENS_AS_TEXT" type="boolean" default="true">
+  Enabled by default with `--dyn-chat-processor dynamo`. In Jinja chat templates, Dynamo treats
+  recognized control-token spellings in messages, tool definitions, and `response_format` values
+  as ordinary text. A template can still interpret markers it reads from assistant history.
+  A trailing marker prefix can cause the renderer to split a prompt into segments even
+  without a complete marker spelling. A template that transforms protected text can cause
+  the request to fail.
+
+  Set the variable to `0`, `false`, `off`, or `no` to opt out for non-Harmony templates. Harmony
+  templates, such as the gpt-oss template, always apply their control-token protection. An unset
+  or blank value leaves protection enabled. Dynamo reads the value when the frontend process
+  builds its first prompt formatter. Restart the process after changing the setting. Dynamo
+  rejects rendered chat prompts containing NUL bytes before tokenization.
+</ParamField>
+
 ### Media refusal for text-only models
 
 A frontend that serves text-only models can refuse media before routing. A refused request never reaches a worker, and a streaming client receives the HTTP status instead of a `200` followed by an error event. Readiness checks on the OpenAI endpoints still take precedence.
 
+When `--reject-media` is off, the frontend replaces each image with the text
+`[image omitted]` if the deployment handling the request doesn't accept images.
+A deployment doesn't accept images when its workers, and its prefill and encoder
+workers if it has them, all publish a `supported_input_modalities` list that is
+non-empty and contains only `text`, `audio`, or `video`. If any of them accepts
+images, or doesn't publish a valid list, the image is sent unchanged. Today, only
+TensorRT-LLM workers served through the Dynamo sidecar publish this list; built-in
+vLLM and SGLang workers always receive images.
+
+The decision is made per request, for the deployment the request is routed to.
+If the same model name is served by a text-only deployment and an image-capable
+one, requests routed to the text-only deployment have their images replaced and
+the others don't. Identical requests can therefore be answered with or without
+their images.
+
+<Warning>
+The frontend doesn't tell the client that an image was replaced: the response
+succeeds normally, with no header or response field indicating replacement.
+If clients need to know, enable `--reject-media` so image requests fail with an
+explicit status.
+</Warning>
+
+At debug log level, the frontend records the model name and number of replaced
+images. Image replacement doesn't emit a dedicated metric.
+
+Replacement applies to:
+
+- `/v1/chat/completions`: image URL parts in user and tool messages, including UUID-only references.
+- `/v1/responses`: `input_image` parts in user messages and function-call outputs, including `file_id` references.
+- `/v1/messages`: image blocks, including images inside `tool_result` content.
+
+Surrounding text and message order are unchanged. Replaced images are not downloaded
+or decoded, so an unreachable image URL doesn't cause an error.
+`/v1/messages/count_tokens` counts the original images, so it can report more tokens
+than a text-only deployment uses. Audio and video inputs are not replaced.
+Image-generation endpoints are unchanged.
+To reject images instead of replacing them, enable `--reject-media` below.
+
 <ParamField path="--reject-media" type="boolean" default="false">
-  Refuse media in any message, including earlier turns, before conversion or routing:
+  Refuse media in the original request, including earlier turns, before conversion or
+  deployment selection. Rejection takes precedence over image replacement:
 
   - `/v1/chat/completions`: image, video, and audio URL parts, plus inline `input_audio`.
   - `/v1/responses`: `input_image` parts, including `file_id` references, system/developer messages, assistant history, and function-call outputs. Audio and video input parts are not accepted by the Responses request schema.

@@ -9,18 +9,20 @@ use dynamo_runtime::pipeline::Context;
 use dynamo_runtime::protocols::annotated::Annotated;
 use futures::{Stream, StreamExt};
 
-use crate::protocols::common::preprocessor::PreprocessedRequest;
-use crate::protocols::common::timing::RequestTracker;
-use crate::protocols::openai::{
-    chat_completions::NvCreateChatCompletionStreamResponse, completions::NvCreateCompletionResponse,
-};
 use crate::request_trace::{
     AgentContextTraceState, RequestReplayMetrics, SharedFinishReasonMetadata,
 };
+use dynamo_frontend_protocols::openai::{
+    chat_completions::NvCreateChatCompletionStreamResponse, completions::NvCreateCompletionResponse,
+};
+use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 
 struct RequestTraceRequestEndState {
     request_tracker: Arc<RequestTracker>,
     replay_metrics: Arc<RequestReplayMetrics>,
+    model: String,
+    x_request_id: Option<String>,
 }
 
 pub(crate) struct RequestEndTraceState {
@@ -47,7 +49,7 @@ fn request_trace_rejection(common_request: &PreprocessedRequest) -> Option<&'sta
 }
 
 fn shared_replay_metrics(
-    token_ids: &[crate::protocols::TokenIdType],
+    token_ids: &[dynamo_frontend_protocols::TokenIdType],
     trace_block_size: usize,
 ) -> Option<Arc<RequestReplayMetrics>> {
     if trace_block_size == 0 {
@@ -116,13 +118,25 @@ fn build_request_end_trace_state_for_policy(
         }
     };
 
+    let model = common_request.model.clone();
+    let x_request_id = super::x_request_id_from_context(context);
     let agent = has_agent_context
-        .then(|| super::build_agent_context_trace_state(common_request, tracker, context))
+        .then(|| {
+            super::build_agent_context_trace_state(
+                common_request,
+                tracker,
+                context,
+                model.clone(),
+                x_request_id.clone(),
+            )
+        })
         .flatten();
 
     let request = RequestTraceRequestEndState {
         request_tracker,
         replay_metrics,
+        model,
+        x_request_id,
     };
 
     Some(RequestEndTraceState {
@@ -148,6 +162,8 @@ impl RequestEndTraceState {
         } else {
             super::record::emit_request_end(
                 self.request_id.clone(),
+                request_state.x_request_id,
+                request_state.model,
                 &request_state.request_tracker,
                 super::into_owned_replay_metrics(request_state.replay_metrics),
             );
@@ -197,14 +213,14 @@ where
 pub(crate) fn wrap_chat_request_end_stream(
     stream: Pin<Box<dyn Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send>>,
     trace_state: Option<RequestEndTraceState>,
-    nvext: Option<&crate::protocols::common::extensions::NvExt>,
+    nvext: Option<&dynamo_frontend_protocols::nvext::NvExt>,
 ) -> Pin<Box<dyn Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send>> {
     let Some(finish_reason_metadata) = finish_reason_metadata_handle(&trace_state) else {
         return wrap_request_end_stream(stream, trace_state);
     };
 
     // The native preprocessor records finish metadata before the HTTP boundary.
-    let stream = crate::protocols::openai::monitor_scores::chat(
+    let stream = crate::monitor_scores::chat(
         stream,
         nvext.is_some_and(|ext| ext.requests_extra_field("monitor_scores_handle")),
     );
@@ -218,14 +234,14 @@ pub(crate) fn wrap_chat_request_end_stream(
 pub(crate) fn wrap_completion_request_end_stream(
     stream: Pin<Box<dyn Stream<Item = Annotated<NvCreateCompletionResponse>> + Send>>,
     trace_state: Option<RequestEndTraceState>,
-    nvext: Option<&crate::protocols::common::extensions::NvExt>,
+    nvext: Option<&dynamo_frontend_protocols::nvext::NvExt>,
 ) -> Pin<Box<dyn Stream<Item = Annotated<NvCreateCompletionResponse>> + Send>> {
     let Some(finish_reason_metadata) = finish_reason_metadata_handle(&trace_state) else {
         return wrap_request_end_stream(stream, trace_state);
     };
 
     // The native preprocessor records finish metadata before the HTTP boundary.
-    let stream = crate::protocols::openai::monitor_scores::text(
+    let stream = crate::monitor_scores::text(
         stream,
         nvext.is_some_and(|ext| ext.requests_extra_field("monitor_scores_handle")),
     );
@@ -246,10 +262,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::protocols::common::extensions::{AgentContext, InputTrigger};
-    use crate::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
     use crate::request_trace::BUS;
     use crate::request_trace::RequestTraceEventSource;
+    use dynamo_frontend_protocols::worker::preprocessor::{AgentContext, InputTrigger};
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
 
     struct TrackerDropStream {
         tracker: Arc<RequestTracker>,
@@ -300,6 +316,8 @@ mod tests {
                         input_length: 2,
                         input_sequence_hashes: vec![11],
                     }),
+                    model: "test-model".to_string(),
+                    x_request_id: None,
                 }),
                 request_id: request_id.to_string(),
                 request_context: context.clone(),
@@ -526,7 +544,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_score_handle_preserves_only_the_backend_finish_reason() {
-        use crate::protocols::common::{FinishReason, extensions::NvExt};
+        use dynamo_frontend_protocols::{nvext::NvExt, worker::FinishReason};
         use serde_json::json;
 
         BUS.init(64);
@@ -657,6 +675,38 @@ mod tests {
                 .input_length,
             3
         );
+    }
+
+    #[tokio::test]
+    async fn plain_request_end_carries_x_request_id_and_model() {
+        BUS.init(16);
+        let mut receiver = BUS.subscribe();
+        let tracker = Arc::new(RequestTracker::new());
+        let request = preprocessed_request(SamplingOptions::default());
+        let mut context = Context::new(());
+        context.insert(
+            crate::request_trace::X_REQUEST_ID_CONTEXT_KEY,
+            "client-req-1".to_string(),
+        );
+        let request_id = context.id().to_string();
+        let mut state = build_request_end_trace_state_for_policy(
+            &request,
+            &Some(tracker.clone()),
+            &context,
+            2,
+            true,
+        )
+        .unwrap();
+        tracker.record_finish();
+        state.emit();
+
+        let records = drain_request_records(&mut receiver, &request_id);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert!(record.agent_context.is_none());
+        let request = record.request.as_ref().expect("request payload");
+        assert_eq!(request.x_request_id.as_deref(), Some("client-req-1"));
+        assert_eq!(request.model.as_deref(), Some("test-model"));
     }
 
     #[test]

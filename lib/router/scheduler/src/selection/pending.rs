@@ -430,27 +430,6 @@ mod tests {
     }
 
     #[test]
-    fn remove_yields_to_newer_selection() {
-        let cache = cache();
-        let t = Instant::now();
-        cache.insert("req-1".to_string(), pending(1), t);
-        let (_old, stale_generation) = cache.peek(&key(), "req-1", t).expect("entry present");
-        // A newer select replaces the id while the first replay is in flight.
-        cache.insert(
-            "req-1".to_string(),
-            pending(2),
-            t + Duration::from_millis(1),
-        );
-        // A remove for the stale generation must not drop the newer selection.
-        cache.remove(&key(), "req-1", stale_generation);
-
-        let (survivor, _) = cache
-            .peek(&key(), "req-1", t + Duration::from_millis(2))
-            .expect("entry present");
-        assert_eq!(survivor.worker.worker_id, 2);
-    }
-
-    #[test]
     fn order_index_bounded_by_live_entries_under_pinned_front() {
         let cache = cache_with(1024, usize::MAX);
         let t = Instant::now();

@@ -121,16 +121,51 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **A response plane mismatch no longer fails requests** ([#17885](https://github.com/ai-dynamo/dynamo/pull/17885)). During a rolling update that changes the response plane, frontends and workers briefly disagree. A worker now serves such a request on its frontend's plane and logs a warning. Previously it failed the request with `response plane mismatch`, and the frontend quarantined the worker. Frontends and workers should still use the same `--response-plane`.
 
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Metrics log targets follow the move into `dynamo-metrics`.** The metrics registry and the typed-family builder moved out of the `dynamo-runtime` crate, and the frontend request metrics out of the `dynamo-llm` crate, into `dynamo-metrics`, so their log lines, including the per-request `request received` and `request completed` lines, report a `dynamo_metrics` target.
+
+| Log target before | Log target now |
+| :---- | :---- |
+| `dynamo_runtime::metrics`, for a metric that fails to register, a failing update or exposition callback, and a skipped conflicting metric family | `dynamo_metrics` |
+| `dynamo_runtime::metrics::prom_typed`, for a typed engine sample that is dropped | `dynamo_metrics::prom_typed` |
+| `dynamo_llm::http::service::metrics`, for request received and completed lines, histogram bucket configuration, and the metrics prefix | `dynamo_metrics::request` |
+
+  > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_runtime`, `dynamo_runtime::metrics`, `dynamo_llm`, or `dynamo_llm::http::service::metrics` must also name `dynamo_metrics`, for example `dynamo_metrics=<level>`. There is no runtime alias, so the old directive no longer selects these lines. The OTLP exporter and the transport instruments stay under `dynamo_runtime::metrics`.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Model card modules moved into `dynamo-model-card`; Rust imports and log targets follow.** The model deployment card, the local model, the hub loader, and the configuration they carry moved out of the `dynamo-llm` crate into `dynamo-model-card`, so their log lines report a `dynamo_model_card` target and Rust code imports them from the new crate.
+
+| Log target before | Log target now |
+| :---- | :---- |
+| `dynamo_llm::model_card`, `dynamo_llm::local_model`, `dynamo_llm::local_model::runtime_config`, `dynamo_llm::hub`, `dynamo_llm::frontend_config` | the same module under `dynamo_model_card`, for example `dynamo_model_card::hub` |
+| `dynamo_llm::common::checked_file` | `dynamo_model_card::checked_file` |
+| `dynamo_llm::preprocessor::media::loader`, for the invalid `DYN_MM_ALLOW_REMOTE_URLS` error | `dynamo_model_card::media_config` |
+
+  > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm` or to one of the modules in the table must also name `dynamo_model_card` or the new target, for example `dynamo_model_card=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
+
+  > **Migrate (Rust):** A crate that imported `dynamo_llm::model_card`, `dynamo_llm::local_model` or another module in the table adds `dynamo-model-card` to its `Cargo.toml` and imports the same path under `dynamo_model_card`, for example `dynamo_model_card::model_card::ModelDeploymentCard` and `dynamo_model_card::local_model::LocalModel`. `dynamo-llm` does not re-export them.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Frontend protocols moved into `dynamo-frontend-protocols`; Rust imports and log targets follow.** The OpenAI, Anthropic, tensor, and internal request and response types, with their stream aggregators and parsers, moved out of the `dynamo-llm` crate into `dynamo-frontend-protocols`, so their log lines report a `dynamo_frontend_protocols` target and Rust code imports them from the new crate.
+
+| Log target before | Log target now |
+| :---- | :---- |
+| `dynamo_llm::protocols` and the modules below it, for example `dynamo_llm::protocols::openai::chat_completions::aggregator` | the same path under `dynamo_frontend_protocols` without the `protocols` segment, for example `dynamo_frontend_protocols::openai::chat_completions::aggregator` |
+| `dynamo_llm::protocols::common::timing` | `dynamo_frontend_protocols::request_state::tracker` |
+| `dynamo_llm::protocols::common::preprocessor` | `dynamo_frontend_protocols::request_state::migration` |
+| `dynamo_llm::types` | `dynamo_frontend_protocols::types` |
+
+  > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm` or to `dynamo_llm::protocols` must also name `dynamo_frontend_protocols` or the new target, for example `dynamo_frontend_protocols=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
+
+  > **Migrate (Rust):** A crate that imported `dynamo_llm::protocols::...` or `dynamo_llm::types::...` adds `dynamo-frontend-protocols` to its `Cargo.toml` and imports `dynamo_frontend_protocols::...` or `dynamo_frontend_protocols::types::...`. The `PreprocessedRequest`, `BackendOutput` and `PreprocessedEmbeddingRequest` that `dynamo_llm::preprocessor` re-exported are under `dynamo_frontend_protocols::worker`, for example `dynamo_frontend_protocols::worker::llm_backend::{PreprocessedRequest, BackendOutput}`. `dynamo-llm` does not re-export any of them.
+
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Selecting `velo` while TLS is configured uses the tcp response plane** ([#17885](https://github.com/ai-dynamo/dynamo/pull/17885)). Velo has no TLS. A process that selects `velo` while any `DYN_TCP_TLS_*` path is set or `DYN_TCP_TLS_INSECURE` is true now runs on tcp and logs one warning, instead of refusing to start.
 
-<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Frontend HTTP server log targets follow the move into `dynamo-http-server`.** The frontend's listener, service stages, request metrics, and connection monitor moved out of the `dynamo-llm` crate into `dynamo-http-server`, so their log lines, including the per-request `request received` and `request completed` lines, report a `dynamo_http_server` target.
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Frontend HTTP server log targets follow the move into `dynamo-http-server`.** The frontend's listener, service stages, scrape route, and connection monitor moved out of the `dynamo-llm` crate into `dynamo-http-server`, so their log lines report a `dynamo_http_server` target. The request metrics moved into `dynamo-metrics`; see the entry on metrics log targets.
 
 | Log target before | Log target now |
 | :---- | :---- |
 | `dynamo_llm::http::service::service_v2`, for listener startup, bind failure, shutdown, and the drain timeout | `dynamo_http_server::server` |
 | `dynamo_llm::http::service::service_v2`, for the draining and stopping stage changes | `dynamo_http_server::lifecycle` |
 | `dynamo_llm::http::service::server`, for accept and TLS handshake failures | `dynamo_http_server::server` |
-| `dynamo_llm::http::service::metrics`, for request received and completed lines, histogram bucket configuration, the metrics prefix, and scrape failures | `dynamo_http_server::metrics` |
+| `dynamo_llm::http::service::metrics`, for scrape failures | `dynamo_http_server::scrape` |
 | `dynamo_llm::http::service::disconnect`, for the connection monitor | `dynamo_http_server::disconnect` |
 
   > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm`, `dynamo_llm::http`, `dynamo_llm::http::service`, or one of the modules in the table must also name `dynamo_http_server` or the new target, for example `dynamo_http_server=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
@@ -190,6 +225,10 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 | `protocols::ActiveLoad` | Not re-exported, because `dynamo-kv-router` cannot depend on `dynamo-llm`. Import `dynamo_llm::kv_router::ActiveLoad`. |
 
   > **Migrate:** Delete the import. If the code depended on one of these for behavior, the `Reason` column names what owns it now; otherwise there is nothing to port.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Control-token spellings in chat request text tokenize as text by default** ([#18159](https://github.com/ai-dynamo/dynamo/pull/18159)). With `--dyn-chat-processor dynamo`, Jinja chat templates treat recognized control-token spellings in messages, tool definitions, and `response_format` values as ordinary text. Templates can still interpret markers they read from assistant history. Dynamo rejects rendered chat prompts containing NUL bytes before tokenization.
+
+  > **Migrate:** For non-Harmony Jinja templates that rely on clients sending control tokens in message text, set `DYN_REQUEST_CONTROL_TOKENS_AS_TEXT=0`.
 
 <a id="v170"></a>
 
