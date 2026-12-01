@@ -257,7 +257,6 @@ def _config(**fields: Any) -> PlannerConfig:
 
 
 def test_only_a_load_tick_samples_the_pass_mix(monkeypatch):
-    # The planner's perf model over the fake fit.
     monkeypatch.setattr(
         engine_query.AISForwardPassPerfModel,
         "best_available",
@@ -317,7 +316,6 @@ class _FakeEngineModel:
 def test_agg_decode_scaling_asks_for_the_configured_estimate(
     monkeypatch, config, kwargs
 ):
-    # The planner's perf model over a stand-in for the engine-query model.
     engine_model = _FakeEngineModel()
     monkeypatch.setattr(
         ais_adapter.AISCoreEnginePerfModel,
