@@ -252,7 +252,7 @@ fn generate_response_matches_vllm_null_metadata_shape() {
     };
 
     let value = serde_json::to_value(&resp).expect("serialize");
-    assert_eq!(value["usage"], Value::Null);
+    assert_eq!(value.get("usage"), Some(&Value::Null));
     assert_eq!(value["prompt_logprobs"], Value::Null);
     assert_eq!(value["kv_transfer_params"], Value::Null);
     assert_eq!(value["prompt_token_ids"], Value::Null);
@@ -1079,6 +1079,12 @@ fn generate_response_reports_the_backend_usage() {
     let chunks = vec![
         LLMEngineOutput {
             token_ids: vec![100],
+            completion_usage: Some(CompletionUsage {
+                completion_tokens: 1,
+                total_tokens: 1201,
+                prompt_tokens_details: None,
+                ..usage.clone()
+            }),
             ..Default::default()
         },
         LLMEngineOutput {
