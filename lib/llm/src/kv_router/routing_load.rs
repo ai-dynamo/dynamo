@@ -16,7 +16,6 @@ use dynamo_runtime::engine::EngineContextGuard;
 use dynamo_runtime::pipeline::WorkerLoadMonitor;
 
 use crate::discovery::{KvWorkerMonitor, LoadThresholdHandle, RoutableThresholds};
-use crate::kv_router::KvRouter;
 use crate::worker_type::WorkerType;
 use dynamo_frontend_protocols::request_state::tracker::{WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL};
 
@@ -391,46 +390,6 @@ impl RoutingLoadContext {
 impl Drop for RoutingLoadContext {
     fn drop(&mut self) {
         self.cancellation_token.cancel();
-    }
-}
-
-/// Standalone KV selection surface plus the context that owns its load tasks.
-pub struct ManagedKvRouter {
-    load_context: Arc<RoutingLoadContext>,
-    router: Arc<KvRouter>,
-}
-
-impl Clone for ManagedKvRouter {
-    fn clone(&self) -> Self {
-        Self {
-            load_context: self.load_context.clone(),
-            router: self.router.clone(),
-        }
-    }
-}
-
-impl std::ops::Deref for ManagedKvRouter {
-    type Target = KvRouter;
-
-    fn deref(&self) -> &Self::Target {
-        &self.router
-    }
-}
-
-impl ManagedKvRouter {
-    pub fn new(load_context: Arc<RoutingLoadContext>, router: Arc<KvRouter>) -> Self {
-        Self {
-            load_context,
-            router,
-        }
-    }
-
-    pub fn load_context(&self) -> &Arc<RoutingLoadContext> {
-        &self.load_context
-    }
-
-    pub fn router(&self) -> &Arc<KvRouter> {
-        &self.router
     }
 }
 
