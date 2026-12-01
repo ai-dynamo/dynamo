@@ -28,6 +28,7 @@ mod media_fixtures;
 #[cfg(test)]
 mod media_schemas;
 pub mod models;
+pub(crate) mod monitor_scores;
 pub mod pooling;
 pub mod rerank;
 pub mod responses;

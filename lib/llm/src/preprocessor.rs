@@ -9282,8 +9282,11 @@ impl
             &self.speculative_prefill_tasks,
         );
 
-        let final_stream =
-            crate::request_trace::wrap_chat_request_end_stream(final_stream, trace_state);
+        let final_stream = crate::request_trace::wrap_chat_request_end_stream(
+            final_stream,
+            trace_state,
+            request.nvext.as_ref(),
+        );
 
         // prepend the annotations to the response stream
         let stream = annotations_stream.chain(final_stream);
@@ -9449,8 +9452,11 @@ impl
             None,
         );
 
-        let stream =
-            crate::request_trace::wrap_completion_request_end_stream(Box::pin(stream), trace_state);
+        let stream = crate::request_trace::wrap_completion_request_end_stream(
+            Box::pin(stream),
+            trace_state,
+            request.nvext.as_ref(),
+        );
 
         // prepend the annotations to the response stream
         let stream = annotations_stream.chain(stream);
