@@ -133,8 +133,6 @@ sglang_configs = {
             ),
         ],
     ),
-    # KV-aware routing across two workers (one per XPU); checks that KV events
-    # reach the router and are exported as metrics.
     "kv_events": SGLangConfig(
         name="kv_events_xpu",
         directory=sglang_dir,
