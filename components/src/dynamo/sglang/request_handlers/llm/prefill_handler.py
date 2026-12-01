@@ -45,7 +45,7 @@ from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     raise_if_unextracted_multimodal,
     reject_unconsumed_media,
 )
-from dynamo.sglang.request_utils import request_cache_salt
+from dynamo.sglang.request_utils import request_cache_salt, scorer_owner_kwargs
 from dynamo.sglang.thinking_budget import (
     apply_thinking_budget,
     thinking_budget_requested,
@@ -140,8 +140,9 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                 self.config.dynamo_args.enable_rl,
             )
         sglang_request_id = new_sglang_request_id()
+        owner_kwargs = scorer_owner_kwargs(self.config.server_args, inner_request)
         score_handle = _score_handle_for_request(
-            self, inner_request, sglang_request_id, disaggregated=True
+            self, inner_request, sglang_request_id, disaggregated=True, **owner_kwargs
         )
         if score_handle:
             sglang_request_id = score_handle["rid"]
@@ -249,6 +250,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                 routed_dp_rank=dp_rank,
                 lora_path=lora_path,
                 cache_salt=request_cache_salt(inner_request),
+                **owner_kwargs,
                 kv_hint=inner_request.get("kv_hint"),
             )
             submitted_request_id = _ordered_cancellation_request_id(
@@ -275,6 +277,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                 **logprob_kwargs,
                 **mm_kwargs,
                 **cache_salt_kwargs(self.engine, request_cache_salt(inner_request)),
+                **owner_kwargs,
                 sampling_params=sampling_params,
                 stream=True,
                 **require_reasoning_kwargs(

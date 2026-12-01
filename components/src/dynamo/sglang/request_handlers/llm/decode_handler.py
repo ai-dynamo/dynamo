@@ -57,7 +57,7 @@ from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     raise_if_unextracted_multimodal,
     reject_unconsumed_media,
 )
-from dynamo.sglang.request_utils import request_cache_salt
+from dynamo.sglang.request_utils import request_cache_salt, scorer_owner_kwargs
 from dynamo.sglang.thinking_budget import (
     apply_thinking_budget,
     thinking_budget_requested,
@@ -202,6 +202,7 @@ def _score_handle_for_request(
     rid: str | None = None,
     *,
     disaggregated: bool = False,
+    scorer_owner: str | None = None,
 ) -> dict[str, str] | None:
     if not _nvext_extra_field_requested(request, "monitor_scores_handle"):
         return None
@@ -226,7 +227,15 @@ def _score_handle_for_request(
             if isinstance(handoff_id, bytes)
             else UUID(str(handoff_id))
         ).hex
-    return monitor_scores_handle(rid or new_sglang_request_id())
+    elif (
+        disaggregated
+        and scorer_owner
+        and handler.serving_mode == DisaggregationMode.DECODE
+    ):
+        raise InvalidArgument(
+            "Named scorer decode requires the prefill score history ID"
+        )
+    return monitor_scores_handle(rid or new_sglang_request_id(), scorer_owner)
 
 
 def _is_token_in_request(request: Dict[str, Any]) -> bool:
@@ -779,6 +788,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         context: Context,
         sglang_request_id: str,
         priority: int | None,
+        scorer_owner: str | None = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         """Build and dispatch one native SGLang request."""
         raise_if_unextracted_multimodal(request)
@@ -810,6 +820,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             prefill_dp_rank=routing.get("prefill_dp_rank"),
             lora_path=self._resolve_lora(request),
             cache_salt=request_cache_salt(request),
+            scorer_owner=scorer_owner,
             kv_hint=request.get("kv_hint"),
         )
         return native_generate_stream(self.engine, native_request)
@@ -843,11 +854,13 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             self._first_token_source.bind(context, routing.get("dp_rank"))
         _raise_if_conditional_disagg_bypass(request)
         sglang_request_id = new_sglang_request_id()
+        owner_kwargs = scorer_owner_kwargs(self.config.server_args, request)
         score_handle = _score_handle_for_request(
             self,
             request,
             sglang_request_id,
             disaggregated=self.serving_mode == DisaggregationMode.DECODE,
+            **owner_kwargs,
         )
         input_param = self._get_input_param(request)
         _validate_stop_token_ids(self, request)
@@ -886,6 +899,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 context,
                 sglang_request_id,
                 priority,
+                **owner_kwargs,
             )
             if self.serving_mode == DisaggregationMode.DECODE:
                 request.pop("token_ids", None)
@@ -967,6 +981,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 **input_param,
                 **decode_mm_kwargs,
                 **cache_salt_kwargs(self.engine, request_cache_salt(request)),
+                **owner_kwargs,
                 sampling_params=sampling_params,
                 stream=True,
                 **require_reasoning_kwargs(
@@ -1073,6 +1088,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             agg = await self.engine.async_generate(
                 **input_param,
                 **cache_salt_kwargs(self.engine, request_cache_salt(request)),
+                **owner_kwargs,
                 image_data=image_data,
                 audio_data=audio_data,
                 video_data=video_data,

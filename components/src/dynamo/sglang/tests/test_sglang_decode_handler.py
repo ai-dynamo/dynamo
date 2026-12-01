@@ -769,6 +769,37 @@ def test_engine_generate_preserves_native_fields_and_overrides_worker_state(
     }
 
 
+@pytest.mark.parametrize("selected", [None, "a" * 32])
+def test_native_generate_only_forwards_trusted_scorer(selected, monkeypatch):
+    # Check the body passed to SGLang, including on older engine installations.
+    adapter = Mock()
+    monkeypatch.setattr(
+        "dynamo.sglang.engine_generate._GENERATE_REQUEST_ADAPTER", adapter
+    )
+    build_native_generate_request(
+        {"scorer_owner": "b" * 32, "scorer_reprefill": True, "cache_salt": "untrusted"},
+        input_ids=[1],
+        request_id="worker",
+        priority=None,
+        scorer_owner=selected,
+    )
+    forwarded = adapter.validate_python.call_args.args[0]
+    assert forwarded.get("scorer_owner") == selected
+    assert "scorer_reprefill" not in forwarded
+    assert forwarded.get("cache_salt") == ("untrusted" if selected is None else None)
+
+
+def test_named_native_generation_rejects_session_owned_request_id():
+    with pytest.raises(ValueError, match="session-owned KV"):
+        build_native_generate_request(
+            {"session_params": {"id": "session"}, "rid": "client-node"},
+            input_ids=[1],
+            request_id="worker-attempt",
+            priority=None,
+            scorer_owner="a" * 32,
+        )
+
+
 def test_native_generate_rejects_salt_without_engine_support(monkeypatch):
     monkeypatch.delitem(GenerateReqInput.__dataclass_fields__, "cache_salt")
     kwargs = {"input_ids": [1], "request_id": "request", "priority": None}
@@ -3194,7 +3225,8 @@ async def test_disagg_parallel_sampling_rejected_before_handoff(handler_type, pa
         (DisaggregationMode.DECODE, 1, True),
     ],
 )
-async def test_supported_sampling_reaches_engine(mode, n, scores, monkeypatch):
+@pytest.mark.parametrize("named", [False, True])
+async def test_supported_sampling_reaches_engine(mode, n, scores, named, monkeypatch):
     """Allow aggregated parallel sampling and disaggregated single sampling."""
     handler = _new_decode_handler()
     handler.serving_mode = mode
@@ -3234,6 +3266,13 @@ async def test_supported_sampling_reaches_engine(mode, n, scores, monkeypatch):
         },
     }
 
+    owner = "aec1" * 8 if named else "scorer-a"
+    if named:
+        handler.config.server_args.activation_monitor_sidecar_owners = {
+            owner: "tcp://scorer:5557"
+        }
+        request["scorer_assignment"] = {"owner": owner}
+        request["routing"] = {"cache_salt": f"sglang-scorer-v1:{owner}:"}
     if scores:
         monkeypatch.setenv("DYN_MONITOR_SCORES_OWNER", "scorer-a")
         handler.config.server_args.activation_monitor_sidecar_probes = [
@@ -3264,12 +3303,29 @@ async def test_supported_sampling_reaches_engine(mode, n, scores, monkeypatch):
         if mode == DisaggregationMode.DECODE:
             expected_rid = handoff_id.hex
             assert kwargs["rid"] != expected_rid
-        assert handles.pop(0) == {"owner": "scorer-a", "rid": expected_rid}
+        assert handles.pop(0) == {"owner": owner, "rid": expected_rid}
+    assert kwargs.get("scorer_owner") == (owner if named else None)
+    assert "cache_salt" not in kwargs
     assert all(handle is None for handle in handles)
     assert [out["index"] for out in outputs if out.get("finish_reason")] == list(
         range(n)
     )
     assert kwargs["sampling_params"]["n"] == n
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [None, "beam", "tcp://untrusted:5557", "b" * 32])
+async def test_named_scorer_rejects_missing_or_unconfigured_assignment(
+    owner, abort_context
+):
+    handler = _new_decode_handler()
+    handler.config.server_args.activation_monitor_sidecar_owners = {
+        "a" * 32: "tcp://scorer:5557"
+    }
+    # No score handle requested: the write path still requires a trusted owner.
+    request = {} if owner is None else {"scorer_assignment": {"owner": owner}}
+    with pytest.raises(InvalidArgument, match="owner"):
+        await anext(handler.generate(request, abort_context))
 
 
 @pytest.mark.asyncio

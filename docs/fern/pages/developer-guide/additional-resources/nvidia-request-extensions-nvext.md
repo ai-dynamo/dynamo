@@ -293,6 +293,25 @@ Set the same owner map on every frontend, for example `DYN_MONITOR_SCORES_ENDPOI
 Setting this variable enables `GET /v1/monitor_scores`. Each value must be a bare HTTP(S) origin
 without credentials, a path, a query, or a fragment. Dynamo appends `/v1/monitor_scores`.
 
+**SGLang per-request scorers.** With a named-owner-capable SGLang build, configure a pool
+by served model name on each frontend. Use the scorer IDs derived from their advertised HTTP addresses.
+
+```bash
+export DYN_MONITOR_SCORES_ENDPOINTS='{"489c8830ffcaf9b267f8e8036966e212":"http://10.0.0.7:8001","c204257de9cf5173818fb7dc57ae38ff":"http://10.0.0.8:8001"}'
+export DYN_SGLANG_SCORER_POOLS='{"my-model":["489c8830ffcaf9b267f8e8036966e212","c204257de9cf5173818fb7dc57ae38ff"]}'
+```
+
+On every participating SGLang worker, replace the single feature endpoint with the same map of private feature endpoints.
+
+```text
+--activation-monitor-sidecar-owners '{"489c8830ffcaf9b267f8e8036966e212":"tcp://10.0.0.7:5557","c204257de9cf5173818fb7dc57ae38ff":"tcp://10.0.0.8:5557"}'
+```
+
+Dynamo selects one configured owner before prefix lookup. Any eligible worker can use that
+owner. A separately admitted continuation may use another owner and start with a cold prefix.
+Use frontend-tokenized LLM workers. Signed remote re-prefill needs a compatible prefill ingress;
+scorer restarts can invalidate retained history.
+
 **Request and read scores.** For a single-choice, frontend-tokenized chat or text completion,
 include `{"nvext":{"extra_fields":["monitor_scores_handle"]}}` in the request body.
 For example, the response can contain `{"nvext":{"monitor_scores_handle":{"owner":"a","rid":"r1"}}}`.

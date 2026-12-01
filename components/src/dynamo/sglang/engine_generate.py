@@ -72,6 +72,7 @@ def build_native_generate_request(
     prefill_dp_rank: int | None = None,
     lora_path: str | None = None,
     cache_salt: str | None = None,
+    scorer_owner: str | None = None,
     kv_hint: Mapping[str, Any] | None = None,
 ) -> GenerateReqInput:
     """Reconstruct the installed SGLang version native request.
@@ -96,13 +97,25 @@ def build_native_generate_request(
         for url in _media_urls(payload.get(name)):
             check_remote_url_allowed(url, policy)
     # Peer selection is router-owned, never part of the caller's opaque body.
+    payload.pop("scorer_owner", None)
+    payload.pop("scorer_reprefill", None)
+    if scorer_owner is not None:
+        if payload.get("session_params") is not None:
+            raise ValueError(
+                "Named scorer routing does not support session-owned KV slots"
+            )
+        payload["scorer_owner"] = scorer_owner
     payload.pop("kv_hints", None)
     if (
         isinstance(kv_hint, Mapping)
         and "kv_hints" in GenerateReqInput.__dataclass_fields__
     ):
         payload["kv_hints"] = dict(kv_hint)
-    salt = cache_salt if cache_salt is not None else payload.get("cache_salt")
+    salt = (
+        cache_salt
+        if cache_salt is not None or scorer_owner is not None
+        else payload.get("cache_salt")
+    )
     if salt is None or salt == "":
         payload.pop("cache_salt", None)
     else:
