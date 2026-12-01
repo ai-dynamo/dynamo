@@ -10,7 +10,7 @@ SGLang, TensorRT-LLM or LPX) and translates between Dynamo and the engine's
 native API. Anything that must be specialized to an engine belongs in its
 sidecar, so the frontend and router can stay engine-agnostic.
 
-For SGLang, vLLM, TensorRT-LLM and LPX, the code that translates is the engine in `lib/backends/<engine>` (`dynamo-sglang`, `dynamo-vllm`, `dynamo-trtllm`, `dynamo-lpx`). Their sidecar crates here hold the command line and the launcher, and host that engine in a Dynamo worker. This guide applies to those backend crates too; see [`lib/backends/AGENTS.md`](../backends/AGENTS.md).
+For SGLang, vLLM, TensorRT-LLM, LPX and Triton, the code that translates is the engine in `lib/backends/<engine>` (`dynamo-sglang`, `dynamo-vllm`, `dynamo-trtllm`, `dynamo-lpx`, `dynamo-triton`). Their sidecar crates here hold the command line and the launcher, and host that engine in a Dynamo worker. This guide applies to those backend crates too; see [`lib/backends/AGENTS.md`](../backends/AGENTS.md).
 
 ## Layout
 
@@ -18,7 +18,7 @@ For SGLang, vLLM, TensorRT-LLM and LPX, the code that translates is the engine i
 |------|----------|
 | `common/` | Code shared by all sidecars |
 | `vllm/`, `sglang/`, `trtllm/`, `lpx/` | One crate per engine |
-| `../backends/vllm/`, `../backends/sglang/`, `../backends/trtllm/`, `../backends/lpx/` | The vLLM, SGLang, TensorRT-LLM and LPX engines that their sidecar crates host |
+| `../backends/vllm/`, `../backends/sglang/`, `../backends/trtllm/`, `../backends/lpx/`, `../backends/triton/` | The vLLM, SGLang, TensorRT-LLM, LPX and Triton engines that their sidecar crates host |
 | `testkit/` | Shared CPU integration tests: real sidecars against fake engines |
 | `SUPPORT_NOTES.md` | User-visible limits; update it when you add or remove one |
 
@@ -33,7 +33,7 @@ crate vendors protobuf files. Do not add new folders.
   calculations in the sidecar, where the copy goes stale when the engine
   changes. If the engine does not expose a value, add it to the engine's API.
 - **Shared behavior goes in `common/`; engine behavior stays in its crate.**
-  For SGLang, vLLM, TensorRT-LLM and LPX that crate is `lib/backends/<engine>`, not the sidecar crate.
+  For SGLang, vLLM, TensorRT-LLM, LPX and Triton that crate is `lib/backends/<engine>`, not the sidecar crate.
 
 ## Testing
 

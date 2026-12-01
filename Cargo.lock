@@ -3785,18 +3785,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "dynamo-triton-sidecar"
+name = "dynamo-triton"
 version = "1.8.0"
 dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
  "base64 0.22.1",
- "clap",
  "dynamo-backend-common",
  "dynamo-llm",
  "dynamo-protocols 10.0.1",
- "dynamo-runtime",
  "dynamo-sidecar-common",
  "futures",
  "prost 0.13.5",
@@ -3806,13 +3804,28 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "tokio",
- "tokio-util",
  "tonic 0.13.1",
  "tracing",
  "url",
  "validator",
+]
+
+[[package]]
+name = "dynamo-triton-sidecar"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dynamo-backend-common",
+ "dynamo-runtime",
+ "dynamo-sidecar-common",
+ "dynamo-triton",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
 ]
 
 [[package]]

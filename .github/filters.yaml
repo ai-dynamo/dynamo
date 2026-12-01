@@ -228,6 +228,7 @@ core:
   # So do the engine crates that only their sidecars host.
   - '!lib/backends/lpx/**'
   - '!lib/backends/trtllm/**'
+  - '!lib/backends/triton/**'
   - '!components/src/dynamo/artifacts/vllm/**'
   - '!tests/test_generate_kustomize_openapi.py'
   - '!tests/test_kustomize_matrix.py'
@@ -515,6 +516,7 @@ frontend:
   - '!lib/sidecar/**'
   - '!lib/backends/lpx/**'
   - '!lib/backends/trtllm/**'
+  - '!lib/backends/triton/**'
   - '!components/src/dynamo/artifacts/vllm/**'
   - '!**/*.md'
   - '!**/*.rst'

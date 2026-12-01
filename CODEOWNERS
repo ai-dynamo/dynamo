@@ -139,6 +139,7 @@
 
 # === backend-triton  (@ai-dynamo/dynamo-backend-triton-codeowners) ===
 /lib/sidecar/triton/                                                                                    @ai-dynamo/dynamo-backend-triton-codeowners
+/lib/backends/triton/                                                                                   @ai-dynamo/dynamo-backend-triton-codeowners
 /components/src/dynamo/triton/**                                                                        @ai-dynamo/dynamo-backend-triton-codeowners
 
 # === sidecar  (@ai-dynamo/dynamo-sidecar-codeowners) ===
@@ -602,6 +603,7 @@ requirements.txt                                                                
 /deploy/helm/**/*lpx*                                                                                   @ai-dynamo/dynamo-operator-codeowners @ai-dynamo/dynamo-lpx-codeowners
 /dev/nats-server.conf                                                                                   @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-runtime-codeowners
 /lib/backends/sglang/                                                                                   @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-sidecar-codeowners
+/lib/backends/triton/                                                                                   @ai-dynamo/dynamo-backend-triton-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /lib/backends/trtllm/                                                                                   @ai-dynamo/dynamo-backend-trtllm-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /lib/bench/kv_router/                                                                                   @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-router-codeowners
 /lib/sidecar/testkit/                                                                                   @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-sidecar-codeowners
