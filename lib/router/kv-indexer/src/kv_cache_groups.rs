@@ -205,9 +205,14 @@ impl CheckpointPresence {
     }
 }
 
-/// Slots in the Device filter: a power of two, sixteen bytes each.
-const DEVICE_FILTER_SLOTS: usize = 1 << 18;
-const DEVICE_FILTER_SHIFT: u32 = u64::BITS - DEVICE_FILTER_SLOTS.trailing_zeros();
+/// Slots in a new Device filter: a power of two, sixteen bytes each.
+const DEVICE_FILTER_MIN_SLOTS: usize = 1 << 18;
+/// The largest table a rebuild allocates (1 GiB). Past it the table stays,
+/// and rules out less as it fills.
+const DEVICE_FILTER_MAX_SLOTS: usize = 1 << 26;
+/// A table is crowded, and rebuilt larger, when more than one slot in this
+/// many holds the Device sets of two or more hashes: about 0.6 sets per slot.
+const DEVICE_FILTER_CROWDED_DIVISOR: usize = 8;
 
 /// The tag of a slot that names no single hash: empty, or shared by the
 /// Device sets of several hashes. A query then reads the record.
@@ -235,28 +240,41 @@ const _: () = assert!(std::mem::size_of::<DeviceFilterSlot>() == 16);
 impl DeviceFilterSlot {
     /// A worker joined the Device set of the hash with `fingerprint`, which
     /// maps here; `first` when the set was empty before.
-    fn joined(&self, bit: u64, first: bool, fingerprint: u32) {
+    ///
+    /// `crowded` counts the slots that hold two or more sets. It changes
+    /// under this slot's lock, so a slot is counted before it is uncounted.
+    /// Returns the count if this join added the slot to it.
+    fn joined(
+        &self,
+        bit: u64,
+        first: bool,
+        fingerprint: u32,
+        crowded: &CrowdedSlots,
+    ) -> Option<usize> {
         // A set that was already nonempty keeps this slot from being cleared
         // while its shard guard is held, so a bit seen here stays.
         if !first && self.workers.load(Ordering::Relaxed) & bit != 0 {
-            return;
+            return None;
         }
         let mut records = self.records.lock();
         self.workers.fetch_or(bit, Ordering::Release);
-        if first {
-            // A full counter stays full, and its slot is never cleared.
-            *records = records.saturating_add(1);
-            let tag = if *records == 1 {
-                fingerprint
-            } else {
-                DEVICE_FILTER_ANY
-            };
-            self.tag.store(tag, Ordering::Release);
+        if !first {
+            return None;
         }
+        // A full counter stays full, and its slot is never cleared.
+        *records = records.saturating_add(1);
+        let tag = if *records == 1 {
+            fingerprint
+        } else {
+            DEVICE_FILTER_ANY
+        };
+        self.tag.store(tag, Ordering::Release);
+        (*records == 2).then(|| crowded.0.fetch_add(1, Ordering::Relaxed) + 1)
     }
 
-    /// A Device set that maps here lost its last worker.
-    fn emptied(&self) {
+    /// A Device set that maps here lost its last worker. See
+    /// [`Self::joined`] for `crowded`.
+    fn emptied(&self, crowded: &CrowdedSlots) {
         let mut records = self.records.lock();
         if *records == u16::MAX {
             return;
@@ -266,10 +284,20 @@ impl DeviceFilterSlot {
             self.workers.store(0, Ordering::Release);
             self.tag.store(DEVICE_FILTER_ANY, Ordering::Release);
         }
+        if *records == 1 {
+            crowded.0.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
-/// A fixed table that tells a query, without touching the directory, that no
+/// Slots that hold the Device sets of two or more hashes. Written only when
+/// a slot crosses that line, under the slot's lock, on its own cache lines,
+/// away from the table header that every lookup reads.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct CrowdedSlots(AtomicUsize);
+
+/// A table that tells a query, without touching the directory, that no
 /// record at a hash can hold the workers it is looking for.
 ///
 /// Every registered worker has one of 64 filter bits. A slot's bits are a
@@ -279,8 +307,15 @@ impl DeviceFilterSlot {
 /// a query for another hash that maps there is answered without a read.
 /// Writers update a slot under the record's shard guard, before the change is
 /// visible.
+///
+/// A slot shared by several hashes rules out less, so a table that gets
+/// crowded is replaced by a larger one: see
+/// [`CheckpointDirectory::grow_filter`].
 struct DeviceFilter {
     slots: Box<[DeviceFilterSlot]>,
+    /// A slot's index is the top `64 - shift` bits of the hash's product.
+    shift: u32,
+    crowded: CrowdedSlots,
 }
 
 impl std::fmt::Debug for DeviceFilter {
@@ -293,21 +328,65 @@ impl std::fmt::Debug for DeviceFilter {
 }
 
 impl DeviceFilter {
-    fn new() -> Self {
+    /// `slots` is a power of two, at least two.
+    fn with_slots(slots: usize) -> Self {
+        assert!(slots.is_power_of_two() && slots > 1);
         Self {
-            slots: (0..DEVICE_FILTER_SLOTS)
-                .map(|_| DeviceFilterSlot::default())
-                .collect(),
+            slots: (0..slots).map(|_| DeviceFilterSlot::default()).collect(),
+            shift: u64::BITS - slots.trailing_zeros(),
+            crowded: CrowdedSlots::default(),
         }
     }
 
     /// One multiply keeps the slot independent of the directory's buckets.
-    fn index(hash: u64) -> usize {
-        (hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> DEVICE_FILTER_SHIFT) as usize
+    fn index(&self, hash: u64) -> usize {
+        (hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift) as usize
     }
 
     fn slot(&self, hash: u64) -> &DeviceFilterSlot {
-        &self.slots[Self::index(hash)]
+        &self.slots[self.index(hash)]
+    }
+
+    /// See [`DeviceFilterSlot::joined`]. Returns whether this join crowded
+    /// the table.
+    fn joined(&self, hash: u64, bit: u64, first: bool) -> bool {
+        self.slot(hash)
+            .joined(bit, first, Self::fingerprint(hash), &self.crowded)
+            .is_some_and(|crowded| crowded > self.crowded_limit())
+    }
+
+    /// See [`DeviceFilterSlot::emptied`].
+    fn emptied(&self, hash: u64) {
+        self.slot(hash).emptied(&self.crowded);
+    }
+
+    fn crowded_limit(&self) -> usize {
+        self.slots.len() / DEVICE_FILTER_CROWDED_DIVISOR
+    }
+
+    /// Whether a rebuild would help: crowded, and not yet at the largest size.
+    fn should_grow(&self) -> bool {
+        self.slots.len() < DEVICE_FILTER_MAX_SLOTS
+            && self.crowded.0.load(Ordering::Relaxed) > self.crowded_limit()
+    }
+
+    /// Count the nonempty Device set of `hash` in a table that is still being
+    /// built. `bits` is a superset of the filter bits of its workers.
+    fn adopt(&mut self, hash: u64, bits: u64) {
+        let fingerprint = Self::fingerprint(hash);
+        let index = self.index(hash);
+        let slot = &mut self.slots[index];
+        let records = slot.records.get_mut();
+        *records = records.saturating_add(1);
+        *slot.workers.get_mut() |= bits;
+        *slot.tag.get_mut() = if *records == 1 {
+            fingerprint
+        } else {
+            DEVICE_FILTER_ANY
+        };
+        if *records == 2 {
+            *self.crowded.0.get_mut() += 1;
+        }
     }
 
     /// A nonzero tag from product bits that the slot index does not use.
@@ -335,14 +414,29 @@ impl DeviceFilter {
 struct CheckpointDirectory {
     entries: DashMap<u64, Box<CheckpointPresence>, FxBuildHasher>,
     /// Built on the first Device join; a deployment without one never pays
-    /// for it.
-    filter: OnceLock<DeviceFilter>,
+    /// for it. A rebuild swaps in a larger table.
+    filter: OnceLock<ArcSwap<DeviceFilter>>,
+    filter_gate: FilterGate,
     lower_tier_members: LowerTierMembers,
     /// Checkpoints that routing decisions predict, by worker, oldest first.
     predicted: DashMap<WorkerWithDpRank, VecDeque<PredictedCheckpoint>, FxBuildHasher>,
     /// Set by the first prediction, so a router that never predicts does
     /// not probe the map on a lookup.
     predicts: AtomicBool,
+}
+
+/// Keeps a filter rebuild and the publishers that update the filter apart.
+/// On its own cache lines: every publish writes the lock word, and lookups
+/// read the directory fields beside it.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct FilterGate {
+    /// Publishers hold it for reading across their filter updates. A rebuild
+    /// holds it for writing, so it sees no update in flight and none is lost
+    /// between the tables. Lookups never take it.
+    lock: RwLock<()>,
+    /// A rebuild is requested or running.
+    growing: AtomicBool,
 }
 
 /// A checkpoint the router expects a worker to hold soon: the last full block
@@ -449,13 +543,16 @@ impl CheckpointDirectory {
     /// lowered only after records lose it, so a reader that sees zero knows
     /// no record credits the owner; a nonzero value may be briefly stale-high.
     /// `filter_bit` is the owner's bit in the Device filter.
+    ///
+    /// Returns `true` when these updates crowded the filter and the caller
+    /// is the one to rebuild it, with [`Self::grow_filter`] off this thread.
     fn publish_counted(
         &self,
         owner: ResidencyOwner,
         updates: Vec<(u64, u8)>,
         device_checkpoints: &AtomicUsize,
         filter_bit: u64,
-    ) {
+    ) -> bool {
         let may_join = if owner.as_worker().is_some() {
             updates.iter().filter(|(_, mask)| mask & 1 != 0).count()
         } else {
@@ -466,6 +563,11 @@ impl CheckpointDirectory {
         }
         let mut joined = 0;
         let mut left = 0;
+        // Taken before any shard guard, as the rebuild takes them.
+        let gate = self.filter_gate.lock.read();
+        // The table cannot change while the gate is held: load it once.
+        let mut table = None;
+        let mut crowded = false;
         for (hash, mask) in updates {
             // Update and remove under one entry guard so concurrent writers
             // cannot publish into a detached record. No owner lock is acquired
@@ -476,7 +578,7 @@ impl CheckpointDirectory {
                         let record = entry.get_mut();
                         let change = record.update_counted(owner, mask, &self.lower_tier_members);
                         let holders = record.device_workers.len();
-                        self.track_filter(hash, filter_bit, change, holders);
+                        crowded |= self.track_filter(&mut table, hash, filter_bit, change, holders);
                         (change, record.is_empty())
                     };
                     if empty {
@@ -488,7 +590,7 @@ impl CheckpointDirectory {
                     let mut record = CheckpointPresence::default();
                     let change = record.update_counted(owner, mask, &self.lower_tier_members);
                     let holders = record.device_workers.len();
-                    self.track_filter(hash, filter_bit, change, holders);
+                    crowded |= self.track_filter(&mut table, hash, filter_bit, change, holders);
                     if !record.is_empty() {
                         entry.insert(Box::new(record));
                     }
@@ -502,59 +604,112 @@ impl CheckpointDirectory {
                 DeviceMembership::Unchanged => {}
             }
         }
+        drop(table);
+        drop(gate);
         // Every join was pre-counted, so `may_join >= joined`.
         let surplus = may_join - joined + left;
         if surplus > 0 {
             device_checkpoints.fetch_sub(surplus, Ordering::Relaxed);
         }
+        crowded && self.claim_filter_growth()
     }
 
     /// Mirror one record's Device membership change into the filter. Runs
-    /// under the record's shard guard, with `holders` the set's new size.
-    fn track_filter(&self, hash: u64, bit: u64, change: DeviceMembership, holders: usize) {
+    /// under the record's shard guard and the filter gate, with `holders` the
+    /// set's new size and `table` the caller's load of the filter. Returns
+    /// whether the change crowded the table.
+    fn track_filter(
+        &self,
+        table: &mut Option<Guard<Arc<DeviceFilter>>>,
+        hash: u64,
+        bit: u64,
+        change: DeviceMembership,
+        holders: usize,
+    ) -> bool {
         match change {
-            DeviceMembership::Joined => self
-                .filter
-                .get_or_init(DeviceFilter::new)
-                .slot(hash)
-                .joined(bit, holders == 1, DeviceFilter::fingerprint(hash)),
+            DeviceMembership::Joined => table
+                .get_or_insert_with(|| {
+                    self.filter
+                        .get_or_init(|| {
+                            ArcSwap::from_pointee(DeviceFilter::with_slots(DEVICE_FILTER_MIN_SLOTS))
+                        })
+                        .load()
+                })
+                .joined(hash, bit, holders == 1),
             DeviceMembership::Left if holders == 0 => {
-                if let Some(filter) = self.filter.get() {
-                    filter.slot(hash).emptied();
+                if table.is_none() {
+                    *table = self.filter.get().map(ArcSwap::load);
                 }
+                if let Some(table) = table {
+                    table.emptied(hash);
+                }
+                false
             }
-            DeviceMembership::Left | DeviceMembership::Unchanged => {}
+            DeviceMembership::Left | DeviceMembership::Unchanged => false,
         }
     }
 
-    /// Run `visit` on this hash's nonempty Device worker set under the shard
-    /// read guard. `bits` are the filter bits of the workers the caller is
-    /// looking for; the directory is not touched when the filter rules all of
-    /// them out. The visitor must only touch query-local state.
-    fn visit_device_workers(
-        &self,
-        hash: ExternalSequenceBlockHash,
-        bits: u64,
-        visit: impl FnOnce(&CheckpointWorkerSet),
-    ) {
-        if !self
-            .filter
+    /// Whether the caller is the one to rebuild a crowded filter: at most one
+    /// rebuild is requested at a time.
+    fn claim_filter_growth(&self) -> bool {
+        self.filter
             .get()
-            .is_some_and(|filter| filter.may_hold(hash.0, bits))
+            .is_some_and(|filter| filter.load().should_grow())
+            && self
+                .filter_gate
+                .growing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+    }
+
+    /// Replace a crowded filter with one of twice the live Device sets,
+    /// rounded up to a power of two and at least double the old table.
+    ///
+    /// This walks every record, so it runs on its own thread, never on the
+    /// one that applies events. It holds the filter gate for the walk:
+    /// lookups keep reading the old table and never wait, and checkpoint
+    /// events wait for the swap. Counts and tags come from the records, so
+    /// the new table clears a slot exactly as the old one did. A new slot
+    /// takes the worker bits of the old slot each of its sets came from,
+    /// which keeps them a superset without a second look at the workers.
+    fn grow_filter(&self) {
         {
-            return;
+            let _gate = self.filter_gate.lock.write();
+            if let Some(filter) = self.filter.get() {
+                let current = filter.load_full();
+                if current.should_grow() {
+                    let started = Instant::now();
+                    let hashes: Vec<u64> = self
+                        .entries
+                        .iter()
+                        .filter(|record| !record.device_workers.is_empty())
+                        .map(|record| *record.key())
+                        .collect();
+                    let slots = (hashes.len() * 2)
+                        .next_power_of_two()
+                        .clamp(current.slots.len() * 2, DEVICE_FILTER_MAX_SLOTS);
+                    let mut next = DeviceFilter::with_slots(slots);
+                    for &hash in &hashes {
+                        next.adopt(hash, current.slot(hash).workers.load(Ordering::Relaxed));
+                    }
+                    filter.store(Arc::new(next));
+                    tracing::info!(
+                        device_sets = hashes.len(),
+                        from_slots = current.slots.len(),
+                        slots,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "rebuilt the Device checkpoint filter"
+                    );
+                }
+            }
         }
-        if let Some(record) = self.entries.get(&hash.0)
-            && !record.device_workers.is_empty()
-        {
-            visit(&record.device_workers);
-        }
+        self.filter_gate.growing.store(false, Ordering::Release);
     }
 
     /// Run `visit` on this hash's nonempty owner set of a lower `tier` under
     /// the shard read guard. Nothing is copied out of the record; the visitor
     /// must be short and touch only query-local state. Device holders are
-    /// read through [`Self::visit_device_workers`] and never visited here.
+    /// read through [`DeviceRecords::visit`] and never visited here.
     fn visit_owners(
         &self,
         hash: ExternalSequenceBlockHash,
@@ -577,20 +732,44 @@ impl CheckpointDirectory {
     }
 }
 
-/// The Device checkpoint records, for an evaluator that settles workers
-/// against them from its own view of the table.
-#[derive(Clone, Copy)]
-pub(crate) struct DeviceRecords<'a>(&'a CheckpointDirectory);
+/// The Device checkpoint records, for one lookup that settles workers
+/// against them. It holds the filter table it started with: a rebuild that
+/// lands during the lookup shows from the next one.
+pub(crate) struct DeviceRecords<'a> {
+    directory: &'a CheckpointDirectory,
+    filter: Option<Guard<Arc<DeviceFilter>>>,
+}
 
-impl DeviceRecords<'_> {
-    /// See [`KvCacheGroupResidency::visit_checkpoint_workers`].
+impl<'a> DeviceRecords<'a> {
+    fn new(directory: &'a CheckpointDirectory) -> Self {
+        Self {
+            directory,
+            filter: directory.filter.get().map(ArcSwap::load),
+        }
+    }
+
+    /// Run `visit` on this hash's nonempty Device worker set under the shard
+    /// read guard. `bits` are the filter bits of the workers the caller is
+    /// looking for; the directory is not touched when the filter rules all of
+    /// them out. The visitor must be short and touch only query-local state.
     pub(crate) fn visit(
         &self,
         hash: ExternalSequenceBlockHash,
         bits: u64,
         visit: impl FnOnce(&CheckpointWorkerSet),
     ) {
-        self.0.visit_device_workers(hash, bits, visit);
+        if !self
+            .filter
+            .as_ref()
+            .is_some_and(|filter| filter.may_hold(hash.0, bits))
+        {
+            return;
+        }
+        if let Some(record) = self.directory.entries.get(&hash.0)
+            && !record.device_workers.is_empty()
+        {
+            visit(&record.device_workers);
+        }
     }
 }
 
@@ -809,7 +988,7 @@ impl CheckpointReadView {
     }
 
     pub(crate) fn device_records(&self) -> DeviceRecords<'_> {
-        DeviceRecords(&self.checkpoints)
+        DeviceRecords::new(&self.checkpoints)
     }
 
     /// Whether any routing decision has predicted a checkpoint. A lookup
@@ -866,22 +1045,43 @@ impl KvCacheGroupResidency {
         }
     }
 
-    /// Visit this hash's complete Device workers in place.
-    /// `bits` are the Device filter bits of the workers the caller is looking
-    /// for; a record that cannot hold any of them is skipped without a
-    /// directory read. The visitor runs under the directory shard read guard,
-    /// so it must be short and touch only query-local state.
-    pub(crate) fn visit_checkpoint_workers(
-        &self,
-        hash: ExternalSequenceBlockHash,
-        bits: u64,
-        visit: impl FnOnce(&CheckpointWorkerSet),
-    ) {
-        self.checkpoints.visit_device_workers(hash, bits, visit);
+    /// Slots in the Device filter now; zero before the first Device
+    /// checkpoint. The table grows as checkpoints crowd it.
+    pub fn device_filter_slots(&self) -> usize {
+        self.checkpoints
+            .filter
+            .get()
+            .map_or(0, |filter| filter.load().slots.len())
+    }
+
+    /// Publish an owner's checkpoint changes. If they crowded the Device
+    /// filter, start its rebuild on a thread of its own.
+    fn publish(&self, owner: ResidencyOwner, updates: Vec<(u64, u8)>, state: &OwnerPresence) {
+        let grow = self.checkpoints.publish_counted(
+            owner,
+            updates,
+            &state.device_checkpoints,
+            state.filter_bit,
+        );
+        if !grow {
+            return;
+        }
+        let checkpoints = self.checkpoints.clone();
+        let spawned = std::thread::Builder::new()
+            .name("kv-ckpt-filter".to_string())
+            .spawn(move || checkpoints.grow_filter());
+        if let Err(error) = spawned {
+            // The table stays as it is; the next publish that crowds it asks again.
+            self.checkpoints
+                .filter_gate
+                .growing
+                .store(false, Ordering::Release);
+            tracing::warn!(%error, "could not start the Device checkpoint filter rebuild");
+        }
     }
 
     pub(crate) fn device_records(&self) -> DeviceRecords<'_> {
-        DeviceRecords(&self.checkpoints)
+        DeviceRecords::new(&self.checkpoints)
     }
 
     pub fn read_view(&self) -> CheckpointReadView {
@@ -917,12 +1117,7 @@ impl KvCacheGroupResidency {
                 .filter(|hash| !state.complete_checkpoints.contains_key(hash))
                 .map(|hash| (hash, 0)),
         );
-        self.checkpoints.publish_counted(
-            owner,
-            updates,
-            &state.device_checkpoints,
-            state.filter_bit,
-        );
+        self.publish(owner, updates, state);
     }
 
     fn clear_owner(&self, owner: ResidencyOwner, state: &mut OwnerPresence) {
@@ -1041,12 +1236,7 @@ impl KvCacheGroupResidency {
                             .map(|mask| (hash, mask))
                     })
                     .collect();
-                self.checkpoints.publish_counted(
-                    owner,
-                    updates,
-                    &state.device_checkpoints,
-                    state.filter_bit,
-                );
+                self.publish(owner, updates, &state);
             }
             KvCacheEventData::Removed(data) => {
                 if let Some(state) = self.owner(owner) {
@@ -1063,12 +1253,7 @@ impl KvCacheGroupResidency {
                                 .map(|mask| (hash.0, mask))
                         })
                         .collect();
-                    self.checkpoints.publish_counted(
-                        owner,
-                        updates,
-                        &state.device_checkpoints,
-                        state.filter_bit,
-                    );
+                    self.publish(owner, updates, &state);
                 }
             }
             KvCacheEventData::Cleared => self.clear_event(event),
@@ -1263,8 +1448,14 @@ mod tests {
 
         /// Directory-only publication for tests that do not read the owner count.
         fn publish(&self, owner: ResidencyOwner, updates: Vec<(u64, u8)>) {
-            self.publish_counted(owner, updates, &AtomicUsize::new(0), 1);
+            let _ = self.publish_counted(owner, updates, &AtomicUsize::new(0), 1);
         }
+    }
+
+    /// A hash's slot in a new filter table.
+    fn first_slot(hash: u64) -> usize {
+        let shift = u64::BITS - DEVICE_FILTER_MIN_SLOTS.trailing_zeros();
+        (hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize
     }
 
     impl KnownWorkerRead {
@@ -1339,7 +1530,7 @@ mod tests {
         hash: ExternalSequenceBlockHash,
     ) -> Option<FxHashSet<WorkerWithDpRank>> {
         let mut workers = None;
-        table.visit_checkpoint_workers(hash, u64::MAX, |current| {
+        table.device_records().visit(hash, u64::MAX, |current| {
             workers = Some(current.workers.clone());
         });
         workers
@@ -1766,7 +1957,7 @@ mod tests {
             directory
                 .filter
                 .get()
-                .is_some_and(|filter| filter.may_hold(hash, bits))
+                .is_some_and(|filter| filter.load().may_hold(hash, bits))
         };
         // No Device set anywhere: nothing can hold anyone.
         assert!(!may_hold(11, u64::MAX));
@@ -1779,7 +1970,7 @@ mod tests {
         directory.publish_counted(first, vec![(11, 0)], &count, 0b01);
         assert!(may_hold(11, 0b10));
         // Other tiers never enter the filter.
-        assert_ne!(DeviceFilter::index(11), DeviceFilter::index(12));
+        assert_ne!(first_slot(11), first_slot(12));
         directory.publish_counted(first, vec![(12, 2)], &count, 0b01);
         assert!(!may_hold(12, u64::MAX));
         // The last Device set leaving the slot clears every bit.
@@ -1797,11 +1988,18 @@ mod tests {
         let first_hash = 1u64;
         let second_hash = (2u64..)
             .find(|&hash| {
-                DeviceFilter::index(hash) == DeviceFilter::index(first_hash)
+                first_slot(hash) == first_slot(first_hash)
                     && DeviceFilter::fingerprint(hash) != DeviceFilter::fingerprint(first_hash)
             })
             .unwrap();
-        let may_hold = |hash| directory.filter.get().unwrap().may_hold(hash, u64::MAX);
+        let may_hold = |hash| {
+            directory
+                .filter
+                .get()
+                .unwrap()
+                .load()
+                .may_hold(hash, u64::MAX)
+        };
         directory.publish_counted(worker, vec![(first_hash, 1)], &count, 0b01);
         // The slot names the first hash, so the second is ruled out unread.
         assert!(may_hold(first_hash));
@@ -1831,7 +2029,7 @@ mod tests {
         // Two hashes that share a filter slot but not a record.
         let first_hash = 1u64;
         let second_hash = (2u64..)
-            .find(|&hash| DeviceFilter::index(hash) == DeviceFilter::index(first_hash))
+            .find(|&hash| first_slot(hash) == first_slot(first_hash))
             .unwrap();
         let first = ResidencyOwner::worker(WorkerWithDpRank::new(7, 0));
         let second = ResidencyOwner::worker(WorkerWithDpRank::new(8, 0));
@@ -1848,15 +2046,239 @@ mod tests {
                 for _ in 0..50_000 {
                     directory.publish_counted(second, vec![(second_hash, 1)], &count, 0b10);
                     // The record holds the worker, so its bit must be visible.
-                    assert!(directory.filter.get().unwrap().may_hold(second_hash, 0b10));
+                    assert!(
+                        directory
+                            .filter
+                            .get()
+                            .unwrap()
+                            .load()
+                            .may_hold(second_hash, 0b10)
+                    );
                     directory.publish_counted(second, vec![(second_hash, 0)], &count, 0b10);
                 }
             });
         });
         assert!(directory.is_empty());
-        let filter = directory.filter.get().unwrap();
+        let filter = directory.filter.get().unwrap().load();
         assert!(!filter.may_hold(first_hash, u64::MAX));
         assert_eq!(*filter.slot(first_hash).records.lock(), 0);
+    }
+
+    /// A directory whose first filter table has `slots` slots, so a test
+    /// crowds it with a handful of records.
+    fn directory_with_filter(slots: usize) -> CheckpointDirectory {
+        let directory = CheckpointDirectory::default();
+        assert!(
+            directory
+                .filter
+                .set(ArcSwap::from_pointee(DeviceFilter::with_slots(slots)))
+                .is_ok()
+        );
+        directory
+    }
+
+    fn filter_slots(directory: &CheckpointDirectory) -> usize {
+        directory.filter.get().unwrap().load().slots.len()
+    }
+
+    /// The workers of `hash` on Device, read as a lookup reads them.
+    fn held_by(directory: &CheckpointDirectory, hash: u64, bits: u64) -> Vec<WorkerWithDpRank> {
+        let mut workers = Vec::new();
+        DeviceRecords::new(directory).visit(ExternalSequenceBlockHash(hash), bits, |current| {
+            workers.extend(current.iter().copied());
+        });
+        workers.sort_unstable();
+        workers
+    }
+
+    /// A crowded table is rebuilt larger, and the new table answers exactly
+    /// as the records do: every holder is found, and a slot clears when its
+    /// last Device set empties.
+    #[test]
+    fn a_crowded_device_filter_is_rebuilt_larger_and_stays_exact() {
+        let directory = directory_with_filter(64);
+        let count = AtomicUsize::new(0);
+        let worker = |id: u64| WorkerWithDpRank::new(id, 0);
+        let bit = |id: u64| 1u64 << (id % 64);
+        // 256 Device sets, each held by two of eight workers, and one set that
+        // lives below Device and must not be counted.
+        let holders = |hash: u64| [hash % 8, (hash + 3) % 8];
+        let mut asked = false;
+        for hash in 0..256u64 {
+            for id in holders(hash) {
+                asked |= directory.publish_counted(
+                    ResidencyOwner::worker(worker(id)),
+                    vec![(hash, 1)],
+                    &count,
+                    bit(id),
+                );
+            }
+        }
+        let _ = directory.publish_counted(
+            ResidencyOwner::worker(worker(0)),
+            vec![(1_000, 0b0010)],
+            &count,
+            bit(0),
+        );
+        // One publish was told to rebuild the table, and only one.
+        assert!(asked);
+        assert!(directory.filter_gate.growing.load(Ordering::Relaxed));
+        assert_eq!(filter_slots(&directory), 64);
+        assert!(!directory.claim_filter_growth());
+
+        directory.grow_filter();
+        assert!(!directory.filter_gate.growing.load(Ordering::Relaxed));
+        // Twice the 256 Device sets.
+        assert_eq!(filter_slots(&directory), 512);
+        let table = directory.filter.get().unwrap().load_full();
+        assert!(!table.should_grow());
+        let counted: usize = table
+            .slots
+            .iter()
+            .map(|slot| usize::from(*slot.records.lock()))
+            .sum();
+        assert_eq!(counted, 256);
+        for hash in 0..256u64 {
+            let mut expected: Vec<_> = holders(hash).into_iter().map(worker).collect();
+            expected.sort_unstable();
+            for id in holders(hash) {
+                assert_eq!(held_by(&directory, hash, bit(id)), expected, "hash {hash}");
+            }
+        }
+        // A rebuild with nothing crowded leaves the table alone.
+        directory.grow_filter();
+        assert_eq!(filter_slots(&directory), 512);
+
+        // Changes after the swap land in the new table: every slot clears.
+        for hash in 0..256u64 {
+            for id in holders(hash) {
+                let _ = directory.publish_counted(
+                    ResidencyOwner::worker(worker(id)),
+                    vec![(hash, 0)],
+                    &count,
+                    bit(id),
+                );
+            }
+        }
+        let table = directory.filter.get().unwrap().load_full();
+        assert!(table.slots.iter().all(|slot| {
+            *slot.records.lock() == 0
+                && slot.workers.load(Ordering::Relaxed) == 0
+                && slot.tag.load(Ordering::Relaxed) == DEVICE_FILTER_ANY
+        }));
+        assert_eq!(table.crowded.0.load(Ordering::Relaxed), 0);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
+
+    /// Publishers keep storing and removing checkpoints while the table is
+    /// rebuilt under them. No update is lost between two tables.
+    #[test]
+    fn device_filter_rebuilds_lose_no_concurrent_update() {
+        let directory = directory_with_filter(64);
+        let publishing = AtomicUsize::new(4);
+        let rebuilds = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for id in 0..4u64 {
+                let (directory, publishing) = (&directory, &publishing);
+                scope.spawn(move || {
+                    let worker = WorkerWithDpRank::new(id, 0);
+                    let owner = ResidencyOwner::worker(worker);
+                    let count = AtomicUsize::new(0);
+                    let hashes: Vec<u64> = (0..512).map(|offset| id * 10_000 + offset).collect();
+                    for round in 0..40 {
+                        for &hash in &hashes {
+                            let _ =
+                                directory.publish_counted(owner, vec![(hash, 1)], &count, 1 << id);
+                            // The record holds the worker, so the filter must say so,
+                            // in whichever table the read finds.
+                            assert_eq!(
+                                held_by(directory, hash, 1 << id),
+                                [worker],
+                                "round {round}, hash {hash}"
+                            );
+                        }
+                        // The last round leaves the even hashes in place.
+                        for &hash in hashes.iter().filter(|&&hash| round < 39 || hash % 2 == 1) {
+                            let _ =
+                                directory.publish_counted(owner, vec![(hash, 0)], &count, 1 << id);
+                        }
+                    }
+                    publishing.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+            scope.spawn(|| {
+                while publishing.load(Ordering::Relaxed) > 0 {
+                    let before = filter_slots(&directory);
+                    directory.grow_filter();
+                    if filter_slots(&directory) != before {
+                        rebuilds.fetch_add(1, Ordering::Relaxed);
+                    }
+                    std::thread::yield_now();
+                }
+            });
+        });
+        assert!(rebuilds.load(Ordering::Relaxed) > 0);
+        // Four workers, 256 even hashes each.
+        assert_eq!(directory.entries.len(), 4 * 256);
+        let table = directory.filter.get().unwrap().load_full();
+        let counted: usize = table
+            .slots
+            .iter()
+            .map(|slot| usize::from(*slot.records.lock()))
+            .sum();
+        assert_eq!(counted, 4 * 256);
+        for id in 0..4u64 {
+            for offset in (0..512).step_by(2) {
+                assert_eq!(
+                    held_by(&directory, id * 10_000 + offset, 1 << id),
+                    [WorkerWithDpRank::new(id, 0)]
+                );
+            }
+        }
+    }
+
+    /// Through the table: checkpoint events crowd the filter, and its rebuild
+    /// runs on a thread of its own.
+    #[test]
+    fn checkpoint_events_grow_the_device_filter_in_the_background() {
+        let table = KvCacheGroupResidency::new();
+        assert_eq!(table.device_filter_slots(), 0);
+        let worker = WorkerWithDpRank::new(7, 0);
+        // As many Device sets as the first table has slots, at scattered
+        // hashes: about a quarter of the slots then hold two or more.
+        let sets = DEVICE_FILTER_MIN_SLOTS as u64;
+        let hash_of = |index: u64| checkpoint_worker_fingerprint(WorkerWithDpRank::new(index, 0));
+        for chunk in 0..sets / 4_096 {
+            let mut event = checkpoint(worker, StorageTier::Device, 0);
+            let KvCacheEventData::Stored(store) = &mut event.event.data else {
+                unreachable!()
+            };
+            store.blocks = (chunk * 4_096..(chunk + 1) * 4_096)
+                .map(|index| KvCacheStoredBlockData {
+                    block_hash: ExternalSequenceBlockHash(hash_of(index)),
+                    tokens_hash: LocalBlockHash(0),
+                    mm_extra_info: None,
+                })
+                .collect();
+            assert!(table.apply(&event));
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while table.device_filter_slots() == DEVICE_FILTER_MIN_SLOTS {
+            assert!(Instant::now() < deadline, "the filter was not rebuilt");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Twice the Device sets that were live when the rebuild ran.
+        assert_eq!(table.device_filter_slots(), 2 * DEVICE_FILTER_MIN_SLOTS);
+        for index in [0, 1, sets / 2, sets - 1] {
+            assert_eq!(
+                device_workers(&table, ExternalSequenceBlockHash(hash_of(index))),
+                Some(FxHashSet::from_iter([worker]))
+            );
+        }
+        assert_eq!(
+            device_workers(&table, ExternalSequenceBlockHash(hash_of(sets + 5))),
+            None
+        );
     }
 
     /// A holder is stored once, and the lower-tier sets exist only while an
@@ -2103,7 +2525,9 @@ mod tests {
         }
         barrier.wait();
         for _ in 0..256 {
-            table.visit_checkpoint_workers(ExternalSequenceBlockHash(11), u64::MAX, |_| {});
+            table
+                .device_records()
+                .visit(ExternalSequenceBlockHash(11), u64::MAX, |_| {});
         }
         for writer in writers {
             writer.join().unwrap();
@@ -2135,7 +2559,9 @@ mod tests {
             });
             barrier.wait();
             for hash in 0..256 {
-                table.visit_checkpoint_workers(ExternalSequenceBlockHash(hash), u64::MAX, |_| {});
+                table
+                    .device_records()
+                    .visit(ExternalSequenceBlockHash(hash), u64::MAX, |_| {});
             }
         });
         table.remove_worker_rank(worker);

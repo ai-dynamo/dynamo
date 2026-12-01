@@ -150,7 +150,7 @@ impl<'a> ForwardDeviceEvaluator<'a> {
     /// none. `chain` holds the matched `(position, hash)` pairs by ascending
     /// position.
     pub(crate) fn resolve(
-        records: DeviceRecords<'_>,
+        records: &DeviceRecords<'_>,
         chain: &[(usize, ExternalSequenceBlockHash)],
         pending: &mut [Pending],
     ) {
@@ -322,19 +322,17 @@ impl<'a> ForwardDeviceEvaluator<'a> {
         // so the visitor never allocates under the shard guard.
         let mut missed = SlotBitmap::new(survivors.len());
         let mut top_read = false;
+        // One load of the filter table serves every record read below.
+        let records = self.residency.device_records();
         if let Some(index) = top {
-            self.residency.visit_checkpoint_workers(
-                self.chain[index].1,
-                survivor_bits,
-                |workers| {
-                    top_read = true;
-                    for (slot, (worker, _)) in survivors.iter().enumerate() {
-                        if !workers.contains(worker) {
-                            missed.mark(slot);
-                        }
+            records.visit(self.chain[index].1, survivor_bits, |workers| {
+                top_read = true;
+                for (slot, (worker, _)) in survivors.iter().enumerate() {
+                    if !workers.contains(worker) {
+                        missed.mark(slot);
                     }
-                },
-            );
+                }
+            });
         }
         let settled_at_top = if top_read {
             survivors.len() - missed.marked()
@@ -376,7 +374,7 @@ impl<'a> ForwardDeviceEvaluator<'a> {
             entry.bound > 0
         });
 
-        Self::resolve(self.residency.device_records(), &self.chain, &mut pending);
+        Self::resolve(&records, &self.chain, &mut pending);
 
         let top_cap = top.map_or(0, |index| self.chain[index].0 as u32);
         let emit_caps = self.emit_caps;

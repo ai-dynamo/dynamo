@@ -403,7 +403,7 @@ impl HybridPrefixEvaluator {
             .enumerate()
             .filter_map(|(position, hash)| hash.map(|hash| (position, hash)))
             .collect();
-        ForwardDeviceEvaluator::resolve(self.view.device_records(), &chain, &mut pending);
+        ForwardDeviceEvaluator::resolve(&self.view.device_records(), &chain, &mut pending);
         for entry in pending {
             let Some(index) = entry.resolved else {
                 continue;

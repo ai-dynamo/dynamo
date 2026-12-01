@@ -1193,7 +1193,7 @@ mod tests {
                 panic!("single indexer");
             };
             let mut held = false;
-            lower_tier.group_residency().visit_checkpoint_workers(
+            lower_tier.group_residency().device_records().visit(
                 ExternalSequenceBlockHash(hash),
                 u64::MAX,
                 |workers| held = workers.contains(&worker),
@@ -1265,7 +1265,7 @@ mod tests {
             let _ = primary.flush().await;
             assert!(lower_tier.group_residency().is_active());
             let mut held = false;
-            lower_tier.group_residency().visit_checkpoint_workers(
+            lower_tier.group_residency().device_records().visit(
                 ExternalSequenceBlockHash(77),
                 u64::MAX,
                 |workers| held = workers.contains(&worker),
@@ -1286,7 +1286,7 @@ mod tests {
         if let Indexer::Single { lower_tier, .. } = &indexer {
             assert!(lower_tier.group_residency().is_active());
             let mut held = false;
-            lower_tier.group_residency().visit_checkpoint_workers(
+            lower_tier.group_residency().device_records().visit(
                 ExternalSequenceBlockHash(77),
                 u64::MAX,
                 |workers| held = workers.contains(&worker),
