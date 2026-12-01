@@ -217,8 +217,8 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::kv_router::sequence::ActiveSequenceEventPublisher;
     use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
+    use dynamo_state_sync::sequence::ActiveSequenceEventPublisher;
 
     struct SyntheticExecutionContext;
 
