@@ -6,8 +6,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::sync::oneshot;
 
-use crate::protocols::openai::ParsingOptions;
-use crate::protocols::openai::chat_completions::{
+use dynamo_frontend_protocols::openai::ParsingOptions;
+use dynamo_frontend_protocols::openai::chat_completions::{
     DeltaAggregator, NvCreateChatCompletionResponse, NvCreateChatCompletionStreamResponse,
 };
 use dynamo_runtime::protocols::annotated::Annotated;
@@ -246,6 +246,7 @@ mod tests {
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            model_eos: Vec::new(),
         };
 
         Annotated {
@@ -290,6 +291,7 @@ mod tests {
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            model_eos: Vec::new(),
         };
 
         Annotated {
@@ -336,6 +338,7 @@ mod tests {
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            model_eos: Vec::new(),
         };
 
         Annotated {
@@ -382,6 +385,7 @@ mod tests {
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            model_eos: Vec::new(),
         };
 
         Annotated {
@@ -732,6 +736,7 @@ mod tests {
                 prompt_logprobs: None,
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
+                model_eos: Vec::new(),
             }),
             id: Some("correlation-123".to_string()),
             event: Some("test-event".to_string()),
@@ -860,7 +865,7 @@ mod tests {
         for error in [false, true] {
             let mut chunks = call_without_explicit_tool_terminal(FinishReason::Stop);
             chunks[0].data.as_mut().unwrap().tool_call_completion.push(
-                crate::protocols::openai::chat_completions::ToolCallCompletion {
+                dynamo_frontend_protocols::openai::chat_completions::ToolCallCompletion {
                     choice_index: 0,
                     tool_index: 0,
                     complete: false,

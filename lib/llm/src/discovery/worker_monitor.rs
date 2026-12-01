@@ -9,27 +9,22 @@ use tokio_util::sync::CancellationToken;
 
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
-use dynamo_kv_router::protocols::ActiveLoad;
-use dynamo_kv_router::scheduling::BusyThresholds;
-use dynamo_kv_router::sequences::SchedulerLoadSnapshot;
-use serde::{Deserialize, Serialize};
+use dynamo_slot_tracker::host::SchedulerLoadSnapshot;
 
-use crate::http::service::metrics::{
-    WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE, WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE,
-    WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE,
-};
+use crate::kv_router::ActiveLoad;
 use crate::kv_router::RouterLoadSource;
 use crate::kv_router::metrics::WORKER_LOAD_METRICS;
 use crate::kv_router::metrics_subscriber::KvMetricsSubscriber;
 use crate::kv_router::routing_load::SchedulerLoadReceiver;
+use dynamo_metrics::request::{
+    UNSET_DP_RANK_LABEL, WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE,
+    WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE, WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE,
+};
+use dynamo_model_card::router_config::LoadThresholdConfig;
 use dynamo_runtime::component::Client;
 use dynamo_runtime::pipeline::{WorkerLoadMonitor, async_trait};
 
 use super::runtime_config_watch;
-
-// Re-export worker type constants from timing.rs (single source of truth)
-pub use crate::protocols::common::timing::{WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL};
-const UNSET_DP_RANK_LABEL: &str = "none";
 
 /// Clean up load and latency Prometheus metrics for a worker across the specified dp_ranks.
 ///
@@ -89,80 +84,51 @@ fn publish_overloaded_instances_if_needed(
     true
 }
 
-/// Configuration for worker load thresholds used in overload detection.
-///
-/// All thresholds are opt-in. An unset (`None`) field means the corresponding
-/// check is skipped entirely — it never contributes to a worker being marked
-/// overloaded. If all three are `None`, overload-based rejection is fully disabled.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct LoadThresholdConfig {
-    /// KV cache block utilization threshold (0.0-1.0).
-    /// Worker is overloaded when `active_decode_blocks / total_blocks > threshold`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub active_decode_blocks_threshold: Option<f64>,
-
-    /// Absolute prefill token count threshold.
-    /// Worker is overloaded when `active_prefill_tokens > threshold`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub active_prefill_tokens_threshold: Option<u64>,
-
-    /// Fraction of max_num_batched_tokens.
-    /// Worker is overloaded when `active_prefill_tokens > frac * max_num_batched_tokens`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub active_prefill_tokens_threshold_frac: Option<f64>,
-}
-
-impl LoadThresholdConfig {
-    /// Returns true if any threshold is configured.
-    pub fn is_configured(&self) -> bool {
-        self.active_decode_blocks_threshold.is_some()
-            || self.active_prefill_tokens_threshold.is_some()
-            || self.active_prefill_tokens_threshold_frac.is_some()
-    }
-
-    /// Validate threshold values shared by startup and dynamic configuration.
-    pub fn validate(&self) -> Result<(), String> {
-        if let Some(threshold) = self.active_decode_blocks_threshold
-            && (!threshold.is_finite() || !(0.0..=1.0).contains(&threshold))
-        {
-            return Err(format!(
-                "active_decode_blocks_threshold must be between 0.0 and 1.0, got {threshold}"
-            ));
-        }
-
-        if let Some(threshold) = self.active_prefill_tokens_threshold_frac
-            && (!threshold.is_finite() || threshold < 0.0)
-        {
-            return Err(format!(
-                "active_prefill_tokens_threshold_frac must be a finite value greater than or equal to 0.0, got {threshold}"
-            ));
-        }
-
-        Ok(())
-    }
-}
-
 /// Shared threshold configuration for independently owned routing load contexts.
 ///
 /// Every request classification and every queue selection reads it from a worker thread;
 /// only `/busy_threshold` writes it. Reads are wait-free: `get` copies the current value out
 /// of an [`ArcSwap`] without taking a lock, so a pending write never stalls the request path.
 #[derive(Clone)]
-pub struct LoadThresholdHandle(Arc<ArcSwap<LoadThresholdConfig>>);
+pub struct LoadThresholdHandle {
+    config: Arc<ArcSwap<LoadThresholdConfig>>,
+    enabled: bool,
+}
 
 impl LoadThresholdHandle {
     pub fn new(config: LoadThresholdConfig) -> Self {
-        Self(Arc::new(ArcSwap::from_pointee(config)))
+        Self {
+            config: Arc::new(ArcSwap::from_pointee(config)),
+            enabled: true,
+        }
+    }
+
+    /// A handle that ignores thresholds, for a frontend in direct routing mode.
+    /// Its monitor never subscribes to KV metrics.
+    pub(crate) fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::new(LoadThresholdConfig::default())
+        }
+    }
+
+    /// False for a handle from [`Self::disabled`].
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
     }
 
     pub fn get(&self) -> LoadThresholdConfig {
-        LoadThresholdConfig::clone(&self.0.load())
+        LoadThresholdConfig::clone(&self.config.load())
     }
 
     /// Merge the set fields of `config` into the current thresholds. Concurrent writers
-    /// retry through `rcu`; they are rare and never block readers.
+    /// retry through `rcu`; they are rare and never block readers. A handle from
+    /// [`Self::disabled`] ignores the update.
     pub fn update(&self, config: &LoadThresholdConfig) {
-        self.0.rcu(|current| {
+        if !self.enabled {
+            return;
+        }
+        self.config.rcu(|current| {
             let mut next = LoadThresholdConfig::clone(current);
             if let Some(value) = config.active_decode_blocks_threshold {
                 next.active_decode_blocks_threshold = Some(value);
@@ -178,7 +144,7 @@ impl LoadThresholdHandle {
     }
 
     pub fn is_configured(&self) -> bool {
-        self.0.load().is_configured()
+        self.config.load().is_configured()
     }
 }
 
@@ -212,7 +178,7 @@ impl Default for DecodeOverloadLatchState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RemoteActiveLoadSnapshot {
-    worker: dynamo_kv_router::protocols::WorkerWithDpRank,
+    worker: dynamo_router_protocol::worker::WorkerWithDpRank,
     active_decode_blocks: Option<u64>,
     active_prefill_tokens: Option<u64>,
     kv_used_blocks: Option<u64>,
@@ -221,7 +187,7 @@ struct RemoteActiveLoadSnapshot {
 impl From<ActiveLoad> for RemoteActiveLoadSnapshot {
     fn from(load: ActiveLoad) -> Self {
         Self {
-            worker: dynamo_kv_router::protocols::WorkerWithDpRank::new(
+            worker: dynamo_router_protocol::worker::WorkerWithDpRank::new(
                 load.worker_id,
                 load.dp_rank,
             ),
@@ -242,7 +208,7 @@ impl LoadObservation {
     fn parts(
         self,
     ) -> (
-        dynamo_kv_router::protocols::WorkerWithDpRank,
+        dynamo_router_protocol::worker::WorkerWithDpRank,
         Option<u64>,
         Option<u64>,
         Option<u64>,
@@ -694,20 +660,6 @@ impl RoutableThresholds {
     }
 }
 
-impl From<LoadThresholdConfig> for BusyThresholds {
-    /// The queue's vocabulary for the `/busy_threshold` config: token counts narrow to
-    /// `usize` saturating, fractions pass through.
-    fn from(config: LoadThresholdConfig) -> Self {
-        BusyThresholds {
-            prefill_busy_threshold: config
-                .active_prefill_tokens_threshold
-                .map(|tokens| usize::try_from(tokens).unwrap_or(usize::MAX)),
-            prefill_busy_threshold_frac: config.active_prefill_tokens_threshold_frac,
-            decode_busy_threshold_frac: config.active_decode_blocks_threshold,
-        }
-    }
-}
-
 /// Worker monitor for tracking KV cache usage and overload states.
 ///
 /// Cloning shares state via internal Arc-wrapped fields. This allows multiple pipelines
@@ -876,15 +828,26 @@ impl WorkerLoadMonitor for KvWorkerMonitor {
             };
 
         // Subscribe to KV metrics over the configured event transport. This is
-        // optional; cleanup of TTFT and ITL metrics continues without it.
-        let kv_metrics_rx = match KvMetricsSubscriber::for_endpoint(endpoint).await {
-            Ok(sub) => Some(sub),
-            Err(e) => {
-                tracing::warn!(
-                    "KvWorkerMonitor: KV metrics subscriber not available ({}), skipping load metrics.",
-                    e
-                );
-                None
+        // optional; cleanup of TTFT and ITL metrics continues without it. The
+        // reports feed only threshold-based overload detection, and the
+        // subscription connects to every worker, so skip it when the threshold
+        // handle is disabled.
+        let kv_metrics_rx = if !self.thresholds.handle().is_enabled() {
+            tracing::debug!(
+                endpoint = %endpoint.id(),
+                "KvWorkerMonitor: threshold handle disabled, skipping the KV metrics subscription"
+            );
+            None
+        } else {
+            match KvMetricsSubscriber::for_endpoint(endpoint).await {
+                Ok(sub) => Some(sub),
+                Err(e) => {
+                    tracing::warn!(
+                        "KvWorkerMonitor: KV metrics subscriber not available ({}), skipping load metrics.",
+                        e
+                    );
+                    None
+                }
             }
         };
 
@@ -1263,13 +1226,14 @@ impl WorkerLoadMonitor for KvWorkerMonitor {
 #[cfg(test)]
 mod tests {
     use super::{
-        BusyThresholds, DecodeSignals, LoadObservation, LoadThresholdConfig, LoadThresholdHandle,
+        DecodeSignals, LoadObservation, LoadThresholdConfig, LoadThresholdHandle,
         OverloadedWorkerTracker, RemoteActiveLoadSnapshot, RoutableThresholds, WORKER_LOAD_METRICS,
         WorkerLoadState, cleanup_worker_metrics, collect_overloaded_workers,
         overload_reconciliation_needed, publish_overloaded_instances_if_needed,
     };
-    use dynamo_kv_router::protocols::{ActiveLoad, WorkerWithDpRank};
-    use dynamo_kv_router::sequences::SchedulerLoadSnapshot;
+    use crate::kv_router::ActiveLoad;
+    use dynamo_router_protocol::worker::WorkerWithDpRank;
+    use dynamo_slot_tracker::host::SchedulerLoadSnapshot;
     use std::collections::HashSet;
     use std::sync::Arc;
 
@@ -1361,96 +1325,6 @@ mod tests {
         assert!(tracker.contains(3));
 
         assert!(!tracker.remove_workers(&[2, 4]));
-    }
-
-    #[test]
-    fn load_threshold_config_default_is_not_configured() {
-        let config = LoadThresholdConfig::default();
-        assert!(!config.is_configured());
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn load_threshold_config_validates_decode_fraction() {
-        for threshold in [0.0, 0.85, 1.0] {
-            let config = LoadThresholdConfig {
-                active_decode_blocks_threshold: Some(threshold),
-                ..Default::default()
-            };
-            assert!(config.validate().is_ok(), "threshold={threshold}");
-        }
-
-        for threshold in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
-            let config = LoadThresholdConfig {
-                active_decode_blocks_threshold: Some(threshold),
-                ..Default::default()
-            };
-            let error = config.validate().unwrap_err();
-            assert!(
-                error.contains("active_decode_blocks_threshold"),
-                "threshold={threshold}, error={error}"
-            );
-        }
-    }
-
-    #[test]
-    fn load_threshold_config_validates_prefill_fraction() {
-        for threshold in [0.0, 0.9, 64.0] {
-            let config = LoadThresholdConfig {
-                active_prefill_tokens_threshold_frac: Some(threshold),
-                ..Default::default()
-            };
-            assert!(config.validate().is_ok(), "threshold={threshold}");
-        }
-
-        for threshold in [-0.1, f64::NAN, f64::INFINITY] {
-            let config = LoadThresholdConfig {
-                active_prefill_tokens_threshold_frac: Some(threshold),
-                ..Default::default()
-            };
-            let error = config.validate().unwrap_err();
-            assert!(
-                error.contains("active_prefill_tokens_threshold_frac"),
-                "threshold={threshold}, error={error}"
-            );
-        }
-    }
-
-    #[test]
-    fn load_threshold_config_decode_only_is_configured() {
-        let config = LoadThresholdConfig {
-            active_decode_blocks_threshold: Some(0.85),
-            ..Default::default()
-        };
-        assert!(config.is_configured());
-    }
-
-    #[test]
-    fn load_threshold_config_prefill_tokens_only_is_configured() {
-        let config = LoadThresholdConfig {
-            active_prefill_tokens_threshold: Some(10_000),
-            ..Default::default()
-        };
-        assert!(config.is_configured());
-    }
-
-    #[test]
-    fn load_threshold_config_prefill_frac_only_is_configured() {
-        let config = LoadThresholdConfig {
-            active_prefill_tokens_threshold_frac: Some(0.9),
-            ..Default::default()
-        };
-        assert!(config.is_configured());
-    }
-
-    #[test]
-    fn load_threshold_config_all_set_is_configured() {
-        let config = LoadThresholdConfig {
-            active_decode_blocks_threshold: Some(0.85),
-            active_prefill_tokens_threshold: Some(10_000),
-            active_prefill_tokens_threshold_frac: Some(0.9),
-        };
-        assert!(config.is_configured());
     }
 
     #[test]
@@ -1875,23 +1749,6 @@ mod tests {
     }
 
     #[test]
-    fn busy_thresholds_from_load_threshold_config() {
-        let config = LoadThresholdConfig {
-            active_decode_blocks_threshold: Some(0.9),
-            active_prefill_tokens_threshold: Some(u64::MAX),
-            active_prefill_tokens_threshold_frac: Some(0.5),
-        };
-        let thresholds = BusyThresholds::from(config);
-        assert_eq!(thresholds.decode_busy_threshold_frac, Some(0.9));
-        assert_eq!(thresholds.prefill_busy_threshold, Some(usize::MAX));
-        assert_eq!(thresholds.prefill_busy_threshold_frac, Some(0.5));
-        assert_eq!(
-            BusyThresholds::from(LoadThresholdConfig::default()),
-            BusyThresholds::default()
-        );
-    }
-
-    #[test]
     fn is_overloaded_returns_false_when_all_thresholds_are_none() {
         let mut state = WorkerLoadState::default();
         state.kv_total_blocks.insert(0, 100);
@@ -2037,7 +1894,7 @@ mod tests {
 
     #[test]
     fn cleanup_removes_every_load_series_for_the_worker_ranks() {
-        use dynamo_kv_router::sequences::LocalWorkerLoad;
+        use dynamo_slot_tracker::host::LocalWorkerLoad;
         use prometheus::core::Collector;
 
         const WORKER_ID: u64 = 0x10696;

@@ -5,7 +5,10 @@
 //! WorkerSet owns a complete pipeline (engines, KV router, prefill router) built
 //! from its specific ModelDeploymentCard.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 
 use async_trait::async_trait;
 use dynamo_runtime::engine::{AsyncEngine, AsyncEngineContextProvider, Data};
@@ -18,23 +21,25 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    chat_input::ChatInputPolicy,
     discovery::{LoadThresholdHandle, allocator::AllocatorTrimOnDrop},
     kv_router::{EncoderRouter, RoutingLoadContext, prefill_router::PrefillRouterLifecycle},
-    model_card::ModelDeploymentCard,
     preprocessor::OpenAIPreprocessor,
-    types::{
-        RealtimeBidirectionalEngine,
-        generic::tensor::TensorStreamingEngine,
-        openai::{
-            audios::OpenAIAudiosStreamingEngine,
-            chat_completions::OpenAIChatCompletionsStreamingEngine,
-            classify::OpenAIClassifyStreamingEngine, completions::OpenAICompletionsStreamingEngine,
-            embeddings::OpenAIEmbeddingsStreamingEngine, generate::GenerateStreamingEngine,
-            images::OpenAIImagesStreamingEngine, pooling::OpenAIPoolingStreamingEngine,
-            rerank::OpenAIRerankStreamingEngine, videos::OpenAIVideosStreamingEngine,
-        },
+};
+use dynamo_frontend_protocols::types::{
+    RealtimeBidirectionalEngine,
+    generic::tensor::TensorStreamingEngine,
+    openai::{
+        audios::OpenAIAudiosStreamingEngine,
+        chat_completions::OpenAIChatCompletionsStreamingEngine,
+        classify::OpenAIClassifyStreamingEngine, completions::OpenAICompletionsStreamingEngine,
+        embeddings::OpenAIEmbeddingsStreamingEngine, generate::GenerateStreamingEngine,
+        images::OpenAIImagesStreamingEngine, pooling::OpenAIPoolingStreamingEngine,
+        rerank::OpenAIRerankStreamingEngine, transcriptions::OpenAITranscriptionsStreamingEngine,
+        videos::OpenAIVideosStreamingEngine,
     },
 };
+use dynamo_model_card::model_card::ModelDeploymentCard;
 
 type StreamingEngine<Req, Resp> = Arc<dyn AsyncEngine<SingleIn<Req>, ManyOut<Resp>, Error>>;
 
@@ -166,16 +171,24 @@ struct LoraGenerateEngine {
 #[async_trait]
 impl
     AsyncEngine<
-        SingleIn<crate::protocols::common::preprocessor::PreprocessedRequest>,
-        ManyOut<crate::types::Annotated<crate::protocols::common::llm_backend::LLMEngineOutput>>,
+        SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
+        ManyOut<
+            dynamo_frontend_protocols::types::Annotated<
+                dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
+            >,
+        >,
         Error,
     > for LoraGenerateEngine
 {
     async fn generate(
         &self,
-        mut request: SingleIn<crate::protocols::common::preprocessor::PreprocessedRequest>,
+        mut request: SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
     ) -> Result<
-        ManyOut<crate::types::Annotated<crate::protocols::common::llm_backend::LLMEngineOutput>>,
+        ManyOut<
+            dynamo_frontend_protocols::types::Annotated<
+                dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
+            >,
+        >,
         Error,
     > {
         request.routing.get_or_insert_default().lora_name = Some(self.lora_name.clone());
@@ -193,6 +206,18 @@ fn lora_context_engine<Req: Data, Resp: Data>(
             lora_name: lora_name.to_string(),
         }) as Arc<dyn AsyncEngine<SingleIn<Req>, ManyOut<Resp>, Error>>
     })
+}
+
+/// The `max_logprobs` a worker's card publishes. The request fields are `u8`,
+/// so a larger value saturates. A card that publishes none, or a value that is
+/// not a non-negative integer, gets the OpenAI limit.
+fn published_max_logprobs(card: &ModelDeploymentCard) -> u8 {
+    card.runtime_config
+        .runtime_data
+        .get(dynamo_model_card::local_model::runtime_config::MAX_LOGPROBS_RUNTIME_KEY)
+        .and_then(serde_json::Value::as_u64)
+        .map(|published| u8::try_from(published).unwrap_or(u8::MAX))
+        .unwrap_or(dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS)
 }
 
 /// A set of workers from the same namespace/configuration with their own pipeline.
@@ -224,6 +249,7 @@ pub struct WorkerSet {
     pub(crate) image_edit_admission: Option<Arc<super::image_edits::ImageEditAdmission>>,
     pub(crate) videos_engine: Option<OpenAIVideosStreamingEngine>,
     pub(crate) audios_engine: Option<OpenAIAudiosStreamingEngine>,
+    pub(crate) transcriptions_engine: Option<OpenAITranscriptionsStreamingEngine>,
     pub(crate) tensor_engine: Option<TensorStreamingEngine>,
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
@@ -255,11 +281,18 @@ pub struct WorkerSet {
     /// Drops after engine fields and after every active request context releases it.
     allocator_trim: Option<Arc<AllocatorTrimOnDrop>>,
     allocator_trim_wrapped: bool,
+
+    input_policy: ChatInputPolicy,
+
+    /// Smallest `max_logprobs` published by the set's admitted workers. The
+    /// watcher refreshes it when membership changes; adapter views share it.
+    max_logprobs: Arc<AtomicU8>,
 }
 
 impl WorkerSet {
     /// Create an unbound set; engines and discovery admission are installed later.
     pub fn new(namespace: String, mdcsum: String, card: ModelDeploymentCard) -> Self {
+        let max_logprobs = Arc::new(AtomicU8::new(published_max_logprobs(&card)));
         Self {
             namespace,
             endpoint_id: None,
@@ -276,6 +309,7 @@ impl WorkerSet {
             image_edit_admission: None,
             videos_engine: None,
             audios_engine: None,
+            transcriptions_engine: None,
             tensor_engine: None,
             realtime_engine: None,
             generate_engine: None,
@@ -288,7 +322,15 @@ impl WorkerSet {
             lifecycle_cancellation: None,
             allocator_trim: None,
             allocator_trim_wrapped: false,
+            input_policy: ChatInputPolicy::default(),
+            max_logprobs,
         }
+    }
+
+    /// Attach the token-level engine served by this worker set's generate formats.
+    pub fn with_generate_engine(mut self, engine: GenerateStreamingEngine) -> Self {
+        self.generate_engine = Some(engine);
+        self
     }
 
     pub fn namespace(&self) -> &str {
@@ -361,6 +403,10 @@ impl WorkerSet {
         self.audios_engine.is_some()
     }
 
+    pub fn has_transcriptions_engine(&self) -> bool {
+        self.transcriptions_engine.is_some()
+    }
+
     pub fn has_tensor_engine(&self) -> bool {
         self.tensor_engine.is_some()
     }
@@ -385,6 +431,22 @@ impl WorkerSet {
         self.has_chat_engine() || self.has_completions_engine()
     }
 
+    /// Largest log-probability count every admitted worker of this set
+    /// accepts: the smallest `max_logprobs` they publish.
+    pub fn max_logprobs(&self) -> u8 {
+        self.max_logprobs.load(Ordering::Relaxed)
+    }
+
+    /// Recompute the limit from the admitted workers' cards.
+    pub(crate) fn update_max_logprobs<'a>(
+        &self,
+        cards: impl Iterator<Item = &'a ModelDeploymentCard>,
+    ) {
+        if let Some(limit) = cards.map(published_max_logprobs).min() {
+            self.max_logprobs.store(limit, Ordering::Relaxed);
+        }
+    }
+
     /// Whether this set has any engine capable of producing output for an
     /// inference request. Single source of truth for the "is something attached
     /// that can serve a request?" question — keep the engine-kind list here so
@@ -400,6 +462,7 @@ impl WorkerSet {
             || self.has_tensor_engine()
             || self.has_videos_engine()
             || self.has_audios_engine()
+            || self.has_transcriptions_engine()
             || self.has_realtime_engine()
             || self.has_generate_engine()
     }
@@ -432,9 +495,17 @@ impl WorkerSet {
         !self.is_encode_set() && !self.has_any_serving_engine()
     }
 
+    pub(crate) fn set_input_policy(&mut self, policy: ChatInputPolicy) {
+        self.input_policy = policy;
+    }
+
+    pub(crate) fn input_policy(&self) -> ChatInputPolicy {
+        self.input_policy.clone()
+    }
+
     /// Build ParsingOptions from this WorkerSet's card configuration.
-    pub fn parsing_options(&self) -> crate::protocols::openai::ParsingOptions {
-        crate::protocols::openai::ParsingOptions {
+    pub fn parsing_options(&self) -> dynamo_frontend_protocols::openai::ParsingOptions {
+        dynamo_frontend_protocols::openai::ParsingOptions {
             default_thinking_mode: self
                 .card
                 .runtime_config
@@ -447,7 +518,7 @@ impl WorkerSet {
                 .card
                 .runtime_config
                 .exclude_tools_when_tool_choice_none,
-            ..crate::protocols::openai::ParsingOptions::new(
+            ..dynamo_frontend_protocols::openai::ParsingOptions::new(
                 self.card.runtime_config.tool_call_parser.clone(),
                 self.card.runtime_config.reasoning_parser.clone(),
             )
@@ -553,6 +624,7 @@ impl WorkerSet {
         retain_for_requests!(images_engine);
         retain_for_requests!(videos_engine);
         retain_for_requests!(audios_engine);
+        retain_for_requests!(transcriptions_engine);
         retain_for_requests!(tensor_engine);
         retain_for_requests!(realtime_engine);
         retain_for_requests!(generate_engine);
@@ -589,6 +661,7 @@ impl WorkerSet {
             image_edit_admission: self.image_edit_admission.clone(),
             videos_engine: lora_context_engine(&self.videos_engine, &lora_name),
             audios_engine: lora_context_engine(&self.audios_engine, &lora_name),
+            transcriptions_engine: lora_context_engine(&self.transcriptions_engine, &lora_name),
             tensor_engine: lora_context_engine(&self.tensor_engine, &lora_name),
             // Realtime is bidirectional, so the server-streaming LoRA context wrapper cannot
             // inject the adapter identity. Fail closed instead of serving the base weights.
@@ -606,6 +679,10 @@ impl WorkerSet {
                 .map(CancellationToken::child_token),
             allocator_trim: None,
             allocator_trim_wrapped: false,
+            // An adapter renders through the base model's chat engine and tokenizer.
+            input_policy: self.input_policy.clone(),
+            // An adapter runs on the base set's engines, so it has their limit.
+            max_logprobs: self.max_logprobs.clone(),
         };
         if self.allocator_trim.is_some() {
             view.enable_allocator_trim_on_teardown();
@@ -625,25 +702,44 @@ impl Drop for WorkerSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model_card::ModelDeploymentCard;
-    use crate::protocols::common::llm_backend::LLMEngineOutput;
-    use crate::protocols::common::preprocessor::PreprocessedRequest;
-    use crate::types::Annotated;
-    use crate::types::generic::tensor::{NvCreateTensorRequest, NvCreateTensorResponse};
-    use crate::types::openai::audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest};
-    use crate::types::openai::chat_completions::{
+    use async_trait::async_trait;
+    use dynamo_frontend_protocols::types::Annotated;
+    use dynamo_frontend_protocols::types::generic::tensor::{
+        NvCreateTensorRequest, NvCreateTensorResponse,
+    };
+    use dynamo_frontend_protocols::types::openai::audios::{
+        NvAudioSpeechResponse, NvCreateAudioSpeechRequest,
+    };
+    use dynamo_frontend_protocols::types::openai::chat_completions::{
         NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
     };
-    use crate::types::openai::classify::{NvCreateClassifyRequest, NvCreateClassifyResponse};
-    use crate::types::openai::completions::{
+    use dynamo_frontend_protocols::types::openai::classify::{
+        NvCreateClassifyRequest, NvCreateClassifyResponse,
+    };
+    use dynamo_frontend_protocols::types::openai::completions::{
         NvCreateCompletionRequest, NvCreateCompletionResponse,
     };
-    use crate::types::openai::embeddings::{NvCreateEmbeddingRequest, NvCreateEmbeddingResponse};
-    use crate::types::openai::images::{NvCreateImageRequest, NvImagesResponse};
-    use crate::types::openai::pooling::{NvCreatePoolingRequest, NvCreatePoolingResponse};
-    use crate::types::openai::rerank::{NvCreateRerankRequest, NvCreateRerankResponse};
-    use crate::types::openai::videos::{NvCreateVideoRequest, NvVideosResponse};
-    use async_trait::async_trait;
+    use dynamo_frontend_protocols::types::openai::embeddings::{
+        NvCreateEmbeddingRequest, NvCreateEmbeddingResponse,
+    };
+    use dynamo_frontend_protocols::types::openai::images::{
+        NvCreateImageRequest, NvImagesResponse,
+    };
+    use dynamo_frontend_protocols::types::openai::pooling::{
+        NvCreatePoolingRequest, NvCreatePoolingResponse,
+    };
+    use dynamo_frontend_protocols::types::openai::rerank::{
+        NvCreateRerankRequest, NvCreateRerankResponse,
+    };
+    use dynamo_frontend_protocols::types::openai::transcriptions::{
+        NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest,
+    };
+    use dynamo_frontend_protocols::types::openai::videos::{
+        NvCreateVideoRequest, NvVideosResponse,
+    };
+    use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
+    use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+    use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_runtime::engine::AsyncEngine;
     use dynamo_runtime::pipeline::{Error, ManyOut, SingleIn};
     use std::{marker::PhantomData, sync::Mutex};
@@ -722,6 +818,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn adapter_view_keeps_the_base_input_policy() {
+        let card = ModelDeploymentCard::load_from_disk(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/data/sample-models/mock-mistral-tekken"
+            ),
+            None,
+        )
+        .unwrap();
+        let mut base = WorkerSet::new("ns1".to_string(), "abc123".to_string(), card);
+        base.set_input_policy(ChatInputPolicy::from_card(base.card()));
+        let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
+        adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
+            name: "adapter-model".to_string(),
+            max_gpu_lora_count: Some(4),
+        });
+        let adapter = base.adapter_view(adapter_card);
+        assert!(adapter.card.tokenizer.is_none());
+        assert_eq!(base.input_policy(), adapter.input_policy());
+        assert_ne!(adapter.input_policy(), ChatInputPolicy::Standard);
+    }
+
     #[tokio::test]
     async fn adapter_view_routes_generate_requests_with_adapter_identity() {
         let observed_lora = Arc::new(Mutex::new(None));
@@ -730,7 +849,7 @@ mod tests {
             observed_lora: observed_lora.clone(),
         }));
         let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
-        adapter_card.lora = Some(crate::model_card::LoraInfo {
+        adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
             name: "adapter-model".to_string(),
             max_gpu_lora_count: Some(4),
         });
@@ -767,7 +886,7 @@ mod tests {
         base.set_lifecycle_cancellation(cancellation.clone());
 
         let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
-        adapter_card.lora = Some(crate::model_card::LoraInfo {
+        adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
             name: "adapter-model".to_string(),
             max_gpu_lora_count: Some(4),
         });
@@ -790,7 +909,7 @@ mod tests {
         base.set_lifecycle_cancellation(cancellation.clone());
 
         let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
-        adapter_card.lora = Some(crate::model_card::LoraInfo {
+        adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
             name: "adapter-model".to_string(),
             max_gpu_lora_count: Some(4),
         });
@@ -808,7 +927,7 @@ mod tests {
         let mut base = make_worker_set("ns1", "abc123");
         base.realtime_engine = Some(Arc::new(crate::engines::EchoBidirectionalEngine));
         let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
-        adapter_card.lora = Some(crate::model_card::LoraInfo {
+        adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
             name: "adapter-model".to_string(),
             max_gpu_lora_count: Some(4),
         });
@@ -892,6 +1011,12 @@ mod tests {
             has_audios_engine,
             StubEngine::<NvCreateAudioSpeechRequest, NvAudioSpeechResponse>::new(),
             "audios"
+        );
+        check!(
+            transcriptions_engine,
+            has_transcriptions_engine,
+            StubEngine::<NvCreateAudioTranscriptionRequest, NvAudioTranscriptionResponse>::new(),
+            "transcriptions"
         );
         check!(
             tensor_engine,

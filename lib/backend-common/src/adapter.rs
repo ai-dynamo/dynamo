@@ -15,9 +15,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_llm::first_token::FirstTokenSource;
-use dynamo_llm::protocols::common::llm_backend::LLMEngineOutput;
-use dynamo_llm::protocols::common::preprocessor::PreprocessedRequest;
 use dynamo_runtime::engine::AsyncEngineContext;
 use dynamo_runtime::pipeline::{
     AsyncEngine, AsyncEngineContextProvider, Error, ManyOut, ResponseStream, SingleIn,
@@ -27,37 +27,30 @@ use dynamo_runtime::protocols::maybe_error::MaybeError;
 use futures::{Stream, StreamExt, stream::BoxStream};
 use opentelemetry::trace::{SpanContext, SpanId, Status, TraceFlags, TraceId, TraceState};
 use tokio::sync::{oneshot, watch};
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::disagg::DisaggregationMode;
-use crate::engine::{FirstTokenNotifier, GenerateContext, LLMEngine, RawEngine};
+use crate::engine::{FinishReason, FirstTokenNotifier, GenerateContext, LLMEngine, RawEngine};
+use crate::error::{BackendError, DynamoError, ErrorType};
 
 const ABORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Test-only override count. Compiled out of release builds — tests acquire
 /// an `OtlpExportOverride` RAII guard to force-enable the recording
-/// fast-path without touching `OTEL_EXPORT_ENABLED` (which would require
-/// `unsafe { set_var }` and race with concurrent `getenv`). Multiple guards
-/// stack; the default is restored when the last drops.
+/// fast-path without initializing logging with an OTLP trace exporter.
+/// Multiple guards stack; the default is restored when the last drops.
 #[cfg(test)]
 static OTLP_EXPORT_OVERRIDES: AtomicUsize = AtomicUsize::new(0);
 
-/// OTLP-export gate. When the runtime isn't exporting traces (the operator
-/// hasn't set `OTEL_EXPORT_ENABLED=1`), the per-chunk ttft capture and
-/// terminal attribute writes are dead work — the span has nowhere to go but
-/// the local `tracing` event stream, which doesn't read these fields. The
-/// span itself still gets created so log events stay correlated with the
-/// request_id.
-///
-/// Read uncached (~tens of ns per request) — small cost, but it removes a
-/// class of test-ordering hazards that a cached version would introduce.
+/// Check if OTLP trace-export is enabled.
 fn is_otlp_export_enabled() -> bool {
     #[cfg(test)]
     if OTLP_EXPORT_OVERRIDES.load(Ordering::Relaxed) > 0 {
         return true;
     }
-    dynamo_runtime::config::env_is_truthy("OTEL_EXPORT_ENABLED")
+    dynamo_runtime::logging::otlp_traces_export_installed()
 }
 
 /// On drop, marks the `engine.generate` span as cancelled unless
@@ -153,6 +146,7 @@ pub(crate) struct EngineAdapter {
     engine: Arc<dyn LLMEngine>,
     mode: DisaggregationMode,
     first_token_source: Option<FirstTokenSource>,
+    engine_cleanup: CancellationToken,
 }
 
 impl EngineAdapter {
@@ -161,6 +155,7 @@ impl EngineAdapter {
             engine,
             mode,
             first_token_source: None,
+            engine_cleanup: CancellationToken::new(),
         }
     }
 
@@ -168,6 +163,37 @@ impl EngineAdapter {
         self.first_token_source = Some(source);
         self
     }
+
+    /// `token` is cancelled when the worker starts `engine.cleanup()`. A
+    /// request the engine then ends as cancelled (a `Cancelled` terminal or a
+    /// cancellation error), while its client is still waiting, becomes
+    /// `EngineShutdown`, which the frontend migrates to another worker.
+    pub(crate) fn with_engine_cleanup(mut self, token: CancellationToken) -> Self {
+        self.engine_cleanup = token;
+        self
+    }
+}
+
+fn ended_by_engine_cleanup(
+    item: &Result<LLMEngineOutput, DynamoError>,
+    engine_cleanup: &CancellationToken,
+    ctx: &dyn AsyncEngineContext,
+) -> bool {
+    let is_cancelled = match item {
+        Ok(chunk) => matches!(chunk.finish_reason, Some(FinishReason::Cancelled)),
+        Err(error) => matches!(
+            error.error_type(),
+            ErrorType::Cancelled | ErrorType::Backend(BackendError::Cancelled)
+        ),
+    };
+    is_cancelled && engine_cleanup.is_cancelled() && !ctx.is_stopped() && !ctx.is_killed()
+}
+
+fn engine_shutdown_error() -> DynamoError {
+    DynamoError::builder()
+        .error_type(ErrorType::Backend(BackendError::EngineShutdown))
+        .message("worker shut down before the request finished")
+        .build()
 }
 
 /// JSON-shaped wrapper around [`EngineAdapter`] for the `local_endpoint_registry`.
@@ -287,10 +313,10 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         // Capture this worker's trace identity once, for stamping on the
         // first non-empty chunk. Yields None when `DistributedTraceIdLayer`
         // is not installed.
-        let worker_trace_link: Option<dynamo_llm::protocols::common::preprocessor::TraceLink> = {
+        let worker_trace_link: Option<dynamo_frontend_protocols::worker::preprocessor::TraceLink> = {
             let link = span.in_scope(|| {
                 dynamo_runtime::logging::get_distributed_tracing_context().map(|tc| {
-                    dynamo_llm::protocols::common::preprocessor::TraceLink {
+                    dynamo_frontend_protocols::worker::preprocessor::TraceLink {
                         trace_id: tc.trace_id,
                         span_id: tc.span_id,
                     }
@@ -424,6 +450,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         // the terminal even when the chunk has no tokens.
         let is_handoff_terminal_mode = self.mode.is_prefill() || self.mode.is_encode();
         let finalizer_span = span.clone();
+        let engine_cleanup = self.engine_cleanup.clone();
         let mapped = async_stream::stream! {
             let finalizer = StreamSpanFinalizer::new(finalizer_span);
             let mut inner = guard;
@@ -435,8 +462,31 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             // so the per-chunk overhead is one timestamp + one Vec push.
             let mut itl_samples_ms: Vec<f64> = Vec::new();
             let mut last_token_at: Option<Instant> = None;
-            while let Some(item) = inner.next().await {
+            // Moving an item is a ~1 KB copy: defer the error as a flag and
+            // edit `item` in place. The flag is never cleared: the `Err` arm
+            // always ends the loop.
+            let mut needs_shutdown_error = false;
+            loop {
+                let mut item = if needs_shutdown_error {
+                    Err(engine_shutdown_error())
+                } else {
+                    match inner.next().await {
+                        Some(item) => item,
+                        None => break,
+                    }
+                };
                 chunk_count += 1;
+                if ended_by_engine_cleanup(&item, &engine_cleanup, &*stream_ctx) {
+                    match &mut item {
+                        // Forward the chunk's tokens first: the migrated
+                        // continuation resumes from the tokens it has seen.
+                        Ok(chunk) if !chunk.token_ids.is_empty() => {
+                            chunk.finish_reason = None;
+                            needs_shutdown_error = true;
+                        }
+                        _ => item = Err(engine_shutdown_error()),
+                    }
+                }
                 match item {
                     Ok(mut chunk) => {
                         // First non-empty chunk: release deferred abort, record
@@ -454,7 +504,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                                 notifier.notify();
                             }
                             if let Some(link) = &worker_trace_link {
-                                chunk.worker_trace_link = Some(link.clone());
+                                chunk.worker_trace_link = Some(Box::new(link.clone()));
                             }
                             signalled = true;
                         } else if should_record_attrs
@@ -490,7 +540,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                             && chunk.worker_trace_link.is_none()
                             && let Some(link) = &worker_trace_link
                         {
-                            chunk.worker_trace_link = Some(link.clone());
+                            chunk.worker_trace_link = Some(Box::new(link.clone()));
                         }
                         yield Annotated::from_data(chunk);
                         if is_terminal {
@@ -674,7 +724,7 @@ mod tests {
     use super::*;
     use crate::engine::{EngineConfig, FinishReason, LLMEngineOutputExt, chunk, usage};
     use crate::error::{BackendError, DynamoError, ErrorType};
-    use dynamo_llm::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
     use dynamo_runtime::pipeline::Context;
     use futures::StreamExt;
     use futures::stream::BoxStream;
@@ -1031,6 +1081,135 @@ mod tests {
         assert!(err.to_string().contains("bad mid-stream"));
 
         // No items after the typed error.
+        assert!(stream.next().await.is_none());
+    }
+
+    /// Ends every request as cancelled after one token, as a sidecar engine
+    /// does when `cleanup()` tears down its native streams: with a `Cancelled`
+    /// terminal (with or without a final token), or with a cancellation error
+    /// as SGLang's native HTTP path does.
+    struct CancelledAfterTokenEngine {
+        as_error: bool,
+        terminal_token: bool,
+    }
+
+    #[async_trait]
+    impl LLMEngine for CancelledAfterTokenEngine {
+        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+            Ok(EngineConfig::default())
+        }
+
+        async fn generate(
+            &self,
+            _request: PreprocessedRequest,
+            _context: GenerateContext,
+        ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
+            let terminal = if self.as_error {
+                Err(DynamoError::builder()
+                    .error_type(ErrorType::Backend(BackendError::Cancelled))
+                    .message("native request cancelled")
+                    .build())
+            } else if self.terminal_token {
+                Ok(LLMEngineOutput::cancelled().with_tokens(vec![12]))
+            } else {
+                Ok(LLMEngineOutput::cancelled())
+            };
+            Ok(Box::pin(futures::stream::iter([
+                Ok(chunk::token(11)),
+                terminal,
+            ])))
+        }
+
+        async fn cleanup(&self) -> Result<(), DynamoError> {
+            Ok(())
+        }
+    }
+
+    /// A request the engine ends as cancelled after the worker starts
+    /// `engine.cleanup()` reaches the frontend as `EngineShutdown`, which it
+    /// migrates, unless the client has already gone.
+    #[tokio::test]
+    async fn adapter_reports_cleanup_cancellation_as_engine_shutdown() {
+        for (as_error, cleanup_started, client_stopped, is_engine_shutdown) in [
+            (false, true, false, true),
+            (true, true, false, true),
+            (false, true, true, false),
+            (true, true, true, false),
+            (false, false, false, false),
+        ] {
+            let cleanup = CancellationToken::new();
+            let adapter = EngineAdapter::new(
+                Arc::new(CancelledAfterTokenEngine {
+                    as_error,
+                    terminal_token: false,
+                }),
+                DisaggregationMode::Aggregated,
+            )
+            .with_engine_cleanup(cleanup.clone());
+            let input: Context<PreprocessedRequest> = Context::new(make_request(vec![1]));
+            let ctrl = input.context();
+            let mut stream = adapter.generate(input).await.unwrap();
+            let first = stream.next().await.expect("first chunk");
+            assert_eq!(first.data.expect("token").token_ids, vec![11]);
+
+            if cleanup_started {
+                cleanup.cancel();
+            }
+            if client_stopped {
+                ctrl.stop_generating();
+            }
+            let terminal = stream.next().await.expect("terminal");
+            if is_engine_shutdown {
+                let err = terminal.error.expect("EngineShutdown error");
+                assert_eq!(
+                    err.error_type(),
+                    ErrorType::Backend(BackendError::EngineShutdown)
+                );
+            } else if as_error {
+                let err = terminal.error.expect("cancellation error");
+                assert_eq!(
+                    err.error_type(),
+                    ErrorType::Backend(BackendError::Cancelled)
+                );
+            } else {
+                let chunk = terminal.data.expect("cancelled terminal");
+                assert!(matches!(chunk.finish_reason, Some(FinishReason::Cancelled)));
+            }
+            assert!(stream.next().await.is_none());
+        }
+    }
+
+    /// A cleanup-cancelled terminal that carries tokens forwards them before
+    /// `EngineShutdown`, so the migrated continuation does not lose them.
+    #[tokio::test]
+    async fn adapter_forwards_tokens_of_cleanup_cancelled_terminal() {
+        let cleanup = CancellationToken::new();
+        let adapter = EngineAdapter::new(
+            Arc::new(CancelledAfterTokenEngine {
+                as_error: false,
+                terminal_token: true,
+            }),
+            DisaggregationMode::Aggregated,
+        )
+        .with_engine_cleanup(cleanup.clone());
+        let mut stream = adapter
+            .generate(Context::new(make_request(vec![1])))
+            .await
+            .unwrap();
+        let first = stream.next().await.expect("first chunk");
+        assert_eq!(first.data.expect("token").token_ids, vec![11]);
+
+        cleanup.cancel();
+        let last_tokens = stream.next().await.expect("final tokens");
+        let chunk = last_tokens.data.expect("final tokens chunk");
+        assert_eq!(chunk.token_ids, vec![12]);
+        assert!(chunk.finish_reason.is_none());
+        let terminal = stream.next().await.expect("terminal");
+        let err = terminal.error.expect("EngineShutdown error");
+        assert_eq!(
+            err.error_type(),
+            ErrorType::Backend(BackendError::EngineShutdown)
+        );
         assert!(stream.next().await.is_none());
     }
 
@@ -1642,7 +1821,7 @@ mod tests {
     /// the regression.
     #[tokio::test]
     async fn auto_span_handles_malformed_hex_gracefully() {
-        use dynamo_llm::protocols::common::preprocessor::TraceLink;
+        use dynamo_frontend_protocols::worker::preprocessor::TraceLink;
 
         let (captured, _guard) = install_capture();
         let (engine, _abort) = MockEngine::new(vec![chunk::token(1), LLMEngineOutput::length()]);
@@ -1676,7 +1855,7 @@ mod tests {
     /// trace the request's migration path.
     #[tokio::test]
     async fn auto_span_records_migration_link() {
-        use dynamo_llm::protocols::common::preprocessor::TraceLink;
+        use dynamo_frontend_protocols::worker::preprocessor::TraceLink;
 
         let (captured, _guard) = install_capture();
         let (engine, _abort) = MockEngine::new(vec![chunk::token(1), LLMEngineOutput::length()]);

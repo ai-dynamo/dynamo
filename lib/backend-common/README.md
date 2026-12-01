@@ -174,7 +174,7 @@ Roles and `Worker` behavior:
 | `Decode`     | Resume from a prefill peer's KV | Honors `enable_local_indexer` for declared KV event sources |
 
 The crate re-exports `PrefillResult` and `BootstrapInfo` from
-[`dynamo-llm`'s protocol types](../llm/src/protocols/common/preprocessor.rs);
+[`dynamo-frontend-protocols`](../frontend-protocols/src/worker/preprocessor.rs);
 these decorate `PreprocessedRequest` on decode-bound requests. Prefill
 terminals carry their handoff payload via the engine's terminal chunk
 (e.g. `disaggregated_params`).
@@ -312,9 +312,10 @@ available for hand-written tests.
 parent, so the full trace tree (frontend → NATS → worker → engine) is
 contiguous. Attributes are auto-recorded across the stream lifecycle.
 
-Set `OTEL_EXPORT_ENABLED=1` to enable OTLP export (default off). When off,
-the span still exists locally so `tracing` log events carry the `trace_id`,
-but per-chunk recording is skipped for cost.
+OTLP trace export is off by default; see the
+[OpenTelemetry environment variables](../../docs/fern/pages/reference/observability/environment-variables.mdx#opentelemetry-traces-and-logs)
+to enable it. When trace export is off, the span still exists locally so `tracing` log
+events carry the `trace_id`, but per-chunk recording is skipped for cost.
 
 ### `engine.generate` attributes
 

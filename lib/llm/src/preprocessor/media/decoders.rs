@@ -3,17 +3,17 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use super::common::EncodedMediaData;
 use super::rdma::DecodedMediaData;
+use dynamo_model_card::media_config::MediaDecoder;
 pub mod image;
 #[cfg(feature = "media-ffmpeg")]
 pub mod video;
 
-pub use image::{ImageDecoder, ImageMetadata};
+pub use image::ImageMetadata;
 #[cfg(feature = "media-ffmpeg")]
-pub use video::{VideoDecoder, VideoMetadata};
+pub use video::VideoMetadata;
 
 #[async_trait::async_trait]
 pub trait Decoder: Clone + Send + 'static {
@@ -45,24 +45,9 @@ pub trait Decoder: Clone + Send + 'static {
     }
 }
 
-/// Media decoder configuration.
-/// Used both for MDC server config and runtime `media_io_kwargs`.
-/// When used at runtime, limits are enforced from MDC and cannot be overridden.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, ToSchema)]
-pub struct MediaDecoder {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image: Option<ImageDecoder>,
-    #[cfg(feature = "media-ffmpeg")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub video: Option<VideoDecoder>,
-    // TODO: audio decoder
-}
-
-impl MediaDecoder {
-    pub(crate) fn warn_if_unavailable_backends(&self) {
-        if let Some(image) = &self.image {
-            image.warn_if_libjpeg_unavailable();
-        }
+pub(crate) fn warn_if_unavailable_backends(decoder: &MediaDecoder) {
+    if let Some(image) = &decoder.image {
+        image::warn_if_libjpeg_unavailable(image);
     }
 }
 

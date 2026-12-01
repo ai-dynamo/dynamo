@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 
-use dynamo_kv_router::identity::PoolId;
-use dynamo_kv_router::protocols::WorkerId;
+use dynamo_router_protocol::identity::PoolId;
+use dynamo_router_protocol::worker::WorkerId;
 use dynamo_runtime::protocols::EndpointId;
 use parking_lot::Mutex;
 use tokio::sync::watch;
@@ -18,8 +18,8 @@ use super::identity::{
     PoolCatalogSnapshot, WorkerRole,
 };
 use crate::discovery::readiness::{ReadinessUnit, evaluate_readiness};
-use crate::model_type::ModelType;
 use crate::worker_type::WorkerType;
+use dynamo_model_card::model_type::ModelType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopologyReadinessState {
@@ -495,8 +495,8 @@ fn sorted_worker_roles(roles: HashSet<WorkerType>) -> Vec<WorkerRole> {
 mod tests {
     use std::sync::Arc;
 
-    use dynamo_kv_router::identity::ClusterId;
-    use dynamo_kv_router::indexer::cuckoo::{CkfConfig, DcCkfState, ProducerIdentity};
+    use dynamo_kv_indexer::cuckoo::{CkfConfig, DcCkfState, ProducerIdentity};
+    use dynamo_router_protocol::identity::ClusterId;
 
     use super::super::discovery::{
         AdapterMembership, AdapterWorkerMembership, DomainWorkerTopology, EndpointMembership,
@@ -507,7 +507,7 @@ mod tests {
     };
     use super::super::resolution::resolve_indexer_domain;
     use super::*;
-    use crate::model_card::ModelDeploymentCard;
+    use dynamo_model_card::model_card::ModelDeploymentCard;
 
     fn model(value: &str) -> CanonicalModelId {
         CanonicalModelId::new(value).unwrap()
