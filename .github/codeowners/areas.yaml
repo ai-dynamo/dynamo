@@ -244,7 +244,8 @@ areas:
   - lib/lora/src/routing/
   - lib/lora/tests/
   - lib/model-card/
-  - lib/llm/src/perf/
+  - lib/telemetry/
+  - lib/telemetry/src/perf/
   - lib/llm/src/utils/
   - lib/llm/tests/
   - lib/runtime/
@@ -289,7 +290,11 @@ areas:
   - dev/docker-observability-xpu.yml
   - dev/docker-observability.yml
   - dev/observability/
-  - lib/llm/src/telemetry/
+  - lib/telemetry/src/bus.rs
+  - lib/telemetry/src/jsonl.rs
+  - lib/telemetry/src/jsonl_gz.rs
+  - lib/telemetry/src/lib.rs
+  - lib/telemetry/src/stream.rs
   - lib/metrics/
   - lib/runtime/src/metrics/
 - label: fault-tolerance
@@ -835,7 +840,7 @@ shared:
   owners:
   - frontend
   - diffusion
-- glob: lib/llm/src/request_trace/
+- glob: lib/telemetry/src/request_trace/
   owners:
   - runtime
   - agents

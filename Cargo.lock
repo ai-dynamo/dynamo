@@ -3013,7 +3013,6 @@ name = "dynamo-llm"
 version = "1.8.0"
 dependencies = [
  "anyhow",
- "approx",
  "arc-swap",
  "async-nats",
  "async-stream",
@@ -3021,7 +3020,6 @@ dependencies = [
  "axum 0.8.4",
  "base64 0.22.1",
  "blake3",
- "bytemuck",
  "bytes",
  "chrono",
  "clap",
@@ -3060,6 +3058,7 @@ dependencies = [
  "dynamo-scheduler",
  "dynamo-session-affinity",
  "dynamo-slot-tracker",
+ "dynamo-telemetry",
  "dynamo-tokenizers",
  "dynamo-tokens",
  "dynamo-worker-selection",
@@ -3087,11 +3086,7 @@ dependencies = [
  "mockito",
  "moka",
  "ndarray 0.16.1",
- "object_store 0.12.5",
  "oneshot",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
  "parking_lot",
  "prometheus",
  "proptest",
@@ -3827,6 +3822,44 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "dynamo-telemetry"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "approx",
+ "async-nats",
+ "async-trait",
+ "axum 0.8.4",
+ "bytemuck",
+ "bytes",
+ "dynamo-frontend-protocols",
+ "dynamo-kv-hashing",
+ "dynamo-model-card",
+ "dynamo-protocols 10.0.1",
+ "dynamo-runtime",
+ "dynamo-tokens",
+ "dynamo-worker-selection",
+ "flate2",
+ "futures",
+ "object_store 0.12.5",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "parking_lot",
+ "rand 0.9.4",
+ "rmp-serde",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "temp-env",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

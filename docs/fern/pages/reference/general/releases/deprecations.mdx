@@ -156,6 +156,19 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate (Rust):** A crate that imported `dynamo_llm::protocols::...` or `dynamo_llm::types::...` adds `dynamo-frontend-protocols` to its `Cargo.toml` and imports `dynamo_frontend_protocols::...` or `dynamo_frontend_protocols::types::...`. The `PreprocessedRequest`, `BackendOutput` and `PreprocessedEmbeddingRequest` that `dynamo_llm::preprocessor` re-exported are under `dynamo_frontend_protocols::worker`, for example `dynamo_frontend_protocols::worker::llm_backend::{PreprocessedRequest, BackendOutput}`. `dynamo-llm` does not re-export any of them.
 
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Telemetry and tracing modules moved into `dynamo-telemetry`; Rust imports and log targets follow.** Request tracing, forward-pass metrics tracing, stream recorders, response logprob analysis, and the shared JSONL and bus helpers moved out of the `dynamo-llm` crate into `dynamo-telemetry`, so their module-path log lines report a `dynamo_telemetry` target and Rust code imports them from the new crate.
+
+| Log target before | Log target now |
+| :---- | :---- |
+| `dynamo_llm::telemetry::bus`, `dynamo_llm::telemetry::jsonl_gz` | `dynamo_telemetry::bus`, `dynamo_telemetry::jsonl_gz` |
+| `dynamo_llm::request_trace` and its submodules (`agent_context`, `config`, `integration`, `otel_sink`, `payload_stream`, `record`, `sink`, `tool_relay`), except events with an explicit `dynamo_llm::request_trace` or `dynamo.request_trace.otel.serde` target | `dynamo_telemetry::request_trace` and the same submodule |
+| `dynamo_llm::fpm_trace` and its submodules (`config`, `sink`) | `dynamo_telemetry::fpm_trace` and the same submodule |
+| `dynamo_llm::recorder` | `dynamo_telemetry::recorder` |
+
+  > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm` or to one of the modules in the table must also name `dynamo_telemetry` or the new target, for example `dynamo_telemetry=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
+
+  > **Migrate (Rust):** A crate that imported `dynamo_llm::request_trace`, `dynamo_llm::fpm_trace`, `dynamo_llm::recorder`, `dynamo_llm::perf`, or `dynamo_llm::telemetry` adds `dynamo-telemetry` to its `Cargo.toml` and imports the same path under `dynamo_telemetry` (the old `telemetry` module is the crate root, for example `dynamo_telemetry::bus::TelemetryBus` and `dynamo_telemetry::request_trace::RequestTraceRecord`). `dynamo-llm` does not re-export them.
+
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Selecting `velo` while TLS is configured uses the tcp response plane** ([#17885](https://github.com/ai-dynamo/dynamo/pull/17885)). Velo has no TLS. A process that selects `velo` while any `DYN_TCP_TLS_*` path is set or `DYN_TCP_TLS_INSECURE` is true now runs on tcp and logs one warning, instead of refusing to start.
 
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Frontend HTTP server log targets follow the move into `dynamo-http-server`.** The frontend's listener, service stages, scrape route, and connection monitor moved out of the `dynamo-llm` crate into `dynamo-http-server`, so their log lines report a `dynamo_http_server` target. The request metrics moved into `dynamo-metrics`; see the entry on metrics log targets.
