@@ -4,6 +4,7 @@
 """`python -m dynamo.frontend --list-parsers` against the installed parser registry."""
 
 import json
+import os
 import subprocess
 import sys
 
@@ -15,6 +16,11 @@ pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 def _frontend(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-m", "dynamo.frontend", *args],
+        env={
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("DYN_")
+        },
         capture_output=True,
         text=True,
         timeout=25,
@@ -22,7 +28,8 @@ def _frontend(*args: str) -> subprocess.CompletedProcess:
 
 
 @pytest.mark.timeout(30)
-def test_list_parsers_prints_the_registry_and_exits():
+def test_list_parsers_prints_the_registry_and_exits(monkeypatch):
+    monkeypatch.setenv("DYN_HTTP_PORT", "not-a-port")
     result = _frontend("--list-parsers")
 
     assert result.returncode == 0, result.stderr

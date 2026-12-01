@@ -804,6 +804,7 @@ mod tests {
                 ..Default::default()
             }),
             tool_call_completion: Vec::new(),
+            unified_parser_processed: false,
             model_eos: Vec::new(),
         };
         let annotated = dynamo_frontend_protocols::types::Annotated::from_data(data);
@@ -1515,6 +1516,7 @@ mod tests {
                     prompt_logprobs: None,
                     llm_metrics: None,
                     tool_call_completion: Vec::new(),
+                    unified_parser_processed: false,
                     model_eos: Vec::new(),
                 },
             ),
@@ -1832,6 +1834,7 @@ mod tests {
                 llm_metrics,
                 prompt_logprobs: None,
                 tool_call_completion: Vec::new(),
+                unified_parser_processed: false,
                 model_eos: Vec::new(),
             };
             Annotated {

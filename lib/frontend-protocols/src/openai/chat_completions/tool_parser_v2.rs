@@ -1099,6 +1099,7 @@ mod tests {
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            unified_parser_processed: false,
             model_eos: Vec::new(),
         };
         Annotated {

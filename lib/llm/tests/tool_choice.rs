@@ -47,6 +47,7 @@ fn drive_moved_jail(
                 prompt_logprobs: None,
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
+                unified_parser_processed: false,
                 model_eos: Vec::new(),
             })
         })
@@ -532,6 +533,7 @@ fn make_text_chunk(
         prompt_logprobs: None,
         llm_metrics: None,
         tool_call_completion: Vec::new(),
+        unified_parser_processed: false,
         model_eos: Vec::new(),
     }
 }
@@ -682,6 +684,7 @@ async fn apply_structural_tag_jail_with_parser_and_choice(
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            unified_parser_processed: false,
             model_eos: Vec::new(),
         })
     })

@@ -84,6 +84,7 @@ pub(crate) enum SelectedStructuralTagBuilder {
 }
 
 impl SelectedStructuralTagBuilder {
+    #[cfg(test)]
     fn for_parser(parser_name: &str, reasoning_parser: Option<&str>) -> Option<Self> {
         if let Some((_, builder)) = Self::for_unified_parser(Some(parser_name), reasoning_parser) {
             return Some(builder);
@@ -170,12 +171,14 @@ fn forced_choice_is_named(tool_choice: &ToolChoice) -> Option<bool> {
 // A registration may build its forced-tool grammar from the reasoning selector
 // (Muse Spark, structural-tag plugins), so the family applies when only reasoning is set.
 fn structural_tag_parser<'a>(tool: Option<&'a str>, reasoning: Option<&'a str>) -> Option<&'a str> {
-    tool.or_else(|| {
-        reasoning.filter(|parser| {
-            registered_guidance(Some(parser))
-                .is_some_and(|guidance| guidance.from_reasoning_selector)
+    unified_parser::selected_family(tool, reasoning)
+        .or(tool)
+        .or_else(|| {
+            reasoning.filter(|parser| {
+                registered_guidance(Some(parser))
+                    .is_some_and(|guidance| guidance.from_reasoning_selector)
+            })
         })
-    })
 }
 
 fn requires_intrinsic_structural_tag(parser_name: Option<&str>, tool_choice: &ToolChoice) -> bool {
@@ -565,6 +568,9 @@ pub(crate) fn structural_tag_decision(
     // Validate before any mode or family gate. Kimi K3 required requests use a
     // prompt-level XTML path, but they still need an actual tool to require.
     validate_forced_tool_choice(tool_choice, tools)?;
+    let selected_builder =
+        SelectedStructuralTagBuilder::for_unified_parser(parser_name, reasoning_parser)
+            .map(|(_, builder)| builder);
     let parser_name = structural_tag_parser(parser_name, reasoning_parser);
 
     // A native Harmony handoff stops vLLM after the first call. Required parallel
@@ -614,8 +620,9 @@ pub(crate) fn structural_tag_decision(
         return Ok(StructuralTagDecision::NotApplicable);
     };
 
-    let Some(builder) = SelectedStructuralTagBuilder::for_parser(parser_name, reasoning_parser)
-    else {
+    let Some(builder) = selected_builder.or_else(|| {
+        v1::StructuralTagBuilder::for_parser(parser_name).map(SelectedStructuralTagBuilder::V1)
+    }) else {
         return Ok(StructuralTagDecision::NotApplicable);
     };
 
@@ -718,7 +725,10 @@ impl OpenAIPreprocessor {
             self.structural_tag_reasoning_boundary
         };
         let StructuralTagDecision::Required(builder) = structural_tag_decision(
-            (parser_name, self.runtime_config.reasoning_parser.as_deref()),
+            (
+                self.tool_call_parser.as_deref(),
+                self.runtime_config.reasoning_parser.as_deref(),
+            ),
             tool_choice,
             tools,
             parallel_tool_calls,
@@ -938,15 +948,19 @@ pub(super) fn validate_runtime_config(
         .map_or(StructuralTagReasoningBoundary::default(), |config| {
             config.reasoning_boundary
         });
-    if is_muse_spark_parser(structural_tag_parser(
+    let parser_name = structural_tag_parser(
         runtime_config.tool_call_parser.as_deref(),
         runtime_config.reasoning_parser.as_deref(),
-    )) {
+    );
+    if owns_reasoning_boundary(parser_name) {
         anyhow::ensure!(
             !backend_excludes_reasoning
                 && configured_boundary != StructuralTagReasoningBoundary::Backend,
-            "Muse Spark structural tags require grammar-owned reasoning; enable vLLM structured_outputs_config.enable_in_reasoning and use reasoning_boundary=auto or structural_tag"
+            "the selected parser requires grammar-owned reasoning; enable vLLM structured_outputs_config.enable_in_reasoning and use reasoning_boundary=auto or structural_tag"
         );
+    }
+    // The SDK does not yet describe support for reordering tool arguments.
+    if is_muse_spark_parser(parser_name) {
         anyhow::ensure!(
             !runtime_config
                 .structural_tag
@@ -996,7 +1010,11 @@ pub(super) fn validate_runtime_config(
         .is_some(),
         "structural_tag.{v2_only_option} requires a compatible V2 parser route",
     );
-    let parser_name = runtime_config.tool_call_parser.as_deref().ok_or_else(|| {
+    let parser_name = structural_tag_parser(
+        runtime_config.tool_call_parser.as_deref(),
+        runtime_config.reasoning_parser.as_deref(),
+    )
+    .ok_or_else(|| {
         anyhow::anyhow!("structural_tag.{v2_only_option} requires a tool-call parser")
     })?;
     anyhow::ensure!(
@@ -1017,6 +1035,27 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn structural_tag_guidance_uses_the_selected_pair() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::structural_tag_guidance_uses_the_selected_pair"
+            ),
+            &[(env_llm::DYN_PARSER_VERSION, "2")],
+        ) {
+            return;
+        }
+        assert_eq!(
+            structural_tag_parser(Some("qwen3_coder"), Some("nemotron_v3")),
+            Some("nemotron_v3"),
+        );
+        assert_eq!(
+            structural_tag_parser(Some("qwen3_coder"), Some("qwen3")),
+            Some("qwen3")
+        );
+    }
 
     #[test]
     fn grammar_capability_inventory_is_sorted_and_selectable() {

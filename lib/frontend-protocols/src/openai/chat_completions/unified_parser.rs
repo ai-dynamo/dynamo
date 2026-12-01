@@ -4192,7 +4192,12 @@ where
                 }
             }
         }
-    }
+    }.map(|mut response: Annotated<NvCreateChatCompletionStreamResponse>| {
+        if let Some(data) = response.data.as_mut() {
+            data.unified_parser_processed = true;
+        }
+        response
+    })
 }
 
 /// Fixtures the tests below share with the preprocessor's tests.
@@ -4374,6 +4379,7 @@ mod tests {
             llm_metrics: None,
             prompt_logprobs: None,
             tool_call_completion: Vec::new(),
+            unified_parser_processed: false,
             model_eos: Vec::new(),
         };
         Annotated::from_data(response)
@@ -8632,6 +8638,7 @@ mod tests {
                 llm_metrics: None,
                 prompt_logprobs: None,
                 tool_call_completion: Vec::new(),
+                unified_parser_processed: false,
                 model_eos: Vec::new(),
             };
             Annotated::from_data(response)
@@ -10229,6 +10236,7 @@ mod tests {
                 llm_metrics: None,
                 prompt_logprobs: None,
                 tool_call_completion: Vec::new(),
+                unified_parser_processed: false,
                 model_eos: Vec::new(),
             };
             Annotated::from_data(response)
