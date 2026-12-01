@@ -977,8 +977,6 @@ def chat_logprobs_and_structured_output_payloads(
     return [chat_payload_default(), logprobs, unicode_logprobs, structured]
 
 
-# Nested object, enums, a bounded array, an integer and a boolean: each is a
-# separate grammar rule, and the response is checked against the whole schema.
 _DEPLOYMENT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -1058,21 +1056,18 @@ def reasoning_payloads() -> list[BasePayload]:
     Needs a reasoning model served with Dynamo's reasoning parser, and for the
     schema case the engine's parser too, so the grammar starts after the thinking.
     """
-    # A question that needs little thought: arithmetic makes Qwen3-0.6B second-guess
-    # itself, sometimes past max_tokens.
     question = "What is the capital of France?"
-    body = {
-        "messages": [{"role": "user", "content": f"{question} Answer in one word."}],
-        # Room to finish thinking: the answer must be complete, not cut off.
+    sampling = {
         "max_tokens": 2048,
-        # Qwen3's recommended thinking-mode sampling: greedy decoding makes
-        # Qwen3-0.6B repeat itself until max_tokens.
         "temperature": 0.6,
         "top_p": 0.95,
         "chat_template_kwargs": {"enable_thinking": True},
     }
-    # "source" is required but not in the prompt, so only an enforced grammar
-    # produces it: a model that merely follows the prompt fails the schema.
+    plain = {
+        **sampling,
+        "messages": [{"role": "user", "content": f"{question} Answer in one word."}],
+    }
+    # "source" is not in the prompt, so only the enforced grammar produces it.
     answer_schema = {
         "type": "object",
         "properties": {
@@ -1082,34 +1077,29 @@ def reasoning_payloads() -> list[BasePayload]:
         "required": ["capital", "source"],
         "additionalProperties": False,
     }
-    # No expected answer: these check how Dynamo splits the reply, not the model's
-    # knowledge. Sampling varies, so retry as tests/README.md asks for model output.
+    with_schema = {
+        **sampling,
+        "messages": [
+            {
+                "role": "user",
+                "content": f'{question} Reply as JSON: {{"capital": <name>}}',
+            }
+        ],
+        "response_format": _json_schema_format("capital", answer_schema),
+    }
+    # These check how Dynamo splits reasoning from the answer, not the answer itself.
     return [
         ReasoningChatPayload(
-            body=body, expected_response=[], expected_log=[], max_attempts=3
+            body=plain, expected_response=[], expected_log=[], max_attempts=3
         ),
         StreamingReasoningChatPayload(
-            body={**body, "stream": True},
+            body={**plain, "stream": True},
             expected_response=[],
             expected_log=[],
             max_attempts=3,
         ),
         ReasoningChatPayload(
-            body={
-                **body,
-                # Ask for the JSON the grammar enforces: a prompt that wants a bare
-                # word makes the model stall in the grammar's free whitespace.
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": f'{question} Reply as JSON: {{"capital": <name>}}',
-                    }
-                ],
-                "response_format": _json_schema_format("capital", answer_schema),
-            },
-            expected_response=[],
-            expected_log=[],
-            max_attempts=3,
+            body=with_schema, expected_response=[], expected_log=[], max_attempts=3
         ),
     ]
 

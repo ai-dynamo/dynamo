@@ -1378,9 +1378,7 @@ def _validate_structured_content(body: Dict[str, Any], content: str) -> Any:
         ) from e
     schema = _response_schema(body)
     if schema is not None:
-        # Imported here, not at module level: tests/utils is imported by every
-        # serve test, including in the pytest-marker-report hook, which does not
-        # install jsonschema.
+        # Lazy: the pytest-marker-report hook imports tests/utils without jsonschema.
         import jsonschema
 
         try:
@@ -1480,8 +1478,7 @@ class GuidedDecodingChatPayload(ChatPayload):
         self.needs_token_ids = needs_token_ids
 
     def response_handler(self, response: Any) -> str:
-        # The grammar governs the final answer only: never fall back to
-        # reasoning_content the way ChatPayload does.
+        # The schema applies to the answer, never to reasoning_content.
         response.raise_for_status()
         return response.json()["choices"][0]["message"].get("content") or ""
 

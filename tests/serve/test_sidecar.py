@@ -228,8 +228,7 @@ sidecar_configs = {
             "MAX_MODEL_LEN": str(CANCELLATION_CONTEXT_LEN),
             "VLLM_DATA_PARALLEL_SIZE": "1",
             "DYN_TOOL_CALL_PARSER": "hermes",
-            # Qwen3 reasons: Dynamo splits reasoning from the answer, and
-            # vLLM's parser starts grammars after the thinking.
+            # vLLM's parser starts the grammar after the reasoning.
             "DYN_REASONING_PARSER": "qwen3",
             "VLLM_REASONING_PARSER": "qwen3",
         },
