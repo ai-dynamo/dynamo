@@ -813,7 +813,7 @@ mod tests {
             transport: TransportType::Nats("nats://127.0.0.1:4222".to_string()),
             device_type: None,
             request_plane_codec: None,
-            held: false,
+            ready: true,
         })
     }
 
@@ -1181,7 +1181,7 @@ mod tests {
             device_type: None,
             request_plane_codec: None,
             transport: TransportType::Nats("nats://localhost:4222".to_string()),
-            held: false,
+            ready: true,
         };
         client.register(spec1).await.unwrap();
 
@@ -1192,7 +1192,7 @@ mod tests {
             request_plane_codec: None,
             endpoint: "ep2".to_string(),
             transport: TransportType::Nats("nats://localhost:4222".to_string()),
-            held: false,
+            ready: true,
         };
         client.register(spec2).await.unwrap();
 
@@ -1203,7 +1203,7 @@ mod tests {
             component: "comp2".to_string(),
             endpoint: "ep1".to_string(),
             transport: TransportType::Nats("nats://localhost:4222".to_string()),
-            held: false,
+            ready: true,
         };
         client.register(spec3).await.unwrap();
 
@@ -1293,7 +1293,7 @@ mod tests {
                 component: "comp1".to_string(),
                 endpoint: "ep1".to_string(),
                 transport: TransportType::Nats("nats://localhost:4222".to_string()),
-                held: false,
+                ready: true,
             };
             client_clone.register(spec).await.unwrap();
         });
@@ -1327,7 +1327,7 @@ mod tests {
                 device_type: None,
                 request_plane_codec: None,
                 transport: TransportType::Nats("nats://127.0.0.1:4222".to_string()),
-                held: false,
+                ready: true,
             })
             .await
             .unwrap();
@@ -1382,7 +1382,7 @@ mod tests {
                 device_type: None,
                 request_plane_codec: None,
                 transport: TransportType::Nats("nats://127.0.0.1:4222".to_string()),
-                held: false,
+                ready: true,
             })
             .await
             .unwrap();
@@ -1609,7 +1609,7 @@ mod etcd_tests {
             device_type: None,
             request_plane_codec: None,
             transport: TransportType::Nats("nats://localhost:4222".to_string()),
-            held: false,
+            ready: true,
         }
     }
 

@@ -628,7 +628,7 @@ mod tests {
             transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
             device_type: None,
             request_plane_codec: None,
-            held: false,
+            ready: true,
         });
         let mut metadata = DiscoveryMetadata::new();
         metadata.register_endpoint(instance.clone()).unwrap();
@@ -726,7 +726,7 @@ mod tests {
             transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
             device_type: None,
             request_plane_codec: None,
-            held: false,
+            ready: true,
         }))
         .unwrap();
         CachedCrMetadata {

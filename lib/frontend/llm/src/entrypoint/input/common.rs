@@ -53,8 +53,8 @@ async fn wait_for_min_initial_workers(
         return Ok(());
     }
 
-    // Held workers count, as they do for a single worker above: a worker set's pipeline is
-    // built while its workers are held, and they become routable when they are released.
+    // Unready workers count, as they do for a single worker above: a worker set's pipeline is
+    // built while its workers are unready, and they become routable when they turn ready.
     //
     // The wait has no deadline, like the single-worker wait: a worker can take longer to load
     // its model than any fixed timeout, and this watch is silent until the instances change.

@@ -147,7 +147,7 @@ impl HostedCandidatePolicy for LoraHostedPolicy {
         &self,
         request: &PreprocessedRequest,
         pin: Option<u64>,
-        pin_is_held: bool,
+        pin_is_unready: bool,
         live: &dyn Fn() -> Vec<u64>,
         free: &dyn Fn() -> Vec<u64>,
     ) -> Result<Option<CandidateSelection>, Error> {
@@ -173,8 +173,8 @@ impl HostedCandidatePolicy for LoraHostedPolicy {
             .and_then(|routing| routing.routing_constraints.as_ref())
             .unwrap_or(&default_constraints);
         // Legacy LoRA selects by adapter placement and ignores a pin, except one that names a
-        // held worker: no other request reaches that worker, so it is the only candidate.
-        let pin = pin.filter(|_| policy.requires_candidate_policy() || pin_is_held);
+        // unready worker: no other request reaches that worker, so it is the only candidate.
+        let pin = pin.filter(|_| policy.requires_candidate_policy() || pin_is_unready);
         let candidates: Vec<u64> = if policy.requires_candidate_policy() {
             policy
                 .restrict_workers(

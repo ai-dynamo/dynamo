@@ -851,7 +851,7 @@ impl WorkerLoadMonitor for KvWorkerMonitor {
             }
         };
 
-        // The dispatchable instances, not the routable ones: a held worker stays registered
+        // The dispatchable instances, not the routable ones: an unready worker stays registered
         // and takes requests that name it, so its load state and reports are kept.
         let mut instances_rx = self.client.instance_dispatch_watcher();
         let mut scheduler_load_rx = self
@@ -1895,14 +1895,14 @@ mod tests {
         rt.shutdown();
     }
 
-    /// A hold is not a removal: the worker stays registered and takes requests that name
+    /// An unready worker is not removed: the worker stays registered and takes requests that name
     /// it, so the monitor keeps its overload state. A worker that fault detection inhibits
     /// is still dropped.
     #[tokio::test]
-    async fn a_held_worker_keeps_its_overload_state() {
+    async fn an_unready_worker_keeps_its_overload_state() {
         use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
 
-        const HELD: u64 = 1;
+        const UNREADY: u64 = 1;
         const INHIBITED: u64 = 2;
 
         let rt = Runtime::from_current().unwrap();
@@ -1910,7 +1910,7 @@ mod tests {
             .await
             .unwrap();
         let client = drt
-            .namespace("test_held_worker_overload_state".to_string())
+            .namespace("test_unready_worker_overload_state".to_string())
             .unwrap()
             .component("test_component".to_string())
             .unwrap()
@@ -1920,7 +1920,7 @@ mod tests {
             .unwrap();
         // Let the client's first reconciliation run before the test sets the instances.
         tokio::task::yield_now().await;
-        client.override_discovered_instances_with_held(vec![HELD, INHIBITED], vec![]);
+        client.override_discovered_instances_with_unready(vec![UNREADY, INHIBITED], vec![]);
         let _load_context = crate::kv_router::RoutingLoadContext::start(
             client.clone(),
             crate::kv_router::RouterLoadSource::Aggregated,
@@ -1932,13 +1932,13 @@ mod tests {
         .unwrap();
         // Let the monitor task record both workers before either changes.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        client.set_overloaded_instances(&[HELD, INHIBITED]);
+        client.set_overloaded_instances(&[UNREADY, INHIBITED]);
 
-        client.override_discovered_instances_with_held(vec![HELD, INHIBITED], vec![HELD]);
+        client.override_discovered_instances_with_unready(vec![UNREADY, INHIBITED], vec![UNREADY]);
         // The monitor compares each instance snapshot with the last one it saw, so once it
-        // has dropped the inhibited worker it has also seen the hold.
+        // has dropped the inhibited worker it has also seen the worker turn unready.
         client.report_instance_down(INHIBITED);
-        let expected = Some(Arc::new(HashSet::from([HELD])));
+        let expected = Some(Arc::new(HashSet::from([UNREADY])));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while client.overloaded_instance_ids() != expected {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1947,7 +1947,7 @@ mod tests {
         .await
         .unwrap_or_else(|_| {
             panic!(
-                "overloaded instances are {:?}, expected the held worker only",
+                "overloaded instances are {:?}, expected the unready worker only",
                 client.overloaded_instance_ids()
             )
         });

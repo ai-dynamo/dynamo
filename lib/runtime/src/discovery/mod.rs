@@ -564,9 +564,9 @@ pub enum DiscoverySpec {
         /// Payload codec accepted by this endpoint's request-plane worker.
         /// `None` represents a legacy JSON-only worker.
         request_plane_codec: Option<RequestPlanePayloadCodec>,
-        /// Register the instance held out of automatic routing.
-        /// See [`Instance::held`](crate::component::Instance::held).
-        held: bool,
+        /// Whether the instance registers ready. `false` keeps it out of automatic routing.
+        /// See [`Instance::ready`](crate::component::Instance::ready).
+        ready: bool,
     },
     Model {
         namespace: String,
@@ -656,7 +656,7 @@ impl DiscoverySpec {
                 transport,
                 device_type,
                 request_plane_codec,
-                held,
+                ready,
             } => DiscoveryInstance::Endpoint(crate::component::Instance {
                 namespace,
                 component,
@@ -665,7 +665,7 @@ impl DiscoverySpec {
                 transport,
                 device_type,
                 request_plane_codec,
-                held,
+                ready,
             }),
             Self::Model {
                 namespace,
@@ -1892,7 +1892,7 @@ mod tests {
             transport: TransportType::Nats("worker.generate".to_string()),
             device_type: None,
             request_plane_codec: Some(RequestPlanePayloadCodec::Msgpack),
-            held: false,
+            ready: true,
         }
         .into_instance(42);
 
@@ -1920,7 +1920,7 @@ mod tests {
         }
     }
 
-    fn endpoint_with_hold(held: bool) -> DiscoveryInstance {
+    fn endpoint_with_unready(unready: bool) -> DiscoveryInstance {
         DiscoverySpec::Endpoint {
             namespace: "default".to_string(),
             component: "worker".to_string(),
@@ -1928,44 +1928,44 @@ mod tests {
             transport: TransportType::Nats("worker.generate".to_string()),
             device_type: None,
             request_plane_codec: None,
-            held,
+            ready: !unready,
         }
         .into_instance(42)
     }
 
     #[test]
-    fn endpoint_hold_round_trips_and_is_omitted_when_unset() {
-        // An instance that is not held serializes exactly as it did before the field existed,
-        // and a record written without the field reads as not held.
-        let unheld = serde_json::to_value(endpoint_with_hold(false)).unwrap();
-        assert!(unheld.get("held").is_none());
+    fn endpoint_ready_round_trips_and_is_omitted_when_true() {
+        // A ready instance serializes exactly as it did before the field existed,
+        // and a record written without the field reads as ready.
+        let ready = serde_json::to_value(endpoint_with_unready(false)).unwrap();
+        assert!(ready.get("ready").is_none());
         assert_eq!(
-            serde_json::from_value::<DiscoveryInstance>(unheld).unwrap(),
-            endpoint_with_hold(false)
+            serde_json::from_value::<DiscoveryInstance>(ready).unwrap(),
+            endpoint_with_unready(false)
         );
 
-        let held = serde_json::to_value(endpoint_with_hold(true)).unwrap();
-        assert_eq!(held["held"], true);
+        let unready = serde_json::to_value(endpoint_with_unready(true)).unwrap();
+        assert_eq!(unready["ready"], false);
         assert_eq!(
-            serde_json::from_value::<DiscoveryInstance>(held).unwrap(),
-            endpoint_with_hold(true)
+            serde_json::from_value::<DiscoveryInstance>(unready).unwrap(),
+            endpoint_with_unready(true)
         );
     }
 
     #[test]
-    fn a_released_endpoint_is_one_in_place_update() {
-        let held = endpoint_with_hold(true);
-        let released = endpoint_with_hold(false);
-        let known = HashMap::from([(held.id(), held)]);
+    fn an_endpoint_that_turns_ready_is_one_in_place_update() {
+        let unready = endpoint_with_unready(true);
+        let now_ready = endpoint_with_unready(false);
+        let known = HashMap::from([(unready.id(), unready)]);
 
         let (events, next) = reconcile_discovery_snapshot(
             &known,
-            HashMap::from([(released.id(), released.clone())]),
+            HashMap::from([(now_ready.id(), now_ready.clone())]),
         );
 
         // No removal: a consumer keeps the instance and everything it built for it.
-        assert_eq!(events, vec![DiscoveryEvent::Added(released.clone())]);
-        assert_eq!(next.get(&released.id()), Some(&released));
+        assert_eq!(events, vec![DiscoveryEvent::Added(now_ready.clone())]);
+        assert_eq!(next.get(&now_ready.id()), Some(&now_ready));
     }
 
     #[test]
@@ -1978,7 +1978,7 @@ mod tests {
             transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
             device_type: None,
             request_plane_codec: None,
-            held: false,
+            ready: true,
         });
         let model = DiscoveryInstance::Model {
             namespace: "ns".to_string(),

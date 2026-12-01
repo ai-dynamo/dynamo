@@ -143,18 +143,18 @@ impl RoutingHost {
         let budget = CleanupBudget::default();
         let staged_kv = StagedKv::for_request(request.content());
         check_candidate_policy(request.content(), self.candidate_policy.is_some())?;
-        // A held worker takes only the request that names it. That request's candidates come
+        // An unready worker takes only the request that names it. That request's candidates come
         // from the dispatchable instances, and the named worker is free unless it is overloaded
-        // itself: the free set that automatic routing reads leaves held workers out. Every
+        // itself: the free set that automatic routing reads leaves unready workers out. Every
         // other request sees only the routable instances.
-        let held_pin = explicit
+        let unready_pin = explicit
             .map(|pin| pin.worker_id)
-            .filter(|worker_id| self.inner.client.is_instance_held(*worker_id));
-        let live_worker_ids = || match held_pin {
+            .filter(|worker_id| self.inner.client.is_instance_unready(*worker_id));
+        let live_worker_ids = || match unready_pin {
             Some(_) => self.inner.client.instance_ids_dispatchable(),
             None => self.inner.client.instance_ids_avail(),
         };
-        let free_worker_ids = || match held_pin {
+        let free_worker_ids = || match unready_pin {
             Some(worker_id) => {
                 let overloaded = self
                     .inner
@@ -176,7 +176,7 @@ impl RoutingHost {
                 policy.select(
                     request.content(),
                     explicit.map(|pin| pin.worker_id),
-                    held_pin.is_some(),
+                    unready_pin.is_some(),
                     &live_worker_ids,
                     &free_worker_ids,
                 )

@@ -567,7 +567,7 @@ impl DirectEngineHost {
             transport: TransportType::Direct(self.spec.url.clone()),
             device_type: None,
             request_plane_codec: None,
-            held: false,
+            ready: true,
         });
         let model = model_card_instance(
             config.namespace,
@@ -1097,7 +1097,7 @@ mod tests {
             transport: TransportType::Direct(A.to_string()),
             device_type: None,
             request_plane_codec: None,
-            held: false,
+            ready: true,
         };
         (dispatch, AddressedRequest::for_instance(request, instance))
     }

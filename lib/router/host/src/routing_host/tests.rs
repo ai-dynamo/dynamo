@@ -674,7 +674,7 @@ async fn runtime_lora_pin_is_rechecked_after_transport_fallback() {
             )),
             device_type: None,
             request_plane_codec: None,
-            held: false,
+            ready: true,
         })
         .collect::<Vec<_>>();
     let (source_tx, source_rx) = watch::channel(instances.clone());
@@ -940,7 +940,7 @@ async fn builtin_soft_affinity_clears_dp_rank_after_worker_fallback() {
                 )),
                 device_type: None,
                 request_plane_codec: None,
-                held: false,
+                ready: true,
             })
             .collect();
         let (source_tx, source_rx) = watch::channel(instances.clone());
@@ -1059,7 +1059,7 @@ async fn builtin_soft_affinity_rebinds_after_worker_exit() {
                 )),
                 device_type: None,
                 request_plane_codec: None,
-                held: false,
+                ready: true,
             })
             .collect();
         let (source_tx, source_rx) = watch::channel(instances.clone());
@@ -1112,8 +1112,8 @@ async fn builtin_soft_affinity_rebinds_after_worker_exit() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn builtin_policies_reach_a_held_worker_only_through_an_explicit_target() {
-    const HELD: u64 = 101;
+async fn builtin_policies_reach_an_unready_worker_only_through_an_explicit_target() {
+    const UNREADY: u64 = 101;
     const READY: u64 = 202;
 
     let runtime = Runtime::from_current().unwrap();
@@ -1121,7 +1121,7 @@ async fn builtin_policies_reach_a_held_worker_only_through_an_explicit_target() 
         .await
         .unwrap();
     let component = distributed
-        .namespace("builtin-held-worker".to_string())
+        .namespace("builtin-unready-worker".to_string())
         .unwrap()
         .component("workers".to_string())
         .unwrap();
@@ -1149,7 +1149,7 @@ async fn builtin_policies_reach_a_held_worker_only_through_an_explicit_target() 
         let mut client = endpoint.client().await.unwrap();
         tokio::task::yield_now().await;
         let id = endpoint.id();
-        let instances: Vec<_> = [HELD, READY]
+        let instances: Vec<_> = [UNREADY, READY]
             .into_iter()
             .map(|instance_id| Instance {
                 namespace: id.namespace.clone(),
@@ -1157,16 +1157,16 @@ async fn builtin_policies_reach_a_held_worker_only_through_an_explicit_target() 
                 endpoint: id.name.clone(),
                 instance_id,
                 transport: dynamo_runtime::component::TransportType::Nats(format!(
-                    "held-worker.{index}.{instance_id}"
+                    "unready-worker.{index}.{instance_id}"
                 )),
                 device_type: None,
                 request_plane_codec: None,
-                held: instance_id == HELD,
+                ready: instance_id != UNREADY,
             })
             .collect();
         let (_source_tx, source_rx) = watch::channel(instances);
         client.instance_source = Arc::new(source_rx);
-        client.override_discovered_instances_with_held(vec![HELD, READY], vec![HELD]);
+        client.override_discovered_instances_with_unready(vec![UNREADY, READY], vec![UNREADY]);
         let load_context = test_load_context(&client).await;
         let dispatch = Arc::new(CompletedBuiltinDispatch::default());
         let (host, affinity) = builtin_host_with_affinity(
@@ -1179,7 +1179,7 @@ async fn builtin_policies_reach_a_held_worker_only_through_an_explicit_target() 
         .await;
         let case = format!("{mode:?} with {affinity_mode:?} affinity");
 
-        // Automatic selection never lands on the held worker.
+        // Automatic selection never lands on the unready worker.
         for request_index in 0..8 {
             let mut stream = host
                 .generate(affinity_request(&format!("unbound-{request_index}"), None))
@@ -1193,12 +1193,12 @@ async fn builtin_policies_reach_a_held_worker_only_through_an_explicit_target() 
             "{case}"
         );
 
-        // A session bound to the held worker is automatic selection too: the binding is
+        // A session bound to the unready worker is automatic selection too: the binding is
         // dropped and the session moves to a routable worker.
-        let session_id = SessionAffinityId::new("bound-to-held");
-        bind_affinity_target(&host, &session_id, AffinityTarget::worker(HELD)).await;
+        let session_id = SessionAffinityId::new("bound-to-unready");
+        bind_affinity_target(&host, &session_id, AffinityTarget::worker(UNREADY)).await;
         let mut stream = host
-            .generate(affinity_request("bound-to-held", None))
+            .generate(affinity_request("bound-to-unready", None))
             .await
             .unwrap();
         while stream.next().await.is_some() {}
@@ -1213,46 +1213,46 @@ async fn builtin_policies_reach_a_held_worker_only_through_an_explicit_target() 
             "{case}"
         );
 
-        // A request that names the held worker reaches it.
+        // A request that names the unready worker reaches it.
         let mut stream = host
-            .generate(affinity_request("explicit-target", Some(HELD)))
+            .generate(affinity_request("explicit-target", Some(UNREADY)))
             .await
             .unwrap();
         while stream.next().await.is_some() {}
         assert_eq!(
             dispatch.worker_ids.lock().unwrap().last(),
-            Some(&HELD),
+            Some(&UNREADY),
             "{case}"
         );
 
-        // Releasing the worker makes it an ordinary candidate.
-        client.override_discovered_instances_with_held(vec![HELD, READY], vec![]);
+        // Once the worker is ready, it is an ordinary candidate.
+        client.override_discovered_instances_with_unready(vec![UNREADY, READY], vec![]);
         let dispatched = dispatch.worker_ids.lock().unwrap().len();
         for request_index in 0..32 {
             let mut stream = host
-                .generate(affinity_request(&format!("released-{request_index}"), None))
+                .generate(affinity_request(&format!("ready-{request_index}"), None))
                 .await
                 .unwrap();
             while stream.next().await.is_some() {}
         }
         assert!(
-            dispatch.worker_ids.lock().unwrap()[dispatched..].contains(&HELD),
-            "{case}: the released worker took no automatic request"
+            dispatch.worker_ids.lock().unwrap()[dispatched..].contains(&UNREADY),
+            "{case}: the worker that turned ready took no automatic request"
         );
         drop(host);
     }
     runtime.shutdown();
 }
 
-/// A client over two synthetic workers, `HELD_WORKER` held and `READY_WORKER` ready, and the
+/// A client over two synthetic workers, `UNREADY_WORKER` unready and `READY_WORKER` ready, and the
 /// sender of its live instance source.
-async fn client_with_a_held_and_a_ready_worker(
+async fn client_with_an_unready_and_a_ready_worker(
     endpoint: &dynamo_runtime::component::Endpoint,
 ) -> (Client, watch::Sender<Vec<Instance>>) {
     let mut client = endpoint.client().await.unwrap();
     tokio::task::yield_now().await;
     let id = endpoint.id();
-    let instances: Vec<_> = [HELD_WORKER, READY_WORKER]
+    let instances: Vec<_> = [UNREADY_WORKER, READY_WORKER]
         .into_iter()
         .map(|instance_id| Instance {
             namespace: id.namespace.clone(),
@@ -1265,23 +1265,23 @@ async fn client_with_a_held_and_a_ready_worker(
             )),
             device_type: None,
             request_plane_codec: None,
-            held: instance_id == HELD_WORKER,
+            ready: instance_id != UNREADY_WORKER,
         })
         .collect();
     let (source_tx, source_rx) = watch::channel(instances);
     client.instance_source = Arc::new(source_rx);
-    client.override_discovered_instances_with_held(
-        vec![HELD_WORKER, READY_WORKER],
-        vec![HELD_WORKER],
+    client.override_discovered_instances_with_unready(
+        vec![UNREADY_WORKER, READY_WORKER],
+        vec![UNREADY_WORKER],
     );
     (client, source_tx)
 }
 
-const HELD_WORKER: u64 = 101;
+const UNREADY_WORKER: u64 = 101;
 const READY_WORKER: u64 = 202;
 
 /// A request that names its worker in Direct mode is dispatched to that worker or fails. A
-/// controller that probes a held worker must not see another worker's answer.
+/// controller that probes an unready worker must not see another worker's answer.
 #[tokio::test]
 #[serial_test::serial]
 async fn direct_request_for_a_vanished_worker_is_not_answered_by_another() {
@@ -1295,7 +1295,7 @@ async fn direct_request_for_a_vanished_worker_is_not_answered_by_another() {
         .component("workers")
         .unwrap()
         .endpoint("generate");
-    let (client, source_tx) = client_with_a_held_and_a_ready_worker(&endpoint).await;
+    let (client, source_tx) = client_with_an_unready_and_a_ready_worker(&endpoint).await;
     let load_context = test_load_context(&client).await;
     let dispatch = Arc::new(CompletedBuiltinDispatch::default());
     let host = RoutingHost::builder(client, RouterMode::Direct)
@@ -1306,7 +1306,7 @@ async fn direct_request_for_a_vanished_worker_is_not_answered_by_another() {
         .unwrap();
     let named = || {
         let mut content = request();
-        content.routing_mut().backend_instance_id = Some(HELD_WORKER);
+        content.routing_mut().backend_instance_id = Some(UNREADY_WORKER);
         Context::new(content)
     };
 
@@ -1314,10 +1314,10 @@ async fn direct_request_for_a_vanished_worker_is_not_answered_by_another() {
     while stream.next().await.is_some() {}
     assert_eq!(
         dispatch.worker_ids.lock().unwrap().as_slice(),
-        &[HELD_WORKER]
+        &[UNREADY_WORKER]
     );
 
-    // The held worker leaves discovery after the request named it. The ready worker is free.
+    // The unready worker leaves discovery after the request named it. The ready worker is free.
     let ready = source_tx
         .borrow()
         .iter()
@@ -1327,7 +1327,7 @@ async fn direct_request_for_a_vanished_worker_is_not_answered_by_another() {
     source_tx.send(ready).unwrap();
     let error = match host.generate(named()).await {
         Err(error) => error,
-        Ok(_) => panic!("another worker answered a request that named the held worker"),
+        Ok(_) => panic!("another worker answered a request that named the unready worker"),
     };
     assert!(match_error_chain(
         error.as_ref(),
@@ -1336,29 +1336,29 @@ async fn direct_request_for_a_vanished_worker_is_not_answered_by_another() {
     ));
     assert_eq!(
         dispatch.worker_ids.lock().unwrap().as_slice(),
-        &[HELD_WORKER]
+        &[UNREADY_WORKER]
     );
 
     drop(host);
     runtime.shutdown();
 }
 
-/// A request that names no worker never uses a session binding to a held worker, including a
+/// A request that names no worker never uses a session binding to an unready worker, including a
 /// binding that a request naming that worker makes while this one reacquires the session.
 #[tokio::test]
 #[serial_test::serial]
-async fn a_session_bound_to_a_held_worker_again_is_dropped_again() {
+async fn a_session_bound_to_an_unready_worker_again_is_dropped_again() {
     let runtime = Runtime::from_current().unwrap();
     let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
         .await
         .unwrap();
     let endpoint = distributed
-        .namespace("held-worker-rebind")
+        .namespace("unready-worker-rebind")
         .unwrap()
         .component("workers")
         .unwrap()
         .endpoint("generate");
-    let (client, _source_tx) = client_with_a_held_and_a_ready_worker(&endpoint).await;
+    let (client, _source_tx) = client_with_an_unready_and_a_ready_worker(&endpoint).await;
     let load_context = test_load_context(&client).await;
     let (host, affinity) = builtin_host_with_affinity(
         client,
@@ -1368,10 +1368,10 @@ async fn a_session_bound_to_a_held_worker_again_is_dropped_again() {
         crate::session_affinity::SessionAffinityMode::Hard,
     )
     .await;
-    let session_id = SessionAffinityId::new("bound-to-held-again");
-    let held = AffinityTarget::worker(HELD_WORKER);
+    let session_id = SessionAffinityId::new("bound-to-unready-again");
+    let unready = AffinityTarget::worker(UNREADY_WORKER);
 
-    // `rebinds` requests that name the held worker each bind the session to it just before
+    // `rebinds` requests that name the unready worker each bind the session to it just before
     // this request reacquires the session.
     let reacquire_after = |rebinds: usize| {
         let remaining = std::sync::atomic::AtomicUsize::new(rebinds);
@@ -1384,18 +1384,18 @@ async fn a_session_bound_to_a_held_worker_again_is_dropped_again() {
                 .is_ok();
             async move {
                 if rebind {
-                    bind_affinity_target(host, session_id, held).await;
+                    bind_affinity_target(host, session_id, unready).await;
                 }
                 affinity.acquire(session_id, None).await
             }
         }
     };
 
-    bind_affinity_target(&host, &session_id, held).await;
+    bind_affinity_target(&host, &session_id, unready).await;
     let bound = affinity.acquire(&session_id, None).await.unwrap();
-    assert_eq!(bound.target().map(from_table), Some(held));
+    assert_eq!(bound.target().map(from_table), Some(unready));
     let operation = host
-        .rebind_off_held_worker(bound, reacquire_after(1))
+        .rebind_off_unready_worker(bound, reacquire_after(1))
         .await
         .unwrap();
     assert_eq!(
@@ -1405,16 +1405,16 @@ async fn a_session_bound_to_a_held_worker_again_is_dropped_again() {
     );
     drop(operation);
 
-    // The session is bound to the held worker every time: the request fails, and it leaves
+    // The session is bound to the unready worker every time: the request fails, and it leaves
     // the binding to the requests that made it.
-    bind_affinity_target(&host, &session_id, held).await;
+    bind_affinity_target(&host, &session_id, unready).await;
     let bound = affinity.acquire(&session_id, None).await.unwrap();
     let error = match host
-        .rebind_off_held_worker(bound, reacquire_after(usize::MAX))
+        .rebind_off_unready_worker(bound, reacquire_after(usize::MAX))
         .await
     {
         Err(error) => error,
-        Ok(_) => panic!("a binding to a held worker was used"),
+        Ok(_) => panic!("a binding to an unready worker was used"),
     };
     assert!(match_error_chain(
         error.as_ref(),
@@ -1423,24 +1423,24 @@ async fn a_session_bound_to_a_held_worker_again_is_dropped_again() {
     ));
     assert_eq!(
         affinity.query_target(&session_id, None).unwrap(),
-        Some(held)
+        Some(unready)
     );
 
     drop(host);
     runtime.shutdown();
 }
 
-/// LoRA selection keeps a held worker as the only candidate of the request that names it, in
+/// LoRA selection keeps an unready worker as the only candidate of the request that names it, in
 /// legacy and in runtime LoRA, and reads that worker's own overload state.
 #[tokio::test]
 #[serial_test::serial]
-async fn lora_request_naming_a_held_worker_reaches_only_that_worker() {
+async fn lora_request_naming_an_unready_worker_reaches_only_that_worker() {
     let runtime = Runtime::from_current().unwrap();
     let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
         .await
         .unwrap();
     let component = distributed
-        .namespace("lora-held-worker")
+        .namespace("lora-unready-worker")
         .unwrap()
         .component("workers")
         .unwrap();
@@ -1476,10 +1476,10 @@ async fn lora_request_naming_a_held_worker_reaches_only_that_worker() {
         ("runtime", runtime_hints, true),
     ] {
         let endpoint = component.endpoint(case);
-        let (client, _source_tx) = client_with_a_held_and_a_ready_worker(&endpoint).await;
+        let (client, _source_tx) = client_with_an_unready_and_a_ready_worker(&endpoint).await;
         let load_context = test_load_context(&client).await;
         let tracker = LoraStateTracker::new();
-        for worker in [HELD_WORKER, READY_WORKER] {
+        for worker in [UNREADY_WORKER, READY_WORKER] {
             tracker.handle_mdc_addition(
                 WorkerWithDpRank::new(worker, 0),
                 &crate::lora::LoraInfo {
@@ -1489,7 +1489,7 @@ async fn lora_request_naming_a_held_worker_reaches_only_that_worker() {
             );
         }
         let (_configs_tx, configs_rx) = watch::channel(HashMap::from([
-            (HELD_WORKER, config.clone()),
+            (UNREADY_WORKER, config.clone()),
             (READY_WORKER, config.clone()),
         ]));
         let policy = crate::lora_routing::LoraHostedPolicy::hosted(
@@ -1516,7 +1516,7 @@ async fn lora_request_naming_a_held_worker_reaches_only_that_worker() {
             Context::new(content)
         };
 
-        // A request that names no worker never lands on the held worker.
+        // A request that names no worker never lands on the unready worker.
         for _ in 0..4 {
             let mut stream = host.generate(lora_request(None)).await.unwrap();
             while stream.next().await.is_some() {}
@@ -1527,26 +1527,26 @@ async fn lora_request_naming_a_held_worker_reaches_only_that_worker() {
             "{case}"
         );
 
-        // A request that names the held worker reaches it every time.
+        // A request that names the unready worker reaches it every time.
         for _ in 0..4 {
             let mut stream = host
-                .generate(lora_request(Some(HELD_WORKER)))
+                .generate(lora_request(Some(UNREADY_WORKER)))
                 .await
                 .unwrap();
             while stream.next().await.is_some() {}
         }
         assert_eq!(
             dispatch.worker_ids.lock().unwrap()[4..],
-            [HELD_WORKER; 4],
+            [UNREADY_WORKER; 4],
             "{case}"
         );
 
-        // The held worker is overloaded and the ready worker is free: the request fails as
+        // The unready worker is overloaded and the ready worker is free: the request fails as
         // overloaded and no worker takes it.
-        client.set_overloaded_instances(&[HELD_WORKER]);
-        let error = match host.generate(lora_request(Some(HELD_WORKER))).await {
+        client.set_overloaded_instances(&[UNREADY_WORKER]);
+        let error = match host.generate(lora_request(Some(UNREADY_WORKER))).await {
             Err(error) => error,
-            Ok(_) => panic!("{case}: an overloaded held worker was bypassed"),
+            Ok(_) => panic!("{case}: an overloaded unready worker was bypassed"),
         };
         assert!(
             match_error_chain(error.as_ref(), &[ErrorType::ResourceExhausted], &[]),

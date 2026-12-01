@@ -192,7 +192,7 @@ impl EndpointConfigBuilder {
                 transport: transport.clone(),
                 device_type: endpoint_device_type(),
                 request_plane_codec: Some(RequestPlanePayloadCodec::configured()),
-                held: false,
+                ready: true,
             };
             tracing::debug!(endpoint_name = %endpoint.name, "Registering endpoint health check target");
             let guard = system_health.lock();
@@ -249,7 +249,7 @@ impl EndpointConfigBuilder {
             transport,
             device_type: endpoint_device_type(),
             request_plane_codec: Some(RequestPlanePayloadCodec::configured()),
-            held: false,
+            ready: true,
         };
 
         let discovery_instance = match discovery.register(discovery_spec).await {
@@ -411,7 +411,7 @@ impl Endpoint {
             transport,
             device_type: endpoint_device_type(),
             request_plane_codec: Some(RequestPlanePayloadCodec::configured()),
-            held: false,
+            ready: true,
         });
 
         let discovery = drt.discovery();
@@ -455,7 +455,7 @@ impl Endpoint {
             transport,
             device_type: endpoint_device_type(),
             request_plane_codec: Some(RequestPlanePayloadCodec::configured()),
-            held: false,
+            ready: true,
         };
 
         let discovery = drt.discovery();
