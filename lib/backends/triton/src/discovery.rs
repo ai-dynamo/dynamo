@@ -80,7 +80,7 @@ pub async fn connect(
                 Task::Classify => Classify::ENDPOINT,
                 Task::Embeddings => Embeddings::ENDPOINT,
             },
-            "Registering Triton model"
+            "Building Triton model engine"
         );
         let (engine, model_input, endpoint_types): (Arc<dyn RawEngine>, _, _) = match task {
             Task::Tensor => {
@@ -125,7 +125,7 @@ pub async fn connect(
         tensor_models,
         classify_models,
         embeddings_models,
-        "Triton sidecar models registered"
+        "Triton engines built"
     );
     Ok(engines)
 }
