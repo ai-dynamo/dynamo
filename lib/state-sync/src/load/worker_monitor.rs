@@ -665,7 +665,7 @@ impl RoutableThresholds {
 /// Cloning shares state via internal Arc-wrapped fields. This allows multiple pipelines
 /// (e.g., chat and completions) to share the same monitor instance.
 ///
-/// Prometheus metrics are exposed via [`WORKER_LOAD_METRICS`] (defined in `sync::metrics`),
+/// Prometheus metrics are exposed via [`WORKER_LOAD_METRICS`] (defined in `crate::metrics`),
 /// which the HTTP service registers with its Prometheus registry.
 ///
 #[derive(Clone)]
