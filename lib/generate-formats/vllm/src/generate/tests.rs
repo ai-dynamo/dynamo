@@ -244,6 +244,7 @@ fn generate_response_matches_vllm_null_metadata_shape() {
             routed_experts: None,
             sampling_mask: None,
         }],
+        usage: None,
         prompt_logprobs: None,
         kv_transfer_params: None,
         prompt_token_ids: None,
@@ -251,10 +252,7 @@ fn generate_response_matches_vllm_null_metadata_shape() {
     };
 
     let value = serde_json::to_value(&resp).expect("serialize");
-    assert!(
-        value.get("usage").is_none(),
-        "GenerateResponse must not emit a `usage` key"
-    );
+    assert_eq!(value.get("usage"), Some(&Value::Null));
     assert_eq!(value["prompt_logprobs"], Value::Null);
     assert_eq!(value["kv_transfer_params"], Value::Null);
     assert_eq!(value["prompt_token_ids"], Value::Null);
@@ -270,6 +268,37 @@ fn generate_response_matches_vllm_null_metadata_shape() {
     assert_eq!(round.choices.len(), 1);
     assert_eq!(round.choices[0].token_ids, None);
     assert_eq!(round.choices[0].finish_reason, None);
+}
+
+#[test]
+fn generate_response_includes_terminal_completion_usage() {
+    let usage = dynamo_protocols::types::CompletionUsage {
+        prompt_tokens: 11,
+        completion_tokens: 3,
+        total_tokens: 14,
+        prompt_tokens_details: Some(dynamo_protocols::types::PromptTokensDetails {
+            cached_tokens: Some(7),
+            ..Default::default()
+        }),
+        completion_tokens_details: None,
+    };
+    let response = aggregate(
+        [LLMEngineOutput {
+            token_ids: vec![101, 102, 103],
+            finish_reason: Some(dynamo_frontend_protocols::worker::FinishReason::Stop),
+            completion_usage: Some(usage.clone()),
+            ..Default::default()
+        }],
+        "req-usage".to_string(),
+        GenerateResponseOptions::default(),
+    )
+    .expect("aggregate response");
+
+    assert_eq!(response.usage, Some(usage.clone()));
+    assert_eq!(
+        serde_json::to_value(response).unwrap()["usage"],
+        serde_json::to_value(usage).unwrap()
+    );
 }
 
 #[test]

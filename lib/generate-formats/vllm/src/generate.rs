@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use anyhow::Result;
 use base64::Engine as _;
 use dynamo_protocols::types::ChatCompletionTokenLogprob;
+use dynamo_protocols::types::CompletionUsage;
 use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynamoErrorType};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -438,6 +439,8 @@ pub struct GenerateResponse {
 
     pub choices: Vec<GenerateResponseChoice>,
 
+    pub usage: Option<CompletionUsage>,
+
     pub prompt_logprobs: Option<PromptLogprobs>,
 
     pub kv_transfer_params: Option<serde_json::Value>,
@@ -625,6 +628,7 @@ fn parse_prompt_logprobs(prompt_logprobs: Value) -> Result<PromptLogprobs> {
 pub(crate) struct GenerateAggregator {
     request_id: String,
     choices: HashMap<u32, GenerateChoiceAcc>,
+    usage: Option<CompletionUsage>,
     prompt_logprobs: Option<PromptLogprobs>,
     kv_transfer_params: Option<Value>,
     kv_transfer_params_from_engine_data: bool,
@@ -637,6 +641,7 @@ impl GenerateAggregator {
         Self {
             request_id,
             choices: HashMap::new(),
+            usage: None,
             prompt_logprobs: None,
             kv_transfer_params: None,
             kv_transfer_params_from_engine_data: false,
@@ -650,6 +655,9 @@ impl GenerateAggregator {
         mut output: LLMEngineOutput,
         options: GenerateResponseOptions,
     ) -> Result<()> {
+        if output.finish_reason.is_some() && output.completion_usage.is_some() {
+            self.usage = output.completion_usage.take();
+        }
         // Take the payloads out of the owned output instead of cloning them.
         let mut engine_data = match output.engine_data.take().map(|data| *data) {
             Some(Value::Object(engine_data)) => engine_data,
@@ -716,6 +724,7 @@ impl GenerateAggregator {
         let GenerateAggregator {
             request_id,
             choices,
+            usage,
             prompt_logprobs,
             kv_transfer_params,
             kv_transfer_params_from_engine_data: _,
@@ -751,6 +760,7 @@ impl GenerateAggregator {
         Ok(GenerateResponse {
             request_id,
             choices,
+            usage,
             prompt_logprobs,
             kv_transfer_params,
             prompt_token_ids,
