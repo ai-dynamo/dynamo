@@ -26,7 +26,7 @@ use crate::protocols::{
 use crate::reasoning_field::{ReasoningField, RoutedReasoning};
 
 use super::RouteDoc;
-use dynamo_http_server::metrics::{
+use dynamo_metrics::request::{
     HttpQueueGuard, Metrics, Registry, ResponseMetricCollector, ServingLoadCollector,
 };
 
@@ -533,16 +533,13 @@ pub fn process_chat_response_using_event_converter_and_observe_metrics(
     annotated_to_sse_event(annotated)
 }
 
-/// Create a new router with optional DRT metrics integration.
-///
-/// When `drt_metrics` is provided, the `/metrics` handler will also include
-/// metrics from the DRT's registry tree (anything created via `metrics().create*()`).
-pub fn router(
+/// The `/metrics` router. With `drt_metrics`, `registry` must be attached to that tree.
+pub(crate) fn router(
     registry: Registry,
     path: Option<String>,
     drt_metrics: Option<dynamo_runtime::metrics::MetricsRegistry>,
 ) -> (Vec<RouteDoc>, Router) {
-    let (path, route) = dynamo_http_server::metrics::scrape_router(registry, path, drt_metrics);
+    let (path, route) = dynamo_http_server::scrape::scrape_router(registry, path, drt_metrics);
     let doc = RouteDoc::new(axum::http::Method::GET, &path);
     (vec![doc], route)
 }
@@ -551,7 +548,7 @@ pub fn router(
 mod tests {
     use super::*;
     use crate::discovery::UNKNOWN_METRIC_MODEL;
-    use dynamo_http_server::metrics::*;
+    use dynamo_metrics::request::*;
     use std::time::Duration;
     const STATE_AWAITING_FIRST_TOKEN: &str = "awaiting_first_token";
     const STATE_GENERATING: &str = "generating";
@@ -815,7 +812,7 @@ mod tests {
                 .frontend_load(
                     0,
                     true,
-                    vec![dynamo_http_server::load::ModelLoadView {
+                    vec![dynamo_metrics::load::ModelLoadView {
                         name: model.into(),
                         is_ready: true,
                         aliases: vec![],
