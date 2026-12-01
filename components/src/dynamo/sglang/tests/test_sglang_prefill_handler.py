@@ -310,9 +310,9 @@ def prefill_responses():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("from_router", [False, True])
+@pytest.mark.parametrize("handoff_format", [None, "json", "msgpack"])
 async def test_prefill_registers_handoff_score_id(
-    monkeypatch, prefill_responses, from_router
+    monkeypatch, prefill_responses, handoff_format
 ):
     handler = _kv_hit_prefill_handler(monkeypatch, prefill_responses, cancelled=False)
     handler.engine.async_generate = AsyncMock(wraps=handler.engine.async_generate)
@@ -325,9 +325,12 @@ async def test_prefill_registers_handoff_score_id(
         "token_ids": [1, 2, 3],
         "nvext": {"extra_fields": ["monitor_scores_handle"]},
     }
-    if from_router:
+    handoff_id = UUID("f931e717-9093-4f35-b14a-c326f65268b6")
+    if handoff_format:
         request["bootstrap_info"] = {
-            "handoff_id": "f931e717-9093-4f35-b14a-c326f65268b6"
+            "handoff_id": handoff_id.bytes
+            if handoff_format == "msgpack"
+            else str(handoff_id)
         }
     chunks = await _drain(
         handler.generate({"request": request, "sampling_params": {}}, context)
@@ -335,8 +338,8 @@ async def test_prefill_registers_handoff_score_id(
     rid = handler.engine.async_generate.await_args.kwargs["rid"]
     assert UUID(rid).version == 4
     assert chunks[0]["disaggregated_params"]["handoff_id"] == rid
-    if from_router:
-        assert rid == UUID(request["bootstrap_info"]["handoff_id"]).hex
+    if handoff_format:
+        assert rid == handoff_id.hex
 
 
 @pytest.mark.asyncio
