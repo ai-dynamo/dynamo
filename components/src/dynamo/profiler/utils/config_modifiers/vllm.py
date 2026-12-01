@@ -549,9 +549,6 @@ class VllmV1ConfigModifier(BaseConfigModifier):
             cfg, backend="vllm", sub_component_type=component_type
         )
 
-        # Set up resources with multinode configuration
-        setup_worker_component_resources(worker_service, dep_size, num_gpus_per_node)
-
         # Get and validate args
         args = validate_and_get_worker_args(worker_service, backend="vllm")
         args = break_arguments(args)
@@ -580,6 +577,14 @@ class VllmV1ConfigModifier(BaseConfigModifier):
             args = append_argument(args, "--enable-expert-parallel")
 
         get_main_container(worker_service).args = args
+        setup_worker_component_resources(
+            worker_service,
+            dep_size,
+            num_gpus_per_node,
+            data_parallel_uses_worker_gpu_count=(
+                cls.DATA_PARALLEL_USES_WORKER_GPU_COUNT
+            ),
+        )
         return cfg.model_dump()
 
     @classmethod
