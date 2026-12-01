@@ -2970,14 +2970,18 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn oldest_request_age_is_that_of_the_oldest_request_left() {
-        // No expiry: the requests below stay for 250 s whatever the environment sets.
-        let sequences = ActiveSequencesMultiWorker::new_without_expiry(
+        // A fixed expiry above the 250 s below, whatever the environment sets.
+        let sequences = ActiveSequencesMultiWorker::new_with_options(
             NoopSequencePublisher,
             4,
             HashMap::from([(1_u64, (0_u32, 1_u32))]),
             false,
             0,
             "test",
+            SequenceTrackerOptions {
+                replica_worker_policy: ReplicaWorkerPolicy::LazyRegister,
+                expiry_duration: Some(Duration::from_secs(300)),
+            },
         );
         let worker = WorkerWithDpRank::new(1, 0);
         assert_eq!(sequences.oldest_request_age(worker, Instant::now()), None);
@@ -3001,7 +3005,7 @@ mod tests {
             sequences.oldest_request_age(worker, Instant::now()),
             Some(Duration::from_secs(150))
         );
-        // A free is not an expiry.
+        // The expiry scans on the two later adds removed nothing, and a free is not an expiry.
         assert_eq!(sequences.expired_requests(), 0);
     }
 
