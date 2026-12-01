@@ -150,8 +150,65 @@ mod tests {
     //! the exposition output. No `DistributedRuntime` and no NATS required.
 
     use super::*;
-    use dynamo_router_host::metrics::test_fixtures::FakeHierarchy;
+    use dynamo_runtime::MetricsRegistry;
     use dynamo_runtime::metrics::prometheus_names::{labels, name_prefix};
+
+    /// Stand-in for the DRT -> Namespace -> Component chain, without a live runtime.
+    /// `connection_id` is what drives the auto-injected `worker_id` const label,
+    /// so it must be set for these tests to reproduce the original conditions.
+    struct FakeHierarchy {
+        basename: String,
+        parents: Vec<FakeHierarchy>,
+        registry: MetricsRegistry,
+        connection_id: Option<u64>,
+    }
+
+    impl FakeHierarchy {
+        /// Mirror a component-level hierarchy: `["" (drt), namespace, component]`.
+        fn component(namespace: &str, component: &str, connection_id: u64) -> Self {
+            Self {
+                basename: component.to_string(),
+                parents: vec![Self::bare(""), Self::bare(namespace)],
+                registry: MetricsRegistry::new(),
+                connection_id: Some(connection_id),
+            }
+        }
+
+        fn bare(name: &str) -> Self {
+            Self {
+                basename: name.to_string(),
+                parents: Vec::new(),
+                registry: MetricsRegistry::new(),
+                connection_id: None,
+            }
+        }
+
+        /// Render what a `/metrics` scrape of this hierarchy would return.
+        fn expfmt(&self) -> String {
+            self.registry.prometheus_expfmt_combined().unwrap()
+        }
+    }
+
+    impl MetricsHierarchy for FakeHierarchy {
+        fn basename(&self) -> String {
+            self.basename.clone()
+        }
+
+        fn parent_hierarchies(&self) -> Vec<&dyn MetricsHierarchy> {
+            self.parents
+                .iter()
+                .map(|p| p as &dyn MetricsHierarchy)
+                .collect()
+        }
+
+        fn get_metrics_registry(&self) -> &MetricsRegistry {
+            &self.registry
+        }
+
+        fn connection_id(&self) -> Option<u64> {
+            self.connection_id
+        }
+    }
 
     fn exported_name(suffix: &str) -> String {
         format!("{}_{}", name_prefix::COMPONENT, suffix)
