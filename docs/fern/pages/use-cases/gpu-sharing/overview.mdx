@@ -60,7 +60,7 @@ MPS puts a server between the processes and the GPU. Every model connects to it 
 
 Each model keeps its own address space and cannot read another model's memory.
 
-Under GPU fractions, each model gets its own MPS v3 namespace, capped at its share. Each model can have a different share, and the pod can't raise its own limits.
+Under GPU fractions, each model gets its own MPS v3 namespace, capped at its share. Each model can have a different share, and the pod can't raise its own limits, apart from one known issue with per-GPU memory entries that [Set Up GPU Sharing on Kubernetes](set-up-gpu-sharing.mdx#check-for-silent-limit-failures) describes.
 
 What MPS doesn't divide is where the models still affect each other:
 
