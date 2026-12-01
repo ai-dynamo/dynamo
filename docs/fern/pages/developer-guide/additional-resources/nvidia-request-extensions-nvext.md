@@ -273,6 +273,41 @@ When the client requests response metadata via `extra_fields`, the response incl
 | `prompt_logprobs` | `extra_fields: ["prompt_logprobs"]` | Prompt log probabilities requested with the top-level `prompt_logprobs` field. Emitted on the final response. |
 | `token_ids` | Automatic (GAIE Stage 1) | Tokenized prompt for reuse in Stage 2 query-only mode. |
 
+### Time to First Content
+
+**Experimental.** Streaming single-choice requests through the native Rust
+frontend's `/v1/chat/completions` and `/v1/completions` paths can return
+`nvext.timing.time_to_first_content_token_ms`. Request it with
+`"nvext": {"extra_fields": ["timing"]}`.
+
+The value measures milliseconds from creation of the frontend request tracker
+until the frontend first produces non-empty generated text content.
+Chat content is observed after reasoning and tool-call parsing; reasoning,
+tool calls, and echoed prompts do not trigger it. It measures the frontend's
+observation, not an engine timestamp or the client's receipt of the text.
+
+Locally measured `ttft_ms` uses the same origin. In standalone-router deployments,
+`ttft_ms` can instead contain router-side timing with a different origin. Existing
+`total_time_ms` is recorded before parsing and need not bound content latency.
+
+For example, a streaming reasoning response's terminal chunk may include:
+
+```json
+{
+  "nvext": {
+    "timing": {
+      "ttft_ms": 100.0,
+      "time_to_first_content_token_ms": 250.0
+    }
+  }
+}
+```
+
+The field is omitted for non-streaming requests, multiple choices, and requests
+that produce no text content. It does not identify the final answer across a
+multi-request tool workflow. Responses API streams and Python chat processors
+are not covered by this field.
+
 ### Detailed Finish Reason
 
 The OpenAI-compatible API uses standard values in `finish_reason`.

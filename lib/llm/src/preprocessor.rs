@@ -8997,6 +8997,17 @@ impl
         let request_id = context.id().to_string();
         let original_stream_flag = request.inner.stream.unwrap_or(false);
 
+        let track_content_timing = context
+            .get_optional::<bool>(crate::protocols::common::timing::CLIENT_STREAMING_CONTEXT_KEY)
+            .ok()
+            .flatten()
+            .map_or(original_stream_flag, |streaming| *streaming)
+            && request.inner.n.unwrap_or(1) == 1
+            && crate::protocols::common::extensions::NvExtResponseFieldSelection::from_nvext(
+                request.nvext.as_ref(),
+            )
+            .timing;
+
         // Build request payload handle (None if request trace is disabled / not eligible).
         // The handle snapshots the pristine request and its arrival time here;
         // the single payload record is published once at stream completion
@@ -9125,6 +9136,7 @@ impl
             crate::request_trace::finish_reason_metadata_handle(&trace_state);
 
         let reply_tracker = tracker.clone();
+        let content_tracker = tracker.clone().filter(|_| track_content_timing);
         // Attach the timing tracker to the request so downstream components can record metrics
         common_request.tracker = tracker.clone();
         let require_reasoning = common_request.require_reasoning;
@@ -9186,11 +9198,37 @@ impl
         // After tool-call parsing, which is what turns `stop` into `tool_calls`. The router
         // leaves its handle before `next.generate` returns, so one check here is enough.
         let reply_tracker = reply_tracker.filter(|tracker| tracker.classifier_progress().is_some());
-        let transformed_stream = edit::edit_items(transformed_stream, move |response| {
-            if let Some(tracker) = &reply_tracker {
-                record_reply_end(tracker, response);
-            }
-        });
+        let mut first_content_time = None;
+        let transformed_stream =
+            edit::edit_items(transformed_stream, move |response| {
+                if let Some(tracker) = &content_tracker
+                    && let Some(chunk) = response.data.as_mut()
+                {
+                    if first_content_time.is_none() && chunk.inner.choices.iter().any(|choice| {
+                        matches!(
+                            &choice.delta.content,
+                            Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(text))
+                                if !text.is_empty()
+                        )
+                    }) {
+                        tracker.record_first_content_token();
+                        first_content_time = tracker.time_to_first_content_token_ms();
+                    }
+                    // The delta generator creates timing before response parsing finishes.
+                    if let Some(time) = first_content_time
+                        && let Some(timing) = chunk
+                            .nvext
+                            .as_mut()
+                            .and_then(|nvext| nvext.get_mut("timing"))
+                            .and_then(serde_json::Value::as_object_mut)
+                    {
+                        timing.insert("time_to_first_content_token_ms".into(), time.into());
+                    }
+                }
+                if let Some(tracker) = &reply_tracker {
+                    record_reply_end(tracker, response);
+                }
+            });
         let transformed_stream = Self::normalize_chat_stream_roles(transformed_stream);
 
         // Request payload capture is a pass-through: every chunk reaches the HTTP
@@ -9282,6 +9320,8 @@ impl
         // create a response generator
         let response_generator = request.response_generator(request_id.clone());
         let mut response_generator = Box::new(response_generator);
+        response_generator
+            .enable_content_timing(original_stream_flag && request.inner.n.unwrap_or(1) == 1);
         let tracker = Some(response_generator.tracker());
         apply_upstream_elapsed(&context, tracker.as_deref());
         // convert the chat completion request to a common completion request
@@ -17407,6 +17447,8 @@ mod tests {
                 }
             }],
             "tool_choice": "auto",
+            "stream": true,
+            "nvext": {"extra_fields": ["timing"]},
         }))
         .unwrap();
         let (progress, classifier_progress) = dynamo_admission::host::request_progress(0);
@@ -17421,7 +17463,15 @@ mod tests {
             Operator::generate(preprocessor.as_ref(), PipelineContext::new(request), next)
                 .await
                 .unwrap();
-        while stream.next().await.is_some() {}
+        while let Some(chunk) = stream.next().await {
+            if let Some(nvext) = chunk.data.and_then(|chunk| chunk.nvext) {
+                assert!(
+                    nvext["timing"]
+                        .get("time_to_first_content_token_ms")
+                        .is_none()
+                );
+            }
+        }
 
         // The worker finished with `stop`; only the tool-call parser makes that `tool_calls`.
         assert_eq!(progress.reply_tool_call(), Some(true));
@@ -17432,6 +17482,208 @@ mod tests {
     struct PromptRecordingBackend {
         requests: std::sync::Mutex<Vec<PreprocessedRequest>>,
         embedding_prompt_lengths: std::sync::Mutex<Vec<usize>>,
+    }
+
+    #[tokio::test]
+    async fn streaming_content_timing_is_recorded_after_reasoning_parsing() {
+        for (streaming, timing, n, text, expects_content_time) in [
+            (true, true, 1, "<think>thought</think>answer", true),
+            (true, true, 1, "<think>thought", false),
+            (false, true, 1, "<think>thought</think>answer", false),
+            (true, false, 1, "<think>thought</think>answer", false),
+            (true, true, 2, "<think>thought</think>answer", false),
+        ] {
+            let mut card = ModelDeploymentCard::load_from_disk(
+                "tests/data/sample-models/mock-llama-3.1-8b-instruct",
+                None,
+            )
+            .unwrap();
+            card.runtime_config.reasoning_parser = Some("qwen3".into());
+            let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+            let mut request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model": "test-model", "messages": [{"role": "user", "content": "hi"}],
+                    "stream": streaming, "n": n,
+                    "nvext": {"extra_fields": if timing { vec!["timing"] } else { vec![] }},
+                }))
+                .unwrap();
+            let backend = Arc::new(RepliesWith {
+                text,
+                classifier_progress: dynamo_admission::host::request_progress(0).1,
+            });
+            // Responses uses internal streaming even when its client requested unary output.
+            let public_streaming = request.inner.stream.unwrap_or(false);
+            if !streaming {
+                request.inner.stream = Some(true);
+            }
+            let mut context = PipelineContext::new(request);
+            if !streaming {
+                context.insert(
+                    crate::protocols::common::timing::CLIENT_STREAMING_CONTEXT_KEY,
+                    public_streaming,
+                );
+            }
+            let chunks = Operator::generate(preprocessor.as_ref(), context, backend)
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            let content_time = chunks
+                .iter()
+                .filter_map(|chunk| chunk.data.as_ref())
+                .find_map(|chunk| {
+                    chunk
+                        .nvext
+                        .as_ref()?
+                        .get("timing")?
+                        .get("time_to_first_content_token_ms")?
+                        .as_f64()
+                });
+            assert_eq!(
+                content_time.is_some(),
+                expects_content_time,
+                "stream={streaming}, timing={timing}, n={n}, text={text}"
+            );
+            for chunk in chunks.iter().filter_map(|chunk| chunk.data.as_ref()) {
+                if chunk
+                    .nvext
+                    .as_ref()
+                    .and_then(|nvext| nvext.get("timing"))
+                    .and_then(|timing| timing.get("time_to_first_content_token_ms"))
+                    .is_some()
+                {
+                    assert!(
+                        chunk
+                            .inner
+                            .choices
+                            .iter()
+                            .any(|choice| choice.finish_reason.is_some())
+                    );
+                }
+            }
+            let content = chunks
+                .iter()
+                .filter_map(|chunk| chunk.data.as_ref())
+                .flat_map(|chunk| &chunk.inner.choices)
+                .filter_map(|choice| match &choice.delta.content {
+                    Some(ChatCompletionMessageContent::Text(text)) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            assert_eq!(
+                content,
+                if text.ends_with("answer") {
+                    "answer"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn first_content_timing_reaches_chat_sse_but_not_unary_responses() {
+        use dynamo_runtime::pipeline::{ServiceBackend, ServiceFrontend, Source};
+        let mut card = ModelDeploymentCard::load_from_disk(
+            "tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.runtime_config.reasoning_parser = Some("qwen3".into());
+        let preprocessor = OpenAIPreprocessor::new(card.clone()).unwrap();
+        let frontend = ServiceFrontend::<
+            SingleIn<NvCreateChatCompletionRequest>,
+            ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>,
+        >::new();
+        let operator = Operator::<
+            SingleIn<NvCreateChatCompletionRequest>,
+            ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>,
+            SingleIn<PreprocessedRequest>,
+            ManyOut<Annotated<BackendOutput>>,
+        >::into_operator(&preprocessor);
+        let backend = ServiceBackend::from_engine(Arc::new(RepliesWith {
+            text: "<think>thought</think>answer",
+            classifier_progress: dynamo_admission::host::request_progress(0).1,
+        }));
+        let engine = frontend
+            .link(operator.forward_edge())
+            .unwrap()
+            .link(backend)
+            .unwrap()
+            .link(operator.backward_edge())
+            .unwrap()
+            .link_terminal(frontend)
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let service = crate::http::service::service_v2::HttpService::builder()
+            .host("127.0.0.1")
+            .port(port)
+            .enable_chat_endpoints(true)
+            .enable_responses_endpoints(true)
+            .build()
+            .unwrap();
+        service
+            .model_manager()
+            .add_chat_completions_model_with_card("test-model", card.mdcsum(), card.clone(), engine)
+            .unwrap();
+        let cancel = dynamo_runtime::CancellationToken::new();
+        let join = service.spawn_with_listener(cancel.clone(), listener).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "test-model", "messages": [{"role":"user","content":"hi"}],
+                "stream": true, "nvext": {"extra_fields": ["timing"]},
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let chunks = response
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str::<serde_json::Value>(data).unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            chunks.iter().any(
+                |chunk| chunk["nvext"]["timing"]["time_to_first_content_token_ms"].is_number()
+            )
+        );
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| chunk["choices"][0]["delta"]["content"] == "answer")
+        );
+        let response: serde_json::Value = client
+            .post(format!("http://127.0.0.1:{port}/v1/responses"))
+            .json(&serde_json::json!({"model":"test-model", "input":"hi",
+                "nvext":{"extra_fields":["timing"]}}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(response["nvext"]["timing"].is_object());
+        assert!(response["nvext"]["timing"]["time_to_first_content_token_ms"].is_null());
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), join)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[async_trait]

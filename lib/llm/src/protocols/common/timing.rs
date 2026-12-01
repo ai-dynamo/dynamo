@@ -19,6 +19,8 @@ use utoipa::ToSchema;
 
 use crate::protocols::common::extensions::WorkerIdInfo;
 
+pub(crate) const CLIENT_STREAMING_CONTEXT_KEY: &str = "client_streaming";
+
 /// Worker type constants for Prometheus metric labels.
 /// These are stored in RequestTracker at routing time to avoid costly MDC lookups
 /// when updating per-worker metrics (TTFT, ITL).
@@ -130,6 +132,8 @@ pub struct RequestTracker {
     /// In disaggregated serving, the prefill phase records this first and the
     /// decode phase's attempt is silently ignored, preserving the real TTFT.
     first_token_time: OnceLock<Instant>,
+
+    first_content_token_time: OnceLock<Instant>,
 
     /// When the decode worker produced its first token (set once via OnceLock).
     /// Separate from `first_token_time` because in disaggregated serving, the prefill
@@ -257,6 +261,7 @@ impl RequestTracker {
             upstream_elapsed: OnceLock::new(),
             prefill_start_time: OnceLock::new(),
             first_token_time: OnceLock::new(),
+            first_content_token_time: OnceLock::new(),
             decode_first_token_time: OnceLock::new(),
             request_finish_time: Mutex::new(None),
             kv_overlap_blocks: OnceLock::new(),
@@ -374,6 +379,16 @@ impl RequestTracker {
                 .as_secs_f64()
                 * 1000.0,
         )
+    }
+
+    pub(crate) fn record_first_content_token(&self) {
+        let _ = self.first_content_token_time.set(Instant::now());
+    }
+
+    pub(crate) fn time_to_first_content_token_ms(&self) -> Option<f64> {
+        self.first_content_token_time
+            .get()
+            .map(|time| time.duration_since(self.request_received).as_secs_f64() * 1000.0)
     }
 
     pub fn total_time_ms(&self) -> Option<f64> {
@@ -702,6 +717,7 @@ impl RequestTracker {
             prefill_wait_time_ms: self.prefill_wait_time_ms(),
             prefill_time_ms: self.prefill_time_ms(),
             ttft_ms: self.ttft_ms(),
+            time_to_first_content_token_ms: self.time_to_first_content_token_ms(),
             total_time_ms: self.total_time_ms(),
             kv_hit_rate: self.kv_hit_rate(),
             router_queue_depth: self.router_queue_depth(),
@@ -752,6 +768,10 @@ pub struct TimingInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttft_ms: Option<f64>,
 
+    /// Streaming text-content latency from this tracker's request arrival, after parsing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_to_first_content_token_ms: Option<f64>,
+
     /// Total request time in milliseconds
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_time_ms: Option<f64>,
@@ -775,6 +795,35 @@ mod tests {
     use super::*;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn first_content_timing_is_optional_and_keeps_the_first_observation() {
+        let tracker = RequestTracker::new();
+        assert!(
+            serde_json::to_value(tracker.get_timing_info())
+                .unwrap()
+                .get("time_to_first_content_token_ms")
+                .is_none()
+        );
+        tracker.record_first_content_token();
+        let first = tracker.time_to_first_content_token_ms().unwrap();
+        tracker.record_first_content_token();
+        assert_eq!(
+            tracker.get_timing_info().time_to_first_content_token_ms,
+            Some(first)
+        );
+        let mut legacy = serde_json::to_value(tracker.get_timing_info()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("time_to_first_content_token_ms");
+        assert!(
+            serde_json::from_value::<TimingInfo>(legacy)
+                .unwrap()
+                .time_to_first_content_token_ms
+                .is_none()
+        );
+    }
 
     #[test]
     fn upstream_elapsed_is_added_once_to_the_arrival_age() {
@@ -911,6 +960,7 @@ mod tests {
             prefill_wait_time_ms: Some(1.0),
             prefill_time_ms: Some(2.0),
             ttft_ms: Some(3.0),
+            time_to_first_content_token_ms: None,
             total_time_ms: Some(999.0),
             kv_hit_rate: Some(0.5),
             router_queue_depth: Some(7),

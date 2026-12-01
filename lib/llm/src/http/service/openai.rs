@@ -5212,6 +5212,10 @@ async fn responses(
         });
 
     let mut request = context.map(|mut _req| chat_request);
+    request.insert(
+        crate::protocols::common::timing::CLIENT_STREAMING_CONTEXT_KEY,
+        streaming,
+    );
     if response_params.max_output_tokens.is_none() {
         request.insert(PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, true);
     }
