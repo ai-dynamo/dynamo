@@ -68,7 +68,6 @@ impl TritonEngineOptions {
         }
     }
 
-    /// Models in `classify_models` or `embeddings_models`.
     pub(crate) fn text_models(&self) -> impl Iterator<Item = &String> {
         self.classify_models.iter().chain(&self.embeddings_models)
     }
