@@ -13,7 +13,6 @@ use crate::{
         request_lease::{RequestAttemptLease, RequestAttemptRelease},
     },
     routing_policy::AttemptLease,
-    sync::indexer::ApproximateRequestLease,
 };
 use dynamo_admission::host::AbortCause;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
@@ -40,6 +39,7 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::{BookingHandle, RequestLifecycle};
 use dynamo_session_affinity::host::AffinityLease;
 use dynamo_slot_tracker::host::DecodeProgressUpdate;
+use dynamo_sync::indexer::ApproximateRequestLease;
 
 fn decode_progress_output_limit(request: &PreprocessedRequest, phase: RequestPhase) -> Option<u32> {
     let limit = request

@@ -65,7 +65,6 @@ use tracing::{self, Instrument};
 #[cfg(feature = "mm-routing")]
 use crate::preprocessor::media::MediaFetcherPolicy;
 use crate::preprocessor::media::{MediaLoader, max_data_url_bytes};
-use crate::sync::runtime_configs::RuntimeConfigWatch;
 use crate::tokenizers::Encoding;
 use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 use dynamo_frontend_protocols::worker::preprocessor::{
@@ -85,6 +84,7 @@ use dynamo_model_card::media_config::MediaDecoder;
 #[cfg(feature = "mm-routing")]
 use dynamo_model_card::model_card::ModelInfoType;
 use dynamo_model_card::model_card::{ModelDeploymentCard, ModelInfo, PromptFormatterArtifact};
+use dynamo_sync::runtime_configs::RuntimeConfigWatch;
 
 use dynamo_parsers::{
     ReasoningParser, ReasoningParserType, reasoning::ParserResult,

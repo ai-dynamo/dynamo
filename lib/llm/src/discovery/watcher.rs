@@ -26,10 +26,6 @@ use crate::{
     entrypoint::{self, ChatEngineFactoryCallback},
     kv_router::{EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, role_routing},
     preprocessor::OpenAIPreprocessor,
-    sync::{
-        load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext},
-        runtime_configs::RuntimeConfigWatch,
-    },
     worker_type::WorkerType,
 };
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
@@ -64,6 +60,10 @@ use dynamo_model_card::{
     model_card::ModelDeploymentCard,
     model_type::{ModelInput, ModelType},
     router_config::RouterConfig,
+};
+use dynamo_sync::{
+    load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext},
+    runtime_configs::RuntimeConfigWatch,
 };
 
 use super::readiness::normalize_legacy_prefill_topology;

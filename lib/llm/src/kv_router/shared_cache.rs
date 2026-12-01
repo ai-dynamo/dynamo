@@ -27,7 +27,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     kv_router::metrics::RoutingOverheadMetrics,
-    sync::runtime_configs::RuntimeConfigWatch,
     utils::zmq::{connect_sub_socket, multipart_message},
 };
 use dynamo_kv_events::residency::StorageTier;
@@ -38,6 +37,7 @@ use dynamo_kv_indexer::host::{
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_router_protocol::worker::WorkerId;
 use dynamo_scheduler::host::SharedKvCache;
+use dynamo_sync::runtime_configs::RuntimeConfigWatch;
 use dynamo_worker_selection::host::SharedCacheHits;
 
 const SGLANG_HICACHE_MOONCAKE_RUNTIME_KEY: &str = "sglang_hicache_mooncake";
