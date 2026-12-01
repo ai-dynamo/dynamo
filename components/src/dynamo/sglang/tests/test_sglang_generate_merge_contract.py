@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Contract between Dynamo's SGLang ``/generate`` join rules and installed SGLang.
+"""Contract between Dynamo's SGLang ``/generate`` rules and installed SGLang.
 
 The frontend joins SGLang's streamed chunks into one unary response, and joins
 prefill's prompt-side outputs into decode's response, using the rules in
-``lib/generate-formats/sglang/src/merge_rules.json``. Those rules copy SGLang code
-listed in the header of ``lib/generate-formats/sglang/src/merge.rs``.
+``lib/generate-formats/sglang/src/merge_rules.json``. The same file lists the
+request fields that keep a request on one worker (``migration``). Those rules
+copy SGLang code listed in the header of
+``lib/generate-formats/sglang/src/merge.rs``.
 
 These tests fail when an SGLang upgrade adds, renames, or changes a field the
 rules must know about. To fix a failure, read the upstream code named in
@@ -290,7 +292,7 @@ def test_migration_block_list_names_real_fields(
     for pointer in rules["migration"]["block_unless_default"]:
         name = pointer.removeprefix("/sampling_params/")
         known = sampling if name != pointer else request
-        if name.lstrip("/") not in known:
+        if name.lstrip("/").split("/")[0] not in known:
             unknown.append(pointer)
     assert not unknown, (
         f"Dynamo blocks migration on fields SGLang no longer has: {unknown}. "

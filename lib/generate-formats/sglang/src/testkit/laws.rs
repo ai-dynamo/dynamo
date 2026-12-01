@@ -362,21 +362,17 @@ impl Harness {
                         "a migratable request failed: {}",
                         reason
                     );
-                    // A lost terminal leaves the last delivered chunk unfinished.
-                    let unfinished = |chunks: &[Value]| -> Vec<Value> {
-                        let mut chunks = chunks.to_vec();
-                        if scenario.lose_terminal
-                            && let Some(meta) = chunks
-                                .last_mut()
-                                .and_then(|c| c.get_mut("meta_info"))
-                                .and_then(Value::as_object_mut)
-                        {
-                            meta.remove("finish_reason");
-                        }
-                        chunks
+                    // A lost terminal leaves the last delivered chunk unfinished,
+                    // so only its tokens are comparable.
+                    let n = match chunks.len() {
+                        n if scenario.lose_terminal && n > 0 && n == base_chunks.len() => n - 1,
+                        n => n,
                     };
-                    let prefix = base_chunks.get(..chunks.len()).unwrap_or(&base_chunks);
-                    prop_assert_eq!(unfinished(prefix), unfinished(chunks));
+                    prop_assert!(chunks.len() <= base_chunks.len());
+                    prop_assert_eq!(&chunks[..n], &base_chunks[..n]);
+                    if let (Some(last), Some(base)) = (chunks.get(n), base_chunks.get(n)) {
+                        prop_assert_eq!(&last["output_ids"], &base["output_ids"]);
+                    }
                 }
                 Outcome::Delivered { chunks, unary } if scenario.lose_terminal => {
                     // The final attempt is a synthetic finish.
@@ -432,12 +428,15 @@ impl Harness {
                 let fields = blocking_fields();
                 let (sampling, name, value) = fields[field.index(fields.len())].clone();
                 let mut scenario = scenario;
+                prop_assume!(self.shape.body(&scenario.request).is_some());
+                // Only the field under test may keep the request on one worker.
+                prop_assume!(self.migratable(&scenario));
                 if sampling && engine_default {
-                    if !scenario.engine_info.is_object() {
-                        scenario.engine_info = super::engine_info();
+                    let preferred = &mut scenario.engine_info["preferred_sampling_params"];
+                    if !preferred.is_object() {
+                        *preferred = json!({});
                     }
-                    scenario.engine_info["preferred_sampling_params"] =
-                        json!({ name.clone(): value });
+                    preferred[name.as_str()] = value;
                 } else {
                     let target = if sampling {
                         &mut scenario.request.extra_sampling

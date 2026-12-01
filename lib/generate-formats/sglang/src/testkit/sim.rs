@@ -144,12 +144,9 @@ pub fn stream(
         );
     }
     let sampling = body.get("sampling_params").and_then(Value::as_object);
-    // `--preferred-sampling-params` is a JSON string on the command line.
-    let preferred = match engine_info.get("preferred_sampling_params") {
-        Some(Value::String(json)) => serde_json::from_str(json).ok(),
-        other => other.cloned(),
-    }
-    .and_then(|p: Value| p.get("max_new_tokens").and_then(Value::as_u64));
+    let preferred = engine_info
+        .pointer("/preferred_sampling_params/max_new_tokens")
+        .and_then(Value::as_u64);
     let budget = sampling
         .and_then(|s| s.get("max_new_tokens"))
         .and_then(Value::as_u64)

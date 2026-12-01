@@ -828,9 +828,6 @@ fn omitted_max_tokens_default(
         .filter(|remaining| *remaining >= min_tokens.unwrap_or(0).max(1))
 }
 
-/// The node's one worker registration: the start listener's identity and
-/// limits, the least KV capacity of any listener, and DP ranks
-/// `[start_rank, start_rank + size)`.
 /// What the frontend's SGLang format needs to continue migrated requests.
 /// All listeners of a node share one engine launch, so one listener's
 /// settings describe them all.
@@ -848,6 +845,9 @@ fn generate_engine_info(engine: Option<&EngineInfo>) -> serde_json::Value {
     })
 }
 
+/// The node's one worker registration: the start listener's identity and
+/// limits, the least KV capacity of any listener, and DP ranks
+/// `[start_rank, start_rank + size)`.
 fn build_engine_config(
     node: &NodeInfo,
     mode: DisaggregationMode,

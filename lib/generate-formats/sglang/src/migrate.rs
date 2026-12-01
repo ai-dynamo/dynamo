@@ -52,23 +52,38 @@ fn is_default(value: &Value, default: &Value) -> bool {
     }
 }
 
-/// The value SGLang uses for `pointer`: the request's sampling fields
-/// overlay the engine's preferred ones.
-fn effective<'a>(
+/// What admission reads from one request: its body, its sampling fields,
+/// and the engine's preferred sampling values.
+struct Effective<'a> {
     body: &'a Map<String, Value>,
-    preferred: Option<&'a Map<String, Value>>,
-    pointer: &str,
-) -> Option<&'a Value> {
-    if let Some(key) = pointer.strip_prefix("/sampling_params/") {
-        return body
-            .get("sampling_params")
-            .and_then(Value::as_object)
-            .and_then(|sampling| sampling.get(key))
-            .or_else(|| preferred?.get(key));
+    sampling: Option<&'a Value>,
+    preferred: Option<&'a Value>,
+}
+
+impl<'a> Effective<'a> {
+    /// The value SGLang uses for `pointer`: each sampling field of the
+    /// request replaces the engine's preferred one.
+    fn get(&self, pointer: &str) -> Option<&'a Value> {
+        let (top, rest) = split_pointer(pointer)?;
+        if top == "sampling_params" && !rest.is_empty() {
+            let (field, _) = split_pointer(rest)?;
+            let from = match self.sampling {
+                Some(sampling) if sampling.get(&field).is_some() => sampling,
+                _ => self.preferred?,
+            };
+            return from.pointer(rest);
+        }
+        self.body.get(&top)?.pointer(rest)
     }
-    let mut keys = pointer.split('/').skip(1);
-    let first = body.get(keys.next()?)?;
-    keys.try_fold(first, |value, key| value.get(key))
+}
+
+/// The first key of a JSON pointer, unescaped, and the rest of the pointer.
+fn split_pointer(pointer: &str) -> Option<(String, &str)> {
+    let pointer = pointer.strip_prefix('/')?;
+    let (key, rest) = pointer
+        .find('/')
+        .map_or((pointer, ""), |i| pointer.split_at(i));
+    Some((key.replace("~1", "/").replace("~0", "~"), rest))
 }
 
 /// The remaining budgets of one request, for later attempts.
@@ -89,21 +104,45 @@ impl Continuation {
         let Some(info) = engine_info.as_object() else {
             return Err("the worker does not advertise its engine settings".into());
         };
-        if info.get("skip_tokenizer_init") != Some(&Value::Bool(true)) {
-            return Err("the engine detokenizes, and text cannot continue across workers".into());
+        match info.get("skip_tokenizer_init") {
+            Some(Value::Bool(true)) => {}
+            Some(Value::Bool(false)) => {
+                return Err(
+                    "the engine detokenizes, and text cannot continue across workers".into(),
+                );
+            }
+            _ => return Err("the worker does not report `skip_tokenizer_init`".into()),
         }
         let preferred = match info.get("preferred_sampling_params") {
             None | Some(Value::Null) => None,
-            Some(Value::Object(preferred)) => Some(preferred),
+            Some(preferred @ Value::Object(_)) => Some(preferred),
             Some(_) => return Err("preferred_sampling_params is not an object".into()),
+        };
+        let effective = Effective {
+            body,
+            sampling: body.get("sampling_params"),
+            preferred,
+        };
+        let max_new_tokens = match effective.get("/sampling_params/max_new_tokens") {
+            Some(value) => value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or("max_new_tokens has no finite migration budget")?,
+            // The default is a launch setting that only the engine knows.
+            None => return Err("max_new_tokens is omitted and the engine owns its default".into()),
+        };
+        let min_new_tokens = match effective.get("/sampling_params/min_new_tokens") {
+            None | Some(Value::Null) => 0,
+            Some(value) => value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or("min_new_tokens is not a non-negative integer")?,
         };
         if let Some(pointer) = rules
             .migration
             .block_unless_default
             .iter()
-            .find(|(p, default)| {
-                effective(body, preferred, p).is_some_and(|v| !is_default(v, default))
-            })
+            .find(|(p, default)| effective.get(p).is_some_and(|v| !is_default(v, default)))
             .map(|(p, _)| p)
         {
             return Err(format!(
@@ -116,21 +155,6 @@ impl Continuation {
         {
             return Err(format!("`{flag}` is not classified for migration"));
         }
-        let max_new_tokens = match effective(body, preferred, "/sampling_params/max_new_tokens") {
-            Some(value) => value
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or("max_new_tokens has no finite migration budget")?,
-            // The default is a launch setting that only the engine knows.
-            None => return Err("max_new_tokens is omitted and the engine owns its default".into()),
-        };
-        let min_new_tokens = match effective(body, preferred, "/sampling_params/min_new_tokens") {
-            None | Some(Value::Null) => 0,
-            Some(value) => value
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or("min_new_tokens is not a non-negative integer")?,
-        };
         Ok(Self {
             max_new_tokens,
             min_new_tokens,
@@ -232,6 +256,28 @@ mod tests {
                 assert!(continuation(body, info(preferred)).is_err(), "{pointer}");
             }
         }
+    }
+
+    #[test]
+    fn nested_pointers_resolve_like_sglangs_overlay() {
+        let body = json!({"sampling_params": {"custom_params": {"a": 1}}, "x/y": {"z": 2}});
+        let preferred = json!({"custom_params": {"b": 3}, "temperature": 0.5});
+        let effective = Effective {
+            body: body.as_object().unwrap(),
+            sampling: body.get("sampling_params"),
+            preferred: Some(&preferred),
+        };
+        assert_eq!(
+            effective.get("/sampling_params/custom_params/a"),
+            Some(&json!(1))
+        );
+        // The request's map replaces the preferred one as a whole.
+        assert_eq!(effective.get("/sampling_params/custom_params/b"), None);
+        assert_eq!(
+            effective.get("/sampling_params/temperature"),
+            Some(&json!(0.5))
+        );
+        assert_eq!(effective.get("/x~1y/z"), Some(&json!(2)));
     }
 
     #[test]

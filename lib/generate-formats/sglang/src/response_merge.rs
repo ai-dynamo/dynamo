@@ -22,6 +22,7 @@ use dynamo_llm::protocols::response_merge::PrefillNeed;
 use crate::{ClientCodec, Native};
 
 /// How one response field behaves across chunks, P/D, and migration.
+/// `Attempt` must stay the last variant: [`RuleSet`] indexes by class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldClass {
@@ -81,7 +82,11 @@ struct RulesFile {
     other_request_flags: Vec<String>,
 }
 
+/// The number of field classes; `Attempt` is the last.
 const CLASSES: usize = FieldClass::Attempt as usize + 1;
+
+/// Values of one class taken from a response, by field index.
+type Snapshot = Vec<(usize, Value)>;
 
 /// One format's join table. Fields without a class keep the last value.
 pub struct RuleSet {
@@ -93,7 +98,7 @@ pub struct RuleSet {
     request_flags: BTreeSet<String>,
     /// No snapshot field is nested in another, so a snapshot can move its
     /// values out of a chunk.
-    disjoint_snapshots: bool,
+    has_disjoint_snapshots: bool,
 }
 
 impl RuleSet {
@@ -128,7 +133,7 @@ impl RuleSet {
                 && inner.parent[..outer.parent.len()] == outer.parent[..]
                 && inner.parent[outer.parent.len()] == outer.key
         };
-        let disjoint_snapshots = !snapshots.iter().enumerate().any(|(i, a)| {
+        let has_disjoint_snapshots = !snapshots.iter().enumerate().any(|(i, a)| {
             snapshots[i + 1..]
                 .iter()
                 .any(|b| nests(a, b) || nests(b, a))
@@ -145,11 +150,12 @@ impl RuleSet {
             by_class,
             prefill_flags,
             request_flags,
-            disjoint_snapshots,
+            has_disjoint_snapshots,
         }
     }
 
-    /// Parse `{"fields": {pointer: class}, "prefill_request_flags": {...}}`.
+    /// Parse `{"fields": {pointer: class}, "prefill_request_flags": {...},
+    /// "other_request_flags": [...]}`.
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
         let file: RulesFile = serde_json::from_str(json)?;
         Ok(Self::new(file.fields, file.prefill_request_flags)
@@ -308,28 +314,48 @@ impl RuleSet {
     /// `from`'s values for one class, moved out when no snapshot field nests
     /// in another. Taken once per request, from a value about to be dropped
     /// or replaced.
-    fn capture(&self, class: FieldClass, from: &mut Value) -> Option<Value> {
-        let mut captured = Value::Object(Map::new());
-        let mut any = false;
-        for field in self.of(class) {
-            let Some(parent) = object(from, &field.parent) else {
+    fn capture(&self, class: FieldClass, from: &mut Value) -> Option<Snapshot> {
+        let snapshot: Snapshot = self.by_class[class as usize]
+            .iter()
+            .filter_map(|&index| {
+                let field = &self.fields[index];
+                let parent = object(from, &field.parent)?;
+                let value = if self.has_disjoint_snapshots {
+                    parent.remove(&field.key)
+                } else {
+                    parent.get(&field.key).cloned()
+                }?;
+                Some((index, value))
+            })
+            .collect();
+        (!snapshot.is_empty()).then_some(snapshot)
+    }
+
+    /// Swap `snapshot`'s values into `target`; swapping again restores both.
+    /// With `present_only`, fields that `target` does not carry are skipped.
+    fn swap_snapshot(&self, snapshot: &mut Snapshot, target: &mut Value, present_only: bool) {
+        for (index, value) in snapshot {
+            let field = &self.fields[*index];
+            let Some(to) = object(target, &field.parent) else {
                 continue;
             };
-            let value = if self.disjoint_snapshots {
-                parent.remove(&field.key)
-            } else {
-                parent.get(&field.key).cloned()
-            };
-            let Some(value) = value else {
+            if present_only && !to.contains_key(&field.key) {
                 continue;
-            };
-            // `captured` holds only objects on these paths, so this is `Some`.
-            if let Some(target) = object_or_insert(&mut captured, &field.parent) {
-                target.insert(field.key.clone(), value);
-                any = true;
             }
+            std::mem::swap(value, slot(to, &field.key));
         }
-        any.then_some(captured)
+    }
+
+    /// Whether `value` carries a non-empty value of `class`.
+    fn has_nonempty(&self, class: FieldClass, value: &Value) -> bool {
+        self.of(class).any(|field| {
+            lookup(value, field).is_some_and(|v| match v {
+                Value::Null => false,
+                Value::Array(values) => !values.is_empty(),
+                Value::String(text) => !text.is_empty(),
+                _ => true,
+            })
+        })
     }
 
     fn has(&self, class: FieldClass, value: &Value) -> bool {
@@ -481,13 +507,16 @@ pub struct Assembler<C = Native> {
     codec: Arc<C>,
     rules: Arc<RuleSet>,
     /// The request can migrate, so keep what a retry needs.
-    migratable: bool,
+    is_migratable: bool,
     /// The first attempt's snapshots are taken.
-    captured: bool,
+    has_snapshots: bool,
     prefill: Option<Value>,
     /// Prompt values from the first attempt, without P/D.
-    prompt: Option<Value>,
-    first: Option<Value>,
+    prompt: Option<Snapshot>,
+    first: Option<Snapshot>,
+    /// Whether the first attempt's later chunks repeat its prompt values, as
+    /// SGLang's Python server does; its Rust server sends them once.
+    prompt_repeats: Option<bool>,
     /// Earlier attempts' cumulative counts, and the current attempt's; empty
     /// when the request cannot migrate.
     offsets: Vec<u64>,
@@ -515,8 +544,9 @@ impl<C: ClientCodec> Assembler<C> {
         Self {
             codec,
             rules,
-            migratable,
-            captured: false,
+            is_migratable: migratable,
+            has_snapshots: false,
+            prompt_repeats: None,
             prefill: None,
             prompt: None,
             first: None,
@@ -564,8 +594,8 @@ impl<C: ClientCodec> Assembler<C> {
     /// Take the first attempt's snapshots, once. Until a token is delivered,
     /// a retry's prompt is the client's, so its values serve as well.
     fn capture_attempt(&mut self, chunk: &mut Value) {
-        if self.migratable && !self.captured && self.delivered == 0 {
-            self.captured = true;
+        if self.is_migratable && !self.has_snapshots && self.delivered == 0 {
+            self.has_snapshots = true;
             self.first = self.rules.capture(FieldClass::FirstAttempt, chunk);
             if self.prefill.is_none() {
                 self.prompt = self.rules.capture(FieldClass::Prompt, chunk);
@@ -582,11 +612,15 @@ impl<C: ClientCodec> Assembler<C> {
             } else {
                 self.rules.join_prefill(prefill, chunk, self.codec.as_ref());
             }
-        } else if retry && let Some(prompt) = &mut self.prompt {
-            self.rules.swap(FieldClass::Prompt, prompt, chunk);
+        } else if retry
+            && self.prompt_repeats != Some(false)
+            && let Some(prompt) = &mut self.prompt
+        {
+            self.rules.swap_snapshot(prompt, chunk, false);
         }
+        // A retry reports these on the same chunks as the first attempt.
         if retry && let Some(first) = &mut self.first {
-            self.rules.swap(FieldClass::FirstAttempt, first, chunk);
+            self.rules.swap_snapshot(first, chunk, true);
         }
         if retry && !undo {
             self.rules.add_offsets(&self.offsets, self.delivered, chunk);
@@ -600,6 +634,9 @@ impl<C: ClientCodec> Assembler<C> {
         self.apply(&mut chunk, false);
         let rendered = render(&chunk);
         self.apply(&mut chunk, true);
+        if self.has_snapshots && self.attempt == 0 && self.prompt_repeats.is_none() {
+            self.prompt_repeats = Some(self.rules.has_nonempty(FieldClass::Prompt, &chunk));
+        }
         // The chunk is dropped next, so the snapshot can take its values.
         self.capture_attempt(&mut chunk);
         rendered
@@ -617,6 +654,8 @@ impl<C: ClientCodec> Assembler<C> {
     /// Unary: the joined response, or `None` when no chunk arrived.
     pub fn finish(&mut self) -> Option<Value> {
         let mut response = self.joined.take()?;
+        // The unary response carries each prompt value once.
+        self.prompt_repeats = None;
         self.apply(&mut response, false);
         Some(response)
     }
@@ -671,14 +710,37 @@ mod tests {
             let chunk = json!({"meta": {"count": 7, "prompt": values}, "output_ids": [1]});
             let mut assembler = Assembler::new(Arc::new(rules), true);
             prop_assert_eq!(assembler.render(chunk.clone(), Clone::clone), chunk.clone());
-            let expected_first = if overlap { json!({"meta": chunk["meta"]}) } else { json!({"meta": {"count": 7}}) };
-            prop_assert_eq!(assembler.first.as_ref(), Some(&expected_first));
-            prop_assert_eq!(assembler.prompt.as_ref(), Some(&json!({"meta": {"prompt": chunk["meta"]["prompt"]}})));
             assembler.migrate(1);
             let retry = json!({"meta": {"count": 99, "prompt": []}, "output_ids": [2]});
             let rendered = assembler.render(retry, Clone::clone);
             prop_assert_eq!(&rendered["meta"], &chunk["meta"]);
             prop_assert_eq!(&rendered["output_ids"], &json!([2]));
+        }
+
+        /// SGLang's Rust server sends prompt values on the first chunk only;
+        /// a retry does not repeat them on every chunk.
+        #[test]
+        fn retries_send_prompt_values_as_often_as_the_first_attempt(
+            values in prop::collection::vec(any::<u32>(), 1..8),
+            repeats in any::<bool>(),
+        ) {
+            let rules = RuleSet::new([
+                ("/meta/count".into(), FieldClass::FirstAttempt),
+                ("/meta/prompt".into(), FieldClass::Prompt),
+            ], PrefillFlags::default());
+            let first = json!({"meta": {"count": 7, "prompt": values}, "output_ids": [1]});
+            let later = if repeats { first["meta"]["prompt"].clone() } else { json!([]) };
+            let second = json!({"meta": {"count": 7, "prompt": later}, "output_ids": [2]});
+            let mut assembler = Assembler::new(Arc::new(rules), true);
+            assembler.render(first.clone(), |_| {});
+            assembler.render(second.clone(), |_| {});
+            assembler.migrate(2);
+            let retry = json!({"meta": {"count": 99, "prompt": []}, "output_ids": [3]});
+            let rendered = assembler.render(retry, Clone::clone);
+            prop_assert_eq!(&rendered["meta"], &second["meta"]);
+            // A retry chunk without the field gets no snapshot value.
+            let bare = assembler.render(json!({"meta": {}, "output_ids": [4]}), Clone::clone);
+            prop_assert_eq!(bare.pointer("/meta/count"), None);
         }
 
         #[test]
