@@ -627,6 +627,41 @@ def test_build_dgd_config_shapes_multinode_worker_resources() -> None:
     assert decode_component.get("multinode") is None
 
 
+def test_build_dgd_config_vllm_dep_keeps_multinode_worker_resources() -> None:
+    """vLLM engine-managed DP ranks remain one multinode worker."""
+    modifier = CONFIG_MODIFIERS["vllm"]
+    dgd_config = modifier.build_dgd_config(
+        mode="disagg",
+        model_name="test/model",
+        image="nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.1.1",
+        prefill_cli_args=[
+            "--tensor-parallel-size",
+            "1",
+            "--pipeline-parallel-size",
+            "1",
+            "--data-parallel-size",
+            "16",
+            "--enable-expert-parallel",
+        ],
+        prefill_replicas=1,
+        prefill_gpus=16,
+        decode_cli_args=["--tensor-parallel-size", "8"],
+        decode_replicas=1,
+        decode_gpus=8,
+        num_gpus_per_node=8,
+    )
+
+    prefill_component = _component_by_type(dgd_config, "prefill")
+    prefill_container = _main_container(prefill_component)
+    prefill_args = prefill_container["args"]
+
+    assert prefill_args[prefill_args.index("--tensor-parallel-size") + 1] == "1"
+    assert prefill_args[prefill_args.index("--pipeline-parallel-size") + 1] == "1"
+    assert prefill_args[prefill_args.index("--data-parallel-size") + 1] == "16"
+    assert prefill_container["resources"]["limits"]["nvidia.com/gpu"] == "8"
+    assert prefill_component["multinode"] == {"nodeCount": 2}
+
+
 def test_build_dgd_config_sglang_prefill_mrr_one_sets_dp_safe_cuda_graph_bs() -> None:
     """SGLang prefill capture bs must remain valid with DP attention."""
     modifier = CONFIG_MODIFIERS["sglang"]

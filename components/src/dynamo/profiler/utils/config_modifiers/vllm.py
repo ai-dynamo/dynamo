@@ -107,6 +107,8 @@ def _remove_disaggregation_mode_args(args: list[str]) -> list[str]:
 
 class VllmV1ConfigModifier(BaseConfigModifier):
     BACKEND = "vllm"
+    # vLLM DP ranks share one physical worker group rather than DGD replicas.
+    DATA_PARALLEL_USES_WORKER_GPU_COUNT = True
     # vllm uses a different arg for model path
     WORKER_MODEL_PATH_ARG = "--model"
     # vllm reads the context window cap from --max-model-len
