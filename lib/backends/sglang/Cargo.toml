@@ -18,8 +18,10 @@ testkit = ["dep:proptest"]
 [dependencies]
 dynamo-backend-common = { workspace = true }
 dynamo-error = { workspace = true, features = ["http"] }
+dynamo-frontend-protocols = { workspace = true }
 dynamo-llm = { workspace = true }
 dynamo-metrics = { workspace = true }
+dynamo-model-card = { workspace = true }
 dynamo-protocols = { workspace = true }
 dynamo-runtime = { workspace = true }
 dynamo-sidecar-common = { workspace = true, features = ["tonic-v14"] }

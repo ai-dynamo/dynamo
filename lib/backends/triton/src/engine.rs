@@ -4,7 +4,8 @@
 use async_trait::async_trait;
 use dynamo_backend_common::error::invalid_argument;
 use dynamo_backend_common::{DynamoError, EngineConfig, GenerateContext, RawEngine, WorkerConfig};
-use dynamo_llm::protocols::tensor::{NvCreateTensorRequest, TensorModelConfig};
+use dynamo_frontend_protocols::tensor::NvCreateTensorRequest;
+use dynamo_model_card::tensor_model::TensorModelConfig;
 use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use futures::stream::BoxStream;
 
@@ -170,10 +171,10 @@ impl RawEngine for TritonModelEngine {
 #[cfg(test)]
 mod tests {
     use dynamo_backend_common::{BackendError, ErrorType, GenerateContext, RawEngine};
-    use dynamo_llm::protocols::tensor::{
-        DataType, FlattenTensor, NvCreateTensorRequest, NvCreateTensorResponse, Tensor,
-        TensorMetadata,
+    use dynamo_frontend_protocols::tensor::{
+        FlattenTensor, NvCreateTensorRequest, NvCreateTensorResponse, Tensor,
     };
+    use dynamo_model_card::tensor_model::{DataType, TensorMetadata};
     use futures::StreamExt;
     use serde_json::json;
 

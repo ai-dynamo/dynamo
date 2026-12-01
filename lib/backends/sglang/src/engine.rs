@@ -15,7 +15,7 @@ use dynamo_backend_common::{
     KvEventSource, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, ModelInput,
     PreprocessedRequest, WorkerConfig, usage,
 };
-use dynamo_llm::local_model::runtime_config::{
+use dynamo_model_card::local_model::runtime_config::{
     TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
 };
 use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
@@ -124,8 +124,7 @@ impl SglangEngineOptions {
 
     /// Reject settings this engine cannot serve, before contacting SGLang.
     pub fn validate(&self) -> Result<(), DynamoError> {
-        // A deadline the clock cannot represent, such as `Duration::MAX`.
-        client::startup_deadline(self.transport.startup_deadline)?;
+        self.transport.validate()?;
         if self.worker.route_to_encoder {
             return Err(client::invalid_argument(
                 "route-to-encoder is not supported by the SGLang sidecar",
@@ -925,7 +924,7 @@ mod tests {
 
     use dynamo_backend_common::args::StructuralTagFlag;
     use dynamo_backend_common::{BackendError, DynamoError, ErrorType, ModelInput, WorkerConfig};
-    use dynamo_llm::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
+    use dynamo_model_card::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
     use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
     use serde_json::json;
 
@@ -1170,6 +1169,22 @@ mod tests {
             ErrorType::Backend(BackendError::InvalidArgument)
         );
         assert!(error.to_string().contains("gRPC startup deadline"));
+    }
+
+    #[tokio::test]
+    async fn zero_retry_interval_is_rejected_before_discovery() {
+        let mut options = options();
+        options.transport.retry_interval = Duration::ZERO;
+        // Reaching discovery would retry the fixture's unanswered endpoint
+        // without a pause until the startup deadline.
+        let Err(error) = SglangEngine::connect(options).await else {
+            panic!("a zero retry interval must be rejected");
+        };
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert!(error.to_string().contains("retry_interval"), "{error}");
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::{Context, ensure};
 use dynamo_backend_common::{DisaggregationMode, ModelInput, RawEngine, WorkerConfig};
 use dynamo_llm::grpc::service::kserve::inference;
-use dynamo_llm::protocols::tensor::TensorModelConfig;
+use dynamo_model_card::tensor_model::TensorModelConfig;
 use prost::Message;
 use sha2::{Digest, Sha256};
 

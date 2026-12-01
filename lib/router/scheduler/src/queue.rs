@@ -58,6 +58,7 @@ use dynamo_admission::{PolicyQueue, QueueMetadata, QueueSnapshot};
 use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_indexer::ResidentBlockCountsHandle;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
+use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::PrefillLoadHint;
 pub use dynamo_slot_tracker::SchedulerBookingDescriptor;
 use dynamo_slot_tracker::host::BusyThresholdsHostExt;
@@ -167,6 +168,16 @@ impl QueuedRequest {
     fn dispatch_head<'a>(&'a self, policy_class: &'a str) -> DispatchHead<'a> {
         dispatch_head_of(&self.request, policy_class, self.enqueue_at)
     }
+
+    /// The affinity target admission selects under: the dispatch gate's last `Go` target
+    /// unless the caller pinned a worker, else the request's own.
+    fn affinity_target(&self) -> Option<WorkerAffinityTarget> {
+        self.gate_target
+            .get()
+            .filter(|_| self.request.pinned_worker.is_none())
+            .map(Into::into)
+            .or(self.request.affinity_target)
+    }
 }
 
 /// The view a dispatch gate is shown of `request` at the head of the `policy_class` queue,
@@ -256,9 +267,12 @@ struct QueueEligibility {
 }
 
 impl QueueEligibility {
+    /// `affinity_target` is the one `request` selects under: its own, or for a queued head
+    /// the dispatch gate's.
     fn with<C: WorkerConfigLike, R>(
         &self,
         request: &SchedulingRequest,
+        affinity_target: Option<WorkerAffinityTarget>,
         workers: &watch::Receiver<HashMap<WorkerId, C>>,
         full_ranks: &FullRankCounts,
         selection: bool,
@@ -271,7 +285,7 @@ impl QueueEligibility {
         ) -> R,
     ) -> R {
         let available = self.available.as_ref().and_then(|ids| ids.get(request));
-        let exclusive = self.exclusive && request.affinity_target.is_some();
+        let exclusive = self.exclusive && affinity_target.is_some();
         let overloaded = if selection || exclusive {
             self.overloaded.as_ref().and_then(|provider| provider())
         } else {
@@ -288,7 +302,7 @@ impl QueueEligibility {
             eligibility = eligibility.with_full_worker_ranks(full_ranks);
         }
         if self.exclusive
-            && let Some(target) = request.affinity_target
+            && let Some(target) = affinity_target
             && eligibility.affinity_target_is_eligible(&workers, target)
         {
             eligibility = eligibility.with_affinity_target(target);
@@ -1098,6 +1112,7 @@ impl<
         }
         self.eligibility.with(
             request,
+            request.affinity_target,
             &self.workers_with_configs,
             &full_ranks,
             false,
@@ -3283,6 +3298,80 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn keyed_exclusive_affinity_head_falls_back_from_a_target_past_reject_thresholds() {
+        let a = WorkerWithDpRank::new(0, 0);
+        let b = WorkerWithDpRank::new(1, 0);
+        // A rank past 32 tokens, half its prefill budget, is over the class limit and over
+        // the host's reject threshold.
+        let (queue, _slots, _configs) = make_queue_with_profile_sender_and_reject(
+            2,
+            16,
+            64,
+            PolicyProfile::synthetic(Some(0.5), RouterQueuePolicy::Fcfs),
+            Some(Arc::new(half_budget_reject)),
+        );
+        let (mut held, held_rx) = make_request("held-a", 48);
+        held.pinned_worker = Some(a);
+        queue.enqueue(held).await;
+        assert_eq!(held_rx.await.unwrap().unwrap().best_worker, a);
+
+        // The classifier's lane key takes the head out of the affinity lanes. Its target
+        // is host-full, so it may go to the idle worker.
+        let (mut keyed, mut keyed_rx) = make_request("keyed", 16);
+        keyed.affinity_target = Some(a.into());
+        in_session(&mut keyed, "session");
+        queue.enqueue_keyed_by_session_for_test(keyed).await;
+        assert_eq!(keyed_rx.try_recv().unwrap().unwrap().best_worker, b);
+        assert_eq!(queue.pending_count(), 0);
+    }
+
+    /// A gate that sends every head to one worker.
+    struct TargetGate(WorkerWithDpRank);
+
+    impl DispatchGate for TargetGate {
+        fn check(&self, _head: &DispatchHead<'_>) -> DispatchDecision {
+            DispatchDecision::Go {
+                target: Some(self.0),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn exclusive_affinity_head_queues_on_the_gate_target_not_its_own() {
+        let a = WorkerWithDpRank::new(0, 0);
+        let b = WorkerWithDpRank::new(1, 0);
+        // The request's own target is `a` and the gate names `b`. A rank past 32 tokens,
+        // half its prefill budget, is over the class limit.
+        for full in [a, b] {
+            let (queue, _slots, _configs) = make_queue_with_profile_sender_and_reject(
+                2,
+                16,
+                64,
+                PolicyProfile::synthetic(Some(0.5), RouterQueuePolicy::Fcfs),
+                None,
+            );
+            assert!(queue.install_dispatch_gate(Arc::new(TargetGate(b))));
+            let (mut held, held_rx) = make_request("held", 48);
+            held.pinned_worker = Some(full);
+            queue.enqueue(held).await;
+            assert_eq!(held_rx.await.unwrap().unwrap().best_worker, full);
+
+            let (mut request, mut rx) = make_request("request", 16);
+            request.affinity_target = Some(a.into());
+            queue.enqueue(request).await;
+            if full == a {
+                assert_eq!(rx.try_recv().unwrap().unwrap().best_worker, b);
+            } else {
+                assert!(matches!(
+                    rx.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                assert_eq!(queue.pending_count(), 1);
+            }
+        }
+    }
+
     /// A gate that holds every head without a deadline and counts how often it is asked.
     struct CountingHoldGate {
         checks: AtomicUsize,
@@ -3870,6 +3959,24 @@ mod tests {
             rx.await.unwrap().unwrap().best_worker,
             WorkerWithDpRank::new(1, 0)
         );
+        assert_eq!(prepared_queue.prepared_selections(), 0);
+    }
+
+    #[tokio::test]
+    async fn prepared_rows_are_rebuilt_when_the_gate_changes_an_exclusive_affinity_target() {
+        let prepared_queue = make_prepared_queue_with(2, 1, true, Box::new(LeastLoaded));
+        let queue = &prepared_queue.queue;
+        let gate_target = WorkerWithDpRank::new(1, 0);
+        assert!(queue.install_dispatch_gate(Arc::new(TargetGate(gate_target))));
+
+        // Preparation held only worker 0's rows. Both workers are idle, and the gate sends
+        // the request to worker 1 in the turn it arrives.
+        let (mut request, rx) = make_request("request", 16);
+        request.affinity_target = Some(dynamo_session_affinity::WorkerAffinityTarget::new(0, None));
+        let prepared = queue.prepare_candidates(&request);
+        assert!(prepared.is_some());
+        enqueue_prepared(queue, request, prepared).await;
+        assert_eq!(rx.await.unwrap().unwrap().best_worker, gate_target);
         assert_eq!(prepared_queue.prepared_selections(), 0);
     }
 

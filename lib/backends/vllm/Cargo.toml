@@ -18,7 +18,9 @@ mm-routing = ["dynamo-llm/mm-routing"]
 [dependencies]
 dynamo-backend-common = { workspace = true }
 dynamo-error = { workspace = true, features = ["http"] }
+dynamo-frontend-protocols = { workspace = true }
 dynamo-metrics = { workspace = true }
+dynamo-model-card = { workspace = true }
 dynamo-kv-events = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
 dynamo-llm = { workspace = true }

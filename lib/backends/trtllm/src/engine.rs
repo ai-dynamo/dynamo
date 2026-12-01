@@ -293,7 +293,6 @@ impl TrtllmEngine {
             // Framework wiring is available; discovered source declarations
             // independently decide whether any event or metrics work starts.
             enable_kv_routing: true,
-            disaggregation_mode: mode,
             route_to_encoder: false,
             ..base
         };

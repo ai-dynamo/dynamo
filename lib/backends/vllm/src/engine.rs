@@ -98,9 +98,9 @@ impl VllmEngineOptions {
 
     /// Reject settings this engine cannot serve, before contacting vLLM.
     pub fn validate(&self) -> Result<(), DynamoError> {
-        // Reject overflow before runtime connections, but start the actual
-        // engine deadline only when discovery starts.
-        client::startup_deadline(self.transport.startup_deadline)?;
+        // Reject a bad transport before runtime connections; the actual
+        // engine deadline starts only when discovery starts.
+        self.transport.validate()?;
         self.rl_admin_base_url()?;
         Ok(())
     }
@@ -775,7 +775,7 @@ impl LLMEngine for VllmEngine {
             // vLLM applies the tool grammar after reasoning ends, so the
             // frontend must not include a second reasoning phase in it.
             engine_config.runtime_data.insert(
-                dynamo_llm::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY.to_string(),
+                dynamo_model_card::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY.to_string(),
                 Value::Bool(true),
             );
         }
@@ -1282,8 +1282,8 @@ async fn resolve_routing_image_token_id(
     model: &DiscoveredModel,
     startup_deadline: Instant,
 ) -> Option<u32> {
-    use dynamo_llm::local_model::LocalModel;
     use dynamo_llm::preprocessor::mm_routing::image::resolve_exact_routing_image_token_id;
+    use dynamo_model_card::local_model::LocalModel;
     use std::path::PathBuf;
     use tokio::time::timeout_at;
 
@@ -1530,9 +1530,8 @@ mod tests {
     use crate::test_fixtures::{minimal_request, model_info, server_info};
 
     use dynamo_backend_common::{BackendError, ErrorType};
-    use dynamo_llm::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
+    use dynamo_model_card::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
 
-    /// Options with only the gRPC endpoint set.
     fn base_options() -> VllmEngineOptions {
         VllmEngineOptions::new(GrpcEndpoint::parse("127.0.0.1:12345", "--grpc-endpoint").unwrap())
     }
@@ -1652,6 +1651,18 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn zero_retry_interval_is_rejected() {
+        let mut options = base_options();
+        options.transport.retry_interval = std::time::Duration::ZERO;
+        let error = options.validate().unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert!(error.to_string().contains("retry_interval"), "{error}");
     }
 
     #[test]
