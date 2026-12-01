@@ -4,8 +4,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use anyhow::{Context, ensure};
-use dynamo_backend_common::{DisaggregationMode, ModelInput, RawEngine, WorkerConfig};
+use dynamo_backend_common::error::{cannot_connect, invalid_argument};
+use dynamo_backend_common::{DisaggregationMode, DynamoError, ModelInput, RawEngine, WorkerConfig};
 use dynamo_llm::grpc::service::kserve::inference;
 use dynamo_model_card::tensor_model::TensorModelConfig;
 use prost::Message;
@@ -19,9 +19,10 @@ use crate::pooling::{Classify, Embeddings, TextEngine, TextModel, TextTask};
 ///
 /// Waits for every enabled transport to become ready, up to `transport.startup_deadline`.
 /// Fails when Triton has no model to serve, or when a named model is decoupled or does not fit its classify or embeddings task.
+/// A model that is not ready is a `CannotConnect` error; options that Triton's models cannot serve are `InvalidArgument`.
 pub async fn connect(
     options: TritonEngineOptions,
-) -> anyhow::Result<Vec<(Arc<dyn RawEngine>, WorkerConfig)>> {
+) -> Result<Vec<(Arc<dyn RawEngine>, WorkerConfig)>, DynamoError> {
     options.validate()?;
     tracing::info!(
         grpc_endpoint = options
@@ -42,7 +43,9 @@ pub async fn connect(
     .await?;
     tracing::info!(protocols = ?client.protocols(), "Connected to Triton");
     let models = discover_models(&options, &client).await?;
-    ensure!(!models.is_empty(), "Triton has no ready models to register");
+    if models.is_empty() {
+        return Err(cannot_connect("Triton has no ready models to register"));
+    }
 
     let mut configs = Vec::with_capacity(models.len());
     for model in models {
@@ -54,10 +57,11 @@ pub async fn connect(
         }
         configs.push((model, config));
     }
-    ensure!(
-        !configs.is_empty(),
-        "Triton has no models to register: every ready model is decoupled"
-    );
+    if configs.is_empty() {
+        return Err(invalid_argument(
+            "Triton has no models to register: every ready model is decoupled",
+        ));
+    }
 
     let mut engines = Vec::with_capacity(configs.len());
     let (mut tensor_models, mut classify_models, mut embeddings_models) = (0usize, 0usize, 0usize);
@@ -138,15 +142,16 @@ fn is_decoupled(config: &inference::ModelConfig) -> bool {
 ///
 /// The sidecar sends unary inference requests, which Triton rejects for decoupled models.
 /// A decoupled model named on the command line is an error; one found by auto-discovery is skipped with a warning.
-fn serves_model(model: &str, decoupled: bool, named: bool) -> anyhow::Result<bool> {
+fn serves_model(model: &str, decoupled: bool, named: bool) -> Result<bool, DynamoError> {
     if !decoupled {
         return Ok(true);
     }
-    ensure!(
-        !named,
-        "Triton model '{model}' is decoupled, and the sidecar only supports unary inference; \
-         remove it from --export, --classify, and --embeddings"
-    );
+    if named {
+        return Err(invalid_argument(format!(
+            "Triton model '{model}' is decoupled, and the sidecar only supports unary inference; \
+             remove it from --export, --classify, and --embeddings"
+        )));
+    }
     tracing::warn!(
         model,
         "Skipping decoupled Triton model; unary inference is not supported"
@@ -159,7 +164,7 @@ fn text_engine<T: TextTask>(
     model: &str,
     config: &inference::ModelConfig,
     client: &TritonClient,
-) -> anyhow::Result<Arc<dyn RawEngine>> {
+) -> Result<Arc<dyn RawEngine>, DynamoError> {
     let model = TextModel::new::<T>(model, config, client.clone())?;
     Ok(Arc::new(TextEngine::new(task, model)))
 }
@@ -170,25 +175,23 @@ fn text_engine<T: TextTask>(
 async fn discover_models(
     options: &TritonEngineOptions,
     client: &TritonClient,
-) -> anyhow::Result<Vec<String>> {
+) -> Result<Vec<String>, DynamoError> {
     if !options.model_names.is_empty() {
         return Ok(named_models(options));
     }
 
-    let models = client
-        .ready_models()
-        .await
-        .context("query Triton repository index")?;
+    let models = client.ready_models().await?;
     tracing::info!(?models, "Discovered ready Triton models");
     for model in options.text_models() {
-        ensure!(
-            models.contains(model),
-            "Triton model '{model}' passed to {} is not ready; ready models: {models:?}",
-            match options.task(model) {
-                Task::Classify => "--classify",
-                _ => "--embeddings",
-            }
-        );
+        if !models.contains(model) {
+            return Err(cannot_connect(format!(
+                "Triton model '{model}' passed to {} is not ready; ready models: {models:?}",
+                match options.task(model) {
+                    Task::Classify => "--classify",
+                    _ => "--embeddings",
+                }
+            )));
+        }
     }
     if options.text_models().next().is_some() {
         return Ok(named_models(options));
@@ -241,6 +244,7 @@ mod tests {
     use crate::client::TritonClient;
     use crate::engine::TritonEngineOptions;
     use crate::http::tests::{Reply, triton};
+    use dynamo_backend_common::{BackendError, ErrorType};
     use dynamo_llm::grpc::service::kserve::inference;
     use serde_json::json;
 
@@ -309,7 +313,11 @@ mod tests {
             ),
         ] {
             let error = discover_models(&options, &client).await.unwrap_err();
-            let error = format!("{error:#}");
+            assert_eq!(
+                error.error_type(),
+                ErrorType::Backend(BackendError::CannotConnect)
+            );
+            let error = error.to_string();
             assert!(
                 error.contains(&format!("'missing' passed to {flag} is not ready")),
                 "{error}"
@@ -327,8 +335,12 @@ mod tests {
         assert!(serves_model("m", false, true).unwrap());
         assert!(serves_model("m", false, false).unwrap());
         assert!(!serves_model("m", true, false).unwrap());
-        let error = serves_model("m", true, true).unwrap_err().to_string();
-        assert!(error.contains("'m' is decoupled"), "{error}");
+        let error = serves_model("m", true, true).unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert!(error.to_string().contains("'m' is decoupled"), "{error}");
     }
 
     #[test]

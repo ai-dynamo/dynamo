@@ -19,7 +19,6 @@ dynamo-model-card = { workspace = true }
 dynamo-protocols = { workspace = true }
 dynamo-sidecar-common = { workspace = true }
 
-anyhow = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 base64 = "0.22"

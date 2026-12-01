@@ -3890,7 +3890,6 @@ dependencies = [
 name = "dynamo-triton"
 version = "1.8.0"
 dependencies = [
- "anyhow",
  "async-stream",
  "async-trait",
  "base64 0.22.1",

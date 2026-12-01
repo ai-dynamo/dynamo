@@ -51,7 +51,7 @@ async fn bootstrap(
     for (option, value) in parsed_values {
         tracing::debug!(option, value, "Parsed");
     }
-    dynamo_triton::connect(options).await
+    Ok(dynamo_triton::connect(options).await?)
 }
 
 /// Serve every model in `engines` until one model worker stops or `shutdown` is cancelled.
