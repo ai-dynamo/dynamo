@@ -491,7 +491,7 @@ func lpxDGDAdmissionCases() []dgdAdmissionTestCase {
 				setBetaLPXSpecDec(dgd, nil)
 				dgd.Spec.Components[0].ProviderOverride = groveProviderOverride("", `{"minAvailable":1}`)
 			}),
-			wantWebhookErrs: []string{"spec.components[0].providerOverride: Forbidden: shared LPX draft availability belongs to the target component"},
+			wantWebhookErrs: []string{"spec.components[0].providerOverride: Forbidden: shared LPX draft has no independent Grove scaling group; configure providerOverride on the target component"},
 		},
 		{
 			name: "v1alpha1 LPX allows an Agent init container named conductor with an explicit conductor template",
