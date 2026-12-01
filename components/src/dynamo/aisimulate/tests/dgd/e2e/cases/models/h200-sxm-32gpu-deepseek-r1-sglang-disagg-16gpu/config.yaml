@@ -18,9 +18,6 @@ engine:
   backend: sglang
   workers:
     prefill:
-      timing:
-        fmha_quant_mode: bfloat16
-        kvcache_quant_mode: fp8
       parallelism:
         preset:
         - replicas: 1
@@ -30,9 +27,6 @@ engine:
           moe_tensor: 1
           moe_expert: 16
     decode:
-      timing:
-        fmha_quant_mode: bfloat16
-        kvcache_quant_mode: fp8
       parallelism:
         preset:
         - replicas: 1
@@ -41,7 +35,7 @@ engine:
           attention_data: 16
           moe_tensor: 1
           moe_expert: 16
-  backend_version: 0.5.21
+  backend_version: 0.5.16
 optimization:
   target: goodput_per_gpu
   constraints:
