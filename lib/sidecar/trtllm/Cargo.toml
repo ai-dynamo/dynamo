@@ -26,6 +26,8 @@ jemalloc = ["dynamo-sidecar-common/jemalloc"]
 [dependencies]
 dynamo-trtllm = { workspace = true }
 dynamo-backend-common = { workspace = true }
+# `config::parse_bool`, for `DYN_MM_ALLOW_REMOTE_URLS`.
+dynamo-runtime = { workspace = true }
 dynamo-sidecar-common = { workspace = true }
 
 anyhow = { workspace = true }

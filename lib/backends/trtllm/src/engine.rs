@@ -122,6 +122,10 @@ pub struct TrtllmEngineOptions {
     pub subagent_affinity_auth_key: Option<String>,
     /// An explicit structural-tag setting. When unset, structural tags are off.
     pub structural_tag: Option<StructuralTagFlag>,
+    /// Whether a request may carry `http://` or `https://` media URLs. The
+    /// sidecar sets it from `DYN_MM_ALLOW_REMOTE_URLS`, the shared media
+    /// policy's variable.
+    pub allow_remote_media_urls: bool,
     /// The caller's worker settings, including its disaggregation role, which
     /// TensorRT-LLM does not report. [`TrtllmEngine::connect`] sets
     /// `model_name` to `model_path`, clears `served_model_name`, turns
@@ -142,12 +146,13 @@ impl TrtllmEngineOptions {
             context_length: None,
             subagent_affinity_auth_key: None,
             structural_tag: None,
+            allow_remote_media_urls: true,
             worker: WorkerConfig::default(),
         }
     }
 
     /// Reject settings this engine cannot serve, before contacting
-    /// TensorRT-LLM. Also reads `DYN_MM_ALLOW_REMOTE_URLS`.
+    /// TensorRT-LLM.
     pub fn validate(&self) -> Result<(), DynamoError> {
         self.transport.validate()?;
         if self.model_path.trim().is_empty() {
@@ -158,7 +163,6 @@ impl TrtllmEngineOptions {
                 "subagent-affinity-auth-key must not be empty",
             ));
         }
-        allow_remote_media_urls_from_env()?;
         if self.worker.disaggregation_mode.is_encode() {
             return Err(client::invalid_argument(
                 "encode mode is not supported by the TensorRT-LLM sidecar",
@@ -171,28 +175,6 @@ impl TrtllmEngineOptions {
         }
         Ok(())
     }
-}
-
-/// `DYN_MM_ALLOW_REMOTE_URLS`, under the shared media policy.
-fn allow_remote_media_urls_from_env() -> Result<bool, DynamoError> {
-    let remote_urls = std::env::var("DYN_MM_ALLOW_REMOTE_URLS")
-        .map(Some)
-        .or_else(|error| match error {
-            std::env::VarError::NotPresent => Ok(None),
-            _ => Err(client::invalid_argument(
-                "DYN_MM_ALLOW_REMOTE_URLS must be valid UTF-8",
-            )),
-        })?;
-    allow_remote_media_urls(remote_urls.as_deref())
-}
-
-/// Match the shared media policy's enabled default, rejecting invalid startup configuration.
-fn allow_remote_media_urls(value: Option<&str>) -> Result<bool, DynamoError> {
-    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
-        return Ok(true);
-    };
-    dynamo_runtime::config::parse_bool(value)
-        .map_err(|error| client::invalid_argument(format!("DYN_MM_ALLOW_REMOTE_URLS: {error}")))
 }
 
 impl TrtllmEngine {
@@ -258,7 +240,6 @@ impl TrtllmEngine {
         options: TrtllmEngineOptions,
     ) -> Result<(Self, WorkerConfig), DynamoError> {
         options.validate()?;
-        let allow_remote_media_urls = allow_remote_media_urls_from_env()?;
         let TrtllmEngineOptions {
             endpoint,
             transport,
@@ -266,6 +247,7 @@ impl TrtllmEngine {
             context_length,
             subagent_affinity_auth_key,
             structural_tag,
+            allow_remote_media_urls,
             worker: base,
         } = options;
         let mode = base.disaggregation_mode;

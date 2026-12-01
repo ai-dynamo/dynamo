@@ -88,7 +88,7 @@ impl Fixture {
             args.extend(["--context-length".into(), context_length.to_string()]);
         }
         let args = <dynamo_trtllm_sidecar::args::Args as clap::Parser>::try_parse_from(args);
-        TrtllmEngine::connect(args.unwrap().engine_options())
+        TrtllmEngine::connect(args.unwrap().engine_options().unwrap())
             .await
             .unwrap()
             .0

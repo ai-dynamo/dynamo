@@ -24,7 +24,7 @@ pub mod args;
 /// Discover the local engine role before constructing an inference worker.
 pub fn run(argv: Vec<String>) -> anyhow::Result<()> {
     let args = Args::try_parse_from(argv).map_err(SidecarStartupError::from)?;
-    let options = args.engine_options();
+    let options = args.engine_options().map_err(SidecarStartupError::from)?;
     options.validate().map_err(SidecarStartupError::from)?;
     let runtime_config = options.worker.runtime.clone();
     let bootstrap = async move {

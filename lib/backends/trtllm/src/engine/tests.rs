@@ -70,30 +70,6 @@ fn engine_options_map_onto_the_worker_registration() {
     );
 }
 
-#[test]
-fn remote_url_policy_defaults_and_boolean_vocabulary() {
-    for value in [
-        None,
-        Some(""),
-        Some("  "),
-        Some("1"),
-        Some("TRUE"),
-        Some(" on "),
-        Some("yes"),
-    ] {
-        assert!(allow_remote_media_urls(value).unwrap(), "{value:?}");
-    }
-    for value in ["0", "FALSE", " off ", "no"] {
-        assert!(!allow_remote_media_urls(Some(value)).unwrap(), "{value}");
-    }
-    assert!(
-        allow_remote_media_urls(Some("invalid"))
-            .unwrap_err()
-            .to_string()
-            .contains("DYN_MM_ALLOW_REMOTE_URLS")
-    );
-}
-
 /// The flags keep every transport duration at one second or more; typed
 /// options get the same guard from `validate()`.
 #[test]

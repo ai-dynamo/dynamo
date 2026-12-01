@@ -1,9 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_backend_common::WorkerConfig;
+use dynamo_backend_common::error::invalid_argument;
+use dynamo_backend_common::{DynamoError, WorkerConfig};
 use dynamo_sidecar_common::SidecarArgs;
 use dynamo_trtllm::TrtllmEngineOptions;
+
+/// The shared media policy's variable. It has no flag.
+const ALLOW_REMOTE_URLS_ENV: &str = "DYN_MM_ALLOW_REMOTE_URLS";
 
 #[derive(clap::Parser, Clone, Debug)]
 #[command(
@@ -49,20 +53,78 @@ pub struct Args {
 }
 
 impl Args {
-    /// The engine options these arguments carry.
-    pub fn engine_options(self) -> TrtllmEngineOptions {
+    /// The engine options these arguments and `DYN_MM_ALLOW_REMOTE_URLS`
+    /// carry. Fails when the variable is not a boolean.
+    pub fn engine_options(self) -> Result<TrtllmEngineOptions, DynamoError> {
+        let allow_remote_urls = match std::env::var(ALLOW_REMOTE_URLS_ENV) {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(invalid_argument(format!(
+                    "{ALLOW_REMOTE_URLS_ENV} must be valid UTF-8"
+                )));
+            }
+        };
+        self.engine_options_with(allow_remote_urls.as_deref())
+    }
+
+    /// [`Args::engine_options`], with the value of `DYN_MM_ALLOW_REMOTE_URLS`
+    /// passed in.
+    fn engine_options_with(
+        self,
+        allow_remote_urls: Option<&str>,
+    ) -> Result<TrtllmEngineOptions, DynamoError> {
         let mut common = self.sidecar.common;
-        TrtllmEngineOptions {
+        Ok(TrtllmEngineOptions {
             endpoint: self.sidecar.grpc_endpoint,
             transport: self.sidecar.grpc.config(),
             model_path: self.model_path,
             context_length: self.context_length,
             subagent_affinity_auth_key: self.subagent_affinity_auth_key,
             structural_tag: common.dyn_structural_tag.take(),
+            allow_remote_media_urls: allow_remote_media_urls(allow_remote_urls)?,
             worker: WorkerConfig {
                 default_thinking_mode: self.default_thinking_mode,
                 ..common.worker_config()
             },
+        })
+    }
+}
+
+/// Match the shared media policy's enabled default, rejecting invalid startup configuration.
+fn allow_remote_media_urls(value: Option<&str>) -> Result<bool, DynamoError> {
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return Ok(true);
+    };
+    dynamo_runtime::config::parse_bool(value)
+        .map_err(|error| invalid_argument(format!("{ALLOW_REMOTE_URLS_ENV}: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_url_policy_defaults_and_boolean_vocabulary() {
+        for value in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("1"),
+            Some("TRUE"),
+            Some(" on "),
+            Some("yes"),
+        ] {
+            assert!(allow_remote_media_urls(value).unwrap(), "{value:?}");
         }
+        for value in ["0", "FALSE", " off ", "no"] {
+            assert!(!allow_remote_media_urls(Some(value)).unwrap(), "{value}");
+        }
+        assert!(
+            allow_remote_media_urls(Some("invalid"))
+                .unwrap_err()
+                .to_string()
+                .contains("DYN_MM_ALLOW_REMOTE_URLS")
+        );
     }
 }
