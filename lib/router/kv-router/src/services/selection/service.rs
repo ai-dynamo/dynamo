@@ -686,7 +686,8 @@ impl SelectionService {
 
     /// [`Self::loads`] with each worker's oldest request age and each partition's
     /// expired-request count, for `GET /loads`. Scans the active requests of every worker
-    /// that has one, so do not call it from a periodic publisher.
+    /// that has one, so do not call it from a periodic publisher or on an async worker
+    /// thread.
     pub fn inspect_loads(
         &self,
         model_name: Option<&str>,
