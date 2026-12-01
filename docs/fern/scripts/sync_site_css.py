@@ -32,7 +32,7 @@ import generated_output  # noqa: E402
 
 def main() -> int:
     check = "--check" in sys.argv[1:]
-    css = CSS.read_text()
+    css = CSS.read_text(encoding="utf-8")
     for banned in ("`", "${"):
         if banned in css:
             print(
@@ -41,7 +41,7 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-    footer = FOOTER.read_text()
+    footer = FOOTER.read_text(encoding="utf-8")
     if not BLOCK.search(footer):
         print(
             "sync_site_css: SITE_CSS markers not found in CustomFooter.tsx",
