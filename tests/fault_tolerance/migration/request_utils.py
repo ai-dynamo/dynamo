@@ -148,6 +148,110 @@ def start_request(
     return request_thread, response
 
 
+@dataclass
+class TokenStream:
+    """Completion token IDs and their logprobs, in delivery order."""
+
+    token_ids: list[int] = field(default_factory=list)
+    logprobs: list[float] = field(default_factory=list)
+    error: Exception | None = None
+
+
+def start_token_stream(
+    frontend_port: int,
+    *,
+    prompt: str,
+    max_tokens: int,
+    sampling: dict,
+) -> tuple[threading.Thread, TokenStream]:
+    """Stream a fixed-length completion that reports each token's ID and logprob.
+
+    ``ignore_eos`` with ``min_tokens == max_tokens`` keeps the output length fixed,
+    so a fault can be placed at any token index without racing an early EOS.
+    """
+    stream = TokenStream()
+    args = {
+        "model": FAULT_TOLERANCE_MODEL_NAME,
+        "prompt": prompt,
+        "max_tokens": max_tokens,
+        "stream": True,
+        "logprobs": 1,
+        **sampling,
+        "extra_body": {
+            "ignore_eos": True,
+            "min_tokens": max_tokens,
+            "nvext": {"extra_fields": ["completion_token_ids"]},
+        },
+    }
+
+    def send_request() -> None:
+        try:
+            for chunk in _make_client(frontend_port).completions.create(**args):
+                nvext = (chunk.model_extra or {}).get("nvext") or {}
+                token_ids = nvext.get("completion_token_ids") or []
+                choice = chunk.choices[0] if chunk.choices else None
+                logprobs = (
+                    choice.logprobs.token_logprobs
+                    if choice is not None and choice.logprobs is not None
+                    else None
+                ) or []
+                assert len(token_ids) == len(logprobs), (
+                    f"chunk has {len(token_ids)} token IDs but "
+                    f"{len(logprobs)} logprobs"
+                )
+                stream.logprobs.extend(logprobs)
+                stream.token_ids.extend(token_ids)
+        except Exception as error:  # surfaced by the caller after join()
+            logger.error("Token stream failed with error: %s", error)
+            stream.error = error
+
+    request_thread = threading.Thread(target=send_request, daemon=True)
+    request_thread.start()
+    return request_thread, stream
+
+
+def wait_for_tokens(
+    stream: TokenStream, num_tokens: int, max_wait_time: float = 60.0
+) -> None:
+    """Block until the stream has delivered at least ``num_tokens`` tokens."""
+    deadline = time.monotonic() + max_wait_time
+    while time.monotonic() < deadline:
+        if stream.error is not None:
+            raise stream.error
+        if len(stream.token_ids) >= num_tokens:
+            return
+        time.sleep(0.001)
+    pytest.fail(
+        f"Only {len(stream.token_ids)}/{num_tokens} tokens arrived "
+        f"within {max_wait_time}s"
+    )
+
+
+def assert_same_continuation(migrated: TokenStream, reference: TokenStream) -> None:
+    """Require identical token IDs and bit-identical logprobs, naming the first miss."""
+    for name, actual, expected in (
+        ("token ID", migrated.token_ids, reference.token_ids),
+        ("logprob", migrated.logprobs, reference.logprobs),
+    ):
+        mismatch = next(
+            (
+                index
+                for index, (got, want) in enumerate(zip(actual, expected))
+                if got != want
+            ),
+            None,
+        )
+        if mismatch is None and len(actual) == len(expected):
+            continue
+        index = mismatch if mismatch is not None else min(len(actual), len(expected))
+        raise OutputContinuityError(
+            f"Migrated {name} at position {index} differs from the uninterrupted "
+            f"run: migrated={actual[index:index + 3]!r}, "
+            f"uninterrupted={expected[index:index + 3]!r} "
+            f"(lengths {len(actual)} and {len(expected)})"
+        )
+
+
 def wait_for_response(
     response: MigrationResponse,
     num_responses: int = 5,

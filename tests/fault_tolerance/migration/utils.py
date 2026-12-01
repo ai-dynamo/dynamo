@@ -21,7 +21,14 @@ from tests.utils.managed_process import (
 from tests.utils.managed_process import ManagedProcess, terminate_process_tree
 from tests.utils.prometheus import sum_metric_samples
 
-from .request_utils import start_request, validate_response, wait_for_response
+from .request_utils import (
+    assert_same_continuation,
+    start_request,
+    start_token_stream,
+    validate_response,
+    wait_for_response,
+    wait_for_tokens,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -723,3 +730,63 @@ def run_migration_test(
     )
 
     return replacement_worker, completed_output
+
+
+def run_exact_continuation_test(
+    frontend: DynamoFrontendProcess,
+    worker1: ManagedProcess,
+    worker2: ManagedProcess,
+    receiving_pattern: str,
+    sampling: dict,
+    max_tokens: int,
+    fault_after_tokens: int,
+) -> None:
+    """Kill the serving worker mid-stream and require the uninterrupted output.
+
+    Runs the request once without a fault, then again with a SIGKILL of the
+    serving worker after ``fault_after_tokens`` delivered tokens. The migrated
+    run must return the same token IDs and bit-identical logprobs. Use it only
+    with engines in their batch-invariant mode, where prefill reproduces decode.
+    """
+    prompt = "Tell me a long long long story about yourself?"
+    thread, reference = start_token_stream(
+        frontend.frontend_port,
+        prompt=prompt,
+        max_tokens=max_tokens,
+        sampling=sampling,
+    )
+    thread.join(timeout=240)
+    assert not thread.is_alive(), "Reference request did not complete"
+    assert reference.error is None, reference.error
+    assert len(reference.token_ids) == max_tokens
+
+    log_offsets = tuple(
+        os.path.getsize(worker.log_path) if worker.log_path else 0
+        for worker in (worker1, worker2)
+    )
+    thread, migrated = start_token_stream(
+        frontend.frontend_port,
+        prompt=prompt,
+        max_tokens=max_tokens,
+        sampling=sampling,
+    )
+    worker, worker_name, _ = determine_request_receiving_worker(
+        worker1,
+        worker2,
+        receiving_pattern=receiving_pattern,
+        log_offsets=log_offsets,
+    )
+    wait_for_tokens(migrated, fault_after_tokens)
+    assert thread.is_alive(), "Request completed before the worker fault"
+    logger.info("Killing %s after %d tokens", worker_name, len(migrated.token_ids))
+    terminate_process_tree(worker.get_pid(), immediate_kill=True, timeout=0)
+    thread.join(timeout=240)
+    assert not thread.is_alive(), "Migrated request did not complete"
+    assert migrated.error is None, migrated.error
+
+    assert_same_continuation(migrated, reference)
+    verify_migration_metrics(
+        frontend.frontend_port,
+        expected_ongoing_request_count=1,
+        exact_counts=True,
+    )

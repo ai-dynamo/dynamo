@@ -71,7 +71,7 @@ The migration system handles two distinct failure scenarios:
 
 3. **New Stream Creation**: A fresh stream is created with the accumulated request state, ensuring the new worker has complete context.
 
-4. **Continuation**: The new worker receives the request with the full token context and continues generation from the exact point where the previous worker left off.
+4. **Continuation**: The new worker receives the request with the full token context, recomputes the delivered tokens in one prefill pass, and continues generation after the last delivered token. [Continuation After Migration](../../../../kubernetes/fault-tolerance/request-migration.md#continuation-after-migration) lists when the new tokens match an uninterrupted generation.
 
 ### Seamless Token Flow and Request State Evolution
 
@@ -84,10 +84,10 @@ When a migration occurs, this accumulated state is transferred to the new worker
 The migration is transparent because:
 1. No tokens are lost or duplicated during the transition
 2. The new worker has complete context via the accumulated token sequence
-3. Generation continues from the exact failure point
+3. Generation continues after the last delivered token
 4. Response streaming maintains consistent format and timing
 
-This token accumulation mechanism ensures that migrations are truly seamless, preserving all computational work and maintaining generation quality across worker transitions.
+This token accumulation mechanism keeps migrations seamless for the client. The replacement worker does not inherit the failed worker's KV cache; it rebuilds it from the accumulated token sequence.
 
 ## Design Considerations
 

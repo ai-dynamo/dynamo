@@ -5,7 +5,7 @@ title: Request Migration
 subtitle: Keep in-flight generations alive across worker failures and shutdown interruptions by retrying them on a healthy worker.
 ---
 
-When a worker fails mid-generation or its shutdown grace period expires, Dynamo can migrate the in-progress request to a healthy worker and continue from the exact point of failure — no tokens lost or duplicated, and no interruption visible to the client. Migration is configured once on the **Frontend** and applies globally to every model it serves.
+When a worker fails mid-generation or its shutdown grace period expires, Dynamo can migrate the in-progress request to a healthy worker and continue from the point of failure — no tokens lost or duplicated, and no interruption visible to the client. Whether the tokens after that point match an uninterrupted generation depends on the engine and the sampling settings; see [Continuation After Migration](#continuation-after-migration). Migration is configured once on the **Frontend** and applies globally to every model it serves.
 
 Migration is **off by default** (`--migration-limit 0`). The steps below turn it on, optionally bound its memory use, and verify it is working.
 
@@ -93,6 +93,18 @@ A rising `max_seq_len_exceeded` counter means your limit may be too low for the 
 </Step>
 
 </Steps>
+
+## Continuation After Migration
+
+The retry sends the original prompt plus every token already delivered, so the replacement worker recomputes the delivered tokens in one prefill pass. The tokens generated after the failure, and their logprobs, are identical to an uninterrupted generation only when all of these hold:
+
+- **The engine's prefill reproduces its decode bit for bit.** vLLM does when every worker sets `VLLM_BATCH_INVARIANT=1`, and SGLang does when every worker runs with `--enable-deterministic-inference`. Each engine's docs list the GPUs, models and attention backends these modes support, and both modes slow generation. Without these modes, the recomputed tokens can get slightly different logits, and a greedy or sampled choice can then flip later in the sequence.
+- **Sampling is greedy or seeded.** In those modes, vLLM and SGLang derive a seeded request's random draw from the seed and the token's position in the sequence, so the replacement worker draws the same value. vLLM gives a request without `seed` a new random seed on the replacement worker.
+- **The request sets no `frequency_penalty` or `presence_penalty`, and on SGLang no `repetition_penalty`.** These count only generated tokens, and the retry moves the delivered tokens into the prompt. vLLM's `repetition_penalty` also counts prompt tokens, so it carries over.
+
+TensorRT-LLM continuations can differ even with greedy decoding, because its prefill of the delivered tokens does not reproduce its decode bit for bit. Its sampler also numbers a seeded request's random draws from the start of each request, so a retry restarts that sequence.
+
+In every case the delivered tokens, the remaining `max_tokens` and `min_tokens` budgets, and the stop-sequence state carry over to the retry. Only the tokens generated after the failure can differ.
 
 ## Known Limitations
 
