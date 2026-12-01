@@ -10,13 +10,13 @@ subtitle: Full Kubernetes CRD + operator-config API reference, generated from th
 > [!WARNING]
 > **Auto-generated from source.** This page is regenerated from the Dynamo operator CRDs by `docs/fern/scripts/gen_kubernetes_api.py` and covers **every** type across all three API packages: the deprecated `nvidia.com/v1alpha1` surface, the supported `nvidia.com/v1beta1` surface, and the operator's own `operator.config.dynamo.nvidia.com/v1alpha1` configuration. The trimmed [DGD](dynamo-graph-deployment.mdx), [DGDR](dynamo-graph-deployment-request.mdx), and [DCD](dynamo-component-deployment.mdx) references cover only user-facing `v1beta1` fields. To edit the surface, change the Go types under `deploy/operator/api/` and let CI regenerate this page.
 
-Dynamo publishes 4 Kubernetes API packages with 223 typed CRD and config sections.
+Dynamo publishes 4 Kubernetes API packages with 222 typed CRD and config sections.
 
 <CardGroup cols={3}>
 <Card title="nvidia.com/v1alpha1" href="#nvidia-com-v1alpha1">74 types</Card>
 <Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">76 types</Card>
 <Card title="nvidia.com/v1beta2" href="#nvidia-com-v1beta2">42 types</Card>
-<Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">31 types</Card>
+<Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">30 types</Card>
 </CardGroup>
 
 <div id="nvidia-com-v1alpha1" />
@@ -6208,24 +6208,6 @@ Namespace is the namespace for the leader election resource
 </ParamField>
 </Accordion>
 
-<Accordion id="loggingconfiguration" title="LoggingConfiguration">
-LoggingConfiguration holds logging settings.
-
-
-**Kind:** `type`
-**Appears in:** [OperatorConfiguration](#operatorconfiguration)
-
-<ParamField path="level" type="string" default="info">
-Level is the log level (e.g., "info", "debug")
-**Validation:** Optional: \&#123;\&#125;
-</ParamField>
-
-<ParamField path="format" type="string" default="json">
-Format is the log format (e.g., "json", "text")
-**Validation:** Optional: \&#123;\&#125;
-</ParamField>
-</Accordion>
-
 <Accordion id="mcsimplementation" title="MCSImplementation">
 MCSImplementation identifies an implementation of the Multi-Cluster Services API.
 
@@ -6433,12 +6415,6 @@ See [MultiClusterConfiguration](#multiclusterconfiguration).
 <ParamField path="gpu" type="GPUConfiguration" required={true}>
 GPU discovery configuration
 See [GPUConfiguration](#gpuconfiguration).
-**Validation:** Required: \&#123;\&#125;
-</ParamField>
-
-<ParamField path="logging" type="LoggingConfiguration" required={true}>
-Logging configuration
-See [LoggingConfiguration](#loggingconfiguration).
 **Validation:** Required: \&#123;\&#125;
 </ParamField>
 
