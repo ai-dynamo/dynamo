@@ -5823,6 +5823,9 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             "",
             "한",
         ]
+        assert [
+            entry["top_logprobs"][0]["token_id"] for entry in logprob_content
+        ] == encoded
 
     def test_logprobs_regular_token_is_unchanged(self):
         """Ordinary tokens keep their decoded text and UTF-8 bytes."""

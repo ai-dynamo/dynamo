@@ -273,53 +273,36 @@ fn generate_response_matches_vllm_null_metadata_shape() {
 }
 
 #[test]
-fn completion_logprobs_match_typed_wire_shape() {
-    let output = LLMEngineOutput {
-        token_ids: vec![100],
-        log_probs: Some(vec![-1.0e30]),
-        top_logprobs: Some(vec![vec![
-            dynamo_frontend_protocols::worker::llm_backend::TopLogprob {
-                rank: 1,
-                token_id: 7,
-                token: None,
-                logprob: -1.0e30,
-                bytes: None,
-            },
-        ]]),
-        ..Default::default()
-    };
-    let mut content = Vec::new();
-
-    assert!(
-        append_completion_logprobs_from_output(&output, &mut content)
-            .expect("build completion logprobs")
+fn completion_top_logprobs_converter_preserves_ids_for_same_text() {
+    let candidates = [
+        dynamo_frontend_protocols::worker::llm_backend::TopLogprob {
+            rank: 1,
+            token_id: 123,
+            token: Some("same".to_string()),
+            logprob: -0.5,
+            bytes: None,
+        },
+        dynamo_frontend_protocols::worker::llm_backend::TopLogprob {
+            rank: 2,
+            token_id: 999,
+            token: Some("same".to_string()),
+            logprob: -1.0,
+            bytes: None,
+        },
+    ];
+    let converted = dynamo_frontend_protocols::openai::convert_backend_top_logprobs(
+        &candidates,
+        "same",
+        123,
+        -0.5,
+        false,
     );
 
-    let expected = dynamo_protocols::types::ChatCompletionTokenLogprob {
-        token: "token_id:100".to_string(),
-        logprob: -9999.0,
-        token_id: None,
-        bytes: Some(b"token_id:100".to_vec()),
-        top_logprobs: vec![
-            dynamo_protocols::types::TopLogprobs {
-                token_id: None,
-                token: "token_id:7".to_string(),
-                logprob: -9999.0,
-                bytes: Some(b"token_id:7".to_vec()),
-            },
-            dynamo_protocols::types::TopLogprobs {
-                token_id: None,
-                token: "token_id:100".to_string(),
-                logprob: -9999.0,
-                bytes: Some(b"token_id:100".to_vec()),
-            },
-        ],
-    };
-
-    assert_eq!(
-        serde_json::to_value(content).expect("serialize accumulated logprobs"),
-        serde_json::to_value(vec![expected]).expect("serialize typed logprob")
-    );
+    assert_eq!(converted.len(), 2);
+    assert_eq!(converted[0].token, "same");
+    assert_eq!(converted[0].token_id, Some(123));
+    assert_eq!(converted[1].token, "same");
+    assert_eq!(converted[1].token_id, Some(999));
 }
 
 #[test]

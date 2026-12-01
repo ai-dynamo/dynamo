@@ -906,6 +906,41 @@ mod tests {
         assert_eq!(logprobs.top_logprobs[0], serde_json::json!({"é": -0.5}));
     }
 
+    #[test]
+    fn test_completion_top_logprobs_token_ids_preserve_same_text_candidates() {
+        let mut request = create_test_request();
+        request.inner.logprobs = Some(2);
+        request.return_tokens_as_token_ids = Some(true);
+        let generator = request.response_generator("req-top-token-ids".to_string());
+        let logprobs = generator
+            .create_logprobs(
+                vec![Some("same".to_string())],
+                vec![123],
+                Some(vec![-0.5]),
+                Some(vec![vec![
+                    worker::llm_backend::TopLogprob {
+                        rank: 1,
+                        token_id: 123,
+                        token: Some("same".to_string()),
+                        logprob: -0.5,
+                        bytes: None,
+                    },
+                    worker::llm_backend::TopLogprob {
+                        rank: 2,
+                        token_id: 999,
+                        token: Some("same".to_string()),
+                        logprob: -1.0,
+                        bytes: None,
+                    },
+                ]]),
+            )
+            .expect("logprobs");
+        assert_eq!(
+            logprobs.top_logprobs[0],
+            serde_json::json!({"token_id:123": -0.5, "token_id:999": -1.0})
+        );
+    }
+
     #[tokio::test]
     async fn test_completion_top_logprobs_schema_streaming_and_aggregated() {
         use crate::{

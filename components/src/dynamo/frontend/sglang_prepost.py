@@ -1359,6 +1359,7 @@ class SglangStreamingPostProcessor:
                 openai_top_logprobs.append(
                     {
                         "token": candidate_token,
+                        "token_id": candidate.get("token_id"),
                         "logprob": float(candidate["logprob"]),
                         "bytes": candidate_bytes,
                     }
