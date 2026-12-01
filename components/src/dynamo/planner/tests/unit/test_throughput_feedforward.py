@@ -97,7 +97,6 @@ def test_tick_without_a_capacity_answer_sets_no_bound_to_lift_to(
     assert fleet.throughput_reason == "model_not_ready"
     assert fleet.targets[1] is None
     assert idle.decision == idle_decision
-    # The warning says what happens to the pool in each mode.
     assert ("holding at the current replica count" in caplog.text) == (mode == "floor")
     # The 10 of the earlier sized tick is no bound to lift to.
     assert fleet.tick(d=UP).decision == (None, 5)

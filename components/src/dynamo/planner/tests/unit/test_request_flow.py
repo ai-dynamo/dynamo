@@ -119,7 +119,6 @@ def test_build_tick_input_fills_the_flow_of_this_tick_alone():
     assert load_tick.traffic is None and load_tick.request_flow == FLOW
     assert throughput_tick.traffic.num_req == 40.0
     assert throughput_tick.request_flow == RequestFlowObservation(5.0, 10.0, 4.0, 2.8)
-    # The recorded tick input carries the flow.
     record = adapter._tick_input_record
     assert record(load_tick)["request_flow"] == asdict(FLOW)
     assert record(adapter._build_tick_input(tick, SNAPSHOT))["request_flow"] is None
