@@ -40,17 +40,14 @@ dynamo-rl = { workspace = true }
 dynamo-router-protocol = { workspace = true }
 
 anyhow = { workspace = true }
-arc-swap = "1.9.1"
 async-stream = { workspace = true }
 async-trait = { workspace = true }
-blake3 = { workspace = true }
 bytes = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
 futures = { workspace = true }
 opentelemetry = { workspace = true }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }
-rand = { workspace = true }
 rmp-serde = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -64,7 +61,6 @@ zmq = { workspace = true }
 
 [dev-dependencies]
 dynamo-kv-hashing = { workspace = true }
-dynamo-state-sync = { workspace = true, features = ["testing"] }
 reqwest = { workspace = true }
 rstest = "0.18.2"
 serde_json = { workspace = true }

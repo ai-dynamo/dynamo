@@ -20,6 +20,8 @@ processor publishes normalized events through the configured event plane.
   externally.
 - `worker_metrics.rs`: emits worker-local runtime metrics.
 
+The KV state agent (`lib/kv-state-agent`, crate `dynamo-kv-state-agent`) reuses the decode step of `zmq_listener.rs`, `PlacementEventCoalescer` in `batching.rs`, `EventDedupFilter` in `dynamo_kv_events::zmq_wire`, and the local admission and event-plane sink in `sinks.rs`; it does not run `event_processor.rs`.
+
 ## Stage Notes
 
 `zmq_listener.rs` skips ignored raw events before assigning the publisher-local

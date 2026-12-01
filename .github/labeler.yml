@@ -48,6 +48,7 @@ router:
           - lib/discovery/src/shared_cache.rs
           - lib/router-host/**
           - lib/backend-common/src/kv_publisher/**
+          - lib/kv-state-agent/**
           - lib/state-sync/**
 
 frontend:

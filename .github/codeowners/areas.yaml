@@ -91,6 +91,7 @@ areas:
   - lib/state-sync/src/metrics.rs
   - lib/state-sync/src/metrics/
   - lib/backend-common/src/kv_publisher/
+  - lib/kv-state-agent/
   - tests/router/
   - tests/router/configs/
   - lib/router-plugins/

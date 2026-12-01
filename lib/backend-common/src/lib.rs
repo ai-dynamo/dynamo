@@ -13,7 +13,7 @@
 //! The crate also owns the services that run in a worker next to its engine:
 //! [`admission_gate`] (one admission gate per backend worker, in front of the engine),
 //! [`first_token`] (the first-token notification), [`kv_publisher`] (the KV event and
-//! worker metrics publishers, the ZMQ listener and its recovery, the KV state agent), and
+//! worker metrics publishers, the ZMQ listener and its recovery), and
 //! [`fpm_publisher`] (the forward-pass-metrics relay). It never depends on `dynamo-llm`;
 //! `dynamo-llm` depends on this crate.
 //!
