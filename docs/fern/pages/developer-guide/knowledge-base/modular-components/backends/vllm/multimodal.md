@@ -149,7 +149,7 @@ Key settings:
 
 ### Python Chat Processor
 
-Use the Python path when the model is supported by vLLM but not by the Rust model registry, or when the frontend should preprocess media:
+Use the Python path when the model is supported by vLLM but not by the Rust frontend, or when the frontend should preprocess media:
 
 ```bash
 cd $DYNAMO_HOME

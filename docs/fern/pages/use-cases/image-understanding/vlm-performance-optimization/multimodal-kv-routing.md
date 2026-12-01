@@ -55,7 +55,7 @@ URI string, while frontend decoding hashes the decoded bytes.
 
     **Default Rust frontend**
 
-    For images, the frontend calculates only the identity and routing token layout unless frontend decoding is enabled. The selected worker still runs the model's multimodal processor. This path depends on the model being registered with Dynamo's Rust processor registry.
+    For images, the frontend calculates only the identity and routing token layout unless frontend decoding is enabled. The selected worker still runs the model's multimodal processor. This path requires a model family that the Rust frontend supports; see the [support matrix](#support-matrix).
 
     **Alternative: Python chat processor**
 
