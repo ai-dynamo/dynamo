@@ -1,6 +1,7 @@
 * @ai-dynamo/dynamo-runtime-codeowners
 /lib/lora/
 /lib/http-server/
+/lib/frontend-protocols/
 /examples/chat_templates/
 /lib/generate-format-catalog/
 /components/src/dynamo/frontend/
@@ -62,6 +63,7 @@
 /tests/parity/ @ai-dynamo/dynamo-runtime-codeowners
 /lib/llm/tests/ @ai-dynamo/dynamo-runtime-codeowners
 /lib/bindings/c/ @ai-dynamo/dynamo-runtime-codeowners
+/lib/model-card/ @ai-dynamo/dynamo-runtime-codeowners
 /tests/CLAUDE.md @ai-dynamo/dynamo-runtime-codeowners
 /tests/README.md @ai-dynamo/dynamo-runtime-codeowners
 /examples/common/ @ai-dynamo/dynamo-runtime-codeowners
@@ -92,11 +94,9 @@
 /lib/runtime/src/utils/ @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/src/config/ @ai-dynamo/dynamo-runtime-codeowners
 /examples/custom_backend/ @ai-dynamo/dynamo-runtime-codeowners
-/lib/llm/src/local_model/ @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/src/compute/ @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/src/storage/ @ai-dynamo/dynamo-runtime-codeowners
 /examples/backends/sample/ @ai-dynamo/dynamo-runtime-codeowners
-/lib/llm/src/model_card.rs @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/src/pipeline/ @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/src/component/ @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/src/discovery/ @ai-dynamo/dynamo-runtime-codeowners
@@ -108,6 +108,7 @@
 /components/src/dynamo/common/ @ai-dynamo/dynamo-runtime-codeowners
 /tests/test_models_dir_flag.py @ai-dynamo/dynamo-runtime-codeowners
 /tests/report_pytest_markers.py @ai-dynamo/dynamo-runtime-codeowners
+/lib/model-card/src/local_model/ @ai-dynamo/dynamo-runtime-codeowners
 /components/src/dynamo/artifacts/ @ai-dynamo/dynamo-runtime-codeowners
 /tests/serve/multimodal_profiles/ @ai-dynamo/dynamo-runtime-codeowners
 /tests/test_predownload_models.py @ai-dynamo/dynamo-runtime-codeowners
@@ -119,6 +120,7 @@
 /components/src/dynamo/common/backend/ @ai-dynamo/dynamo-runtime-codeowners
 /components/src/dynamo/common/config_dump/ @ai-dynamo/dynamo-runtime-codeowners
 /components/src/dynamo/common/configuration/ @ai-dynamo/dynamo-runtime-codeowners
+/lib/metrics/
 /dev/observability/
 /deploy/observability/
 /dev/docker-observability.yml
@@ -238,19 +240,16 @@ requirements.txt
 /lib/llm/src/lora.rs
 /lib/lora/src/routing/ @ai-dynamo/dynamo-runtime-codeowners
 /lib/llm/src/kv_router/
-/lib/llm/src/protocols/
 /lib/llm/src/telemetry/
 /tests/fault_tolerance/
 /lib/llm/src/entrypoint/
 /lib/llm/src/pool_relay/
 /lib/llm/src/kv_router.rs
-/lib/llm/src/protocols.rs
 /lib/runtime/src/metrics/
 /lib/llm/src/entrypoint.rs
 /lib/llm/src/pool_relay.rs
 /lib/llm/src/preprocessor/
 /tests/gpu_memory_service/
-/lib/runtime/src/metrics.rs
 /tests/vllm_self_benchmark/
 /lib/llm/src/lora_routing.rs
 /lib/llm/src/preprocessor.rs
@@ -261,8 +260,11 @@ requirements.txt
 /lib/llm/src/generate_format.rs
 /components/src/dynamo/common/rl/
 /components/src/dynamo/common/http/
+/lib/model-card/src/media_config.rs
+/lib/model-card/src/tensor_model.rs
 /lib/backend-common/examples/mocker/
 /lib/bindings/python/rust/parsers.rs
+/lib/model-card/src/parser_family.rs
 /components/src/dynamo/artifacts/vllm/
 /components/src/dynamo/common/snapshot/
 /lib/llm/tests/test_reasoning_parser.rs
@@ -309,7 +311,10 @@ requirements.txt
 /tests/serve/multimodal_profiles/ @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-multimodal-codeowners
 /.github/review-prompts/runtime.md @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-runtime-codeowners
 /lib/backend-common/src/metrics.rs @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-observability-codeowners
+/lib/frontend-protocols/src/worker/ @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-runtime-codeowners
 /lib/backend-common/src/telemetry.rs @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-observability-codeowners
+/lib/model-card/src/router_config.rs @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-frontend-codeowners
+/lib/frontend-protocols/src/worker.rs @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-runtime-codeowners
 /tests/serve/test_sample_diffusion.py @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-diffusion-codeowners
 /tests/fault_tolerance/etcd_ha/utils.py @ai-dynamo/dynamo-fault-tolerance-codeowners @ai-dynamo/dynamo-runtime-codeowners
 /lib/llm/src/discovery/worker_monitor.rs @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-epp-codeowners
@@ -334,6 +339,7 @@ requirements.txt
 /components/src/dynamo/common/backend/multimodal.py @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-multimodal-codeowners
 /components/src/dynamo/common/tests/test_snapshot_* @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-gms-codeowners
 /lib/bindings/python/tests/test_kv_router_config.py @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-router-codeowners
+/lib/sidecar/testkit/tests/sglang_sidecar_mocker.rs @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /components/src/dynamo/common/tests/test_rl_admin.py @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-rl-codeowners
 /components/src/dynamo/common/forward_pass_metrics.py @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-observability-codeowners
 /components/src/dynamo/common/backend/sample_diffusion_* @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-diffusion-codeowners

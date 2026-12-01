@@ -36,6 +36,7 @@ requirements.txt
 /components/src/dynamo/sglang/tests/*multimodal* @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-multimodal-codeowners
 /deploy/operator/internal/dynamo/backend_sglang*.go @ai-dynamo/dynamo-operator-codeowners @ai-dynamo/dynamo-backend-sglang-codeowners
 /deploy/operator/internal/dynamo/backend_trtllm*.go
+/lib/sidecar/testkit/tests/sglang_sidecar_mocker.rs @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /components/src/dynamo/sglang/request_handlers/multimodal/ @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-multimodal-codeowners
 /components/src/dynamo/sglang/request_handlers/image_diffusion/ @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-diffusion-codeowners
 /components/src/dynamo/sglang/request_handlers/video_generation/ @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-diffusion-codeowners

@@ -81,4 +81,5 @@ requirements.txt
 /lib/bench/kv_router/dc_ckf_relay_bench.rs @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-router-codeowners @ai-dynamo/dynamo-global-router-codeowners
 /lib/backend-common/examples/mocker/Dockerfile* @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-ops-codeowners
 /benchmarks/frontend/scripts/sweep_k8s/metrics.py @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-observability-codeowners
+/lib/sidecar/testkit/tests/sglang_sidecar_mocker.rs @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /components/src/dynamo/mocker/utils/planner_profiler_perf_data_converter.py @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-planner-codeowners

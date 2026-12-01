@@ -13,12 +13,10 @@ use std::{sync::Arc, time::Duration};
 #[cfg(test)]
 use super::replica_sync::SessionAffinityUpdate;
 use super::{SessionAffinityMode, replica_sync::ReplicaSyncRuntime};
-use crate::{
-    preprocessor::PreprocessedRequest,
-    protocols::common::{
-        extensions::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
-        timing::RequestPhase,
-    },
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_frontend_protocols::{
+    nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
+    request_state::tracker::RequestPhase,
 };
 use dynamo_runtime::{
     engine::AsyncEngineContext,

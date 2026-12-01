@@ -17,9 +17,11 @@
 /lib/truthy/
 /lib/runtime/
 /lib/bindings/
+/lib/model-card/
 /lib/backend-common/
 /lib/sidecar/common/
 /lib/sidecar/testkit/
+/lib/metrics/
 /lib/sidecar/lpx/
 /lib/gpu_memory_service/
 /lib/rl/
@@ -41,7 +43,12 @@ requirements.txt
 /docs/fern/pages/reference/components/global-discovery-service-configuration.md @ai-dynamo/dynamo-global-router-codeowners
 /docs/fern/pages/kubernetes/kv-aware-routing/global-discovery-service-storage.md @ai-dynamo/dynamo-global-router-codeowners
 /docs/fern/pages/developer-guide/knowledge-base/modular-components/router/multi-dc-kv-routing.md @ai-dynamo/dynamo-global-router-codeowners
+/lib/frontend-protocols/src/agents/
+/lib/frontend-protocols/src/worker/
 /lib/router/scheduler/src/selection/*
 /lib/bench/kv_router/dc_ckf_relay_bench.rs @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-router-codeowners @ai-dynamo/dynamo-global-router-codeowners
+/lib/frontend-protocols/src/openai/audios/
+/lib/frontend-protocols/src/openai/images/
+/lib/frontend-protocols/src/openai/videos/
 /container/Dockerfile.global-discovery-service @ai-dynamo/dynamo-global-router-codeowners @ai-dynamo/dynamo-ops-codeowners
 /lib/router/kv-router/src/services/selection/*

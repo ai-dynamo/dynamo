@@ -52,7 +52,6 @@ requirements.txt @ai-dynamo/dynamo-ops-codeowners
 /tests/benchmarks/
 /lib/lora/src/routing/
 /lib/llm/src/kv_router/
-/lib/llm/src/protocols/
 /lib/llm/src/telemetry/
 /tests/fault_tolerance/
 /lib/llm/src/entrypoint/
@@ -153,6 +152,8 @@ requirements.txt @ai-dynamo/dynamo-ops-codeowners
 /benchmarks/frontend/dgd/templates/
 /deploy/inference-gateway/ext-proc/
 /examples/global_planner/*vllm*xpu*
+/lib/frontend-protocols/src/agents/
+/lib/frontend-protocols/src/worker/
 /container/deps/requirements.vllm.txt @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-backend-vllm-codeowners
 /lib/router/scheduler/src/selection/*
 /recipes/**/tokenspeed/**/*Dockerfile* @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-tokenspeed-codeowners @ai-dynamo/dynamo-ops-codeowners
@@ -167,6 +168,9 @@ requirements.txt @ai-dynamo/dynamo-ops-codeowners
 /container/deps/requirements.frontend.txt @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-frontend-codeowners
 /tests/test_generate_kustomize_openapi.py @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-ops-codeowners
 /container/deps/requirements.benchmark.txt @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-performance-codeowners
+/lib/frontend-protocols/src/openai/audios/
+/lib/frontend-protocols/src/openai/images/
+/lib/frontend-protocols/src/openai/videos/
 /components/src/dynamo/thunderagent_router/
 /dev/observability/grafana_dashboards/*xpu*
 /examples/router/custom-policy-example/epp/

@@ -5,7 +5,6 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use dynamo_renderer::PromptFormatter;
 
 use crate::{
     backend::{Backend, ExecutionContext},
@@ -15,24 +14,25 @@ use crate::{
     kv_router::indexer::{preprocessed_multimodal_cache_keys, try_build_cache_indexer},
     kv_router::{EncoderRouter, KvRouter, PrefillRouter, RoutingHost, RoutingLoadContext},
     migration::Migration,
-    model_card::ModelDeploymentCard,
     namespace::NamespaceFilter,
-    preprocessor::{OpenAIPreprocessor, prompt::prompt_formatter_from_mdc},
-    protocols::common::llm_backend::{BackendOutput, LLMEngineOutput, PreprocessedRequest},
-    request_template::RequestTemplate,
+    preprocessor::OpenAIPreprocessor,
     session_affinity::{SessionAffinityMode, create_affinity_coordinator},
-    types::{
-        Annotated,
-        openai::{
-            chat_completions::{
-                NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
-                OpenAIChatCompletionsStreamingEngine,
-            },
-            completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
+};
+use dynamo_frontend_protocols::types::{
+    Annotated,
+    openai::{
+        chat_completions::{
+            NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
+            OpenAIChatCompletionsStreamingEngine,
         },
+        completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
     },
 };
-use dynamo_http_server::metrics::Metrics;
+use dynamo_frontend_protocols::worker::llm_backend::{
+    BackendOutput, LLMEngineOutput, PreprocessedRequest,
+};
+use dynamo_metrics::request::Metrics;
+use dynamo_model_card::{model_card::ModelDeploymentCard, request_template::RequestTemplate};
 
 use dynamo_kv_router::config::min_initial_workers_from_env;
 use dynamo_lora::policy::validate_router_mode_for_lora;
@@ -388,14 +388,13 @@ where
 {
     // In-process cards have no model type, so the preprocessor skips this check, yet
     // `mistral` still selects `mistral_4`, which would drop every pre-v11 tool call.
-    crate::protocols::openai::chat_completions::unified_parser::check_family_tokens(
+    dynamo_frontend_protocols::openai::chat_completions::unified_parser::check_family_tokens(
         card.runtime_config.tool_call_parser.as_deref(),
         card.runtime_config.reasoning_parser.as_deref(),
         tokenizer.as_ref(),
     )?;
-    let PromptFormatter::OAI(formatter) = prompt_formatter_from_mdc(card)?;
     let preprocessor =
-        OpenAIPreprocessor::new_with_parts(card.clone(), formatter, tokenizer.clone())?;
+        OpenAIPreprocessor::new_with_model_formatter(card.clone(), tokenizer.clone(), None, None)?;
     link_pipeline(engine, tokenizer, preprocessor)
 }
 
@@ -494,6 +493,7 @@ impl PreprocessedRouting {
         migration_limit: u32,
         migration_max_seq_len: Option<u32>,
         metrics: Arc<Metrics>,
+        requires_continuation: bool,
     ) -> anyhow::Result<
         ServiceEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>>,
     > {
@@ -501,8 +501,12 @@ impl PreprocessedRouting {
             SingleIn<PreprocessedRequest>,
             ManyOut<Annotated<LLMEngineOutput>>,
         >::new();
-        let migration = Migration::from_mdc(card, migration_limit, migration_max_seq_len, metrics)
-            .into_operator_for::<LLMEngineOutput>();
+        let migration = if requires_continuation {
+            Migration::requiring_continuation(card, migration_limit, migration_max_seq_len, metrics)
+        } else {
+            Migration::from_mdc(card, migration_limit, migration_max_seq_len, metrics)
+        }
+        .into_operator_for::<LLMEngineOutput>();
         let prefill_op = self.prefill_router.into_operator();
         let encoder_op = self.encoder_router.into_operator();
         let backend = ServiceBackend::from_engine(self.backend_engine.clone());

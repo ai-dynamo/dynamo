@@ -10,6 +10,7 @@ requirements.txt
 /lib/llm/src/preprocessor/media/ @ai-dynamo/dynamo-multimodal-codeowners
 /components/src/dynamo/vllm/omni/ @ai-dynamo/dynamo-multimodal-codeowners
 /lib/llm/src/preprocessor/media.rs @ai-dynamo/dynamo-multimodal-codeowners
+/lib/model-card/src/media_config.rs @ai-dynamo/dynamo-multimodal-codeowners
 /components/src/dynamo/common/multimodal/ @ai-dynamo/dynamo-multimodal-codeowners
 /components/src/dynamo/trtllm/multimodal/ @ai-dynamo/dynamo-multimodal-codeowners
 /components/src/dynamo/vllm/multimodal_utils/ @ai-dynamo/dynamo-multimodal-codeowners
@@ -20,12 +21,12 @@ requirements.txt
 /components/src/dynamo/vllm/omni/ @ai-dynamo/dynamo-backend-vllm-codeowners @ai-dynamo/dynamo-multimodal-codeowners
 /tests/serve/multimodal_profiles/ @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-multimodal-codeowners
 /lib/llm/src/preprocessor/mm_routing/ @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-multimodal-codeowners @ai-dynamo/dynamo-router-codeowners
-/lib/llm/src/protocols/openai/audios/ @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-multimodal-codeowners
 /components/src/dynamo/vllm/tests/omni/ @ai-dynamo/dynamo-backend-vllm-codeowners @ai-dynamo/dynamo-multimodal-codeowners
 /lib/llm/src/preprocessor/media/rdma.rs @ai-dynamo/dynamo-multimodal-codeowners @ai-dynamo/dynamo-router-codeowners
 /components/src/dynamo/common/protocols/ @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-multimodal-codeowners
 /components/src/dynamo/trtllm/multimodal/ @ai-dynamo/dynamo-backend-trtllm-codeowners @ai-dynamo/dynamo-multimodal-codeowners
 /lib/kv-events/src/zmq_wire/extra_keys.rs @ai-dynamo/dynamo-router-codeowners @ai-dynamo/dynamo-multimodal-codeowners
+/lib/frontend-protocols/src/openai/audios/ @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-multimodal-codeowners
 /tests/serve/multimodal_profiles/vllm_xpu.py @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-multimodal-codeowners @ai-dynamo/dynamo-xpu-codeowners @ai-dynamo/dynamo-backend-vllm-codeowners
 /components/src/dynamo/vllm/multimodal_utils/ @ai-dynamo/dynamo-backend-vllm-codeowners @ai-dynamo/dynamo-multimodal-codeowners
 /components/src/dynamo/trtllm/encode_helper.py @ai-dynamo/dynamo-backend-trtllm-codeowners @ai-dynamo/dynamo-multimodal-codeowners
