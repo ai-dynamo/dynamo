@@ -687,6 +687,10 @@ PY
 {% if device == "cuda" %}
 # Omni's soxr dependency is only needed for unsupported Breeze voice cloning.
 RUN python3 -m pip uninstall --yes soxr
+{%- if variant == "enterprise" %}
+# The NIM venv's pip leaves the copy uv installed into the system site-packages.
+RUN uv pip uninstall --system soxr
+{%- endif %}
 
 RUN vllm-rs --help >/dev/null
 {% else %}
