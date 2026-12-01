@@ -351,15 +351,6 @@ navigation:
                 path: pages/developer-guide/knowledge-base/concepts/system-architecture/kv-aware-routing.md
               - page: Observability Architecture
                 path: pages/developer-guide/knowledge-base/concepts/observability-architecture.md
-              - section: GPU Sharing
-                collapsed: true
-                contents:
-                  - page: How GPU Sharing Works
-                    path: pages/developer-guide/knowledge-base/concepts/gpu-sharing/how-gpu-sharing-works.md
-                  - page: MPS v2 and v3
-                    path: pages/developer-guide/knowledge-base/concepts/gpu-sharing/mps-v2-and-v3.md
-                  - page: MPS Fault Isolation
-                    path: pages/developer-guide/knowledge-base/concepts/gpu-sharing/mps-fault-isolation.md
               - section: Simulation
                 collapsed: true
                 contents:
@@ -882,24 +873,22 @@ navigation:
         slug: gpu-sharing
         path: pages/use-cases/gpu-sharing/overview.mdx
         contents:
-          - page: Decide Whether to Share a GPU
-            path: pages/use-cases/gpu-sharing/decide-whether-to-share.mdx
-          - page: Size Each Model's Share
-            path: pages/use-cases/gpu-sharing/size-each-models-share.mdx
-          - page: Try MPS on One GPU
-            path: pages/use-cases/gpu-sharing/try-mps-on-one-gpu.mdx
-          - page: Enable GPU Sharing
-            slug: enable-gpu-sharing
-            path: pages/use-cases/gpu-sharing/enable-gpu-sharing.mdx
-          - page: Deploy Models with GPU Sharing
-            path: pages/use-cases/gpu-sharing/deploy-models-with-gpu-sharing.mdx
-          - page: Benchmark GPU Fractions
-            path: pages/use-cases/gpu-sharing/benchmark-gpu-fractions.mdx
-          - page: Benchmark Sized Shares
-            path: pages/use-cases/gpu-sharing/benchmark-sized-shares.mdx
-          - page: Operate Shared GPUs
-            slug: operate-shared-gpus
-            path: pages/use-cases/gpu-sharing/operate-shared-gpus.md
+          - page: When to Share a GPU
+            path: pages/use-cases/gpu-sharing/when-to-share-a-gpu.mdx
+          - section: Enable and Benchmark GPU Fractions
+            collapsed: open-by-default
+            skip-slug: true
+            contents:
+              - page: Size Model's Share of a GPU
+                slug: size-model-share
+                path: pages/use-cases/gpu-sharing/size-model-share.mdx
+              - page: Set Up GPU Sharing on Kubernetes
+                slug: set-up-gpu-sharing
+                path: pages/use-cases/gpu-sharing/set-up-gpu-sharing.mdx
+              - page: Benchmark GPU Fractions
+                path: pages/use-cases/gpu-sharing/benchmark-gpu-fractions.mdx
+              - page: Fault Isolation
+                path: pages/use-cases/gpu-sharing/fault-isolation.mdx
   - tab: recipes
     layout:
       # ==================== Model Recipes ====================

@@ -1,11 +1,11 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Decide Whether to Share a GPU
-subtitle: Check whether your models fit GPU fractions, and choose between GPU fractions, MIG, HAMi, time-slicing, dedicated GPUs, and one engine per model
+title: When to Share a GPU
+subtitle: Check whether your models should share a GPU, and what to use instead when they shouldn't
 ---
 
-GPU fractions pays off for one kind of fleet: several **distinct** models that each leave a GPU mostly idle. For other fleets, a dedicated GPU, or a single engine serving many requests is the better choice. This page walks through three checks, in order, then compares the approaches. Each check either rules GPU fractions out, with the alternative to use, or moves you to the next.
+GPU fractions pays off for one kind of fleet: several **distinct** models that each leave a GPU mostly idle. For other fleets, a dedicated GPU, or a single engine serving many requests is the better choice. This page walks through three checks, in order. Each check either rules GPU fractions out, with the alternative to use, or moves you to the next.
 
 ![Four questions in order. Keeps a whole GPU busy: dedicated GPUs. Copies or LoRA adapters of one model: one engine per base model. Needs hardware-based isolation: MIG. Performance over fault isolation: MPS v3 GPU fractions. Otherwise: time-slicing.](../../../assets/img/gpu-sharing-decision.svg)
 
@@ -31,9 +31,9 @@ GPU fractions caps each model's compute and memory, but the models on a GPU stil
 - **Memory bandwidth.** Each model reads its own weights on every step, and MPS does not divide the bandwidth between them.
 - **The L2 cache.** One model's working set can evict another's.
 - **Power.** When multiple models are executing simultaneously, the device can reach its power cap and limit the compute.
-- **The fault domain.** A fatal fault in one model, such as an illegal memory access, can force every model on its GPU to restart. [MPS Fault Isolation](../../developer-guide/knowledge-base/concepts/gpu-sharing/mps-fault-isolation.md) shows which faults spread.
+- **The fault domain.** A fatal fault in one model, such as an illegal memory access, can force every model on its GPU to restart. [Fault Isolation](fault-isolation.mdx) shows which faults spread.
 
-**If one tenant must not affect another,** because the tenants don't trust each other or a neighbor's crash or latency spike is unacceptable, use MIG or dedicated GPUs. Static SM partitions contain memory faults, but not traps, and not interference through memory bandwidth or the L2 cache; see [MPS Fault Isolation](../../developer-guide/knowledge-base/concepts/gpu-sharing/mps-fault-isolation.md).
+**If one tenant must not affect another,** because the tenants don't trust each other or a neighbor's crash or latency spike is unacceptable, use MIG or dedicated GPUs. Static SM partitions contain memory faults, but not traps, and not interference through memory bandwidth or the L2 cache; see [Fault Isolation](fault-isolation.mdx).
 
 </Step>
 <Step title="Match your workload" id="match-your-workload">
@@ -49,25 +49,9 @@ These workloads are better served another way:
 ![Four workloads that don't fit, each with a better choice. Keeps a whole GPU busy: dedicated GPUs. Replicas or LoRA adapters of one model: one engine per base model. Needs most of the GPU's memory: dedicated GPUs. Strict tail-latency targets: dedicated GPUs or MIG.](../../../assets/img/gpu-sharing-workloads-no-fit.svg)
 
 </Step>
-<Step title="Compare the approaches" id="compare-the-approaches">
-
-Each row asks one question of every approach:
-
-| | Dedicated GPUs | MIG | GPU fractions (MPS) | HAMi | Time-slicing |
-|---|---|---|---|---|---|
-| Size of a model's share | Whole GPU | Fixed profile, up to 7 per GPU | Any fraction of the SMs and memory | Any amount of memory and SM utilization | Whole GPU, in turns |
-| Compute capped per model | Yes | Yes | Yes | Yes, as a limit on SM utilization over time | No |
-| Memory capped per model | Yes | Yes | Yes | Yes | No |
-| Models run at the same time | Yes | Yes | Yes | No, they take turns | No, they take turns |
-| Memory bandwidth and L2 cache isolated | Yes | Yes | No | No | No |
-| Faults isolated | Yes | Yes | No | Yes | Yes |
-| Resizing one model | Reschedule its pod | Drain and repartition the GPU | Restart its pod | Restart its pod | Not applicable |
-| Kubernetes support | GPU Operator | GPU Operator | KAI-Scheduler and node agents built from pull requests, with driver r615+, NRI, and GPU Operator v26.7.1+ | HAMi releases, alone or with KAI-Scheduler | GPU Operator device plugin |
-
-If the models don't need to run at the same time, such as a development cluster with bursty, latency-tolerant traffic, HAMi or time-slicing is enough.
-
-</Step>
 </Steps>
+
+If your models pass all three checks, GPU fractions fits them. If they don't need to run at the same time, such as on a development cluster with bursty, latency-tolerant traffic, HAMi or time-slicing is enough. The [overview](overview.mdx#four-ways-to-share-a-gpu) compares the four approaches side by side.
 
 ## Make the Case
 
@@ -75,10 +59,10 @@ When you propose GPU fractions, or argue against it, frame it around how many GP
 
 > We serve N distinct models. Each uses a small part of a GPU, so one GPU per model leaves most of N GPUs idle. GPU fractions packs them onto M GPUs, each model capped at the share of compute and memory it needs, and each still meets its latency targets in our measurements. Unlike MIG, each model gets exactly its share, so fewer GPUs are needed, and one model can be resized without disturbing the others. In the published A100 benchmark, sixteen models ran on eight GPUs instead of sixteen, at 22.9% lower cost per output token than one model per GPU at one request per model.
 
-Back each claim with a measurement from your own models: the share each needs to meet its targets, measured next to a busy neighbor, and the GPU count before and after. The next two guides produce those numbers.
+Back each claim with a measurement from your own models: the share each needs to meet its targets, measured next to a busy neighbor, and the GPU count before and after. [Size Model's Share of a GPU](size-model-share.mdx) and [Benchmark GPU Fractions](benchmark-gpu-fractions.mdx) produce those numbers.
 
 
 ## Next Steps
 
-- [Size Each Model's Share](size-each-models-share.mdx): turn your latency targets and traffic into a compute share and a memory request for each model.
-- [How GPU Sharing Works](../../developer-guide/knowledge-base/concepts/gpu-sharing/how-gpu-sharing-works.md): how MPS, MIG, HAMi, and time-slicing differ.
+- [Size Model's Share of a GPU](size-model-share.mdx): turn your latency targets and traffic into a compute share and a memory request for each model.
+- [Overview](overview.mdx): how MPS, MIG, HAMi, and time-slicing differ.
