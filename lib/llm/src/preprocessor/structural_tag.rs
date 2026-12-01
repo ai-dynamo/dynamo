@@ -9,7 +9,6 @@ mod v2;
 use std::borrow::Cow;
 
 use crate::preprocessor::OpenAIPreprocessor;
-use dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::is_beam_parser;
 use dynamo_frontend_protocols::openai::tools::{
     ToolChoiceValidation, validate_tool_choice_against_names,
 };

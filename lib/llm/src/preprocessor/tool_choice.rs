@@ -698,9 +698,10 @@ fn beam_turn_structural_tag(
     prompt_channel: Option<dynamo_parsers_v2::UnifiedParserStartingState>,
     answer_schema: Option<&serde_json::Value>,
 ) -> Option<serde_json::Value> {
-    let builder = unified_parser::registration(unified_parser::BEAM_UNIFIED_FAMILY)?
-        .descriptor
-        .structural_tag_builder?;
+    let builder =
+        unified_parser::registration(dynamo_model_card::parser_family::BEAM_UNIFIED_FAMILY)?
+            .descriptor
+            .structural_tag_builder?;
     whole_turn_structural_tag(
         builder,
         tools,
