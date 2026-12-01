@@ -6,7 +6,7 @@ use dynamo_backend_common::{
     BackendError, DisaggregationMode, DynamoError, ErrorType, FinishReason, GenerateContext,
     LLMEngine, LLMEngineOutput, PreprocessedRequest,
 };
-use dynamo_llm::protocols::common::preprocessor::{PrefillResult, RoutingHints};
+use dynamo_frontend_protocols::worker::preprocessor::{PrefillResult, RoutingHints};
 use dynamo_sidecar_testkit::assert::{failure, terminal};
 use dynamo_sidecar_testkit::bounded;
 use dynamo_sidecar_testkit::control::{
@@ -491,9 +491,7 @@ async fn teardown_with_live_clients<F: WireFixture>() -> (Outputs, Vec<u32>) {
 
 #[tokio::test]
 async fn sglang_shutdown_releases_pending_health_check() {
-    use dynamo_sglang_sidecar::proto::{
-        HealthCheckRequest, sglang_service_client::SglangServiceClient,
-    };
+    use dynamo_sglang::proto::{HealthCheckRequest, sglang_service_client::SglangServiceClient};
 
     let mut fixture =
         support::sglang::Fixture::start(Controller::default(), FixtureConfig::default()).await;
@@ -710,7 +708,7 @@ async fn lpx_teardown_terminates_handlers_with_clients_alive() {
 #[tokio::test]
 async fn vllm_malformed_terminal_fails_then_recovers() {
     bounded("malformed terminal and recovery", async {
-        use dynamo_vllm_sidecar::proto as pb;
+        use dynamo_vllm::proto as pb;
         let control = Controller::<vllm_fixture::Adapter>::default();
         let mut fixture =
             vllm_fixture::Fixture::start(control.clone(), FixtureConfig::default()).await;
@@ -796,11 +794,11 @@ async fn sglang_malformed_terminal_fails_then_recovers() {
         let ctx = mock_context();
         let handle = control.request(ctx.id(), RequestPlan::default());
         let mut terminal = token_frame(&[], None);
-        if let Some(dynamo_sglang_sidecar::proto::generate_stream_item::Item::Frame(frame)) =
+        if let Some(dynamo_sglang::proto::generate_stream_item::Item::Frame(frame)) =
             terminal.item.as_mut()
         {
             frame.meta_info.as_mut().unwrap().finish_reason =
-                Some(dynamo_sglang_sidecar::proto::FinishReason { kind: None });
+                Some(dynamo_sglang::proto::FinishReason { kind: None });
         }
         fixture.respond(ctx.id(), vec![token_frame(&[101], None), terminal]);
         let error = failure(
@@ -1188,13 +1186,10 @@ async fn sglang_native_http_unready_degrades_to_grpc() {
             "--grpc-startup-deadline-secs".to_string(),
             "3".to_string(),
         ];
-        let engine = tokio::task::spawn_blocking(move || {
-            dynamo_sglang_sidecar::SglangSidecarEngine::from_args(Some(argv))
-                .unwrap()
-                .0
-        })
-        .await
-        .unwrap();
+        let args = <dynamo_sglang_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
+        let (engine, _) = dynamo_sglang::SglangEngine::connect(args.unwrap().engine_options())
+            .await
+            .unwrap();
         let config = engine.start(0).await.unwrap();
         assert!(!config.runtime_data.contains_key("sglang_generate"));
         assert_eq!(
@@ -1224,9 +1219,7 @@ async fn sglang_native_http_unready_degrades_to_grpc() {
     .await;
 }
 
-async fn start_http_engine(
-    fixture: &sglang_fixture::Fixture,
-) -> dynamo_sglang_sidecar::SglangSidecarEngine {
+async fn start_http_engine(fixture: &sglang_fixture::Fixture) -> dynamo_sglang::SglangEngine {
     let engine = fixture.engine().await;
     let config = engine.start(0).await.unwrap();
     assert_eq!(
@@ -1325,25 +1318,23 @@ async fn sglang_http_cancellation_and_drop_abort_only_the_target() {
 #[tokio::test]
 async fn vllm_generation_controls_preserve_values_over_grpc() {
     bounded("vLLM engine generation controls", async {
-        use dynamo_vllm_sidecar::{VllmSidecarEngine, proto as pb};
+        use dynamo_vllm::proto as pb;
         use serde_json::json;
         let controller = Controller::<vllm_fixture::Adapter>::default();
         let mut fixture =
             vllm_fixture::Fixture::start(controller.clone(), FixtureConfig::default()).await;
         fixture.set_reasoning_parser("deepseek_r1");
         let endpoint = fixture.server.endpoint();
-        let (engine, _) = tokio::task::spawn_blocking(move || {
-            VllmSidecarEngine::try_from_args(vec![
-                "sidecar".into(),
-                "--grpc-endpoint".into(),
-                endpoint,
-                "--dyn-reasoning-parser".into(),
-                "qwen3".into(),
-            ])
-            .unwrap()
-        })
-        .await
-        .unwrap();
+        let args = <dynamo_vllm_sidecar::args::Args as clap::Parser>::try_parse_from([
+            "sidecar",
+            "--grpc-endpoint",
+            &endpoint,
+            "--dyn-reasoning-parser",
+            "qwen3",
+        ]);
+        let (engine, _) = dynamo_vllm::VllmEngine::connect(args.unwrap().engine_options())
+            .await
+            .unwrap();
         let config = engine.start(0).await.unwrap();
         assert_eq!(
             config
@@ -1552,7 +1543,7 @@ async fn sglang_http_decode_cancellation_waits_for_transfer() {
 #[tokio::test]
 async fn vllm_visible_stop_tokens_preserve_tool_delimiters() {
     bounded("visible tool delimiter", async {
-        use dynamo_vllm_sidecar::proto as pb;
+        use dynamo_vllm::proto as pb;
         let control = Controller::<vllm_fixture::Adapter>::default();
         let mut fixture =
             vllm_fixture::Fixture::start(control.clone(), FixtureConfig::default()).await;
@@ -1602,7 +1593,7 @@ async fn vllm_visible_stop_tokens_preserve_tool_delimiters() {
 #[tokio::test]
 async fn sglang_visible_stop_tokens_preserve_tool_delimiters() {
     bounded("visible tool delimiter", async {
-        use dynamo_sglang_sidecar::proto as pb;
+        use dynamo_sglang::proto as pb;
         use sglang_fixture::token_frame;
         let control = Controller::<sglang_fixture::Adapter>::default();
         let mut fixture =
