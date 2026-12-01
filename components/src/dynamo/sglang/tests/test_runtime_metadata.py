@@ -214,8 +214,6 @@ def test_token_budget_matches_sglang_policy(
 
 
 def test_sglang_disagg_max_logprobs_keeps_vocab_below_cap():
-    # Registration tests cover the vocabulary and the cap; this covers a
-    # vocabulary smaller than the disaggregation cap.
     runtime_config = SimpleNamespace(set_engine_specific=Mock())
     engine = SimpleNamespace(
         tokenizer_manager=SimpleNamespace(model_config=SimpleNamespace(vocab_size=100))
