@@ -244,40 +244,21 @@ mod tests {
     use dynamo_llm::grpc::service::kserve::inference;
     use serde_json::json;
 
-    /// Options naming models as the sidecar's `--export`, `--classify`, and `--embeddings` flags do.
-    fn options(models: &[&str]) -> TritonEngineOptions {
-        let mut options = TritonEngineOptions::default();
-        for pair in models.chunks(2) {
-            let names = match pair[0] {
-                "--export" => &mut options.model_names,
-                "--classify" => &mut options.classify_models,
-                "--embeddings" => &mut options.embeddings_models,
-                flag => panic!("unknown flag {flag}"),
-            };
-            names.push(pair[1].to_string());
-        }
-        options
+    fn names(models: &[&str]) -> Vec<String> {
+        models.iter().map(|model| model.to_string()).collect()
     }
 
     #[tokio::test]
     async fn named_models_skip_the_repository_index() {
         // A client without transports panics if discovery reaches Triton.
         let client = TritonClient::for_tests();
-        let models = discover_models(
-            &options(&[
-                "--export",
-                "b",
-                "--export",
-                "a",
-                "--classify",
-                "c",
-                "--embeddings",
-                "a",
-            ]),
-            &client,
-        )
-        .await
-        .unwrap();
+        let options = TritonEngineOptions {
+            model_names: names(&["b", "a"]),
+            classify_models: names(&["c"]),
+            embeddings_models: names(&["a"]),
+            ..Default::default()
+        };
+        let models = discover_models(&options, &client).await.unwrap();
         assert_eq!(models, ["a", "b", "c"]);
     }
 
@@ -297,19 +278,37 @@ mod tests {
         let (client, server) = triton(vec![index(), index(), index(), index()]).await;
 
         // Without named models, every ready model is registered.
-        let models = discover_models(&options(&[]), &client).await.unwrap();
+        let models = discover_models(&TritonEngineOptions::default(), &client)
+            .await
+            .unwrap();
         assert_eq!(models, ["classifier", "encoder", "tokenizer"]);
 
         // Naming a text model registers only it, so ensemble steps are not exposed as tensor models.
-        let models = discover_models(&options(&["--classify", "classifier"]), &client)
-            .await
-            .unwrap();
+        let options = TritonEngineOptions {
+            classify_models: names(&["classifier"]),
+            ..Default::default()
+        };
+        let models = discover_models(&options, &client).await.unwrap();
         assert_eq!(models, ["classifier"]);
 
-        for flag in ["--classify", "--embeddings"] {
-            let error = discover_models(&options(&[flag, "missing"]), &client)
-                .await
-                .unwrap_err();
+        let missing = names(&["missing"]);
+        for (flag, options) in [
+            (
+                "--classify",
+                TritonEngineOptions {
+                    classify_models: missing.clone(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "--embeddings",
+                TritonEngineOptions {
+                    embeddings_models: missing.clone(),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let error = discover_models(&options, &client).await.unwrap_err();
             let error = format!("{error:#}");
             assert!(
                 error.contains(&format!("'missing' passed to {flag} is not ready")),
