@@ -19,7 +19,9 @@ use crate::pooling::{Classify, Embeddings, TextEngine, TextModel, TextTask};
 ///
 /// Waits for every enabled transport to become ready, up to `transport.startup_deadline`.
 /// Fails when Triton has no model to serve, or when a named model is decoupled or does not fit its classify or embeddings task.
-/// A model that is not ready is a `CannotConnect` error; options that Triton's models cannot serve are `InvalidArgument`.
+/// With no `model_names`, `connect` reads Triton's repository index, and the error is `CannotConnect` when the index has no ready model or lacks a named classify or embeddings model.
+/// A named decoupled model, every ready model being decoupled, and a model that does not fit its task are `InvalidArgument`.
+/// A failed call to Triton, such as the configuration request for a model in `model_names` that Triton has not loaded, keeps the category the client gives it.
 pub async fn connect(
     options: TritonEngineOptions,
 ) -> Result<Vec<(Arc<dyn RawEngine>, WorkerConfig)>, DynamoError> {
