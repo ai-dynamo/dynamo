@@ -213,11 +213,17 @@ where
 pub(crate) fn wrap_chat_request_end_stream(
     stream: Pin<Box<dyn Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send>>,
     trace_state: Option<RequestEndTraceState>,
+    nvext: Option<&crate::protocols::common::extensions::NvExt>,
 ) -> Pin<Box<dyn Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send>> {
     let Some(finish_reason_metadata) = finish_reason_metadata_handle(&trace_state) else {
         return wrap_request_end_stream(stream, trace_state);
     };
 
+    // The native preprocessor records finish metadata before the HTTP boundary.
+    let stream = crate::protocols::openai::monitor_scores::chat(
+        stream,
+        nvext.is_some_and(|ext| ext.requests_extra_field("monitor_scores_handle")),
+    );
     let stream = stream.map(move |response| {
         super::record_chat_finish_reason_metadata(&finish_reason_metadata, &response);
         response
@@ -228,11 +234,17 @@ pub(crate) fn wrap_chat_request_end_stream(
 pub(crate) fn wrap_completion_request_end_stream(
     stream: Pin<Box<dyn Stream<Item = Annotated<NvCreateCompletionResponse>> + Send>>,
     trace_state: Option<RequestEndTraceState>,
+    nvext: Option<&crate::protocols::common::extensions::NvExt>,
 ) -> Pin<Box<dyn Stream<Item = Annotated<NvCreateCompletionResponse>> + Send>> {
     let Some(finish_reason_metadata) = finish_reason_metadata_handle(&trace_state) else {
         return wrap_request_end_stream(stream, trace_state);
     };
 
+    // The native preprocessor records finish metadata before the HTTP boundary.
+    let stream = crate::protocols::openai::monitor_scores::text(
+        stream,
+        nvext.is_some_and(|ext| ext.requests_extra_field("monitor_scores_handle")),
+    );
     let stream = stream.map(move |response| {
         super::record_completion_finish_reason_metadata(&finish_reason_metadata, &response);
         response
@@ -528,6 +540,51 @@ mod tests {
         let request = record.request.as_ref().expect("request payload");
         assert!(dropped.load(Ordering::Acquire));
         assert_eq!(request.output_tokens, Some(9));
+    }
+
+    #[tokio::test]
+    async fn missing_score_handle_preserves_only_the_backend_finish_reason() {
+        use crate::protocols::common::{FinishReason, extensions::NvExt};
+        use crate::request_trace::agent_context::snapshot_finish_reason_metadata;
+        use serde_json::json;
+
+        let mut request = preprocessed_request(SamplingOptions::default());
+        request.agent_context = Some(serde_json::from_value(json!({"session_id":"test"})).unwrap());
+        let state = build_request_end_trace_state_for_policy(
+            &request,
+            &Some(Arc::new(RequestTracker::new())),
+            &Context::new(()),
+            2,
+            true,
+        );
+        let metadata = finish_reason_metadata_handle(&state).unwrap();
+        super::super::record_backend_finish_reason_metadata(
+            Some(&metadata),
+            Some(0),
+            Some(&FinishReason::Stop),
+            None,
+        );
+        let terminal = serde_json::from_value(json!({
+            "id":"chatcmpl-test", "model":"test", "created":0, "object":"chat.completion.chunk",
+            "choices":[{"index":0,"delta":{},"finish_reason":"stop"}]
+        }))
+        .unwrap();
+        let nvext = NvExt::builder()
+            .extra_fields(vec!["monitor_scores_handle".into()])
+            .build()
+            .unwrap();
+        let frames = wrap_chat_request_end_stream(
+            Box::pin(futures::stream::iter([Annotated::from_data(terminal)])),
+            state,
+            Some(&nvext),
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert_eq!(frames.len(), 1);
+        assert!(!frames[0].is_ok());
+        let reasons = snapshot_finish_reason_metadata(&metadata).unwrap();
+        assert_eq!(reasons.backend_finish_reason.as_deref(), Some("stop"));
+        assert!(reasons.finish_reason.is_none());
     }
 
     #[tokio::test]
