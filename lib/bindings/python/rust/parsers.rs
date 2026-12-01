@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_llm::preprocessor::structural_tag_parser_names;
-use dynamo_llm::protocols::openai::chat_completions::tool_parser_v2::{
+use dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::{
     parser_registry_json, unified_family_names,
 };
+use dynamo_llm::preprocessor::structural_tag_parser_names;
 use dynamo_parsers::reasoning::get_available_reasoning_parsers;
 use dynamo_parsers::tool_calling::parsers::get_available_tool_parsers;
 use pyo3::prelude::*;

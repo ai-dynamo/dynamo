@@ -30,12 +30,12 @@ use dynamo_runtime::engine::{AsyncEngine, AsyncEngineContext, AsyncEngineContext
 use dynamo_runtime::pipeline::{Context as PipelineContext, Error, ManyOut, SingleIn};
 use dynamo_runtime::protocols::annotated::Annotated;
 
-use crate::protocols::common::llm_backend::{BackendOutput, PreprocessedRequest};
-use crate::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
-use crate::protocols::openai::chat_completions::{
+use crate::tokenizers::traits::Tokenizer;
+use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
-use crate::tokenizers::traits::Tokenizer;
+use dynamo_frontend_protocols::worker::llm_backend::{BackendOutput, PreprocessedRequest};
+use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
 use dynamo_renderer::{OAIChatLikeRequest, OAIPromptFormatter};
 
 /// Maximum asynchronous warmup lifetime after the client turn completes.
@@ -462,10 +462,10 @@ mod tests {
     use serde_json::json;
     use tokio::time::Instant;
 
-    use crate::model_card::ModelDeploymentCard;
     use crate::preprocessor::prompt::prompt_formatter_from_mdc;
-    use crate::protocols::common::extensions::{AgentHints, NvExt};
-    use crate::protocols::openai::responses::NvCreateResponse;
+    use dynamo_frontend_protocols::nvext::{AgentHints, NvExt};
+    use dynamo_frontend_protocols::openai::responses::NvCreateResponse;
+    use dynamo_model_card::model_card::ModelDeploymentCard;
 
     use super::*;
 
@@ -915,7 +915,7 @@ mod tests {
         .unwrap();
         let mut request: NvCreateChatCompletionRequest = response.try_into().unwrap();
         let config: ChatTemplate = serde_json::from_value(json!({
-            "chat_template": include_str!("../../tests/data/muse_spark_open_deferred_tools.jinja")
+            "chat_template": include_str!("../../../frontend-protocols/tests/data/muse_spark_open_deferred_tools.jinja")
         }))
         .unwrap();
         let PromptFormatter::OAI(formatter) =
