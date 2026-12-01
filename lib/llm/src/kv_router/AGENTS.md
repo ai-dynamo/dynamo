@@ -87,6 +87,14 @@ The selection path's rules are in `lib/router/scheduler/AGENTS.md`, the index's 
 `lib/router/kv-indexer/AGENTS.md`, and the ingest and sync path's in
 [`lib/state-sync/AGENTS.md`](../../../state-sync/AGENTS.md#performance).
 
+The ingest and sync rules also cover code that stays in `dynamo-llm`. Read them before you
+change:
+
+- `publisher/` (`mod.rs`, `state_agent.rs`, `state_agent_host.rs`): adding a stage to KV event
+  ingest, and reacting to a discovery change.
+- `embedded.rs` (`CatalogReconciler`): reacting to a discovery change.
+- `../session_affinity/replica_sync.rs`: publishing per-request events to peer routers.
+
 ## Testing
 
 - Unit tests live beside the code: `routing_host/tests.rs` and the tests in `prefill_router/`.
