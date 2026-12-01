@@ -34,8 +34,10 @@ from tests.utils.payload_builder import (
     http_cancellation_payloads,
     kv_routing_payload,
     lora_chat_payload,
+    reasoning_payloads,
     sglang_generate_cancellation_payloads,
     stop_string_payloads,
+    structured_output_payloads,
 )
 from tests.utils.payloads import KvTransferPayload, OmittedMaxTokensChatPayload
 from tests.utils.port_utils import allocate_contiguous_ports, deallocate_ports
@@ -49,6 +51,22 @@ sglang_sidecar_dir = os.environ.get("SGLANG_SIDECAR_DIR") or os.path.join(
 trtllm_sidecar_dir = os.environ.get("TRTLLM_SIDECAR_DIR") or os.path.join(
     WORKSPACE_DIR, "lib/sidecar/trtllm"
 )
+
+
+def _sglang_reports_node_listeners() -> bool:
+    """Does the installed SGLang report `DeploymentInfo.node_listeners`?
+
+    The SGLang sidecar needs that table to serve DP>1 (sgl-project/sglang#46637).
+    Like `_trtllm_serves_openengine`, this reads the package without importing
+    it, so the DP>1 case runs once the pinned image has the field.
+    """
+    spec = importlib.util.find_spec("sglang")
+    locations = getattr(spec, "submodule_search_locations", None) if spec else None
+    for root in locations or ():
+        api_types = pathlib.Path(root) / "api" / "v1" / "api_types.py"
+        if api_types.is_file() and "node_listeners" in api_types.read_text():
+            return True
+    return False
 
 
 def _trtllm_serves_openengine() -> bool:
@@ -94,6 +112,7 @@ DISAGGREGATED_CANCELLATION_MAX_TOKENS = 1024
 def _aggregated_payloads(metrics: EngineMetrics):
     return [
         *chat_logprobs_and_structured_output_payloads(),
+        *structured_output_payloads(),
         *forced_tool_call_payloads(),
         *http_cancellation_payloads(metrics, max_tokens=CANCELLATION_MAX_TOKENS),
     ]
@@ -209,11 +228,15 @@ sidecar_configs = {
             "MAX_MODEL_LEN": str(CANCELLATION_CONTEXT_LEN),
             "VLLM_DATA_PARALLEL_SIZE": "1",
             "DYN_TOOL_CALL_PARSER": "hermes",
+            # vLLM's parser starts the grammar after the reasoning.
+            "DYN_REASONING_PARSER": "qwen3",
+            "VLLM_REASONING_PARSER": "qwen3",
         },
         request_payloads=[
             *_aggregated_payloads(
                 VllmMetricsChecker(port_env="DYN_ENGINE_HTTP_PORT1"),
             ),
+            *reasoning_payloads(),
             # The frontend matches stop strings; vLLM never receives them.
             *stop_string_payloads(
                 VllmMetricsChecker(port_env="DYN_ENGINE_HTTP_PORT1"),
@@ -248,7 +271,13 @@ sidecar_configs = {
         name="sglang_aggregated",
         directory=sglang_sidecar_dir,
         script_name="agg.sh",
-        script_args=["--enable-metrics", "--decode-log-interval", "1"],
+        script_args=[
+            "--enable-metrics",
+            "--decode-log-interval",
+            "1",
+            "--reasoning-parser",
+            "qwen3",
+        ],
         marks=[
             pytest.mark.sglang,
             pytest.mark.gpu_1,
@@ -262,11 +291,13 @@ sidecar_configs = {
             "DYN_SGLANG_ENABLE_GENERATE": "1",
             "MAX_MODEL_LEN": str(CANCELLATION_CONTEXT_LEN),
             "DYN_TOOL_CALL_PARSER": "hermes",
+            "DYN_REASONING_PARSER": "qwen3",
         },
         request_payloads=[
             *_aggregated_payloads(
                 SGLangMetricsChecker(port_env="DYN_ENGINE_HTTP_PORT1"),
             ),
+            *reasoning_payloads(),
             *sglang_generate_cancellation_payloads(
                 SGLangMetricsChecker(port_env="DYN_ENGINE_HTTP_PORT1"),
                 max_tokens=CANCELLATION_MAX_TOKENS,
@@ -632,6 +663,11 @@ sidecar_configs = {
             pytest.mark.post_merge,
             pytest.mark.timeout(1200),
             pytest.mark.requested_sglang_kv_tokens(2048),
+            pytest.mark.skipif(
+                not _sglang_reports_node_listeners(),
+                reason="the installed SGLang does not report "
+                "DeploymentInfo.node_listeners, which the sidecar needs for DP>1",
+            ),
         ],
         model="silence09/DeepSeek-R1-Small-2layers",
         health_check_workers=True,
