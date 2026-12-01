@@ -925,9 +925,15 @@ mod tests {
         // because nothing listens at the endpoint.
         let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
         let mut client = super::client_from_channel(channel);
-        super::abort(&mut client, "rid", Duration::MAX)
-            .await
-            .unwrap_err();
+        // Bounded here, so a connect that blocks fails the test instead of
+        // hanging it.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            super::abort(&mut client, "rid", Duration::MAX),
+        )
+        .await
+        .expect("the refused connection must fail the Abort at once")
+        .unwrap_err();
     }
 
     #[tokio::test]
