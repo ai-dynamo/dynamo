@@ -237,7 +237,7 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 | `ActiveSequences` and `DEFAULT_ACTIVE_REQUEST_EXPIRY_DURATION` at the root, under `sequences` and `sequences::single`, and `dynamo_llm::kv_router::sequence::ActiveSequences` | The single-worker slot tracker is crate-private in `dynamo-slot-tracker`. Use `ActiveSequencesMultiWorker`, which stays the public tracker. |
 | `protocols::{ActiveBlockEvent, ActiveBlockEventData, PrefillEvent, PrefillEventData}` | Unused wire types; nothing published them. |
 | The `dynamo-slot-tracker` `bench` feature and `ActiveSequencesMultiWorker::bench_project_worker_loads_into` | Benchmark-only surface; no replacement. |
-| `protocols::ActiveLoad` | Not re-exported, because `dynamo-kv-router` cannot depend on `dynamo-llm`. Import `dynamo_llm::kv_router::ActiveLoad`. |
+| `protocols::ActiveLoad` | Not re-exported, because `dynamo-state-sync`, which defines it, depends on `dynamo-kv-router`. Import `dynamo_state_sync::load::ActiveLoad`. |
 
   > **Migrate:** Delete the import. If the code depended on one of these for behavior, the `Reason` column names what owns it now; otherwise there is nothing to port.
 
