@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use llm_rs::preprocessor::media::{MediaDecoder as RsMediaDecoder, MediaFetcher as RsMediaFetcher};
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 pub struct MediaDecoder {
     pub(crate) inner: RsMediaDecoder,
@@ -37,9 +37,23 @@ impl MediaDecoder {
         self.inner.video = Some(decoder_options);
         Ok(())
     }
+
+    /// Rotate images by their EXIF orientation tag. Off by default; turn it on only for
+    /// backends whose own image loader applies EXIF. No XMP or PNG eXIf after IDAT;
+    /// files with multiple EXIF segments are not guaranteed to match Pillow.
+    /// Restart frontends after all workers publish the new setting.
+    #[getter]
+    fn apply_exif_orientation(&self) -> bool {
+        self.inner.apply_exif_orientation
+    }
+
+    #[setter]
+    fn set_apply_exif_orientation(&mut self, enabled: bool) {
+        self.inner.apply_exif_orientation = enabled;
+    }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 pub struct MediaFetcher {
     pub(crate) inner: RsMediaFetcher,
