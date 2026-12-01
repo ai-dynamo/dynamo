@@ -100,7 +100,7 @@ mod tests {
             filters: Vec::new().into(),
             arrival_unix_ns: 0,
             request: Arc::new(
-                crate::protocols::common::preprocessor::PreprocessedRequest::builder()
+                dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest::builder()
                     .model(String::new())
                     .token_ids(Vec::new())
                     .stop_conditions(Default::default())

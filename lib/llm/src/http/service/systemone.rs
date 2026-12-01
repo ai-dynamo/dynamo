@@ -24,26 +24,25 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{
     decision_lifecycle::{self, run_until_killed, spawn_blocking_with_permit},
-    disconnect::create_connection_monitor,
-    metrics::{CancellationLabels, Endpoint, Metrics, SystemOnePhase},
     service_v2,
 };
 use crate::{
     discovery::{SystemOneExecutionSelection, SystemOneSelectionError},
     generate_format::{Bound, ClientRequest, GenerateExchange, Worker},
-    protocols::{
-        Annotated,
-        common::{
-            FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest,
-            timing::RequestTracker,
-        },
-        response_merge::PREFILL_OUTPUT_ANNOTATION,
-        systemone::{
-            ScoringBackend, VllmScoreCollector, build_native_score_request, causal_scoring_request,
-            parse_candidate_scores,
-        },
-    },
 };
+use dynamo_frontend_protocols::{
+    Annotated,
+    request_state::tracker::RequestTracker,
+    response_merge::PREFILL_OUTPUT_ANNOTATION,
+    systemone::{
+        VllmScoreCollector, build_native_score_request, causal_scoring_request,
+        parse_candidate_scores,
+    },
+    worker::{FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest},
+};
+use dynamo_http_server::disconnect::create_connection_monitor;
+use dynamo_metrics::request::{CancellationLabels, Endpoint, Metrics, SystemOnePhase};
+use dynamo_model_card::model_card::ScoringBackend;
 
 #[path = "systemone/abort.rs"]
 mod abort;
@@ -184,7 +183,7 @@ fn acquire_admission(
             ),
             decision_lifecycle::AdmissionError::CapacityExhausted => response::capacity_error(
                 dialect,
-                super::error::overload_status_code(),
+                dynamo_error::http::overload_status_code(),
                 "System One request capacity is exhausted",
             ),
         };
@@ -295,7 +294,7 @@ async fn handle_request(
         Err(_) => {
             return response::capacity_error(
                 dialect,
-                super::error::overload_status_code(),
+                dynamo_error::http::overload_status_code(),
                 "System One preprocessing capacity is exhausted",
             );
         }
@@ -452,7 +451,7 @@ fn prepare_branches(
                     cause.downcast_ref::<crate::preprocessor::SystemOneModelIncompatible>()
                 {
                     incompatible.0
-                } else if super::error::find_canonical_error_in_chain(cause.as_ref())
+                } else if dynamo_error::http::find_canonical_error_in_chain(cause.as_ref())
                     .is_some_and(|error| {
                         error.class() == dynamo_runtime::error::ErrorClass::InvalidRequest
                     })
@@ -744,9 +743,11 @@ fn bind_native(
         .map_err(|error| anyhow::anyhow!(error.message))?;
     (opened.bind)(&Worker {
         model,
+        engine_info: &serde_json::Value::Null,
         kv_cache_block_size,
         lora_name: None,
         tower_connector_lora_enabled: false,
+        supports_content_parts: false,
     })
     .map_err(|error| anyhow::anyhow!(error.message))
 }

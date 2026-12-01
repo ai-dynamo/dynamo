@@ -12,7 +12,7 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use bitflags::bitflags;
 
-use crate::protocols::common::preprocessor::{PreprocessedRequest, RoutingHints};
+use dynamo_frontend_protocols::worker::preprocessor::{PreprocessedRequest, RoutingHints};
 
 pub const STRIP_WORKER_PINS: &str = "strip-worker-pins";
 pub const KEEP_WORKER_PINS: &str = "keep-worker-pins";
@@ -145,6 +145,7 @@ pub fn project(request: &PreprocessedRequest, projection: Projection) -> Preproc
     let PreprocessedRequest {
         model,
         migration_state: _,
+        continuation: _,
         staged_kv_cleanup: _,
         elapsed_since_arrival_ms: _,
         token_ids,
@@ -237,6 +238,7 @@ pub fn project(request: &PreprocessedRequest, projection: Projection) -> Preproc
         migration_link: None,
         // Frontend-only, never serialized.
         migration_state: None,
+        continuation: None,
         staged_kv_cleanup: false,
         // The primary's router stamps this as it dispatches, below the tap. A
         // shadow router stamps its own.
@@ -295,7 +297,7 @@ fn project_routing(hints: &RoutingHints, keep_worker_pins: bool) -> RoutingHints
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocols::common::{SamplingOptions, StopConditions};
+    use dynamo_frontend_protocols::worker::{SamplingOptions, StopConditions};
 
     pub(crate) fn full_request() -> PreprocessedRequest {
         let mut request = PreprocessedRequest::builder()
@@ -316,7 +318,7 @@ mod tests {
         request.bootstrap_info = None;
         request.encoder_result = Some(serde_json::json!({"x": 1}));
         request.jail_seed = Some(
-            crate::protocols::common::llm_backend::DecoderCheckpoint::new(
+            dynamo_frontend_protocols::worker::llm_backend::DecoderCheckpoint::new(
                 "seed".to_string(),
                 vec![7],
             ),

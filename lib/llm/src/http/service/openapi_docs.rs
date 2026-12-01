@@ -42,7 +42,7 @@ use utoipa::openapi::{PathItem, Paths, RefOr};
 use utoipa::{OpenApi, ToSchema};
 
 use crate::http::service::{OpenApiRouteKind, RouteDoc};
-use crate::protocols::openai::{
+use dynamo_frontend_protocols::openai::{
     chat_completions::{
         NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
         NvCreateChatCompletionStreamResponse,
@@ -56,7 +56,7 @@ use crate::protocols::openai::{
 /// Defaults match the frontend: canonical reasoning key and no named dispatches.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OpenApiOptions {
-    pub reasoning_field: crate::reasoning_field::ReasoningField,
+    pub reasoning_field: dynamo_model_card::reasoning_field::ReasoningField,
     pub streaming_tool_dispatch: bool,
     pub streaming_reasoning_dispatch: bool,
 }
@@ -78,13 +78,13 @@ pub struct OpenApiOptions {
     ),
     components(
         schemas(
-            crate::protocols::openai::chat_completions::NvCreateChatCompletionRequest,
-            crate::protocols::openai::chat_completions::NvCreateChatCompletionResponse,
-            crate::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse,
-            crate::protocols::openai::completions::NvCreateCompletionRequest,
-            crate::protocols::openai::completions::NvCreateCompletionResponse,
-            crate::protocols::openai::embeddings::NvCreateEmbeddingRequest,
-            crate::protocols::openai::responses::NvCreateResponse,
+            dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest,
+            dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionResponse,
+            dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse,
+            dynamo_frontend_protocols::openai::completions::NvCreateCompletionRequest,
+            dynamo_frontend_protocols::openai::completions::NvCreateCompletionResponse,
+            dynamo_frontend_protocols::openai::embeddings::NvCreateEmbeddingRequest,
+            dynamo_frontend_protocols::openai::responses::NvCreateResponse,
             super::openai::ErrorMessage,
             super::openai::ToolCallDispatchPayload<'static>,
             super::openai::ReasoningDispatchPayload<'static>,
@@ -426,7 +426,7 @@ fn annotate_request_aliases(document: &mut utoipa::openapi::OpenApi) -> Result<(
 /// Earlier component changes are not rolled back.
 fn configure_response_schemas(
     openapi: &mut utoipa::openapi::OpenApi,
-    reasoning_field: crate::reasoning_field::ReasoningField,
+    reasoning_field: dynamo_model_card::reasoning_field::ReasoningField,
 ) -> Result<(), String> {
     use utoipa::openapi::schema::Schema;
 
@@ -1281,7 +1281,7 @@ mod tests {
 
     #[test]
     fn stale_response_reasoning_schemas_are_not_silently_ignored() {
-        use crate::reasoning_field::ReasoningField;
+        use dynamo_model_card::reasoning_field::ReasoningField;
         use utoipa::openapi::{Ref, Schema};
 
         // Exercise both projections and both response types: dependency schema

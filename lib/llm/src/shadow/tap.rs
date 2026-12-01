@@ -31,9 +31,11 @@ use super::envelope::{
     ShadowResponse,
 };
 use super::filter::{Projection, project};
-use crate::protocols::TokenIdType;
-use crate::protocols::common::FinishReason;
-use crate::protocols::common::llm_backend::{BackendOutput, LLMEngineOutput, PreprocessedRequest};
+use dynamo_frontend_protocols::TokenIdType;
+use dynamo_frontend_protocols::worker::FinishReason;
+use dynamo_frontend_protocols::worker::llm_backend::{
+    BackendOutput, LLMEngineOutput, PreprocessedRequest,
+};
 
 pub(crate) trait ShadowChunk {
     fn token_ids(&self) -> &[TokenIdType];
@@ -868,8 +870,8 @@ pub(super) mod tests {
     async fn migration_retry_yields_one_record_of_each_kind() {
         use dynamo_runtime::pipeline::{SegmentSource, ServiceBackend, Source};
 
-        use crate::http::service::metrics::Metrics;
         use crate::migration::Migration;
+        use dynamo_metrics::request::Metrics;
 
         let yaml = "schema_version: 1\ntaps:\n  - {name: r, capture: request}\n  - {name: j, capture: request_response}\n";
         let mut queues = taps(yaml);

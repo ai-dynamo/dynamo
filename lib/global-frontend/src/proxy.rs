@@ -18,9 +18,9 @@ use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use dynamo_frontend_protocols::agents::HEADER_DYNAMO_SESSION_ID;
 use dynamo_global_router::affinity::tenant_id;
 use dynamo_global_router::{InFlightTracker, PoolSelector, RoutingRequest, SelectionCoreSelector};
-use dynamo_llm::protocols::agents::HEADER_DYNAMO_SESSION_ID;
 use dynamo_runtime::config::environment_names::llm::DYN_HTTP_BODY_LIMIT_MB;
 use dynamo_runtime::metrics::prometheus_names::frontend_service::error_type;
 use futures::StreamExt;
@@ -121,7 +121,7 @@ pub async fn serve(listener: TcpListener, app: Router, shutdown: CancellationTok
     // connection waits on its own child token, whose lock no other connection
     // touches; `axum::serve` has every connection poll one shared `Notify`,
     // which locks its waiter list on every poll of a pending waiter. This
-    // mirrors lib/llm/src/http/service/server.rs.
+    // mirrors lib/http-server/src/server.rs.
     //
     // Build each route's handler once, as `Router::into_make_service` does,
     // not per request.

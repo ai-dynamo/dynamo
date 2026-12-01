@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::protocols::TokenIdType;
-use crate::protocols::common::preprocessor::PreprocessedRequest;
+use dynamo_frontend_protocols::TokenIdType;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 
 pub const ENVELOPE_SCHEMA_VERSION: u32 = 1;
 
