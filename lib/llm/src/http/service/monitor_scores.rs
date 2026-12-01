@@ -80,49 +80,6 @@ struct ScoreQuery {
     stream: Option<String>,
 }
 
-/// Older workers can ignore unknown fields. Check once at completion so a
-/// buffered handle can arrive on any chunk and backend errors keep their cause.
-pub(super) fn require_handle<S, T>(
-    source: S,
-    required: bool,
-    fields: fn(&T) -> (&Option<serde_json::Value>, bool),
-) -> impl futures::Stream<Item = crate::types::Annotated<T>> + Send
-where
-    S: futures::Stream<Item = crate::types::Annotated<T>> + Send,
-    T: Send,
-{
-    use crate::types::Annotated;
-    if !required {
-        return futures::future::Either::Left(source);
-    }
-    futures::future::Either::Right(async_stream::stream! {
-        futures::pin_mut!(source);
-        let mut seen = false;
-        while let Some(frame) = source.next().await {
-            if !frame.is_ok() || frame.error.is_some() {
-                yield frame;
-                return;
-            }
-            if !seen && let Some(data) = &frame.data {
-                let (nvext, finished) = fields(data);
-                seen = nvext.as_ref().and_then(|ext| ext.get("monitor_scores_handle"))
-                    .is_some_and(|h| ["owner", "rid"].iter().all(|k|
-                        h[*k].as_str().is_some_and(|v| !v.is_empty())));
-                if finished && !seen {
-                    break;
-                }
-            }
-            yield frame;
-        }
-        if !seen {
-            const MESSAGE: &str = "The selected worker did not return the requested monitor_scores_handle";
-            let mut frame = Annotated::from_error(MESSAGE);
-            frame.error = Some(super::error::invalid_argument(MESSAGE));
-            yield frame;
-        }
-    })
-}
-
 async fn scores(State(state): State<Arc<Scorers>>, Query(query): Query<ScoreQuery>) -> Response {
     let Some(endpoint) = state.endpoints.get(&query.owner) else {
         return (StatusCode::NOT_FOUND, "Unknown monitor scorer").into_response();
@@ -172,41 +129,6 @@ mod tests {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         servers.spawn(async move { axum::serve(listener, router).await.unwrap() });
         origin
-    }
-
-    #[tokio::test]
-    async fn explicit_handle_allows_late_delivery_and_rejects_legacy_workers() {
-        use crate::types::Annotated;
-        use serde_json::{Value, json};
-        let source = |values: Vec<(Option<Value>, bool)>| {
-            futures::stream::iter(values.into_iter().map(Annotated::from_data))
-        };
-        let handle = json!({"monitor_scores_handle": {"owner":"zone-a", "rid":"r1"}});
-        fn fields(frame: &(Option<Value>, bool)) -> (&Option<Value>, bool) {
-            (&frame.0, frame.1)
-        }
-        let delivered = require_handle(
-            source(vec![(None, false), (Some(handle), true)]),
-            true,
-            fields,
-        )
-        .collect::<Vec<_>>()
-        .await;
-        assert_eq!(delivered.len(), 2);
-        assert!(delivered.iter().all(Annotated::is_ok));
-        for terminal in [false, true] {
-            let legacy = || source(vec![(None, terminal)]);
-            let frames = require_handle(legacy(), true, fields)
-                .collect::<Vec<_>>()
-                .await;
-            assert!(!frames.last().unwrap().is_ok());
-            assert!(
-                require_handle(legacy(), false, fields)
-                    .collect::<Vec<_>>()
-                    .await[0]
-                    .is_ok()
-            );
-        }
     }
 
     #[test]
