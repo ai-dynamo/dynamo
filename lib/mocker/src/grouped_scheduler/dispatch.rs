@@ -543,6 +543,7 @@ impl RankDispatch {
             vllm_preemptions_total: metrics.preemptions_total,
             sglang_cache_hit_tokens: metrics.sglang_cache_hit_tokens,
             sglang_cache_total_tokens: metrics.sglang_cache_total_tokens,
+            sglang_token_usage: metrics.sglang_token_usage,
         };
         self.metrics_tx.send_modify(|current| {
             // NOTE: This is a semantic latch, not optional smoothing. SGLang's cache fields are

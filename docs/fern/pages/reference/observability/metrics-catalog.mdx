@@ -805,6 +805,8 @@ With `--engine-type sglang`, the metrics also carry `model_name` and `engine_typ
 | `sglang:num_running_reqs` | gauge | `tp_rank`, `pp_rank`, `moe_ep_rank`, `dp_rank` | Running requests. | Experimental |
 | `sglang:num_queue_reqs` | gauge | `tp_rank`, `pp_rank`, `moe_ep_rank`, `dp_rank` | Requests in the waiting queue. | Experimental |
 | `sglang:cache_hit_rate` | gauge | `tp_rank`, `pp_rank`, `moe_ep_rank`, `dp_rank` | Prefix cache hit rate. | Experimental |
+| `sglang:full_token_usage` | gauge | `tp_rank`, `pp_rank`, `moe_ep_rank`, `dp_rank` | Fraction of the KV cache's token capacity in use. Cached prefix tokens that no request holds count as free. | Experimental |
+| `sglang:token_usage` | gauge | `tp_rank`, `pp_rank`, `moe_ep_rank`, `dp_rank` | `sglang:full_token_usage` rounded to 2 decimals. SGLang takes the largest of its full, sliding-window and Mamba pools; the mocker models only the full pool, so on hybrid models it can be lower than SGLang's. | Experimental |
 | `sglang:num_requests_total` | counter | `is_streaming` | Requests processed. | Experimental |
 | `sglang:time_to_first_token_seconds` | histogram | `is_streaming` | Time to first token in seconds. Prefill workers do not emit it. | Experimental |
 | `sglang:inter_token_latency_seconds` | histogram | — | Inter-token latency in seconds. | Experimental |
