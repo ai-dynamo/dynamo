@@ -138,6 +138,21 @@ impl ActiveSequenceEventPublisher {
         Ok(event_sender)
     }
 
+    pub(crate) fn report_prefill_progress(
+        &self,
+        worker: WorkerWithDpRank,
+        snapshot: dynamo_slot_tracker::host::PrefillProgressSnapshot,
+    ) -> anyhow::Result<()> {
+        self.enqueue(ActiveSequenceEvent {
+            request_id: String::new(),
+            worker,
+            data: dynamo_slot_tracker::host::ActiveSequenceEventData::PrefillProgress(snapshot),
+            router_id: worker.worker_id,
+            origin: dynamo_slot_tracker::host::ActiveSequenceEventOrigin::Worker,
+            lora_name: None,
+        })
+    }
+
     /// Emit a worker-origin prefill completion mark.
     pub fn mark_prefill_completed(
         &self,
@@ -659,6 +674,7 @@ mod tests {
                 ActiveSequenceEventData::AddRequest { .. } => "add",
                 ActiveSequenceEventData::MarkPrefillCompleted => "mark",
                 ActiveSequenceEventData::Free => "free",
+                ActiveSequenceEventData::PrefillProgress(_) => "progress",
             };
             let active = self
                 .active
@@ -935,9 +951,165 @@ mod tests {
             ActiveSequenceEventData::MarkPrefillCompleted
         ));
 
+        #[cfg(target_os = "linux")]
+        verify_prefill_progress_ingress(
+            endpoint,
+            distributed.connection_id(),
+            &mut channels.inbound_rx,
+        )
+        .await?;
+
         drop(publisher);
         cancel.cancel();
         distributed.shutdown();
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn verify_prefill_progress_ingress(
+        endpoint: Endpoint,
+        worker_id: u64,
+        receiver: &mut mpsc::Receiver<ActiveSequenceEvent>,
+    ) -> Result<()> {
+        use dynamo_slot_tracker::host::{
+            NoopSequencePublisher, PrefillLoadHint, PrefillProgressSnapshot,
+        };
+        use std::fs::File;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::FileExt;
+        use tmq::AsZmqSocket;
+
+        let socket = crate::utils::zmq::bind_pub_socket("tcp://127.0.0.1:*").await?;
+        let address = socket
+            .lock()
+            .await
+            .get_socket()
+            .get_last_endpoint()?
+            .map_err(|_| anyhow::anyhow!("invalid local test address"))?;
+        let relay = tokio::task::spawn_blocking(move || {
+            crate::fpm_publisher::FpmEventRelay::new(endpoint, address)
+        })
+        .await??;
+        let tracker = ActiveSequencesMultiWorker::new_without_expiry(
+            NoopSequencePublisher,
+            4,
+            HashMap::from([(worker_id, (0, 1))]),
+            false,
+            99,
+            "test",
+        );
+        let worker = WorkerWithDpRank::new(worker_id, 0);
+        let book = |id: &str| {
+            tracker.add_request_admitted(
+                SequenceRequest {
+                    request_id: id.to_owned(),
+                    worker,
+                    token_sequence: Some(vec![1, 2, 3]),
+                    track_prefill_tokens: true,
+                    expected_output_tokens: None,
+                    prefill_load_hint: Some(PrefillLoadHint {
+                        initial_effective_prefill_tokens: 12,
+                        expected_prefill_duration: None,
+                    }),
+                    lora_name: None,
+                },
+                Instant::now(),
+            )
+        };
+        let attempt = book("partial")?;
+        let charge = || {
+            tracker
+                .worker_load_reader(Instant::now())
+                .get(worker)
+                .unwrap()
+                .active_prefill_tokens
+        };
+        // Routing reads the native charge even while the publisher is silent.
+        assert_eq!(charge(), 12);
+
+        let fd = unsafe {
+            libc::memfd_create(
+                c"dynamo-prefill".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        anyhow::ensure!(
+            fd >= 0,
+            "creating test progress page: {}",
+            std::io::Error::last_os_error()
+        );
+        let page = unsafe { File::from_raw_fd(fd) };
+        page.set_len(16)?;
+        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        anyhow::ensure!(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } == 0);
+        page.write_all_at(&1u64.to_ne_bytes(), 0)?;
+        page.write_all_at(&7u64.to_ne_bytes(), 8)?;
+
+        let received = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut now = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                anyhow::ensure!(
+                    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } == 0
+                );
+                let snapshot = PrefillProgressSnapshot {
+                    pid: std::process::id(),
+                    fd: page.as_raw_fd() as u32,
+                    cookie: 7,
+                    version: 1,
+                    sampled_ns: now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64,
+                    dp_rank: 0,
+                    attempts: vec![("partial".into(), 99, attempt.wire_value())],
+                    remaining: 4,
+                };
+                crate::utils::zmq::send_multipart(
+                    &socket,
+                    vec![
+                        b"prefill-progress".to_vec(),
+                        vec![],
+                        serde_json::to_vec(&snapshot)?,
+                    ],
+                )
+                .await?;
+                tokio::select! {
+                    event = receiver.recv() => {
+                        if let Some(event) = event
+                            && matches!(&event.data, ActiveSequenceEventData::PrefillProgress(_))
+                        {
+                            return Ok::<_, anyhow::Error>(event);
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+        })
+        .await??;
+        assert_eq!(received.worker, worker);
+
+        let mut unavailable_page = received.clone();
+        if let ActiveSequenceEventData::PrefillProgress(snapshot) = &mut unavailable_page.data {
+            snapshot.pid = u32::MAX;
+        }
+        tracker.apply_replica_batch(vec![unavailable_page]);
+        assert_eq!(charge(), 12);
+
+        let mut wrong_attempt = received.clone();
+        if let ActiveSequenceEventData::PrefillProgress(snapshot) = &mut wrong_attempt.data {
+            snapshot.attempts[0].2 += 1;
+        }
+        tracker.apply_replica_batch(vec![wrong_attempt]);
+        assert_eq!(charge(), 12);
+        tracker.apply_replica_batch(vec![received.clone()]);
+        assert_eq!(charge(), 4);
+
+        page.write_all_at(&2u64.to_ne_bytes(), 0)?;
+        assert_eq!(charge(), 12);
+        book("new-arrival")?;
+        tracker.apply_replica_batch(vec![received]);
+        assert_eq!(charge(), 24);
+        relay.shutdown();
         Ok(())
     }
 

@@ -3001,6 +3001,8 @@ dependencies = [
  "dynamo-tokens",
  "fastrand",
  "indexmap 2.14.0",
+ "libc",
+ "memmap2",
  "parking_lot",
  "rustc-hash 2.1.2",
  "seqlock",

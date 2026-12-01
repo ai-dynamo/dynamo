@@ -640,6 +640,7 @@ fn map_scheduler_error(error: dynamo_scheduler::host::KvSchedulerError) -> anyho
 /// A KvRouter only decides which worker you should use. It doesn't send you there.
 /// TODO: Rename this to indicate it only selects a worker, it does not route.
 pub struct KvRouter {
+    booking_router_id: u64,
     pub(crate) admission_policy: Option<Arc<dyn crate::routing_policy::KvAdmissionPolicy>>,
     indexer: Indexer,
     selection: embedded::EmbeddedSelection,
@@ -940,6 +941,7 @@ impl KvRouter {
         tracing::info!("KV Routing initialized");
         let cancellation_token = cancellation_guard.disarm();
         Ok(Self {
+            booking_router_id: endpoint.drt().discovery().instance_id(),
             admission_policy,
             indexer,
             selection,

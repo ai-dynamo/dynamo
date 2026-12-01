@@ -125,6 +125,7 @@ pub(super) struct SequenceMutationOutcome {
 #[derive(Debug)]
 pub(crate) struct ActiveSequences {
     requests: HashMap<RequestId, RequestState>,
+    membership_epoch: u64,
     prefill: PrefillLoadTracker,
     /// Requests not yet marked prefill-complete, whether or not they hold prompt load.
     prefill_requests: usize,
@@ -151,6 +152,7 @@ impl ActiveSequences {
 
         Self {
             requests: HashMap::new(),
+            membership_epoch: 0,
             prefill: PrefillLoadTracker::default(),
             prefill_requests: 0,
             blocks: BlockTracker::default(),
@@ -247,6 +249,7 @@ impl ActiveSequences {
             self.prefill.insert(&request_id, prefill, decay_now);
         }
 
+        self.membership_epoch += 1;
         self.requests.insert(
             request_id,
             RequestState {
@@ -297,6 +300,7 @@ impl ActiveSequences {
         let _ = self.prefill.remove(request_id, decay_now);
 
         let request_state = self.requests.remove(request_id)?;
+        self.membership_epoch += 1;
         self.decode_progress.retire(request_state.decode_progress);
         if !request_state.prefill_completed {
             self.prefill_requests -= 1;
@@ -407,6 +411,8 @@ impl ActiveSequences {
         WorkerLoadSnapshot {
             active_blocks: self.active_blocks(),
             active_requests: self.requests.len(),
+            membership_epoch: self.membership_epoch,
+            remaining_bound: None,
             prefill_requests: self.prefill_requests,
             prefill: self.prefill.snapshot(),
         }

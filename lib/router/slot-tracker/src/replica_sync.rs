@@ -249,7 +249,13 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         if origin == ActiveSequenceEventOrigin::Router && router_id == self.router_id {
             return;
         }
-        if !self.replica_sync && !matches!(data, ActiveSequenceEventData::MarkPrefillCompleted) {
+        if !self.replica_sync
+            && !matches!(
+                data,
+                ActiveSequenceEventData::MarkPrefillCompleted
+                    | ActiveSequenceEventData::PrefillProgress(_)
+            )
+        {
             return;
         }
         let can_defer_worker_event =
@@ -387,6 +393,39 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                 effects.record_worker_load(current.worker, load, true);
                 effects.wake_scheduler = true;
                 effects.cleanup_prompt_trie = true;
+            }
+            ActiveSequenceEventData::PrefillProgress(snapshot) => {
+                if origin != ActiveSequenceEventOrigin::Worker
+                    || snapshot.dp_rank != event_worker.dp_rank
+                {
+                    return;
+                }
+                let Some((membership, count)) =
+                    self.prompt_registry.booked_membership(event_worker)
+                else {
+                    return;
+                };
+                if count == 0 || snapshot.attempts.len() != count {
+                    return;
+                }
+                let mut seen = rustc_hash::FxHashSet::default();
+                if !snapshot.attempts.iter().all(|(id, owner, attempt)| {
+                    *owner == self.router_id
+                        && seen.insert(id)
+                        && self.request_index.booking_for(id).is_some_and(|booking| {
+                            booking.worker == event_worker
+                                && booking.attempt_id.wire_value() == *attempt
+                        })
+                }) || self.prompt_registry.booked_membership(event_worker)
+                    != Some((membership, count))
+                {
+                    return;
+                }
+                if let Some(view) =
+                    crate::confirmed_progress::ValidatedSnapshot::from_worker(&snapshot, membership)
+                {
+                    self.prompt_registry.record_progress(event_worker, view);
+                }
             }
             ActiveSequenceEventData::MarkPrefillCompleted => {
                 let Some(current) = self.request_index.booking_for(&request_id) else {

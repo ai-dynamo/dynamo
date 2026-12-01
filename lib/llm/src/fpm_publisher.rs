@@ -11,7 +11,7 @@
 //! [`crate::kv_router::publisher::KvEventPublisher`], but is much simpler:
 //! no event transformation, no batching, no local indexer — just raw byte relay.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -26,6 +26,7 @@ use dynamo_runtime::component::{Component, Endpoint};
 use dynamo_runtime::traits::DistributedRuntimeProvider;
 use dynamo_runtime::transports::event_plane::EventPublisher;
 
+use crate::kv_router::sequence::ActiveSequenceEventPublisher;
 use crate::utils::zmq::{connect_sub_socket, multipart_message};
 
 const FPM_TOPIC: &str = "forward-pass-metrics";
@@ -120,9 +121,32 @@ impl FpmEventRelay {
         let publisher =
             rt.block_on(async { EventPublisher::for_endpoint(&endpoint, FPM_TOPIC).await })?;
 
+        let worker_id = endpoint.drt().connection_id();
+        let updates = Arc::new(OnceLock::new());
+        let publisher_slot = Arc::clone(&updates);
+        let setup_cancel = cancel.clone();
         rt.spawn(async move {
-            Self::relay_loop(zmq_endpoint, publisher, cancel_clone, trace, progress).await;
+            tokio::select! {
+                _ = setup_cancel.cancelled() => {}
+                result = ActiveSequenceEventPublisher::for_endpoint(&endpoint, 256) => {
+                    match result {
+                        Ok(publisher) => {
+                            let _ = publisher_slot.set(publisher);
+                        }
+                        Err(error) => tracing::warn!(%error, "worker progress publication unavailable"),
+                    }
+                }
+            }
         });
+        rt.spawn(Self::relay_loop(
+            zmq_endpoint,
+            publisher,
+            cancel_clone,
+            trace,
+            progress,
+            worker_id,
+            updates,
+        ));
 
         Ok(Self { cancel })
     }
@@ -138,6 +162,8 @@ impl FpmEventRelay {
         cancel: CancellationToken,
         trace: Option<crate::fpm_trace::FpmTrace>,
         mut progress: EngineProgress,
+        worker_id: u64,
+        updates: Arc<OnceLock<ActiveSequenceEventPublisher>>,
     ) {
         let socket = match connect_sub_socket(&zmq_endpoint, None).await {
             Ok(socket) => socket,
@@ -162,6 +188,15 @@ impl FpmEventRelay {
                             let mut frames = multipart_message(frames);
                             // ZMQ multipart: [topic, seq, payload]
                             if frames.len() == 3 {
+                                if &frames[0][..] == b"prefill-progress" {
+                                    if let Some(tx) = updates.get()
+                                        && let Ok(snapshot) = serde_json::from_slice::<dynamo_slot_tracker::host::PrefillProgressSnapshot>(&frames[2])
+                                    {
+                                        let worker = dynamo_router_protocol::worker::WorkerWithDpRank::new(worker_id, snapshot.dp_rank);
+                                        let _ = tx.report_prefill_progress(worker, snapshot);
+                                    }
+                                    continue;
+                                }
                                 let payload = bytes::Bytes::from(frames.swap_remove(2));
                                 // Before the publish, so a slow event plane does not
                                 // delay this frame's signal to the health check.

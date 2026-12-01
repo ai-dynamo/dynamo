@@ -35,6 +35,20 @@ pub struct ActiveSequenceEvent {
     pub origin: ActiveSequenceEventOrigin,
 }
 
+/// Worker snapshot of all active execution attempts. Its version names a sealed
+/// shared-memory page on the worker host; inaccessible pages cannot earn credit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrefillProgressSnapshot {
+    pub pid: u32,
+    pub fd: u32,
+    pub cookie: u64,
+    pub version: u64,
+    pub sampled_ns: u64,
+    pub dp_rank: u32,
+    pub attempts: Vec<(String, u64, u64)>,
+    pub remaining: usize,
+}
+
 /// Active-sequence lifecycle events carried in publisher-queue arrival order.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ActiveSequenceEventBatch {
@@ -64,6 +78,7 @@ pub enum ActiveSequenceEventData {
     // at high frequency, and broadcasting it would consume disproportionate network bandwidth.
     Free,
     MarkPrefillCompleted,
+    PrefillProgress(PrefillProgressSnapshot),
 }
 
 /// One router scheduler's view of a worker rank's in-flight load.
