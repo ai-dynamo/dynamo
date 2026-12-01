@@ -237,8 +237,9 @@ def configure_sglang_logging(dyn_level: int) -> None:
     """
 
     if _sglang_logging_config_is_broken():
-        # SGLang then uses its default log format; see
-        # _sglang_logging_config_is_broken.
+        # An inherited value would still crash SGLang's subprocesses, so drop it;
+        # SGLang then uses its default log format.
+        os.environ.pop("SGLANG_LOGGING_CONFIG_PATH", None)
         return
 
     sglang_level = logging.getLevelName(dyn_level)
