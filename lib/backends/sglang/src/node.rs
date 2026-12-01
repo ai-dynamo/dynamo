@@ -41,7 +41,7 @@ impl NodeTable {
         let own_rank = deployment.dp_rank.unwrap_or(0);
         let mut listeners = if deployment.node_listeners.is_empty() {
             if dp_size > 1 {
-                return Err(client::invalid_arg(format!(
+                return Err(client::invalid_argument(format!(
                     "SGLang reports dp_size {dp_size} but no DeploymentInfo.node_listeners; \
                      DP>1 needs an SGLang build that reports its node's listeners"
                 )));
@@ -59,20 +59,20 @@ impl NodeTable {
         let mut offsets = HashSet::new();
         for (index, listener) in listeners.iter().enumerate() {
             if listener.dp_rank >= dp_size {
-                return Err(client::invalid_arg(format!(
+                return Err(client::invalid_argument(format!(
                     "SGLang lists a listener for DP rank {} of a {dp_size}-rank deployment",
                     listener.dp_rank
                 )));
             }
             if index > 0 && listener.dp_rank != listeners[index - 1].dp_rank + 1 {
-                return Err(client::invalid_arg(format!(
+                return Err(client::invalid_argument(format!(
                     "SGLang's listeners on this node serve DP ranks {:?}, which are not \
                      contiguous",
                     listeners.iter().map(|l| l.dp_rank).collect::<Vec<_>>()
                 )));
             }
             if !offsets.insert(listener.port_offset) {
-                return Err(client::invalid_arg(format!(
+                return Err(client::invalid_argument(format!(
                     "SGLang lists port offset {} on two listeners of this node",
                     listener.port_offset
                 )));
@@ -82,13 +82,13 @@ impl NodeTable {
             .iter()
             .position(|listener| listener.dp_rank == own_rank)
             .ok_or_else(|| {
-                client::invalid_arg(format!(
+                client::invalid_argument(format!(
                     "the SGLang listener reports DP rank {own_rank}, which its node's \
                      listener table does not list"
                 ))
             })?;
         if listeners[own].http_port != server_info.port {
-            return Err(client::invalid_arg(format!(
+            return Err(client::invalid_argument(format!(
                 "the SGLang listener for DP rank {own_rank} reports HTTP port {}, but its \
                  node's listener table lists {}",
                 server_info.port, listeners[own].http_port
@@ -225,7 +225,7 @@ pub(crate) fn listener_endpoint(
     }
     let listener = &table.listeners[index];
     let port = listener.grpc_port.ok_or_else(|| {
-        client::invalid_arg(format!(
+        client::invalid_argument(format!(
             "SGLang's listener for DP rank {} serves no native gRPC; launch SGLang with \
              --grpc-port so every listener serves sglang.api.v1",
             listener.dp_rank

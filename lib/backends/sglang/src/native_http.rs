@@ -5,12 +5,12 @@
 
 use std::{io, time::Duration};
 
+use crate::generate_format::{Inspected, PAYLOAD_KEY, inspect};
 use dynamo_backend_common::{
     DisaggregationMode, DynamoError, FirstTokenNotifier, GenerateContext, LLMEngineOutput,
     PreprocessedRequest,
 };
 use dynamo_frontend_protocols::response_merge::PREFILL_OUTPUT_ANNOTATION;
-use dynamo_sglang_generate::{Inspected, PAYLOAD_KEY, inspect};
 use dynamo_sidecar_common::{GrpcEndpoint, HttpEndpoint};
 use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream::BoxStream};
 use reqwest::{Response, StatusCode, header};
@@ -58,9 +58,9 @@ pub(crate) fn request(
     let mut body = payload
         .as_object()
         .cloned()
-        .ok_or_else(|| client::invalid_arg("extra_args.sglang_tito must be a JSON object"))?;
+        .ok_or_else(|| client::invalid_argument("extra_args.sglang_tito must be a JSON object"))?;
     if request.token_ids.is_empty() || request.prompt_embeds.is_some() {
-        return Err(client::invalid_arg(
+        return Err(client::invalid_argument(
             "native SGLang Generate requires token input",
         ));
     }
@@ -86,7 +86,7 @@ pub(crate) fn request(
         }
         let sampling = sampling
             .as_object_mut()
-            .ok_or_else(|| client::invalid_arg("sampling_params must be an object"))?;
+            .ok_or_else(|| client::invalid_argument("sampling_params must be an object"))?;
         sampling.insert("n".into(), Value::from(1));
         sampling.insert("max_new_tokens".into(), Value::from(1));
         sampling.remove("min_new_tokens");
@@ -241,7 +241,7 @@ fn build_http_client(connect_timeout: Duration) -> Result<reqwest::Client, Dynam
         .pool_idle_timeout(Duration::from_secs(2))
         .build()
         .map_err(|error| {
-            client::invalid_arg(format!("could not configure SGLang HTTP client: {error}"))
+            client::invalid_argument(format!("could not configure SGLang HTTP client: {error}"))
         })
 }
 
@@ -307,7 +307,11 @@ impl NativeHttp {
                     "SGLang HTTP endpoint {endpoint} did not become ready: {failure}"
                 )));
             }
-            tokio::time::sleep_until((Instant::now() + retry_interval).min(deadline)).await;
+            // A retry the clock cannot represent waits out the deadline.
+            let retry_at = Instant::now()
+                .checked_add(retry_interval)
+                .unwrap_or(deadline);
+            tokio::time::sleep_until(retry_at.min(deadline)).await;
         }
     }
 
@@ -535,7 +539,7 @@ async fn next_response(
             })?
             .map_err(|error| match error {
                 LinesCodecError::MaxLineLengthExceeded => client::protocol_error(format!(
-                    "SGLang /generate event exceeded {max_event_bytes} bytes; raise --native-http-max-event-bytes (DYN_SGLANG_NATIVE_HTTP_MAX_EVENT_BYTES)"
+                    "SGLang /generate event exceeded {max_event_bytes} bytes; raise `native_http_max_event_bytes` (`--native-http-max-event-bytes` or `DYN_SGLANG_NATIVE_HTTP_MAX_EVENT_BYTES` on the sidecar)"
                 )),
                 error => client::stream_incomplete(format!("invalid SGLang /generate stream: {error}")),
             })?;
@@ -576,7 +580,7 @@ fn authentication_error(operation: &str, status: StatusCode) -> DynamoError {
 fn status_error(status: StatusCode, detail: String) -> DynamoError {
     let message = format!("SGLang /generate returned HTTP {status}: {detail}");
     if status.is_client_error() {
-        client::invalid_arg(message)
+        client::invalid_argument(message)
     } else if matches!(status.as_u16(), 502..=504) {
         client::cannot_connect(message)
     } else {
@@ -612,7 +616,7 @@ mod tests {
     use crate::proto as pb;
     use crate::protocol::Target;
 
-    const MAX_EVENT_BYTES: usize = crate::args::DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES.get();
+    const MAX_EVENT_BYTES: usize = crate::engine::DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES.get();
 
     fn canonical_request() -> PreprocessedRequest {
         PreprocessedRequest::builder()
@@ -953,6 +957,21 @@ mod tests {
             )
             .await
             .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn readiness_probe_with_a_retry_interval_past_the_clocks_range_fails_at_the_deadline() {
+        let (port, server) = serve_once(String::new(), "503 Service Unavailable").await;
+        // `now + Duration::MAX` overflows. The probe waits out its deadline
+        // and reports the endpoint as not ready.
+        native_http(port)
+            .await_ready(
+                tokio::time::Instant::now() + Duration::from_millis(200),
+                Duration::MAX,
+            )
+            .await
+            .unwrap_err();
         server.await.unwrap();
     }
 

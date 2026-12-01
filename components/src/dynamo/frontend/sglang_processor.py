@@ -574,6 +574,7 @@ def _preprocess_worker(
             request, pre.force_reasoning, _w_reasoning_parser_name, pre.guided_decoding
         ),
         force_reasoning=pre.force_reasoning,
+        rendered_image_urls=pre.rendered_image_urls,
         positional_tool_history=pre.positional_tool_history,
     )
 
@@ -603,6 +604,7 @@ def _build_dynamo_preproc(
     force_reasoning: bool = False,
     *,
     positional_tool_history: list[dict[str, Any]] | None = None,
+    rendered_image_urls: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build the Dynamo preprocessed request dict from request fields."""
     thinking_token_budget = resolve_thinking_token_budget(request)
@@ -715,6 +717,8 @@ def _build_dynamo_preproc(
     except ValueError as exc:
         raise PreprocessError(str(exc)) from exc
     if mm_data:
+        if rendered_image_urls is not None:
+            mm_data["image_url"] = [{"Url": url} for url in rendered_image_urls]
         preproc["multi_modal_data"] = mm_data
 
     nvext_passthrough = {
@@ -913,6 +917,7 @@ class SglangProcessor:
                     pre.guided_decoding,
                 ),
                 force_reasoning=pre.force_reasoning,
+                rendered_image_urls=pre.rendered_image_urls,
                 positional_tool_history=pre.positional_tool_history,
             )
         except PreprocessError as exc:
