@@ -16,7 +16,7 @@ pub use crate::prefill_load::PrefillLoadEstimator;
 pub use crate::protocols::{
     PotentialLoad, RouterEventSink, RoutingConstraints, WorkerConfigLike, WorkerSelectionResult,
 };
-pub use crate::queue::{ClassQueueStats, RuntimePolicyControl, classify_inputs};
+pub use crate::queue::{ClassQueueStats, RuntimePolicyControl, classify_inputs, dispatch_head_of};
 pub use crate::replication::{
     AffinityBindingEvent, HostReplicaChannels, HostReplicaSyncFactory, ReplicaIngressObserver,
     ReplicaSyncConfig, SchedulerLoadSink,
@@ -34,11 +34,11 @@ pub use crate::selection::pending::SelectionCacheConfig;
 /// The service request and response DTOs a host or the composed router's HTTP server hands in
 /// and gets back.
 pub use crate::selection::types::{
-    DEFAULT_MODEL_NAME, ModelLoadResponse, OutputBlockRequest, OverlapScoresRequest,
-    PotentialLoadsRequest, ReadyResponse, ReservationRequest, ReservationResponse,
-    SelectAndReserveRequest, SelectRequest, SelectResponse, SelectionInputTrigger,
-    SelectionSessionContext, SelectionWorkerLoad, SharedCacheOverlapScore, WorkerOverlapScore,
-    WorkerPatchRequest, WorkerRequest,
+    DEFAULT_MODEL_NAME, ModelLoadInspection, ModelLoadResponse, OutputBlockRequest,
+    OverlapScoresRequest, PotentialLoadsRequest, ReadyResponse, ReservationRequest,
+    ReservationResponse, SelectAndReserveRequest, SelectRequest, SelectResponse,
+    SelectionInputTrigger, SelectionSessionContext, SelectionWorkerLoad, SharedCacheOverlapScore,
+    WorkerLoadInspection, WorkerOverlapScore, WorkerPatchRequest, WorkerRequest,
 };
 pub use crate::selection::types::{SelectionWorkerConfig, WorkerCatalogRecord, WorkerLifecycle};
 #[cfg(any(test, feature = "testing", feature = "bench"))]
