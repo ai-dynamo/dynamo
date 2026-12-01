@@ -5782,7 +5782,7 @@ pub(crate) fn check_model_serving_ready(
 }
 
 /// [`check_model_serving_ready`] for a request that may name its worker. Such a request is
-/// served while the named worker is held, when no worker of the model is routable yet.
+/// served while the named worker is unready, when no worker of the model is routable yet.
 pub(crate) fn check_model_serving_ready_for(
     state: &Arc<service_v2::State>,
     model_name: &str,

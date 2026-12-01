@@ -186,7 +186,7 @@ type WorkerSetMap = HashMap<String, Arc<WorkerSet>>;
 /// The workers a request names, through `nvext` or the routing headers.
 ///
 /// A request that names a worker is served by the worker set that owns it, even while the
-/// worker is held out of automatic routing and so adds nothing to that set's weight or
+/// worker is unready and so adds nothing to that set's weight or
 /// readiness.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NamedWorkers {
@@ -248,8 +248,8 @@ impl NamedWorkers {
     }
 
     /// How many workers of `worker_set` this request can use: the routable ones, and the
-    /// held ones too when the request names a worker of the set. A worker type the request
-    /// does not name is selected automatically, so its held workers do not count.
+    /// unready ones too when the request names a worker of the set. A worker type the request
+    /// does not name is selected automatically, so its unready workers do not count.
     fn usable_workers(&self, worker_set: &WorkerSet) -> usize {
         if self.names(worker_set) {
             worker_set.dispatchable_worker_count()
@@ -614,7 +614,7 @@ impl Model {
 
     /// [`Self::evaluate_namespace`] with `count_workers` deciding how many workers of a
     /// WorkerSet are live. Automatic routing counts the routable workers. A request that
-    /// names its worker also counts the held ones.
+    /// names its worker also counts the unready ones.
     fn evaluate_namespace_counting(
         &self,
         wsets: &[&WorkerSet],
@@ -689,7 +689,7 @@ impl Model {
     /// that the runtime serves. All of them stay candidates, and the engine lookup chooses
     /// the ones with the requested endpoint.
     ///
-    /// Readiness is evaluated in the owners' namespaces alone, with the held workers of the
+    /// Readiness is evaluated in the owners' namespaces alone, with the unready workers of the
     /// named WorkerSets counted. See [`NamedWorkers::usable_workers`]. The WorkerSets that
     /// own the named decode or aggregated worker serve the request. A request that names
     /// only a prefill worker is served by any WorkerSet of that worker's namespace.
@@ -1300,7 +1300,7 @@ impl Model {
     /// [`Self::select_worker_set_with`] for a request that may name its worker.
     ///
     /// A request that names a worker some WorkerSet owns is served by the WorkerSets
-    /// [`Self::resolve_named`] finds, with the held workers of a named WorkerSet counted, or
+    /// [`Self::resolve_named`] finds, with the unready workers of a named WorkerSet counted, or
     /// by none: it never falls back to a WorkerSet that cannot reach the named worker. A
     /// request that names no worker, or a decode or aggregated worker that no WorkerSet
     /// owns, is selected as usual. The routing host then rejects a name it does not know.
@@ -3200,38 +3200,38 @@ mod tests {
         );
     }
 
-    /// Build a serving WorkerSet whose `held_ids` are discovered but held out of automatic
+    /// Build a serving WorkerSet whose `unready_ids` are discovered but unready, so out of automatic
     /// routing: they are dispatchable and absent from the routable instance watcher.
-    fn ws_with_held(
+    fn ws_with_unready(
         namespace: &str,
         worker_type: WorkerType,
         needs: Vec<Vec<WorkerType>>,
         routable_ids: Vec<u64>,
-        held_ids: Vec<u64>,
+        unready_ids: Vec<u64>,
     ) -> (
         Arc<WorkerSet>,
         watch::Sender<Vec<u64>>,
         watch::Sender<dynamo_runtime::component::DispatchableInstances>,
     ) {
-        ws_with_held_keyed(
+        ws_with_unready_keyed(
             namespace,
             &format!("mdc-{namespace}"),
             worker_type,
             needs,
             routable_ids,
-            held_ids,
+            unready_ids,
         )
     }
 
-    /// [`ws_with_held`] with `mdcsum` naming the WorkerSet, to tell apart two sets of one
+    /// [`ws_with_unready`] with `mdcsum` naming the WorkerSet, to tell apart two sets of one
     /// namespace.
-    fn ws_with_held_keyed(
+    fn ws_with_unready_keyed(
         namespace: &str,
         mdcsum: &str,
         worker_type: WorkerType,
         needs: Vec<Vec<WorkerType>>,
         routable_ids: Vec<u64>,
-        held_ids: Vec<u64>,
+        unready_ids: Vec<u64>,
     ) -> (
         Arc<WorkerSet>,
         watch::Sender<Vec<u64>>,
@@ -3240,13 +3240,13 @@ mod tests {
         let mut card = ModelDeploymentCard::default();
         card.worker_type = Some(worker_type);
         card.needs = needs;
-        let mut ids = [routable_ids.clone(), held_ids.clone()].concat();
+        let mut ids = [routable_ids.clone(), unready_ids.clone()].concat();
         ids.sort_unstable();
         let (routable_tx, routable_rx) = watch::channel(routable_ids);
         let (dispatch_tx, dispatch_rx) =
             watch::channel(dynamo_runtime::component::DispatchableInstances {
                 ids,
-                held: held_ids,
+                unready: unready_ids,
             });
         let mut ws = WorkerSet::new(namespace.to_string(), mdcsum.to_string(), card);
         ws.set_instance_watcher(routable_rx);
@@ -3268,15 +3268,15 @@ mod tests {
         }
     }
 
-    /// A worker set whose workers are all held is discovered and has its pipeline, but it
+    /// A worker set whose workers are all unready is discovered and has its pipeline, but it
     /// must draw no automatic request and must not make the model look ready.
     #[test]
-    fn held_workers_add_no_weight_and_no_readiness() {
+    fn unready_workers_add_no_weight_and_no_readiness() {
         let model = Model::new("llama".to_string());
         let (old, _old_routable, _old_dispatch) =
-            ws_with_held("old", WorkerType::Aggregated, vec![], vec![1], vec![]);
+            ws_with_unready("old", WorkerType::Aggregated, vec![], vec![1], vec![]);
         let (new, _new_routable, _new_dispatch) =
-            ws_with_held("new", WorkerType::Aggregated, vec![], vec![], vec![7]);
+            ws_with_unready("new", WorkerType::Aggregated, vec![], vec![], vec![7]);
         model.add_worker_set("old".to_string(), old);
         model.add_worker_set("new".to_string(), new);
 
@@ -3300,15 +3300,15 @@ mod tests {
         );
     }
 
-    /// A request that names a held worker is served by the worker set that owns it, whatever
-    /// the weights say, and a released worker joins automatic selection.
+    /// A request that names an unready worker is served by the worker set that owns it, whatever
+    /// the weights say, and a worker that turns ready joins automatic selection.
     #[test]
-    fn a_named_held_worker_selects_the_worker_set_that_owns_it() {
+    fn a_named_unready_worker_selects_the_worker_set_that_owns_it() {
         let model = Model::new("llama".to_string());
         let (old, _old_routable, _old_dispatch) =
-            ws_with_held("old", WorkerType::Aggregated, vec![], vec![1, 2, 3], vec![]);
+            ws_with_unready("old", WorkerType::Aggregated, vec![], vec![1, 2, 3], vec![]);
         let (new, new_routable, new_dispatch) =
-            ws_with_held("new", WorkerType::Aggregated, vec![], vec![], vec![7]);
+            ws_with_unready("new", WorkerType::Aggregated, vec![], vec![], vec![7]);
         model.add_worker_set("old".to_string(), old);
         model.add_worker_set("new".to_string(), new);
 
@@ -3335,7 +3335,7 @@ mod tests {
             );
         }
 
-        // With only the held worker set left, the model serves the named request alone.
+        // With only the unready worker set left, the model serves the named request alone.
         model.remove_worker_set("old");
         assert!(!model.has_ready_workers());
         assert!(model.has_ready_workers_for(named(7)));
@@ -3344,12 +3344,12 @@ mod tests {
         assert!(model.get_chat_engine_with_parsing(named(7)).is_ok());
         assert!(model.get_chat_engine_with_parsing(named(99)).is_err());
 
-        // Release: the worker becomes routable and the set takes automatic requests.
+        // Ready: the worker becomes routable and the set takes automatic requests.
         new_routable.send(vec![7]).unwrap();
         new_dispatch
             .send(dynamo_runtime::component::DispatchableInstances {
                 ids: vec![7],
-                held: vec![],
+                unready: vec![],
             })
             .unwrap();
         assert!(model.has_ready_workers());
@@ -3364,7 +3364,7 @@ mod tests {
     #[test]
     fn a_named_worker_selects_its_worker_set_within_a_namespace() {
         let model = Model::new("llama".to_string());
-        let (large, _large_routable, _large_dispatch) = ws_with_held_keyed(
+        let (large, _large_routable, _large_dispatch) = ws_with_unready_keyed(
             "ns",
             "large",
             WorkerType::Aggregated,
@@ -3372,28 +3372,28 @@ mod tests {
             vec![1, 2, 3],
             vec![],
         );
-        let (held, _held_routable, _held_dispatch) = ws_with_held_keyed(
+        let (unready, _unready_routable, _unready_dispatch) = ws_with_unready_keyed(
             "ns",
-            "held",
+            "unready",
             WorkerType::Aggregated,
             vec![],
             vec![],
             vec![7],
         );
         model.add_worker_set("ns:large".to_string(), large);
-        model.add_worker_set("ns:held".to_string(), held);
+        model.add_worker_set("ns:unready".to_string(), unready);
         let mdcsum_of = |ws: &WorkerSet| ws.chat_engine.as_ref().map(|_| ws.mdcsum().to_string());
 
         for _ in 0..50 {
             assert_eq!(
                 model.select_worker_set_for(named(7), mdcsum_of).as_deref(),
-                Some("held")
+                Some("unready")
             );
             assert_eq!(
                 model.select_worker_set_for(named(2), mdcsum_of).as_deref(),
                 Some("large")
             );
-            // Automatic selection never reaches the held set.
+            // Automatic selection never reaches the unready set.
             assert_eq!(
                 model.select_worker_set_with(mdcsum_of).as_deref(),
                 Some("large")
@@ -3476,20 +3476,20 @@ mod tests {
     };
 
     /// A named worker is served only by a namespace that is complete for that request: the
-    /// held workers of a WorkerSet count only when the request names one of them, because
+    /// unready workers of a WorkerSet count only when the request names one of them, because
     /// the other worker types are selected automatically.
     #[tokio::test]
     async fn a_named_worker_needs_a_namespace_that_is_complete_for_its_request() {
         let (runtime, component) = topology_component("named-complete").await;
         let model = Model::new("llama".to_string());
-        let (mut decode, decode_routable, decode_dispatch) = ws_with_held(
+        let (mut decode, decode_routable, decode_dispatch) = ws_with_unready(
             "new",
             WorkerType::Decode,
             vec![vec![WorkerType::Prefill]],
             vec![],
             vec![7],
         );
-        let (mut prefill, _prefill_routable, _prefill_dispatch) = ws_with_held(
+        let (mut prefill, _prefill_routable, _prefill_dispatch) = ws_with_unready(
             "new",
             WorkerType::Prefill,
             vec![vec![WorkerType::Decode]],
@@ -3499,14 +3499,14 @@ mod tests {
         let _hop = bind_prefill_hop(&mut decode, &mut prefill, component.endpoint("prefill"));
         model.add_worker_set("new".to_string(), decode);
 
-        // Decode alone: the namespace has no prefill worker, held or not.
+        // Decode alone: the namespace has no prefill worker, unready or not.
         assert!(!model.has_ready_workers_for(named(7)));
         assert_eq!(model.select_worker_set_for(named(7), namespace_of), None);
 
         model.add_worker_set("new:prefill".to_string(), prefill);
         assert!(!model.is_workers_ready("new"));
 
-        // Naming one of the two held workers leaves the other to automatic selection, which
+        // Naming one of the two unready workers leaves the other to automatic selection, which
         // skips it.
         for one_named in [named(7), PREFILL_ONLY] {
             assert!(!model.has_ready_workers_for(one_named));
@@ -3521,7 +3521,7 @@ mod tests {
                 .as_deref(),
             Some("new")
         );
-        // The generic worker ID next to the decode one names no prefill worker, so the held
+        // The generic worker ID next to the decode one names no prefill worker, so the unready
         // prefill worker is left to automatic selection.
         let generic =
             NamedWorkers::from_nvext(Some(&crate::protocols::common::extensions::NvExt {
@@ -3532,13 +3532,13 @@ mod tests {
         assert_eq!(generic, named(7));
         assert!(!model.has_ready_workers_for(generic));
 
-        // With the decode worker released, naming the held prefill worker is enough, and
+        // With the decode worker ready, naming the unready prefill worker is enough, and
         // the request is served by the namespace's decode WorkerSet.
         decode_routable.send(vec![7]).unwrap();
         decode_dispatch
             .send(dynamo_runtime::component::DispatchableInstances {
                 ids: vec![7],
-                held: vec![],
+                unready: vec![],
             })
             .unwrap();
         assert!(!model.has_ready_workers());
@@ -3560,7 +3560,7 @@ mod tests {
     async fn a_named_prefill_worker_needs_a_pipeline_that_reaches_it() {
         let (runtime, component) = topology_component("named-prefill-hop").await;
         let model = Model::new("llama".to_string());
-        let (aggregated, _aggregated_routable, _aggregated_dispatch) = ws_with_held_keyed(
+        let (aggregated, _aggregated_routable, _aggregated_dispatch) = ws_with_unready_keyed(
             "ns",
             "aggregated",
             WorkerType::Aggregated,
@@ -3568,7 +3568,7 @@ mod tests {
             vec![9],
             vec![],
         );
-        let (mut decode, _decode_routable, _decode_dispatch) = ws_with_held_keyed(
+        let (mut decode, _decode_routable, _decode_dispatch) = ws_with_unready_keyed(
             "ns",
             "decode",
             WorkerType::Decode,
@@ -3576,7 +3576,7 @@ mod tests {
             vec![7],
             vec![],
         );
-        let (mut prefill, _prefill_routable, _prefill_dispatch) = ws_with_held_keyed(
+        let (mut prefill, _prefill_routable, _prefill_dispatch) = ws_with_unready_keyed(
             "ns",
             "prefill",
             WorkerType::Prefill,
@@ -3629,15 +3629,15 @@ mod tests {
         let (runtime, component) = topology_component("named-no-fallback").await;
         let model = Model::new("llama".to_string());
         let (old, _old_routable, _old_dispatch) =
-            ws_with_held("old", WorkerType::Aggregated, vec![], vec![1], vec![]);
-        let (mut decode, _decode_routable, _decode_dispatch) = ws_with_held(
+            ws_with_unready("old", WorkerType::Aggregated, vec![], vec![1], vec![]);
+        let (mut decode, _decode_routable, _decode_dispatch) = ws_with_unready(
             "new",
             WorkerType::Decode,
             vec![vec![WorkerType::Prefill]],
             vec![],
             vec![7],
         );
-        let (mut prefill, _prefill_routable, _prefill_dispatch) = ws_with_held_keyed(
+        let (mut prefill, _prefill_routable, _prefill_dispatch) = ws_with_unready_keyed(
             "new",
             "mdc-new-prefill",
             WorkerType::Prefill,
@@ -3651,7 +3651,7 @@ mod tests {
         model.add_worker_set("new:prefill".to_string(), prefill);
         assert!(model.has_ready_workers());
 
-        // Naming one worker of the held pair leaves the other to automatic selection, so
+        // Naming one worker of the unready pair leaves the other to automatic selection, so
         // `new` cannot serve the request. `old` is ready and is not a substitute.
         for one_named in [named(7), PREFILL_ONLY] {
             assert!(!model.has_ready_workers_for(one_named));
@@ -3696,15 +3696,15 @@ mod tests {
         let (runtime, component) = topology_component("named-prefill-gone").await;
         let model = Model::new("llama".to_string());
         let (aggregated, _aggregated_routable, _aggregated_dispatch) =
-            ws_with_held("a", WorkerType::Aggregated, vec![], vec![], vec![7]);
-        let (mut decode, _decode_routable, _decode_dispatch) = ws_with_held(
+            ws_with_unready("a", WorkerType::Aggregated, vec![], vec![], vec![7]);
+        let (mut decode, _decode_routable, _decode_dispatch) = ws_with_unready(
             "b",
             WorkerType::Decode,
             vec![vec![WorkerType::Prefill]],
             vec![1],
             vec![],
         );
-        let (mut prefill, _prefill_routable, prefill_dispatch) = ws_with_held_keyed(
+        let (mut prefill, _prefill_routable, prefill_dispatch) = ws_with_unready_keyed(
             "b",
             "mdc-b-prefill",
             WorkerType::Prefill,
@@ -3760,7 +3760,7 @@ mod tests {
         // The search order follows the map's hash seed, which differs from model to model.
         for _ in 0..32 {
             let model = Model::new("llama".to_string());
-            let (chat, _chat_routable, _chat_dispatch) = ws_with_held_keyed(
+            let (chat, _chat_routable, _chat_dispatch) = ws_with_unready_keyed(
                 "ns",
                 "chat",
                 WorkerType::Aggregated,
@@ -3768,7 +3768,7 @@ mod tests {
                 vec![],
                 vec![7],
             );
-            let (completions, _completions_routable, _completions_dispatch) = ws_with_held_keyed(
+            let (completions, _completions_routable, _completions_dispatch) = ws_with_unready_keyed(
                 "ns",
                 "completions",
                 WorkerType::Aggregated,
@@ -3792,20 +3792,20 @@ mod tests {
     }
 
     /// A decode and a prefill endpoint of one runtime share an instance ID. Naming the worker
-    /// for one phase does not count its held workers for the other phase, which is selected
+    /// for one phase does not count its unready workers for the other phase, which is selected
     /// automatically.
     #[tokio::test]
-    async fn a_held_worker_counts_only_for_the_phase_the_request_names() {
+    async fn an_unready_worker_counts_only_for_the_phase_the_request_names() {
         let (runtime, component) = topology_component("named-phase").await;
         let model = Model::new("llama".to_string());
-        let (mut decode, _decode_routable, _decode_dispatch) = ws_with_held(
+        let (mut decode, _decode_routable, _decode_dispatch) = ws_with_unready(
             "new",
             WorkerType::Decode,
             vec![vec![WorkerType::Prefill]],
             vec![],
             vec![7],
         );
-        let (mut prefill, _prefill_routable, _prefill_dispatch) = ws_with_held_keyed(
+        let (mut prefill, _prefill_routable, _prefill_dispatch) = ws_with_unready_keyed(
             "new",
             "mdc-new-prefill",
             WorkerType::Prefill,
