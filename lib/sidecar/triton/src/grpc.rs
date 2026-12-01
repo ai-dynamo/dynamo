@@ -9,8 +9,7 @@ use std::sync::Arc;
 use dynamo_backend_common::DynamoError;
 use dynamo_llm::grpc::service::kserve::inference;
 use dynamo_sidecar_common::{
-    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig,
-    protocol_error, status_to_dynamo,
+    GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig, protocol_error, status_to_dynamo,
 };
 
 use crate::client::wait_until_ready;
@@ -41,8 +40,8 @@ impl GrpcClient {
         inference::grpc_inference_service_client::GrpcInferenceServiceClient::new(
             self.pool.next_channel(),
         )
-        .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-        .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
+        .max_decoding_message_size(self.pool.max_message_size())
+        .max_encoding_message_size(self.pool.max_message_size())
     }
 
     async fn wait_until_ready(&self, transport: GrpcTransportConfig) -> Result<(), DynamoError> {

@@ -8,7 +8,7 @@ use clap::Args;
 use dynamo_backend_common::error::invalid_argument;
 use dynamo_backend_common::{CommonArgs, DynamoError};
 
-use crate::GrpcEndpoint;
+use crate::{DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint};
 
 const DEFAULT_GRPC_CONNECT_ATTEMPT_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_GRPC_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
@@ -59,6 +59,17 @@ pub struct GrpcTransportArgs {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub grpc_startup_deadline_secs: u64,
+
+    /// Maximum size in bytes of one gRPC message sent to or received from the
+    /// engine. A request carrying inline (base64) media must fit in one
+    /// message, so raise this to serve larger videos or images.
+    #[arg(
+        long = "grpc-max-message-size-bytes",
+        env = "DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES",
+        default_value_t = DEFAULT_MAX_GRPC_MESSAGE_SIZE as u64,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub grpc_max_message_size_bytes: u64,
 }
 
 impl GrpcTransportArgs {
@@ -68,6 +79,8 @@ impl GrpcTransportArgs {
             connect_attempt_timeout: Duration::from_secs(self.grpc_connect_attempt_timeout_secs),
             retry_interval: Duration::from_secs(self.grpc_retry_interval_secs),
             startup_deadline: Duration::from_secs(self.grpc_startup_deadline_secs),
+            max_message_size: usize::try_from(self.grpc_max_message_size_bytes)
+                .unwrap_or(usize::MAX),
         }
     }
 }
@@ -97,6 +110,8 @@ pub struct GrpcTransportConfig {
     pub connect_attempt_timeout: Duration,
     pub retry_interval: Duration,
     pub startup_deadline: Duration,
+    /// Maximum gRPC message size, in bytes, in either direction.
+    pub max_message_size: usize,
 }
 
 impl GrpcTransportConfig {
@@ -131,6 +146,7 @@ impl Default for GrpcTransportConfig {
             connect_attempt_timeout: Duration::from_secs(DEFAULT_GRPC_CONNECT_ATTEMPT_TIMEOUT_SECS),
             retry_interval: Duration::from_secs(DEFAULT_GRPC_RETRY_INTERVAL_SECS),
             startup_deadline: Duration::from_secs(DEFAULT_GRPC_STARTUP_DEADLINE_SECS),
+            max_message_size: DEFAULT_MAX_GRPC_MESSAGE_SIZE,
         }
     }
 }
@@ -191,6 +207,7 @@ mod tests {
         assert_eq!(config.connect_attempt_timeout, Duration::from_secs(30));
         assert_eq!(config.retry_interval, Duration::from_secs(1));
         assert_eq!(config.startup_deadline, Duration::from_secs(1800));
+        assert_eq!(config.max_message_size, 64 * 1024 * 1024);
 
         let overrides = TestArgs::try_parse_from([
             "test",
@@ -204,6 +221,8 @@ mod tests {
             "3",
             "--grpc-startup-deadline-secs",
             "11",
+            "--grpc-max-message-size-bytes",
+            "268435456",
         ])
         .expect("parse overrides");
         let config = overrides.sidecar.grpc.config();
@@ -211,6 +230,7 @@ mod tests {
         assert_eq!(config.connect_attempt_timeout, Duration::from_secs(7));
         assert_eq!(config.retry_interval, Duration::from_secs(3));
         assert_eq!(config.startup_deadline, Duration::from_secs(11));
+        assert_eq!(config.max_message_size, 256 * 1024 * 1024);
     }
 
     #[test]
@@ -220,6 +240,7 @@ mod tests {
             "--grpc-connect-attempt-timeout-secs",
             "--grpc-retry-interval-secs",
             "--grpc-startup-deadline-secs",
+            "--grpc-max-message-size-bytes",
         ] {
             assert!(
                 TestArgs::try_parse_from(
