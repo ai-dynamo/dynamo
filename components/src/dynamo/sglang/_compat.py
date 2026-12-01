@@ -34,6 +34,7 @@ from types import ModuleType
 from typing import Any
 
 from sglang.srt.disaggregation.kv_events import BlockStored
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform as sglang_get_platform
 
 from dynamo.llm.exceptions import InvalidArgument
@@ -456,6 +457,19 @@ def filter_supported_async_generate_kwargs(
     return {key: value for key, value in kwargs.items() if key in supported_kwarg_names}
 
 
+def get_qwen_video_preprocessor() -> ModuleType | None:
+    """Load the Qwen video constants without importing GPU code until needed."""
+    try:
+        return importlib.import_module("sglang.srt.multimodal.qwen_vl_media_processing")
+    except ImportError:
+        # Fallback for SGLang <= 0.5.23. Remove when all supported pins
+        # include the qwen_vl_media_processing extraction.
+        try:
+            return importlib.import_module("sglang.srt.multimodal.processors.qwen_vl")
+        except ImportError:
+            return None
+
+
 def sglang_has_wide_mm_pad_values() -> bool:
     """Detect the wide event-token format introduced by sglang#43043.
 
@@ -464,10 +478,15 @@ def sglang_has_wide_mm_pad_values() -> bool:
     # Compatibility with SGLang <= 0.5.22. Remove the probe once the minimum
     # supported CUDA and XPU SGLang versions are both 0.5.23+.
     try:
-        # Deferred: schedule_batch imports torch and other SGLang runtime modules.
-        from sglang.srt.managers.schedule_batch import MultimodalDataItem
+        # Deferred: these modules import torch and other SGLang runtime modules.
+        from sglang.srt.managers.req_types import MultimodalDataItem
     except ImportError:
-        return False
+        # Fallback for SGLang <= 0.5.23. Remove when all supported pins
+        # include the req_types move from sglang#48087.
+        try:
+            from sglang.srt.managers.schedule_batch import MultimodalDataItem
+        except ImportError:
+            return False
     return "pad_values" in MultimodalDataItem.__struct_fields__
 
 
@@ -494,7 +513,7 @@ def supports_mm_routing_labels(engine: Any) -> bool:
 
 def supports_mm_request_cache_scope(engine: Any, kv_events_config: str | None) -> bool:
     """Whether request-wide routing salts survive the engine's media namespace."""
-    if not kv_events_config:
+    if not kv_events_config or envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
         return False
     config = json.loads(kv_events_config)
     # SGLang 0.5.23 lacks the request namespace metadata from sglang#52712.
@@ -743,6 +762,7 @@ __all__ = [
     "filter_supported_async_generate_kwargs",
     "get_encoder_preprocessor_modules",
     "get_mm_encoder_class",
+    "get_qwen_video_preprocessor",
     "get_sglang_model_config",
     "mm_encode",
     "override_server_args",

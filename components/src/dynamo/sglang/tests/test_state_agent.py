@@ -68,6 +68,7 @@ def fixture():
             nnodes=1,
             pp_size=1,
             tokenizer_worker_num=1,
+            kv_events_config=None,
         ),
         dynamo_args=SimpleNamespace(
             use_kv_events=True,
@@ -149,9 +150,13 @@ def test_linker_descriptor_uses_reported_owner_endpoint_and_event_source(
     }
 
 
-def test_linker_registration_uses_state_agent(monkeypatch):
+@pytest.mark.parametrize("wide_pad_values", [False, True])
+def test_linker_registration_uses_state_agent(monkeypatch, wide_pad_values):
     from dynamo.sglang import register
 
+    monkeypatch.setattr(
+        register, "sglang_has_wide_mm_pad_values", lambda: wide_pad_values
+    )
     engine, config, source, _ = linker_fixture()
     config.server_args.model_path = config.server_args.served_model_name = "test-model"
     config.dynamo_args.use_sglang_tokenizer = False
@@ -175,6 +180,16 @@ def test_linker_registration_uses_state_agent(monkeypatch):
         )
     )
     assert runtime.kv_event_source_mode == "state_agent_v2"
+    assert register.register_model.await_args.kwargs["indexer_identity"] == (
+        {
+            "semantics": {
+                "model_source": "test-model",
+                "kv_event_block_id_scheme": "dynamo-canonical-v1",
+            }
+        }
+        if wide_pad_values
+        else None
+    )
     assert values[KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY] == {
         "0": source["source_control_endpoint"]
     }

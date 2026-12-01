@@ -129,7 +129,13 @@ Python SGLang workers detect the wide format automatically. A standalone indexer
 To check a build before registering a direct source, run this in the SGLang engine's Python environment:
 
 ```bash
-python3 -c 'from sglang.srt.managers.schedule_batch import MultimodalDataItem; print("pad_values" in MultimodalDataItem.__struct_fields__)'
+python3 - <<'PY'
+try:
+    from sglang.srt.managers.req_types import MultimodalDataItem
+except ImportError:
+    from sglang.srt.managers.schedule_batch import MultimodalDataItem
+print("pad_values" in MultimodalDataItem.__struct_fields__)
+PY
 ```
 
 `True` identifies a wide-token build and requires the flag above. `False` identifies a legacy build. The result depends on the SGLang build, not the selected model.
@@ -160,7 +166,9 @@ For each valid span, Dynamo substitutes its existing routing pad before hashing 
 
 The index retains native engine IDs separately from routing IDs. After choosing a transfer source, the router fills fetch hints with that source's native IDs, including for text-only requests. Evicting one native alias preserves other live aliases. If the source no longer has a complete native chain, the router omits the hint and lets the engine recompute; it never substitutes routing IDs. This ID handling has CPU regression coverage; it does not establish end-to-end GPU transfer qualification.
 
-Workers with labels, request-namespace metadata, and the `dynamo` event format advertise `kv_event_request_scope: sglang-routing-labels-v1` in their model-card identity. For those workers, the frontend derives an effective request namespace from the original caller namespace and the complete ordered list of media labels and modalities. It uses that namespace for lookup and forwards it as SGLang's `cache_salt`; the engine echoes it in `request_cache_salt`. Changing media therefore changes the routing hashes of every block, including leading text. Identical requests retain the same namespace, and text-only requests retain their original namespace.
+Workers with labels, request-namespace metadata, the `dynamo` event format, and media hashing enabled advertise `kv_event_request_scope: sglang-routing-labels-v1` in their model-card identity. Leave `SGLANG_MM_SKIP_COMPUTE_HASH` unset (the default is `false`) or set it to `0` on every SGLang worker. Setting it to `1` gives media an uncached identity; Dynamo then omits the whole-request scope capability, so these workers do not advertise reusable media namespaces.
+
+For workers with this capability, the frontend derives an effective request namespace from the original caller namespace and the complete ordered list of media labels and modalities. It uses that namespace for lookup and forwards it as SGLang's `cache_salt`; the engine echoes it in `request_cache_salt`. Changing media therefore changes the routing hashes of every block, including leading text. Identical requests retain the same namespace, and text-only requests retain their original namespace.
 
 The effective namespace starts with `dynamo-sglang-mm-v1:`. Direct clients must implement the [wire contract](https://github.com/ai-dynamo/dynamo/blob/main/lib/kv-events/src/zmq_wire/README.md#whole-request-media-scope) for matching predictions. When a media-scoped engine event explicitly reports an unscoped request namespace, Dynamo excludes the whole store. This prevents older frontends or unsupported layouts from advertising a reusable text prefix. Labels still carry the URL/content identity limits described above.
 

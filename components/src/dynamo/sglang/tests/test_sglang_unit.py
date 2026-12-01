@@ -1475,9 +1475,15 @@ def test_routing_labels_follow_the_async_generate_signature():
         (None, True, True, False),
     ],
 )
+@pytest.mark.parametrize("skip_hash", [None, "0", "false", "1", "true"])
 def test_request_media_scope_requires_complete_wire_contract(
-    monkeypatch, event_format, request_salt, labels, expected
+    monkeypatch, event_format, request_salt, labels, expected, skip_hash
 ):
+    if skip_hash is None:
+        monkeypatch.delenv("SGLANG_MM_SKIP_COMPUTE_HASH", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_MM_SKIP_COMPUTE_HASH", skip_hash)
+
     class LabelEngine:
         async def async_generate(self, mm_routing_labels=None):
             return None
@@ -1494,19 +1500,25 @@ def test_request_media_scope_requires_complete_wire_contract(
     )
     config = json.dumps({"format": event_format}) if event_format else None
     engine = LabelEngine() if labels else LegacyEngine()
-    assert supports_mm_request_cache_scope(engine, config) is expected
+    assert supports_mm_request_cache_scope(engine, config) is (
+        expected and skip_hash not in ("1", "true")
+    )
 
 
 @pytest.mark.parametrize("wide_schema", [False, True])
-def test_mm_identity_and_pad_format_capabilities(monkeypatch, wide_schema):
+@pytest.mark.parametrize("module_name", ["req_types", "schedule_batch"])
+def test_mm_identity_and_pad_format_capabilities(monkeypatch, wide_schema, module_name):
     fields = ("hash", "pad_value", "modality")
     if wide_schema:
         fields += ("pad_values",)
-    mod = ModuleType("sglang.srt.managers.schedule_batch")
+    module_path = f"sglang.srt.managers.{module_name}"
+    mod = ModuleType(module_path)
     mod.MultimodalDataItem = type(
         "MultimodalDataItem", (), {"__struct_fields__": fields}
     )
-    monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", mod)
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.req_types", None)
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.schedule_batch", None)
+    monkeypatch.setitem(sys.modules, module_path, mod)
 
     class KimiProcessor:
         uses_wide_image_identity = True

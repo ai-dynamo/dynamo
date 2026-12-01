@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -48,22 +49,24 @@ def _engine(
     return SimpleNamespace(tokenizer_manager=SimpleNamespace(mm_processor=mm_processor))
 
 
-@pytest.fixture
-def qwen_preprocessor(monkeypatch):
-    monkeypatch.setattr(
-        video_routing,
-        "sglang_qwen_vl",
-        SimpleNamespace(
-            IMAGE_FACTOR=28,
-            VIDEO_MIN_PIXELS=100352,
-            VIDEO_MAX_PIXELS=602112,
-            VIDEO_TOTAL_PIXELS=90316800,
-            FRAME_FACTOR=2,
-            FPS=2.0,
-            FPS_MIN_FRAMES=4,
-            FPS_MAX_FRAMES=768,
-        ),
-    )
+@pytest.fixture(params=["current", "legacy"])
+def qwen_preprocessor(monkeypatch, request):
+    current_path = "sglang.srt.multimodal.qwen_vl_media_processing"
+    legacy_path = "sglang.srt.multimodal.processors.qwen_vl"
+    module_path = current_path if request.param == "current" else legacy_path
+    preprocessor = ModuleType(module_path)
+    preprocessor.IMAGE_FACTOR = 28
+    preprocessor.VIDEO_MIN_PIXELS = 100352
+    preprocessor.VIDEO_MAX_PIXELS = 602112
+    preprocessor.VIDEO_TOTAL_PIXELS = 90316800
+    preprocessor.FRAME_FACTOR = 2
+    preprocessor.FPS = 2.0
+    preprocessor.FPS_MIN_FRAMES = 4
+    preprocessor.FPS_MAX_FRAMES = 768
+    monkeypatch.setitem(sys.modules, current_path, None)
+    # Newer builds still have qwen_vl, but no longer export its video constants.
+    monkeypatch.setitem(sys.modules, legacy_path, ModuleType(legacy_path))
+    monkeypatch.setitem(sys.modules, module_path, preprocessor)
     monkeypatch.setattr(
         video_routing,
         "qwen3_smart_resize",
@@ -114,6 +117,15 @@ def test_missing_processor_disables_exact_video_contract(qwen_preprocessor):
     engine.tokenizer_manager.mm_processor._processor = None
 
     assert video_routing._resolve_qwen_video_processor_contract(engine) is None
+
+
+def test_missing_sglang_video_preprocessor_disables_exact_video_contract(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.multimodal.qwen_vl_media_processing", None
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt.multimodal.processors.qwen_vl", None)
+
+    assert video_routing._resolve_qwen_video_processor_contract(_engine()) is None
 
 
 def test_inherited_video_replacement_publishes_wrapped_target(qwen_preprocessor):
