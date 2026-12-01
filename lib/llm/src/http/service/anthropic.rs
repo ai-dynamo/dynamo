@@ -31,45 +31,44 @@ use tracing::Instrument;
 
 use super::{
     RouteDoc, apply_request_tool_call_parsing_options,
-    disconnect::{
-        ConnectionHandle, StreamErrorSignal, create_connection_monitor,
-        monitor_for_disconnects_with_activity_and_error_signal,
-    },
-    metrics::{
-        CancellationLabels, Endpoint, ErrorType, InflightGuard,
-        process_chat_response_and_observe_metrics as process_response_and_observe_metrics,
-    },
+    disconnect::{StreamErrorSignal, monitor_for_disconnects_with_activity_and_error_signal},
+    metrics::process_chat_response_and_observe_metrics as process_response_and_observe_metrics,
     service_v2::{self, BackendErrorCheck},
 };
-use crate::engines::ValidateRequest;
-use crate::frontend_config::ChatTemplateDefaults;
-use crate::protocols::anthropic::stream_converter::AnthropicStreamConverter;
-use crate::protocols::anthropic::types::{
+use dynamo_frontend_protocols::ValidateRequest;
+use dynamo_frontend_protocols::agents::input_trigger::classify_anthropic_request;
+use dynamo_frontend_protocols::anthropic::stream_converter::AnthropicStreamConverter;
+use dynamo_frontend_protocols::anthropic::types::{
     AnthropicContentBlock, AnthropicCountTokensRequest, AnthropicCountTokensResponse,
     AnthropicCreateMessageRequest, AnthropicErrorBody, AnthropicErrorResponse, AnthropicMessage,
     AnthropicMessageContent, AnthropicTool, SystemContent, chat_completion_to_anthropic_response,
 };
-use crate::protocols::common::extensions::{
+use dynamo_frontend_protocols::nvext::{
     AGENT_CONTEXT_CONTEXT_KEY, SESSION_AFFINITY_CONTEXT_KEY, agent_context_from_headers,
     apply_cache_salt_header_override, apply_header_routing_overrides,
     has_non_cache_salt_routing_headers, session_affinity_from_headers,
 };
-use crate::protocols::common::input_trigger::classify_anthropic_request;
-use crate::protocols::openai::chat_completions::{
+use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
     NvCreateChatCompletionStreamResponse, aggregator::ChatCompletionAggregator,
 };
-use crate::protocols::unified::UnifiedRequest;
-use crate::request_template::{RequestTemplate, resolve_request_model};
-use crate::types::Annotated;
+use dynamo_frontend_protocols::types::Annotated;
+use dynamo_frontend_protocols::unified::UnifiedRequest;
+use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
+use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType, InflightGuard};
+use dynamo_model_card::frontend_config::ChatTemplateDefaults;
+use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
 
 // Re-use helpers from the openai module (sibling under service/)
 use super::error::{
-    ClientErrorAction, SanitizedError, find_canonical_error_in_chain, http_action_for_error,
-    invalid_argument,
+    Protocol, anthropic_context_length_message, invalid_argument, public_message_for,
 };
 use super::metadata::{attach_x_request_id, extract_metadata_from_http};
-use super::openai::{get_body_limit, get_or_create_request_id, warn_nvext_disabled};
+use super::openai::{get_or_create_request_id, warn_nvext_disabled};
+use dynamo_error::http::{
+    ClientErrorAction, SanitizedError, find_canonical_error_in_chain, http_action_for_error,
+};
+use dynamo_http_server::request::get_body_limit;
 
 mod validation;
 use validation::ValidatedRequest;
@@ -485,9 +484,19 @@ async fn handler_anthropic_messages(
             .into_marked_response(&mut inflight_guard));
         }
     }
+    let engine_selection = state
+        .manager()
+        .get_chat_completions_selection(resolved_model);
     let mut request = request.into_request(&headers).map_err(|error| {
         AnthropicHandlerError::validation(error).into_marked_response(&mut inflight_guard)
     })?;
+    if engine_selection
+        .as_ref()
+        .is_ok_and(|(_, selected)| selected.omit_images)
+    {
+        let replaced_images = super::image_omission::omit_anthropic_images(&mut request.messages);
+        super::image_omission::log_image_omission(&canonical_model, replaced_images);
+    }
 
     validate_anthropic_messages(&request.messages).map_err(|error| {
         AnthropicHandlerError::from_request_validation(error)
@@ -533,6 +542,7 @@ async fn handler_anthropic_messages(
     if let Some(session_affinity) = session_affinity_from_headers(&headers) {
         request.insert(SESSION_AFFINITY_CONTEXT_KEY, session_affinity);
     }
+    super::openai::attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
     let context = request.context();
 
     // Create connection handles
@@ -551,6 +561,7 @@ async fn handler_anthropic_messages(
             headers,
             stream_handle,
             inflight_guard,
+            engine_selection,
         )
         .in_current_span(),
     )
@@ -575,6 +586,10 @@ async fn anthropic_messages(
     headers: HeaderMap,
     mut stream_handle: ConnectionHandle,
     mut inflight_guard: InflightGuard,
+    engine_selection: Result<
+        (String, crate::discovery::ChatEngineSelection),
+        crate::discovery::ModelManagerError,
+    >,
 ) -> Result<Response, Response> {
     let streaming = request.stream;
     let request_id = request.id().to_string();
@@ -598,50 +613,51 @@ async fn anthropic_messages(
         strip_billing_preamble(&mut request.system);
     }
 
-    // Resolve an alias to its primary served name and rewrite the request so
-    // engine routing, metrics, and the response model all use the canonical
-    // primary (matching the OpenAI handlers). Non-aliases pass through.
-    let canonical = state.manager().resolve_canonical_name(&request.model);
-    if canonical != request.model {
-        request.model = canonical;
+    if let Ok((canonical, _)) = &engine_selection {
+        request.model.clone_from(canonical);
     }
-
     let model = request.model.clone();
     let metric_model = state.manager().metric_model_for(&model).to_string();
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
     tracing::trace!("Received Anthropic messages request: {:?}", &*request);
 
-    let (orig_request, context) = request.into_parts();
+    let (mut orig_request, context) = request.into_parts();
     let model_for_resp = orig_request.model.clone();
 
-    // Looked up after the media refusal so a refused request gets the
-    // configured status, not this lookup's 404/503.
-    let (engine, parsing_options) = state
-        .manager()
-        .get_chat_completions_engine_with_parsing(&model)
-        .map_err(|e| match e {
-            // Registered but not ready to serve yet → retryable 503 (mapped to
-            // "overloaded_error" by `anthropic_error`). Reuses the OpenAI path's
-            // canonical, customer-facing message so both APIs report the same
-            // text. Anything else is a genuine missing model → 404.
-            crate::discovery::ModelManagerError::ModelUnavailable(_) => AnthropicHandlerError::new(
-                ErrorClass::Unavailable,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "overloaded_error",
-                super::openai::model_not_ready_message(&model),
-                ErrorType::Unavailable,
-            )
-            .into_marked_response(&mut inflight_guard),
-            _ => AnthropicHandlerError::new(
-                ErrorClass::NotFound,
-                StatusCode::NOT_FOUND,
-                "not_found_error",
-                format!("Model '{}' not found", model),
-                ErrorType::NotFound,
-            )
-            .into_marked_response(&mut inflight_guard),
-        })?;
+    // Surface selection errors after media refusal to preserve its configured status.
+    let (
+        _,
+        crate::discovery::ChatEngineSelection {
+            engine,
+            parsing_options,
+            input_policy,
+            ..
+        },
+    ) = engine_selection.map_err(|e| match e {
+        // Registered but not ready to serve yet → retryable 503 (mapped to
+        // "overloaded_error" by `anthropic_error`). Reuses the OpenAI path's
+        // canonical, customer-facing message so both APIs report the same
+        // text. Anything else is a genuine missing model → 404.
+        crate::discovery::ModelManagerError::ModelUnavailable(_) => AnthropicHandlerError::new(
+            ErrorClass::Unavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            super::openai::model_not_ready_message(&model),
+            ErrorType::Unavailable,
+        )
+        .into_marked_response(&mut inflight_guard),
+        _ => AnthropicHandlerError::new(
+            ErrorClass::NotFound,
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            format!("Model '{}' not found", model),
+            ErrorType::NotFound,
+        )
+        .into_marked_response(&mut inflight_guard),
+    })?;
+
+    input_policy.prepare_anthropic(&mut orig_request);
 
     // Anthropic exposes input usage in `message_start`, before the backend's
     // authoritative count is available. Seed the stream with the same
@@ -744,7 +760,9 @@ async fn anthropic_messages(
     // Clients get `tool_use_id`s, not backend IDs; request traces record them.
     request.insert(
         crate::request_trace::CLIENT_TOOL_CALL_IDS_CONTEXT_KEY,
-        crate::request_trace::ClientToolCallIds(crate::protocols::anthropic::types::tool_use_id),
+        crate::request_trace::ClientToolCallIds(
+            dynamo_frontend_protocols::anthropic::types::tool_use_id,
+        ),
     );
 
     // Computed before `request` moves into `generate`. Only a stream that can
@@ -757,7 +775,7 @@ async fn anthropic_messages(
         );
 
     let mut response_collector = inflight_guard.response_collector();
-    inflight_guard.request_metrics().attach_to(&mut request);
+    crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     tracing::trace!("Issuing generate call for Anthropic messages");
 
@@ -766,19 +784,19 @@ async fn anthropic_messages(
         // keeps the deadline outcome, matching the OpenAI surface: HTTP 429
         // (`rate_limit_error`) with a `Cancelled` metric label and no
         // rejection accounting.
-        if let Some(error) = super::metrics::queue_deadline_error(e.as_ref()) {
-            super::metrics::record_failure(error);
-            inflight_guard.mark_error(super::metrics::ErrorType::Cancelled);
+        if let Some(error) = dynamo_metrics::request::queue_deadline_error(e.as_ref()) {
+            dynamo_metrics::request::record_failure(error);
+            inflight_guard.mark_error(dynamo_metrics::request::ErrorType::Cancelled);
             return anthropic_error_unrecorded(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
-                super::metrics::REQUEST_DEADLINE_EXCEEDED_MESSAGE,
+                dynamo_metrics::request::REQUEST_DEADLINE_EXCEEDED_MESSAGE,
             );
         }
-        if super::metrics::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&model, super::metrics::Endpoint::AnthropicMessages);
+                .inc_rejection(&model, dynamo_metrics::request::Endpoint::AnthropicMessages);
             return AnthropicHandlerError::sanitized(
                 SanitizedError::Overloaded,
                 format!("{e:#}"),
@@ -786,7 +804,7 @@ async fn anthropic_messages(
             )
             .into_marked_response(&mut inflight_guard);
         }
-        if super::metrics::request_was_cancelled(e.as_ref()) {
+        if dynamo_metrics::request::request_was_cancelled(e.as_ref()) {
             return AnthropicHandlerError::sanitized(
                 SanitizedError::Cancelled,
                 format!("{e:#}"),
@@ -800,7 +818,7 @@ async fn anthropic_messages(
             inflight_guard.mark_error(super::openai::metric_error_type_for_class(error.class()));
             return response;
         }
-        if super::metrics::request_was_unavailable(e.as_ref()) {
+        if dynamo_metrics::request::request_was_unavailable(e.as_ref()) {
             return AnthropicHandlerError::sanitized(
                 SanitizedError::Unavailable,
                 format!("{e:#}"),
@@ -1030,8 +1048,8 @@ async fn anthropic_messages(
             NvCreateChatCompletionResponse::from_annotated_stream(stream, aggregation_options)
                 .await
                 .map_err(|error| {
-                    let error_type = if super::metrics::request_was_cancelled(&error) {
-                        super::metrics::ErrorType::Cancelled
+                    let error_type = if dynamo_metrics::request::request_was_cancelled(&error) {
+                        dynamo_metrics::request::ErrorType::Cancelled
                     } else {
                         super::openai::metric_error_type_for_class(error.class())
                     };
@@ -1065,6 +1083,8 @@ async fn handler_count_tokens(
     if request.has_thread() {
         return Err(thread_unsupported_response());
     }
+    // Count the original input because the subsequent Messages request may
+    // select a deployment that processes its images.
     let mut request = request
         .into_request(&headers)
         .map_err(|error| AnthropicHandlerError::validation(error).into_response())?;
@@ -1375,7 +1395,7 @@ fn apply_anthropic_template_args(
     }
     // After the thinking decision, so the defaults' thinking keys yield to it, and
     // before the history fallback, so a default can still set that key.
-    chat_template_defaults.apply_to_request(request);
+    super::apply_chat_template_defaults(chat_template_defaults, request);
     if prompt_injected_reasoning {
         // Preserve reasoning from prior turns. Some templates (Nemotron)
         // strip historical <think> content by default to save context.
@@ -1411,7 +1431,11 @@ fn anthropic_backend_error_response(error_response: super::openai::ErrorResponse
     } else {
         anthropic_error_type_for_status(status, "api_error")
     };
-    anthropic_error_unrecorded(status, error_type, error.message())
+    let rendered_message = error
+        .context_length_details()
+        .and_then(anthropic_context_length_message)
+        .unwrap_or_else(|| error.message().to_string());
+    anthropic_error_unrecorded(status, error_type, &rendered_message)
 }
 
 /// Build an Anthropic-formatted error response from a canonical
@@ -1482,12 +1506,13 @@ fn anthropic_stream_error_body(error: &dynamo_runtime::error::DynamoError) -> An
     };
     AnthropicErrorBody {
         error_type: anthropic_error_type_for_class(error.class()).to_string(),
-        message: error.public_message().unwrap_or(message).to_string(),
+        message: public_message_for(error, Protocol::Anthropic)
+            .unwrap_or_else(|| message.to_string()),
     }
 }
 
 fn anthropic_non_streaming_aggregation_error(error: DynamoError) -> Response {
-    if super::metrics::request_was_cancelled(&error) {
+    if dynamo_metrics::request::request_was_cancelled(&error) {
         return anthropic_sanitized_error_with_details(SanitizedError::Cancelled, error);
     }
     anthropic_semantic_error(&error)
@@ -1503,7 +1528,7 @@ fn anthropic_semantic_error(error: &dynamo_runtime::error::DynamoError) -> Optio
         return None;
     };
 
-    super::metrics::record_failure(error);
+    dynamo_metrics::request::record_failure(error);
     if matches!(
         error.class(),
         dynamo_runtime::error::ErrorClass::Internal
@@ -1513,10 +1538,12 @@ fn anthropic_semantic_error(error: &dynamo_runtime::error::DynamoError) -> Optio
     } else {
         tracing::debug!(class = %error.class(), reason = %error.reason(), diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str), "Semantic request failure");
     }
+    let rendered_message = public_message_for(error, Protocol::Anthropic)
+        .unwrap_or_else(|| public_message.to_string());
     Some(anthropic_error_unrecorded(
         status,
         anthropic_error_type_for_class(error.class()),
-        error.public_message().unwrap_or(public_message),
+        &rendered_message,
     ))
 }
 
@@ -1619,7 +1646,77 @@ pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocols::common::extensions::parse_nvext;
+    use dynamo_frontend_protocols::nvext::parse_nvext;
+
+    #[tokio::test]
+    async fn anthropic_selection_keeps_canonical_model_after_alias_reassignment() {
+        let service = service_v2::HttpService::builder().build().unwrap();
+        let state = service.state_clone();
+        let engine: dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine =
+            Arc::new(crate::engines::StreamingEngineAdapter::new(
+                crate::engines::make_echo_engine(),
+            ));
+        for model in ["original", "replacement"] {
+            state
+                .manager()
+                .add_chat_completions_model(model, model, engine.clone())
+                .unwrap();
+        }
+        assert!(state.manager().register_alias("alias", "original"));
+        let selection = state.manager().get_chat_completions_selection("alias");
+        state
+            .manager()
+            .unregister_alias_if_empty("alias", "original");
+        assert!(state.manager().register_alias("alias", "replacement"));
+        assert_eq!(
+            state.manager().resolve_canonical_name("alias"),
+            "replacement"
+        );
+
+        let request: AnthropicCreateMessageRequest = serde_json::from_value(serde_json::json!({
+            "model":"alias", "max_tokens":16, "messages":[{"role":"user","content":"hi"}]
+        }))
+        .unwrap();
+        let request = Context::new(request);
+        let guard = state.metrics_clone().create_inflight_guard(
+            "original",
+            Endpoint::AnthropicMessages,
+            false,
+            request.id(),
+        );
+        let (mut connection, stream) = create_connection_monitor(
+            request.context(),
+            None,
+            CancellationLabels {
+                model: "original".to_string(),
+                endpoint: Endpoint::AnthropicMessages.to_string(),
+                request_type: "unary".to_string(),
+            },
+        )
+        .await;
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            anthropic_messages(
+                state,
+                None,
+                request,
+                HeaderMap::new(),
+                stream,
+                guard,
+                selection,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        connection.disarm();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), get_body_limit())
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["model"], "original");
+    }
 
     fn request_with_nvext() -> AnthropicCreateMessageRequest {
         serde_json::from_value(serde_json::json!({
@@ -1645,7 +1742,7 @@ mod tests {
             .class(ErrorClass::BackendProtocol)
             .diagnostic("PRIVATE_BACKEND_DIAGNOSTIC")
             .build();
-        let counter = super::super::metrics::DYNAM_FAILURES_TOTAL
+        let counter = dynamo_metrics::request::DYNAM_FAILURES_TOTAL
             .with_label_values(&[error.class().as_str(), error.reason().as_str()]);
         let before = counter.get();
         let event = Annotated::<NvCreateChatCompletionStreamResponse> {
@@ -1711,6 +1808,111 @@ mod tests {
         let body: AnthropicErrorResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(body.error.error_type, "invalid_request_error");
         assert_eq!(body.error.message, "CLIENT_SAFE_MESSAGE");
+        assert!(!body.error.message.contains("PRIVATE_BACKEND_DIAGNOSTIC"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
+    async fn anthropic_backend_error_rewrap_renders_context_length_wording() {
+        use dynamo_runtime::error::{DynamoError, ErrorType, PublicDetails};
+
+        let error = DynamoError::builder()
+            .error_type(ErrorType::InvalidArgument)
+            .diagnostic("PRIVATE_BACKEND_DIAGNOSTIC")
+            .public_details(PublicDetails::ContextLength {
+                limit: 8192,
+                actual: Some(9000),
+                prompt_tokens: Some(9000),
+            })
+            .build();
+        let event = Annotated::<NvCreateChatCompletionStreamResponse> {
+            data: None,
+            id: None,
+            event: Some("error".to_string()),
+            comment: None,
+            error: Some(error),
+        };
+        let response = match super::super::openai::check_for_backend_error(
+            futures::stream::iter([event]),
+            BackendErrorCheck::UntilFirstEvent,
+        )
+        .await
+        {
+            Err(response) => anthropic_backend_error_response(response),
+            Ok(_) => panic!("typed backend failure must fail preflight"),
+        };
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), get_body_limit())
+            .await
+            .unwrap();
+        let body: AnthropicErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.error.error_type, "invalid_request_error");
+        assert_eq!(
+            body.error.message,
+            "prompt is too long: this model's maximum context length is 8192 tokens, but the \
+             prompt contains 9000 tokens. Please reduce the length of the messages."
+        );
+        assert!(
+            body.error
+                .message
+                .contains("maximum context length is 8192 tokens")
+        );
+        assert!(body.error.message.contains("prompt is too long"));
+        assert!(!body.error.message.contains("PRIVATE_BACKEND_DIAGNOSTIC"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
+    async fn anthropic_backend_error_rewrap_reports_prompt_tokens_for_combined_budget() {
+        use dynamo_runtime::error::{DynamoError, ErrorType, PublicDetails};
+
+        let error = DynamoError::builder()
+            .error_type(ErrorType::InvalidArgument)
+            .diagnostic("PRIVATE_BACKEND_DIAGNOSTIC")
+            .public_details(PublicDetails::ContextLength {
+                limit: 8192,
+                actual: Some(9000),
+                prompt_tokens: Some(4000),
+            })
+            .build();
+        let event = Annotated::<NvCreateChatCompletionStreamResponse> {
+            data: None,
+            id: None,
+            event: Some("error".to_string()),
+            comment: None,
+            error: Some(error),
+        };
+        let response = match super::super::openai::check_for_backend_error(
+            futures::stream::iter([event]),
+            BackendErrorCheck::UntilFirstEvent,
+        )
+        .await
+        {
+            Err(response) => anthropic_backend_error_response(response),
+            Ok(_) => panic!("typed backend failure must fail preflight"),
+        };
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), get_body_limit())
+            .await
+            .unwrap();
+        let body: AnthropicErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.error.error_type, "invalid_request_error");
+        assert_eq!(
+            body.error.message,
+            "this model's maximum context length is 8192 tokens. However, the request would use \
+             4000 prompt tokens plus 5000 requested output tokens (9000 tokens total). Please \
+             reduce the length of the messages or the requested output."
+        );
+        assert!(
+            body.error
+                .message
+                .contains("maximum context length is 8192 tokens")
+        );
+        assert!(body.error.message.contains("4000 prompt tokens"));
+        assert!(body.error.message.contains("5000 requested output tokens"));
+        assert!(!body.error.message.contains("prompt is too long"));
         assert!(!body.error.message.contains("PRIVATE_BACKEND_DIAGNOSTIC"));
     }
 
@@ -1888,6 +2090,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn anthropic_semantic_error_renders_context_length_details() {
+        use dynamo_runtime::error::{DynamoError, ErrorType, PublicDetails};
+
+        let error = DynamoError::builder()
+            .error_type(ErrorType::InvalidArgument)
+            .diagnostic("PRIVATE_DIAGNOSTIC_SENTINEL")
+            .public_details(PublicDetails::ContextLength {
+                limit: 8192,
+                actual: Some(9000),
+                prompt_tokens: Some(4000),
+            })
+            .build();
+        let response = anthropic_semantic_error(&error).expect("invalid request response");
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), get_body_limit())
+            .await
+            .unwrap();
+        let body: AnthropicErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.error.error_type, "invalid_request_error");
+        assert_eq!(
+            body.error.message,
+            "this model's maximum context length is 8192 tokens. However, the request would use \
+             4000 prompt tokens plus 5000 requested output tokens (9000 tokens total). Please \
+             reduce the length of the messages or the requested output."
+        );
+        assert!(
+            body.error
+                .message
+                .contains("maximum context length is 8192 tokens")
+        );
+        assert!(body.error.message.contains("4000 prompt tokens"));
+        assert!(body.error.message.contains("5000 requested output tokens"));
+        assert!(!body.error.message.contains("prompt is too long"));
+        assert!(!body.error.message.contains("PRIVATE_DIAGNOSTIC_SENTINEL"));
+    }
+
+    #[tokio::test]
     async fn anthropic_semantic_conflict_uses_invalid_request_type() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .class(dynamo_runtime::error::ErrorClass::Conflict)
@@ -1948,6 +2188,64 @@ mod tests {
         assert_eq!(body.error_type, "invalid_request_error");
         assert_eq!(body.message, "Invalid request");
         assert!(!body.message.contains("PRIVATE_STREAM_DIAGNOSTIC"));
+    }
+
+    #[test]
+    fn anthropic_stream_error_renders_context_length_details() {
+        use dynamo_runtime::error::{ErrorType, PublicDetails};
+
+        let error = DynamoError::builder()
+            .error_type(ErrorType::InvalidArgument)
+            .public_details(PublicDetails::ContextLength {
+                limit: 8192,
+                actual: Some(9000),
+                prompt_tokens: Some(4000),
+            })
+            .build();
+
+        let body = anthropic_stream_error_body(&error);
+
+        assert_eq!(body.error_type, "invalid_request_error");
+        assert_eq!(
+            body.message,
+            "this model's maximum context length is 8192 tokens. However, the request would use \
+             4000 prompt tokens plus 5000 requested output tokens (9000 tokens total). Please \
+             reduce the length of the messages or the requested output."
+        );
+        assert!(
+            body.message
+                .contains("maximum context length is 8192 tokens")
+        );
+        assert!(!body.message.contains("prompt is too long"));
+    }
+
+    #[test]
+    fn anthropic_stream_error_prompt_at_limit_reports_missing_output_room() {
+        use dynamo_runtime::error::{ErrorType, PublicDetails};
+
+        let error = DynamoError::builder()
+            .error_type(ErrorType::InvalidArgument)
+            .public_details(PublicDetails::ContextLength {
+                limit: 8192,
+                actual: Some(8192),
+                prompt_tokens: Some(8192),
+            })
+            .build();
+
+        let body = anthropic_stream_error_body(&error);
+
+        assert_eq!(
+            body.message,
+            "prompt is too long: this model's maximum context length is 8192 tokens and the \
+             prompt contains 8192 tokens, which leaves no room for output. Please reduce the \
+             length of the messages."
+        );
+        assert!(
+            body.message
+                .contains("maximum context length is 8192 tokens")
+        );
+        assert!(body.message.contains("prompt is too long"));
+        assert!(body.message.contains("leaves no room for output"));
     }
 
     #[test]
