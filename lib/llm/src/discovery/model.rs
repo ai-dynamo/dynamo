@@ -1227,7 +1227,7 @@ impl Model {
             .map(|selection| (selection.engine, selection.parsing_options)))
     }
 
-    /// Look up the prepared probe in the exact candidate's WorkerSet, including held workers.
+    /// Look up the prepared probe in the exact candidate's WorkerSet, including unready workers.
     pub(crate) fn completion_route_probe(&self, worker_id: u64) -> Option<CompletionRouteProbe> {
         let worker_sets = self.worker_sets.load();
         let named = NamedWorkers {

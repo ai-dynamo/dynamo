@@ -8242,7 +8242,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn completion_route_probe_checks_held_target_without_dispatch() {
+    async fn completion_route_probe_checks_unready_target_without_dispatch() {
         use dynamo_http_server::metrics::{RequestType, Status};
 
         use crate::{
@@ -8286,8 +8286,8 @@ mod tests {
             .unwrap();
 
         const READY: u64 = 7;
-        const HELD: u64 = 8;
-        client.override_discovered_instances_with_held(vec![READY, HELD], vec![HELD]);
+        const UNREADY: u64 = 8;
+        client.override_discovered_instances_with_unready(vec![READY, UNREADY], vec![UNREADY]);
 
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/data/sample-models/mock-llama-3.1-8b-instruct");
@@ -8325,7 +8325,7 @@ mod tests {
 
         // Neither instance has a serving endpoint. A worker dispatch cannot pass this probe.
         for (worker_id, expected) in [
-            (Some(HELD), StatusCode::NO_CONTENT),
+            (Some(UNREADY), StatusCode::NO_CONTENT),
             (Some(99), StatusCode::SERVICE_UNAVAILABLE),
             (None, StatusCode::BAD_REQUEST),
         ] {

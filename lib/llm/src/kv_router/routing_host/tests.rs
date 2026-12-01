@@ -3004,12 +3004,15 @@ async fn kv_reaches_an_unready_worker_only_through_a_caller_pin() {
     let mut probe = request();
     probe.routing = Some(
         serde_json::from_value(serde_json::json!({
-            "backend_instance_id": HELD,
+            "backend_instance_id": UNREADY,
         }))
         .unwrap(),
     );
     let probe = Context::new(probe);
-    router.check_completion_route(&probe, HELD).await.unwrap();
+    router
+        .check_completion_route(&probe, UNREADY)
+        .await
+        .unwrap();
     assert!(router.check_completion_route(&probe, READY).await.is_err());
 
     for (field, phase) in [
@@ -6732,11 +6735,11 @@ async fn affinity_mode_host(namespace: &str) -> (Runtime, RoutingHost) {
 #[serial_test::serial]
 async fn builtin_completion_probe_checks_affinity_without_binding() {
     const READY: u64 = 7;
-    const HELD: u64 = 8;
+    const UNREADY: u64 = 8;
     let (runtime, host) = affinity_mode_host("completion-probe-affinity").await;
     host.inner
         .client
-        .override_discovered_instances_with_held(vec![READY, HELD], vec![HELD]);
+        .override_discovered_instances_with_unready(vec![READY, UNREADY], vec![UNREADY]);
 
     let session = SessionAffinityId::new("probe-session");
     let probe = |worker_id| {
@@ -6753,7 +6756,7 @@ async fn builtin_completion_probe_checks_affinity_without_binding() {
     };
 
     let affinity = host.affinity.as_ref().unwrap();
-    host.check_completion_route(&probe(HELD), HELD)
+    host.check_completion_route(&probe(UNREADY), UNREADY)
         .await
         .unwrap();
     assert!(affinity.query_target(&session, None).unwrap().is_none());
@@ -6765,7 +6768,7 @@ async fn builtin_completion_probe_checks_affinity_without_binding() {
         .await
         .unwrap();
     let error = host
-        .check_completion_route(&probe(HELD), HELD)
+        .check_completion_route(&probe(UNREADY), UNREADY)
         .await
         .unwrap_err();
     assert!(match_error_chain(
