@@ -710,11 +710,11 @@ mod tests {
             ]}
         ]))
         .unwrap();
-        let params = std::sync::Arc::new(ResponseParams {
+        let params = ResponseParams {
             tools: Some(tools),
             preserve_tool_spelling: true,
             ..Default::default()
-        });
+        };
         let reserved = "dynamo_bare_tool_v2_fc_00000000000040008000000000000001";
         // A bare name, the same backend ID repeated, and a reserved backend ID.
         let calls = [
@@ -728,8 +728,9 @@ mod tests {
             for (index, (id, name)) in calls.iter().enumerate() {
                 metadata.record_tool_call_chunk(0, index as u32, Some(id), Some(name));
             }
+            // A call with no name keeps its backend ID.
+            metadata.record_tool_call_chunk(0, calls.len() as u32, Some("call_9"), None);
         }
-        let derive_params = params.clone();
         let trace_state = AgentContextTraceState {
             agent_context: AgentContext {
                 session_id: "responses-ids".to_string(),
@@ -742,27 +743,19 @@ mod tests {
             request_tracker: None,
             x_request_id: None,
             finish_reason_metadata,
-            client_tool_call_ids: Some(super::super::ClientToolCallIds(std::sync::Arc::new(
-                move |chat_id: &str, backend_id: &str, occurrence: u32, name: Option<&str>| {
-                    derive_params.public_tool_call_id(
-                        chat_id,
-                        backend_id,
-                        occurrence,
-                        name.unwrap(),
-                    )
-                },
-            ))),
+            client_tool_call_ids: Some(super::super::responses_client_tool_call_ids(&params)),
             client_tool_names: None,
         };
 
         let (_, request) = request_metrics_from_agent_state(trace_state, "r1".to_string());
 
         let metadata = request.finish_reason_metadata.expect("finish metadata");
-        let traced: Vec<_> = metadata
+        let mut traced: Vec<_> = metadata
             .tool_calls
             .iter()
             .map(|call| call.id.clone().unwrap())
             .collect();
+        assert_eq!(traced.pop().as_deref(), Some("call_9"));
         // The unary conversion runs after the trace and must still agree.
         let unary = serde_json::from_value(serde_json::json!({
             "id":"chatcmpl-r1", "object":"chat.completion", "created":0, "model":"m",

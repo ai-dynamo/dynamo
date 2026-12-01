@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use dynamo_runtime::DistributedRuntime;
 
 use crate::telemetry::bus::TelemetryBus;
-use dynamo_frontend_protocols::openai::responses::ToolNameMap;
+use dynamo_frontend_protocols::openai::responses::{ResponseParams, ToolNameMap};
 use dynamo_model_card::local_model::LocalModel;
 
 pub use agent_context::SharedFinishReasonMetadata;
@@ -85,6 +85,29 @@ pub struct ClientToolCallIds(pub Arc<ClientToolCallIdFn>);
 
 /// The derivation behind [`ClientToolCallIds`].
 pub type ClientToolCallIdFn = dyn Fn(&str, &str, u32, Option<&str>) -> String + Send + Sync;
+
+/// The Responses endpoint's [`ClientToolCallIds`]: each call's public
+/// `call_id` as the output conversions derive it from `params`, which must be
+/// final. A call with no recorded name keeps its backend ID; the converter
+/// never emits one.
+pub(crate) fn responses_client_tool_call_ids(params: &ResponseParams) -> ClientToolCallIds {
+    // Only these fields feed `public_tool_call_id`.
+    let params = ResponseParams {
+        tools: params.tools.clone(),
+        loaded_tools: params.loaded_tools.clone(),
+        tool_names: params.tool_names.clone(),
+        preserve_tool_spelling: params.preserve_tool_spelling,
+        ..Default::default()
+    };
+    ClientToolCallIds(Arc::new(
+        move |chat_id: &str, backend_id: &str, occurrence: u32, name: Option<&str>| {
+            name.map_or_else(
+                || backend_id.to_owned(),
+                |name| params.public_tool_call_id(chat_id, backend_id, occurrence, name),
+            )
+        },
+    ))
+}
 
 /// Context key for an endpoint that gives clients other tool names than the
 /// backend's; its value is the endpoint's [`ClientToolNames`].

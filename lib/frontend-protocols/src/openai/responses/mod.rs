@@ -58,6 +58,7 @@ use super::chat_completions::{NvCreateChatCompletionRequest, NvCreateChatComplet
 #[cfg(test)]
 use super::tools::custom_input;
 use super::{OpenAISamplingOptionsProvider, OpenAIStopConditionsProvider};
+use crate::anthropic::types::backend_id_occurrence;
 use crate::nvext::{NvExt, NvExtProvider};
 use crate::openai::validate::DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION;
 
@@ -1708,7 +1709,10 @@ pub fn chat_completion_to_response(
                     tool_call_item_id(
                         &chat_resp.id,
                         &tc.id,
-                        backend_id_occurrence(&tool_calls[..index], &tc.id),
+                        backend_id_occurrence(
+                            tool_calls[..index].iter().map(|call| call.id.as_str()),
+                            &tc.id,
+                        ),
                     ),
                     tc.id.clone(),
                     &tc.function.name,
@@ -1872,7 +1876,10 @@ pub fn chat_completion_to_response(
                                 tool_call_item_id(
                                     &chat_resp.id,
                                     &call.id,
-                                    backend_id_occurrence(&replay_calls[..index], &call.id),
+                                    backend_id_occurrence(
+                                        replay_calls[..index].iter().map(|c| c.id.as_str()),
+                                        &call.id,
+                                    ),
                                 ),
                                 call.id.clone(),
                                 &call.function.name,

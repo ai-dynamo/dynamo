@@ -5328,17 +5328,9 @@ async fn responses(
         }
         // The output conversions derive each `call_id` from the call itself,
         // so the trace derives the same one with the final params.
-        let params = std::sync::Arc::new(response_params.clone());
         request.insert(
             crate::request_trace::CLIENT_TOOL_CALL_IDS_CONTEXT_KEY,
-            crate::request_trace::ClientToolCallIds(std::sync::Arc::new(
-                move |chat_id: &str, backend_id: &str, occurrence: u32, name: Option<&str>| {
-                    name.map_or_else(
-                        || backend_id.to_owned(),
-                        |name| params.public_tool_call_id(chat_id, backend_id, occurrence, name),
-                    )
-                },
-            )),
+            crate::request_trace::responses_client_tool_call_ids(&response_params),
         );
     }
 

@@ -59,16 +59,6 @@ pub(super) fn tool_call_item_id(chat_id: &str, backend_id: &str, occurrence: u32
     format!("fc_{}", uuid.simple())
 }
 
-/// How many `earlier` calls carry `backend_id`: the `occurrence` for
-/// [`tool_call_item_id`]. Counted before any call is filtered out, as the
-/// request trace counts every call it observes.
-pub(super) fn backend_id_occurrence(
-    earlier: &[ChatCompletionMessageToolCall],
-    backend_id: &str,
-) -> u32 {
-    earlier.iter().filter(|call| call.id == backend_id).count() as u32
-}
-
 #[derive(Clone, Debug)]
 pub(super) struct HistoricalToolCall {
     name: String,
