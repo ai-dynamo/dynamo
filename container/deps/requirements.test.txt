@@ -45,6 +45,8 @@ hf-xet>=1.5.2
 huggingface-hub>=1.23.0,<2.0
 # Kustomize recipe template renderer
 jinja2==3.1.6
+# Serve tests validate structured-output responses against their JSON Schema.
+jsonschema>=4.0
 # For Kubernetes operations in deploy tests
 kr8s==0.20.13
 kubernetes_asyncio==32.0.0

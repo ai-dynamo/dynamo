@@ -18,11 +18,11 @@ use dynamo_model_card::local_model::runtime_config::{
     TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
 };
 use dynamo_model_card::model_card::ModelDeploymentCard;
-use dynamo_sglang_mocker::{MockerServerConfig, ServerMode, SglangMockerService};
-use dynamo_sglang_sidecar::SglangSidecarEngine;
-use dynamo_sglang_sidecar::proto::{
+use dynamo_sglang::SglangEngine;
+use dynamo_sglang::proto::{
     self as pb, generate_stream_item::Item, sglang_service_server::SglangServiceServer,
 };
+use dynamo_sglang_mocker::{MockerServerConfig, ServerMode, SglangMockerService};
 use dynamo_sidecar_common::TEST_STARTUP_TIMEOUT;
 use dynamo_sidecar_testkit::control::{Controller, Protocol, RequestHandle};
 use dynamo_sidecar_testkit::fixtures::Outputs;
@@ -287,7 +287,7 @@ impl Fixture {
 }
 
 impl SidecarFixture for Fixture {
-    type Engine = SglangSidecarEngine;
+    type Engine = SglangEngine;
     type Protocol = Adapter;
     const GENERATE_OPENING: GenerateOpening = GenerateOpening::OnStreamPoll;
 
@@ -317,24 +317,22 @@ impl SidecarFixture for Fixture {
             TEST_STARTUP_TIMEOUT.as_secs().to_string(),
         ];
         *self.server_info_entered.lock().unwrap() = None;
-        let server_info_entered = self.server_info_entered.clone();
         let started = Instant::now();
-        tokio::task::spawn_blocking(move || {
-            SglangSidecarEngine::from_args(Some(argv))
-                .unwrap_or_else(|error| {
-                    let entered = server_info_entered
-                        .lock()
-                        .unwrap()
-                        .map(|at| at.duration_since(started));
-                    panic!(
-                        "SGLang fixture startup failed after {:?}; server first entered GetServerInfo after {entered:?}: {error:?}",
-                        started.elapsed()
-                    )
-                })
-                .0
-        })
-        .await
-        .unwrap()
+        let args = <dynamo_sglang_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
+        SglangEngine::connect(args.unwrap().engine_options())
+            .await
+            .unwrap_or_else(|error| {
+                let entered = self
+                    .server_info_entered
+                    .lock()
+                    .unwrap()
+                    .map(|at| at.duration_since(started));
+                panic!(
+                    "SGLang fixture startup failed after {:?}; server first entered GetServerInfo after {entered:?}: {error:?}",
+                    started.elapsed()
+                )
+            })
+            .0
     }
 
     fn eof_error() -> BackendError {
