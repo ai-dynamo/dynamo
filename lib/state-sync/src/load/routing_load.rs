@@ -216,10 +216,12 @@ impl SchedulerLoadSender {
         self.busy_thresholds.as_ref().map(RoutableThresholds::route)
     }
 
+    #[inline]
     pub fn publish(&self, snapshot: SchedulerLoadSnapshot) {
         self.try_publish(SchedulerLoadCommand::Single(snapshot));
     }
 
+    #[inline]
     pub fn publish_batch(&self, snapshots: Vec<SchedulerLoadSnapshot>) {
         if snapshots.is_empty() {
             return;
