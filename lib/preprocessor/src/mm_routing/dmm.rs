@@ -184,9 +184,9 @@ pub(crate) mod tests {
         })
     }
 
-    /// The `preprocessor_config.json` of Qwen/Qwen2-VL-7B-Instruct, which
-    /// Qwen2.5-VL shares.
-    fn qwen2_vl_preprocessor() -> serde_json::Value {
+    /// The `preprocessor_config.json` of Qwen/Qwen2-VL-7B-Instruct; Qwen2.5-VL
+    /// differs only in `processor_class`.
+    fn qwen2_vl_preprocessor(processor_class: &str) -> serde_json::Value {
         serde_json::json!({
             "min_pixels": 3136,
             "max_pixels": 12845056,
@@ -195,7 +195,7 @@ pub(crate) mod tests {
             "merge_size": 2,
             "image_mean": [0.48145466, 0.4578275, 0.40821073],
             "image_std": [0.26862954, 0.26130258, 0.27577711],
-            "processor_class": "Qwen2VLProcessor",
+            "processor_class": processor_class,
             "image_processor_type": "Qwen2VLImageProcessor"
         })
     }
@@ -290,8 +290,18 @@ pub(crate) mod tests {
             ((4097, 8193), 16290),
         ];
         for (model_type, image_token_id, preprocessor, counts) in [
-            ("qwen2_vl", 151655, qwen2_vl_preprocessor(), qwen2),
-            ("qwen2_5_vl", 151655, qwen2_vl_preprocessor(), qwen2),
+            (
+                "qwen2_vl",
+                151655,
+                qwen2_vl_preprocessor("Qwen2VLProcessor"),
+                qwen2,
+            ),
+            (
+                "qwen2_5_vl",
+                151655,
+                qwen2_vl_preprocessor("Qwen2_5_VLProcessor"),
+                qwen2,
+            ),
             ("qwen3_vl_moe", 151655, qwen3_vl_preprocessor(), qwen3),
             ("qwen3_5", 248056, qwen3_vl_preprocessor(), qwen3),
             ("qwen3_5_moe", 248056, qwen3_vl_preprocessor(), qwen3),
