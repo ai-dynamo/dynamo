@@ -3,6 +3,7 @@
 
 use super::super::test_fixtures::{TEMPLATE, formatter, namespace, request};
 use super::super::*;
+use dynamo_renderer::OAIPromptFormatter;
 use serde_json::{Value, json};
 
 fn response_params(request: &NvCreateResponse) -> ResponseParams {

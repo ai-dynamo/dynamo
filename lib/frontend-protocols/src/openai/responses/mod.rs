@@ -7,16 +7,17 @@ use dynamo_renderer::response_tools::{
 };
 
 mod reasoning_replay;
-pub(crate) mod request_compat;
+pub mod request_compat;
 pub mod stream_converter;
 mod template_tools;
+mod tool_history;
 mod tool_names;
-use crate::preprocessor::prompt::PromptToolHistory;
 pub use template_tools::ResponsesToolContext;
 pub use template_tools::effective_response_tools;
 use template_tools::*;
+pub use tool_history::{PromptToolHistory, ToolResultIndices, is_kimi_k3_prompt_hint};
 
-pub(crate) use reasoning_replay::estimate_input_tokens;
+pub use reasoning_replay::estimate_input_tokens;
 pub use tool_names::ToolNameMap;
 
 use std::collections::{HashMap, HashSet};

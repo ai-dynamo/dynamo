@@ -60,15 +60,18 @@ use crate::preprocessor::{
     decode_base64_to_floats,
 };
 use dynamo_frontend_protocols::ValidateRequest;
-use dynamo_frontend_protocols::agents::input_trigger::{
-    classify_chat_request, classify_completion_request, classify_response_request,
+use dynamo_frontend_protocols::agents::{
+    agent_context_header_values_for_session,
+    input_trigger::{
+        classify_chat_request, classify_completion_request, classify_response_request,
+    },
+    session_affinity_header_value,
 };
 use dynamo_frontend_protocols::openai::chat_completions::{
     aggregator::ChatCompletionAggregator,
     allowed_tools::{AllowedToolsRequest, ToolAllowlist},
     tool_call_merge::{ToolCallMergeOutcome, merge_tool_call_chunk},
 };
-use dynamo_frontend_protocols::worker::unique_json::UniqueJsonValue;
 use dynamo_frontend_protocols::openai::{
     MediaDelivery, ParsingOptions,
     audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
@@ -94,13 +97,13 @@ use dynamo_frontend_protocols::openai::{
 };
 use dynamo_frontend_protocols::types::Annotated;
 use dynamo_frontend_protocols::unified::UnifiedRequest;
-use dynamo_frontend_protocols::worker::metadata_upload::UniqueJsonValue;
+use dynamo_frontend_protocols::worker::unique_json::UniqueJsonValue;
 use dynamo_frontend_protocols::{
     nvext::{
         AGENT_CONTEXT_CONTEXT_KEY, NvExt as CommonNvExt, SESSION_AFFINITY_CONTEXT_KEY,
         SessionAffinityId, UPSTREAM_ELAPSED_CONTEXT_KEY, agent_context_from_headers,
         apply_frontend_nvext_policy, has_non_cache_salt_routing_headers,
-        session_affinity_from_headers, upstream_elapsed_from_headers,
+        upstream_elapsed_from_headers,
     },
     worker::preprocessor::{AgentContext, InputTrigger},
 };

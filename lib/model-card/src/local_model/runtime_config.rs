@@ -548,8 +548,8 @@ impl ModelRuntimeConfig {
             .then(|| self.runtime_flag_enabled(RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY))
     }
 
-    pub(crate) fn responses_emit_raw_reasoning(&self) -> bool {
-        use crate::protocols::openai::chat_completions::unified_parser::{
+    pub fn responses_emit_raw_reasoning(&self) -> bool {
+        use crate::parser_family::{
             GLM47_UNIFIED_FAMILY, KIMI_K3_UNIFIED_FAMILY, canonical_family,
         };
 

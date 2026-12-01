@@ -26,7 +26,7 @@ use crate::{
     entrypoint::{self, ChatEngineFactoryCallback},
     kv_router::plugins::RouterPluginBuilder,
     kv_router::{EncoderRouter, PrefillRouter, RouterLoadSource, RoutingLoadContext, role_routing},
-    preprocessor::{OpenAIPreprocessor, prompt::prompt_formatter_from_mdc},
+    preprocessor::OpenAIPreprocessor,
     worker_type::WorkerType,
 };
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;

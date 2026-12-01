@@ -10,7 +10,7 @@ use serde_json::Value;
 pub(super) const DUPLICATE_OBJECT_FIELD: &str = "duplicate JSON object field";
 
 /// Reject repeated JSON object keys at every depth without echoing the keys.
-pub(crate) struct UniqueJsonValue(pub(crate) Value);
+pub struct UniqueJsonValue(pub Value);
 
 impl<'de> Deserialize<'de> for UniqueJsonValue {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::ResponsesConversionError;
 
-pub(crate) fn normalize_input(body: &mut Value) -> Result<(), ResponsesConversionError> {
+pub fn normalize_input(body: &mut Value) -> Result<(), ResponsesConversionError> {
     if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
         for item in items {
             if item.get("type").and_then(Value::as_str) == Some("custom_tool_call_output") {
@@ -68,7 +68,7 @@ fn hoist_additional_tools(body: &mut Value) -> Result<(), ResponsesConversionErr
 }
 
 /// Routing hint only; this does not authenticate a session or reconstruct history.
-pub(crate) fn body_affinity(body: &Value) -> Option<&str> {
+pub fn body_affinity(body: &Value) -> Option<&str> {
     [
         body.pointer("/conversation_params/conversation_id"),
         body.pointer("/client_metadata/thread_id"),

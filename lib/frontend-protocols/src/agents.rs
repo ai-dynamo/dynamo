@@ -51,7 +51,7 @@ const AGENT_HEADER_MAPPINGS: &[AgentHeaderMapping] = &[
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AgentContextHeaderValues {
+pub struct AgentContextHeaderValues {
     pub(crate) session_id: String,
     pub(crate) parent_session_id: Option<String>,
     pub(crate) session_final: Option<bool>,
@@ -105,7 +105,7 @@ fn mapped_agent_context_header_values(headers: &HeaderMap) -> Option<AgentContex
     None
 }
 
-pub(crate) fn agent_context_header_values_for_session(
+pub fn agent_context_header_values_for_session(
     headers: &HeaderMap,
     session_id: String,
 ) -> AgentContextHeaderValues {
@@ -186,7 +186,7 @@ fn capture_agent_headers(headers: &HeaderMap) -> Arc<BTreeMap<String, Vec<String
     Arc::new(captured)
 }
 
-pub(crate) fn session_affinity_header_value(headers: &HeaderMap) -> Option<String> {
+pub fn session_affinity_header_value(headers: &HeaderMap) -> Option<String> {
     if let Some(session_id) = borrowed_header_value(headers, HEADER_DYNAMO_SESSION_ID) {
         return Some(session_id.to_owned());
     }

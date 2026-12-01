@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_protocols::types::{
     ChatCompletionRequestMessage as Message, ChatCompletionRequestMessageContentPartText,
     ChatCompletionRequestToolMessageContent as ToolContent,
@@ -13,21 +14,32 @@ use dynamo_protocols::types::{
 };
 use dynamo_renderer::RenderedPrompt;
 
-use super::is_kimi_k3_prompt_hint;
-use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
-use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+use crate::openai::chat_completions::NvCreateChatCompletionRequest;
+
+/// Match Kimi K3 in a served model name or parser hint, ignoring case, dashes,
+/// and underscores.
+pub fn is_kimi_k3_prompt_hint(hint: &str) -> bool {
+    let mut normalized = hint
+        .chars()
+        .filter(|ch| !matches!(ch, '-' | '_'))
+        .flat_map(char::to_lowercase);
+    while normalized.any(|ch| ch == 'k') {
+        if normalized.clone().take(5).eq("imik3".chars()) {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum PromptToolHistory {
+pub enum PromptToolHistory {
     #[default]
     AsProvided,
     Positional,
 }
 
 impl PromptToolHistory {
-    pub(crate) fn prepare_request(
-        self,
-        request: &mut NvCreateChatCompletionRequest,
-    ) -> ToolResultIndices {
+    pub fn prepare_request(self, request: &mut NvCreateChatCompletionRequest) -> ToolResultIndices {
         if self != Self::Positional
             || !request
                 .inner
@@ -73,7 +85,7 @@ impl PromptToolHistory {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct ToolResultIndices {
+pub struct ToolResultIndices {
     result_count: usize,
     corrections: HashMap<usize, usize>,
 }
@@ -90,7 +102,7 @@ impl ToolResultIndices {
         }
     }
 
-    pub(crate) fn apply(&self, prompt: RenderedPrompt) -> anyhow::Result<RenderedPrompt> {
+    pub fn apply(&self, prompt: RenderedPrompt) -> anyhow::Result<RenderedPrompt> {
         let Some(segments) = prompt.segments().filter(|_| !self.corrections.is_empty()) else {
             return Ok(prompt);
         };

@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dynamo_llm::local_model::runtime_config::RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY;
-use dynamo_llm::model_card::ModelDeploymentCard;
 use dynamo_metrics::request::{Endpoint, ErrorType, RequestType, Status};
+use dynamo_model_card::local_model::runtime_config::RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY;
+use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_protocols::types::{
     ChatCompletionRequestMessage, ChatCompletionRequestToolMessageContent,
     ChatCompletionRequestToolMessageContentPart, ChatCompletionRequestUserMessageContent,

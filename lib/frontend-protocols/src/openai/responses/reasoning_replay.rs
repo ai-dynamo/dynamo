@@ -53,7 +53,7 @@ pub(super) fn input_content(item: &InputReasoningItem) -> anyhow::Result<Option<
     }
 }
 
-pub(crate) fn estimate_input_tokens(mut request: CountInputTokensRequest) -> anyhow::Result<u32> {
+pub fn estimate_input_tokens(mut request: CountInputTokensRequest) -> anyhow::Result<u32> {
     if let InputParam::Items(items) = &mut request.input {
         for item in items {
             if let InputItem::Item(Item::Reasoning(reasoning)) = item

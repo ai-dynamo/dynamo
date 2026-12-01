@@ -553,8 +553,9 @@ impl ParsingOptions {
         }
     }
 
-    pub(crate) fn responses_preserve_bare_tool_spelling(&self) -> bool {
-        use chat_completions::unified_parser::{KIMI_K3_UNIFIED_FAMILY, selected_family};
+    pub fn responses_preserve_bare_tool_spelling(&self) -> bool {
+        use chat_completions::unified_parser::selected_family;
+        use dynamo_model_card::parser_family::KIMI_K3_UNIFIED_FAMILY;
 
         let tool_parser = self.tool_call_parser.as_deref();
         selected_family(tool_parser, self.reasoning_parser.as_deref())

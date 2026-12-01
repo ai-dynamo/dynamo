@@ -31,8 +31,10 @@ use dynamo_model_card::model_card::{
     ModelDeploymentCard, PromptFormatterArtifact, TekkenMetadata, TokenizerKind,
 };
 
-mod tool_history;
-pub(crate) use tool_history::{PromptToolHistory, ToolResultIndices};
+pub use dynamo_frontend_protocols::openai::responses::is_kimi_k3_prompt_hint;
+pub(crate) use dynamo_frontend_protocols::openai::responses::{
+    PromptToolHistory, ToolResultIndices,
+};
 
 /// lib/llm-local extension carrying multimodal media-IO config. Kept off
 /// [`dynamo_renderer::OAIChatLikeRequest`] so `dynamo_renderer` stays free of the media module;
@@ -42,21 +44,6 @@ pub(crate) use tool_history::{PromptToolHistory, ToolResultIndices};
 /// belonging to the worker pass through untouched.
 pub trait MediaRequestExt {
     fn media_io_kwargs(&self) -> Option<&serde_json::Value>;
-}
-
-/// Match Kimi K3 in a served model name or parser hint, ignoring case, dashes,
-/// and underscores.
-pub fn is_kimi_k3_prompt_hint(hint: &str) -> bool {
-    let mut normalized = hint
-        .chars()
-        .filter(|ch| !matches!(ch, '-' | '_'))
-        .flat_map(char::to_lowercase);
-    while normalized.any(|ch| ch == 'k') {
-        if normalized.clone().take(5).eq("imik3".chars()) {
-            return true;
-        }
-    }
-    false
 }
 
 /// Parse a JSON object string into a serde_json Map, preserving the exact
@@ -305,10 +292,7 @@ pub(crate) fn prompt_formatter_from_mdc_with(
 pub(super) fn prompt_formatter_with_history_from_mdc(
     mdc: &ModelDeploymentCard,
 ) -> Result<(PromptFormatter, PromptToolHistory)> {
-    prompt_formatter_with_history_from_mdc_with(
-        mdc,
-        *crate::frontend_config::REQUEST_CONTROL_TOKENS_AS_TEXT,
-    )
+    prompt_formatter_with_history_from_mdc_with(mdc, *REQUEST_CONTROL_TOKENS_AS_TEXT)
 }
 
 fn prompt_formatter_with_history_from_mdc_with(
