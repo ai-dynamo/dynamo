@@ -16,10 +16,13 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+import torch
+from vllm.v1.engine.exceptions import EngineGenerateError
 
 import dynamo.llm as dynamo_llm
+from dynamo.llm.exceptions import InvalidArgument
 from dynamo.vllm import decision_execution as decisions
-from dynamo.vllm import envs
+from dynamo.vllm import envs, errors
 from dynamo.vllm.args import (
     _connector_to_kv_transfer_json,
     _is_routable,
@@ -32,6 +35,7 @@ from dynamo.vllm.args import (
     update_engine_config_with_dynamo,
 )
 from dynamo.vllm.constants import DisaggregationMode
+from dynamo.vllm.handlers import _translate_vllm_client_errors
 from dynamo.vllm.headless import build_headless_namespace
 from dynamo.vllm.tests.conftest import make_cli_args_fixture
 
@@ -833,7 +837,7 @@ def test_should_register_model_fetch_weights_for_default_load_format():
 @pytest.mark.parametrize("shared_embedding", [False, True])
 @pytest.mark.parametrize(
     "qualification",
-    ["disabled", "qualified", "release", "architecture", "scheduler", "cache"],
+    ["disabled", "qualified", "architecture", "scheduler"],
 )
 def test_setup_vllm_engine_qualifies_resolved_config_before_factory(
     monkeypatch, tmp_path, shared_embedding, qualification
@@ -906,16 +910,15 @@ def test_setup_vllm_engine_qualifies_resolved_config_before_factory(
         order.append("shared_engine_factory")
         return engine_client, vllm_config, None
 
-    def installed_version(_package):
-        order.append("release")
-        return "0.32.0" if qualification == "release" else "0.33.0"
+    runtime_condition = decisions._unqualified_runtime_condition
 
-    def verify_cache_sources():
-        order.append("cache_sources")
-        return qualification != "cache"
+    def unqualified_runtime_condition(runtime):
+        order.append("qualify")
+        return runtime_condition(runtime)
 
-    monkeypatch.setattr(decisions, "version", installed_version)
-    monkeypatch.setattr(decisions, "verify_cache_sources", verify_cache_sources)
+    monkeypatch.setattr(
+        decisions, "_unqualified_runtime_condition", unqualified_runtime_condition
+    )
     if qualification == "architecture":
         vllm_config.model_config.architecture = "UnknownForCausalLM"
     elif qualification == "scheduler":
@@ -956,10 +959,8 @@ def test_setup_vllm_engine_qualifies_resolved_config_before_factory(
     )
 
     errors = {
-        "release": "vLLM 0.33.0",
         "architecture": "unsupported model architecture",
         "scheduler": "standard scheduler_cls",
-        "cache": "cache sources",
     }
     if qualification in errors:
         with pytest.raises(ValueError, match=errors[qualification]):
@@ -975,7 +976,7 @@ def test_setup_vllm_engine_qualifies_resolved_config_before_factory(
         assert order == (
             ["create_engine_config", factory_name]
             if qualification == "disabled"
-            else ["create_engine_config", "release", "cache_sources", factory_name]
+            else ["create_engine_config", "qualify", factory_name]
         )
 
 
@@ -1301,9 +1302,37 @@ class TestBenchmarkConfig:
             "decode_max_batch_size_samples": 128,
             "prefix_max_batch_size_samples": 3,
             "collect_imbalanced": False,
+            "power_window_s": 0.0,
             "worker_extension_installed": True,
             "cudagraph_metrics_auto_enabled": True,
         }
+
+    def test_benchmark_power_window_reaches_scheduler_config(self, mock_vllm_cli):
+        mock_vllm_cli(
+            "--model",
+            "Qwen/Qwen3-0.6B",
+            "--benchmark-mode",
+            "agg",
+            "--benchmark-power-window-s",
+            "2.5",
+        )
+        config = parse_args()
+        assert config._benchmark_additional_config["power_window_s"] == 2.5
+
+    @pytest.mark.parametrize("value", ["0.5", "1.5", "-1", "inf"])
+    def test_benchmark_power_window_rejects_a_window_below_the_minimum(
+        self, mock_vllm_cli, value
+    ):
+        mock_vllm_cli(
+            "--model",
+            "Qwen/Qwen3-0.6B",
+            "--benchmark-mode",
+            "agg",
+            "--benchmark-power-window-s",
+            value,
+        )
+        with pytest.raises(ValueError, match="--benchmark-power-window-s"):
+            parse_args()
 
     def test_random_kda_config_selects_worker_and_reaches_scheduler(
         self, mock_vllm_cli
@@ -1920,6 +1949,88 @@ def test_vllm_validation_error_public_message_is_truncated():
     assert str(public_error).startswith("bad_words entry rejected: ")
 
 
+@pytest.mark.parametrize(
+    ("processor_error", "expect_client_error"),
+    [
+        (
+            ValueError(
+                "absolute aspect ratio must be smaller than 200, got 400.0; "
+                "secret processor prompt"
+            ),
+            True,
+        ),
+        (TypeError("'NoneType' object is not subscriptable"), False),
+        (None, False),
+        ("memory_error", False),
+        ("cpu_allocation_error", False),
+    ],
+    ids=[
+        "processor_rejects_input",
+        "processor_bug",
+        "engine_fault",
+        "processor_out_of_memory",
+        "processor_cpu_allocation_failure",
+    ],
+)
+@pytest.mark.asyncio
+async def test_translate_vllm_client_errors_processor_rejection(
+    processor_error, expect_client_error
+):
+    # vLLM's chain: EngineGenerateError wraps ValueError("Failed to apply ..."),
+    # which wraps the processor error and embeds the request data in its text.
+    if processor_error in ("memory_error", "cpu_allocation_error"):
+        # Transformers' BatchFeature.convert_to_tensors re-raises any
+        # tensor-creation failure as ValueError.
+        if processor_error == "memory_error":
+            allocation_error: BaseException = MemoryError()
+        else:
+            # PyTorch's CPU allocator raises a plain RuntimeError.
+            with pytest.raises(
+                RuntimeError,
+                match="DefaultCPUAllocator: (can't allocate memory|not enough memory)",
+            ) as alloc:
+                torch.empty(2**62, dtype=torch.uint8)
+            allocation_error = alloc.value
+        processor_error = ValueError("Unable to convert output 'pixel_values'")
+        processor_error.__cause__ = allocation_error
+    if processor_error is None:
+        cause: Exception = RuntimeError("engine step failed")
+    else:
+        cause = ValueError(
+            "Failed to apply Qwen2VLProcessor on data={'text': 'secret prompt', "
+            "'images': [<PIL.Image.Image size=1x400>]} with kwargs={}"
+        )
+        cause.__cause__ = processor_error
+    error = EngineGenerateError()
+    error.__cause__ = cause
+
+    async def failing_generator():
+        yield "first"
+        raise error
+
+    chunks = []
+    with (
+        patch.object(errors.logger, "warning") as warning,
+        pytest.raises((InvalidArgument, EngineGenerateError)) as raised,
+    ):
+        async for chunk in _translate_vllm_client_errors(
+            failing_generator(), {}, "req-123"
+        ):
+            chunks.append(chunk)
+
+    assert chunks == ["first"]
+    if expect_client_error:
+        assert isinstance(raised.value, InvalidArgument)
+        assert raised.value.__cause__ is error
+        assert str(raised.value) == errors.PROCESSOR_REJECTED_INPUT_MESSAGE
+        assert "data=" not in str(raised.value)
+        assert "secret prompt" not in str(raised.value)
+        assert "secret processor prompt" not in str(raised.value)
+        assert warning.call_args.args[1] == "req-123"
+    else:
+        assert raised.value is error
+
+
 def test_build_sampling_params_accepts_productive_recursive_guided_json():
     from dynamo.vllm.handlers import build_sampling_params
 
@@ -2032,6 +2143,7 @@ def _make_dynamo_config(**overrides):
         "benchmark_randomize_kda_state": False,
         "benchmark_hybrid_live_state": False,
         "benchmark_max_batch_size": None,
+        "benchmark_power_window_s": 0.0,
         "benchmark_warmup_iterations": 5,
         "benchmark_output_path": "/tmp/benchmark_results.json",
         "benchmark_timeout": 900,
@@ -2854,6 +2966,7 @@ async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch)
         "apply_data_parallel_runtime_config",
         "publish_kv_hint_capabilities",
         "publish_vllm_token_budget",
+        "publish_vllm_max_logprobs",
         "apply_topology_config",
         "_register_model_source_path",
         "build_router_config",

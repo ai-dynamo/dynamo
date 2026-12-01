@@ -24,7 +24,6 @@ pub mod kv_state_agent;
 
 mod model_manager;
 pub(crate) mod router_policy;
-pub(crate) use model_manager::CommittedModelView;
 pub use model_manager::{ModelManager, ModelManagerError, UNKNOWN_METRIC_MODEL};
 
 mod controller;
@@ -47,7 +46,4 @@ pub use watcher::{ModelUpdate, ModelWatcher};
 
 mod worker_monitor;
 pub(crate) use worker_monitor::RoutableThresholds;
-pub use worker_monitor::{
-    KvWorkerMonitor, LoadThresholdConfig, LoadThresholdHandle, WORKER_TYPE_DECODE,
-    WORKER_TYPE_PREFILL, WorkerLoadState,
-};
+pub use worker_monitor::{KvWorkerMonitor, LoadThresholdHandle, WorkerLoadState};

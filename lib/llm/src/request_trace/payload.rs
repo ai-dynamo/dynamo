@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::HeaderMap;
 
-use crate::protocols::openai::chat_completions::{
+use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionResponse, allowed_tools::ToolAllowlist,
 };
 
@@ -445,7 +445,7 @@ mod tests {
     }
 
     fn allowed_tools_request() -> NvCreateChatCompletionRequest {
-        let request: crate::protocols::openai::chat_completions::allowed_tools::AllowedToolsRequest =
+        let request: dynamo_frontend_protocols::openai::chat_completions::allowed_tools::AllowedToolsRequest =
             serde_json::from_value(serde_json::json!({
                 "model": "test-model",
                 "messages": [{"role": "user", "content": "Look up the answer"}],
