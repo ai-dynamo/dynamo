@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import functools
 import inspect
 import json
 import logging
@@ -49,6 +50,23 @@ from dynamo.sglang.publisher import DynamoSglangPublisher
 from dynamo.sglang.request_handlers.cancellation import CancellationMixin
 
 logger = logging.getLogger(__name__)
+
+
+@functools.cache
+def _sglang_default_max_new_tokens() -> int | None:
+    # Resolved on first use: test collection stubs SGLang internals.
+    from sglang.srt.sampling.sampling_params import SamplingParams
+
+    return inspect.signature(SamplingParams).parameters["max_new_tokens"].default
+
+
+def native_default_max_new_tokens(engine: Any) -> int | None:
+    """SGLang's budget for a request that omits max_new_tokens."""
+    tokenizer_manager = getattr(engine, "tokenizer_manager", None)
+    preferred = getattr(tokenizer_manager, "preferred_sampling_params", None) or {}
+    if "max_new_tokens" in preferred:
+        return preferred["max_new_tokens"]
+    return _sglang_default_max_new_tokens()
 
 
 _DEFAULT_NATIVE_ENGINE_ROUTES = (
@@ -633,6 +651,25 @@ class BaseWorkerHandler(
 
         # LoRA tracking (via LoraMixin)
         self._init_lora_tracking()
+
+    def _output_budget_kwargs(self, input_lengths: Any = None) -> Dict[str, Any]:
+        """Native budget defaults that the output ceiling must preserve."""
+        engine = getattr(self, "engine", None)
+        tokenizer_manager = getattr(engine, "tokenizer_manager", None)
+        context_len = getattr(tokenizer_manager, "context_len", None)
+        reserved = getattr(tokenizer_manager, "num_reserved_tokens", 0) or 0
+
+        def remaining(length: int | None) -> int | None:
+            if not isinstance(context_len, int) or length is None:
+                return None
+            return max(0, context_len - reserved - length)
+
+        return {
+            "default_max_new_tokens": native_default_max_new_tokens(engine),
+            "remaining_tokens": [remaining(length) for length in input_lengths]
+            if isinstance(input_lengths, list)
+            else remaining(input_lengths),
+        }
 
     def _priority_kwargs(self, priority: Any) -> Dict[str, Any]:
         if priority is not None and self._engine_supports_priority:

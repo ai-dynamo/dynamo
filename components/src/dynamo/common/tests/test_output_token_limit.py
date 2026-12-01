@@ -76,3 +76,22 @@ def test_unconfigured_native_request_is_unchanged():
 def test_tokenizer_free_sglang_floor_cannot_bypass_ceiling():
     with pytest.raises(InvalidArgument):
         cap_sglang_output_tokens({"ignore_eos": True}, 131072, min_tokens=131073)
+
+
+def test_missing_sglang_budget_keeps_native_default():
+    assert cap_sglang_output_tokens({}, 512, default_max_new_tokens=128) == {
+        "max_new_tokens": 128
+    }
+
+
+def test_explicit_none_sglang_budget_keeps_remaining_context():
+    params = cap_sglang_output_tokens({"max_new_tokens": None}, 32, remaining_tokens=16)
+    assert params["max_new_tokens"] == 16
+
+
+def test_native_batch_uses_member_context_and_shared_floor():
+    params = [{"max_new_tokens": None}, {"max_new_tokens": None}]
+    result = cap_sglang_output_tokens(params, 32, remaining_tokens=[16, 64])
+    assert [item["max_new_tokens"] for item in result] == [16, 32]
+    with pytest.raises(InvalidArgument):
+        cap_sglang_output_tokens([{}, {}], 32, min_tokens=33)

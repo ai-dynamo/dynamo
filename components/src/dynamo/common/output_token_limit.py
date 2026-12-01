@@ -26,7 +26,12 @@ def cap_output_tokens(
 
 @overload
 def cap_sglang_output_tokens(
-    sampling_params: dict[str, Any], limit: int | None, min_tokens: int | None = None
+    sampling_params: dict[str, Any],
+    limit: int | None,
+    min_tokens: int | None = None,
+    *,
+    default_max_new_tokens: int | None = None,
+    remaining_tokens: int | list[int | None] | None = None,
 ) -> dict[str, Any]:
     pass
 
@@ -36,13 +41,21 @@ def cap_sglang_output_tokens(
     sampling_params: list[dict[str, Any]],
     limit: int | None,
     min_tokens: int | None = None,
+    *,
+    default_max_new_tokens: int | None = None,
+    remaining_tokens: int | list[int | None] | None = None,
 ) -> list[dict[str, Any]]:
     pass
 
 
 @overload
 def cap_sglang_output_tokens(
-    sampling_params: None, limit: int | None, min_tokens: int | None = None
+    sampling_params: None,
+    limit: int | None,
+    min_tokens: int | None = None,
+    *,
+    default_max_new_tokens: int | None = None,
+    remaining_tokens: int | list[int | None] | None = None,
 ) -> dict[str, Any] | None:
     pass
 
@@ -51,15 +64,39 @@ def cap_sglang_output_tokens(
     sampling_params: dict[str, Any] | list[dict[str, Any]] | None,
     limit: int | None,
     min_tokens: int | None = None,
+    *,
+    default_max_new_tokens: int | None = None,
+    remaining_tokens: int | list[int | None] | None = None,
 ) -> dict[str, Any] | list[dict[str, Any]] | None:
-    """Cap every member of a native batch without changing the caller's payload."""
+    """Cap SGLang budgets after native resolution: a missing field takes SGLang's
+    default and an explicit None the remaining context, when known."""
     if limit is None:
         return sampling_params
     if isinstance(sampling_params, list):
-        return [cap_sglang_output_tokens(params, limit) for params in sampling_params]
+        remaining = (
+            remaining_tokens
+            if isinstance(remaining_tokens, list)
+            else [remaining_tokens] * len(sampling_params)
+        )
+        return [
+            cap_sglang_output_tokens(
+                params,
+                limit,
+                min_tokens,
+                default_max_new_tokens=default_max_new_tokens,
+                remaining_tokens=member_remaining,
+            )
+            for params, member_remaining in zip(sampling_params, remaining)
+        ]
     params = dict(sampling_params or {})
+    if "max_new_tokens" not in params:
+        requested = default_max_new_tokens
+    elif params["max_new_tokens"] is None:
+        requested = None if isinstance(remaining_tokens, list) else remaining_tokens
+    else:
+        requested = params["max_new_tokens"]
     params["max_new_tokens"] = cap_output_tokens(
-        params.get("max_new_tokens"),
+        requested,
         limit,
         min_tokens if min_tokens is not None else params.get("min_new_tokens"),
     )

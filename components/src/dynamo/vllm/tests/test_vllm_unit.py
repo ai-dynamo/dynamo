@@ -2170,33 +2170,65 @@ def test_build_sampling_params_rl_token_in_keeps_existing_limit(extra_args):
     )
 
 
-@pytest.mark.parametrize("token_input", [False, True])
-@pytest.mark.parametrize("requested", [None, 512, 131072, 131073, 1000000])
-def test_worker_ceiling_after_client_sampling_overrides(token_input, requested):
-    from dynamo.vllm.handlers import (
-        DecodeWorkerHandler,
-        build_sampling_params,
-        build_sampling_params_openai,
+def _token_request(max_tokens, *, request_type=None, min_tokens=None):
+    return {
+        "token_ids": [1, 2, 3, 4],
+        "sampling_options": {},
+        "stop_conditions": {
+            "max_tokens": max_tokens,
+            "min_tokens": min_tokens,
+            "ignore_eos": True,
+        },
+        "output_options": {},
+        "extra_args": {"request_type": request_type} if request_type else {},
+    }
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [(None, 32), (8, 8), (32, 32), (64, 32), (1_000_000, 32)],
+)
+def test_token_builder_resolves_ceiling_before_context_validation(requested, expected):
+    from dynamo.vllm.handlers import build_sampling_params
+
+    params = build_sampling_params(
+        _token_request(requested), {}, model_max_len=262_144, max_output_tokens=32
     )
+    assert params.max_tokens == expected
+    assert params.ignore_eos is True
+
+
+def test_token_builder_keeps_remaining_context_below_ceiling():
+    from dynamo.vllm.handlers import build_sampling_params
+
+    params = build_sampling_params(
+        _token_request(None), {}, model_max_len=20, max_output_tokens=32
+    )
+    assert params.max_tokens == 16
+
+
+@pytest.mark.parametrize(("requested", "expected"), [(None, 16), (64, 32)])
+def test_token_builder_keeps_completions_default_below_ceiling(requested, expected):
+    from dynamo.vllm.handlers import build_sampling_params
+
+    params = build_sampling_params(
+        _token_request(requested, request_type="completions"),
+        {},
+        model_max_len=4096,
+        max_output_tokens=32,
+    )
+    assert params.max_tokens == expected
+
+
+@pytest.mark.parametrize("requested", [None, 512, 131072, 131073, 1000000])
+def test_text_mode_ceiling_after_client_sampling_overrides(requested):
+    from dynamo.vllm.handlers import DecodeWorkerHandler, build_sampling_params_openai
 
     handler = DecodeWorkerHandler.__new__(DecodeWorkerHandler)
     handler.max_output_tokens = 131072
-    defaults = {"max_tokens": 131072}
-    if token_input:
-        params = build_sampling_params(
-            {
-                "token_ids": [1, 2, 3],
-                "sampling_options": {},
-                "stop_conditions": {"max_tokens": requested, "ignore_eos": True},
-                "output_options": {},
-            },
-            defaults,
-            model_max_len=2000000,
-        )
-    else:
-        params = build_sampling_params_openai(
-            {"max_tokens": requested, "ignore_eos": True}, defaults
-        )
+    params = build_sampling_params_openai(
+        {"max_tokens": requested, "ignore_eos": True}, {"max_tokens": 131072}
+    )
     handler._cap_sampling_params(params)
     assert params.max_tokens == (
         131072 if requested is None else min(requested, 131072)
@@ -2205,16 +2237,15 @@ def test_worker_ceiling_after_client_sampling_overrides(token_input, requested):
 
 
 def test_worker_ceiling_rejects_incompatible_minimum():
-    from vllm import SamplingParams
+    from dynamo.vllm.handlers import build_sampling_params
 
-    from dynamo.llm.exceptions import InvalidArgument
-    from dynamo.vllm.handlers import DecodeWorkerHandler
-
-    handler = DecodeWorkerHandler.__new__(DecodeWorkerHandler)
-    handler.max_output_tokens = 131072
-    params = SamplingParams(max_tokens=1000000, min_tokens=131073)
     with pytest.raises(InvalidArgument):
-        handler._cap_sampling_params(params)
+        build_sampling_params(
+            _token_request(1_000_000, min_tokens=131073),
+            {},
+            model_max_len=2_000_000,
+            max_output_tokens=131072,
+        )
 
 
 def _make_dynamo_config(**overrides):

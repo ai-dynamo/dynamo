@@ -246,9 +246,7 @@ def _native_command(spec: BackendParitySpec, port: int, tmp_path: Path) -> list[
 def _dynamo_config(
     spec: BackendParitySpec, tmp_path: Path, output_limit: int | None = None
 ) -> EngineConfig:
-    backend_dir = os.path.join(
-        WORKSPACE_DIR, "examples", "backends", spec.framework, "launch"
-    )
+    backend_dir = os.path.join(WORKSPACE_DIR, "examples", "backends", spec.framework)
     script_args: list[str] = []
     env: dict[str, str] = {}
     delayed_start = 0
@@ -566,6 +564,8 @@ def test_worker_output_ceiling(
         config.script_args.extend(
             ["--override-generation-config", '{"max_new_tokens":32}']
         )
+    # vLLM legacy Completions keeps its 16-token default below a worker ceiling.
+    omitted = 16 if spec.framework == "vllm" and ceiling_source == "worker" else 32
     with managed_serve_deployment(config, request, ports=dynamo_dynamic_ports):
         for stream in (False, True):
             for requested in (None, 8, 32, 64):
@@ -576,7 +576,9 @@ def test_worker_output_ceiling(
                 assert outcome.status_code == 200
                 assert outcome.stream_error is None
                 assert outcome.usage is not None
-                assert outcome.usage.completion_tokens == min(requested or 32, 32)
+                assert outcome.usage.completion_tokens == (
+                    omitted if requested is None else min(requested, 32)
+                )
                 assert outcome.finish_reason == "length"
                 if stream:
                     assert outcome.stream_finished

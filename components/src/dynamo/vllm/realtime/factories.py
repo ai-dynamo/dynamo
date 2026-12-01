@@ -419,6 +419,10 @@ def build_realtime_text_factories(
         tool_parser=tool_parser,
         default_chat_template_kwargs=default_chat_template_kwargs,
     )
+    # vLLM resolves omitted budgets against this ceiling, so leave the request field unset.
+    serving.override_max_tokens = cap_output_tokens(
+        getattr(serving, "override_max_tokens", None), output_token_limit
+    )
 
     async def create_chat_completion(
         messages: list[dict[str, Any]],
@@ -429,9 +433,7 @@ def build_realtime_text_factories(
         request = ChatCompletionRequest(
             messages=messages,
             model=model_name,
-            max_completion_tokens=cap_output_tokens(
-                max_output_tokens, output_token_limit
-            ),
+            max_completion_tokens=max_output_tokens,
             stream=True,
             stream_options={"include_usage": True},
             **tool_options,

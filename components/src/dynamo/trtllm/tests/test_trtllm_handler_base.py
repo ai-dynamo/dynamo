@@ -993,8 +993,6 @@ class TestGenerateLocally:
 
     @pytest.mark.asyncio
     async def test_output_ceiling_rejects_floor_before_engine_submission(self):
-        from dynamo.llm.exceptions import InvalidArgument
-
         handler = self._make_handler()
         handler.max_output_tokens = 131072
         handler.default_sampling_params = SamplingParams(max_tokens=131072)
