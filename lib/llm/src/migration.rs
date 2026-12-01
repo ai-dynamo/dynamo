@@ -11,20 +11,18 @@ use std::time::Instant;
 use anyhow::{Error, Result};
 use futures::{Stream, stream::StreamExt};
 
-use crate::{
-    model_card::ModelDeploymentCard,
-    protocols::{
-        TokenIdType,
-        common::{
-            extensions::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
-            llm_backend::{BackendOutput, DecoderCheckpoint, LLMEngineOutput, PreprocessedRequest},
-            preprocessor::{MigrationState, MultimodalData},
-            timing::RequestPhase,
-        },
+use crate::session_affinity::explicit_target;
+use dynamo_frontend_protocols::{
+    TokenIdType,
+    nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
+    request_state::{migration::MigrationState, tracker::RequestPhase},
+    worker::{
+        llm_backend::{BackendOutput, DecoderCheckpoint, LLMEngineOutput, PreprocessedRequest},
+        preprocessor::MultimodalData,
     },
-    session_affinity::explicit_target,
 };
 use dynamo_metrics::request::Metrics;
+use dynamo_model_card::model_card::ModelDeploymentCard;
 
 use dynamo_admission::host::AbortCause;
 use dynamo_protocols::types::CompletionUsage;
@@ -49,7 +47,9 @@ pub(crate) mod realtime;
 /// attempt's reported prompt.
 pub(crate) trait HasTokenIds {
     fn token_ids(&self) -> &[TokenIdType];
-    fn worker_trace_link(&self) -> Option<&crate::protocols::common::preprocessor::TraceLink>;
+    fn worker_trace_link(
+        &self,
+    ) -> Option<&dynamo_frontend_protocols::worker::preprocessor::TraceLink>;
     fn decoder_checkpoint(&self) -> Option<&DecoderCheckpoint>;
     fn completion_usage_mut(&mut self) -> Option<&mut CompletionUsage>;
 }
@@ -58,7 +58,9 @@ impl HasTokenIds for BackendOutput {
     fn token_ids(&self) -> &[TokenIdType] {
         &self.token_ids
     }
-    fn worker_trace_link(&self) -> Option<&crate::protocols::common::preprocessor::TraceLink> {
+    fn worker_trace_link(
+        &self,
+    ) -> Option<&dynamo_frontend_protocols::worker::preprocessor::TraceLink> {
         self.worker_trace_link.as_deref()
     }
     fn decoder_checkpoint(&self) -> Option<&DecoderCheckpoint> {
@@ -73,7 +75,9 @@ impl HasTokenIds for LLMEngineOutput {
     fn token_ids(&self) -> &[TokenIdType] {
         &self.token_ids
     }
-    fn worker_trace_link(&self) -> Option<&crate::protocols::common::preprocessor::TraceLink> {
+    fn worker_trace_link(
+        &self,
+    ) -> Option<&dynamo_frontend_protocols::worker::preprocessor::TraceLink> {
         self.worker_trace_link.as_deref()
     }
     fn decoder_checkpoint(&self) -> Option<&DecoderCheckpoint> {
@@ -82,19 +86,6 @@ impl HasTokenIds for LLMEngineOutput {
     fn completion_usage_mut(&mut self) -> Option<&mut CompletionUsage> {
         self.completion_usage.as_mut()
     }
-}
-
-/// Rebuilds a request whose engine-native format owns state the canonical
-/// fields do not carry, such as a `/generate` body's own token budget.
-pub(crate) trait RequestContinuation: Send + Sync {
-    /// Update the engine-native body for the attempt after `delivered_tokens`
-    /// generated tokens, once the canonical fields have been rebased; `Err`
-    /// says why the request cannot continue.
-    fn next_attempt(
-        &self,
-        delivered_tokens: usize,
-        request: &mut PreprocessedRequest,
-    ) -> Result<(), String>;
 }
 
 /// A classifier decision is terminal even when its client-visible error type
@@ -258,7 +249,7 @@ pub struct Migration {
     max_seq_len: Option<u32>,
     model_name: Arc<String>,
     metrics: Arc<Metrics>,
-    /// A request migrates only when it carries a [`RequestContinuation`].
+    /// A request migrates only when it carries a [`RequestContinuation`](dynamo_frontend_protocols::request_state::migration::RequestContinuation).
     requires_continuation: bool,
 }
 
@@ -286,7 +277,7 @@ impl Migration {
 
     /// For a pipeline whose requests carry engine-native state that canonical
     /// replay does not rebuild: a request migrates only when its format
-    /// supplies a [`RequestContinuation`].
+    /// supplies a [`RequestContinuation`](dynamo_frontend_protocols::request_state::migration::RequestContinuation).
     pub fn requiring_continuation(
         mdc: &ModelDeploymentCard,
         migration_limit: u32,
@@ -509,7 +500,7 @@ where
     metrics: Arc<Metrics>,
     /// Latest worker span pointer seen on the active stream; stamped as
     /// `migration_link` on the next retry. Populated by `track_response`.
-    last_worker_link: Option<crate::protocols::common::preprocessor::TraceLink>,
+    last_worker_link: Option<dynamo_frontend_protocols::worker::preprocessor::TraceLink>,
     /// Router-owned metadata for the active attempt. The router fills in its
     /// selected worker ID so a later migration can identify the failed worker.
     active_route_trace: Option<Arc<RouteTraceContext>>,
@@ -1126,9 +1117,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocols::common::{
-        GuidedDecodingOptions, OutputOptions, SamplingOptions, StopConditions,
-        preprocessor::RoutingHints, timing::RequestTracker,
+    use dynamo_frontend_protocols::{
+        request_state::tracker::RequestTracker,
+        worker::{
+            GuidedDecodingOptions, OutputOptions, SamplingOptions, StopConditions,
+            preprocessor::RoutingHints,
+        },
     };
     use dynamo_metrics::request::Metrics;
     use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
@@ -1468,7 +1462,9 @@ mod tests {
 
     struct RefusingContinuation;
 
-    impl RequestContinuation for RefusingContinuation {
+    impl dynamo_frontend_protocols::request_state::migration::RequestContinuation
+        for RefusingContinuation
+    {
         fn next_attempt(&self, _: usize, _: &mut PreprocessedRequest) -> Result<(), String> {
             Err("the test format refuses".to_string())
         }
@@ -4069,7 +4065,7 @@ mod tests {
     /// original.
     #[tokio::test]
     async fn test_retry_manager_propagates_migration_link_over_two_hops() {
-        use crate::protocols::common::preprocessor::TraceLink;
+        use dynamo_frontend_protocols::worker::preprocessor::TraceLink;
         use dynamo_runtime::pipeline::network::egress::route_span::get_route_trace_context;
         use std::sync::Mutex;
 

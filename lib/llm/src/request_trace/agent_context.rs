@@ -13,18 +13,18 @@ use dynamo_runtime::protocols::annotated::Annotated;
 use dynamo_runtime::transports::event_plane::EventSubscriber;
 use parking_lot::Mutex;
 
-use crate::local_model::LocalModel;
-use crate::protocols::common::FinishReason as BackendFinishReason;
-use crate::protocols::common::extensions::AgentContext;
-use crate::protocols::common::preprocessor::PreprocessedRequest;
-use crate::protocols::common::timing::RequestTracker;
-use crate::protocols::openai::{
-    chat_completions::NvCreateChatCompletionStreamResponse, completions::NvCreateCompletionResponse,
-};
 use crate::request_trace::{
     DEFAULT_TOOL_EVENTS_TOPIC, FinishReasonMetadata, RequestReplayMetrics, RequestTraceMetrics,
     RequestTraceWorkerInfo, ToolCallMetadata, tool_relay::ToolEventRelay,
 };
+use dynamo_frontend_protocols::openai::{
+    chat_completions::NvCreateChatCompletionStreamResponse, completions::NvCreateCompletionResponse,
+};
+use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
+use dynamo_frontend_protocols::worker::FinishReason as BackendFinishReason;
+use dynamo_frontend_protocols::worker::preprocessor::AgentContext;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_model_card::local_model::LocalModel;
 
 #[derive(Clone, Debug, Default)]
 pub struct SharedFinishReasonMetadata {
@@ -569,13 +569,13 @@ fn tool_events_namespace(local_model: &LocalModel) -> String {
 mod tests {
     use std::{thread, time::Duration};
 
-    use crate::protocols::common::{
-        self,
-        timing::{RequestTracker, WORKER_TYPE_DECODE},
-    };
-    use crate::protocols::openai::{
+    use dynamo_frontend_protocols::openai::{
         chat_completions::NvCreateChatCompletionStreamResponse,
         completions::NvCreateCompletionResponse,
+    };
+    use dynamo_frontend_protocols::{
+        request_state::tracker::{RequestTracker, WORKER_TYPE_DECODE},
+        worker,
     };
     use dynamo_protocols::types::{
         ChatChoiceStream, ChatCompletionMessageToolCallChunk, ChatCompletionStreamResponseDelta,
@@ -589,7 +589,7 @@ mod tests {
         record_chat_finish_reason_metadata, record_completion_finish_reason_metadata,
         request_metrics, request_metrics_from_agent_state,
     };
-    use crate::protocols::common::extensions::AgentContext;
+    use dynamo_frontend_protocols::worker::preprocessor::AgentContext;
 
     #[test]
     fn request_end_records_client_tool_call_ids() {
@@ -649,7 +649,7 @@ mod tests {
                 {"type":"function", "name":"shell"}
             ]))
             .unwrap();
-        let names = crate::protocols::openai::responses::ToolNameMap::new(&tools, None);
+        let names = dynamo_frontend_protocols::openai::responses::ToolNameMap::new(&tools, None);
         let finish_reason_metadata = SharedFinishReasonMetadata::default();
         {
             let mut metadata = finish_reason_metadata.lock();
@@ -778,7 +778,7 @@ mod tests {
         record_backend_finish_reason_metadata(
             Some(&finish_reason_metadata),
             Some(0),
-            Some(&common::FinishReason::Stop),
+            Some(&worker::FinishReason::Stop),
             Some(&StopReason::String("END".to_string())),
         );
 
@@ -919,7 +919,7 @@ mod tests {
         record_backend_finish_reason_metadata(
             Some(&finish_reason_metadata),
             Some(0),
-            Some(&common::FinishReason::Stop),
+            Some(&worker::FinishReason::Stop),
             Some(&StopReason::String("END".to_string())),
         );
 

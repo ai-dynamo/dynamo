@@ -55,27 +55,24 @@ use super::{
     response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders},
     service_v2::{self, BackendErrorCheck},
 };
-use crate::engines::ValidateRequest;
 use crate::preprocessor::{
     PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
     decode_base64_to_floats,
 };
-use crate::protocols::common::extensions::{
-    AGENT_CONTEXT_CONTEXT_KEY, AgentContext, InputTrigger, NvExt as CommonNvExt,
-    SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId, UPSTREAM_ELAPSED_CONTEXT_KEY,
-    agent_context_from_headers, apply_frontend_nvext_policy, has_non_cache_salt_routing_headers,
-    session_affinity_from_headers, upstream_elapsed_from_headers,
+use dynamo_frontend_protocols::ValidateRequest;
+use dynamo_frontend_protocols::agents::{
+    agent_context_header_values_for_session,
+    input_trigger::{
+        classify_chat_request, classify_completion_request, classify_response_request,
+    },
+    session_affinity_header_value,
 };
-use crate::protocols::common::input_trigger::{
-    classify_chat_request, classify_completion_request, classify_response_request,
-};
-use crate::protocols::common::metadata_upload::UniqueJsonValue;
-use crate::protocols::openai::chat_completions::{
+use dynamo_frontend_protocols::openai::chat_completions::{
     aggregator::ChatCompletionAggregator,
     allowed_tools::{AllowedToolsRequest, ToolAllowlist},
     tool_call_merge::{ToolCallMergeOutcome, merge_tool_call_chunk},
 };
-use crate::protocols::openai::{
+use dynamo_frontend_protocols::openai::{
     MediaDelivery, ParsingOptions,
     audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
     chat_completions::{
@@ -98,11 +95,21 @@ use crate::protocols::openai::{
     },
     videos::{NvCreateVideoRequest, NvVideosResponse},
 };
-use crate::protocols::unified::UnifiedRequest;
-use crate::request_template::{RequestTemplate, resolve_request_model};
-use crate::types::Annotated;
+use dynamo_frontend_protocols::types::Annotated;
+use dynamo_frontend_protocols::unified::UnifiedRequest;
+use dynamo_frontend_protocols::worker::unique_json::UniqueJsonValue;
+use dynamo_frontend_protocols::{
+    nvext::{
+        AGENT_CONTEXT_CONTEXT_KEY, NvExt as CommonNvExt, SESSION_AFFINITY_CONTEXT_KEY,
+        SessionAffinityId, UPSTREAM_ELAPSED_CONTEXT_KEY, agent_context_from_headers,
+        apply_frontend_nvext_policy, has_non_cache_salt_routing_headers,
+        upstream_elapsed_from_headers,
+    },
+    worker::preprocessor::{AgentContext, InputTrigger},
+};
 use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
 use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType};
+use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
 use dynamo_protocols::types::ChatCompletionMessageContent;
 use dynamo_protocols::types::ChatCompletionMessageToolCallChunk;
 use dynamo_protocols::types::ChatCompletionStreamResponseDelta;
@@ -130,6 +137,9 @@ const BATCH_OUTPUT_RETRIEVAL_NOT_IMPLEMENTED: &str =
 
 static FORCE_INCLUDE_USAGE: LazyLock<bool> =
     LazyLock::new(|| env_is_truthy(env_llm::DYN_ENABLE_FORCE_INCLUDE_USAGE));
+
+static LEGACY_REASONING_REPLAY: LazyLock<bool> =
+    LazyLock::new(|| env_is_truthy(env_llm::DYN_RESPONSES_LEGACY_REASONING_REPLAY));
 
 use dynamo_error::http::{
     BackendStatusAction, ClientErrorAction, HttpError, SanitizedError,
@@ -1258,11 +1268,12 @@ where
     let mut request = Context::with_id_and_metadata(request, request_id, metadata);
     attach_x_request_id(&mut request, headers);
     if let Some(mut agent_context) = agent_context {
+        request.insert(
+            SESSION_AFFINITY_CONTEXT_KEY,
+            SessionAffinityId::new(agent_context.session_id.as_str()),
+        );
         agent_context.input_trigger = classify_input_trigger(request.content());
         request.insert(AGENT_CONTEXT_CONTEXT_KEY, agent_context);
-    }
-    if let Some(session_affinity) = session_affinity_from_headers(headers) {
-        request.insert(SESSION_AFFINITY_CONTEXT_KEY, session_affinity);
     }
     Ok(request)
 }
@@ -1286,10 +1297,13 @@ pub(super) fn attach_upstream_elapsed<T: Send + Sync + 'static>(
 /// router's request classifier (e.g. ThunderAgent) reads the session only from the request field,
 /// so without this every native generate request is classified as session-less.
 pub(super) fn preprocessed_context_from_headers(
-    mut request: crate::preprocessor::PreprocessedRequest,
+    mut request: dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest,
     request_id: String,
     headers: &HeaderMap,
-) -> Result<Context<crate::preprocessor::PreprocessedRequest>, ErrorResponse> {
+) -> Result<
+    Context<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
+    ErrorResponse,
+> {
     let agent_context = agent_context_from_headers(headers);
     request.agent_context = agent_context.clone();
     context_from_headers_with_agent_context(request, request_id, headers, agent_context, |_| None)
@@ -1422,7 +1436,7 @@ async fn completions(
     request: Context<NvCreateCompletionRequest>,
     stream_handle: ConnectionHandle,
 ) -> Result<Response, ErrorResponse> {
-    use crate::protocols::openai::completions::get_prompt_batch_size;
+    use dynamo_frontend_protocols::openai::completions::get_prompt_batch_size;
 
     // return a 503 if the service is not ready
     check_ready(&state)?;
@@ -4121,7 +4135,7 @@ fn finalize_choice_assemblies(
 /// re-aggregates the ordinary deltas, which continue through `EventConverter`
 /// untouched.
 fn streaming_tool_dispatch_events(
-    response: &crate::types::Annotated<NvCreateChatCompletionStreamResponse>,
+    response: &dynamo_frontend_protocols::types::Annotated<NvCreateChatCompletionStreamResponse>,
     assemblies: &mut ToolCallAssemblies,
     out: &mut Vec<Result<Event, axum::Error>>,
 ) {
@@ -4148,7 +4162,7 @@ fn streaming_tool_dispatch_events(
 /// The buffer is maintained across chunks by the caller (captured in the flat_map closure).
 /// Flushing also occurs when `finish_reason` is set, to handle max_tokens during reasoning.
 fn accumulate_reasoning_dispatch(
-    response: &crate::types::Annotated<NvCreateChatCompletionStreamResponse>,
+    response: &dynamo_frontend_protocols::types::Annotated<NvCreateChatCompletionStreamResponse>,
     buffers: &mut HashMap<u32, String>,
     out: &mut Vec<Result<Event, axum::Error>>,
 ) {
@@ -4267,9 +4281,7 @@ async fn chat_completions(
     );
 
     let nvtx_validate = dynamo_nvtx_range!("frontend.http.chat.validate");
-    state
-        .chat_template_defaults()
-        .apply_to_request(&mut request);
+    super::apply_chat_template_defaults(state.chat_template_defaults(), &mut request);
     if allowed_tools.is_some()
         && request
             .chat_template_args
@@ -4291,7 +4303,7 @@ async fn chat_completions(
 
     // Retain API identity here while all engine/parser paths receive functions.
     let mut custom_tools =
-        crate::protocols::openai::chat_completions::custom_tools::ChatCustomToolAdapter::prepare(
+        dynamo_frontend_protocols::openai::chat_completions::custom_tools::ChatCustomToolAdapter::prepare(
             &mut request,
         )
         .map_err(|error| {
@@ -4338,18 +4350,19 @@ async fn chat_completions(
     // frontend.http.chat.validate, whose duration includes it.
     let nvtx_lookup = dynamo_nvtx_range!("frontend.http.chat.engine_lookup");
     // Text-input WorkerSets never run the preprocessor gate, so admit custom
-    // content only where a WorkerSet advertises it.
-    let (engine, parsing_options) = if crate::preprocessor::has_custom_content(request.content()) {
+    // content only where a WorkerSet advertises it. Image omission follows the
+    // same selection.
+    let (model, engine_selection) = if crate::preprocessor::has_custom_content(request.content()) {
         state
             .manager()
-            .get_chat_completions_engine_with_parsing_for_capability(
+            .get_chat_completions_selection_for_capability(
                 &model,
-                crate::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
+                dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
             )
     } else {
         state
             .manager()
-            .get_chat_completions_engine_with_parsing(&model)
+            .get_chat_completions_selection(&model)
             .map(Some)
     }
     .map_err(|e| ErrorMessage::from_model_error(&e))
@@ -4365,6 +4378,17 @@ async fn chat_completions(
         inflight_guard.mark_error(extract_error_type_from_response(err_response));
     })?;
     drop(nvtx_lookup);
+    request.inner.model = model.clone();
+    if engine_selection.omit_images {
+        let replaced_images = super::image_omission::omit_chat_images(&mut request.inner.messages);
+        super::image_omission::log_image_omission(&model, replaced_images);
+    }
+
+    let crate::discovery::ChatEngineSelection {
+        engine,
+        parsing_options,
+        ..
+    } = engine_selection;
 
     // Beam route, before generic validation (which rejects what this normalizes): a
     // legacy `builtin_tools` declaration is promoted into `tools` (see
@@ -4406,12 +4430,10 @@ async fn chat_completions(
         parsing_options.with_parallel_tool_calls(request.inner.parallel_tool_calls);
     let enforce_single_tool_call = request.inner.parallel_tool_calls == Some(false);
     custom_tools.keep_parser_confirmed_calls(
-        crate::protocols::openai::chat_completions::unified_parser::selected_batch_family(
+        dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_batch_family(
             parsing_options.tool_call_parser.as_deref(),
             parsing_options.reasoning_parser.as_deref(),
-        ) == Some(
-            crate::protocols::openai::chat_completions::unified_parser::MISTRAL_UNIFIED_FAMILY,
-        ),
+        ) == Some(dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY),
     );
 
     // Any force_nonempty_content=true request: surface reasoning as content when
@@ -4750,11 +4772,13 @@ async fn chat_completions(
         } else {
             terminal.finish(TerminalOutcome::Success);
         }
-        Ok(Json(crate::reasoning_field::RoutedReasoning::new(
-            response,
-            state.reasoning_field(),
-        ))
-        .into_response())
+        Ok(
+            Json(dynamo_model_card::reasoning_field::RoutedReasoning::new(
+                response,
+                state.reasoning_field(),
+            ))
+            .into_response(),
+        )
     }
 }
 
@@ -4883,7 +4907,7 @@ fn validation_error_response(e: anyhow::Error, request_kind: &str) -> ErrorRespo
 fn request_max_logprobs(state: &service_v2::State, model: &str, requested: Option<u8>) -> u8 {
     match requested {
         Some(count) if count > 0 => state.manager().max_logprobs(model),
-        _ => crate::protocols::openai::validate::MAX_TOP_LOGPROBS,
+        _ => dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS,
     }
 }
 
@@ -4943,8 +4967,42 @@ async fn handler_responses_input_tokens(
     body: Body,
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
-    let request: CountInputTokensRequest = parse_json_request("responses input_tokens", &body)?;
-    Ok(Json(CountInputTokensResponse::new(request.estimate_tokens())).into_response())
+    let body = normalize_responses_input("responses input_tokens", &body)?;
+    let request: CountInputTokensRequest =
+        serde_json::from_value(body).map_err(json_deserialize_error)?;
+    let tokens = dynamo_frontend_protocols::openai::responses::estimate_input_tokens(request)
+        .map_err(responses_conversion_error_response)?;
+    Ok(Json(CountInputTokensResponse::new(tokens)).into_response())
+}
+
+fn responses_context_from_headers(
+    request: NvCreateResponse,
+    request_id: String,
+    headers: &HeaderMap,
+    body_affinity: Option<String>,
+    explicit_body_affinity: bool,
+) -> Result<Context<NvCreateResponse>, ErrorResponse> {
+    let session_id = if explicit_body_affinity {
+        body_affinity
+    } else {
+        session_affinity_header_value(headers).or(body_affinity)
+    };
+    let agent = session_id.map(|session_id| {
+        AgentContext::from(agent_context_header_values_for_session(headers, session_id))
+    });
+    context_from_headers_with_agent_context(request, request_id, headers, agent, |request| {
+        Some(classify_response_request(request))
+    })
+}
+
+fn normalize_responses_input(
+    endpoint: &'static str,
+    body: &[u8],
+) -> Result<serde_json::Value, ErrorResponse> {
+    let UniqueJsonValue(mut body_value) = parse_json_request(endpoint, body)?;
+    dynamo_frontend_protocols::openai::responses::request_compat::normalize_input(&mut body_value)
+        .map_err(|error| responses_conversion_error_response(error.into()))?;
+    Ok(body_value)
 }
 
 /// OpenAI Responses Request Handler
@@ -4956,7 +5014,16 @@ async fn handler_responses(
     body: Body,
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
-    let mut request: NvCreateResponse = parse_json_request("responses", &body)?;
+    let body_value = normalize_responses_input("responses", &body)?;
+    let body_affinity =
+        dynamo_frontend_protocols::openai::responses::request_compat::body_affinity(&body_value)
+            .map(str::to_owned);
+    let explicit_body_affinity = body_value
+        .pointer("/conversation_params/conversation_id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty());
+    let mut request: NvCreateResponse =
+        serde_json::from_value(body_value).map_err(json_deserialize_error)?;
 
     // return a 503 if the service or model is not ready.
     // Resolve the templated model first so empty/missing `model` fields
@@ -4998,10 +5065,13 @@ async fn handler_responses(
         endpoint: Endpoint::Responses.to_string(),
         request_type: if streaming { "stream" } else { "unary" }.to_string(),
     };
-    let mut request =
-        context_from_headers_with_input_trigger(request, request_id, &headers, |request| {
-            Some(classify_response_request(request))
-        })?;
+    let mut request = responses_context_from_headers(
+        request,
+        request_id,
+        &headers,
+        body_affinity,
+        explicit_body_affinity,
+    )?;
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
     if let Some(captured) = crate::request_trace::payload::capture_http_headers(&headers) {
         request.insert(
@@ -5107,6 +5177,17 @@ async fn responses(
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
+    let engine_selection = state.manager().get_chat_completions_selection(&model);
+    if let Ok((canonical, _)) = &engine_selection {
+        request.inner.model = Some(canonical.clone());
+    }
+    if engine_selection
+        .as_ref()
+        .is_ok_and(|(_, selected)| selected.omit_images)
+    {
+        let replaced_images = super::image_omission::omit_response_images(&mut request.inner.input);
+        super::image_omission::log_image_omission(&model, replaced_images);
+    }
 
     // A `top_logprobs` above the model's limit is lowered to it, not refused.
     // Done here so the chat request and the echoed response field agree.
@@ -5119,7 +5200,7 @@ async fn responses(
     // Extract request parameters before into_parts() consumes the request.
     // These are echoed back in the Response object per the OpenAI spec.
     let loaded_tools: Vec<_> =
-        crate::protocols::openai::responses::effective_response_tools(&request)
+        dynamo_frontend_protocols::openai::responses::effective_response_tools(&request)
             .map_err(|error| {
                 let response = responses_conversion_error_response(error);
                 inflight_guard.mark_error(extract_error_type_from_response(&response));
@@ -5128,11 +5209,16 @@ async fn responses(
             .into_iter()
             .map(|tool| tool.inner)
             .collect();
-    let response_params = ResponseParams {
-        tool_names: Some(crate::protocols::openai::responses::ToolNameMap::new(
-            &loaded_tools,
-            Some(&request.inner.input),
-        )),
+    let mut response_params = ResponseParams {
+        legacy_reasoning_replay: *LEGACY_REASONING_REPLAY,
+        preserve_tool_spelling: false,
+        emit_backend_reasoning: false,
+        tool_names: Some(
+            dynamo_frontend_protocols::openai::responses::ToolNameMap::new(
+                &loaded_tools,
+                Some(&request.inner.input),
+            ),
+        ),
         model: request.inner.model.clone(),
         temperature: request.inner.temperature,
         top_p: request.inner.top_p,
@@ -5186,9 +5272,7 @@ async fn responses(
     // that the stream converter needs for faithful response reconstruction.
     let responses_ctx = unified_request.responses_context().cloned();
     let mut chat_request = unified_request.into_inner();
-    state
-        .chat_template_defaults()
-        .apply_to_request(&mut chat_request);
+    super::apply_chat_template_defaults(state.chat_template_defaults(), &mut chat_request);
     if let Err(err_response) = normalize_chat_reasoning_template_args(&mut chat_request) {
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
@@ -5211,12 +5295,30 @@ async fn responses(
             continuous_usage_stats: false,
         });
 
+    tracing::trace!("Getting chat completions engine for model: {}", model);
+
+    let (
+        model,
+        crate::discovery::ChatEngineSelection {
+            engine,
+            parsing_options,
+            ..
+        },
+    ) = engine_selection.map_err(|e| {
+        let err_response = ErrorMessage::from_model_error(&e);
+        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        err_response
+    })?;
+
+    response_params.emit_backend_reasoning = parsing_options.responses_emit_raw_reasoning;
+    response_params.preserve_tool_spelling =
+        parsing_options.responses_preserve_bare_tool_spelling();
+
     let mut request = context.map(|mut _req| chat_request);
     if response_params.max_output_tokens.is_none() {
         request.insert(PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, true);
     }
-    // Clients get public tool names and namespaces, not backend aliases;
-    // request traces record them. Skip the map clone when traces are off.
+
     if crate::request_trace::policy().emit_request_end_records()
         && let Some(tool_names) = response_params.tool_names.clone()
     {
@@ -5225,17 +5327,6 @@ async fn responses(
             crate::request_trace::ClientToolNames(std::sync::Arc::new(tool_names)),
         );
     }
-
-    tracing::trace!("Getting chat completions engine for model: {}", model);
-
-    let (engine, parsing_options) = state
-        .manager()
-        .get_chat_completions_engine_with_parsing(&model)
-        .map_err(|e| {
-            let err_response = ErrorMessage::from_model_error(&e);
-            inflight_guard.mark_error(extract_error_type_from_response(&err_response));
-            err_response
-        })?;
 
     // The Responses API is converted to the same chat request contract. Narrow
     // the model parser before unary aggregation just as the streaming path does.
@@ -5317,19 +5408,17 @@ async fn responses(
         // Streaming path: convert chat completion stream chunks to Responses API SSE events.
         // The engine yields Annotated<NvCreateChatCompletionStreamResponse>. We extract the
         // inner stream response data and convert it to Responses API events.
-        use crate::protocols::openai::responses::stream_converter::ResponseStreamConverter;
+        use dynamo_frontend_protocols::openai::responses::stream_converter::ResponseStreamConverter;
 
         let mut converter = match responses_ctx {
             Some(ctx) => ResponseStreamConverter::with_context(model.clone(), response_params, ctx),
             None => ResponseStreamConverter::new(model.clone(), response_params),
         };
         converter.keep_parser_confirmed_calls(
-            crate::protocols::openai::chat_completions::unified_parser::selected_batch_family(
+            dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_batch_family(
                 parsing_options.tool_call_parser.as_deref(),
                 parsing_options.reasoning_parser.as_deref(),
-            ) == Some(
-                crate::protocols::openai::chat_completions::unified_parser::MISTRAL_UNIFIED_FAMILY,
-            ),
+            ) == Some(dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY),
         );
 
         let mut http_queue_guard = Some(http_queue_guard);
@@ -5560,7 +5649,7 @@ pub fn validate_response_unsupported_fields(
 
 /// Validates sampling and output parameters on the Responses API request.
 pub fn validate_responses_fields(request: &NvCreateResponse) -> Result<(), ErrorResponse> {
-    use crate::protocols::openai::validate;
+    use dynamo_frontend_protocols::openai::validate;
 
     /// Maps any validation diagnostic to a prefixed HTTP 400 invalid-request response.
     fn invalid_request(e: impl std::fmt::Display) -> ErrorResponse {
@@ -5578,7 +5667,7 @@ pub fn validate_responses_fields(request: &NvCreateResponse) -> Result<(), Error
     validate::validate_max_tokens(request.inner.max_output_tokens).map_err(invalid_request)?;
 
     if let Some(text) = &request.inner.text {
-        use crate::protocols::openai::responses::convert_text_format;
+        use dynamo_frontend_protocols::openai::responses::convert_text_format;
         if let Some(response_format) = convert_text_format(text) {
             validate::validate_response_format(&Some(response_format)).map_err(invalid_request)?;
         }
@@ -6965,17 +7054,140 @@ pub fn audios_router(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn responses_affinity_preserves_canonical_parent_for_the_selected_session() {
+        for (session_header, body, explicit, canonical_parent, expected, expected_parent) in [
+            (
+                None,
+                Some("body"),
+                false,
+                Some("parent"),
+                "body",
+                Some("parent"),
+            ),
+            (
+                Some("x-session-id"),
+                None,
+                false,
+                Some("parent"),
+                "child",
+                Some("parent"),
+            ),
+            (
+                Some("x-session-id"),
+                Some("body"),
+                false,
+                Some("child"),
+                "child",
+                None,
+            ),
+            (
+                Some("x-session-id"),
+                Some("body"),
+                false,
+                None,
+                "child",
+                Some("native-parent"),
+            ),
+            (
+                Some("x-session-id"),
+                Some("body"),
+                true,
+                Some("parent"),
+                "body",
+                Some("parent"),
+            ),
+            (
+                Some("x-dynamo-session-id"),
+                Some("body"),
+                true,
+                Some("parent"),
+                "body",
+                Some("parent"),
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(name) = session_header {
+                headers.insert(name, "child".parse().unwrap());
+                headers.insert("x-parent-session-id", "native-parent".parse().unwrap());
+            }
+            if let Some(parent) = canonical_parent {
+                headers.insert("x-dynamo-parent-session-id", parent.parse().unwrap());
+            }
+            headers.insert("x-dynamo-session-final", "true".parse().unwrap());
+            let context = responses_context_from_headers(
+                NvCreateResponse::default(),
+                "r".into(),
+                &headers,
+                body.map(str::to_owned),
+                explicit,
+            )
+            .unwrap();
+            let affinity = context
+                .get::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
+                .unwrap();
+            assert_eq!(affinity.as_str(), expected);
+            let agent = context
+                .get::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
+                .unwrap();
+            assert_eq!(agent.session_id, expected);
+            assert_eq!(agent.parent_session_id.as_deref(), expected_parent);
+            assert_eq!(agent.session_final, Some(true));
+        }
+    }
+
+    #[test]
+    fn cache_and_correlation_hints_do_not_establish_session_affinity() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-correlation-id", "gateway-request-id".parse().unwrap());
+        headers.insert("x-dynamo-parent-session-id", "parent".parse().unwrap());
+        headers.insert("x-dynamo-session-final", "true".parse().unwrap());
+        for conversation in [None, Some("conversation")] {
+            let body = serde_json::json!({
+                "prompt_cache_key": "x".repeat(257),
+                "conversation_params": {"conversation_id": conversation}
+            });
+            let affinity =
+                dynamo_frontend_protocols::openai::responses::request_compat::body_affinity(&body)
+                    .map(str::to_owned);
+            let request = responses_context_from_headers(
+                NvCreateResponse::default(),
+                "r".into(),
+                &headers,
+                affinity,
+                conversation.is_some(),
+            )
+            .unwrap();
+            assert_eq!(
+                request
+                    .get::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
+                    .ok()
+                    .as_deref()
+                    .map(SessionAffinityId::as_str),
+                conversation
+            );
+            let agent = request.get::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY).ok();
+            assert_eq!(
+                agent.as_deref().map(|agent| agent.session_id.as_str()),
+                conversation,
+            );
+            if let Some(agent) = agent {
+                assert_eq!(agent.parent_session_id.as_deref(), Some("parent"));
+                assert_eq!(agent.session_final, Some(true));
+            }
+        }
+    }
 
     use super::*;
     use crate::discovery::ModelManagerError;
-    use crate::protocols::common::extensions::NvExt;
-    use crate::protocols::common::{SamplingOptionsProvider, StopConditionsProvider};
-    use crate::protocols::openai::chat_completions::NvCreateChatCompletionRequest;
-    use crate::protocols::openai::common_ext::CommonExt;
-    use crate::protocols::openai::completions::NvCreateCompletionRequest;
-    use crate::protocols::openai::pooling::{PoolingData, PoolingUsage};
-    use crate::protocols::openai::responses::NvCreateResponse;
-    use crate::protocols::openai::validate::{MAX_LOGPROBS, MAX_TOP_LOGPROBS};
+    use dynamo_frontend_protocols::nvext::NvExt;
+    use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+    use dynamo_frontend_protocols::openai::common_ext::CommonExt;
+    use dynamo_frontend_protocols::openai::completions::NvCreateCompletionRequest;
+    use dynamo_frontend_protocols::openai::pooling::{PoolingData, PoolingUsage};
+    use dynamo_frontend_protocols::openai::responses::NvCreateResponse;
+    use dynamo_frontend_protocols::openai::validate::{MAX_LOGPROBS, MAX_TOP_LOGPROBS};
+    use dynamo_frontend_protocols::worker::{SamplingOptionsProvider, StopConditionsProvider};
     use dynamo_protocols::types::responses::{CreateResponse, Input, PromptConfig};
     use dynamo_protocols::types::{
         ChatCompletionRequestMessage, ChatCompletionRequestUserMessage,
@@ -7249,8 +7461,8 @@ mod tests {
             payload["prompt"] = serde_json::json!("hello");
             let completion: NvCreateCompletionRequest =
                 parse_json_request("completions", &serde_json::to_vec(&payload).unwrap()).unwrap();
-            crate::engines::ValidateRequest::validate(&chat).unwrap();
-            crate::engines::ValidateRequest::validate(&completion).unwrap();
+            dynamo_frontend_protocols::ValidateRequest::validate(&chat).unwrap();
+            dynamo_frontend_protocols::ValidateRequest::validate(&completion).unwrap();
             for parsed in [chat.inner.stream_options, completion.inner.stream_options] {
                 assert_eq!(
                     parsed.map(|opts| (opts.include_usage, opts.continuous_usage_stats)),
@@ -7705,7 +7917,7 @@ mod tests {
     #[test]
     fn test_preprocessed_context_from_headers_attaches_agent_context_to_request() {
         let request = || {
-            crate::preprocessor::PreprocessedRequest::builder()
+            dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest::builder()
                 .model("test-model".to_string())
                 .token_ids(vec![1])
                 .stop_conditions(Default::default())
@@ -7919,7 +8131,8 @@ mod tests {
     fn media_rejection_state(enabled: bool, status_code: u16) -> Arc<service_v2::State> {
         service_v2::HttpService::builder()
             .media_rejection(
-                crate::frontend_config::MediaRejectionConfig::new(enabled, status_code).unwrap(),
+                dynamo_model_card::frontend_config::MediaRejectionConfig::new(enabled, status_code)
+                    .unwrap(),
             )
             .build()
             .unwrap()
@@ -7967,7 +8180,7 @@ mod tests {
     fn test_reject_media_default_status_is_unsupported_media_type() {
         let state = media_rejection_state(
             true,
-            crate::frontend_config::DEFAULT_REJECT_MEDIA_STATUS_CODE,
+            dynamo_model_card::frontend_config::DEFAULT_REJECT_MEDIA_STATUS_CODE,
         );
 
         let (status, Json(body)) =
@@ -8315,7 +8528,8 @@ mod tests {
         // A rank's refusal as the last failure recorded, as the routing host
         // records it, for a request migration has no untried worker left for:
         // the exhaustion error is an overload too.
-        let migration = crate::protocols::common::preprocessor::MigrationState::default();
+        let migration =
+            dynamo_frontend_protocols::request_state::migration::MigrationState::default();
         migration.record_failure(
             7,
             delivered_refusal(ErrorType::WorkerRankOverloaded(4))
@@ -10448,7 +10662,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_error_event() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Create an error event
@@ -10480,7 +10694,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_typed_invalid_argument() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
         use futures::stream;
 
@@ -10536,7 +10750,7 @@ mod tests {
 
     #[tokio::test]
     async fn wire_roundtripped_transport_subtypes_keep_semantic_status() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorClass, ErrorType};
         use futures::stream;
 
@@ -10598,7 +10812,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_preserves_timeout_outcome() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_runtime::error::{BackendError, DynamoError, ErrorType as DynamoErrorType};
         use futures::stream;
 
@@ -10773,7 +10987,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_json_error_and_code() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Create an error event with JSON payload containing error code in comment
@@ -10804,7 +11018,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_non_client_error_code() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // A backend asserting a non-4xx code (here 399) must not be able to
@@ -10835,7 +11049,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_503_preserves_status() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Backend 5xx status codes must round-trip so clients can distinguish
@@ -10873,7 +11087,7 @@ mod tests {
     /// point: the two lists must not drift apart again.
     #[tokio::test]
     async fn test_check_for_backend_error_matches_unary_triage() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         for (code, expected) in [
@@ -10914,7 +11128,7 @@ mod tests {
     /// and reports as an overload rather than by its registered reason.
     #[tokio::test]
     async fn test_check_for_backend_error_preserves_overload_status() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         let overload = overload_status_code();
@@ -10965,7 +11179,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_499_sanitizes_cancellation() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // 499 falls inside is_client_error(); ensure cancellation text from
@@ -10995,7 +11209,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_skips_leading_annotation_frames() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Streams prepend a request_id annotation before forwarding engine
@@ -11034,7 +11248,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_replays_leading_annotation_frames() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_protocols::types::CreateChatCompletionStreamResponse;
         use futures::stream::{self, StreamExt};
 
@@ -11088,7 +11302,7 @@ mod tests {
     /// looks healthy.
     #[tokio::test]
     async fn test_check_for_backend_error_bounded_replays_annotations_after_window() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream::StreamExt;
 
         let annotation = Annotated::<NvCreateChatCompletionStreamResponse>::from_annotation(
@@ -11134,7 +11348,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_normal_event() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use dynamo_protocols::types::CreateChatCompletionStreamResponse;
         use futures::stream::{self, StreamExt};
 
@@ -11180,7 +11394,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_empty_stream() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream::{self, StreamExt};
 
         // Create an empty stream
@@ -11199,7 +11413,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_for_backend_error_with_comment_but_no_event_type() {
-        use crate::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         use futures::stream;
 
         // Create an event with comment but no event type and no data (error indicator)
@@ -12808,7 +13022,7 @@ mod tests {
     /// does not.
     #[test]
     fn test_chunk_has_generated_tokens() {
-        use crate::protocols::common::metrics::LLMMetricAnnotation;
+        use dynamo_frontend_protocols::annotations::LLMMetricAnnotation;
 
         let with_chunk_tokens = |content: Option<&str>, chunk_tokens: usize| {
             let mut resp = make_delta(content, None, None, None, None, None, None, None);
@@ -12846,13 +13060,13 @@ mod tests {
     fn phase_only_chunks_are_filtered_before_chat_completions_sse() {
         let mut chunk = make_delta(None, None, None, None, None, None, None, None);
         chunk.message_boundary = Some(
-            crate::protocols::openai::chat_completions::MessageBoundary::Start(
+            dynamo_frontend_protocols::openai::chat_completions::MessageBoundary::Start(
                 dynamo_protocols::types::responses::MessagePhase::Commentary,
             ),
         );
         assert!(is_empty_stream_response(&chunk));
         chunk.message_boundary =
-            Some(crate::protocols::openai::chat_completions::MessageBoundary::End);
+            Some(dynamo_frontend_protocols::openai::chat_completions::MessageBoundary::End);
         assert!(is_empty_stream_response(&chunk));
         chunk.inner.choices[0].finish_reason = Some(dynamo_protocols::types::FinishReason::Stop);
         assert!(!is_empty_stream_response(&chunk));

@@ -36,11 +36,11 @@ use super::{RouteDoc, service_v2};
 use crate::generate_format::{
     Bound, ClientError, ClientRequest, ErrorPhase, GenerateExchange, Opened, SharedFormat, Worker,
 };
-use crate::migration::RequestContinuation;
-use crate::protocols::Annotated;
-use crate::protocols::common::llm_backend::{LLMEngineOutput, PreprocessedRequest};
-use crate::protocols::common::timing::RequestTracker;
-use crate::protocols::response_merge::PREFILL_OUTPUT_ANNOTATION;
+use dynamo_frontend_protocols::Annotated;
+use dynamo_frontend_protocols::request_state::migration::RequestContinuation;
+use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
+use dynamo_frontend_protocols::response_merge::PREFILL_OUTPUT_ANNOTATION;
+use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
 use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
 use dynamo_http_server::request::get_body_limit;
 use dynamo_metrics::request::{
@@ -54,9 +54,19 @@ pub(super) const DEFAULT_PATH: &str = "/generate";
 /// the exchange needs a lock. The lock is never contended: `RetryManager`
 /// runs inside the same `stream.next()` that `feed` follows, and nothing holds
 /// it across an `.await`.
-type SharedExchange = Arc<Mutex<Box<dyn GenerateExchange>>>;
+type SharedExchange = Arc<ExchangeCell>;
 
-impl RequestContinuation for Mutex<Box<dyn GenerateExchange>> {
+/// The lock around one request's exchange. A local type, so this crate can implement
+/// `RequestContinuation` for it wherever that trait is defined.
+struct ExchangeCell(Mutex<Box<dyn GenerateExchange>>);
+
+impl ExchangeCell {
+    fn lock(&self) -> parking_lot::MutexGuard<'_, Box<dyn GenerateExchange>> {
+        self.0.lock()
+    }
+}
+
+impl RequestContinuation for ExchangeCell {
     fn next_attempt(
         &self,
         delivered_tokens: usize,
@@ -391,7 +401,7 @@ async fn handler(
     };
     request.tracker = Some(tracker.clone());
     let migration = exchange.migration();
-    let exchange: SharedExchange = Arc::new(Mutex::new(exchange));
+    let exchange: SharedExchange = Arc::new(ExchangeCell(Mutex::new(exchange)));
     match migration {
         Ok(()) => request.continuation = Some(exchange.clone() as _),
         Err(reason) => {
@@ -505,7 +515,7 @@ struct Dispatch {
 impl Dispatch {
     async fn run(
         self,
-        engine: crate::types::openai::generate::GenerateStreamingEngine,
+        engine: dynamo_frontend_protocols::types::openai::generate::GenerateStreamingEngine,
         context: Context<PreprocessedRequest>,
     ) -> Response {
         let Self {

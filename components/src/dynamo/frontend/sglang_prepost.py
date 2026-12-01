@@ -28,6 +28,7 @@ from dynamo.common.utils.guided_json import admits_only_empty_object
 from dynamo.llm.exceptions import InvalidArgument
 
 from .responses_history import responses_history_recipients, responses_tools_request
+from .sglang_deepseek import RenderedDeepSeekPrompt
 from .sglang_prompt_renderer import (
     KimiK3PromptRenderer,
     PromptRenderer,
@@ -72,6 +73,8 @@ class SglangPreprocessResult:
     request: dict[str, Any]
     force_reasoning: bool = False
     named_zero_arg_tool: str | None = None
+    rendered_image_urls: list[str] | None = None
+    positional_tool_history: list[dict[str, Any]] | None = None
 
 
 # --- force_reasoning detection (mirrors sglang's template_manager) -------
@@ -583,11 +586,9 @@ def build_tool_call_guided_decoding(
     tool_choice_kind: ToolChoiceKind = (
         "required"
         if tool_choice == "required"
-        else "named"
-        if is_named_choice
-        else "auto"
-        if tool_choice == "auto"
-        else "other"
+        else (
+            "named" if is_named_choice else "auto" if tool_choice == "auto" else "other"
+        )
     )
     raw_tools = request.get("tools") or []
     attempt_structural_tag = should_attempt_structural_tag(
@@ -787,16 +788,6 @@ def preprocess_chat_request(
         request = responses_tools_request(request, resolved_responses_template)
     request = _with_thinking_template_kwargs(request, default_thinking_mode)
     legacy_guidance = legacy_guided_decoding(request)
-    messages = _materialize_messages(request.get("messages", []))
-    # Materialization copied caller-owned messages. Restore Responses phases by
-    # assistant ordinal, including tool-only messages, before template rendering.
-    recipients = responses_history_recipients(request.get("responses_history_phases"))
-    for index, message in enumerate(
-        m for m in messages if m.get("role") == "assistant"
-    ):
-        if recipient := recipients.get(str(index)):
-            message["recipient"] = recipient
-
     if prompt_renderer is None:
         prompt_renderer = build_prompt_renderer(
             tokenizer,
@@ -805,6 +796,23 @@ def preprocess_chat_request(
         )
     prompt_renderer = resolve_prompt_renderer(prompt_renderer, request)
     kimi_k3_bridge = isinstance(prompt_renderer, KimiK3PromptRenderer)
+    positional_tool_history = (
+        request.get("positional_tool_history") if kimi_k3_bridge else None
+    )
+    history = (
+        positional_tool_history
+        if positional_tool_history is not None
+        else request.get("messages", [])
+    )
+    messages = _materialize_messages(history)
+    # Phases use assistant ordinals because materialization may split media.
+    recipients = responses_history_recipients(request.get("responses_history_phases"))
+    for index, message in enumerate(
+        m for m in messages if m.get("role") == "assistant"
+    ):
+        if recipient := recipients.get(str(index)):
+            message["recipient"] = recipient
+
     if kimi_k3_bridge and _is_named_tool_choice(request.get("tool_choice")):
         # K3's encoder cannot express a named choice. Its Rust formatter disables
         # thinking and emits a typed ``tool-choice`` XTML system message; the
@@ -868,12 +876,19 @@ def preprocess_chat_request(
         filter_named_choice=not kimi_k3_bridge,
     )
 
-    prompt_token_ids = prompt_renderer.render(
+    rendered = prompt_renderer.render(
         request,
         messages=messages,
         template_tools=template_tools,
         resolved_responses_template=resolved_responses_template,
     )
+    if isinstance(rendered, RenderedDeepSeekPrompt):
+        prompt_token_ids = rendered.token_ids
+        rendered_image_urls = rendered.image_urls
+    else:
+        prompt_token_ids = rendered
+        rendered_image_urls = None
+
     # A known GLM prompt state overrides the thinking flags, as in the Rust
     # preprocessor; the request's template kwargs stay as rendered.
     if _normalize_sglang_parser_name(reasoning_parser_name) == "glm45":
@@ -970,7 +985,9 @@ def preprocess_chat_request(
         reasoning_parser=reasoning_parser,
         guided_decoding=guided_decoding,
         request=request,
+        rendered_image_urls=rendered_image_urls,
         force_reasoning=force_reasoning,
+        positional_tool_history=positional_tool_history,
         named_zero_arg_tool=(
             named_closed_zero_arg_tool(request)
             if guided_decoding == {"regex": r"\{\}"}

@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use dynamo_backend_common::DynamoError;
+use dynamo_frontend_protocols::tensor::{NvCreateTensorRequest, NvCreateTensorResponse, Tensor};
 use dynamo_llm::grpc::service::kserve::inference;
 use dynamo_llm::grpc::service::tensor::dynamo_param_to_kserve;
-use dynamo_llm::protocols::tensor::{NvCreateTensorRequest, NvCreateTensorResponse, Tensor};
 use validator::Validate;
 
-use dynamo_sidecar_common::{invalid_argument, protocol_error};
+use dynamo_backend_common::error::invalid_argument;
+use dynamo_sidecar_common::protocol_error;
 
 pub(crate) fn to_triton_request(
     request: NvCreateTensorRequest,
@@ -131,10 +132,9 @@ pub(crate) fn from_triton_response(
 
 #[cfg(test)]
 mod tests {
+    use dynamo_frontend_protocols::tensor::{FlattenTensor, NvCreateTensorRequest, Tensor};
     use dynamo_llm::grpc::service::kserve::inference;
-    use dynamo_llm::protocols::tensor::{
-        DataType, FlattenTensor, NvCreateTensorRequest, Tensor, TensorMetadata,
-    };
+    use dynamo_model_card::tensor_model::{DataType, TensorMetadata};
 
     use super::{from_triton_response, to_triton_request};
 

@@ -14,12 +14,14 @@ description = "Default build-time /generate format catalog for Dynamo"
 [dependencies]
 dynamo-llm = { workspace = true }
 anyhow = { workspace = true }
-dynamo-sglang-generate = { workspace = true }
-dynamo-vllm-generate = { workspace = true }
+dynamo-sglang = { workspace = true }
+dynamo-vllm = { workspace = true }
 
 [dev-dependencies]
 dynamo-metrics = { workspace = true }
-dynamo-sglang-generate = { workspace = true, features = ["testkit"] }
+dynamo-frontend-protocols = { workspace = true }
+dynamo-model-card = { workspace = true }
+dynamo-sglang = { workspace = true, features = ["testkit"] }
 dynamo-runtime = { workspace = true }
 axum = { workspace = true }
 async-trait = { workspace = true }
