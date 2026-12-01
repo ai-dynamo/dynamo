@@ -275,16 +275,16 @@ def test_migration_block_list_names_real_fields(
         if isinstance(node, ast.ClassDef) and node.name == "SamplingParams"
     ]
     assert classes, f"sampling_params.py no longer defines SamplingParams. {FIX}"
-    init = next(
-        (
-            node
-            for node in classes[0].body
-            if isinstance(node, ast.FunctionDef) and node.name == "__init__"
-        ),
-        None,
-    )
-    assert init is not None, f"SamplingParams no longer defines __init__. {FIX}"
-    sampling = {arg.arg for arg in init.args.args + init.args.kwonlyargs}
+    # A msgspec struct declares its fields; older releases take them in __init__.
+    sampling = {
+        stmt.target.id
+        for stmt in classes[0].body
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+    }
+    for node in classes[0].body:
+        if isinstance(node, ast.FunctionDef) and node.name == "__init__":
+            sampling |= {arg.arg for arg in node.args.args + node.args.kwonlyargs}
+    assert sampling, f"SamplingParams declares no fields. {FIX}"
     request = _generate_req_input_fields(io_struct_tree)
     unknown = []
     for pointer in rules["migration"]["block_unless_default"]:
