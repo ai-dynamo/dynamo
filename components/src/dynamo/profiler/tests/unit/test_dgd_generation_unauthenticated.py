@@ -285,3 +285,113 @@ def test_finalize_handles_multi_document_and_empty_output() -> None:
     )
     assert finalize_unauthenticated_output(_dgdr(omit_secret_refs=True), None) is None
     assert finalize_unauthenticated_output(_dgdr(omit_secret_refs=True), []) == []
+
+
+def _frontend_index(config: dict) -> int:
+    return next(
+        index
+        for index, component in enumerate(config["spec"]["components"])
+        if component.get("type") == "frontend"
+    )
+
+
+def test_unauthenticated_strips_graph_level_env() -> None:
+    config = load_dgd_template("vllm", "agg")
+    config["spec"]["env"] = [
+        {
+            "name": "HF_TOKEN",
+            "valueFrom": {
+                "secretKeyRef": {"name": "hf-token-secret", "key": "HF_TOKEN"}
+            },
+        },
+        {"name": "KEEP_ME", "value": "1"},
+    ]
+
+    apply_unauthenticated_mode(_dgdr(omit_secret_refs=True), config)
+
+    assert config["spec"]["env"] == [{"name": "KEEP_ME", "value": "1"}]
+
+
+def test_unauthenticated_strips_role_pod_templates() -> None:
+    config = load_dgd_template("vllm", "agg")
+    frontend = _frontend(config)
+    frontend["roles"] = [
+        {
+            "name": "worker",
+            "podTemplate": {
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "main",
+                            "envFrom": [
+                                {"secretRef": {"name": "hf-token-secret"}},
+                                {"configMapRef": {"name": "keep-me"}},
+                            ],
+                        }
+                    ]
+                }
+            },
+        }
+    ]
+
+    apply_unauthenticated_mode(_dgdr(omit_secret_refs=True), config)
+
+    role_env_from = frontend["roles"][0]["podTemplate"]["spec"]["containers"][0][
+        "envFrom"
+    ]
+    assert role_env_from == [{"configMapRef": {"name": "keep-me"}}]
+
+
+def test_unauthenticated_rejects_secret_volume_with_field_path() -> None:
+    config = load_dgd_template("vllm", "agg")
+    frontend = _frontend(config)
+    frontend["podTemplate"]["spec"]["volumes"] = [
+        {"name": "credentials", "secret": {"secretName": "hf-token-secret"}},
+    ]
+    index = _frontend_index(config)
+
+    with pytest.raises(ValueError) as excinfo:
+        apply_unauthenticated_mode(_dgdr(omit_secret_refs=True), config)
+
+    assert f"spec.components[{index}].podTemplate.spec.volumes[0].secret" in str(
+        excinfo.value
+    )
+
+
+def test_unauthenticated_rejects_projected_secret_volume_with_field_path() -> None:
+    config = load_dgd_template("vllm", "agg")
+    frontend = _frontend(config)
+    frontend["podTemplate"]["spec"]["volumes"] = [
+        {
+            "name": "credentials",
+            "projected": {
+                "sources": [
+                    {"secret": {"name": "hf-token-secret"}},
+                    {"configMap": {"name": "keep-config"}},
+                ]
+            },
+        },
+    ]
+    index = _frontend_index(config)
+
+    with pytest.raises(ValueError) as excinfo:
+        apply_unauthenticated_mode(_dgdr(omit_secret_refs=True), config)
+
+    assert (
+        f"spec.components[{index}].podTemplate.spec.volumes[0]"
+        ".projected.sources[0].secret" in str(excinfo.value)
+    )
+
+
+def test_authenticated_requests_keep_secret_volumes() -> None:
+    config = load_dgd_template("vllm", "agg")
+    frontend = _frontend(config)
+    frontend["podTemplate"]["spec"]["volumes"] = [
+        {"name": "credentials", "secret": {"secretName": "hf-token-secret"}},
+    ]
+
+    apply_unauthenticated_mode(_dgdr(None), config)
+
+    assert frontend["podTemplate"]["spec"]["volumes"][0]["secret"] == {
+        "secretName": "hf-token-secret"
+    }
