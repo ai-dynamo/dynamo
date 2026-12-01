@@ -551,7 +551,6 @@ def test_waiting_preempted_requests_count_as_queued_decode():
     assert q.num_prefill_requests == 0
     assert q.sum_prefill_tokens == 0
     assert q.num_decode_requests == 2
-    # sum_decode_kv_tokens = sum of num_tokens (prompt + generated)
     assert q.sum_decode_kv_tokens == 720
 
 
