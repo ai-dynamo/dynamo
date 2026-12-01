@@ -46,14 +46,14 @@ def register():
     [
         ("kimi_k3", False, True, True, True, [163588, 39964, 163589], True),
         (None, False, True, True, True, [163588], False),
-        ("kimi_k3", True, True, True, True, [163588], False),
-        ("kimi_k3", False, False, True, True, [163588], False),
-        ("kimi_k3", False, True, False, True, [163588], False),
-        ("kimi_k3", False, True, True, False, [163588], False),
-        ("kimi_k3", False, True, True, True, [], False),
+        ("kimi_k3", True, True, True, True, [163588], None),
+        ("kimi_k3", False, False, True, True, [163588], None),
+        ("kimi_k3", False, True, False, True, [163588], None),
+        ("kimi_k3", False, True, True, False, [163588], None),
+        ("kimi_k3", False, True, True, True, [], None),
     ],
 )
-def test_structural_tag_reasoning_policy_advertises_only_an_available_gate(
+def test_structural_tag_reasoning_policy_advertises_gate_availability(
     register,
     parser,
     skip_tokenizer_init,
@@ -91,9 +91,10 @@ def test_structural_tag_reasoning_policy_advertises_only_an_available_gate(
     )
 
     key = register.TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY
-    assert (key in runtime_config.runtime_data) is expected
-    if expected:
-        assert json.loads(runtime_config.runtime_data[key]) is True
+    if expected is None:
+        assert key not in runtime_config.runtime_data
+    else:
+        assert json.loads(runtime_config.runtime_data[key]) is expected
 
 
 @pytest.mark.parametrize(
@@ -188,14 +189,24 @@ def test_eagle_enabled_for_speculative_algorithm(speculative_algorithm, expected
         ),
     ],
 )
+@pytest.mark.parametrize(
+    "request_limit",
+    [
+        # SGLang before sgl-project/sglang#53454 (through 0.5.23).
+        {"context_len": 256},
+        # SGLang with #53454: the scheduler's max_req_len, and no context_len.
+        {"max_req_len": 256},
+    ],
+    ids=["context_len", "max_req_len"],
+)
 def test_token_budget_matches_sglang_policy(
-    allow_auto_truncate, validate_total_tokens, reserved_tokens, expected
+    request_limit, allow_auto_truncate, validate_total_tokens, reserved_tokens, expected
 ):
     from dynamo.sglang.register import _get_token_budget
 
     engine = SimpleNamespace(
         tokenizer_manager=SimpleNamespace(
-            context_len=256,
+            **request_limit,
             validate_total_tokens=validate_total_tokens,
             num_reserved_tokens=reserved_tokens,
         )

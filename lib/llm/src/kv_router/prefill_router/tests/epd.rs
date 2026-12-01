@@ -3,9 +3,13 @@
 
 use super::*;
 use crate::kv_router::encoder_router::EncoderResultReleaseSupported;
-use crate::local_model::runtime_config::DISAGG_PREFILL_CANCEL_ANYTIME_V1;
-use crate::protocols::common::preprocessor::ENCODER_RESULT_RELEASE_SUPPORTED;
-use crate::protocols::common::preprocessor::MultimodalData;
+use dynamo_frontend_protocols::worker::preprocessor::{
+    ENCODER_RESULT_RELEASE_SUPPORTED, MultimodalData, REQUIRES_ENCODER_RESULT,
+};
+use dynamo_model_card::{
+    local_model::runtime_config::{DISAGG_PREFILL_CANCEL_ANYTIME_V1, ModelRuntimeConfig},
+    model_card::ModelDeploymentCard,
+};
 
 #[derive(Default)]
 struct RecordingDecodeDispatch {
@@ -13,6 +17,8 @@ struct RecordingDecodeDispatch {
     phases: Mutex<Vec<RequestPhase>>,
     contexts: Mutex<Vec<Arc<dyn dynamo_runtime::pipeline::AsyncEngineContext>>>,
     gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pending_output: std::sync::atomic::AtomicBool,
+    consumptions: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -29,6 +35,20 @@ impl dynamo_runtime::pipeline::StreamingDispatch<PreprocessedRequest, Annotated<
         self.phases.lock().push(request.phase());
         self.contexts.lock().push(context.context());
         let gate = self.gate.lock().clone();
+        if self.pending_output.load(Ordering::Relaxed) {
+            let consumptions = self.consumptions.clone();
+            let stream = stream::once(async move {
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
+                consumptions.fetch_add(1, Ordering::Relaxed);
+                Annotated::from_data(LLMEngineOutput {
+                    disaggregated_params: Some(Box::new(serde_json::json!({"ctx_request_id": 1}))),
+                    ..LLMEngineOutput::length()
+                })
+            });
+            return Ok(ResponseStream::new(Box::pin(stream), context.context()));
+        }
         if let Some(gate) = gate {
             gate.notified().await;
         }
@@ -156,10 +176,10 @@ impl dynamo_kv_router::plugins::request_classifier::RequestClassifier for Counti
     fn classify(
         &mut self,
         request: dynamo_kv_router::plugins::request_classifier::ClassifyRequest,
-        _: &dyn dynamo_kv_router::plugins::request_classifier::WorkerView,
+        _: dynamo_kv_router::plugins::request_classifier::WorkerCandidates<'_>,
     ) -> Result<
         dynamo_kv_router::plugins::request_classifier::ClassifyRequest,
-        Box<dynamo_kv_router::plugins::request_classifier::ClassifierError>,
+        Box<dynamo_kv_router::plugins::request_classifier::RequestClassifierError>,
     > {
         self.classifications.fetch_add(1, Ordering::Relaxed);
         Ok(request)
@@ -184,7 +204,7 @@ struct ConditionalFixture {
     runtime: dynamo_runtime::Runtime,
     _distributed: dynamo_runtime::DistributedRuntime,
     endpoint: dynamo_runtime::component::Endpoint,
-    _workers: watch::Sender<HashMap<u64, crate::local_model::runtime_config::ModelRuntimeConfig>>,
+    _workers: watch::Sender<HashMap<u64, ModelRuntimeConfig>>,
     router: Arc<PrefillRouter>,
     host: Arc<RoutingHost>,
     dispatch: Arc<RecordingDecodeDispatch>,
@@ -200,8 +220,8 @@ impl ConditionalFixture {
     }
 
     async fn with_cancellation(namespace: &str, supports_cancellation: bool) -> Self {
+        use crate::kv_router::KvRouter;
         use crate::kv_router::LlmDispatch;
-        use crate::{kv_router::KvRouter, local_model::runtime_config::ModelRuntimeConfig};
         use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
 
         let runtime = Runtime::from_current().unwrap();
@@ -280,7 +300,7 @@ impl ConditionalFixture {
         );
         assert!(router.decode_routing_host.set(host.clone()).is_ok());
         if supports_cancellation {
-            let mut card = crate::model_card::ModelDeploymentCard::with_name_only("prefill");
+            let mut card = ModelDeploymentCard::with_name_only("prefill");
             card.runtime_config.runtime_data.insert(
                 DISAGG_PREFILL_CANCEL_ANYTIME_V1.into(),
                 serde_json::json!(true),
@@ -393,10 +413,9 @@ async fn retired_prefill_enforces_handoff_consumption_policy() {
             } else {
                 RouterMode::RoundRobin
             });
-            let mut card =
-                crate::model_card::ModelDeploymentCard::with_name_only("optional-prefill");
+            let mut card = ModelDeploymentCard::with_name_only("optional-prefill");
             card.runtime_config.runtime_data.insert(
-                crate::protocols::common::preprocessor::REQUIRES_ENCODER_RESULT.into(),
+                REQUIRES_ENCODER_RESULT.into(),
                 serde_json::json!(requires_prefill),
             );
             assert_eq!(
@@ -439,10 +458,9 @@ async fn retired_prefill_enforces_handoff_consumption_policy() {
                             endpoint: replacement.clone(),
                             group: "optional-prefill".into(),
                             generation: 1,
-                            card: Arc::new(crate::model_card::ModelDeploymentCard::with_name_only(
-                                "optional-prefill",
-                            )),
+                            card: Arc::new(ModelDeploymentCard::with_name_only("optional-prefill")),
                             admitted_ids,
+                            excludes_images: false,
                         },
                     )));
                 }
@@ -494,17 +512,17 @@ async fn retired_committed_target_preserves_policy_before_binding_publication() 
     let router = fresh_decode_router();
     let (_admissions, admitted_ids) = watch::channel(Vec::new());
     for (generation, required) in [(1, true), (2, false), (3, true)] {
-        let mut card = crate::model_card::ModelDeploymentCard::with_name_only("prefill");
-        card.runtime_config.runtime_data.insert(
-            crate::protocols::common::preprocessor::REQUIRES_ENCODER_RESULT.into(),
-            serde_json::json!(required),
-        );
+        let mut card = ModelDeploymentCard::with_name_only("prefill");
+        card.runtime_config
+            .runtime_data
+            .insert(REQUIRES_ENCODER_RESULT.into(), serde_json::json!(required));
         router.set_target(Some(WorkerSetTarget::Committed(CommittedWorkerSetTarget {
             endpoint: endpoint.clone(),
             group: "prefill".into(),
             generation,
             card: Arc::new(card),
             admitted_ids: admitted_ids.clone(),
+            excludes_images: false,
         })));
         assert!(matches!(
             router.activation_snapshot(),
@@ -737,6 +755,147 @@ async fn nonreleasable_handoff_survives_late_client_cancellation() {
         }
         fixture.runtime.shutdown();
     }
+}
+
+#[tokio::test]
+async fn decode_refusal_preserves_pending_nonreleasable_encoder_consumption() {
+    use dynamo_model_card::local_model::runtime_config::DisaggregatedEndpoint;
+    use dynamo_runtime::discovery::DiscoverySpec;
+
+    struct RefusingDecode {
+        stream_refusal: bool,
+    }
+
+    #[async_trait]
+    impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
+        for RefusingDecode
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+            assert!(request.bootstrap_info.is_some());
+            assert_eq!(
+                request.encoder_result,
+                Some(serde_json::json!({"opaque": "must-consume"}))
+            );
+            let error = DynamoError::builder()
+                .error_type(ErrorType::WorkerOverloaded)
+                .message("decode refused before dispatch")
+                .build();
+            if !self.stream_refusal {
+                return Err(error.into());
+            }
+            Ok(ResponseStream::new(
+                Box::pin(stream::iter([Annotated::from_err(error)])),
+                request.context(),
+            ))
+        }
+    }
+
+    let fixture = ConditionalFixture::new("nonreleasable-decode-refusal").await;
+    let worker_id = fixture._workers.borrow().keys().copied().next().unwrap();
+    let mut card = ModelDeploymentCard::with_name_only("prefill");
+    card.runtime_config.disaggregated_endpoint = Some(DisaggregatedEndpoint {
+        bootstrap_host: Some("prefill".into()),
+        bootstrap_port: Some(1),
+    });
+    fixture
+        ._distributed
+        .discovery()
+        .register(
+            DiscoverySpec::from_model(
+                "nonreleasable-decode-refusal".into(),
+                "decode".into(),
+                "generate".into(),
+                &card,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut configs = fixture
+        .router
+        .model_manager
+        .get_or_create_runtime_config_watcher(&fixture.endpoint)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while fixture
+            .router
+            .model_manager
+            .get_disaggregated_endpoint(&fixture.endpoint.id(), worker_id)
+            .is_none()
+        {
+            configs.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    fixture
+        .router
+        .set_test_binding(Some(fixture.binding(false)));
+    fixture
+        .router
+        .set_target(Some(WorkerSetTarget::Legacy(fixture.endpoint.clone())));
+    fixture
+        .dispatch
+        .pending_output
+        .store(true, Ordering::Relaxed);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fixture.dispatch.gate.lock() = Some(gate.clone());
+
+    for before_first in [false, true] {
+        for stream_refusal in [false, true] {
+            let mut request = SingleIn::new(inference_request());
+            request.encoder_result = Some(serde_json::json!({"opaque": "must-consume"}));
+            if before_first {
+                request.annotations.extend([
+                    PREFILL_OUTPUT_ANNOTATION.into(),
+                    PREFILL_OUTPUT_FIRST_ANNOTATION.into(),
+                ]);
+            }
+            let before = fixture.dispatch.consumptions.load(Ordering::Relaxed);
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                fixture
+                    .router
+                    .generate(request, Arc::new(RefusingDecode { stream_refusal })),
+            )
+            .await
+            .expect("decode refusal must not wait for encoder consumption");
+            if stream_refusal {
+                let mut response = result.unwrap();
+                let refusal =
+                    tokio::time::timeout(std::time::Duration::from_secs(1), response.next())
+                        .await
+                        .expect("BeforeFirst must forward refusal while Prefill is pending")
+                        .unwrap();
+                assert!(refusal.err().is_some());
+                assert!(response.next().await.is_none());
+            } else {
+                assert!(result.is_err());
+            }
+            let prefill_context = fixture.dispatch.contexts.lock().last().unwrap().clone();
+            assert!(
+                !prefill_context.is_stopped(),
+                "Prefill must consume the encoder export"
+            );
+            assert_eq!(
+                fixture.dispatch.consumptions.load(Ordering::Relaxed),
+                before
+            );
+            gate.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while fixture.dispatch.consumptions.load(Ordering::Relaxed) == before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("Prefill must remain able to consume and finish");
+        }
+    }
+    fixture.runtime.shutdown();
 }
 
 #[tokio::test]

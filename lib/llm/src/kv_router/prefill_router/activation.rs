@@ -19,15 +19,16 @@ use super::{PrefillBinding, PrefillBuildContext, PrefillLifecycleState, PrefillR
 
 use crate::{
     discovery::{LoadThresholdHandle, ModelManager, WorkerSetTarget},
-    entrypoint::RouterConfig,
     kv_router::{
         RouterLoadSource, RoutingHost, RoutingLoadContext, SelectionPolicySource,
         role_routing::{self, DecodeRouting},
     },
-    model_card::ModelDeploymentCard,
-    protocols::common::timing::WORKER_TYPE_PREFILL,
     session_affinity::{SessionAffinityMode, create_affinity_coordinator},
 };
+use dynamo_frontend_protocols::{
+    request_state::tracker::WORKER_TYPE_PREFILL, worker::preprocessor::PreprocessedRequest,
+};
+use dynamo_model_card::{model_card::ModelDeploymentCard, router_config::RouterConfig};
 
 /// Routing state of a prefill hop, resolved atomically by [`PrefillRouter::activation_snapshot`].
 pub(super) enum ActivationSnapshot {
@@ -671,7 +672,7 @@ impl PrefillRouter {
 
     pub(super) fn binding_for_request(
         &self,
-        request: &crate::protocols::common::llm_backend::PreprocessedRequest,
+        request: &PreprocessedRequest,
     ) -> Result<Option<Arc<PrefillBinding>>> {
         if request.encoder_result.is_none()
             && request
@@ -730,8 +731,11 @@ mod tests {
     use super::*;
     use crate::discovery::CommittedWorkerSetTarget;
     use crate::kv_router::prefill_router::PrefillRouterLifecycle;
-    use crate::protocols::common::llm_backend::{LLMEngineOutput, PreprocessedRequest};
+    use dynamo_frontend_protocols::worker::{
+        llm_backend::LLMEngineOutput, preprocessor::REQUIRES_ENCODER_RESULT,
+    };
     use dynamo_kv_router::config::KvRouterConfig;
+    use dynamo_model_card::router_config::RouterConfig;
     use dynamo_runtime::protocols::annotated::Annotated;
     use dynamo_runtime::{
         DistributedRuntime, Runtime,
@@ -779,29 +783,29 @@ mod tests {
                 .unwrap()
                 .encoder_result_requires_prefill
         );
-        selected.runtime_config.runtime_data.insert(
-            crate::protocols::common::preprocessor::REQUIRES_ENCODER_RESULT.into(),
-            serde_json::json!(true),
-        );
+        selected
+            .runtime_config
+            .runtime_data
+            .insert(REQUIRES_ENCODER_RESULT.into(), serde_json::json!(true));
         assert!(
             resolve_advertisement_from_cards(std::slice::from_ref(&selected), RouterMode::KV)
                 .unwrap()
                 .encoder_result_requires_prefill
         );
-        selected.runtime_config.runtime_data.insert(
-            crate::protocols::common::preprocessor::REQUIRES_ENCODER_RESULT.into(),
-            serde_json::json!(false),
-        );
+        selected
+            .runtime_config
+            .runtime_data
+            .insert(REQUIRES_ENCODER_RESULT.into(), serde_json::json!(false));
         assert!(!ModelManager::requires_encoder_result(&selected));
         assert!(
             !resolve_advertisement_from_cards(std::slice::from_ref(&selected), RouterMode::KV)
                 .unwrap()
                 .encoder_result_requires_prefill
         );
-        selected.runtime_config.runtime_data.insert(
-            crate::protocols::common::preprocessor::REQUIRES_ENCODER_RESULT.into(),
-            serde_json::json!(true),
-        );
+        selected
+            .runtime_config
+            .runtime_data
+            .insert(REQUIRES_ENCODER_RESULT.into(), serde_json::json!(true));
         assert!(ModelManager::requires_encoder_result(&selected));
         assert!(
             resolve_advertisement_from_cards(std::slice::from_ref(&selected), RouterMode::KV)
@@ -1033,6 +1037,7 @@ mod tests {
                 generation,
                 card: Arc::new(selected),
                 admitted_ids,
+                excludes_images: false,
             })
         };
         let router = PrefillRouter::new_with_selection_policy(
@@ -1403,6 +1408,7 @@ mod tests {
             generation: 1,
             card: Arc::new(silent),
             admitted_ids,
+            excludes_images: false,
         })));
         tokio::time::timeout(Duration::from_secs(5), async {
             while !matches!(router.activation_snapshot(), ActivationSnapshot::Active(_)) {
@@ -1593,7 +1599,7 @@ mod tests {
             1,
             None,
             "test-model".into(),
-            Arc::new(dynamo_http_server::metrics::Metrics::new()),
+            Arc::new(dynamo_metrics::request::Metrics::new()),
         );
         let next: dynamo_runtime::pipeline::ServerStreamingEngine<
             PreprocessedRequest,
@@ -1731,6 +1737,7 @@ mod tests {
             generation: 1,
             card: Arc::new(advertised),
             admitted_ids,
+            excludes_images: false,
         })));
         tokio::time::timeout(Duration::from_secs(5), async {
             while !matches!(router.activation_snapshot(), ActivationSnapshot::Active(_)) {
@@ -1907,6 +1914,7 @@ mod tests {
                 generation,
                 card: Arc::new(selected),
                 admitted_ids,
+                excludes_images: false,
             });
             let target_id = target.id();
             let router = PrefillRouter::new_with_selection_policy(
