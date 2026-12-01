@@ -148,7 +148,7 @@ def context_at(sha: str) -> dict | None:
 
 
 def backend_version(doc: dict, fw: Framework) -> str | None:
-    """``v0.27.1-ubuntu2404`` -> ``0.27.1``; rejects base-image tags."""
+    """Read a runtime version, or the tag label of a digest-pinned named build."""
     node = doc.get(fw.key)
     if not isinstance(node, dict):
         return None
@@ -158,8 +158,19 @@ def backend_version(doc: dict, fw: Framework) -> str | None:
     if device is None:
         return None
     tag = device.get("runtime_image_tag")
-    if not isinstance(tag, str) or not fw.version_re.match(tag):
+    if not isinstance(tag, str):
         return None
+    tag, pinned, digest = tag.partition("@")
+    if pinned and not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        return None
+    if not fw.version_re.match(tag):
+        # A named, immutable runtime build has a label rather than an upstream
+        # release number. Keep that label; never invent a semantic version.
+        return (
+            tag
+            if pinned and re.fullmatch(r"[\w][\w.-]{0,127}", tag, re.ASCII)
+            else None
+        )
     version = re.sub(r"^v", "", tag)
     return re.sub(r"-ubuntu\d+$|-cu\d+-runtime$", "", version)
 

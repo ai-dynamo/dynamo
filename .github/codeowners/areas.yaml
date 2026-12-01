@@ -319,6 +319,7 @@ areas:
   - container/Dockerfile.test
   - container/README.md
   - container/compliance/
+  - container/check_sglang_stack.py
   - container/context.yaml
   - container/deps/
   - container/dev/
@@ -326,6 +327,7 @@ areas:
   - container/render.py
   - container/run.sh
   - container/templates/
+  - container/tests/test_sglang_stack.py
   - container/use-sccache.sh
   - deny.toml
   - dev/docker-compose.yml
@@ -1409,6 +1411,14 @@ shared:
   - ops
   - planner
 - glob: container/templates/sglang_runtime.Dockerfile
+  owners:
+  - ops
+  - backend-sglang
+- glob: container/check_sglang_stack.py
+  owners:
+  - ops
+  - backend-sglang
+- glob: container/tests/test_sglang_stack.py
   owners:
   - ops
   - backend-sglang

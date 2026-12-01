@@ -12,10 +12,8 @@ from concurrent.futures import Future
 
 import pytest
 from _routed_engine_fakes import FakeRoutedEngine
-from test_sglang_processor_metrics_unit import (
-    _load_processor_module,
-    module_stubs as _module_stubs,
-)
+from test_sglang_processor_metrics_unit import _load_processor_module
+from test_sglang_processor_metrics_unit import module_stubs as _module_stubs
 
 from dynamo.frontend import sglang_chat_encoding as native
 
@@ -64,16 +62,19 @@ class ServingChat:
         fields = request.fields
         thinking = fields.get("chat_template_kwargs", {}).get("thinking", True)
         tools = [t["function"]["name"] for t in fields.get("tools", [])]
-        return NativeRequest(
-            [7, *([8] if thinking else [9]), len(tools)],
-            {
-                "temperature": fields.get("temperature", 0.0),
-                "top_p": fields.get("top_p", 1.0),
-                "max_new_tokens": fields.get("max_tokens", 32),
-                "structural_tag": {"trigger_tokens": [10], "tools": tools},
-            },
-            thinking,
-        ), request
+        return (
+            NativeRequest(
+                [7, *([8] if thinking else [9]), len(tools)],
+                {
+                    "temperature": fields.get("temperature", 0.0),
+                    "top_p": fields.get("top_p", 1.0),
+                    "max_new_tokens": fields.get("max_tokens", 32),
+                    "structural_tag": {"trigger_tokens": [10], "tools": tools},
+                },
+                thinking,
+            ),
+            request,
+        )
 
 
 @pytest.fixture
