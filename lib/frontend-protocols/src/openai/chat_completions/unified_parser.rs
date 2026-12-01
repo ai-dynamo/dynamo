@@ -6153,7 +6153,6 @@ mod tests {
         .collect()
         .await;
 
-        // First chunk must stream reasoning immediately rather than buffering until finish_reason.
         let first = out[0].data.as_ref().expect("first chunk data");
         assert!(first.inner.choices[0].finish_reason.is_none());
         assert_eq!(

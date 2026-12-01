@@ -327,6 +327,32 @@ pub fn process_response_and_observe_metrics<T>(
     }
 }
 
+fn completion_finish_reason_str(
+    reason: dynamo_protocols::types::CompletionFinishReason,
+) -> &'static str {
+    match reason {
+        dynamo_protocols::types::CompletionFinishReason::Stop => "stop",
+        dynamo_protocols::types::CompletionFinishReason::Length => "length",
+        dynamo_protocols::types::CompletionFinishReason::ContentFilter => "content_filter",
+    }
+}
+
+pub fn observe_completion_finish_reason(
+    annotated: &dynamo_runtime::protocols::annotated::Annotated<
+        dynamo_frontend_protocols::openai::completions::NvCreateCompletionResponse,
+    >,
+    response_collector: &mut ResponseMetricCollector,
+) {
+    if let Some(reason) = annotated.data.as_ref().and_then(|data| {
+        data.inner
+            .choices
+            .iter()
+            .find_map(|choice| choice.finish_reason)
+    }) {
+        response_collector.observe_finish_reason(completion_finish_reason_str(reason));
+    }
+}
+
 fn chat_finish_reason_str(reason: dynamo_protocols::types::FinishReason) -> &'static str {
     match reason {
         dynamo_protocols::types::FinishReason::Stop => "stop",
@@ -836,7 +862,7 @@ mod tests {
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
             };
-            let annotated = crate::types::Annotated::from_data(data);
+            let annotated = dynamo_runtime::protocols::annotated::Annotated::from_data(data);
             process_chat_response_and_observe_metrics(&annotated, &mut collector, &mut queue_guard);
             assert_eq!(
                 inflight.request_metrics().finish_reason().as_deref(),
@@ -885,7 +911,7 @@ mod tests {
             model_eos: Vec::new(),
         };
         let event = process_chat_response_using_event_converter_and_observe_metrics(
-            EventConverter::from(crate::types::Annotated::from_data(stream_data)),
+            EventConverter::from(dynamo_runtime::protocols::annotated::Annotated::from_data(stream_data)),
             &mut stream_collector,
             &mut stream_queue_guard,
             ReasoningField::ReasoningContent,

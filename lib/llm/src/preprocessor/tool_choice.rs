@@ -284,31 +284,39 @@ impl OpenAIPreprocessor {
             if let Some((parser_name, builder)) = SelectedStructuralTagBuilder::for_unified_parser(
                 self.tool_call_parser.as_deref(),
                 self.runtime_config.reasoning_parser.as_deref(),
-            ) && uses_standalone_structured_output_tag(
-                parser_name,
-                prompt_prefill.unified,
-                self.effective_structural_tag_reasoning_boundary(
+            ) {
+                let reasoning_boundary = self.effective_structural_tag_reasoning_boundary(
                     Some(parser_name),
                     common_request.require_reasoning,
-                ),
-            ) {
-                let schema = match request.inner.response_format.as_ref() {
-                    Some(ResponseFormat::JsonSchema { json_schema }) => {
-                        Cow::Borrowed(&json_schema.schema)
-                    }
-                    Some(ResponseFormat::JsonObject) => {
-                        Cow::Owned(serde_json::json!({"type": "object"}))
-                    }
-                    Some(ResponseFormat::Text) | None => return Ok(GuidedToolConstraint::None),
-                };
-                if self.apply_structured_output_tag(
+                );
+                if uses_standalone_structured_output_tag(
                     parser_name,
-                    builder,
-                    &schema,
                     prompt_prefill.unified,
-                    common_request,
-                )? {
-                    return Ok(GuidedToolConstraint::StructuralTag);
+                    reasoning_boundary,
+                ) {
+                    let schema = match request.inner.response_format.as_ref() {
+                        Some(ResponseFormat::JsonSchema { json_schema }) => {
+                            Cow::Borrowed(&json_schema.schema)
+                        }
+                        Some(ResponseFormat::JsonObject) => {
+                            Cow::Owned(serde_json::json!({"type": "object"}))
+                        }
+                        Some(ResponseFormat::Text) | None => {
+                            return Ok(GuidedToolConstraint::None);
+                        }
+                    };
+                    if self.apply_structured_output_tag(
+                        parser_name,
+                        builder,
+                        &schema,
+                        prompt_prefill.unified,
+                        common_request,
+                    )? {
+                        if reasoning_boundary == ResolvedReasoningBoundary::StructuralTag {
+                            common_request.require_reasoning = false;
+                        }
+                        return Ok(GuidedToolConstraint::StructuralTag);
+                    }
                 }
             }
             return Ok(GuidedToolConstraint::None);
@@ -1201,7 +1209,7 @@ mod tests {
 
     #[test]
     fn kimi_k3_response_format_preserves_backend_reasoning_gate() {
-        use crate::local_model::runtime_config::{
+        use dynamo_model_card::local_model::runtime_config::{
             TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
             TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
         };
