@@ -617,7 +617,10 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
 
         # Request bootstrap info from prefill worker
         bootstrap_info = await self._get_bootstrap_from_prefill(
-            request, sampling_params, context=context
+            request,
+            sampling_params,
+            context=context,
+            score_rid=score_handle["rid"] if score_handle else None,
         )
 
         trace_header = (
@@ -766,7 +769,12 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
                 self.embeddings_processor.release_embeddings(tensor_id)
 
     async def _get_bootstrap_from_prefill(
-        self, request: SglangMultimodalRequest, sampling_params: dict, context=None
+        self,
+        request: SglangMultimodalRequest,
+        sampling_params: dict,
+        context=None,
+        *,
+        score_rid: str | None = None,
     ) -> dict:
         """Get bootstrap info from prefill worker"""
         assert self.prefill_client is not None
@@ -774,6 +782,7 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
             DisaggSglangMultimodalRequest(
                 request=request,
                 sampling_params=sampling_params,
+                score_rid=score_rid,
             ).model_dump_json(),
             context=context,
         )
@@ -861,7 +870,7 @@ class MultimodalPrefillWorkerHandler(
                 {"sampling_params": disagg_request.sampling_params}
             )
 
-            rid = context.trace_id or context.id()
+            rid = disagg_request.score_rid or context.trace_id or context.id()
             bootstrap_room = self._generate_bootstrap_room()
             results, tensor_id = await self._start_prefill_or_cancel(
                 disagg_request,
