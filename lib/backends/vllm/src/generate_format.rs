@@ -14,7 +14,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use dynamo_runtime::error::DynamoError;
 use serde_json::{Value, json};
 
-use crate::generate::{
+use crate::generate_format::generate::{
     GenerateAggregator, GenerateContentPart, GenerateRequest, GenerateResponseOptions,
 };
 use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};

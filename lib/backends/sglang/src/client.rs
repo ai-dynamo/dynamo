@@ -13,7 +13,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
+pub(crate) use dynamo_backend_common::error::{
+    backend_error, cannot_connect, connection_timeout, engine_shutdown, invalid_argument,
+    stream_incomplete,
+};
 use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
+pub(crate) use dynamo_sidecar_common::startup_deadline;
 use dynamo_sidecar_common::v14::GrpcChannelPool;
 use dynamo_sidecar_common::{DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig};
 use tokio::time::error::Elapsed;
@@ -228,16 +233,12 @@ const RETRY_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Connect and discover the engine before the worker registers, which fixes
 /// its role and identity.
-///
-/// `bootstrap`: true for synchronous constructors before logging setup;
-/// false for deferred launcher discovery.
 pub(crate) async fn bootstrap_discover(
     endpoint: &GrpcEndpoint,
     transport: &GrpcTransportConfig,
-    bootstrap: bool,
 ) -> Result<EngineInfo, DynamoError> {
-    let deadline = Instant::now() + transport.startup_deadline;
-    let client = connect(endpoint, transport, deadline, bootstrap).await?;
+    let deadline = startup_deadline(transport.startup_deadline)?;
+    let client = connect(endpoint, transport, deadline).await?;
     let discovery = retry_unavailable(transport.retry_interval, deadline, || {
         let mut client = client.clone();
         async move { discover(&mut client, deadline).await }
@@ -278,7 +279,8 @@ where
             Retry::Again(reason) => reason,
         };
         let now = Instant::now();
-        let retry_at = now + retry_interval;
+        // A retry the clock cannot represent is past any deadline.
+        let retry_at = now.checked_add(retry_interval).unwrap_or(deadline);
         if retry_at >= deadline {
             return Err(timed_out(reason));
         }
@@ -338,19 +340,16 @@ where
     .await
 }
 
-/// `bootstrap`: true for synchronous constructors before logging setup;
-/// false for deferred launcher discovery and `LLMEngine::start`.
 pub async fn connect(
     uri: &GrpcEndpoint,
     cfg: &GrpcTransportConfig,
     deadline: Instant,
-    bootstrap: bool,
 ) -> Result<Client, DynamoError> {
     let cfg = GrpcTransportConfig {
         connections: NonZeroUsize::MIN,
         ..*cfg
     };
-    let pool = connect_pool(uri, cfg, deadline, bootstrap).await?;
+    let pool = connect_pool(uri, cfg, deadline).await?;
     Ok(client_from_channel(pool.next_channel()))
 }
 
@@ -361,11 +360,12 @@ async fn connect_pool(
     uri: &GrpcEndpoint,
     cfg: GrpcTransportConfig,
     deadline: Instant,
-    bootstrap: bool,
 ) -> Result<GrpcChannelPool, DynamoError> {
+    // `false`: the engine connects after logging is set up, so retry warnings
+    // go to tracing.
     timeout_at(
         deadline,
-        GrpcChannelPool::connect("SGLang", uri, cfg, bootstrap),
+        GrpcChannelPool::connect("SGLang", uri, cfg, false),
     )
     .await
     .map_err(|_| {
@@ -389,15 +389,12 @@ pub struct Pool {
 }
 
 impl Pool {
-    // bootstrap=false: Pool::connect's only call site is LLMEngine::start
-    // (lib/sidecar/sglang/src/engine.rs), after the tracing subscriber is
-    // installed. See connect()'s own doc comment.
     pub async fn connect(
         uri: &GrpcEndpoint,
         cfg: &GrpcTransportConfig,
         deadline: Instant,
     ) -> Result<Self, DynamoError> {
-        let pool = connect_pool(uri, *cfg, deadline, false).await?;
+        let pool = connect_pool(uri, *cfg, deadline).await?;
         let clients = (0..pool.len())
             .map(|_| client_from_channel(pool.next_channel()))
             .collect();
@@ -521,9 +518,13 @@ pub async fn abort(client: &mut Client, rid: &str, timeout: Duration) -> Result<
         rid: rid.to_string(),
         abort_all: false,
     };
-    rpc_with_deadline("Abort", Instant::now() + timeout, client.abort(request))
-        .await
-        .map(|response| response.into_inner().success)
+    // `timeout`, not a deadline: a timeout the clock cannot represent must
+    // not panic here, on the request path.
+    deadline_result(
+        "Abort",
+        tokio::time::timeout(timeout, client.abort(request)).await,
+    )
+    .map(|response| response.into_inner().success)
 }
 
 /// The Abort RPC on one connection. It also cancels requests opened through
@@ -597,21 +598,10 @@ fn deadline_result<T>(
 }
 
 fn contract_mismatch(rpc: &str, service: &str) -> DynamoError {
-    invalid_arg(format!(
+    invalid_argument(format!(
         "the SGLang engine does not serve {service}/{rpc} (UNIMPLEMENTED); \
          start SGLang v0.5.23 or later with SGLANG_RUST_SERVER=1"
     ))
-}
-
-fn backend(kind: BackendError, message: impl Into<String>) -> DynamoError {
-    DynamoError::builder()
-        .error_type(ErrorType::Backend(kind))
-        .message(message)
-        .build()
-}
-
-pub fn invalid_arg(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::InvalidArgument, message)
 }
 
 /// The frontend returns `message` to the client, so it takes only fixed request-validation text.
@@ -623,28 +613,21 @@ pub(crate) fn invalid_request(message: &'static str) -> DynamoError {
         .build()
 }
 
-pub fn engine_shutdown(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::EngineShutdown, message)
-}
-
-pub fn cannot_connect(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::CannotConnect, message)
-}
-
-pub(crate) fn connection_timeout(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::ConnectionTimeout, message)
-}
-
+// The three helpers below differ from their `dynamo_sidecar_common`
+// counterparts, which the other backends use; they stay SGLang-specific until
+// the behavior is aligned on purpose:
+// - `cancelled` is `Backend(Cancelled)`; the shared one is the top-level
+//   `ErrorType::Cancelled`.
+// - `protocol_error` has no "invalid {peer} gRPC response: " prefix.
+// - `status_to_dynamo` maps `Unimplemented` to `Unknown` (shared: `NotImplemented`)
+//   and `FailedPrecondition` and `AlreadyExists` to `Unknown` (shared:
+//   `InvalidArgument`).
 pub(crate) fn cancelled(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::Cancelled, message)
-}
-
-pub(crate) fn stream_incomplete(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::StreamIncomplete, message)
+    backend_error(BackendError::Cancelled, message)
 }
 
 pub fn protocol_error(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::Unknown, message)
+    backend_error(BackendError::Unknown, message)
 }
 
 pub fn status_to_dynamo(rpc: &str, status: tonic::Status) -> DynamoError {
@@ -657,7 +640,7 @@ pub fn status_to_dynamo(rpc: &str, status: tonic::Status) -> DynamoError {
         tonic::Code::DeadlineExceeded => BackendError::ConnectionTimeout,
         _ => BackendError::Unknown,
     };
-    backend(
+    backend_error(
         kind,
         format!("{rpc}: {} ({:?})", status.message(), status.code()),
     )
@@ -912,6 +895,45 @@ mod tests {
             error.to_string().contains("within the startup deadline"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_retry_interval_past_the_clocks_range_ends_the_wait() {
+        // `now + Duration::MAX` overflows. The wait ends as it does for any
+        // retry that would start after the deadline.
+        let unbound = || status_to_dynamo("GetServerInfo", tonic::Status::unavailable("unbound"));
+        let error = super::retry_unavailable::<(), _>(
+            Duration::MAX,
+            Instant::now() + Duration::from_secs(60),
+            || async move { Err(unbound()) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::CannotConnect)
+        );
+        assert!(
+            error.to_string().contains("within the startup deadline"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_abort_timeout_past_the_clocks_range_does_not_panic() {
+        // `now + Duration::MAX` overflows. The RPC still runs, and fails here
+        // because nothing listens at the endpoint.
+        let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let mut client = super::client_from_channel(channel);
+        // Bounded here, so a connect that blocks fails the test instead of
+        // hanging it.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            super::abort(&mut client, "rid", Duration::MAX),
+        )
+        .await
+        .expect("the refused connection must fail the Abort at once")
+        .unwrap_err();
     }
 
     #[tokio::test]

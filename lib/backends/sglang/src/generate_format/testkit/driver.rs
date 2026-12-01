@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::sim::{self, Role, Truth};
 use super::{ClientShape, RequestSpec};
-use crate::PAYLOAD_KEY;
+use crate::generate_format::PAYLOAD_KEY;
 use dynamo_frontend_protocols::response_merge::{
     PREFILL_OUTPUT_ANNOTATION, PREFILL_OUTPUT_FIRST_ANNOTATION,
 };
@@ -134,7 +134,7 @@ fn drive(
             })
             .pop()
             .ok_or("prefill sent no response")?;
-        let inspected = crate::inspect(response, true)
+        let inspected = crate::generate_format::inspect(response, true)
             .map_err(|e| format!("inspect rejected prefill's response: {e}"))?;
         if !inspected.output.token_ids.is_empty() || !inspected.terminal {
             return Err("prefill's final response must report no tokens and a terminal".into());
@@ -163,7 +163,7 @@ fn drive(
         }
         let ids: Vec<u32> =
             serde_json::from_value(chunk["output_ids"].clone()).map_err(|e| e.to_string())?;
-        let inspected = crate::inspect(chunk, false)
+        let inspected = crate::generate_format::inspect(chunk, false)
             .map_err(|e| format!("inspect rejected a response: {e}"))?;
         if inspected.output.token_ids != ids || inspected.terminal != last {
             return Err(format!(
