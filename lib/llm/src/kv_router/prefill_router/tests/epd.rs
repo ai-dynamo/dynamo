@@ -10,6 +10,7 @@ use dynamo_model_card::{
     local_model::runtime_config::{DISAGG_PREFILL_CANCEL_ANYTIME_V1, ModelRuntimeConfig},
     model_card::ModelDeploymentCard,
 };
+use dynamo_runtime::protocols::maybe_error::MaybeError;
 
 #[derive(Default)]
 struct RecordingDecodeDispatch {
