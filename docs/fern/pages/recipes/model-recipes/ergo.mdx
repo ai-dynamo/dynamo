@@ -1,0 +1,226 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: "Ergo"
+subtitle: "Serve Ergo with Dynamo and SGLang on GB300."
+---
+
+import { RecipeStyles } from "@/components/RecipeStyles";
+
+<RecipeStyles />
+
+<style>{`
+body:has(#recipe-sku-gb300:checked):has(#recipe-variant-agg:checked) .dynamo-ergo-comparison tr[data-highlight-target="gb300-agg"],
+body:has(#recipe-sku-gb300:checked):has(#recipe-variant-disagg:checked) .dynamo-ergo-comparison tr[data-highlight-target="gb300-disagg"] {
+  background: color-mix(in srgb, var(--nv-color-green) 18%, transparent);
+  font-weight: 600;
+}
+`}</style>
+
+Serve Ergo with NVIDIA Dynamo and SGLang on GB300. The recipes use DSpark speculative decoding and target an agentic SLA of at least 50 user tokens/s (P50) with TTFT P50 below 2 s on the AgentX trace. Pick your serving topology; deployment commands update to match. These recipes are experimental and were measured with one workload.
+
+## What changed in this version
+
+- Checkpoint: Ergo v3 from NGC (MXFP8 target model `Ergo-mxfp8_hf`, DSpark draft model `dspark_hf`).
+- Image: a self-contained Dynamo 1.8.0 image with the Ergo SGLang runtime. The runtime overlay is gone.
+- The draft KV cache is bf16 (`--speculative-draft-kv-cache-dtype bf16`). It is required with the v3 draft model.
+- The workers use the `ergo` reasoning and tool-call parsers. The frontend uses `--dyn-chat-processor dynamo`.
+- The frontend runs on CPU and requests no GPU.
+- Invalid JSON schema requests return HTTP 400.
+
+<div className="dynamo-target-picker">
+<p className="dynamo-target-picker-title">Choose your deployment target</p>
+<div className="dynamo-target-picker-row">
+<span className="dynamo-target-picker-dim">GPU</span>
+<input type="radio" id="recipe-sku-gb300" name="recipe-sku" value="gb300" defaultChecked />
+<label htmlFor="recipe-sku-gb300">GB300 <span className="dynamo-target-picker-hint">Recommended</span></label>
+</div>
+<div className="dynamo-target-picker-row">
+<span className="dynamo-target-picker-dim">Topology</span>
+<input type="radio" id="recipe-variant-agg" name="recipe-variant" value="agg" defaultChecked />
+<label htmlFor="recipe-variant-agg">Aggregated</label>
+<input type="radio" id="recipe-variant-disagg" name="recipe-variant" value="disagg" />
+<label htmlFor="recipe-variant-disagg">Disaggregated</label>
+</div>
+<div className="dynamo-target-picker-summary" data-sku="gb300" data-variant="agg">
+<span><b>GPUs</b> 8x GB300 (1 worker)</span>
+<span><b>Parallelism</b> TP8 and EP8 across 2 nodes</span>
+<span><b>Speculative decoding</b> DSpark (block size 7)</span>
+</div>
+<div className="dynamo-target-picker-summary" data-sku="gb300" data-variant="disagg">
+<span><b>GPUs</b> 16x GB300 (1P1D)</span>
+<span><b>Parallelism</b> TP8 and EP8 across 2 nodes per worker</span>
+<span><b>Speculative decoding</b> DSpark on both roles</span>
+</div>
+</div>
+
+## Prerequisites
+
+<div data-sku="gb300" data-variant="agg">
+
+- A Kubernetes cluster with the Dynamo platform installed and 8 GB300 GPUs available (2 nodes, 4 GPUs each, in one NVLink domain).  The frontend runs on CPU and needs no GPU. See the [Kubernetes Deployment Guide](../../kubernetes/getting-started/quickstart.mdx).
+
+</div>
+
+<div data-sku="gb300" data-variant="disagg">
+
+- A Kubernetes cluster with the Dynamo platform installed and 16 GB300 GPUs available (4 nodes, all in one NVLink domain).  The frontend runs on CPU and needs no GPU. See the [Kubernetes Deployment Guide](../../kubernetes/getting-started/quickstart.mdx).
+
+</div>
+
+- The `v1beta1` DynamoGraphDeployment API. The manifests set `runtimeVersionOverride: "1.8.0"`, which pins the runtime version explicitly for this pre-release image tag.
+- Access to nvcr.io for the runtime image.
+- A `shared-model-cache` PVC readable from all pods (ReadOnlyMany or ReadWriteMany). The two model directories are about 1.1 TB.
+- The Ergo v3 weights and the DSpark draft model on that PVC. The model-cache manifest has a Job that downloads them from NGC.
+
+<div data-sku="gb300">
+
+- The NVIDIA ComputeDomain DRA driver. The GB300 manifests create one `ComputeDomain` for the workers.
+
+</div>
+
+The model cache uses this layout:
+
+```text
+ergo/Ergo-mxfp8_hf/    target model weights (MXFP8, 65 shards, 1087 GiB)
+ergo/dspark_hf/        DSpark draft model weights
+```
+
+The weights come from the NGC model `0886876425485018/briskglade-real/briskglade-1t-a55b`, version `v3`. The download Job in `model-cache.yaml` fetches only these two directories and needs a secret `ngc-api-secret` with the key `NGC_API_KEY`.
+
+## Deploy
+
+Create the shared model cache. The Job in the same file fills it with the layout above:
+
+<Warning>
+Edit `storageClassName` in `recipes/ergo/model-cache/model-cache.yaml` to a class that suits your cluster before you apply it. Review node placement, registry credentials, and resource claims before you apply a manifest.
+</Warning>
+
+```bash
+export NAMESPACE=your-namespace
+kubectl apply -f recipes/ergo/model-cache/model-cache.yaml -n ${NAMESPACE}
+```
+
+Deploy the selected DynamoGraphDeployment (DGD). Run only one Ergo recipe on the same nodes.
+
+<div data-sku="gb300" data-variant="agg">
+
+```bash
+export DGD=ergo-sglang-gb300-agg-agentx
+kubectl apply -f recipes/ergo/sglang/agg-gb300-agentx/deploy-gb300.yaml -n ${NAMESPACE}
+```
+
+</div>
+
+<div data-sku="gb300" data-variant="disagg">
+
+```bash
+export DGD=ergo-sglang-gb300-1p1d-agentx
+kubectl apply -f recipes/ergo/sglang/disagg-gb300-agentx/deploy-gb300.yaml -n ${NAMESPACE}
+```
+
+</div>
+
+Plan for a long start. Weight loading is slower when several pods read the same shared volume at once, and CUDA graph capture follows. When many pods read one shared volume, the load can take more than 2 hours. Some clusters remove pods that are not Ready after 2 hours, so start the engine alone.
+
+## Smoke Test
+
+The deploy command sets `DGD` to the selected resource name. Wait for readiness and forward the frontend port:
+
+```bash
+kubectl wait --for=condition=Ready dynamographdeployment/${DGD} \
+  -n ${NAMESPACE} --timeout=7200s
+kubectl port-forward svc/${DGD}-frontend 8000:8000 -n ${NAMESPACE}
+```
+
+Send a chat completion with the served model name `ergo`:
+
+```bash
+curl http://localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"ergo","messages":[{"role":"user","content":"Reply with exactly: READY"}],"temperature":0,"max_tokens":256}'
+```
+
+## Benchmark
+
+Use [perf.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/ergo/perf/perf.yaml) to run AIPerf 0.13.0 against the deployment. It uses the chat endpoint with streaming on the AgentX agentic trace (`semianalysis_cc_traces_weka_062126`, scenario `inferencex-agentx-mvp`), with an agentic warmup and a 1200 s profiling phase. Use the Ergo tokenizer (the `Ergo-mxfp8_hf` directory) in the client; a wrong tokenizer changes prompt token counts a lot.
+
+Set these values in the Job `env` section:
+
+- `ENDPOINT`: the frontend Service, `${DGD}-frontend:8000`.
+- `CONCURRENCY`: the knee for your target. Use {"128"} for aggregated and {"96"} for disaggregated.
+- `DURATION`: 1200 s for a full run.
+
+```bash
+kubectl apply -f recipes/ergo/perf/perf.yaml -n ${NAMESPACE}
+kubectl logs -f job/ergo-aiperf -n ${NAMESPACE}
+```
+
+Restart the workers between independent runs. A warm engine gives higher numbers than a fresh one.
+
+### Optimization Targets
+
+| Workload | User output tok/s (P50) | TTFT P50 |
+| --- | ---: | ---: |
+| AgentX (inferencex-agentx-mvp) | at least 50 | below 2 s |
+
+### Performance Results
+
+The knee is the highest concurrency that meets the SLA. Throughput is output tokens/s per worker GPU (8 for aggregated, 16 for 1P1D). The selected target is highlighted. Knobs: {"sweep at concurrency 48 with the acceptance length pinned to 4.28, output tok/s per GPU: baseline with deep_gemm 86.7; fused Ergo/DSpark kernel env set 87.9 (+1.3 percent); fused env set with the flashinfer_prims_ts MoE runner 90.2 (+4.0 percent, shipped); DSpark block size 4 (acceptance 3.60) 85.5 and block size 5 (acceptance 3.92) 86.9, both below block size 7; prims_ts attention for draft and target 87.8 (no gain, not shipped). The 1P1D recipe was not re-swept and keeps deep_gemm."}
+
+<div className="dynamo-variant-table-wrap">
+<table className="dynamo-variant-table dynamo-ergo-comparison">
+<thead><tr><th>Workload</th><th>Recipe</th><th>SKU</th><th>Concurrency</th><th>System Output tok/s/GPU</th><th>User output tok/s (P50)</th><th>TTFT P50</th></tr></thead>
+<tbody>
+<tr data-highlight-target="gb300-agg"><td>AgentX (inferencex-agentx-mvp)</td><td>aggregated, 8 GPUs</td><td>GB300</td><td>{"128"}</td><td>{"194.8"}</td><td>{"51.5"}</td><td>{"1.68 s"}</td></tr>
+<tr data-highlight-target="gb300-disagg"><td>AgentX (inferencex-agentx-mvp)</td><td>disaggregated 1P1D, 16 GPUs</td><td>GB300</td><td>{"96"}</td><td>{"113.1"}</td><td>{"134.0"}</td><td>{"0.90 s"}</td></tr>
+</tbody>
+</table>
+</div>
+
+**Measurement method.** Throughput rows were measured with the DSpark acceptance length pinned to the vendor-measured golden value of 4.28 (block size 7), by using the acceptance simulation of SGLang, so that runs are comparable. Accuracy and functional checks were measured without pinning. The pinning is not part of the recipe: the manifests use real DSpark acceptance.
+
+### Accuracy and functional checks
+
+Measured on the aggregated recipe without acceptance pinning:
+
+| Benchmark | Result |
+| --- | ---: |
+| GPQA-Diamond (198 questions) | 0.934 (185/198) |
+| IFEval prompt strict | 0.909 |
+| IFEval instruction strict | 0.934 |
+| IFEval prompt loose | 0.924 |
+| IFEval instruction loose | 0.944 |
+
+The functional gate passes 7/7 checks. An invalid JSON schema returns HTTP 400 (it returned HTTP 500 before).
+
+## Compare All Targets
+
+<div className="dynamo-variant-table-wrap">
+<table className="dynamo-variant-table dynamo-ergo-comparison">
+<thead><tr><th>GPU</th><th>Topology</th><th>Total GPUs</th><th>Parallelism</th><th>Speculative Decoding</th><th>Runtime image</th></tr></thead>
+<tbody>
+<tr data-highlight-target="gb300-agg"><td>GB300</td><td>1 worker</td><td>8</td><td>TP8 and EP8 across 2 nodes</td><td>DSpark (block size 7)</td><td>Dynamo 1.8.0 with Ergo SGLang runtime</td></tr>
+<tr data-highlight-target="gb300-disagg"><td>GB300</td><td>1P1D</td><td>16</td><td>TP8 and EP8 across 2 nodes per worker</td><td>DSpark on both roles</td><td>Dynamo 1.8.0 with Ergo SGLang runtime</td></tr>
+</tbody>
+</table>
+</div>
+
+## Notes
+
+- Status is experimental. All results use one trace (AgentX), and throughput was measured with the acceptance length pinned (see the measurement method above).
+- The Dynamo frontend rejects some OpenAI parameters: `custom_labels`, `json_schema`, and `response_format` on `/v1/completions`; `max_tool_calls` and `top_logprobs` on `/v1/responses`; and more than 32 `stop_token_ids`.
+- `min_p` is not supported together with DSpark speculative decoding.
+- Streaming on `/v1/responses` does not send the `response.in_progress`, `response.created`, and `response.completed` events.
+- Forward-pass metrics are off in both recipes: the workers set `DYN_FORWARDPASS_METRIC_PORT` to an empty string. In the aggregated recipe this is also the cost of SGLang gateway mode (`--tokenizer-worker-num 2`). This affects the planner and some observability.
+- The recipe unit is one 8-GPU worker. Scale with independent deployments.
+- Disaggregated performance depends on your fabric. KV cache moves between workers over MNNVL with Mooncake.
+
+## Source
+
+- Deployment assets: [Ergo recipes](https://github.com/ai-dynamo/dynamo/tree/main/recipes/ergo)
+- Setup asset: [model-cache.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/ergo/model-cache/model-cache.yaml)
+- Benchmark manifest: [perf.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/ergo/perf/perf.yaml)
+- Full measurements and sweeps: [recipe README](https://github.com/ai-dynamo/dynamo/blob/main/recipes/ergo/README.md)
+- GB300 aggregated: [deployment manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/ergo/sglang/agg-gb300-agentx/deploy-gb300.yaml)
+- GB300 disaggregated: [deployment manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/ergo/sglang/disagg-gb300-agentx/deploy-gb300.yaml)

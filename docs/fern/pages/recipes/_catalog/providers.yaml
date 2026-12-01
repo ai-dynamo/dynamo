@@ -31,6 +31,8 @@ ranked:
 # name: the sidebar section title.
 # chip: the overview's filter-chip label, when it differs from `name`.
 providers:
+  ergo:
+    name: Ergo
   deepseek:
     name: DeepSeek
   google:

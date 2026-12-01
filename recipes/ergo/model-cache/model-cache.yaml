@@ -1,0 +1,80 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Shared model cache for the Ergo recipes: a PVC and a download Job.
+# The Job downloads Ergo checkpoint version v3 from NGC (about 1.1 TB) and keeps two directories only:
+#   ergo/Ergo-mxfp8_hf/   target model, MXFP8, HF layout (65 shards, 1087 GiB)
+#   ergo/dspark_hf/       DSpark draft model, HF layout
+# Before you apply it:
+#   - Set storageClassName on the PVC.
+#   - Create the secret ngc-api-secret with the key NGC_API_KEY (a key with access to the Ergo NGC model).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: shared-model-cache
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 3000Gi
+  # Edit this
+  storageClassName: "your-storage-class-name"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ergo-model-download
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: model-download
+          image: python:3.12-slim
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              apt-get update -qq && apt-get install -y -qq curl unzip
+              ARCH=$(uname -m); [ "$ARCH" = "aarch64" ] && ZIP=ngccli_arm64.zip || ZIP=ngccli_linux.zip
+              curl -fsSL -o /tmp/ngccli.zip "https://api.ngc.nvidia.com/v2/resources/nvidia/ngc-apps/ngc_cli/versions/${NGC_CLI_VERSION}/files/${ZIP}"
+              unzip -q /tmp/ngccli.zip -d /tmp && export PATH=/tmp/ngc-cli:$PATH
+              DEST=/shared-model-cache/ergo
+              mkdir -p "$DEST/.download"
+              # Download only the two directories this recipe needs.
+              ngc registry model download-version "${NGC_MODEL}:${NGC_VERSION}" \
+                --dest "$DEST/.download" \
+                --file "Ergo-mxfp8_hf/*" --file "dspark_hf/*"
+              SRC=$(dirname "$(find "$DEST/.download" -maxdepth 2 -type d -name Ergo-mxfp8_hf | head -n1)")
+              mv "$SRC/Ergo-mxfp8_hf" "$SRC/dspark_hf" "$DEST/"
+              rm -rf "$DEST/.download"
+              ls "$DEST/Ergo-mxfp8_hf" | head -n 5
+              echo "Ergo v3 weights are present in $DEST"
+          env:
+            - name: NGC_MODEL
+              value: 0886876425485018/briskglade-real/briskglade-1t-a55b
+            - name: NGC_VERSION
+              value: v3
+            - name: NGC_CLI_VERSION
+              value: "3.64.3"
+            - name: NGC_CLI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ngc-api-secret
+                  key: NGC_API_KEY
+            - name: NGC_CLI_ORG
+              value: "0886876425485018"
+          resources:
+            requests:
+              cpu: "8"
+              memory: 16Gi
+          volumeMounts:
+            - name: shared-model-cache
+              mountPath: /shared-model-cache
+      volumes:
+        - name: shared-model-cache
+          persistentVolumeClaim:
+            claimName: shared-model-cache
