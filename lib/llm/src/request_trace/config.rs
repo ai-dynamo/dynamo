@@ -96,6 +96,9 @@ pub struct RequestTracePolicy {
     pub file_flush_interval_ms: u64,
     pub file_roll_bytes: u64,
     pub file_roll_lines: Option<u64>,
+    /// Close a non-empty `jsonl_gz` segment this many seconds after its first
+    /// record. `None` disables age-based rolls.
+    pub file_roll_interval_secs: Option<u64>,
     pub nats_subject: String,
     pub otel_max_payload_bytes: usize,
     pub http_header_capture_list: Vec<String>,
@@ -189,6 +192,9 @@ fn load_from_env() -> RequestTracePolicy {
         env_audit::DYN_AUDIT_JSONL_GZ_ROLL_LINES,
     ])
     .filter(|value| *value > 0);
+    let file_roll_interval_secs =
+        env_u64(&[env_request_trace::DYN_REQUEST_TRACE_FILE_ROLL_INTERVAL_SECS])
+            .filter(|value| *value > 0);
     let nats_subject = env_trimmed(env_request_trace::DYN_REQUEST_TRACE_NATS_SUBJECT)
         .or_else(|| env_trimmed(env_audit::DYN_AUDIT_NATS_SUBJECT))
         .unwrap_or_else(|| {
@@ -259,6 +265,7 @@ fn load_from_env() -> RequestTracePolicy {
         file_flush_interval_ms,
         file_roll_bytes,
         file_roll_lines,
+        file_roll_interval_secs,
         nats_subject,
         otel_max_payload_bytes,
         http_header_capture_list,
@@ -469,6 +476,7 @@ mod tests {
         env_request_trace::DYN_REQUEST_TRACE_JSONL_GZ_ROLL_BYTES,
         env_request_trace::DYN_REQUEST_TRACE_FILE_ROLL_LINES,
         env_request_trace::DYN_REQUEST_TRACE_JSONL_GZ_ROLL_LINES,
+        env_request_trace::DYN_REQUEST_TRACE_FILE_ROLL_INTERVAL_SECS,
         env_request_trace::DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_ENDPOINT,
         env_request_trace::DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_TOPIC,
         env_request_trace::DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST,
@@ -523,6 +531,7 @@ mod tests {
             assert_eq!(policy.sinks, vec![RequestTraceSinkKind::File]);
             assert_eq!(policy.file_path.as_deref(), Some(DEFAULT_FILE_PATH));
             assert_eq!(policy.file_format, RequestTraceFileFormat::JsonlGz);
+            assert_eq!(policy.file_roll_interval_secs, None);
             assert_eq!(policy.nats_subject, DEFAULT_NATS_SUBJECT);
             assert_eq!(
                 policy.otel_max_payload_bytes,
@@ -661,6 +670,10 @@ mod tests {
                 (env_request_trace::DYN_REQUEST_TRACE_FILE_FORMAT, "jsonl"),
                 (env_request_trace::DYN_REQUEST_TRACE_FILE_ROLL_LINES, "10"),
                 (
+                    env_request_trace::DYN_REQUEST_TRACE_FILE_ROLL_INTERVAL_SECS,
+                    "30",
+                ),
+                (
                     env_request_trace::DYN_REQUEST_TRACE_NATS_SUBJECT,
                     "custom.request.trace",
                 ),
@@ -698,6 +711,7 @@ mod tests {
                 );
                 assert_eq!(policy.file_format, RequestTraceFileFormat::Jsonl);
                 assert_eq!(policy.file_roll_lines, Some(10));
+                assert_eq!(policy.file_roll_interval_secs, Some(30));
                 assert_eq!(policy.nats_subject, "custom.request.trace");
                 assert_eq!(policy.otel_max_payload_bytes, 1234);
                 assert_eq!(
@@ -881,6 +895,10 @@ mod tests {
                 (env_audit::DYN_AUDIT_JSONL_FLUSH_INTERVAL_MS, "5"),
                 (env_audit::DYN_AUDIT_JSONL_GZ_ROLL_BYTES, "100"),
                 (env_audit::DYN_AUDIT_JSONL_GZ_ROLL_LINES, "2"),
+                (
+                    env_request_trace::DYN_REQUEST_TRACE_FILE_ROLL_INTERVAL_SECS,
+                    "0",
+                ),
             ],
             || {
                 let policy = load_from_env();
@@ -893,6 +911,7 @@ mod tests {
                 assert_eq!(policy.file_flush_interval_ms, 5);
                 assert_eq!(policy.file_roll_bytes, 100);
                 assert_eq!(policy.file_roll_lines, Some(2));
+                assert_eq!(policy.file_roll_interval_secs, None);
             },
         );
     }

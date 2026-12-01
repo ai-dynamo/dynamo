@@ -5,7 +5,8 @@
 //!
 //! Records published on the caller's bus are forwarded into an internal mpsc,
 //! batched into uncompressed bytes, and appended as gzip members. Segments roll
-//! when uncompressed bytes or record-line thresholds are exceeded.
+//! when uncompressed bytes or record-line thresholds are exceeded, or, when
+//! `roll_interval` is set, once a non-empty segment reaches that age.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -24,6 +25,11 @@ pub struct JsonlGzipSinkOptions {
     pub flush_interval: Duration,
     pub roll_uncompressed_bytes: u64,
     pub roll_lines: Option<u64>,
+    /// Close a segment once this long has passed since its first record.
+    /// Checked on each flush tick, so a segment closes within one
+    /// `flush_interval` of its deadline. Empty segments never roll. The next
+    /// segment file is created by the next record, not by the roll.
+    pub roll_interval: Option<Duration>,
     /// Maximum number of segments to retain for this exact output prefix.
     /// `None` preserves all segments.
     pub max_segments: Option<usize>,
@@ -36,6 +42,7 @@ impl Default for JsonlGzipSinkOptions {
             flush_interval: Duration::from_millis(1000),
             roll_uncompressed_bytes: 256 * 1024 * 1024,
             roll_lines: None,
+            roll_interval: None,
             max_segments: None,
         }
     }
@@ -135,6 +142,8 @@ struct GzipBatchWriter<T: Serialize> {
     prune_pending: bool,
     segment_uncompressed_bytes: u64,
     segment_lines: u64,
+    /// When the active segment received its first record; `None` while empty.
+    segment_started: Option<Instant>,
     options: JsonlGzipSinkOptions,
     _marker: std::marker::PhantomData<fn(T)>,
 }
@@ -163,6 +172,7 @@ impl<T: Serialize> GzipBatchWriter<T> {
             prune_pending: true,
             segment_uncompressed_bytes: 0,
             segment_lines: 0,
+            segment_started: None,
             options,
             _marker: std::marker::PhantomData,
         })
@@ -185,6 +195,9 @@ impl<T: Serialize> GzipBatchWriter<T> {
         self.batch.extend_from_slice(&line);
         self.segment_uncompressed_bytes = self.segment_uncompressed_bytes.saturating_add(line_len);
         self.segment_lines = self.segment_lines.saturating_add(1);
+        if self.options.roll_interval.is_some() && self.segment_started.is_none() {
+            self.segment_started = Some(Instant::now());
+        }
 
         if self.batch.len() >= self.options.buffer_bytes.max(1) {
             self.flush_batch().await?;
@@ -206,9 +219,38 @@ impl<T: Serialize> GzipBatchWriter<T> {
             return true;
         }
 
-        self.options
+        if self
+            .options
             .roll_lines
             .is_some_and(|limit| self.segment_lines >= limit)
+        {
+            return true;
+        }
+
+        self.options.roll_interval.is_some() && self.segment_expired(Instant::now())
+    }
+
+    /// True when `roll_interval` is set and the non-empty active segment
+    /// received its first record at least `roll_interval` before `now`.
+    fn segment_expired(&self, now: Instant) -> bool {
+        match (self.options.roll_interval, self.segment_started) {
+            (Some(interval), Some(started)) if self.segment_lines > 0 => {
+                now.saturating_duration_since(started) >= interval
+            }
+            _ => false,
+        }
+    }
+
+    /// Flush and close an idle segment that reached `roll_interval`. Without
+    /// this, rolls happen only when a record arrives. The segment is not rolled
+    /// when the flush fails, so buffered records keep their segment index.
+    async fn roll_if_expired(&mut self, now: Instant) -> anyhow::Result<()> {
+        if !self.segment_expired(now) {
+            return Ok(());
+        }
+        self.flush_batch().await?;
+        self.roll_segment();
+        Ok(())
     }
 
     fn roll_segment(&mut self) {
@@ -217,6 +259,7 @@ impl<T: Serialize> GzipBatchWriter<T> {
         self.prune_pending = true;
         self.segment_uncompressed_bytes = 0;
         self.segment_lines = 0;
+        self.segment_started = None;
     }
 
     async fn flush_batch(&mut self) -> anyhow::Result<()> {
@@ -293,9 +336,12 @@ async fn run_gzip_writer<T: Serialize>(
                 }
                 return first_error.map_or(Ok(()), Err);
             }
-            _ = flush_tick.tick() => {
+            now = flush_tick.tick() => {
                 if let Err(err) = writer.flush_batch().await {
                     tracing::warn!("gzip jsonl sink failed flush: {err}");
+                    first_error.get_or_insert(err);
+                } else if let Err(err) = writer.roll_if_expired(now.into_std()).await {
+                    tracing::warn!("gzip jsonl sink failed age roll: {err}");
                     first_error.get_or_insert(err);
                 }
             }
@@ -583,6 +629,7 @@ mod tests {
                 flush_interval: Duration::from_secs(60),
                 roll_uncompressed_bytes: 1024 * 1024,
                 roll_lines: None,
+                roll_interval: None,
                 max_segments: None,
             },
         )
@@ -622,6 +669,7 @@ mod tests {
                 flush_interval: Duration::from_secs(60),
                 roll_uncompressed_bytes: 1024 * 1024,
                 roll_lines: Some(1),
+                roll_interval: None,
                 max_segments: None,
             },
         )
@@ -653,6 +701,85 @@ mod tests {
         assert!(second_content.contains("\"name\":\"second\""));
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rolls_idle_segment_after_interval() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test_trace");
+        let idle_path = dir.path().join("idle_trace");
+        let options = JsonlGzipSinkOptions {
+            buffer_bytes: 1024 * 1024,
+            flush_interval: Duration::from_millis(20),
+            roll_uncompressed_bytes: 1024 * 1024,
+            roll_lines: None,
+            roll_interval: Some(Duration::from_millis(200)),
+            max_segments: None,
+        };
+        let writer: JsonlGzipWriter<TestRecord> =
+            JsonlGzipWriter::new(path.display().to_string(), options.clone())
+                .await
+                .expect("writer should start");
+        let idle: JsonlGzipWriter<TestRecord> =
+            JsonlGzipWriter::new(idle_path.display().to_string(), options)
+                .await
+                .expect("idle writer should start");
+
+        writer
+            .send(TestRecord {
+                id: 1,
+                name: "first".to_string(),
+            })
+            .await
+            .unwrap();
+
+        // With no further records, the flush tick must write segment 0 and
+        // close its descriptor. The push-path age check alone cannot do that.
+        let first = segment_path(&path, 0);
+        let held_open = |target: &Path| {
+            let target = std::fs::canonicalize(target).unwrap();
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .any(|link| link == target)
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !(first.exists()
+                && read_gzip_jsonl(&first).contains("\"name\":\"first\"")
+                && !held_open(&first))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("idle segment was not flushed and closed");
+
+        writer
+            .send(TestRecord {
+                id: 2,
+                name: "second".to_string(),
+            })
+            .await
+            .unwrap();
+        writer.close().await.expect("writer should close cleanly");
+        idle.close()
+            .await
+            .expect("idle writer should close cleanly");
+
+        let first_content = read_gzip_jsonl(&first);
+        let second_content = read_gzip_jsonl(&segment_path(&path, 1));
+        assert!(first_content.contains("\"name\":\"first\""));
+        assert!(!first_content.contains("\"name\":\"second\""));
+        assert!(second_content.contains("\"name\":\"second\""));
+        assert!(
+            !segment_path(&path, 2).exists(),
+            "empty segment was created"
+        );
+        assert!(
+            !segment_path(&idle_path, 0).exists(),
+            "writer without records created a segment"
+        );
+    }
+
     #[tokio::test]
     async fn restart_uses_one_more_than_highest_existing_index() {
         let dir = tempdir().unwrap();
@@ -667,6 +794,7 @@ mod tests {
                 flush_interval: Duration::from_secs(60),
                 roll_uncompressed_bytes: 1024 * 1024,
                 roll_lines: None,
+                roll_interval: None,
                 max_segments: None,
             },
         )
@@ -697,6 +825,7 @@ mod tests {
             flush_interval: Duration::from_secs(60),
             roll_uncompressed_bytes: 1024 * 1024,
             roll_lines: None,
+            roll_interval: None,
             max_segments: None,
         };
         let first = JsonlGzipWriter::<TestRecord>::new(path.display().to_string(), options.clone())
@@ -745,6 +874,7 @@ mod tests {
                 flush_interval: Duration::from_secs(60),
                 roll_uncompressed_bytes: 1024 * 1024,
                 roll_lines: None,
+                roll_interval: None,
                 max_segments: Some(2),
             },
         )
@@ -781,6 +911,7 @@ mod tests {
                 flush_interval: Duration::from_secs(60),
                 roll_uncompressed_bytes: 1024 * 1024,
                 roll_lines: None,
+                roll_interval: None,
                 max_segments: Some(2),
             },
         )
@@ -823,6 +954,7 @@ mod tests {
                 flush_interval: Duration::from_secs(60),
                 roll_uncompressed_bytes: 1024 * 1024,
                 roll_lines: Some(1),
+                roll_interval: None,
                 max_segments: Some(1),
             },
         )
@@ -857,6 +989,7 @@ mod tests {
                 flush_interval: Duration::from_secs(60),
                 roll_uncompressed_bytes: 1024 * 1024,
                 roll_lines: Some(1),
+                roll_interval: None,
                 max_segments: Some(4),
             },
         )
@@ -892,6 +1025,7 @@ mod tests {
                 flush_interval: Duration::from_secs(60),
                 roll_uncompressed_bytes: 32,
                 roll_lines: None,
+                roll_interval: None,
                 max_segments: None,
             },
         )
@@ -937,6 +1071,7 @@ mod tests {
                 flush_interval: Duration::from_secs(60),
                 roll_uncompressed_bytes: 1024 * 1024,
                 roll_lines: None,
+                roll_interval: None,
                 max_segments: Some(1),
             },
         )
@@ -974,6 +1109,7 @@ mod tests {
                 flush_interval: Duration::from_secs(60),
                 roll_uncompressed_bytes: 1024 * 1024,
                 roll_lines: None,
+                roll_interval: None,
                 max_segments: Some(1),
             },
         )
@@ -1016,6 +1152,44 @@ mod tests {
 
         assert!(!writer.should_roll_before(50));
         assert!(writer.should_roll_before(51));
+    }
+
+    #[test]
+    fn segment_expires_only_when_interval_set_and_segment_holds_a_record() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test_trace");
+        let start = Instant::now();
+        let far_future = start + Duration::from_secs(365 * 24 * 3600);
+
+        let mut writer = GzipBatchWriter::<TestRecord>::new(
+            path.display().to_string(),
+            JsonlGzipSinkOptions {
+                roll_interval: Some(Duration::from_secs(10)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!writer.segment_expired(far_future), "empty segment rolled");
+
+        writer.segment_lines = 1;
+        writer.segment_started = Some(start);
+        assert!(!writer.segment_expired(start + Duration::from_secs(9)));
+        assert!(writer.segment_expired(start + Duration::from_secs(10)));
+
+        writer.roll_segment();
+        assert!(
+            !writer.segment_expired(far_future),
+            "rolled segment kept its age"
+        );
+
+        let mut disabled = GzipBatchWriter::<TestRecord>::new(
+            path.display().to_string(),
+            JsonlGzipSinkOptions::default(),
+        )
+        .unwrap();
+        disabled.segment_lines = 1;
+        disabled.segment_started = Some(start);
+        assert!(!disabled.segment_expired(far_future));
     }
 
     #[test]
