@@ -35,7 +35,10 @@ from dynamo.vllm.args import (
     update_engine_config_with_dynamo,
 )
 from dynamo.vllm.constants import DisaggregationMode
-from dynamo.vllm.handlers import _translate_vllm_client_errors
+from dynamo.vllm.handlers import (
+    _translate_vllm_client_errors,
+    build_sampling_params_openai,
+)
 from dynamo.vllm.headless import build_headless_namespace
 from dynamo.vllm.tests.conftest import make_cli_args_fixture
 
@@ -2829,8 +2832,6 @@ def test_build_sampling_params_openai_applies_vllm_xargs(
     vllm_xargs, default_extra_args, expected
 ):
     """Text workers apply request arguments, preserve defaults, and drop connector keys."""
-    from dynamo.vllm.handlers import build_sampling_params_openai
-
     defaults = {"extra_args": default_extra_args} if default_extra_args else {}
     request = {
         "model": "test-model",
