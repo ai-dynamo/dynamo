@@ -16,6 +16,8 @@ engine:
   model: model
   hardware: h200_sxm
   backend: sglang
+  kvcache_quant_mode: bfloat16
+  fmha_quant_mode: bfloat16
   workers:
     prefill:
       parallelism:
@@ -35,7 +37,7 @@ engine:
           attention_data: 16
           moe_tensor: 1
           moe_expert: 16
-  backend_version: 0.5.16
+  backend_version: 0.5.21
 optimization:
   target: goodput_per_gpu
   constraints:
