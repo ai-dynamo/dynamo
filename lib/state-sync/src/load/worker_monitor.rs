@@ -117,6 +117,7 @@ impl LoadThresholdHandle {
         self.enabled
     }
 
+    #[inline]
     pub fn get(&self) -> LoadThresholdConfig {
         LoadThresholdConfig::clone(&self.config.load())
     }
