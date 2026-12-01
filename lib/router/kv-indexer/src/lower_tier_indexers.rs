@@ -281,10 +281,10 @@ pub trait TieredMatchProvider: Send + Sync {
         self.find_tiered_matches(sequence).await
     }
 
-    /// [`Self::find_tiered_matches_with_options`] for a request whose engine can reuse at most
-    /// `max_reusable_blocks` blocks: its prefix lookup excludes the final
-    /// prompt token. The default
-    /// ignores the limit.
+    /// [`Self::find_tiered_matches_with_options`] for a request whose engine
+    /// can reuse at most `max_reusable_blocks` blocks: its prefix lookup
+    /// excludes the final prompt token. The limit caps hybrid workers only.
+    /// The default ignores it.
     async fn find_tiered_matches_with_limit(
         &self,
         sequence: &[LocalBlockHash],

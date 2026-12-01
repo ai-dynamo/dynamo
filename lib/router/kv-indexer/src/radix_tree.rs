@@ -153,7 +153,7 @@ impl RadixTree {
         self.find_match_details_observing(sequence, early_exit, retain_kv_transfer_chain, None)
     }
 
-    pub fn find_match_details_with_observer(
+    pub(crate) fn find_match_details_with_observer(
         &self,
         sequence: Vec<LocalBlockHash>,
         early_exit: bool,

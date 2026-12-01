@@ -447,7 +447,8 @@ per-block callbacks and emits the credit itself.
 
 **Limit.** An engine's prefix lookup excludes the final prompt token, so a
 caller that knows the prompt length passes `max_reusable_blocks` through the
-`_with_limit` lookups, and no worker is credited past it.
+`_with_limit` lookups, and no hybrid worker is credited past it. A dense
+worker keeps its attention match.
 
 **Predicted checkpoints.** With a predict-on-route side indexer, a routing
 decision predicts that the chosen hybrid worker keeps a checkpoint at the last

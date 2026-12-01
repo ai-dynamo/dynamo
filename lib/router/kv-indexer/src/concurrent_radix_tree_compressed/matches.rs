@@ -36,7 +36,7 @@ impl ConcurrentRadixTreeCompressed {
         )
     }
 
-    pub fn find_match_details_impl_with_observer(
+    pub(crate) fn find_match_details_impl_with_observer(
         &self,
         sequence: &[LocalBlockHash],
         early_exit: bool,

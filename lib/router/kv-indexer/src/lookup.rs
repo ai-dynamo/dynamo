@@ -154,9 +154,9 @@ impl Indexer {
             .await
     }
 
-    /// [`Self::find_matches_by_tier_with_options`] for a request whose engine can reuse at most
-    /// `max_reusable_blocks` blocks: its prefix lookup excludes the final
-    /// prompt token.
+    /// [`Self::find_matches_by_tier_with_options`] for a request whose engine
+    /// can reuse at most `max_reusable_blocks` blocks: its prefix lookup
+    /// excludes the final prompt token. The limit caps hybrid workers only.
     pub async fn find_matches_by_tier_with_limit(
         &self,
         sequence: Vec<LocalBlockHash>,
@@ -283,13 +283,9 @@ impl<'a> LookupPipeline<'a> {
         let residency = self.group_residency().filter(|_| self.lower_tier.is_some());
         let mut details = if let Some(residency) = residency {
             if (!with_side || self.side.is_none())
-                && let Some(details) = self.primary.find_forward_device(
-                    sequence,
-                    retain,
-                    max_blocks,
-                    residency,
-                    retain || !with_side,
-                )
+                && let Some(details) = self
+                    .primary
+                    .find_forward_device(sequence, retain, max_blocks, residency, !with_side)
             {
                 return Ok(details);
             }
@@ -360,7 +356,7 @@ impl<'a> LookupPipeline<'a> {
                     options.retain_kv_transfer_chain,
                     max_blocks,
                     residency,
-                    options.retain_kv_transfer_chain || !with_side,
+                    !with_side,
                 )
             {
                 return Ok(TieredMatchDetails {
@@ -676,7 +672,7 @@ pub(super) async fn merge_side_or_warn(
 mod tests {
     use super::{ForwardDeviceEvaluator, HybridPrefixEvaluator};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use tokio_util::sync::CancellationToken;
 
@@ -835,11 +831,20 @@ mod tests {
                 .device;
             assert_eq!(actual.overlap_scores.scores, expected.overlap_scores.scores);
             assert_eq!(actual.last_matched_hashes, expected.last_matched_hashes);
-            assert_eq!(actual.hybrid_resume_caps, expected.hybrid_resume_caps);
             assert_eq!(
                 actual.kv_transfer_candidates,
                 expected.kv_transfer_candidates
             );
+            // Caps are for a remote caller. A local lookup builds none; the
+            // lookup that answers a remote query carries the general
+            // evaluator's.
+            assert!(actual.hybrid_resume_caps.is_empty());
+            let served = indexer
+                .find_primary_matches_by_tier(sequence.clone())
+                .await
+                .unwrap()
+                .device;
+            assert_eq!(served.hybrid_resume_caps, expected.hybrid_resume_caps);
             if !missing {
                 lower_tier.group_residency().clear_worker(workers[0]);
                 let mut observer = ForwardDeviceEvaluator::new(lower_tier.group_residency(), None);
@@ -925,10 +930,21 @@ mod tests {
                     "dense={with_dense_worker}, limit={limit:?}"
                 );
                 assert_eq!(actual.last_matched_hashes, expected.last_matched_hashes);
-                assert_eq!(actual.hybrid_resume_caps, expected.hybrid_resume_caps);
                 assert_eq!(
                     actual.kv_transfer_candidates,
                     expected.kv_transfer_candidates
+                );
+                // A local lookup builds no caps; the lookup that answers a
+                // remote query carries the general evaluator's.
+                assert!(actual.hybrid_resume_caps.is_empty());
+                let served = indexer
+                    .find_primary_matches_by_tier_with_limit(sequence.clone(), limit)
+                    .await
+                    .unwrap()
+                    .device;
+                assert_eq!(
+                    served.hybrid_resume_caps, expected.hybrid_resume_caps,
+                    "dense={with_dense_worker}, limit={limit:?}"
                 );
                 if with_dense_worker {
                     assert_eq!(
@@ -992,7 +1008,13 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(result.device.overlap_scores.scores.get(&worker), Some(&2));
-                assert_eq!(result.device.hybrid_resume_caps.get(&worker), Some(&2));
+                // Caps are for a remote caller: the lookup that answers one
+                // carries them with and without the allocated tier.
+                let served = indexer
+                    .find_primary_matches_by_tier(sequence.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(served.device.hybrid_resume_caps.get(&worker), Some(&2));
                 assert_eq!(
                     result.device.last_matched_hashes.get(&worker),
                     Some(&crate::prelude::ExternalSequenceBlockHash(chain[1]))
@@ -1689,17 +1711,21 @@ mod tests {
         assert_eq!(scores.scores.get(&hybrid).copied(), Some(1));
     }
 
-    /// A prediction ends with its lifetime, and with the worker's checkpoints.
+    /// A prediction is given the overlay's lifetime, and goes with the
+    /// worker's checkpoints. Expiry itself is tested on the table, in
+    /// `kv_cache_groups`.
     #[tokio::test]
-    async fn predicted_checkpoints_expire_and_are_dropped_with_the_worker() {
+    async fn predicted_checkpoints_take_the_overlay_lifetime_and_go_with_the_worker() {
         let hybrid = WorkerWithDpRank::new(10, 0);
         let routed = blocks(&[11, 12, 13]);
+        let ttl = Duration::from_secs(60);
 
-        let (indexer, side) = predicting_indexer(Duration::from_millis(40));
+        let (indexer, side) = predicting_indexer(ttl);
         indexer
             .try_apply_event(checkpoint(hybrid, StorageTier::Device, 0xdead_beef))
             .await
             .unwrap();
+        let before = Instant::now();
         indexer
             .record_hashed_routing_decision(
                 hybrid,
@@ -1710,33 +1736,27 @@ mod tests {
             .unwrap();
         flush_indexer(&indexer).await;
         side.flush().await;
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        // The prediction has expired, whether or not the overlay has pruned
-        // its blocks yet.
-        let scores = indexer.find_matches(routed.clone()).await.unwrap();
-        assert!(!scores.scores.contains_key(&hybrid), "{:?}", scores.scores);
-
-        let (indexer, side) = predicting_indexer(Duration::from_secs(60));
-        indexer
-            .try_apply_event(checkpoint(hybrid, StorageTier::Device, 0xdead_beef))
-            .await
-            .unwrap();
-        indexer
-            .record_hashed_routing_decision(
-                hybrid,
-                routed.clone(),
-                compute_seq_hash_for_block(&routed),
-            )
-            .await
-            .unwrap();
-        flush_indexer(&indexer).await;
-        side.flush().await;
+        let recorded = Instant::now();
         let scores = indexer.find_matches(routed.clone()).await.unwrap();
         assert_eq!(scores.scores.get(&hybrid).copied(), Some(3));
+
         let Indexer::Concurrent { lower_tier, .. } = &indexer else {
             unreachable!("built as a concurrent indexer");
         };
-        lower_tier.group_residency().clear_worker(hybrid);
+        let residency = lower_tier.group_residency();
+        // The table is read at chosen instants, so the overlay's pruning
+        // schedule plays no part.
+        let live_at = |now: Instant| {
+            let mut points = Vec::new();
+            residency
+                .read_view()
+                .live_predictions(hybrid, 0, routed.len(), now, &mut points);
+            points.len()
+        };
+        assert_eq!(live_at(before + ttl - Duration::from_nanos(1)), 1);
+        assert_eq!(live_at(recorded + ttl), 0);
+
+        residency.clear_worker(hybrid);
         let scores = indexer.find_matches(routed).await.unwrap();
         assert!(!scores.scores.contains_key(&hybrid), "{:?}", scores.scores);
     }

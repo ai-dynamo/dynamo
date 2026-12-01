@@ -871,9 +871,9 @@ impl Indexer {
             .await
     }
 
-    /// [`Self::find_tiered_matches_with_options`] for a request whose engine can reuse at most
-    /// `max_reusable_blocks` blocks: its prefix lookup excludes the final
-    /// prompt token.
+    /// [`Self::find_tiered_matches_with_options`] for a request whose engine
+    /// can reuse at most `max_reusable_blocks` blocks: its prefix lookup
+    /// excludes the final prompt token. The limit caps hybrid workers only.
     pub async fn find_tiered_matches_with_limit(
         &self,
         sequence: Vec<LocalBlockHash>,

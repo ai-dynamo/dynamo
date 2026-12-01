@@ -17,6 +17,7 @@
 //! with no resident checkpoint is still known as hybrid, and that survives
 //! dumps.
 
+use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::{
     Arc, OnceLock,
@@ -325,8 +326,8 @@ struct CheckpointDirectory {
     /// for it.
     filter: OnceLock<DeviceFilter>,
     lower_tier_members: LowerTierMembers,
-    /// Checkpoints that routing decisions predict, by worker.
-    predicted: DashMap<WorkerWithDpRank, Vec<PredictedCheckpoint>, FxBuildHasher>,
+    /// Checkpoints that routing decisions predict, by worker, oldest first.
+    predicted: DashMap<WorkerWithDpRank, VecDeque<PredictedCheckpoint>, FxBuildHasher>,
     /// Set by the first prediction, so a router that never predicts does
     /// not probe the map on a lookup.
     predicts: AtomicBool,
@@ -350,54 +351,85 @@ struct PredictedCheckpoint {
 const PREDICTED_PER_WORKER: usize = 64;
 
 impl CheckpointDirectory {
+    /// `shallowest` is the worker's [`WorkerSummary::predicted_from`]. It is
+    /// written only under the worker's `predicted` shard guard, here and in
+    /// [`Self::forget_predictions`].
     fn predict(
         &self,
         worker: WorkerWithDpRank,
         position: usize,
         hash: ExternalSequenceBlockHash,
         ttl: Duration,
+        shallowest: &AtomicUsize,
     ) {
         if ttl.is_zero() || position == 0 {
             return;
         }
-        self.predicts.store(true, Ordering::Relaxed);
+        // Lookups read this flag's cache line; write it once.
+        if !self.predicts.load(Ordering::Relaxed) {
+            self.predicts.store(true, Ordering::Relaxed);
+        }
         let now = Instant::now();
         let mut points = self.predicted.entry(worker).or_default();
+        // The shallowest position kept, with the oldest point apart: a full
+        // list drops that one. `retain` visits the points oldest first.
+        let mut oldest = None;
+        let mut from = position;
         points.retain(|point| {
-            point.expires > now && !(point.position == position && point.hash == hash)
+            let keep = point.expires > now && !(point.position == position && point.hash == hash);
+            if keep {
+                match oldest {
+                    None => oldest = Some(point.position),
+                    Some(_) => from = from.min(point.position),
+                }
+            }
+            keep
         });
         if points.len() >= PREDICTED_PER_WORKER {
-            points.remove(0);
+            points.pop_front();
+        } else if let Some(oldest) = oldest {
+            from = from.min(oldest);
         }
-        points.push(PredictedCheckpoint {
+        points.push_back(PredictedCheckpoint {
             position,
             hash,
             expires: now + ttl,
         });
+        if shallowest.load(Ordering::Relaxed) != from {
+            shallowest.store(from, Ordering::Relaxed);
+        }
     }
 
-    /// The deepest live prediction for `worker` at or below `end` whose block
-    /// is the request's block at that position.
-    fn predicted_point(
+    /// Drop the worker's predictions with its checkpoints.
+    fn forget_predictions(&self, worker: WorkerWithDpRank, shallowest: &AtomicUsize) {
+        if let Entry::Occupied(points) = self.predicted.entry(worker) {
+            shallowest.store(0, Ordering::Relaxed);
+            points.remove();
+        }
+    }
+
+    /// Copy into `out` the predictions of `worker` in `(above, end]` that are
+    /// live at `now`, as `(position, hash)`. The caller compares them with
+    /// its request afterwards, so nothing is hashed under the shard guard.
+    fn live_predictions(
         &self,
         worker: WorkerWithDpRank,
+        above: usize,
         end: usize,
-        request_hash_at: impl Fn(usize) -> Option<ExternalSequenceBlockHash>,
-    ) -> Option<(usize, ExternalSequenceBlockHash)> {
-        if !self.predicts.load(Ordering::Relaxed) {
-            return None;
-        }
-        let points = self.predicted.get(&worker)?;
-        let now = Instant::now();
-        points
-            .iter()
-            .filter(|point| {
-                point.position <= end
-                    && point.expires > now
-                    && request_hash_at(point.position) == Some(point.hash)
-            })
-            .map(|point| (point.position, point.hash))
-            .max_by_key(|&(position, _)| position)
+        now: Instant,
+        out: &mut Vec<(usize, ExternalSequenceBlockHash)>,
+    ) {
+        let Some(points) = self.predicted.get(&worker) else {
+            return;
+        };
+        out.extend(
+            points
+                .iter()
+                .filter(|point| {
+                    point.position > above && point.position <= end && point.expires > now
+                })
+                .map(|point| (point.position, point.hash)),
+        );
     }
 
     /// `device_checkpoints` counts the records whose Device worker set holds
@@ -573,6 +605,8 @@ struct OwnerPresence {
     /// This owner's bit in the Device filter; zero for a cache owner, which
     /// never joins a Device set.
     filter_bit: u64,
+    /// Shared with the registry snapshot. See [`WorkerSummary::predicted_from`].
+    predicted_from: Arc<AtomicUsize>,
 }
 
 impl OwnerPresence {
@@ -650,6 +684,11 @@ struct WorkerSummary {
     device_checkpoints: Arc<AtomicUsize>,
     /// The worker's bit in the Device filter.
     filter_bit: u64,
+    /// The shallowest position the worker has a predicted checkpoint at, or
+    /// zero for none. A lookup that ends below it skips the prediction map.
+    /// Expiry leaves it low until the worker's next prediction, which costs
+    /// a map read and nothing else.
+    predicted_from: Arc<AtomicUsize>,
 }
 
 #[derive(Debug)]
@@ -754,16 +793,34 @@ impl CheckpointReadView {
         DeviceRecords(&self.checkpoints)
     }
 
-    /// The deepest live predicted checkpoint of `worker` at or below `end`
-    /// that sits on the request's own chain, as `(position, hash)`.
-    pub(crate) fn predicted_checkpoint(
+    /// Whether any routing decision has predicted a checkpoint. A lookup
+    /// asks once, before it reads the clock for [`Self::live_predictions`].
+    pub(crate) fn predicts(&self) -> bool {
+        self.checkpoints.predicts.load(Ordering::Relaxed)
+    }
+
+    /// Whether `worker` may hold a predicted checkpoint at or below `end`.
+    /// `false` is exact for the predictions this view can see.
+    pub(crate) fn may_predict_within(&self, worker: WorkerWithDpRank, end: usize) -> bool {
+        self.registry.workers.get(&worker).is_some_and(|summary| {
+            let from = summary.predicted_from.load(Ordering::Relaxed);
+            from != 0 && from <= end
+        })
+    }
+
+    /// Append to `out` the predicted checkpoints of `worker` in
+    /// `(above, end]` that are live at `now`, as `(position, hash)`, in no
+    /// order. The caller keeps the ones on its request's chain.
+    pub(crate) fn live_predictions(
         &self,
         worker: WorkerWithDpRank,
+        above: usize,
         end: usize,
-        request_hash_at: impl Fn(usize) -> Option<ExternalSequenceBlockHash>,
-    ) -> Option<(usize, ExternalSequenceBlockHash)> {
+        now: Instant,
+        out: &mut Vec<(usize, ExternalSequenceBlockHash)>,
+    ) {
         self.checkpoints
-            .predicted_point(worker, end, request_hash_at)
+            .live_predictions(worker, above, end, now, out);
     }
 }
 
@@ -851,7 +908,8 @@ impl KvCacheGroupResidency {
 
     fn clear_owner(&self, owner: ResidencyOwner, state: &mut OwnerPresence) {
         if let Some(worker) = owner.as_worker() {
-            self.checkpoints.predicted.remove(&worker);
+            self.checkpoints
+                .forget_predictions(worker, &state.predicted_from);
         }
         let previous = std::mem::take(&mut state.complete_checkpoints);
         self.publish_reset(owner, previous, state);
@@ -878,6 +936,7 @@ impl KvCacheGroupResidency {
                 WorkerSummary {
                     device_checkpoints: presence.device_checkpoints.clone(),
                     filter_bit: presence.filter_bit,
+                    predicted_from: presence.predicted_from.clone(),
                 },
             );
         }
@@ -1144,8 +1203,14 @@ impl KvCacheGroupResidency {
         hash: ExternalSequenceBlockHash,
         ttl: Duration,
     ) {
-        if self.is_hybrid(worker) {
-            self.checkpoints.predict(worker, position, hash, ttl);
+        // One load answers for a router that has no hybrid worker.
+        if !self.is_active() {
+            return;
+        }
+        let registry = self.registry.load();
+        if let Some(summary) = registry.workers.get(&worker) {
+            self.checkpoints
+                .predict(worker, position, hash, ttl, &summary.predicted_from);
         }
     }
 }
@@ -2189,5 +2254,146 @@ mod tests {
         // published far fewer events than the engine reported.
         assert!(complete_seen > 10_000, "{complete_seen}");
         assert!(published > 400 && published < 1_500, "{published}");
+    }
+
+    /// The live predictions of `worker` in `(above, end]` at `now`, sorted.
+    fn predictions_at(
+        table: &KvCacheGroupResidency,
+        worker: WorkerWithDpRank,
+        above: usize,
+        end: usize,
+        now: Instant,
+    ) -> Vec<(usize, u64)> {
+        let mut points = Vec::new();
+        table
+            .read_view()
+            .live_predictions(worker, above, end, now, &mut points);
+        let mut points: Vec<_> = points
+            .into_iter()
+            .map(|(position, hash)| (position, hash.0))
+            .collect();
+        points.sort_unstable();
+        points
+    }
+
+    fn hybrid_worker(table: &KvCacheGroupResidency, worker_id: u64) -> WorkerWithDpRank {
+        let worker = WorkerWithDpRank::new(worker_id, 0);
+        table.declare_layout(ResidencyOwner::worker(worker), true, 1);
+        worker
+    }
+
+    /// A prediction is read from the routing decision until its lifetime
+    /// ends, and only inside the range a lookup asks for.
+    #[test]
+    fn a_prediction_is_read_within_its_lifetime_and_range() {
+        let table = KvCacheGroupResidency::new();
+        let worker = hybrid_worker(&table, 1);
+        let ttl = Duration::from_secs(60);
+        let before = Instant::now();
+        table.predict_checkpoint(worker, 4, ExternalSequenceBlockHash(40), ttl);
+        table.predict_checkpoint(worker, 9, ExternalSequenceBlockHash(90), ttl);
+        let after = Instant::now();
+
+        assert_eq!(
+            predictions_at(&table, worker, 0, 9, after),
+            [(4, 40), (9, 90)]
+        );
+        // The range excludes `above` and includes `end`.
+        assert_eq!(predictions_at(&table, worker, 4, 9, after), [(9, 90)]);
+        assert_eq!(predictions_at(&table, worker, 0, 8, after), [(4, 40)]);
+        assert!(predictions_at(&table, worker, 9, 20, after).is_empty());
+
+        // Each prediction expires `ttl` after it was made, between `before`
+        // and `after`.
+        let last_live = before + ttl - Duration::from_nanos(1);
+        assert_eq!(predictions_at(&table, worker, 0, 9, last_live).len(), 2);
+        assert!(predictions_at(&table, worker, 0, 9, after + ttl).is_empty());
+
+        // Neither a zero lifetime nor position zero predicts anything.
+        let other = hybrid_worker(&table, 2);
+        table.predict_checkpoint(other, 4, ExternalSequenceBlockHash(40), Duration::ZERO);
+        table.predict_checkpoint(other, 0, ExternalSequenceBlockHash(40), ttl);
+        assert!(predictions_at(&table, other, 0, 9, Instant::now()).is_empty());
+        // A worker that is not hybrid gets none either.
+        let dense = WorkerWithDpRank::new(3, 0);
+        table.predict_checkpoint(dense, 4, ExternalSequenceBlockHash(40), ttl);
+        assert!(predictions_at(&table, dense, 0, 9, Instant::now()).is_empty());
+    }
+
+    /// A lookup that ends below a worker's shallowest prediction is told so
+    /// without a read of the prediction map.
+    #[test]
+    fn a_lookup_below_the_shallowest_prediction_skips_the_worker() {
+        let table = KvCacheGroupResidency::new();
+        let worker = hybrid_worker(&table, 1);
+        let ttl = Duration::from_secs(60);
+        assert!(!table.read_view().predicts());
+        assert!(!table.read_view().may_predict_within(worker, usize::MAX));
+
+        table.predict_checkpoint(worker, 9, ExternalSequenceBlockHash(90), ttl);
+        assert!(table.read_view().predicts());
+        assert!(!table.read_view().may_predict_within(worker, 8));
+        assert!(table.read_view().may_predict_within(worker, 9));
+
+        // A shallower prediction lowers the bound.
+        table.predict_checkpoint(worker, 4, ExternalSequenceBlockHash(40), ttl);
+        assert!(!table.read_view().may_predict_within(worker, 3));
+        assert!(table.read_view().may_predict_within(worker, 4));
+
+        // A worker the view does not know has none.
+        let unknown = WorkerWithDpRank::new(2, 0);
+        assert!(!table.read_view().may_predict_within(unknown, usize::MAX));
+    }
+
+    /// A worker keeps its newest predictions up to the bound, one per point,
+    /// and loses them with its checkpoints.
+    #[test]
+    fn predictions_are_bounded_deduplicated_and_dropped_with_the_worker() {
+        let table = KvCacheGroupResidency::new();
+        let worker = hybrid_worker(&table, 1);
+        let ttl = Duration::from_secs(60);
+        let hash = |position: usize| ExternalSequenceBlockHash(position as u64 * 10);
+
+        // The same point again refreshes it.
+        table.predict_checkpoint(worker, 1, hash(1), ttl);
+        table.predict_checkpoint(worker, 1, hash(1), ttl);
+        let now = Instant::now();
+        assert_eq!(
+            predictions_at(&table, worker, 0, usize::MAX, now),
+            [(1, 10)]
+        );
+
+        // One more than the bound drops the oldest, which is position 1.
+        for position in 2..=PREDICTED_PER_WORKER + 1 {
+            table.predict_checkpoint(worker, position, hash(position), ttl);
+        }
+        let now = Instant::now();
+        let kept = predictions_at(&table, worker, 0, usize::MAX, now);
+        assert_eq!(kept.len(), PREDICTED_PER_WORKER);
+        assert_eq!(kept.first(), Some(&(2, 20)));
+        assert_eq!(
+            kept.last(),
+            Some(&(
+                PREDICTED_PER_WORKER + 1,
+                (PREDICTED_PER_WORKER as u64 + 1) * 10
+            ))
+        );
+        // The bound follows the dropped point.
+        assert!(!table.read_view().may_predict_within(worker, 1));
+        assert!(table.read_view().may_predict_within(worker, 2));
+
+        // A cache clear drops the predictions and resets the bound.
+        table.clear_worker(worker);
+        assert!(predictions_at(&table, worker, 0, usize::MAX, Instant::now()).is_empty());
+        assert!(!table.read_view().may_predict_within(worker, usize::MAX));
+        table.predict_checkpoint(worker, 5, hash(5), ttl);
+        assert_eq!(
+            predictions_at(&table, worker, 0, usize::MAX, Instant::now()),
+            [(5, 50)]
+        );
+
+        // So does retiring the worker.
+        table.remove_worker_rank(worker);
+        assert!(predictions_at(&table, worker, 0, usize::MAX, Instant::now()).is_empty());
     }
 }

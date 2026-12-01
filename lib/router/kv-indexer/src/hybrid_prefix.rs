@@ -4,6 +4,7 @@
 use rustc_hash::FxHashMap;
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::time::Instant;
 
 use super::forward_prefix::{ForwardDeviceEvaluator, Pending};
 use super::kv_cache_groups::tier_index;
@@ -467,8 +468,13 @@ impl HybridPrefixEvaluator {
         snapshot: &ResidencyRoutingSnapshot,
         request: Option<&[LocalBlockHash]>,
     ) {
-        // The request's sequence hashes, computed only if a prediction is tried.
+        // Nothing below is paid by a router that has never predicted.
+        let request = request.filter(|_| self.view.predicts());
+        // The clock and the request's sequence hashes, each read or computed
+        // once, and only if some worker has a live prediction in range.
+        let now: OnceCell<Instant> = OnceCell::new();
         let request_chain: OnceCell<Vec<SequenceHash>> = OnceCell::new();
+        let mut predictions = Vec::new();
         // Each hybrid worker's deepest checkpoint within its hits on a tier.
         let mut lower_points = FxHashMap::default();
         for (tier, details) in tiers.iter() {
@@ -512,18 +518,28 @@ impl HybridPrefixEvaluator {
             let reach = (*blocks as usize).min(self.max_blocks);
             if reach > point.position
                 && let Some(request) = request
+                && self.view.may_predict_within(*worker, reach)
             {
-                // The request is hashed only once a live prediction of this
-                // worker is compared with it.
-                let predicted = self.view.predicted_checkpoint(*worker, reach, |position| {
-                    request_chain
-                        .get_or_init(|| compute_seq_hash_for_block(request))
-                        .get(position.checked_sub(1)?)
-                        .map(|hash| ExternalSequenceBlockHash(*hash))
-                });
-                if let Some((position, hash)) = predicted
-                    && position > point.position
-                {
+                predictions.clear();
+                self.view.live_predictions(
+                    *worker,
+                    point.position,
+                    reach,
+                    *now.get_or_init(Instant::now),
+                    &mut predictions,
+                );
+                // The map's guard is released. The request is hashed once a
+                // live prediction is compared with it.
+                let predicted = predictions
+                    .iter()
+                    .filter(|&&(position, hash)| {
+                        request_chain
+                            .get_or_init(|| compute_seq_hash_for_block(request))
+                            .get(position - 1)
+                            .is_some_and(|block| ExternalSequenceBlockHash(*block) == hash)
+                    })
+                    .max_by_key(|&&(position, _)| position);
+                if let Some(&(position, hash)) = predicted {
                     point = Checkpoint { position, hash };
                     predicted_point = true;
                 }

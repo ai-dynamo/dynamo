@@ -106,8 +106,8 @@ impl<'a> ForwardDeviceEvaluator<'a> {
         }
     }
 
-    /// Leave `hybrid_resume_caps` empty. Only a caller that retains transfer
-    /// hints or answers a remote query reads them.
+    /// Leave `hybrid_resume_caps` empty. Only a caller that answers a remote
+    /// query reads them.
     pub(crate) fn omit_caps(&mut self) {
         self.emit_caps = false;
     }

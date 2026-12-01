@@ -800,7 +800,7 @@ impl KvIndexer {
     }
 
     /// Run an owned evidence collector on the indexer thread and return it with the matches.
-    pub async fn find_match_details_with_observer<O: MatchObserver + 'static>(
+    pub(crate) async fn find_match_details_with_observer<O: MatchObserver + 'static>(
         &self,
         sequence: Vec<LocalBlockHash>,
         retain_kv_transfer_chain: bool,

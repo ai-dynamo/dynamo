@@ -227,7 +227,7 @@ pub async fn refresh_overlap<RF: OverlapScoresRefresh + ?Sized>(
 }
 
 /// [`refresh_overlap`] for a request whose engine can reuse at most
-/// `max_reusable_blocks` blocks.
+/// `max_reusable_blocks` blocks. The limit caps hybrid workers only.
 pub async fn refresh_overlap_with_limit<RF: OverlapScoresRefresh + ?Sized>(
     refresher: Option<&RF>,
     refresh_after: Option<Duration>,
