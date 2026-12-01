@@ -328,8 +328,9 @@ the request to. The flag implies `--router-lookup`.
 - The lookup merges the side indexer's scores into the device match. With
   `--recurrent-checkpoints` it then takes the general evaluator, with or
   without host tiers, and credits a hybrid worker up to a predicted checkpoint.
-- `SECS` is wall-clock time and the replay compresses the trace, so a lifetime
-  longer than the replay keeps every prediction for the whole run.
+- `SECS` is wall-clock time and the replay compresses the trace. With a
+  lifetime longer than the replay no prediction expires; a worker still keeps
+  only its 64 newest.
 - `router_lookup.records_decisions` is `true` in the result. The blocks
   credited differ from a run without the flag, so compare `query_service`
   between two builds with the flag set, not between a run with it and one

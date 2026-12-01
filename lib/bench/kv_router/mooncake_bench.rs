@@ -239,6 +239,13 @@ fn validate_args(args: &Args) -> anyhow::Result<()> {
     if args.approx {
         anyhow::bail!("corrected Mooncake replay does not support --approx");
     }
+    if let Some(ttl_secs) = args.router_predicted_ttl_secs
+        && !(ttl_secs.is_finite() && ttl_secs > 0.0)
+    {
+        anyhow::bail!(
+            "--router-predicted-ttl-secs must be a positive number of seconds; got {ttl_secs}"
+        );
+    }
     if args.find_matches_concurrency != 0 {
         anyhow::bail!("corrected Mooncake replay does not support --find-matches-concurrency");
     }

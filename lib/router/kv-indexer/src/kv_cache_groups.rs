@@ -459,7 +459,8 @@ const PREDICTED_PER_WORKER: usize = 64;
 impl CheckpointDirectory {
     /// `shallowest` is the worker's [`WorkerSummary::predicted_from`]. It is
     /// written only under the worker's `predicted` shard guard, here and in
-    /// [`Self::forget_predictions`].
+    /// [`Self::forget_predictions`]. `complete_layout` is the registration's
+    /// [`WorkerSummary::complete_layout`].
     fn predict(
         &self,
         worker: WorkerWithDpRank,
@@ -467,8 +468,16 @@ impl CheckpointDirectory {
         hash: ExternalSequenceBlockHash,
         ttl: Duration,
         shallowest: &AtomicUsize,
+        complete_layout: &AtomicBool,
     ) {
         if ttl.is_zero() || position == 0 {
+            return;
+        }
+        let points = self.predicted.entry(worker);
+        // Under the shard guard: a registration that was retired or closed
+        // cleared this flag first and drops its predictions under this guard
+        // afterwards, so none lands behind that.
+        if !complete_layout.load(Ordering::Relaxed) {
             return;
         }
         // Lookups read this flag's cache line; write it once.
@@ -476,7 +485,7 @@ impl CheckpointDirectory {
             self.predicts.store(true, Ordering::Relaxed);
         }
         let now = Instant::now();
-        let mut points = self.predicted.entry(worker).or_default();
+        let mut points = points.or_default();
         // The shallowest position kept, with the oldest point apart: a full
         // list drops that one. `retain` visits the points oldest first.
         let mut oldest = None;
@@ -886,6 +895,9 @@ struct WorkerSummary {
     /// Expiry leaves it low until the worker's next prediction, which costs
     /// a map read and nothing else.
     predicted_from: Arc<AtomicUsize>,
+    /// The registration's [`OwnerEntry::complete_layout`]: false once it is
+    /// retired or closed, and then it takes no prediction.
+    complete_layout: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -1151,6 +1163,7 @@ impl KvCacheGroupResidency {
                     device_checkpoints: presence.device_checkpoints.clone(),
                     filter_bit: presence.filter_bit,
                     predicted_from: presence.predicted_from.clone(),
+                    complete_layout: presence.published_layout.clone(),
                 },
             );
         }
@@ -1198,6 +1211,11 @@ impl KvCacheGroupResidency {
                 alignment_blocks,
                 "unsupported recurrent checkpoint alignment; the owner gets no checkpoint credit"
             );
+            // No predicted credit either.
+            if let Some(worker) = owner.as_worker() {
+                self.checkpoints
+                    .forget_predictions(worker, &state.predicted_from);
+            }
             let previous = std::mem::take(&mut state.complete_checkpoints);
             self.publish_reset(owner, previous, &state);
         }
@@ -1413,8 +1431,14 @@ impl KvCacheGroupResidency {
         }
         let registry = self.registry.load();
         if let Some(summary) = registry.workers.get(&worker) {
-            self.checkpoints
-                .predict(worker, position, hash, ttl, &summary.predicted_from);
+            self.checkpoints.predict(
+                worker,
+                position,
+                hash,
+                ttl,
+                &summary.predicted_from,
+                &summary.complete_layout,
+            );
         }
     }
 }
@@ -2823,6 +2847,35 @@ mod tests {
         let dense = WorkerWithDpRank::new(3, 0);
         table.predict_checkpoint(dense, 4, ExternalSequenceBlockHash(40), ttl);
         assert!(predictions_at(&table, dense, 0, 9, Instant::now()).is_empty());
+    }
+
+    /// A worker that gets no checkpoint credit gets no predicted credit:
+    /// closing its layout drops its predictions, and it takes none until it
+    /// is declared with a supported alignment again.
+    #[test]
+    fn a_worker_with_a_closed_layout_takes_no_prediction() {
+        let table = KvCacheGroupResidency::new();
+        let worker = hybrid_worker(&table, 1);
+        let owner = ResidencyOwner::worker(worker);
+        let ttl = Duration::from_secs(60);
+        table.predict_checkpoint(worker, 4, ExternalSequenceBlockHash(40), ttl);
+        assert_eq!(
+            predictions_at(&table, worker, 0, 9, Instant::now()),
+            [(4, 40)]
+        );
+
+        table.declare_layout(owner, true, 2);
+        assert!(predictions_at(&table, worker, 0, 9, Instant::now()).is_empty());
+        table.predict_checkpoint(worker, 5, ExternalSequenceBlockHash(50), ttl);
+        assert!(predictions_at(&table, worker, 0, 9, Instant::now()).is_empty());
+        assert!(!table.read_view().may_predict_within(worker, usize::MAX));
+
+        table.declare_layout(owner, true, 1);
+        table.predict_checkpoint(worker, 5, ExternalSequenceBlockHash(50), ttl);
+        assert_eq!(
+            predictions_at(&table, worker, 0, 9, Instant::now()),
+            [(5, 50)]
+        );
     }
 
     /// A lookup that ends below a worker's shallowest prediction is told so
