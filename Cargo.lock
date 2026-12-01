@@ -3778,8 +3778,6 @@ dependencies = [
  "async-trait",
  "dynamo-llm",
  "futures",
- "tokio",
- "tokio-stream",
  "tonic 0.13.1",
 ]
 
@@ -3808,6 +3806,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tonic 0.13.1",
  "tracing",

@@ -5,4 +5,4 @@ SPDX-License-Identifier: Apache-2.0
 
 # `dynamo-triton-mocker`
 
-Mocker-backed implementation of Triton's KServe v2 gRPC API, intended as a drop-in stand-in for `tritonserver` in CI and local development.
+Minimal KServe v2 gRPC mocker used by the Dynamo Triton sidecar tests. Today the service serves a single fixed `ModelInferResponse` and leaves every other RPC `unimplemented`; a fuller Triton mocker should grow in this crate alongside new test scenarios.

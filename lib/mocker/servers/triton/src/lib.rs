@@ -1,31 +1,37 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Mocker-backed implementation of Triton's KServe v2 gRPC API.
+//! Minimal KServe v2 gRPC mocker for the Triton sidecar tests, meant to grow into a fuller Triton mocker.
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use dynamo_llm::grpc::service::kserve::inference;
-use dynamo_llm::grpc::service::kserve::inference::grpc_inference_service_server::{
-    GrpcInferenceService, GrpcInferenceServiceServer,
-};
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-use tokio_stream::wrappers::TcpListenerStream;
+use dynamo_llm::grpc::service::kserve::inference::grpc_inference_service_server::GrpcInferenceService;
 use tonic::{Request, Response, Status};
 
-/// Returns one canned `ModelInfer` response; unused RPCs stay `unimplemented`.
-pub struct MockTriton {
-    response: inference::ModelInferResponse,
+/// Fixed responses the service hands back; grow as more behaviors are mocked.
+#[derive(Debug, Default, Clone)]
+pub struct TritonMockerConfig {
+    pub model_infer_response: inference::ModelInferResponse,
 }
 
-impl MockTriton {
-    pub fn new(response: inference::ModelInferResponse) -> Self {
-        Self { response }
+/// Tonic service that serves `TritonMockerConfig` over KServe v2 gRPC.
+#[derive(Clone)]
+pub struct TritonMockerService {
+    config: Arc<TritonMockerConfig>,
+}
+
+impl TritonMockerService {
+    pub fn new(config: TritonMockerConfig) -> Self {
+        Self {
+            config: Arc::new(config),
+        }
     }
 }
 
 #[async_trait]
-impl GrpcInferenceService for MockTriton {
+impl GrpcInferenceService for TritonMockerService {
     async fn server_live(
         &self,
         _r: Request<inference::ServerLiveRequest>,
@@ -50,7 +56,7 @@ impl GrpcInferenceService for MockTriton {
         &self,
         _r: Request<inference::ModelInferRequest>,
     ) -> Result<Response<inference::ModelInferResponse>, Status> {
-        Ok(Response::new(self.response.clone()))
+        Ok(Response::new(self.config.model_infer_response.clone()))
     }
     async fn model_metadata(
         &self,
@@ -78,21 +84,4 @@ impl GrpcInferenceService for MockTriton {
     ) -> Result<Response<inference::RepositoryIndexResponse>, Status> {
         Err(Status::unimplemented("repository_index"))
     }
-}
-
-/// Spawn a mocker on a free local port; drop the returned sender to shut it down.
-pub async fn serve_mock(response: inference::ModelInferResponse) -> (String, oneshot::Sender<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(GrpcInferenceServiceServer::new(MockTriton::new(response)))
-            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
-                let _ = stop_rx.await;
-            })
-            .await
-            .unwrap();
-    });
-    (endpoint, stop_tx)
 }

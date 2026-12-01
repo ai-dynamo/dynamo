@@ -48,3 +48,4 @@ protox = "0.9"
 dynamo-backend-common = { workspace = true, features = ["testing"] }
 dynamo-triton-mocker = { path = "../../mocker/servers/triton" }
 tempfile = { workspace = true }
+tokio-stream = { workspace = true, features = ["net"] }

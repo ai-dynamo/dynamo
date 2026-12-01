@@ -225,16 +225,40 @@ mod tests {
     mod grpc_transport {
         use dynamo_backend_common::RawEngine;
         use dynamo_llm::grpc::service::kserve::inference;
+        use dynamo_llm::grpc::service::kserve::inference::grpc_inference_service_server::GrpcInferenceServiceServer;
         use dynamo_llm::protocols::tensor::{FlattenTensor, NvCreateTensorResponse};
         use dynamo_sidecar_common::GrpcEndpoint;
-        use dynamo_triton_mocker::serve_mock;
+        use dynamo_triton_mocker::{TritonMockerConfig, TritonMockerService};
         use futures::StreamExt;
+        use tokio::net::TcpListener;
         use tokio::sync::oneshot;
+        use tokio_stream::wrappers::TcpListenerStream;
 
         use super::{context, engine, request};
         use crate::client::TritonClient;
         use crate::grpc::GrpcClient;
         use crate::http::tests::transport;
+
+        async fn serve_mock(
+            response: inference::ModelInferResponse,
+        ) -> (String, oneshot::Sender<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let service = TritonMockerService::new(TritonMockerConfig {
+                model_infer_response: response,
+            });
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(GrpcInferenceServiceServer::new(service))
+                    .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                        let _ = stop_rx.await;
+                    })
+                    .await
+                    .unwrap();
+            });
+            (endpoint, stop_tx)
+        }
 
         async fn grpc_client(
             response: inference::ModelInferResponse,

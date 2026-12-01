@@ -9,7 +9,7 @@ authors.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "Mocker-backed implementation of Triton's KServe v2 gRPC API"
+description = "Minimal KServe v2 gRPC mocker used by the Dynamo Triton sidecar tests"
 readme = "README.md"
 
 [dependencies]
@@ -17,6 +17,4 @@ dynamo-llm = { workspace = true }
 
 async-trait = { workspace = true }
 futures = { workspace = true }
-tokio = { workspace = true }
-tokio-stream = { workspace = true, features = ["net"] }
 tonic = { workspace = true }
