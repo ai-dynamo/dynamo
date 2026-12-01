@@ -285,6 +285,10 @@ impl TrtllmEngine {
     /// Build the engine and the worker configuration that serves it, then
     /// connect to TensorRT-LLM and wait for its model information, up to
     /// `transport.startup_deadline`.
+    ///
+    /// This does not ask which node `options.endpoint` is, and an engine
+    /// connected to a follower fails in `start`. For an engine that can span
+    /// nodes, use [`TrtllmNode::connect`](crate::TrtllmNode::connect).
     pub async fn connect(
         options: TrtllmEngineOptions,
     ) -> Result<(Self, WorkerConfig), DynamoError> {
@@ -357,7 +361,7 @@ impl LLMEngine for TrtllmEngine {
                 let node = crate::node::NodeMetadata::from_info(Some(&server))?;
                 if node.as_ref().is_some_and(|node| !node.leader) {
                     return Err(client::protocol_error(
-                        "Follower endpoint cannot serve inference; use the automatic sidecar launcher",
+                        "Follower endpoint cannot serve inference; connect a multi-node engine with TrtllmNode::connect",
                     ));
                 }
                 let metadata = server.extra.unwrap_or_default().fields;
