@@ -7,7 +7,6 @@
 //! distributed LLM inference solutions.
 
 pub mod admission_gate;
-pub mod backend;
 mod chat_input;
 pub mod common;
 mod direct_zmq_fan_in;
@@ -29,7 +28,6 @@ pub mod migration;
 pub mod mocker;
 pub mod namespace;
 pub mod pool_relay;
-pub mod preprocessor;
 mod routing_policy;
 pub mod session_affinity;
 pub use dynamo_tokenizers as tokenizers;

@@ -120,7 +120,7 @@ fn test_mistral_native_checkpoint_serves_on_the_rust_frontend() {
     assert_eq!(ids.token_ids().iter().filter(|&&id| id == 3).count(), 1);
 
     let dynamo_renderer::PromptFormatter::OAI(formatter) =
-        dynamo_llm::preprocessor::prompt::prompt_formatter_from_mdc(&mdc).unwrap();
+        dynamo_preprocessor::prompt::prompt_formatter_from_mdc(&mdc).unwrap();
     assert!(formatter.renders_continuation_natively());
     let mut request: dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest =
         serde_json::from_value(serde_json::json!({
@@ -159,7 +159,7 @@ fn native_selection_preserves_dual_format_metadata() {
             assert_eq!(&ids.token_ids()[..2], &[1, 3]);
             assert_eq!(ids.token_ids().iter().filter(|&&id| id == 3).count(), 1);
             let dynamo_renderer::PromptFormatter::OAI(formatter) =
-                dynamo_llm::preprocessor::prompt::prompt_formatter_from_mdc(&card).unwrap();
+                dynamo_preprocessor::prompt::prompt_formatter_from_mdc(&card).unwrap();
             let request = serde_json::from_value::<
                 dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest,
             >(

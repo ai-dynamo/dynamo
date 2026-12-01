@@ -1323,8 +1323,8 @@ async fn resolve_routing_image_token_id(
     model: &DiscoveredModel,
     startup_deadline: Instant,
 ) -> Option<u32> {
-    use dynamo_llm::preprocessor::mm_routing::image::resolve_exact_routing_image_token_id;
     use dynamo_model_card::local_model::LocalModel;
+    use dynamo_preprocessor::mm_routing::image::resolve_exact_routing_image_token_id;
     use std::path::PathBuf;
     use tokio::time::timeout_at;
 

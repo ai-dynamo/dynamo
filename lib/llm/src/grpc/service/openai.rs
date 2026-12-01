@@ -106,7 +106,7 @@ pub async fn completion_response_stream(
     );
 
     let mut response_collector = inflight_guard.response_collector();
-    crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
+    dynamo_preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     // prepare to process any annotations
     let annotations = request.annotations();

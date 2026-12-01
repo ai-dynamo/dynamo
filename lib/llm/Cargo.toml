@@ -14,28 +14,23 @@ description = "Dynamo LLM Library"
 [features]
 default = []
 
-testing-nixl = ["dynamo-memory/testing-nixl"]
+testing-nixl = ["dynamo-preprocessor/testing-nixl"]
 # Forward the NVTX feature to dynamo-runtime (build with --features nvtx or dynamo-llm/nvtx)
 nvtx = ["dynamo-runtime/nvtx"]
 integration = ["dynamo-runtime/integration"]
-media-ffmpeg = ["dep:video-rs", "dep:ffmpeg-next", "dep:memfile", "dynamo-model-card/media-ffmpeg"]
+# Frontend video decoding, which lives in dynamo-preprocessor; that crate turns on the
+# matching feature of the model card.
+media-ffmpeg = ["dynamo-preprocessor/media-ffmpeg"]
 bench = ["dynamo-kv-router/bench"]
 # Pull-only CKF Relay stats and snapshots. Keep this separate from `metrics`, which
 # is enabled by normal `dynamo-llm` builds and must not retain diagnostic hot-path work.
 ckf-diagnostics = []
 kv-router-stress = ["dep:clap", "dep:indicatif", "bench"]
-mm-routing = ["dep:dynamo-multimodal", "dep:llm-multimodal", "dep:llm-tokenizer"]
+# Multimodal-aware KV routing info, which the preprocessor in dynamo-preprocessor builds.
+mm-routing = ["dynamo-preprocessor/mm-routing"]
 request-trace-bench = ["dynamo-telemetry/request-trace-bench"]
 # S3 destination for the request-trace sink, which lives in dynamo-telemetry.
 request-trace-s3 = ["dynamo-telemetry/request-trace-s3"]
-
-[[bench]]
-name = "tokenizer_simple"
-harness = false
-
-[[bench]]
-name = "tokenizer_dataset"
-harness = false
 
 [[bench]]
 name = "kv_router_bench"
@@ -47,19 +42,11 @@ name = "request_trace_finish_metadata"
 harness = false
 required-features = ["request-trace-bench"]
 
-[[bench]]
-name = "image_decode"
-harness = false
-
-[[bench]]
-name = "video_decode"
-harness = false
-required-features = ["media-ffmpeg"]
-
 [dependencies]
 dynamo-metrics = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }
 dynamo-model-card = { workspace = true }
+dynamo-preprocessor = { workspace = true }
 dynamo-router-policies = { workspace = true }
 # repo
 dynamo-http-server = { workspace = true }
@@ -80,7 +67,6 @@ dynamo-session-affinity = { workspace = true }
 dynamo-slot-tracker = { workspace = true }
 dynamo-telemetry = { workspace = true }
 dynamo-worker-selection = { workspace = true }
-dynamo-memory = { workspace = true }
 dynamo-mocker = { workspace = true, features = ["zmq-events"] }
 dynamo-rl = { workspace = true }
 dynamo-runtime = { workspace = true }
@@ -94,7 +80,6 @@ arc-swap = "1.9.1"
 dynamo-protocols = { workspace = true, features = ["protocol-schema"] }
 dynamo-decisions = { workspace = true }
 dynamo-parsers = { workspace = true }
-dynamo-parsers-v2 = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 async-nats = { workspace = true }
@@ -102,15 +87,11 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 dashmap = { workspace = true }
 derive_builder = { workspace = true }
-either = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }
 half = { version = "2", features = ["serde", "num-traits"] }
 http-body-util = "0.1"
-ipnet = { workspace = true }
 libc = { workspace = true }
-lru = { workspace = true }
-moka = { workspace = true }
 oneshot = { workspace = true }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }
@@ -141,9 +122,6 @@ dialoguer = { version = "0.11", default-features = false, features = [
   "editor",
   "history",
 ] }
-
-# media (zlib compression for NIXL metadata)
-flate2 = { version = "1" }
 
 # kv_router_bench
 clap = { version = "4.5.49", features = ["derive"], optional = true }
@@ -176,51 +154,17 @@ tokenizers = { version = "0.23.2", default-features = false, features = [
   "rustls-tls",
 ] }
 
-# backend
-galil-seiferas = { version = "0.1" }
-
-# preprocessor
-# "preserve_order" backs minijinja's object values with IndexMap instead of
-# BTreeMap, so JSON object keys survive template rendering in client order.
-# Without it, tool schemas and tool-call arguments render with keys sorted
-# alphabetically, diverging from Python frontends (vLLM/SGLang) which preserve
-# dict insertion order. serde_json already has its preserve_order enabled by
-# dynamo-renderer; minijinja's map is the remaining sort point.
-minijinja = { version = "2.21.0", features = ["loader", "loop_controls", "preserve_order"] }
-
 # media loading in the preprocessor
 reqwest = { workspace = true }
 base64 = { version = "0.22" }
 image = { version = "0.25", features = ["serde"] }
-libloading = "0.8"
-# Track the in-tree FFmpeg major (container/context.yaml ffmpeg_version): these
-# bind the system libraries, and video-rs 0.13 requires ffmpeg-next =9.1.0.
-video-rs = { version = "0.13.0", optional = true }
-ffmpeg-next = { version = "9.1.0", optional = true }
-memfile = { version = "0.3.2", optional = true }
-tokio-rayon = {version = "2" }
-ndarray = { version = "0.16" }
 
 # Publishers
 rmp-serde = "1.3"
 
-# Pure-Rust per-VLM-family image preprocessor token-count, used by the
-# `mm-routing` feature for MM-aware KV routing. Pinned to an exact
-# version because per-image token-count math (`calculate_num_tokens`)
-# can change between minor releases as new models are added or
-# smart-resize parameters are tuned. Bumping should be a deliberate,
-# reviewed step paired with re-running our golden cross-check against
-# `transformers`.
-llm-multimodal = { version = "=1.9.0", optional = true }
-# GLM's metadata-only planner; no parallel pixel processing is needed for routing.
-dynamo-multimodal = { version = "=0.2.2", default-features = false, optional = true }
-# Companion to llm-multimodal: provides `HuggingFaceTokenizer` so the
-# model_dir's `tokenizer.json` can be passed to the
-# `ModelRegistry::lookup` for image-placeholder token-id resolution.
-llm-tokenizer = { version = "=1.6.0", optional = true }
-
 [dev-dependencies]
 dynamo-frontend-protocols = { workspace = true, features = ["testing"] }
+dynamo-preprocessor = { workspace = true, features = ["testing"] }
 dynamo-lora = { workspace = true, features = ["testing"] }
 dynamo-kv-router = { workspace = true, features = ["testing"] }
 dynamo-runtime = { workspace = true, features = ["testing"] }

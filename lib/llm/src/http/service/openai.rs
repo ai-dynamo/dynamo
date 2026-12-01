@@ -55,10 +55,6 @@ use super::{
     response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders},
     service_v2::{self, BackendErrorCheck},
 };
-use crate::preprocessor::{
-    PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
-    decode_base64_to_floats,
-};
 use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::input_trigger::{
     classify_chat_request, classify_completion_request, classify_response_request,
@@ -106,6 +102,10 @@ use dynamo_frontend_protocols::{
 use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
 use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType};
 use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
+use dynamo_preprocessor::{
+    PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
+    decode_base64_to_floats,
+};
 use dynamo_protocols::types::ChatCompletionMessageContent;
 use dynamo_protocols::types::ChatCompletionMessageToolCallChunk;
 use dynamo_protocols::types::ChatCompletionStreamResponseDelta;
@@ -416,7 +416,7 @@ pub(super) fn media_refusal(
     request: &NvCreateChatCompletionRequest,
 ) -> Option<MediaRefusal> {
     media_refusal_for_content_type(state, || {
-        crate::preprocessor::request_media_content_types(&request.inner.messages)
+        dynamo_preprocessor::request_media_content_types(&request.inner.messages)
             .first()
             .copied()
     })
@@ -1505,7 +1505,7 @@ async fn completions_single(
     drop(nvtx_lookup);
 
     let mut response_collector = inflight_guard.response_collector();
-    crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
+    dynamo_preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     // prepare to process any annotations
     let annotations = request.annotations();
@@ -1852,7 +1852,7 @@ async fn completions_batch(
         );
         copy_context_metadata(&request, &mut single_request_context);
         // The preprocessor adds each prompt's tokens to the one tracked request.
-        crate::preprocessor::request_metrics::attach(
+        dynamo_preprocessor::request_metrics::attach(
             inflight_guard.request_metrics(),
             &mut single_request_context,
         );
@@ -2114,7 +2114,7 @@ async fn embeddings(
     let mut response_collector = inflight.response_collector();
     let model_name = model.to_string();
 
-    crate::preprocessor::request_metrics::attach(inflight.request_metrics(), &mut request);
+    dynamo_preprocessor::request_metrics::attach(inflight.request_metrics(), &mut request);
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
@@ -4344,7 +4344,7 @@ async fn chat_completions(
     let nvtx_lookup = dynamo_nvtx_range!("frontend.http.chat.engine_lookup");
     // Text-input WorkerSets never run the preprocessor gate, so admit custom
     // content only where a WorkerSet advertises it.
-    let (engine, parsing_options) = if crate::preprocessor::has_custom_content(request.content()) {
+    let (engine, parsing_options) = if dynamo_preprocessor::has_custom_content(request.content()) {
         state
             .manager()
             .get_chat_completions_engine_with_parsing_for_capability(
@@ -4361,8 +4361,8 @@ async fn chat_completions(
     .and_then(|selected| {
         selected.ok_or_else(|| {
             ErrorMessage::from_anyhow(
-                invalid_argument(crate::preprocessor::CUSTOM_CONTENT_UNSUPPORTED).into(),
-                crate::preprocessor::CUSTOM_CONTENT_UNSUPPORTED,
+                invalid_argument(dynamo_preprocessor::CUSTOM_CONTENT_UNSUPPORTED).into(),
+                dynamo_preprocessor::CUSTOM_CONTENT_UNSUPPORTED,
             )
         })
     })
@@ -4374,7 +4374,7 @@ async fn chat_completions(
     // Beam route, before generic validation (which rejects what this normalizes): a
     // legacy `builtin_tools` declaration is promoted into `tools` (see
     // `tool_choice::declare_legacy_builtin_tools_for_beam`).
-    crate::preprocessor::tool_choice::declare_legacy_builtin_tools_for_beam(
+    dynamo_preprocessor::tool_choice::declare_legacy_builtin_tools_for_beam(
         &mut request,
         parsing_options.tool_call_parser.as_deref(),
         parsing_options.reasoning_parser.as_deref(),
@@ -4420,7 +4420,7 @@ async fn chat_completions(
     // Any force_nonempty_content=true request: surface reasoning as content when
     // the turn produced none. See `wants_reasoning_as_content_when_empty`.
     let move_reasoning_to_content_when_empty =
-        crate::preprocessor::OpenAIPreprocessor::wants_reasoning_as_content_when_empty(
+        dynamo_preprocessor::OpenAIPreprocessor::wants_reasoning_as_content_when_empty(
             request.chat_template_args.as_ref(),
         );
     let parsing_options = parsing_options
@@ -4433,7 +4433,7 @@ async fn chat_completions(
         request_stream_can_defer_all_output(&parsing_options, request.chat_template_args.as_ref());
 
     let mut response_collector = inflight_guard.response_collector();
-    crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
+    dynamo_preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     let annotations = request.annotations();
 
@@ -4807,7 +4807,7 @@ fn request_stream_can_defer_all_output(
     parsing_options: &ParsingOptions,
     chat_template_args: Option<&HashMap<String, serde_json::Value>>,
 ) -> bool {
-    crate::preprocessor::OpenAIPreprocessor::stream_can_defer_all_output(
+    dynamo_preprocessor::OpenAIPreprocessor::stream_can_defer_all_output(
         parsing_options.tool_call_parser.as_deref(),
         parsing_options.reasoning_parser.as_deref(),
         chat_template_args,
@@ -5272,7 +5272,7 @@ async fn responses(
     // `wants_reasoning_as_content_when_empty`, but the aggregating branch reads
     // this flag instead.
     let move_reasoning_to_content_when_empty =
-        crate::preprocessor::OpenAIPreprocessor::wants_reasoning_as_content_when_empty(
+        dynamo_preprocessor::OpenAIPreprocessor::wants_reasoning_as_content_when_empty(
             request.chat_template_args.as_ref(),
         );
     let parsing_options = parsing_options
@@ -5286,7 +5286,7 @@ async fn responses(
         request_stream_can_defer_all_output(&parsing_options, request.chat_template_args.as_ref());
 
     let mut response_collector = inflight_guard.response_collector();
-    crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
+    dynamo_preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     tracing::trace!("Issuing generate call for responses");
 
