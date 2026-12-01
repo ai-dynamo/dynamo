@@ -18,6 +18,9 @@ dynamo-sglang-generate = { workspace = true }
 dynamo-vllm-generate = { workspace = true }
 
 [dev-dependencies]
+dynamo-metrics = { workspace = true }
+dynamo-frontend-protocols = { workspace = true }
+dynamo-model-card = { workspace = true }
 dynamo-sglang-generate = { workspace = true, features = ["testkit"] }
 dynamo-runtime = { workspace = true }
 axum = { workspace = true }
