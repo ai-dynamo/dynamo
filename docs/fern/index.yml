@@ -98,7 +98,6 @@ navigation:
       - section: Kubernetes
         slug: kubernetes
         icon: fa-brands fa-kubernetes
-        collapsed: open-by-default
         contents:
           - section: Getting Started
             slug: getting-started
@@ -277,7 +276,6 @@ navigation:
       - section: Local
         slug: cli
         icon: fa-solid fa-laptop
-        collapsed: true
         contents:
           - section: Getting Started
             slug: getting-started
