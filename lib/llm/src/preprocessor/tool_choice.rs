@@ -1165,7 +1165,6 @@ mod tests {
                 let preprocessor = preprocessor("kimi_k3", mode);
                 let request = request(json!({"response_format": format, "tool_choice": choice}));
 
-                // Thinking enabled on non-gating backend (TRT-LLM): wrap in reasoning tag.
                 let mut common = preprocessed_request();
                 common
                     .sampling_options
@@ -1223,7 +1222,6 @@ mod tests {
         let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/data/sample-models/mock-llama-3.1-8b-instruct");
 
-        // vLLM-like backend (`excludes_reasoning = true`): keep engine-gated bare JSON.
         let mut mdc_vllm = ModelDeploymentCard::load_from_disk(&model_path, None).unwrap();
         mdc_vllm.runtime_config.tool_call_parser = Some("kimi_k3".to_string());
         mdc_vllm.runtime_config.reasoning_parser = Some("kimi_k3".to_string());
@@ -1249,7 +1247,6 @@ mod tests {
         assert_eq!(guided.json, Some(schema.clone()));
         assert!(guided.structural_tag.is_none());
 
-        // SGLang-like backend (`reasoning_gate = true` + `require_reasoning = true`): keep bare JSON.
         let mut mdc_sglang = ModelDeploymentCard::load_from_disk(&model_path, None).unwrap();
         mdc_sglang.runtime_config.tool_call_parser = Some("kimi_k3".to_string());
         mdc_sglang.runtime_config.reasoning_parser = Some("kimi_k3".to_string());
