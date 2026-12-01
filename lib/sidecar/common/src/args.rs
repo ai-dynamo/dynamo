@@ -100,14 +100,24 @@ pub struct GrpcTransportConfig {
 }
 
 impl GrpcTransportConfig {
-    /// Reject a zero retry interval, which the sidecar's flags cannot produce
-    /// and a typed caller can, and which retries without a pause until the
-    /// startup deadline; and a startup deadline the clock cannot represent.
+    /// Reject a zero retry interval, connect-attempt timeout or startup
+    /// deadline, which the sidecar's flags cannot produce and a typed caller
+    /// can; and a startup deadline the clock cannot represent. A zero retry
+    /// interval would retry without a pause until the startup deadline. A zero
+    /// connect-attempt timeout leaves each TCP connect a race against an
+    /// immediate timer, and is also the engines' Abort and health-watch
+    /// timeout.
     pub fn validate(&self) -> Result<(), DynamoError> {
-        if self.retry_interval.is_zero() {
-            return Err(invalid_argument(
-                "`transport.retry_interval` must be greater than zero",
-            ));
+        for (field, value) in [
+            ("retry_interval", self.retry_interval),
+            ("connect_attempt_timeout", self.connect_attempt_timeout),
+            ("startup_deadline", self.startup_deadline),
+        ] {
+            if value.is_zero() {
+                return Err(invalid_argument(format!(
+                    "`transport.{field}` must be greater than zero"
+                )));
+            }
         }
         crate::startup_deadline(self.startup_deadline)?;
         Ok(())
@@ -140,15 +150,36 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_retry_interval_is_rejected() {
+    fn a_zero_duration_is_rejected() {
         GrpcTransportConfig::default().validate().unwrap();
-        let error = GrpcTransportConfig {
-            retry_interval: Duration::ZERO,
-            ..Default::default()
+        let zero = Duration::ZERO;
+        let defaults = GrpcTransportConfig::default();
+        for (field, config) in [
+            (
+                "retry_interval",
+                GrpcTransportConfig {
+                    retry_interval: zero,
+                    ..defaults
+                },
+            ),
+            (
+                "connect_attempt_timeout",
+                GrpcTransportConfig {
+                    connect_attempt_timeout: zero,
+                    ..defaults
+                },
+            ),
+            (
+                "startup_deadline",
+                GrpcTransportConfig {
+                    startup_deadline: zero,
+                    ..defaults
+                },
+            ),
+        ] {
+            let error = config.validate().unwrap_err();
+            assert!(error.to_string().contains(field), "{field}: {error}");
         }
-        .validate()
-        .unwrap_err();
-        assert!(error.to_string().contains("retry_interval"), "{error}");
     }
 
     #[test]
