@@ -233,7 +233,8 @@ async def test_build_mm_items_routes_video_to_video_data():
 
 
 @pytest.mark.asyncio
-async def test_multimodal_prefill_starts_before_returning_bootstrap():
+@pytest.mark.parametrize("score_rid", [None, "private-monitor-id"])
+async def test_multimodal_prefill_starts_before_returning_bootstrap(score_rid):
     handler = MultimodalPrefillWorkerHandler.__new__(MultimodalPrefillWorkerHandler)
     handler.bootstrap_host = "prefill-host"
     handler.bootstrap_port = 1234
@@ -260,13 +261,14 @@ async def test_multimodal_prefill_starts_before_returning_bootstrap():
     handler._wait_for_request_registration = wait_for_registration
     handler._cancellation_monitor = _never_cancels
 
-    request = SimpleNamespace(sampling_params={})
+    expected_rid = score_rid or "request-id"
+    request = SimpleNamespace(sampling_params={}, score_rid=score_rid)
     stream = handler.generate(request, _FakeContext("request-id"))
     bootstrap = json.loads(await anext(stream))
 
     assert events == [
-        ("start", 17, "request-id"),
-        ("registered", "request-id"),
+        ("start", 17, expected_rid),
+        ("registered", expected_rid),
         ("iterate", None),
     ]
     assert bootstrap == {
@@ -278,8 +280,8 @@ async def test_multimodal_prefill_starts_before_returning_bootstrap():
     with pytest.raises(StopAsyncIteration):
         await anext(stream)
     assert events == [
-        ("start", 17, "request-id"),
-        ("registered", "request-id"),
+        ("start", 17, expected_rid),
+        ("registered", expected_rid),
         ("iterate", None),
     ]
 
@@ -396,7 +398,7 @@ async def test_multimodal_prefill_propagates_invalid_request_errors():
     handler._start_prefill_or_cancel = reject_request
 
     stream = handler.generate(
-        SimpleNamespace(sampling_params={}), _FakeContext("request-id")
+        SimpleNamespace(sampling_params={}, score_rid=None), _FakeContext("request-id")
     )
     with pytest.raises(InvalidArgument, match="thinking_token_budget"):
         await anext(stream)
@@ -517,7 +519,7 @@ async def test_multimodal_prefill_cancellation_awaits_consumer_cleanup():
     handler._wait_for_request_registration = wait_for_registration
     handler._cancellation_monitor = _never_cancels
 
-    request = SimpleNamespace(sampling_params={})
+    request = SimpleNamespace(sampling_params={}, score_rid=None)
     stream = handler.generate(request, _FakeContext("request-id"))
     await anext(stream)
     await stream.aclose()

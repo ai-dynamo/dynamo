@@ -295,12 +295,12 @@ async def test_multimodal_worker_emits_the_generating_handle_once(
         server_args=SimpleNamespace(activation_monitor_sidecar_probes=["test"])
     )
     handler.embeddings_processor = None
-    handler._get_bootstrap_from_prefill = AsyncMock(
-        return_value={
-            "bootstrap_host": "test",
-            "bootstrap_port": 1,
-            "bootstrap_room": 2,
-        }
+
+    async def bootstrap():
+        yield {"bootstrap_host": "test", "bootstrap_port": 1, "bootstrap_room": 2}
+
+    handler.prefill_client = SimpleNamespace(
+        generate=AsyncMock(return_value=bootstrap())
     )
 
     async def chunks():
@@ -326,8 +326,11 @@ async def test_multimodal_worker_emits_the_generating_handle_once(
     ]
     assert [frame["token_ids"] for frame in frames] == [[7], [8]]
     rid = handler.engine.async_generate.await_args.kwargs["rid"]
-    assert rid and rid != "public-trace"
     assert [frame.get("engine_data") for frame in frames] == [
         {"monitor_scores_handle": {"owner": "zone-a", "rid": rid}},
         None,
     ]
+    assert rid and rid != "public-trace"
+    if disaggregated:
+        forwarded = json.loads(handler.prefill_client.generate.await_args.args[0])
+        assert forwarded["score_rid"] == rid
