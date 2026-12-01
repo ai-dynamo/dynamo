@@ -11,18 +11,19 @@
 
 use std::collections::BTreeMap;
 
-use dynamo_llm::protocols::common::StopConditions;
+use dynamo_frontend_protocols::worker::StopConditions;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::response_merge::RuleSet;
 
-/// The `migration` section of `merge_rules.json`.
+/// The part of `merge_rules.json` that admission reads.
 #[derive(Deserialize)]
 struct RulesFile {
     migration: MigrationRules,
 }
 
+/// The `migration` section of `merge_rules.json`.
 #[derive(Deserialize)]
 struct MigrationRules {
     /// Fields whose engine state a retry cannot rebuild, unless at default.
@@ -40,7 +41,7 @@ struct Blocking {
 
 /// Where a field lives in a request, as unescaped path segments.
 struct Location {
-    in_sampling: bool,
+    is_sampling: bool,
     path: Vec<String>,
 }
 
@@ -51,14 +52,15 @@ impl Location {
             .split('/')
             .map(|key| key.replace("~1", "/").replace("~0", "~"))
             .collect();
-        let in_sampling = path.len() > 1 && path[0] == "sampling_params";
-        if in_sampling {
+        let is_sampling = path.len() > 1 && path[0] == "sampling_params";
+        if is_sampling {
             path.remove(0);
         }
-        Some(Self { in_sampling, path })
+        Some(Self { is_sampling, path })
     }
 }
 
+/// The request-side migration rules, parsed once.
 pub(super) struct RequestRules {
     blocking: Vec<Blocking>,
     retry_without_prompt_outputs: Map<String, Value>,
@@ -126,7 +128,7 @@ impl<'a> Effective<'a> {
 
     fn get(&self, location: &Location) -> Option<&'a Value> {
         let (first, rest) = location.path.split_first()?;
-        let value = if location.in_sampling {
+        let value = if location.is_sampling {
             self.sampling_field(first)?
         } else {
             self.body.get(first)?

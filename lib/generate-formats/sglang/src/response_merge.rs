@@ -17,7 +17,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use dynamo_llm::protocols::response_merge::PrefillNeed;
+use dynamo_frontend_protocols::response_merge::PrefillNeed;
 
 use crate::{ClientCodec, Native};
 
@@ -797,11 +797,11 @@ mod tests {
         /// its type.
         #[test]
         fn unary_keeps_prompt_values_over_later_empty_ones(text in ".{1,20}") {
-            let rules = RuleSet::new([
+            let rules = Arc::new(RuleSet::new([
                 ("/meta/prompt".into(), FieldClass::Prompt),
-            ], PrefillFlags::default());
+            ], PrefillFlags::default()));
             for empty in [json!(""), json!([]), Value::Null] {
-                let mut assembler = Assembler::new(Arc::new(rules.extend([], PrefillFlags::default())), false);
+                let mut assembler = Assembler::new(rules.clone(), false);
                 assembler.push(json!({"meta": {"prompt": text}, "output_ids": [1]}));
                 assembler.push(json!({"meta": {"prompt": empty}, "output_ids": [2]}));
                 let response = assembler.finish().unwrap();

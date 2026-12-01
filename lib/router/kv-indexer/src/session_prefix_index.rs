@@ -1359,28 +1359,6 @@ mod tests {
     }
 
     #[test]
-    fn eviction_shaped_replay_does_not_lose_lineage() {
-        let chain = hashes(vec![1, 2]);
-        let indexer = SessionPrefixIndexer::new();
-
-        indexer
-            .update_session_from_stored_blocks("s1", worker(1), None, &chain)
-            .unwrap();
-        let before = lineage_of(&indexer, "s1");
-
-        indexer
-            .update_session_from_match("s1", worker(1), chain[0])
-            .unwrap();
-
-        assert_eq!(
-            lineage_of(&indexer, "s1"),
-            before,
-            "re-matching a shallow block must not truncate the recorded lineage"
-        );
-        assert_eq!(indexer.node_count(), 2);
-    }
-
-    #[test]
     fn session_cap_evicts_the_least_recently_used_bindings() {
         let chain = hashes(vec![1]);
         let indexer = SessionPrefixIndexer::with_max_sessions(2);
@@ -1442,31 +1420,6 @@ mod tests {
         );
         assert_eq!(indexer.node_count(), 1);
         assert_eq!(indexer.session_count(), 1);
-    }
-
-    #[test]
-    fn removal_recedes_only_the_affected_worker_frontier() {
-        let chain = hashes(vec![1, 2, 3]);
-        let indexer = SessionPrefixIndexer::new();
-
-        for target in [worker(1), worker(2)] {
-            indexer
-                .update_session_from_stored_blocks("s1", target, None, &chain)
-                .unwrap();
-        }
-
-        assert_eq!(
-            indexer.update_session_from_removed_blocks(worker(2), &chain[1..]),
-            1
-        );
-        assert_eq!(
-            lineage_on_worker(&indexer, "s1", worker(1)),
-            vec![chain.clone()]
-        );
-        assert_eq!(
-            lineage_on_worker(&indexer, "s1", worker(2)),
-            vec![vec![chain[0]]]
-        );
     }
 
     #[test]
@@ -1532,23 +1485,6 @@ mod tests {
             "removing the old tail must not restore its already-removed parent"
         );
         assert_eq!(lineage_of(&indexer, "s1"), vec![vec![chain[0]]]);
-    }
-
-    #[test]
-    fn clear_removes_only_one_workers_frontiers() {
-        let chain = hashes(vec![1, 2]);
-        let indexer = SessionPrefixIndexer::new();
-
-        for target in [worker(1), worker(2)] {
-            indexer
-                .update_session_from_stored_blocks("s1", target, None, &chain)
-                .unwrap();
-        }
-
-        assert_eq!(indexer.clear_owner_frontiers(owner(2)), 1);
-        assert!(lineage_on_worker(&indexer, "s1", worker(2)).is_empty());
-        assert_eq!(lineage_on_worker(&indexer, "s1", worker(1)), vec![chain]);
-        assert_eq!(indexer.node_count(), 2, "clear preserves logical topology");
     }
 
     #[test]

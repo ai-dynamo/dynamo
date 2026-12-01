@@ -77,6 +77,7 @@ impl<
                     }
                     self.eligibility.with(
                         &request,
+                        request.affinity_target,
                         &self.workers_with_configs,
                         &self.gate_full_ranks,
                         false,
