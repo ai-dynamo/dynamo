@@ -5,7 +5,8 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use clap::Args;
-use dynamo_backend_common::CommonArgs;
+use dynamo_backend_common::error::invalid_argument;
+use dynamo_backend_common::{CommonArgs, DynamoError};
 
 use crate::GrpcEndpoint;
 
@@ -98,6 +99,21 @@ pub struct GrpcTransportConfig {
     pub startup_deadline: Duration,
 }
 
+impl GrpcTransportConfig {
+    /// Reject a zero retry interval, which the sidecar's flags cannot produce
+    /// and a typed caller can, and which retries without a pause until the
+    /// startup deadline; and a startup deadline the clock cannot represent.
+    pub fn validate(&self) -> Result<(), DynamoError> {
+        if self.retry_interval.is_zero() {
+            return Err(invalid_argument(
+                "`transport.retry_interval` must be greater than zero",
+            ));
+        }
+        crate::startup_deadline(self.startup_deadline)?;
+        Ok(())
+    }
+}
+
 impl Default for GrpcTransportConfig {
     fn default() -> Self {
         Self {
@@ -115,12 +131,24 @@ mod tests {
 
     use clap::Parser;
 
-    use super::SidecarArgs;
+    use super::{GrpcTransportConfig, SidecarArgs};
 
     #[derive(Parser)]
     struct TestArgs {
         #[command(flatten)]
         sidecar: SidecarArgs,
+    }
+
+    #[test]
+    fn a_zero_retry_interval_is_rejected() {
+        GrpcTransportConfig::default().validate().unwrap();
+        let error = GrpcTransportConfig {
+            retry_interval: Duration::ZERO,
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert!(error.to_string().contains("retry_interval"), "{error}");
     }
 
     #[test]

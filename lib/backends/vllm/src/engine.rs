@@ -98,9 +98,9 @@ impl VllmEngineOptions {
 
     /// Reject settings this engine cannot serve, before contacting vLLM.
     pub fn validate(&self) -> Result<(), DynamoError> {
-        // Reject overflow before runtime connections, but start the actual
-        // engine deadline only when discovery starts.
-        client::startup_deadline(self.transport.startup_deadline)?;
+        // Reject a bad transport before runtime connections; the actual
+        // engine deadline starts only when discovery starts.
+        self.transport.validate()?;
         self.rl_admin_base_url()?;
         Ok(())
     }
@@ -1651,6 +1651,18 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn zero_retry_interval_is_rejected() {
+        let mut options = base_options();
+        options.transport.retry_interval = std::time::Duration::ZERO;
+        let error = options.validate().unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert!(error.to_string().contains("retry_interval"), "{error}");
     }
 
     #[test]
