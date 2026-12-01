@@ -71,7 +71,7 @@ async fn discover_node(
     })
     .await
     .map_err(|_| {
-        dynamo_sidecar_common::connection_timeout(
+        dynamo_backend_common::error::connection_timeout(
             "OpenEngine node discovery exceeded the gRPC startup deadline",
         )
     })?

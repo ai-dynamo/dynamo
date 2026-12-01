@@ -35,7 +35,7 @@ pub(crate) fn parse_discovery(
     // Generate responses are forwarded as token deltas. Accepting cumulative
     // output here would duplicate tokens and inflate completion usage.
     if !server_info.incremental_streaming_output {
-        return Err(client::invalid_arg(
+        return Err(client::invalid_argument(
             "SGLang sidecar requires incremental streaming output; restart the SGLang server \
              with --incremental-streaming-output to prevent duplicated tokens and inflated \
              completion-token counts",

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::{ClientCodec, Encoded, SglangFormat};
+use crate::generate_format::{ClientCodec, Encoded, SglangFormat};
 use axum::http::{HeaderMap, StatusCode};
 use dynamo_llm::generate_format::*;
 use serde_json::{Value, json};
@@ -35,7 +35,7 @@ fn catalog_format_owns_client_shape_and_reuses_native_exchange() {
     assert!(registry.register(Arc::new(SglangFormat::native())).is_err());
     assert!(registry.get("missing").is_err());
     let format = registry.get("wrapped").unwrap();
-    assert_eq!(format.capability(), crate::CAPABILITY);
+    assert_eq!(format.capability(), crate::generate_format::CAPABILITY);
     assert_eq!(
         format.error_body(StatusCode::BAD_REQUEST, "bad"),
         json!({"failure": "bad"})
@@ -47,13 +47,13 @@ fn catalog_format_owns_client_shape_and_reuses_native_exchange() {
             default_request_id: "public",
         })
         .unwrap();
-    let mut bound = (opened.bind)(&crate::testkit::worker()).unwrap();
+    let mut bound = (opened.bind)(&crate::generate_format::testkit::worker()).unwrap();
     assert_eq!(bound.request.token_ids.as_slice(), &[1]);
     for (ids, finish) in [
         (json!([2]), Value::Null),
         (json!([3]), json!({"type":"length"})),
     ] {
-        let output = crate::inspect(
+        let output = crate::generate_format::inspect(
             json!({"output_ids": ids, "meta_info": {
                 "id": "private", "finish_reason": finish, "custom_metadata": {"score": 7},
             }}),
@@ -74,18 +74,18 @@ fn catalog_format_owns_client_shape_and_reuses_native_exchange() {
 
 #[test]
 fn codec_extends_native_field_rules_and_joins_structured_sequences() {
-    use crate::response_merge::{FieldClass, PrefillFlags, RuleSet};
+    use crate::generate_format::response_merge::{FieldClass, PrefillFlags, RuleSet};
     struct Structured;
     impl ClientCodec for Structured {
         fn rules(&self) -> Arc<RuleSet> {
-            Arc::new(crate::rules().extend(
+            Arc::new(crate::generate_format::rules().extend(
                 [("/meta_info/custom_scores".into(), FieldClass::Delta)],
                 PrefillFlags::default(),
             ))
         }
         fn overlay_sequence(&self, path: &str, prefix: &Value, target: &mut Value) -> bool {
             if path != "/meta_info/routed_experts" {
-                return crate::Native.overlay_sequence(path, prefix, target);
+                return crate::generate_format::Native.overlay_sequence(path, prefix, target);
             }
             let (Some(prefix), Some(target)) =
                 (prefix["data"].as_array(), target["data"].as_array_mut())
@@ -107,7 +107,7 @@ fn codec_extends_native_field_rules_and_joins_structured_sequences() {
             default_request_id: "public",
         })
         .unwrap();
-    let mut bound = (opened.bind)(&crate::testkit::worker()).unwrap();
+    let mut bound = (opened.bind)(&crate::generate_format::testkit::worker()).unwrap();
     assert!(
         bound
             .request
@@ -132,7 +132,9 @@ fn codec_extends_native_field_rules_and_joins_structured_sequences() {
         bound
             .exchange
             .chunk(
-                crate::inspect(response, prefill).unwrap().output,
+                crate::generate_format::inspect(response, prefill)
+                    .unwrap()
+                    .output,
                 prefill,
                 &mut |_| {},
             )

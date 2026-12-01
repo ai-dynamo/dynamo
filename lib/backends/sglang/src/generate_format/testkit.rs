@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
-use crate::response_merge::RuleSet;
+use crate::generate_format::response_merge::RuleSet;
 use dynamo_llm::generate_format::Worker;
 
 /// A worker set for testing format binding.
@@ -94,6 +94,6 @@ impl ClientShape for NativeShape {
     }
 
     fn client_rules(&self) -> Option<Arc<RuleSet>> {
-        Some(crate::rules())
+        Some(crate::generate_format::rules())
     }
 }
