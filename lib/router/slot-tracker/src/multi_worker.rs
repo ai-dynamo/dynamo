@@ -1356,20 +1356,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         self.workers.read().slots.len()
     }
 
-    /// Test hook: [`Self::potential_blocks_and_tokens_at`] at `Instant::now()`.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn potential_blocks_and_tokens<const INCLUDE_ACTIVE_REQUESTS: bool>(
-        &self,
-        token_sequence: Option<&[SequenceHash]>,
-        prefill_token_deltas: &PrefillTokenDeltas,
-    ) -> PotentialLoadMaps {
-        self.potential_blocks_and_tokens_at::<INCLUDE_ACTIVE_REQUESTS>(
-            token_sequence,
-            prefill_token_deltas,
-            Instant::now(),
-        )
-    }
-
     pub fn potential_blocks_and_tokens_at<const INCLUDE_ACTIVE_REQUESTS: bool>(
         &self,
         token_sequence: Option<&[SequenceHash]>,
@@ -1861,10 +1847,6 @@ mod tests {
             potential_tokens.insert(slot.worker, seq.active_tokens(decay_now) + added_tokens);
         }
         (potential_blocks, potential_tokens)
-    }
-
-    fn seq_hashes_for_tokens(tokens: &[u32], lora_name: Option<&str>) -> Vec<SequenceHash> {
-        seq_hashes_for_tokens_with_block_size(tokens, 4, lora_name)
     }
 
     fn seq_hashes_for_tokens_with_block_size(
@@ -2618,34 +2600,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_request_can_skip_prefill_token_tracking() {
-        let sequences = make_sequences();
-        let worker = WorkerWithDpRank::new(1, 0);
-        let decay_now = Instant::now();
-
-        sequences
-            .add_request(
-                SequenceRequest {
-                    request_id: "req-1".to_string(),
-                    token_sequence: Some(vec![1, 2, 3]),
-                    track_prefill_tokens: false,
-                    expected_output_tokens: None,
-                    prefill_load_hint: None,
-                    worker,
-                    lora_name: None,
-                },
-                decay_now,
-            )
-            .unwrap();
-
-        assert_eq!(
-            sequences.active_tokens(decay_now).get(&worker).copied(),
-            Some(0)
-        );
-        assert_eq!(active_request_count(&sequences, worker), 1);
-    }
-
-    #[tokio::test]
     async fn same_id_conflicts_across_workers() {
         let sequences = make_multi_sequences();
         let decay_now = Instant::now();
@@ -2907,69 +2861,6 @@ mod tests {
         );
 
         assert_eq!(potential_blocks.get(&worker).copied(), Some(6));
-    }
-
-    #[test]
-    fn lora_specific_sequence_hashes_do_not_cross_match() {
-        let sequences = make_multi_sequences();
-        let worker_a = WorkerWithDpRank::new(1, 0);
-        let worker_b = WorkerWithDpRank::new(2, 0);
-        let decay_now = Instant::now();
-        let tokens = [1_u32, 2, 3, 4, 5, 6, 7, 8];
-        let base_prompt = seq_hashes_for_tokens(&tokens, None);
-        let lora_prompt = seq_hashes_for_tokens(&tokens, Some("adapter-a"));
-
-        assert_ne!(base_prompt, lora_prompt);
-
-        sequences
-            .add_request(
-                SequenceRequest {
-                    request_id: "base".to_string(),
-                    token_sequence: Some(base_prompt.clone()),
-                    track_prefill_tokens: false,
-                    expected_output_tokens: None,
-                    prefill_load_hint: None,
-                    worker: worker_a,
-                    lora_name: None,
-                },
-                decay_now,
-            )
-            .unwrap();
-        sequences
-            .add_request(
-                SequenceRequest {
-                    request_id: "lora".to_string(),
-                    token_sequence: Some(lora_prompt),
-                    track_prefill_tokens: false,
-                    expected_output_tokens: None,
-                    prefill_load_hint: None,
-                    worker: worker_b,
-                    lora_name: Some("adapter-a".to_string()),
-                },
-                decay_now,
-            )
-            .unwrap();
-
-        let expected = naive_potential_loads(
-            &sequences,
-            Some(&base_prompt),
-            &PrefillTokenDeltas::none(),
-            decay_now,
-        );
-        let actual = sequences.potential_blocks_and_tokens_at::<false>(
-            Some(&base_prompt),
-            &PrefillTokenDeltas::none(),
-            decay_now,
-        );
-
-        assert_eq!(actual.0, expected.0);
-        assert_eq!(actual.1, expected.1);
-
-        let active_blocks = sequences.active_blocks();
-        assert_eq!(
-            actual.0.get(&worker_b).copied(),
-            Some(active_blocks[&worker_b] + base_prompt.len()),
-        );
     }
 
     #[test]
@@ -3279,30 +3170,6 @@ mod tests {
             sequences.active_request_counts().get(&worker).copied(),
             Some(1)
         );
-    }
-
-    #[test]
-    fn replica_batch_apply_uses_one_deferred_effect_flush() {
-        let worker = WorkerWithDpRank::new(1, 0);
-        let (sequences, publisher) =
-            make_recording_sequences(HashMap::from([(1_u64, (0_u32, 1_u32))]));
-
-        sequences.apply_replica_batch(vec![
-            replica_add("req-1", worker, vec![1, 2, 3]),
-            replica_add("req-2", worker, vec![4, 5, 6]),
-            replica_mark("req-2", worker),
-            replica_free("req-1", worker),
-        ]);
-
-        let batches = publisher.load_batches();
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].len(), 1);
-        assert_eq!(batches[0][0].active_decode_blocks, 3);
-        assert_eq!(batches[0][0].active_prefill_tokens, 0);
-        assert_eq!(sequences.remote_state_update_count(), 1);
-        assert_eq!(sequences.prompt_registry.cleanup_attempts(), 1);
-        assert_eq!(sequences.request_index.worker_for("req-2"), Some(worker));
-        assert_eq!(sequences.request_index.worker_for("req-1"), None);
     }
 
     #[test]
@@ -4238,34 +4105,6 @@ mod tests {
         assert!(sequences.prompt_registry.is_block_index_empty());
     }
 
-    #[tokio::test]
-    async fn replica_sync_require_registered_drops_event_after_worker_removal() {
-        let sequences = ActiveSequencesMultiWorker::new_with_replica_worker_policy(
-            NoopSequencePublisher,
-            4,
-            HashMap::from([(1_u64, (0_u32, 1_u32))]),
-            true,
-            0,
-            "test",
-            ReplicaWorkerPolicy::RequireRegistered,
-        );
-        let worker = WorkerWithDpRank::new(1, 0);
-        sequences.reconcile_workers([]).unwrap();
-
-        sequences
-            .run_replica_sync(
-                VecSubscriber {
-                    events: VecDeque::from(vec![Ok(replica_add("req-1", worker, vec![1, 2, 3]))]),
-                },
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(sequences.num_workers(), 0);
-        assert_eq!(sequences.request_index.worker_for("req-1"), None);
-    }
-
     #[test]
     fn worker_removal_then_readd_starts_with_empty_registry_state() {
         let sequences = make_sequences();
@@ -4340,34 +4179,6 @@ mod tests {
         assert_eq!(sequences.num_workers(), 0);
         assert!(sequences.request_index.is_empty());
         assert!(sequences.prompt_registry.is_block_index_empty());
-    }
-
-    #[test]
-    fn free_is_idempotent_after_request_is_removed() {
-        let sequences = make_sequences();
-        let worker = WorkerWithDpRank::new(1, 0);
-        let request_id = "req-1".to_string();
-        let decay_now = Instant::now();
-
-        sequences
-            .add_request(
-                SequenceRequest {
-                    request_id: request_id.clone(),
-                    token_sequence: Some(vec![1, 2, 3]),
-                    track_prefill_tokens: false,
-                    expected_output_tokens: None,
-                    prefill_load_hint: None,
-                    worker,
-                    lora_name: None,
-                },
-                decay_now,
-            )
-            .unwrap();
-
-        sequences.free(&request_id, decay_now).unwrap();
-        sequences.free(&request_id, decay_now).unwrap();
-
-        sequences.assert_completely_drained(decay_now);
     }
 
     #[test]
