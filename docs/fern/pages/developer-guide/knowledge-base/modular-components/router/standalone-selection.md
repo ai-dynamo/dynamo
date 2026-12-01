@@ -645,8 +645,9 @@ replica-sync peers. They do not alter the HTTP indexer-recovery peers.
 ## Inspection APIs
 
 - `GET /loads` returns active-load snapshots, optionally filtered by
-  `model_name` and `routing_group`. Each worker row with an active request
-  carries `oldest_request_age_secs` and each partition carries `expired_requests`; see
+  `model_name` and `routing_group`. A worker row with an active request can
+  carry `oldest_request_age_secs` (treat it as optional) and each partition
+  carries `expired_requests`; see
   [When an update is lost](#when-an-update-is-lost).
 - `POST /potential_loads` estimates worker load for a prompt without selection.
 - `POST /overlap_scores` returns per-worker/per-rank tiered overlap rows.
