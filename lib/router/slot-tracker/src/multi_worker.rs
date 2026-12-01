@@ -3838,6 +3838,24 @@ mod tests {
         assert_eq!(sequences.remote_state_update_count(), 0);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn replica_sync_keeps_draining_after_a_capped_batch() {
+        let worker = WorkerWithDpRank::new(1, 0);
+        let (sequences, _publisher) =
+            make_recording_sequences(HashMap::from([(1_u64, (0_u32, 1_u32))]));
+        let events = (0..300)
+            .map(|i| Ok(replica_add(format!("req-{i}"), worker, vec![i])))
+            .collect();
+
+        let mut sync = std::pin::pin!(
+            sequences.run_replica_sync(VecSubscriber { events }, CancellationToken::new())
+        );
+        let first_poll = future::poll_fn(|cx| Poll::Ready(sync.as_mut().poll(cx))).await;
+
+        assert!(matches!(first_poll, Poll::Ready(Ok(()))));
+        assert_eq!(sequences.request_index.worker_for("req-299"), Some(worker));
+    }
+
     #[tokio::test]
     async fn replica_sync_flushes_sparse_event_without_waiting_for_another() {
         let worker = WorkerWithDpRank::new(1, 0);

@@ -204,7 +204,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             let batch_start = Instant::now();
             let mut batch_events = 0;
             let mut exit_after_flush = false;
-            let mut yield_after_flush = false;
             let mut next_event = Some(event);
 
             loop {
@@ -219,10 +218,12 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                     break;
                 }
 
+                // The caps bound how long effects go unflushed. They do not hand the
+                // task back to the scheduler: the subscriber's channel receive spends
+                // tokio's cooperative budget, which does that on its own.
                 if batch_events >= MAX_REPLICA_BATCH_EVENTS
                     || batch_start.elapsed() >= MAX_REPLICA_BATCH_DURATION
                 {
-                    yield_after_flush = true;
                     break;
                 }
 
@@ -245,9 +246,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
 
             if exit_after_flush {
                 break;
-            }
-            if yield_after_flush {
-                tokio::task::yield_now().await;
             }
         }
 
