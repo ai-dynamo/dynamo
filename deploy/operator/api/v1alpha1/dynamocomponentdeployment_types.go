@@ -131,8 +131,9 @@ type DynamoComponentDeploymentSharedSpec struct {
 	// +optional
 	Resources *Resources `json:"resources,omitempty"`
 	// Deprecated: This field is deprecated and ignored. Use DynamoGraphDeploymentScalingAdapter
-	// with HPA, KEDA, or Planner for autoscaling instead. See docs/kubernetes/autoscaling.md
-	// for migration guidance. This field will be removed in a future API version.
+// with HPA, KEDA, or Planner for autoscaling instead. See
+// https://docs.nvidia.com/dynamo/dev/kubernetes/model-deployment/deploy-with-dgd
+// for migration guidance. This field will be removed in a future API version.
 	// +optional
 	Autoscaling *Autoscaling `json:"autoscaling,omitempty"`
 	// Envs defines additional environment variables to inject into the component containers.
