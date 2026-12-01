@@ -71,10 +71,8 @@ class EnvironmentObservePlugin:
         if tick.need_traffic_metrics:
             if tick.use_full_traffic_metrics:
                 traffic = await self.environment.collect_traffic()
-                # Arrivals and completions of the window the pull covered,
-                # also when it gave no traffic observation.
-                # The window ends at the time taken before the pull, not after
-                # the batch I/O of the tick.
+                # Flow of the window the pull covered, also without a traffic
+                # observation; the window ends at the time taken before the pull.
                 request_flow = self.environment.metrics_state().request_flow(
                     request.now_s
                 )

@@ -2,13 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for the request flow of a live planner: the completed-request
-query of the Prometheus client, ``Metrics.request_flow``,
-``TickInput.request_flow`` as the two live builders fill it from a traffic
-pull, and the engine adapter that hands it to the load gates.
+query of the Prometheus client, ``Metrics.request_flow``, and
+``TickInput.request_flow`` from the two live builders to the load gates.
 
-Prometheus is a fake that answers ``custom_query`` by the metric name in the
-query; the client, the traffic provider, the builders and the engine adapter
-are the real code. The tracker and the replay feed: ``test_request_flow.py``.
+Prometheus is a fake that answers ``custom_query`` by the metric name. The
+tracker and the replay feed: ``test_request_flow.py``.
 """
 
 from __future__ import annotations

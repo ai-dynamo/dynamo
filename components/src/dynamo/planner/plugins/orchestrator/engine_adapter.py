@@ -45,10 +45,9 @@ Internal responsibilities
    distinct from delivering FPM to plugins that request
    ``observations.fpm``.
 4. **Request flow observation**:
-   Feeds ``TickInput.request_flow`` (request arrivals and completions of
-   a traffic window) into the shared scaling state, where the load gates
-   read it. Like the FPM regression path it is planner-internal: it is
-   not part of ``ObservationData`` and no plugin receives it.
+   Feeds ``TickInput.request_flow`` into the shared scaling state for the
+   load gates. Planner-internal like the FPM regression path: not part of
+   ``ObservationData``, no plugin receives it.
 5. **PipelineOutcome → PlannerEffects projection**:
    Reads the orchestrator's ``final_proposal.targets``, detects "no
    change" against ``worker_counts``, applies final component minimum / GPU

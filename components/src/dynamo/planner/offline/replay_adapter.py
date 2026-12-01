@@ -144,14 +144,11 @@ def _update_fpm_cache(
 
 
 def _request_flow(window: dict[str, Any]) -> Optional[RequestFlowObservation]:
-    """Request flow of one tick's TrafficStats dict.
-
-    ``num_req`` counts arrivals, ``shape_count`` completed, non-rejected
-    requests. None (no flow for the tick) when either count or
-    ``duration_s`` is absent. A completed request lasted its time to first
-    token plus its output tokens at the observed token gap; without all
-    three of those numbers the duration is unknown.
-    """
+    """Request flow of one tick's TrafficStats dict (``num_req`` arrivals,
+    ``shape_count`` completed, non-rejected requests); None when a count or
+    ``duration_s`` is absent. The request duration is the time to first
+    token plus the output tokens at the observed token gap, unknown without
+    all three."""
     if any(window.get(key) is None for key in ("num_req", "shape_count", "duration_s")):
         return None
     arrivals = float(window["num_req"])

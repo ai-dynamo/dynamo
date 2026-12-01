@@ -6,9 +6,7 @@
 throughput loop alone) and ``throughput_target_utilization``.
 
 The fleets are ``ThroughputFleet`` stubs (both loops enabled, SLA 5000 ms /
-50 ms): a test sets the capacity answer of each pool's perf model, and with
-load scaling enabled the result of a throughput tick is the stored lower
-bound per pool.
+50 ms): the result of a throughput tick is the stored lower bound per pool.
 """
 
 from __future__ import annotations

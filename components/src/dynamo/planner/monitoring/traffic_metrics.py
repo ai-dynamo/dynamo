@@ -69,15 +69,10 @@ class Metrics:
     traffic_window_s: Optional[float] = None
 
     def request_flow(self, end_s: float) -> Optional[RequestFlowObservation]:
-        """Requests that arrived (``num_req``) and completed
-        (``completed_req``) over the last traffic window, which ended at
-        ``end_s``.
-
-        None when a count or the window is unknown. The latency and length
-        averages are not needed: a window in which requests arrived and none
-        completed has a flow. ``request_duration`` is the mean request
-        duration when it is positive, else unknown.
-        """
+        """Requests that arrived and completed over the last traffic window,
+        which ended at ``end_s``; None when a count or the window is unknown.
+        The latency and length averages are not needed: a window in which
+        requests arrived and none completed has a flow."""
         arrivals, completions = self.num_req, self.completed_req
         window_s = self.traffic_window_s
         if arrivals is None or completions is None or window_s is None:
@@ -498,12 +493,11 @@ class PrometheusAPIClient:
                 )
                 completed = self._sum_frontend_metric(result, model_name)
         except (PrometheusApiClientException, OSError) as e:
-            # The query got no answer. OSError covers every Requests error
-            # and an unreadable bearer token file.
+            # OSError covers every Requests error and an unreadable bearer
+            # token file.
             logger.warning("Error getting completed request count: %s", e)
             return None
         except (KeyError, IndexError, TypeError, ValueError) as e:
-            # The answer is not a Prometheus instant vector.
             logger.warning("Malformed completed request count response: %s", e)
             return None
         except Exception:

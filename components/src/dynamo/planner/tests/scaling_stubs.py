@@ -3,16 +3,10 @@
 
 """Stub fleets for the tests of the load gates and of throughput sizing.
 
-``StubFleet`` drives a real ``PlannerScalingState`` (SLA mode, load scaling
-only) one load tick at a time. Only the latency sub-decisions are replaced:
-each tick states the raw wish per pool (``UP``, ``DOWN``, a count or none).
-The gates, ``min_endpoint``, the throughput lower bound and the GPU budget
-are the real code. The "host" applies an emitted decision before the next
-tick unless the tick says ``apply=False``.
-
-``ThroughputFleet`` enables both loops and replaces the perf models by a
-``StubCapacity`` per pool. A tick that passes ``arrivals`` is also a
-throughput tick.
+``StubFleet`` drives a real ``PlannerScalingState`` one load tick at a time;
+only the latency sub-decisions are replaced by the wish a tick states, and
+its "host" applies an emitted decision unless the tick says ``apply=False``.
+``ThroughputFleet`` adds the throughput loop with a ``StubCapacity`` per pool.
 """
 
 from __future__ import annotations
@@ -29,7 +23,7 @@ from dynamo.common.forward_pass_metrics import (
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.perf_model.ais_adapter import PlannerEngineCapacity
 from dynamo.planner.core.state_machine import PlannerScalingState
-from dynamo.planner.core.throughput_scaling import _PoolThroughput
+from dynamo.planner.core.throughput_scaling import PoolThroughput
 from dynamo.planner.core.types import (
     EngineCapabilities,
     FpmObservations,
@@ -365,7 +359,7 @@ class ThroughputFleet(StubFleet):
         ticks.append(self.tick(arrivals=arrivals, **kw))
         return ticks
 
-    def pool(self, pool: str = "decode") -> _PoolThroughput:
+    def pool(self, pool: str = "decode") -> PoolThroughput:
         return self.st._throughput_pools[pool]
 
     @property

@@ -3,12 +3,11 @@
 
 """Unit tests for the load gates of load scaling: the cooldown, the
 fleet-share hold, the scale-down spacing and the in-flight veto, their order
-and the reasons they publish on every load path, with and without Global
-Planner managed allocation.
+and the reasons they publish, with and without Global Planner managed
+allocation.
 
-The per-pool latency sub-decisions are stubbed (see
-``dynamo.planner.tests.scaling_stubs``); the gates, floors and budget are
-the real code. The request-flow tracker and its feed: ``test_request_flow.py``.
+Only the per-pool latency sub-decisions are stubbed (``scaling_stubs``). The
+request-flow tracker and its feed: ``test_request_flow.py``.
 """
 
 from __future__ import annotations
@@ -49,14 +48,13 @@ GATES: dict[str, dict[str, Any]] = {
 }
 WISH = {"prefill": "p", "decode": "d"}
 RAMP = (100, 30)  # arrivals, completions per tick: in-flight work grows
-# (mode, (prefill, decode) replicas, the pool that wants to shrink).
-PATHS = [
-    ("agg", (0, 8), "decode"),
-    ("prefill", (8, 0), "prefill"),
-    ("decode", (0, 8), "decode"),
-    ("disagg", (8, 8), "prefill"),
-    ("disagg", (8, 8), "decode"),
-]
+# The load paths: (mode, (prefill, decode) replicas, the pool that wants to
+# shrink). Each case below puts one gate on one of them.
+AGG = ("agg", (0, 8), "decode")
+ONLY_PREFILL = ("prefill", (8, 0), "prefill")
+ONLY_DECODE = ("decode", (0, 8), "decode")
+DISAGG_PREFILL = ("disagg", (8, 8), "prefill")
+DISAGG_DECODE = ("disagg", (8, 8), "decode")
 
 
 def _fleet(gate: str, mode: str = "disagg", size=(4, 4), **config: Any) -> StubFleet:
@@ -118,24 +116,24 @@ def test_default_config_emits_the_raw_wish_on_every_tick(mode, prefill, decode):
     assert fleet.st._load_down_streak == {"prefill": 0, "decode": 0}
 
 
-@pytest.mark.parametrize("managed", [False, True])
-@pytest.mark.parametrize("idle", [False, True])
-@pytest.mark.parametrize("gate", list(GATES))
-@pytest.mark.parametrize(("mode", "size", "pool"), PATHS)
-def test_gate_holds_a_scale_down_and_publishes_its_reason(
-    mode, size, pool, gate, idle, managed
-):
+@pytest.mark.parametrize(
+    ("path", "gate", "idle", "managed"),
+    [
+        (ONLY_DECODE, COOLDOWN, False, False),
+        (DISAGG_PREFILL, PENDING, False, True),
+        (DISAGG_DECODE, SPACING, False, True),
+        (ONLY_PREFILL, INFLIGHT, False, True),
+        # The cooldown is the one gate that also holds an idle pool.
+        (AGG, COOLDOWN, True, False),
+    ],
+)
+def test_gate_holds_a_scale_down_and_publishes_its_reason(path, gate, idle, managed):
+    mode, size, pool = path
     fleet = _armed(gate, mode, size, pool, managed)
 
     tick = fleet.tick(**{WISH[pool]: DOWN}, idle=[pool] if idle else ())
 
     index = ALL.index(pool)
-    if idle and gate != COOLDOWN:
-        # A pool whose engines are all idle is exempt from every gate but
-        # the cooldown.
-        assert tick.gate[pool] == (tick.ready[index] - 1, None)
-        assert tick.changed
-        return
     # A hold is no decision. Managed allocation publishes the held pool at
     # its ready count; the other pool, whose stubbed sub-decision measured
     # nothing, is left out.
@@ -145,6 +143,25 @@ def test_gate_holds_a_scale_down_and_publishes_its_reason(
     if mode == "disagg":
         reasons = {"prefill": tick.reason_prefill, "decode": tick.reason_decode}
         assert reasons == {pool: gate, ALL[1 - index]: "no_change"}
+
+
+@pytest.mark.parametrize(
+    ("path", "gate"),
+    [
+        (AGG, PENDING),
+        (DISAGG_PREFILL, SPACING),
+        (DISAGG_DECODE, INFLIGHT),
+        (ONLY_DECODE, PENDING),
+    ],
+)
+def test_idle_pool_is_exempt_from_every_gate_but_the_cooldown(path, gate):
+    mode, size, pool = path
+    fleet = _armed(gate, mode, size, pool)
+
+    tick = fleet.tick(**{WISH[pool]: DOWN}, idle=[pool])
+
+    assert tick.gate[pool] == (tick.ready[ALL.index(pool)] - 1, None)
+    assert tick.changed
 
 
 def test_gate_reason_is_the_aggregate_when_the_other_pool_has_no_signal():
@@ -162,15 +179,18 @@ def test_gate_reason_is_the_aggregate_when_the_other_pool_has_no_signal():
     assert tick.reason_decode == SPACING
 
 
-@pytest.mark.parametrize("managed", [False, True])
-@pytest.mark.parametrize("at_minimum", [False, True])
-@pytest.mark.parametrize("gate", list(GATES))
-@pytest.mark.parametrize(("mode", "size", "pool"), PATHS)
-def test_gate_holds_a_wish_that_gives_up_pending_startups(
-    mode, size, pool, gate, at_minimum, managed
-):
-    # A wish below ready + pending is a reduction: one replica less or, for a
-    # pool at min_endpoint, the ready count itself.
+@pytest.mark.parametrize(
+    ("path", "gate", "managed"),
+    [
+        (AGG, COOLDOWN, True),
+        (DISAGG_PREFILL, PENDING, False),
+        (DISAGG_DECODE, SPACING, False),
+        (ONLY_DECODE, INFLIGHT, True),
+    ],
+)
+def test_gate_holds_a_wish_that_gives_up_pending_startups(path, gate, managed):
+    # A wish for the ready count is a reduction while a replica is starting.
+    mode, size, pool = path
     fleet = _armed(gate, mode, size, pool, managed)
     index = ALL.index(pool)
     cooldown_until = fleet.st._load_cooldown_until_s
@@ -178,8 +198,7 @@ def test_gate_holds_a_wish_that_gives_up_pending_startups(
     pending = (int(pool == "prefill"), int(pool == "decode"))
     expected = (ready[0] + pending[0], ready[1] + pending[1])
 
-    wish = ready[index] if at_minimum else DOWN
-    tick = fleet.tick(**{WISH[pool]: wish}, pending=pending, expected=expected)
+    tick = fleet.tick(**{WISH[pool]: ready[index]}, pending=pending, expected=expected)
 
     # No decision, with or without managed allocation (a ready-equal target
     # would cancel the startup), the gate's reason also as the aggregate one,

@@ -1,15 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for ``throughput_mode="feedforward"`` next to the ``"floor"``
-mode: the lift to the model's count (on a scale-up of the pool's latency
-check, or after a demand rise of one replica's share) and the scale-down
-target that steps a pool on a load tick where every engine is idle.
+"""Unit tests for ``throughput_mode="feedforward"`` next to ``"floor"``: the
+lift to the model's count and the scale-down target that steps a pool on a
+load tick where every engine is idle.
 
-The fleets are ``ThroughputFleet`` stubs (60 s throughput interval, 5 s load
-ticks, SLA 5000 ms / 50 ms): a test sets the per-pool latency sub-decisions
-and the capacity answers, everything else is the real code. A request stays
-``osl x 50 ms`` in a decode pool: 5 s at the default 100 output tokens.
+``ThroughputFleet`` stubs: 60 s throughput interval, 5 s load ticks, SLA
+5000 ms / 50 ms, so the default 100 output tokens stay 5 s in a decode pool.
 """
 
 from __future__ import annotations

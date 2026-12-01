@@ -60,10 +60,9 @@ _REQUEST_DURATION_CAP_S = 600.0
 # A host that has reported no request flow after this much planner time, or
 # after two throughput intervals when those are longer, gets one warning.
 _REQUEST_FLOW_GRACE_S = 300.0
-# A decode pool with this much of its in-flight KV waiting for admission is
-# saturated. The signal is QueuedRequestMetrics.sum_decode_kv_tokens, which
-# an engine reports for decode requests it holds back (on vLLM: preempted
-# ones).
+# A decode pool with this much of its in-flight KV waiting for admission
+# (QueuedRequestMetrics.sum_decode_kv_tokens; on vLLM: preempted requests)
+# is saturated.
 _DECODE_SATURATED_BACKLOG = 0.2
 # A prefill pool with a full forward pass of prompt tokens queued per FPM
 # publisher (worker and attention-DP rank) is saturated.
@@ -75,20 +74,14 @@ class _PoolWish:
     """One pool's raw load sub-decision, input to the load gates."""
 
     num_workers: int
-    # None = hold; above ``num_workers`` = scale-up; otherwise a reduction
-    # when below ``num_workers + pending``.
+    # None = hold.
     desired: Optional[int]
     # The raw decision came from the all-FPM-idle path.
     idle: bool = False
-    # Replicas of the pool that are still starting and that a wish at or
-    # below ``num_workers`` gives up.
+    # Replicas still starting; a wish at or below ``num_workers`` gives them up.
     pending: int = 0
-    # Queue pressure of the pool, for telling which pool is saturated:
-    # prefill = mean queued prefill tokens per FPM publisher (one per worker
-    # and attention-DP rank) in units of one full pass
-    # (max_num_batched_tokens); decode = queued decode KV tokens over
-    # scheduled decode KV tokens, summed over the pool. The two numbers have
-    # different units. None when not measured.
+    # Queue pressure (``_prefill_backlog`` / ``_decode_backlog``, different
+    # units); None when not measured.
     backlog: Optional[float] = None
 
     @property
@@ -102,13 +95,18 @@ class _PoolWish:
         )
 
 
-# An emitted load change as the next load tick checks it: (ready prefill,
-# ready decode, cooldown end before the change, gate state before the
-# change). The gate state is (scale-down streaks, spacing stamps) for a
-# reduction under Global Planner managed allocation, else None.
-_EmittedLoadChange = tuple[
-    int, int, float, Optional[tuple[dict[str, int], dict[str, float]]]
-]
+@dataclass(frozen=True)
+class EmittedLoadChange:
+    """What an emitted load change started from; the next load tick restores
+    it when the host applied none of the change."""
+
+    ready_prefill: int
+    ready_decode: int
+    cooldown_until_s: float
+    # Gate state, kept for a reduction under Global Planner managed
+    # allocation only.
+    down_streak: Optional[dict[str, int]] = None
+    last_scale_down_s: Optional[dict[str, float]] = None
 
 
 class LoadScalingMixin:
@@ -129,7 +127,7 @@ class LoadScalingMixin:
     _load_cooldown_until_s: float
     _load_down_streak: dict[str, int]
     _load_gate_pools: set[str]
-    _load_emitted_from: Optional[_EmittedLoadChange]
+    _load_emitted_from: Optional[EmittedLoadChange]
     _last_scale_down_s: dict[str, float]
     # Feedforward state owned by PlannerScalingState
     _throughput_down_pools: set[str]
@@ -365,12 +363,14 @@ class LoadScalingMixin:
                     self._diag_load_reason_decode = d_gate_reason
 
         if p_stats:
+            self._record_load_scale_up("prefill", self._num_p_workers, p_desired)
             target = self._throughput_scale_down(
                 "prefill", self._num_p_workers, p_desired
             )
             if target is not None:
                 p_desired = target
         if d_stats:
+            self._record_load_scale_up("decode", self._num_d_workers, d_desired)
             target = self._throughput_scale_down(
                 "decode", self._num_d_workers, d_desired
             )
@@ -566,6 +566,7 @@ class LoadScalingMixin:
                     # bound still apply.
                     held_gate_reason = gate_reason
                     desired = num_workers
+            self._record_load_scale_up("decode", num_workers, desired)
             target = self._throughput_scale_down("decode", num_workers, desired)
             if target is not None:
                 desired = target
@@ -714,10 +715,9 @@ class LoadScalingMixin:
             desired = num_workers if gated_desired is None else gated_desired
             # A wish a gate holds keeps the startups.
             cancel_startup = cancel_startup and gate_reason is None
-        # Records a scale-up wish for the feedforward target. The target
-        # itself steps an aggregated pool down on the idle path only: it
-        # needs every engine idle.
-        self._throughput_scale_down("decode", num_workers, desired)
+        # The feedforward target steps an aggregated pool down on the idle
+        # path only: it needs every engine idle.
+        self._record_load_scale_up("decode", num_workers, desired)
 
         if (self._pending_num_p or self._pending_num_d) and desired > num_workers:
             return None
@@ -1530,11 +1530,8 @@ class LoadScalingMixin:
     def _prefill_backlog(
         self, fpm_stats: dict[tuple[str, int], ForwardPassMetrics]
     ) -> Optional[float]:
-        """Mean queued prefill tokens per FPM publisher, in full forward passes.
-
-        ``fpm_stats`` has one entry per worker and attention-DP rank, and
-        each rank reports its own queue, so this is a per-rank mean.
-        """
+        """Mean queued prefill tokens per FPM publisher (worker and
+        attention-DP rank), in full forward passes."""
         p_caps = self._capabilities.prefill
         max_tokens = p_caps.max_num_batched_tokens if p_caps else None
         if not fpm_stats or not max_tokens or max_tokens <= 0:
@@ -1547,11 +1544,8 @@ class LoadScalingMixin:
     def _decode_backlog(
         self, fpm_stats: dict[tuple[str, int], ForwardPassMetrics]
     ) -> Optional[float]:
-        """Decode KV tokens waiting for admission over KV tokens being served.
-
-        Pool-wide sums of the latest forward pass of every FPM publisher.
-        ``inf`` when tokens wait and none are being served.
-        """
+        """Decode KV tokens waiting for admission over KV tokens being served,
+        pool-wide; ``inf`` when tokens wait and none are being served."""
         if not fpm_stats:
             return None
         queued = sum(
@@ -1565,14 +1559,9 @@ class LoadScalingMixin:
         return queued / scheduled if scheduled > 0 else float("inf")
 
     def _queue_saturated_pool(self, wishes: dict[str, _PoolWish]) -> Optional[str]:
-        """Disagg pool whose own queue shows it is saturated, if any.
-
-        Decode: backlog of at least ``_DECODE_SATURATED_BACKLOG``; prefill:
-        at least ``_PREFILL_SATURATED_BACKLOG``. When both hold, the deeper
-        queue wins, each measured in multiples of its own threshold (the raw
-        numbers have different units: KV fraction vs forward passes), decode
-        on a tie.
-        """
+        """Disagg pool whose own queue shows it is saturated, if any. When
+        both are, the deeper queue wins, each in multiples of its own
+        threshold (the raw numbers have different units); decode on a tie."""
         if len(wishes) < 2:
             return None
         p_backlog = wishes["prefill"].backlog or 0.0
@@ -1593,15 +1582,9 @@ class LoadScalingMixin:
         """Apply the load gates to the raw per-pool load sub-decisions.
 
         Returns ``(desired, reason)`` per pool: ``desired`` is None when the
-        pool holds, ``reason`` names the gate that changed the raw wish.
-
-        A wish at or below the ready count that gives up replicas still
-        starting is a reduction like a scale-down (``_PoolWish.reduces``).
-
-        Order: on reductions the in-flight veto, the spacing and the
-        fleet-share hold, none of which applies to a pool whose engines are
-        all idle (the first that applies names the reason); then the
-        cooldown on whatever change is left, scale-ups included.
+        pool holds, ``reason`` names the gate that held it. Order on a
+        reduction: in-flight veto, spacing, fleet-share hold (an idle pool
+        skips all three); then the cooldown on any change that is left.
         """
         cfg = self._config
         self._load_gate_pools.update(wishes)
@@ -1666,11 +1649,9 @@ class LoadScalingMixin:
                 out[pool] = (None, "scale_down_spacing")
                 continue
             self._load_down_streak[pool] += 1
-            # One replica of a large fleet is a small share of its GPUs:
-            # keeping it a little longer costs little, shedding it on one
-            # noisy latency check costs many requests their SLA. The hold
-            # grows as the share shrinks (a fleet of two has none). An idle
-            # pool has nothing to lose by going at once.
+            # One replica is a small share of a large fleet's GPUs: holding
+            # it a few ticks costs little, shedding it on one noisy latency
+            # check costs requests their SLA. An idle pool goes at once.
             hold_ticks = (
                 0
                 if wish.idle
@@ -1704,9 +1685,8 @@ class LoadScalingMixin:
     def _warn_request_flow_never_fed(self) -> None:
         """Warn once when a gate that reads the request flow runs without it.
 
-        Only a host that fills ``TickInput.request_flow`` feeds it: a live
-        planner on its throughput ticks, replay on every tick. Without it
-        the in-flight veto and the scale-down spacing never apply.
+        Only a host that fills ``TickInput.request_flow`` feeds it; without
+        it the in-flight veto and the scale-down spacing never apply.
         """
         cfg = self._config
         if self._request_flow_warned or self._request_flow.fed:
@@ -1774,14 +1754,11 @@ class LoadScalingMixin:
         # Under Global Planner managed allocation a reduction records the
         # gate state it starts from: ``_reconcile_dropped_load_change``
         # restores it when the reduction is not granted by the next load tick.
-        gates_before = None
-        if self._config.global_planner_managed_allocation and any(
+        keeps_gates = self._config.global_planner_managed_allocation and any(
             delta < 0 for delta in moved.values()
-        ):
-            gates_before = (
-                dict(self._load_down_streak),
-                dict(self._last_scale_down_s),
-            )
+        )
+        streak_before = dict(self._load_down_streak) if keeps_gates else None
+        spacing_before = dict(self._last_scale_down_s) if keeps_gates else None
         self._load_down_streak = {"prefill": 0, "decode": 0}
         if self._clock_now_s is None:
             return
@@ -1794,12 +1771,13 @@ class LoadScalingMixin:
         )
         # A change emitted while replicas are starting gives nothing back:
         # once they are given up the fleet looks as if nothing was applied.
-        if not starting and (starts_cooldown or gates_before is not None):
-            self._load_emitted_from = (
-                self._num_p_workers,
-                self._num_d_workers,
-                self._load_cooldown_until_s,
-                gates_before,
+        if not starting and (starts_cooldown or keeps_gates):
+            self._load_emitted_from = EmittedLoadChange(
+                ready_prefill=self._num_p_workers,
+                ready_decode=self._num_d_workers,
+                cooldown_until_s=self._load_cooldown_until_s,
+                down_streak=streak_before,
+                last_scale_down_s=spacing_before,
             )
         if starts_cooldown:
             self._load_cooldown_until_s = (
@@ -1824,13 +1802,10 @@ class LoadScalingMixin:
     ) -> bool:
         """The throughput lower bound applies to ``pool`` on this load tick.
 
-        ``throughput_mode="floor"``: always. ``"feedforward"``: only when
-        the latency check scales the pool up (``desired``, its load decision
-        after the gates, is above the ready count; the model then sizes the
-        scale-up), or when the demand of the last throughput tick rose by
-        one replica's share (``_observe_throughput_interval``). A raise to
-        ``min_endpoint`` is not a scale-up of the latency check. Never for a
-        decode pool whose requests outlast the throughput interval.
+        Floor mode: always. Feedforward: only when the load decision after
+        the gates (``desired``) scales the pool up beyond ``min_endpoint``,
+        or the demand of the last throughput tick rose by one replica's
+        share; never for a decode pool whose requests outlast the interval.
         """
         if not self._config.enable_throughput_scaling:
             return False
@@ -1843,6 +1818,30 @@ class LoadScalingMixin:
             and desired > max(num_workers, resolve_min_endpoint(self._config, pool))
         ) or self._throughput_pools[pool].demand_rose
 
+    def _feedforward_acts_on(self, pool: str) -> bool:
+        """The feedforward mode is on and may step ``pool``: a decode pool
+        only while its requests fit in one throughput interval."""
+        return self._config.throughput_mode == "feedforward" and not (
+            self._decode_gated(pool) and not self._decode_residence_ok()
+        )
+
+    def _record_load_scale_up(
+        self,
+        pool: Literal["prefill", "decode"],
+        num_workers: int,
+        desired: Optional[int],
+    ) -> None:
+        """Feedforward: stamp the load tick on which the load decision after
+        the gates (``desired``) asks for more replicas of ``pool``. A
+        scale-down target sized before the stamp is stale."""
+        if (
+            desired is not None
+            and desired > num_workers
+            and self._clock_now_s is not None
+            and self._feedforward_acts_on(pool)
+        ):
+            self._throughput_pools[pool].load_up_at = self._clock_now_s
+
     def _throughput_scale_down(
         self,
         pool: Literal["prefill", "decode"],
@@ -1850,38 +1849,23 @@ class LoadScalingMixin:
         desired: Optional[int],
     ) -> Optional[int]:
         """Feedforward: replica count the throughput target steps ``pool``
-        down to on this load tick; None when the load decision stands.
+        down to on this load tick (``desired``: its load decision after the
+        gates); None when the load decision stands.
 
-        ``desired`` is the pool's load decision after the gates (None =
-        hold). The target was sized at a throughput tick from predicted
-        demand (``_size_scale_down_target``), so the step skips the gates
-        that guard against noisy per-tick latency checks (cooldown,
-        fleet-share hold, spacing) and may remove several replicas at once
-        (at most ``max_throughput_scaling_replicas``). It never acts against
-        a scale-up of the load loop, nor while an engine is busy or the pool
-        is in transition, nor on a target older than the load loop's last
-        request for more replicas (``_throughput_scale_down_block``). A
-        decode pool is stepped only while its requests fit in one throughput
-        interval.
+        The target comes from predicted demand, not from a per-tick latency
+        check, so the step skips the load gates.
         """
-        cfg = self._config
-        if cfg.throughput_mode != "feedforward":
+        if not self._feedforward_acts_on(pool):
             return None
-        if self._decode_gated(pool) and not self._decode_residence_ok():
+        if desired is not None and desired > num_workers:
             return None
         state = self._throughput_pools[pool]
-        if desired is not None and desired > num_workers:
-            # The load loop asks for more of the pool: a target sized before
-            # this tick is stale.
-            if self._clock_now_s is not None:
-                state.load_up_at = self._clock_now_s
-            return None
         if state.target is None:
             return None
         goal = max(
             state.target,
             self._throughput_floor(pool),
-            num_workers - cfg.max_throughput_scaling_replicas,
+            num_workers - self._config.max_throughput_scaling_replicas,
         )
         if goal >= num_workers or self._throughput_scale_down_block(pool):
             return None
@@ -1889,12 +1873,9 @@ class LoadScalingMixin:
         return goal
 
     def _throughput_scale_down_block(self, pool: str) -> bool:
-        """The throughput target may not shrink ``pool`` now.
-
-        The pool has replicas pending, starting or draining; some engine of
-        the deployment is busy; or the load loop asked for more replicas of
-        the pool after the target was sized.
-        """
+        """The throughput target may not shrink ``pool`` now: the pool is in
+        transition, an engine of the deployment is busy, or the load loop
+        asked for more replicas of the pool after the target was sized."""
         if self._pending_startup(pool) > 0 or self._scaling_in_progress(pool):
             return True
         # The arrival rate behind the target says nothing about requests

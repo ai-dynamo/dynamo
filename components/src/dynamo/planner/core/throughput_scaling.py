@@ -8,13 +8,10 @@ Mixin consumed by ``PlannerScalingState``.  All methods access state via
 ``self._config``, ``self._capabilities``, and perf models.
 
 With load scaling enabled as well, a throughput tick does not move the
-fleet: it stores a lower bound per pool for the load loop. With
-``throughput_mode="feedforward"`` that count is also a target the load tick
-may step a pool down to; ``LoadScalingMixin._throughput_lifts`` and
-``_throughput_scale_down`` decide when the load tick uses either. A pool
-whose capacity estimate cannot be used gets neither (``_left_alone``), and
-the feedforward mode uses what a throughput tick sized only while that tick
-is recent (``_expire_feedforward``).
+fleet: it stores a lower bound per pool for the load loop, and with
+``throughput_mode="feedforward"`` also a target the load tick may step a
+pool down to (``LoadScalingMixin._throughput_lifts`` and
+``_throughput_scale_down`` decide when).
 """
 
 from __future__ import annotations
@@ -43,7 +40,7 @@ _FEEDFORWARD_MAX_AGE_INTERVALS = 2
 
 
 @dataclass
-class _PoolThroughput:
+class PoolThroughput:
     """Throughput-loop state of one pool, next to its stored lower bound."""
 
     # Per-worker request rate the pool's last sizing used.
@@ -74,7 +71,7 @@ class ThroughputScalingMixin:
     _diag_throughput_reason_prefill: Optional[str]
     _diag_throughput_reason_decode: Optional[str]
     _diag_throughput_metadata_available: dict[str, bool]
-    _throughput_pools: dict[str, _PoolThroughput]
+    _throughput_pools: dict[str, PoolThroughput]
     _demand_history: deque[tuple[float, float]]
     _decode_residence_s: Optional[float]
     _throughput_sized_at: Optional[float]
@@ -611,16 +608,10 @@ class ThroughputScalingMixin:
         return max(1, resolve_min_endpoint(self._config, pool))
 
     def _left_alone(self, unsized_reason: Optional[str]) -> bool:
-        """A pool that was not sized for ``unsized_reason`` gets nothing from
-        the throughput loop on this tick: its lower bound is the neutral
-        ``max(1, min_endpoint)``, it has no scale-down target, and its
-        partner is sized as usual.
-
-        True for a capacity that misses the SLA
-        (``throughput_require_eligible_capacity``), and in feedforward mode
-        for a pool the perf model has no answer for. In floor mode the
-        latter holds both pools at their current counts.
-        """
+        """A pool not sized for ``unsized_reason`` gets the neutral lower
+        bound and no scale-down target, and does not hold its partner: a
+        capacity that misses the SLA, and in feedforward mode a pool the perf
+        model has no answer for (floor mode then holds both pools)."""
         if unsized_reason is None:
             return False
         return (
@@ -642,13 +633,9 @@ class ThroughputScalingMixin:
             self._throughput_lower_bound_d = replicas
 
     def _reset_feedforward(self) -> None:
-        """Feedforward: give every pool what a pool that is left alone has,
-        the neutral lower bound, no scale-down target and no demand rise.
-
-        Runs on a throughput tick that sizes nothing and when the last
-        sizing is too old (``_expire_feedforward``). The floor mode keeps
-        its stored lower bound.
-        """
+        """Feedforward: give every pool the neutral lower bound, no
+        scale-down target and no demand rise. Runs on a throughput tick that
+        sizes nothing and when the last sizing is too old."""
         if self._config.throughput_mode != "feedforward":
             return
         self._throughput_sized_at = None
@@ -659,10 +646,9 @@ class ThroughputScalingMixin:
             state.demand_rose = False
 
     def _expire_feedforward(self) -> None:
-        """Feedforward: a load tick uses the lower bound, the scale-down
-        target and the demand rise of a throughput tick only while that tick
-        is at most ``_FEEDFORWARD_MAX_AGE_INTERVALS`` throughput intervals
-        old."""
+        """Feedforward: load ticks use what a throughput tick sized only
+        while that tick is at most ``_FEEDFORWARD_MAX_AGE_INTERVALS``
+        throughput intervals old."""
         sized_at, now_s = self._throughput_sized_at, self._clock_now_s
         if sized_at is None or now_s is None:
             return
@@ -677,13 +663,8 @@ class ThroughputScalingMixin:
         self, pool: _Pool, demand_rps: float, sized: bool
     ) -> None:
         """Feedforward: refresh the replica count the load tick may step
-        ``pool`` down to (``_throughput_scale_down``).
-
-        ``ceil(demand_rps / rate)``, at least ``max(1, min_endpoint)``, with
-        ``rate`` = target utilization x the per-worker rate this tick's
-        sizing used.
-        No target on a tick that did not size the pool (``sized`` False).
-        """
+        ``pool`` down to (``_throughput_scale_down``). No target on a tick
+        that did not size the pool (``sized`` False)."""
         if self._config.throughput_mode != "feedforward":
             return
         state = self._throughput_pools[pool]
@@ -709,24 +690,10 @@ class ThroughputScalingMixin:
             state.target_at = self._clock_now_s
 
     def _observe_throughput_interval(self, demand_rps: float, osl: float) -> None:
-        """Feedforward: what a throughput tick learns before it sizes the pools.
-
-        ``_throughput_sized_at``: the planner time of this tick, which the
-        load ticks measure its age against (``_expire_feedforward``).
-
-        ``_decode_residence_s``: the time a request stays in a decode pool,
-        mean output length x ITL target (kept from the last tick that saw
-        output). An arrival rate measured over a shorter interval than that
-        says little about the decode load (``_decode_residence_ok``).
-
-        ``demand_rose`` of a pool with ``n`` ready replicas: the demand is at
-        least one replica's share above its mean over the earlier throughput
-        ticks of the demand-reference window, ``demand_rps * n >= mean *
-        (n + 1)``; False until ``_DEMAND_REFERENCE_MIN_TICKS`` earlier ticks
-        are in that window. The window is ``max(_DEMAND_REFERENCE_MIN_S, 5 x
-        throughput_adjustment_interval_seconds)``: one tick more than the
-        minimum, because the tick one window back falls on its open end.
-        """
+        """Feedforward: record what a throughput tick learns before it sizes
+        the pools: its time, the decode residence time (mean output length x
+        ITL target) and, per pool, whether the demand is one replica's share
+        above its mean over the earlier ticks of the reference window."""
         if self._config.throughput_mode != "feedforward":
             return
         if osl > 0:
@@ -736,6 +703,8 @@ class ThroughputScalingMixin:
         history = self._demand_history
         if now_s is None or (history and history[-1][0] == now_s):
             return  # both builtin consumers evaluate the same throughput tick
+        # One interval more than the ticks needed: the tick exactly one
+        # window back is dropped.
         horizon = now_s - max(
             _DEMAND_REFERENCE_MIN_S,
             (_DEMAND_REFERENCE_MIN_TICKS + 1)

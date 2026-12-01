@@ -4,11 +4,8 @@
 """Unit tests for ``load_agg_itl_estimate="expected"``: the expected
 decode-pass duration of an aggregated engine and its fallback.
 
-With ``s`` the share of the decode passes sampled by the load ticks that
-also carried prefill, the estimate is ``1 / ((1 - s) / T_decode_only + s /
-T_mixed)``. The forward-pass model is a fake whose fit is 10 ms for a pass
-without prefill; a pass with prefill takes 5 ms more plus 0.1 ms per prefill
-token.
+The forward-pass model is a fake whose fit is 10 ms for a pass without
+prefill; a pass with prefill takes 5 ms more plus 0.1 ms per prefill token.
 """
 
 from __future__ import annotations

@@ -31,12 +31,12 @@ from dynamo.planner.core.budget import (
     proportional_clamp_pair,
     proportional_clamp_single,
 )
-from dynamo.planner.core.load_scaling import LoadScalingMixin, _EmittedLoadChange
+from dynamo.planner.core.load_scaling import EmittedLoadChange, LoadScalingMixin
 from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.core.request_flow import RequestFlowTracker
 from dynamo.planner.core.throughput_scaling import (
+    PoolThroughput,
     ThroughputScalingMixin,
-    _PoolThroughput,
 )
 from dynamo.planner.core.types import (
     FpmObservations,
@@ -134,12 +134,10 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
 
         self._throughput_lower_bound_p: int = 1
         self._throughput_lower_bound_d: int = 1
-        # Per-pool throughput state: the rate of the last sizing and, for
-        # throughput_mode="feedforward", the scale-down target and what it
-        # needs (see _PoolThroughput).
-        self._throughput_pools: dict[str, _PoolThroughput] = {
-            "prefill": _PoolThroughput(),
-            "decode": _PoolThroughput(),
+        # Per-pool throughput state (see PoolThroughput).
+        self._throughput_pools: dict[str, PoolThroughput] = {
+            "prefill": PoolThroughput(),
+            "decode": PoolThroughput(),
         }
         # Feedforward: (planner time, demand rps) of earlier throughput ticks
         # and the decode residence time of the last one.
@@ -161,23 +159,19 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
         # data and cold start/no observation falls back to 1.0.
         self._last_accept_length: float = 1.0
 
-        # Load-scaling gates. ``_clock_now_s`` is the planner clock of the
-        # current tick and ``_clock_start_s`` that of the first one, supplied
-        # by the adapter; nothing here reads wall-clock time.
+        # Load-scaling gates. The adapter supplies the planner clock (of the
+        # current and of the first tick); nothing here reads wall-clock time.
         self._clock_now_s: Optional[float] = None
         self._clock_start_s: Optional[float] = None
         self._request_flow = RequestFlowTracker()
         self._request_flow_warned: bool = False
         self._load_cooldown_until_s: float = float("-inf")
         self._load_down_streak: dict[str, int] = {"prefill": 0, "decode": 0}
-        # Pools the gates evaluated on the current load tick; a pool that was
-        # not evaluated (no FPM data, count mismatch, scaling in progress)
-        # loses its scale-down streak in ``_after_load_decision``.
+        # Pools the gates evaluated on the current load tick; the others
+        # lose their scale-down streak (``_after_load_decision``).
         self._load_gate_pools: set[str] = set()
-        # The last emitted load change, checked on the next load tick: a
-        # change the host did not apply at all gives its cooldown back and,
-        # under Global Planner managed allocation, a reduction its gate state.
-        self._load_emitted_from: Optional[_EmittedLoadChange] = None
+        # The last emitted load change (``_reconcile_dropped_load_change``).
+        self._load_emitted_from: Optional[EmittedLoadChange] = None
         # Planner time of the last emitted load-driven scale-down per pool.
         self._last_scale_down_s: dict[str, float] = {
             "prefill": float("-inf"),
@@ -259,9 +253,7 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
 
         For a planner whose throughput scaling turns off at runtime: load
         scaling would otherwise stay floored at a target nothing updates.
-        The feedforward state goes with the bounds: the scale-down target,
-        the demand rise and the demand history a later throughput tick must
-        not compare against.
+        The feedforward state goes with the bounds.
         """
         self._throughput_lower_bound_p = 1
         self._throughput_lower_bound_d = 1
@@ -276,13 +268,9 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
         self._throughput_sized_at = None
 
     def reset_load_gates(self) -> None:
-        """Forget the state of the load gates.
-
-        For a planner whose load scaling turns on at runtime: the cooldown
-        end, the scale-down streaks, the spacing stamps and the request flow
-        describe the load ticks before it went off. The grace of the "no
-        request flow" warning counts from here.
-        """
+        """Forget the state of the load gates, for a planner whose load
+        scaling turns on at runtime: it describes the load ticks before it
+        went off. The grace of the "no request flow" warning counts from here."""
         self._load_cooldown_until_s = float("-inf")
         self._load_down_streak = {"prefill": 0, "decode": 0}
         self._load_emitted_from = None
@@ -377,27 +365,19 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
         return decision
 
     def _reconcile_dropped_load_change(self) -> None:
-        """Give the cooldown back when none of the last change was applied.
-
-        The planner's GPU-budget guard sees ready replicas only. Whatever
-        applies the decisions may also count draining replicas against the
-        budget and defer an emitted scale-up entirely; the fleet is then
-        unchanged on the next load tick with nothing in progress. Such a
-        decision changed nothing, so it must not hold the next one back for a
-        cooldown. A partly applied decision keeps its cooldown.
-
-        Under Global Planner managed allocation a held tick publishes the
-        ready count, which would withdraw a reduction that is not granted
-        yet. There the scale-down streaks and the spacing stamps of before
-        the reduction come back with the cooldown, so the planner publishes
-        the reduction again on every tick that still wants it.
-        """
+        """Give the cooldown back when the host applied none of the last
+        change (e.g. a scale-up deferred for draining replicas); a partly
+        applied change keeps it. Under Global Planner managed allocation the
+        gate state of before a reduction comes back too, so a held tick does
+        not withdraw a reduction that is not granted yet."""
         emitted_from = self._load_emitted_from
         self._load_emitted_from = None
         if emitted_from is None:
             return
-        ready_p, ready_d, cooldown_before, gates_before = emitted_from
-        if (self._num_p_workers, self._num_d_workers) != (ready_p, ready_d):
+        if (self._num_p_workers, self._num_d_workers) != (
+            emitted_from.ready_prefill,
+            emitted_from.ready_decode,
+        ):
             return
         if (
             self._scaling_in_progress("prefill")
@@ -407,9 +387,11 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
         ):
             # Still rolling out: the change was accepted.
             return
-        self._load_cooldown_until_s = cooldown_before
-        if gates_before is not None:
-            self._load_down_streak, self._last_scale_down_s = gates_before
+        self._load_cooldown_until_s = emitted_from.cooldown_until_s
+        if emitted_from.down_streak is not None:
+            self._load_down_streak = emitted_from.down_streak
+        if emitted_from.last_scale_down_s is not None:
+            self._last_scale_down_s = emitted_from.last_scale_down_s
 
     @staticmethod
     def _startup_reduction(

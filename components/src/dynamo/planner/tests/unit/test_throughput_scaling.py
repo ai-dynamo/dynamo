@@ -9,8 +9,8 @@ import pytest
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.state_machine import PlannerScalingState
 from dynamo.planner.core.throughput_scaling import (
+    PoolThroughput,
     ThroughputScalingMixin,
-    _PoolThroughput,
 )
 from dynamo.planner.core.types import (
     EngineCapabilities,
@@ -46,7 +46,7 @@ class _ThroughputScalingHarness(ThroughputScalingMixin):
             throughput_require_eligible_capacity=False,
             throughput_target_utilization=1.0,
         )
-        self._throughput_pools = {"prefill": _PoolThroughput()}
+        self._throughput_pools = {"prefill": PoolThroughput()}
         self._prefill_regression = _PrefillRegression()
         self._diag_throughput_metadata_available = {}
         self._diag_throughput_reason = None

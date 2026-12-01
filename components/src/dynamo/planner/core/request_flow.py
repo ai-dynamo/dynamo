@@ -73,11 +73,9 @@ class RequestFlowTracker:
     def flow(self, now_s: float) -> Optional[tuple[float, float]]:
         """``(arrivals, completions)`` over the window ending at ``now_s``.
 
-        When no report lies inside the window, the latest one alone is the
-        flow while it is younger than twice its own interval: one late report
-        does not make the flow unknown. None when the flow is unknown:
-        nothing was reported, the host stopped reporting, or the latest
-        report ends after ``now_s``.
+        With no report inside the window, the latest one stands in while it
+        is younger than twice its own interval. None when the flow is unknown
+        (nothing reported, reporting stopped, or a report from after ``now_s``).
         """
         if not self._samples:
             return None
