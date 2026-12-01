@@ -225,7 +225,9 @@ core:
   # Rust sidecars have their own classification and do not use the framework
   # container or E2E pipelines triggered by `core`.
   - '!lib/sidecar/**'
-  # So do the engine crates that only their sidecars host.
+  # So do the engine crates that only sidecar crates host. `dynamo-trtllm` also
+  # links into the Python wheel through `dynamo-trtllm-sidecar`; like
+  # `lib/sidecar/trtllm/**`, it is left to the `rust` checks.
   - '!lib/backends/lpx/**'
   - '!lib/backends/trtllm/**'
   - '!lib/backends/triton/**'

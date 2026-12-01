@@ -239,7 +239,7 @@ const testCases = [
   {
     file: 'lib/backends/trtllm/src/engine.rs',
     expect: { sidecar: true, sidecar_trtllm_image: false, rust: true, core: false, frontend: false, vllm: false, sglang: false, trtllm: false },
-    desc: 'the TensorRT-LLM engine crate serves only its sidecar'
+    desc: 'the TensorRT-LLM engine crate is classified with its sidecar crate'
   },
   {
     file: 'lib/backends/lpx/src/engine.rs',
