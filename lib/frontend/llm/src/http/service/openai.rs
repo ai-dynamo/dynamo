@@ -58,7 +58,6 @@ use super::{
     service_v2::{self, BackendErrorCheck},
 };
 use crate::discovery::NamedWorkers;
-use crate::engines::ValidateRequest;
 use crate::preprocessor::{
     PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
     decode_base64_to_floats,
@@ -4416,13 +4415,13 @@ async fn chat_completions(
             .manager()
             .get_chat_completions_selection_for_capability(
                 &model,
-                crate::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
+                dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
                 NamedWorkers::from_nvext(request.nvext.as_ref()),
             )
     } else {
         state
             .manager()
-            .get_chat_completions_engine_with_parsing(
+            .get_chat_completions_selection(
                 &model,
                 NamedWorkers::from_nvext(request.nvext.as_ref()),
             )
@@ -5244,7 +5243,9 @@ async fn responses(
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
-    let engine_selection = state.manager().get_chat_completions_selection(&model);
+    let engine_selection = state
+        .manager()
+        .get_chat_completions_selection(&model, NamedWorkers::from_nvext(request.nvext.as_ref()));
     if let Ok((canonical, _)) = &engine_selection {
         request.inner.model = Some(canonical.clone());
     }
@@ -5400,20 +5401,6 @@ async fn responses(
             dynamo_telemetry::request_trace::responses_client_tool_call_ids(&response_params),
         );
     }
-
-    tracing::trace!("Getting chat completions engine for model: {}", model);
-
-    let (engine, parsing_options) = state
-        .manager()
-        .get_chat_completions_engine_with_parsing(
-            &model,
-            NamedWorkers::from_nvext(request.nvext.as_ref()),
-        )
-        .map_err(|e| {
-            let err_response = ErrorMessage::from_model_error(&e);
-            inflight_guard.mark_error(extract_error_type_from_response(&err_response));
-            err_response
-        })?;
 
     // The Responses API is converted to the same chat request contract. Narrow
     // the model parser before unary aggregation just as the streaming path does.

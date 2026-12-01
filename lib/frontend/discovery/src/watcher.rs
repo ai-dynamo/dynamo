@@ -24,15 +24,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     backend::Backend,
-    discovery::{
-        LoadThresholdHandle, NamedWorkers, RuntimeConfigWatch, WORKER_TYPE_DECODE, WorkerSet,
-    },
-    entrypoint::{self, ChatEngineFactoryCallback, RouterConfig},
+    discovery::{LoadThresholdHandle, NamedWorkers, RuntimeConfigWatch, WorkerSet},
+    entrypoint::{self, ChatEngineFactoryCallback},
     kv_router::plugins::RouterPluginBuilder,
     kv_router::{EncoderRouter, PrefillRouter, RouterLoadSource, RoutingLoadContext, role_routing},
     preprocessor::OpenAIPreprocessor,
     worker_type::WorkerType,
 };
+use dynamo_frontend_protocols::nvext::NvExtProvider;
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::types::generic::realtime::{
     DynamoRealtimeClientEvent, RealtimeServerEvent,
@@ -65,30 +64,7 @@ use dynamo_model_card::{
     },
     model_card::ModelDeploymentCard,
     model_type::{ModelInput, ModelType},
-    preprocessor::{
-        OpenAIPreprocessor, PreprocessedEmbeddingRequest, prompt::prompt_formatter_from_mdc,
-    },
-    protocols::{
-        common::{extensions::NvExtProvider, llm_backend::EmbeddingsEngineOutput},
-        openai::{
-            audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
-            chat_completions::{
-                NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
-            },
-            classify::{NvCreateClassifyRequest, NvCreateClassifyResponse},
-            completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
-            embeddings::{NvCreateEmbeddingRequest, NvCreateEmbeddingResponse},
-            images::{NvCreateImageRequest, NvImagesResponse},
-            pooling::{NvCreatePoolingRequest, NvCreatePoolingResponse},
-            rerank::{NvCreateRerankRequest, NvCreateRerankResponse},
-            transcriptions::{NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest},
-            videos::{NvCreateVideoRequest, NvVideosResponse},
-        },
-        tensor::{NvCreateTensorRequest, NvCreateTensorResponse},
-    },
-    types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent},
-    utils::json::canonicalize_json_object_keys,
-    worker_type::WorkerType,
+    router_config::RouterConfig,
 };
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_preprocessor::backend::Backend;
@@ -209,9 +185,6 @@ fn supports_enabled_engine_generate(card: &ModelDeploymentCard, capabilities: &[
         .iter()
         .any(|capability| supports_generate_capability(card, capability))
 }
-
-// Generate's opaque request state is not yet verified for migration replay.
-const GENERATE_MIGRATION_LIMIT: u32 = 0;
 
 /// A text-input engine that sends a request to the worker it names.
 ///
@@ -4748,7 +4721,9 @@ request_classifier:
                 assert!(model.has_chat_engine());
                 assert_eq!(model.has_completions_engine(), completions);
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
-                let (_, parsing_options) = model.get_chat_engine_with_parsing().unwrap();
+                let (_, parsing_options) = model
+                    .get_chat_engine_with_parsing(NamedWorkers::default())
+                    .unwrap();
                 assert!(parsing_options.output_parsed_by_chat_processor);
             } else {
                 let error = prepared
