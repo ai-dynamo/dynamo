@@ -8,8 +8,7 @@ metadata:
   name: aic-profiler-dgd
 spec:
   components:
-    - minAvailable: 1
-      name: Frontend
+    - name: Frontend
       podTemplate:
         spec:
           containers:
@@ -23,8 +22,7 @@ spec:
       replicas: 1
       runtimeVersionOverride: 1.4.0
       type: frontend
-    - minAvailable: 1
-      name: decode
+    - name: decode
       podTemplate:
         spec:
           containers:
@@ -54,8 +52,7 @@ spec:
       replicas: 1
       runtimeVersionOverride: 1.4.0
       type: decode
-    - minAvailable: 1
-      name: prefill
+    - name: prefill
       podTemplate:
         spec:
           containers:

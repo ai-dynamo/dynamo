@@ -17,13 +17,11 @@ import (
 	"testing"
 	"time"
 
-	semver "github.com/Masterminds/semver/v3"
 	nvidiacomv1beta2 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta2"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/aisimulate"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/clusterenv"
-	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/operatorchart"
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -425,11 +423,6 @@ func awaitClusterTestRun(
 // startClusterTestDGDRV1beta2Controllers starts the production Request and Run controllers for env.
 func startClusterTestDGDRV1beta2Controllers(t *testing.T, env *clusterenv.TestEnv, plannerImage, operatorImage string) {
 	t.Helper()
-	operatorVersion, err := operatorchart.AppVersion()
-	require.NoError(t, err)
-	parsedOperatorVersion, err := semver.NewVersion(operatorVersion)
-	require.NoError(t, err)
-	dynamoVersion := fmt.Sprintf("%d.%d.%d", parsedOperatorVersion.Major(), parsedOperatorVersion.Minor(), parsedOperatorVersion.Patch())
 
 	t.Log("Start the production Request, Run, AISimulate Job, and publisher chain")
 	operatorConfig := clusterTestRestrictedConfig(env.Namespace())
@@ -442,7 +435,7 @@ func startClusterTestDGDRV1beta2Controllers(t *testing.T, env *clusterenv.TestEn
 		return SetupDynamoGraphDeploymentRunV1beta2(mgr, DynamoGraphDeploymentRunSetupOptions{
 			SetupOptions:            setupOptions,
 			PlannerImage:            plannerImage,
-			DynamoVersion:           dynamoVersion,
+			DynamoVersion:           clusterTestDynamoVersion,
 			OperatorImage:           operatorImage,
 			OperatorImagePullPolicy: corev1.PullIfNotPresent,
 		})

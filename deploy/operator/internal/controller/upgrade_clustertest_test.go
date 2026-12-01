@@ -24,7 +24,6 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/clusterenv"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/golden"
-	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/operatorchart"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -193,8 +192,7 @@ func TestClusterOperatorUpgrade(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, historical)
 	require.NotEmpty(t, latest)
-	version, err := operatorchart.AppVersion()
-	require.NoError(t, err)
+	version := clusterTestOperatorVersion
 
 	// Capturing also admits each latest scenario in its final historical namespace.
 	type scenario struct {
