@@ -68,6 +68,37 @@ func TestRetuneSemanticBinding(t *testing.T) {
 	}
 }
 
+func TestRetuneRequiresOnePlanner(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		retune *v1beta1.RetuneSpec
+	}{
+		{name: "ordinary Planner"},
+		{name: "disabled Retune Planner", retune: &v1beta1.RetuneSpec{}},
+		{name: "enabled Retune Planner", retune: &v1beta1.RetuneSpec{Enabled: true}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Stored or admission-bypassed graphs cannot have a second Planner sharing Retune Leases")
+			dgd := &v1beta1.DynamoGraphDeployment{Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
+				{ComponentName: "gateway", ComponentType: v1beta1.ComponentTypeFrontend},
+				{ComponentName: "optimizer", ComponentType: v1beta1.ComponentTypePlanner,
+					Retune: &v1beta1.RetuneSpec{Enabled: true, TraceStorage: &v1beta1.RetuneTraceStorageSpec{ClaimName: "traces"}}},
+				{ComponentName: "other-planner", ComponentType: v1beta1.ComponentTypePlanner, Retune: test.retune},
+			}}}
+			_, _, err := ResolveRetuneConfiguration(dgd)
+			require.ErrorContains(t, err, "retune requires exactly one Planner component")
+
+			t.Log("Without enabled Retune, multiple ordinary Planners retain existing rendering")
+			dgd.Spec.Components[1].Retune = nil
+			dgd.Spec.Components[2].Retune = nil
+			name, configuration, err := ResolveRetuneConfiguration(dgd)
+			require.NoError(t, err)
+			require.Empty(t, name)
+			require.Nil(t, configuration)
+		})
+	}
+}
+
 func TestRetuneAppliesOnlyToSuppliedPod(t *testing.T) {
 	t.Log("Feature wiring does not select or create a template or container")
 	component := &v1beta1.DynamoComponentDeploymentSharedSpec{ComponentName: "gateway", PodTemplate: &corev1.PodTemplateSpec{}}

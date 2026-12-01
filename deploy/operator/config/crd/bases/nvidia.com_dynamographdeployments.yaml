@@ -12371,6 +12371,7 @@ spec:
                               enabled configures the frontend selected by type in the same DGD and the
                               Planner with shared trace storage, a reachable frontend admin listener, and
                               KV routing with replica synchronization and the supplied startup values.
+                              An enabled DGD must contain exactly one frontend and one Planner component.
                               It does not enable replica scaling or choose an optimization strategy.
                               Omission or false leaves ordinary component rendering unchanged. Enabling,
                               disabling, or changing semantic settings changes the affected Pod templates.
@@ -30718,6 +30719,7 @@ spec:
                               enabled configures the frontend selected by type in the same DGD and the
                               Planner with shared trace storage, a reachable frontend admin listener, and
                               KV routing with replica synchronization and the supplied startup values.
+                              An enabled DGD must contain exactly one frontend and one Planner component.
                               It does not enable replica scaling or choose an optimization strategy.
                               Omission or false leaves ordinary component rendering unchanged. Enabling,
                               disabling, or changing semantic settings changes the affected Pod templates.

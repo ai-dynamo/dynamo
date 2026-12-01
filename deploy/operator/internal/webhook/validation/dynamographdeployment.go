@@ -360,14 +360,14 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 	allErrs := field.ErrorList{}
 
 	// Count graph-scoped owners before validating each component's local fields.
-	lpxComponentCount, independentEngineCount, frontendCount, retunePlannerCount := 0, 0, 0, 0
+	lpxComponentCount, independentEngineCount, frontendCount, plannerCount := 0, 0, 0, 0
 	for i := range spec.Components {
 		component := &spec.Components[i]
 		if component.ComponentType == nvidiacomv1beta1.ComponentTypeFrontend {
 			frontendCount++
 		}
-		if component.ComponentType == nvidiacomv1beta1.ComponentTypePlanner && component.Retune != nil && component.Retune.Enabled {
-			retunePlannerCount++
+		if component.ComponentType == nvidiacomv1beta1.ComponentTypePlanner {
+			plannerCount++
 		}
 		if spec.Components[i].IsLPX() {
 			lpxComponentCount++
@@ -423,14 +423,14 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 		component := &spec.Components[i]
 		componentPath := componentsPath.Index(i)
 
-		// Type-based selection must have one frontend and one Retune writer.
+		// Ordinary Planners also attempt cleanup against the graph's Retune Leases.
 		if component.Retune != nil && component.Retune.Enabled {
 			retunePath := componentPath.Child("retune")
 			if frontendCount != 1 {
 				allErrs = append(allErrs, field.Forbidden(retunePath, "enabled Retune requires exactly one frontend component selected by type"))
 			}
-			if retunePlannerCount > 1 {
-				allErrs = append(allErrs, field.Forbidden(retunePath, "only one Planner component may enable Retune in a DGD"))
+			if plannerCount != 1 {
+				allErrs = append(allErrs, field.Forbidden(retunePath, "enabled Retune requires exactly one Planner component in the DGD"))
 			}
 		}
 

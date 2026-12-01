@@ -77,8 +77,8 @@ func retuneDGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {
 				planner.ComponentName = "z-planner"
 				dgd.Spec.Components = append(dgd.Spec.Components, *planner)
 			}), wantWebhookErrs: []string{
-				field.Forbidden(retunePath, "only one Planner component may enable Retune in a DGD").Error(),
-				field.Forbidden(field.NewPath("spec", "components").Index(3).Child("retune"), "only one Planner component may enable Retune in a DGD").Error(),
+				field.Forbidden(retunePath, "enabled Retune requires exactly one Planner component in the DGD").Error(),
+				field.Forbidden(field.NewPath("spec", "components").Index(3).Child("retune"), "enabled Retune requires exactly one Planner component in the DGD").Error(),
 			}},
 			{name: "enable on update", oldDeployment: retuneDGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
 				dgd.Spec.Components[1].Retune = nil
@@ -86,6 +86,38 @@ func retuneDGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {
 			{name: "disable on update without removing ordinary scaling", oldDeployment: retuneDGDForAdmission(nil), deployment: retuneDGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
 				dgd.Spec.Components[1].Retune = nil
 			})},
+		}
+		for _, disabledRetune := range []bool{false, true} {
+			for _, enabled := range []bool{false, true} {
+				// An ordinary Planner can also run legacy Retune cleanup against the graph's Leases.
+				deployment := retuneDGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
+					dgd.Spec.Components[1].Retune.Enabled = enabled
+					planner := dgd.Spec.Components[1].DeepCopy()
+					planner.ComponentName = "z-planner"
+					planner.Retune = nil
+					if disabledRetune {
+						planner.Retune = &v1beta1.RetuneSpec{}
+					}
+					dgd.Spec.Components = append(dgd.Spec.Components, *planner)
+				})
+				row := dgdAdmissionTestCase{
+					name:       fmt.Sprintf("additional ordinary Planner enabled=%t disabledRetune=%t", enabled, disabledRetune),
+					deployment: deployment,
+				}
+				if enabled {
+					row.wantWebhookErrs = []string{field.Forbidden(retunePath, "enabled Retune requires exactly one Planner component in the DGD").Error()}
+				}
+				rows = append(rows, row)
+				if enabled {
+					// Enabling Retune on an existing multi-Planner graph is equally unsafe.
+					row.name += " on update"
+					row.deployment = deployment.DeepCopy()
+					old := deployment.DeepCopy()
+					old.Spec.Components[1].Retune.Enabled = false
+					row.oldDeployment = old
+					rows = append(rows, row)
+				}
+			}
 		}
 		for _, row := range rows {
 			row.name = fmt.Sprintf("Retune alpha=%t %s", alpha, row.name)

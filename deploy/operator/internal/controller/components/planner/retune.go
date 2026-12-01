@@ -52,21 +52,21 @@ type RetuneRouterConfiguration struct {
 func ResolveRetuneConfiguration(dgd *v1beta1.DynamoGraphDeployment) (string, *RetuneLaunchConfiguration, error) {
 	var planner *v1beta1.DynamoComponentDeploymentSharedSpec
 	var frontend *v1beta1.DynamoComponentDeploymentSharedSpec
-	frontendCount := 0
+	frontendCount, plannerCount := 0, 0
 	for i := range dgd.Spec.Components {
 		component := &dgd.Spec.Components[i]
 		if component.ComponentType == v1beta1.ComponentTypeFrontend {
 			frontend = component
 			frontendCount++
 		}
+		if component.ComponentType == v1beta1.ComponentTypePlanner {
+			plannerCount++
+		}
 		if component.Retune == nil || !component.Retune.Enabled {
 			continue
 		}
 		if component.ComponentType != v1beta1.ComponentTypePlanner {
 			return "", nil, fmt.Errorf("component %q: retune is supported only for type planner", component.ComponentName)
-		}
-		if planner != nil {
-			return "", nil, fmt.Errorf("retune requires at most one enabled Planner component")
 		}
 		planner = component
 	}
@@ -75,6 +75,9 @@ func ResolveRetuneConfiguration(dgd *v1beta1.DynamoGraphDeployment) (string, *Re
 	}
 
 	// Stored or admission-bypassed graphs must satisfy the same wiring invariants.
+	if plannerCount != 1 {
+		return "", nil, fmt.Errorf("retune requires exactly one Planner component, found %d", plannerCount)
+	}
 	if frontendCount != 1 {
 		return "", nil, fmt.Errorf("component %q: retune requires exactly one frontend component, found %d", planner.ComponentName, frontendCount)
 	}

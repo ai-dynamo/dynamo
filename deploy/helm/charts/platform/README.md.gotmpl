@@ -280,8 +280,8 @@ the old Planner, including removal of its Retune Leases. Old deployed state does
 historical frontend binding; the new Planner retains that state rather than guessing from the
 current target. After upgrading the operator, enable the setting before starting the new Planner
 and reference an existing writable ReadWriteMany trace PVC in the DGD namespace.
-The graph must contain exactly one component of type `frontend` and at most one enabled Retune
-Planner. The operator mounts the claim at `/trace` in both components, owns the trace bindings and
+The graph must contain exactly one component of type `frontend` and exactly one Planner component
+while Retune is enabled. The operator mounts the claim at `/trace` in both components, owns the trace bindings and
 frontend admin listener, sets existing frontend router environment variables, and supplies the
 semantic contract to the Planner. Status publishes only the acknowledged target `configHash`;
 role-PodSpec status is not needed. The frontend uses its existing configuration API. Other router
