@@ -149,6 +149,7 @@ impl TrtllmEngineOptions {
     /// Reject settings this engine cannot serve, before contacting
     /// TensorRT-LLM. Also reads `DYN_MM_ALLOW_REMOTE_URLS`.
     pub fn validate(&self) -> Result<(), DynamoError> {
+        self.transport.validate()?;
         if self.model_path.trim().is_empty() {
             return Err(client::invalid_argument("model-path must not be empty"));
         }

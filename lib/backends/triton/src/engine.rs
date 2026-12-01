@@ -39,6 +39,7 @@ pub struct TritonEngineOptions {
 impl TritonEngineOptions {
     /// Reject settings this engine cannot serve, before contacting Triton.
     pub fn validate(&self) -> Result<(), DynamoError> {
+        self.transport.validate()?;
         if self.grpc_endpoint.is_none() && self.http_endpoint.is_none() {
             return Err(invalid_argument(
                 "at least one of `grpc_endpoint` and `http_endpoint` is required (`--grpc` and `--http` on the sidecar)",
@@ -220,6 +221,11 @@ mod tests {
         options.grpc_endpoint =
             Some(dynamo_sidecar_common::GrpcEndpoint::parse("localhost:8001", "test").unwrap());
         options.validate().unwrap();
+
+        options.transport.retry_interval = std::time::Duration::ZERO;
+        let error = options.validate().unwrap_err().to_string();
+        assert!(error.contains("retry_interval"), "{error}");
+        options.transport = dynamo_sidecar_common::GrpcTransportConfig::default();
 
         options.classify_models = vec!["a".to_string(), "b".to_string()];
         options.embeddings_models = vec!["b".to_string()];

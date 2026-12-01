@@ -82,6 +82,7 @@ impl LpxEngineOptions {
     /// Rejects what this engine cannot serve before contacting it. The engine
     /// is not known yet; its role is checked once it answers.
     pub fn validate(&self) -> Result<(), DynamoError> {
+        self.transport.validate()?;
         if self.model_path.trim().is_empty() {
             return Err(invalid_argument("model-path must not be empty"));
         }

@@ -203,3 +203,14 @@ fn the_role_decides_where_the_worker_registers() {
     assert_eq!(config.component, "backend");
     assert_eq!(config.disaggregation_mode, DECODE);
 }
+
+/// The flags keep every transport duration at one second or more; typed
+/// options get the same guard from `validate()`.
+#[test]
+fn a_zero_transport_duration_is_rejected() {
+    let mut options = with_worker(|_| {});
+    options.validate().expect("the default transport is valid");
+    options.transport.retry_interval = Duration::ZERO;
+    let error = options.validate().unwrap_err();
+    assert!(error.to_string().contains("retry_interval"), "{error}");
+}

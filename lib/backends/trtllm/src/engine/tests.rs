@@ -93,3 +93,17 @@ fn remote_url_policy_defaults_and_boolean_vocabulary() {
             .contains("DYN_MM_ALLOW_REMOTE_URLS")
     );
 }
+
+/// The flags keep every transport duration at one second or more; typed
+/// options get the same guard from `validate()`.
+#[test]
+fn a_zero_transport_duration_is_rejected() {
+    let mut options = TrtllmEngineOptions::new(
+        GrpcEndpoint::parse("127.0.0.1:50051", "--grpc-endpoint").unwrap(),
+        "model-source".to_string(),
+    );
+    options.validate().expect("the default transport is valid");
+    options.transport.retry_interval = std::time::Duration::ZERO;
+    let error = options.validate().unwrap_err();
+    assert!(error.to_string().contains("retry_interval"), "{error}");
+}
