@@ -33,7 +33,7 @@ impl std::fmt::Debug for ZmqDirectIngress {
 
 impl ZmqDirectIngress {
     /// The listener registry; `None` until the core attaches this ingress.
-    #[cfg(any(feature = "http", feature = "peer-recovery"))]
+    #[cfg(any(test, feature = "http", feature = "peer-recovery"))]
     pub(crate) fn listeners(&self) -> Option<&Arc<WorkerRegistry>> {
         self.listeners.get()
     }

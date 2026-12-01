@@ -577,7 +577,9 @@ impl SelectionService {
         indexer_threads: usize,
     ) -> Self {
         let cancel_token = CancellationToken::new();
+        let zmq_ingress = Arc::new(ZmqDirectIngress::default());
         Self {
+            zmq_ingress: Some(zmq_ingress.clone()),
             session_binding_rx: None,
             core: Arc::new(
                 local_selection_core_with_host(
@@ -593,7 +595,7 @@ impl SelectionService {
                     }),
                     SelectionHost {
                         cache: HostCache {
-                            index: KvIndexSource::Owned(Arc::new(ZmqDirectIngress::default())),
+                            index: KvIndexSource::Owned(zmq_ingress),
                             ..HostCache::default()
                         },
                         ..SelectionHost::default()
