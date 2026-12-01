@@ -1099,9 +1099,11 @@ impl SelectionService {
         model_name: Option<String>,
         routing_group: Option<String>,
     ) -> PyResult<Py<PyAny>> {
-        let loads = self
-            .inner
-            .inspect_loads(model_name.as_deref(), routing_group.as_deref());
+        // The age scan walks every active request: release the GIL for it.
+        let loads = py.detach(|| {
+            self.inner
+                .inspect_loads(model_name.as_deref(), routing_group.as_deref())
+        });
         pythonize(py, &loads).map(|o| o.unbind()).map_err(to_pyerr)
     }
 
