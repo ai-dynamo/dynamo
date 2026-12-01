@@ -14,6 +14,7 @@ import (
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/multicluster"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -86,7 +87,7 @@ func TestRelayUsesPublishedRuntimeBindings(t *testing.T) {
 			if err := kube.Get(t.Context(), client.ObjectKeyFromObject(relay), relay); err != nil {
 				t.Fatal(err)
 			}
-			key := types.NamespacedName{Name: serviceName(relay.Name), Namespace: relay.Namespace}
+			key := types.NamespacedName{Name: multicluster.PoolRelayServiceName(relay.Name), Namespace: relay.Namespace}
 			var deployment appsv1.Deployment
 			if test.wantReason != "" {
 				t.Log("Do not create listeners when source bindings are missing or incompatible")

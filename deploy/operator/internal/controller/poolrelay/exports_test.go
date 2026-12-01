@@ -189,9 +189,8 @@ func newExportTestReconciler(
 	version string,
 ) *reconciler {
 	return &reconciler{
-		Client:         c,
-		scheme:         c.Scheme(),
-		defaultBackend: configv1alpha1.DiscoveryBackendKubernetes,
+		Client: c,
+		scheme: c.Scheme(),
 		exports: &exportSettings{
 			cache:    c,
 			recorder: recorder,
