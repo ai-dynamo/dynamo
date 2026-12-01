@@ -15,8 +15,8 @@ use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_runtime::pipeline::RouterMode;
 
 use crate::session_affinity::SessionAffinityMode;
-use crate::worker_type::WorkerType;
 use dynamo_model_card::router_config::RouterConfig;
+use dynamo_router_protocol::worker_type::WorkerType;
 
 /// Resolve the routing settings of a serving worker set (aggregated or decode).
 ///
