@@ -671,8 +671,6 @@ def test_vllm_parallel_setters_place_from_final_args(setter_name: str) -> None:
     _main_container(worker)["args"] = [
         "--tensor-parallel-size",
         "1",
-        "--data-parallel-size",
-        "1",
     ]
 
     result = getattr(modifier, setter_name)(
