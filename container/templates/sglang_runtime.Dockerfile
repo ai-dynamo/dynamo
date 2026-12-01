@@ -368,6 +368,20 @@ RUN set -eux; \
         -o -name 'libaacplus*.so*' \) -delete; \
     ldconfig
 {% endif %}
+{% if device == "cuda" and variant == "enterprise" %}
+# The base's torchcodec imports but cannot load libtorchcodec, because its FFmpeg
+# libraries carry a -nimlgpl suffix. Dynamo treats an importable torchcodec as a
+# working software decoder and skips NVDEC, so remove it as the purge above does.
+# pip skips distributions outside the NIM venv, so delete from the module's own
+# site-packages.
+RUN set -eux; \
+    for mod in torchcodec decord decord2; do \
+        site="$(python3 -c "import importlib.util,os; s=importlib.util.find_spec('${mod}'); print(os.path.dirname(s.submodule_search_locations[0]) if s else '')")"; \
+        [ -n "${site}" ] || continue; \
+        rm -rf "${site}/${mod}" "${site}/${mod}.libs" "${site}/${mod}"-*.dist-info; \
+    done; \
+    python3 -c "import importlib.util,sys; sys.exit(1 if any(importlib.util.find_spec(m) for m in ('torchcodec','decord','decord2')) else 0)"
+{% endif %}
 
 # Drop the Nsight efa_metrics plugin the CUDA floor carries: a Go NIC sampler
 # nothing in the serving path loads. On this image it arrives under Nsight
