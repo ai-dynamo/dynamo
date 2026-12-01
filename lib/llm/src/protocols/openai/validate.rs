@@ -842,6 +842,19 @@ pub fn validate_prompt_embeds(prompt_embeds: Option<&str>) -> Result<(), anyhow:
     Ok(())
 }
 
+/// Checks an optional log-probability count against `max`, the serving
+/// model's limit: 20 unless its workers publish their own `max_logprobs`. The
+/// library rules are fixed at 20, so this check is local. `label` names the
+/// field in the error (`Top_logprobs` or `Logprobs`).
+pub fn validate_max_logprobs(label: &str, count: Option<u8>, max: u8) -> Result<(), anyhow::Error> {
+    if let Some(count) = count
+        && count > max
+    {
+        anyhow::bail!("{label} must be between 0 and {max}, got {count}");
+    }
+    Ok(())
+}
+
 /// Checks the optional OpenAI `best_of` count [0, 20], then Dynamo's local
 /// `best_of >= n` rule when both are present. None succeeds. Returns the library
 /// diagnostic for a range failure and a local error for the relationship.
@@ -1296,6 +1309,29 @@ mod tests {
         assert!(err.to_string().contains("between 0 and 20"), "{err}");
     }
 
+    /// The limit is the serving model's, so the check follows the maximum it
+    /// is given, above or below the default, in the library rule's words.
+    #[test]
+    fn validate_max_logprobs_follows_the_given_maximum() {
+        for max in [0, 5, MAX_TOP_LOGPROBS, 32, u8::MAX] {
+            for accepted in [None, Some(0), Some(max)] {
+                validate_max_logprobs("Top_logprobs", accepted, max).unwrap();
+            }
+        }
+        assert_eq!(
+            validate_max_logprobs("Top_logprobs", Some(33), 32)
+                .unwrap_err()
+                .to_string(),
+            "Top_logprobs must be between 0 and 32, got 33"
+        );
+        assert_eq!(
+            validate_max_logprobs("Logprobs", Some(21), MAX_LOGPROBS)
+                .unwrap_err()
+                .to_string(),
+            validate_logprobs(Some(21)).unwrap_err().to_string()
+        );
+    }
+
     #[test]
     fn validate_no_unsupported_fields_accepts_vllm_xargs() {
         let fields = HashMap::from([(
@@ -1580,5 +1616,47 @@ mod tests {
             request.validate(),
             "When n > 1, temperature must be greater than 0 to ensure diverse outputs. Got n=2, temperature=0",
         );
+    }
+
+    #[test]
+    fn greed_sampling_counts_as_temperature_zero_for_n() {
+        use crate::protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+
+        let rejected = "When n > 1, temperature must be greater than 0 to ensure diverse outputs. Got n=2, temperature=0";
+        for (extra, valid) in [
+            (json!({"n": 2, "nvext": {"greed_sampling": true}}), false),
+            (
+                json!({"n": 2, "temperature": 0.7, "nvext": {"greed_sampling": true}}),
+                false,
+            ),
+            (
+                json!({"n": 2, "temperature": 0.7, "nvext": {"greed_sampling": false}}),
+                true,
+            ),
+            (json!({"n": 1, "nvext": {"greed_sampling": true}}), true),
+        ] {
+            let mut chat =
+                json!({"model": "test", "messages": [{"role": "user", "content": "hi"}]});
+            let mut completion = json!({"model": "test", "prompt": "hi"});
+            for (key, value) in extra.as_object().unwrap() {
+                chat[key] = value.clone();
+                completion[key] = value.clone();
+            }
+            let results = [
+                serde_json::from_value::<NvCreateChatCompletionRequest>(chat)
+                    .unwrap()
+                    .validate(),
+                serde_json::from_value::<NvCreateCompletionRequest>(completion)
+                    .unwrap()
+                    .validate(),
+            ];
+            for result in results {
+                if valid {
+                    result.unwrap_or_else(|e| panic!("{extra} must be valid, got: {e}"));
+                } else {
+                    assert_plain_error(result, rejected);
+                }
+            }
+        }
     }
 }

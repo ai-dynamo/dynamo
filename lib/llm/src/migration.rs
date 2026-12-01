@@ -12,7 +12,6 @@ use anyhow::{Error, Result};
 use futures::{Stream, stream::StreamExt};
 
 use crate::{
-    http::service::metrics::Metrics,
     model_card::ModelDeploymentCard,
     protocols::{
         TokenIdType,
@@ -25,6 +24,7 @@ use crate::{
     },
     session_affinity::explicit_target,
 };
+use dynamo_metrics::request::Metrics;
 
 use dynamo_admission::host::AbortCause;
 use dynamo_protocols::types::CompletionUsage;
@@ -82,6 +82,19 @@ impl HasTokenIds for LLMEngineOutput {
     fn completion_usage_mut(&mut self) -> Option<&mut CompletionUsage> {
         self.completion_usage.as_mut()
     }
+}
+
+/// Rebuilds a request whose engine-native format owns state the canonical
+/// fields do not carry, such as a `/generate` body's own token budget.
+pub(crate) trait RequestContinuation: Send + Sync {
+    /// Update the engine-native body for the attempt after `delivered_tokens`
+    /// generated tokens, once the canonical fields have been rebased; `Err`
+    /// says why the request cannot continue.
+    fn next_attempt(
+        &self,
+        delivered_tokens: usize,
+        request: &mut PreprocessedRequest,
+    ) -> Result<(), String>;
 }
 
 /// A classifier decision is terminal even when its client-visible error type
@@ -245,6 +258,8 @@ pub struct Migration {
     max_seq_len: Option<u32>,
     model_name: Arc<String>,
     metrics: Arc<Metrics>,
+    /// A request migrates only when it carries a [`RequestContinuation`].
+    requires_continuation: bool,
 }
 
 impl Migration {
@@ -265,7 +280,35 @@ impl Migration {
             max_seq_len,
             model_name: Arc::new(model_name),
             metrics,
+            requires_continuation: false,
         })
+    }
+
+    /// For a pipeline whose requests carry engine-native state that canonical
+    /// replay does not rebuild: a request migrates only when its format
+    /// supplies a [`RequestContinuation`].
+    pub fn requiring_continuation(
+        mdc: &ModelDeploymentCard,
+        migration_limit: u32,
+        max_seq_len: Option<u32>,
+        metrics: Arc<Metrics>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            migration_limit,
+            max_seq_len,
+            model_name: Arc::new(mdc.display_name.clone()),
+            metrics,
+            requires_continuation: true,
+        })
+    }
+
+    /// The retries `request` may make on this pipeline.
+    fn retry_limit(&self, request: &PreprocessedRequest) -> u32 {
+        if self.requires_continuation && request.continuation.is_none() {
+            0
+        } else {
+            self.migration_limit
+        }
     }
 
     pub fn from_mdc(
@@ -328,12 +371,13 @@ where
             .get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
             .map_err(Error::msg)?
             .map(|session_id| session_id.as_ref().clone());
+        let retries = self.retry_limit(&preprocessed_request);
         let retry_manager = RetryManager::build(
             engine_ctx,
             context.metadata().clone(),
             preprocessed_request,
             next,
-            self.migration_limit,
+            retries,
             self.max_seq_len,
             self.model_name.clone(),
             self.metrics.clone(),
@@ -579,7 +623,9 @@ where
             replayed_tokens: 0,
         };
         slf.new_stream(None).await?;
-        slf.exceed_max_seq_len(0); // disable migration if prompt len > max_seq_len
+        if slf.attempts.has_remaining() {
+            slf.exceed_max_seq_len(0); // disable migration if prompt len > max_seq_len
+        }
         slf.release_replay_prompt_if_final();
         Ok(slf)
     }
@@ -702,6 +748,29 @@ where
             return Err(error);
         }
         while let Some(attempt) = self.attempts.take() {
+            // A cancelled request skips the hook and takes the cancel path below.
+            if attempt > 0
+                && !(self.context.is_stopped() || self.context.is_killed())
+                && let Some(continuation) = self.request.continuation.clone()
+                && let Err(reason) =
+                    continuation.next_attempt(self.completed_tokens, &mut self.request)
+            {
+                // Fail with the queued cause's type, as the client sees it.
+                let error_type = self
+                    .pending_migration
+                    .take()
+                    .map_or(ErrorType::Internal, |cause| cause.reason);
+                self.record_migration_outcome(
+                    migration_event.as_ref(),
+                    frontend_service::migration_outcome::FAILURE,
+                );
+                let error = DynamoError::builder()
+                    .error_type(error_type)
+                    .message(format!("request cannot migrate: {reason}"))
+                    .build();
+                self.abort_request_lifecycle(&error);
+                return Err(error.into());
+            }
             let migration = self.pending_migration.take();
             if let Some(cause) = migration {
                 self.metrics
@@ -794,6 +863,11 @@ where
                 .and_then(MigrationState::take_prefill_release)
             {
                 release.release().await;
+            }
+            if attempt > 0
+                && let Some(tracker) = self.request.tracker.as_ref()
+            {
+                tracker.begin_retry();
             }
             let response_stream = self.next_generate.generate(request).await;
             match response_stream {
@@ -1052,11 +1126,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::service::metrics::Metrics;
     use crate::protocols::common::{
         GuidedDecodingOptions, OutputOptions, SamplingOptions, StopConditions,
         preprocessor::RoutingHints, timing::RequestTracker,
     };
+    use dynamo_metrics::request::Metrics;
     use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
     use dynamo_runtime::pipeline::AsyncEngine;
     use dynamo_runtime::pipeline::context::Controller;
@@ -1102,7 +1176,7 @@ mod tests {
     #[test]
     fn pre_stream_failure_with_migration_sensitive_cause_is_still_migratable() {
         use dynamo_runtime::pipeline::network::StreamPrologueError;
-        use dynamo_runtime::pipeline::network::egress::addressed_router::testing::pre_stream_failure_error;
+        use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
 
         for &(error_type, reason) in &[
             (ErrorType::Cancelled, "request.cancelled"),
@@ -1172,7 +1246,7 @@ mod tests {
     #[test]
     fn pre_stream_validation_refusal_is_not_a_transport_failure() {
         use dynamo_runtime::pipeline::network::StreamPrologueError;
-        use dynamo_runtime::pipeline::network::egress::addressed_router::testing::pre_stream_failure_error;
+        use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
 
         for error_type in [
             ErrorType::InvalidArgument,
@@ -1390,6 +1464,60 @@ mod tests {
             .annotations(vec![])
             .build()
             .unwrap()
+    }
+
+    struct RefusingContinuation;
+
+    impl RequestContinuation for RefusingContinuation {
+        fn next_attempt(&self, _: usize, _: &mut PreprocessedRequest) -> Result<(), String> {
+            Err("the test format refuses".to_string())
+        }
+    }
+
+    #[test]
+    fn continuation_required_without_one_disables_migration() {
+        let migration = Migration {
+            migration_limit: 3,
+            max_seq_len: None,
+            model_name: Arc::new(TEST_MODEL.to_string()),
+            metrics: Arc::new(Metrics::new()),
+            requires_continuation: true,
+        };
+        let mut request = create_mock_request(1);
+        assert_eq!(migration.retry_limit(&request), 0);
+        request.continuation = Some(Arc::new(RefusingContinuation));
+        assert_eq!(migration.retry_limit(&request), 3);
+    }
+
+    #[tokio::test]
+    async fn refused_continuation_fails_with_the_queued_cause() {
+        let context_id = uuid::Uuid::new_v4().to_string();
+        let mut request = create_mock_request(1);
+        request.continuation = Some(Arc::new(RefusingContinuation));
+        let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<BackendOutput>> = Arc::new(
+            MockEngine::new(MockBehavior::FailThenSuccess, 1, 100, context_id.clone()),
+        );
+        let Err(error) = RetryManager::build(
+            Arc::new(Controller::new(context_id)),
+            BTreeMap::new(),
+            request,
+            engine,
+            3,
+            None,
+            Arc::new(TEST_MODEL.to_string()),
+            Arc::new(Metrics::new()),
+            None,
+        )
+        .await
+        else {
+            panic!("a refused continuation must fail the request");
+        };
+        let error = error.downcast_ref::<DynamoError>().unwrap();
+        assert!(
+            error.to_string().contains("request cannot migrate"),
+            "{error}"
+        );
+        assert_ne!(error.error_type(), ErrorType::Internal);
     }
 
     #[tokio::test]
@@ -3775,6 +3903,85 @@ mod tests {
         assert_eq!(usage.total_tokens, 7);
         assert_eq!(cached_tokens(&usage), Some(3));
         assert_eq!(reasoning_tokens(&usage), Some(4));
+    }
+
+    /// Records its worker on the shared tracker as routing does. The first attempt fails,
+    /// either at dispatch or after one token.
+    struct RoutedWorkerEngine {
+        calls: AtomicU32,
+        fail_at_dispatch: bool,
+    }
+
+    #[async_trait]
+    impl
+        AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, anyhow::Error>
+        for RoutedWorkerEngine
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<BackendOutput>>> {
+            let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+            // The replacement has no rank, so the failed worker's rank must not carry over.
+            let (worker, rank) = if first { (1, Some(3)) } else { (2, None) };
+            let tracker = request.tracker.as_ref().unwrap();
+            tracker.record_worker(worker, rank, "decode");
+
+            let failure = DynamoError::builder()
+                .error_type(ErrorType::Disconnected)
+                .message("worker died")
+                .build();
+            if first && self.fail_at_dispatch {
+                return Err(failure.into());
+            }
+            let mut responses = vec![create_mock_output(worker as u32)];
+            if first {
+                responses.push(Annotated::from_err(failure));
+            }
+            Ok(ResponseStream::new(
+                Box::pin(stream::iter(responses)),
+                request.context(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_attributes_each_chunk_to_the_worker_that_produced_it() {
+        for fail_at_dispatch in [false, true] {
+            let tracker = Arc::new(RequestTracker::new());
+            let mut request = create_mock_request(4);
+            request.tracker = Some(tracker.clone());
+            let mut manager = RetryManager::build(
+                Arc::new(Controller::default()),
+                BTreeMap::new(),
+                request,
+                Arc::new(RoutedWorkerEngine {
+                    calls: AtomicU32::new(0),
+                    fail_at_dispatch,
+                }),
+                1,
+                None,
+                Arc::new(TEST_MODEL.to_string()),
+                Arc::new(Metrics::new()),
+                None,
+            )
+            .await
+            .unwrap();
+
+            let mut seen = Vec::new();
+            while let Some(response) = manager.next().await {
+                let produced_by = u64::from(response.data.unwrap().token_ids[0]);
+                let info = tracker.get_worker_info().unwrap();
+                assert_eq!(info.decode_worker_id, Some(produced_by));
+                assert_eq!(info.prefill_worker_id, Some(produced_by));
+                let rank = (produced_by == 1).then_some(3);
+                assert_eq!(info.decode_dp_rank, rank);
+                assert_eq!(info.prefill_dp_rank, rank);
+                seen.push(produced_by);
+            }
+            let expected: &[u64] = if fail_at_dispatch { &[2] } else { &[1, 2] };
+            assert_eq!(seen, expected);
+        }
     }
 
     #[tokio::test]
