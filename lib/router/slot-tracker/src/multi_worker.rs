@@ -266,6 +266,10 @@ impl SequencePublisher for NoopSequencePublisher {
 }
 
 /// Abstraction over event subscription for replica sync.
+///
+/// The apply loop does not yield between events. A subscriber that can stay
+/// ready indefinitely must spend tokio's cooperative budget on each receive,
+/// as a tokio channel does.
 pub trait SequenceSubscriber: Send {
     /// Receive the next replica-sync event, or `None` if the stream is closed.
     fn next_event(

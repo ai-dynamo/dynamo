@@ -218,9 +218,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                     break;
                 }
 
-                // The caps bound how long effects go unflushed. They do not hand the
-                // task back to the scheduler: the subscriber's channel receive spends
-                // tokio's cooperative budget, which does that on its own.
+                // The caps bound how long effects go unflushed.
                 if batch_events >= MAX_REPLICA_BATCH_EVENTS
                     || batch_start.elapsed() >= MAX_REPLICA_BATCH_DURATION
                 {
