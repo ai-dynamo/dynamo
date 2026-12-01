@@ -56,24 +56,6 @@ token IDs, pass integer IDs in the normal `stop` array, for example
 `"stop": [576]`. Strings such as `"token_id:576"` remain literal string stop
 sequences and are not parsed as token IDs.
 
-### Activation monitor scores
-
-For single-choice, frontend-tokenized chat or text completions on a sidecar-enabled worker,
-request `"nvext":{"extra_fields":["monitor_scores_handle"]}`. The response includes a lookup handle,
-for example `"nvext":{"monitor_scores_handle":{"owner":"a","rid":"7e..."}}`. Read it from any configured frontend:
-
-```sh
-curl -G "$FRONTEND/v1/monitor_scores" -d owner=a -d rid=7e... -d scope=output -d since=0
-```
-
-Use `scope=input` for prompt scores, `stream=true` for SSE, and the scorer's cursor as `since` to resume.
-Set `DYN_MONITOR_SCORES_OWNER=a` on the worker and the same owner map (e.g.
-`DYN_MONITOR_SCORES_ENDPOINTS='{"a":"http://scorer-a:8001"}'`) on every frontend. Each name must
-resolve to one logical score store. An aggregated worker exports to its configured store. For
-disaggregated serving, each eligible prefill/decode pair must export to the same store using an
-engine with disaggregated scoring support. Authorize score reads at your gateway and protect
-access logs. A missing handle or an expired record means scores are unavailable.
-
 ### Header Overrides
 
 Routing fields can also be set via HTTP headers, which take priority over `nvext` values:
@@ -285,11 +267,47 @@ When the client requests response metadata via `extra_fields`, the response incl
 | `routed_experts` | `extra_fields: ["routed_experts"]` | Backend-specific routed expert capture payload returned by compatible vLLM and SGLang engines. |
 | `engine_data` | `extra_fields: ["engine_data"]` | Opaque backend-provided engine metadata. |
 | `stop_reason` | `extra_fields: ["stop_reason"]` | Backend-specific matched stop condition, returned under `nvext` because it is not part of the OpenAI completions schema. Dynamo currently serves this as a response-level field for single-choice requests; supporting `n > 1` will require an indexed per-choice shape. |
+| `monitor_scores_handle` | `extra_fields: ["monitor_scores_handle"]` | Identifies the scorer owner and request for [activation monitor score lookups](#activation-monitor-scores). |
 | `detailed_finish_reason` | `extra_fields: ["detailed_finish_reason"]` | Dynamo's internal finish reason before OpenAI conversion. Backend-specific values are normalized first. See [Detailed Finish Reason](#detailed-finish-reason). |
 | `prompt_token_ids` | `extra_fields: ["prompt_token_ids"]` | Effective single-prompt token sequence used after preprocessing, including pre-tokenized input supplied through the request. Emitted on the final response. |
 | `completion_token_ids` | `extra_fields: ["completion_token_ids"]` | Generated token IDs. Requires a single prompt and one generated choice. |
 | `prompt_logprobs` | `extra_fields: ["prompt_logprobs"]` | Prompt log probabilities requested with the top-level `prompt_logprobs` field. Emitted on the final response. |
 | `token_ids` | Automatic (GAIE Stage 1) | Tokenized prompt for reuse in Stage 2 query-only mode. |
+
+### Activation monitor scores
+
+**Configure.** A sidecar-enabled worker sends monitor data to a separate, running scorer.
+For SGLang, start `python -m sglang_activation_monitor_sidecar` with a named probe such as
+`--monitor cyber=/models/probe`. Launch each Dynamo SGLang worker with
+`--activation-monitor-sidecar-probes '[{"name":"cyber","checkpoint":"/models/probe"}]'` and
+`--activation-monitor-sidecar-endpoint tcp://scorer-a:5557`. Add
+`--activation-monitor-sidecar-input-scores` to collect prompt scores.
+See the [upstream SGLang setup instructions](https://github.com/sgl-project/sglang/blob/50b27e929f368245e3bf814d35cdaa562f216bd9/docs/docs/advanced_features/activation_monitors.mdx#L162-L205).
+
+Set `DYN_MONITOR_SCORES_OWNER=a` on workers that export to this scorer. Each owner
+identifies one logical score store. For disaggregated serving, use an engine that supports
+disaggregated scoring and point each eligible prefill/decode pair at the same store.
+
+Set the same owner map on every frontend, for example `DYN_MONITOR_SCORES_ENDPOINTS='{"a":"http://scorer-a:8001"}'`.
+Setting this variable enables `GET /v1/monitor_scores`. Each value must be a bare HTTP(S) origin
+without credentials, a path, a query, or a fragment. Dynamo appends `/v1/monitor_scores`.
+
+**Request and read scores.** For a single-choice, frontend-tokenized chat or text completion,
+include `{"nvext":{"extra_fields":["monitor_scores_handle"]}}` in the request body.
+For example, the response can contain `{"nvext":{"monitor_scores_handle":{"owner":"a","rid":"r1"}}}`.
+
+Save the non-streaming response as `response.json` and set `FRONTEND` to the base URL of any
+configured frontend. Read the output scores using the handle from that response.
+
+```bash
+OWNER=$(jq -er '.nvext.monitor_scores_handle.owner' response.json)
+RID=$(jq -er '.nvext.monitor_scores_handle.rid' response.json)
+curl -G "$FRONTEND/v1/monitor_scores" --data-urlencode "owner=$OWNER" \
+  --data-urlencode "rid=$RID" -d scope=output -d since=0
+```
+
+Use `scope=input` for prompt scores, `stream=true` for SSE, and the returned cursor as `since` to resume.
+Authorize score reads at the gateway and protect access logs. A missing handle or expired record makes scores unavailable.
 
 ### Detailed Finish Reason
 
