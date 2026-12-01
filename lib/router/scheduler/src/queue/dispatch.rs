@@ -6,15 +6,14 @@
 use super::refresh::RefreshEnd;
 use super::*;
 
-/// Whether a head's eligible ranks are the class's: no pin, caller allow-list, LoRA, required
-/// taint, or, under an exclusive selector, affinity target. Such heads share one room answer
-/// per class.
-fn unconstrained(request: &SchedulingRequest, exclusive: bool) -> bool {
+/// Whether a head's eligible ranks are the class's: no pin, caller allow-list, LoRA, or
+/// required taint. Such heads share one room answer per class unless an exclusive selector
+/// narrows them to an affinity target.
+fn unconstrained(request: &SchedulingRequest) -> bool {
     request.pinned_worker.is_none()
         && request.allowed_worker_ids.is_none()
         && request.lora_name.is_none()
         && !request.routing_constraints.has_hard_constraints()
-        && !(exclusive && request.affinity_target.is_some())
 }
 
 /// Asks the dispatch gate about one head inside a dispatch predicate: `false` holds the head
@@ -43,9 +42,10 @@ fn gate_allows(
 }
 
 /// One pass over the ready lane heads, asking whether each may dispatch now: the gate
-/// first, then capacity for a class that queues on it. Load is read per head, so a head
-/// sees the bookings made earlier in the drain. The ranks past the host's reject
-/// thresholds are recorded at most once per pass, when a head first needs them.
+/// first, then capacity for a class that queues on it, judged on the target the gate named
+/// when it named one. Load is read per head, so a head sees the bookings made earlier in
+/// the drain. The ranks past the host's reject thresholds are recorded at most once per
+/// pass, for the first head with an exclusive affinity target, whichever lane it waits in.
 struct DispatchPass<'a, P: SequencePublisher, C> {
     slots: &'a ActorSlots<P>,
     eligibility: &'a QueueEligibility,
@@ -53,7 +53,6 @@ struct DispatchPass<'a, P: SequencePublisher, C> {
     gate: Option<&'a dyn DispatchGate>,
     /// The earliest recheck a held head asked for.
     gate_recheck_at: &'a Cell<Option<Instant>>,
-    /// The host's reject thresholds, judged only while an affinity lane waits.
     reject: Option<&'a RejectThresholdsProvider>,
     full_ranks: &'a mut FullRankCounts,
     /// Whether this pass has recorded `full_ranks` yet.
@@ -78,7 +77,10 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
         if !class.queueing_enabled() {
             return LaneCheck::Dispatch;
         }
-        let shared_answer = unconstrained(&queued.request, self.eligibility.exclusive);
+        let request = &queued.request;
+        let target = queued.affinity_target();
+        let has_exclusive_target = self.eligibility.exclusive && target.is_some();
+        let shared_answer = !has_exclusive_target && unconstrained(request);
         if shared_answer && let Some(room) = self.class_room[class_index] {
             return if room {
                 LaneCheck::Dispatch
@@ -86,7 +88,7 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
                 LaneCheck::Blocked(BlockReason::SharedCapacity)
             };
         }
-        if !self.full_ranks_fresh {
+        if has_exclusive_target && !self.full_ranks_fresh {
             let rejecting = reset_full_ranks(self.full_ranks, reject_limits(self.reject));
             if let Some(full_ranks) = rejecting {
                 self.slots
@@ -94,9 +96,9 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
             }
             self.full_ranks_fresh = true;
         }
-        let request = &queued.request;
         let check = self.eligibility.with(
             request,
+            target,
             self.workers,
             self.full_ranks,
             false,
@@ -108,9 +110,8 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
                     routing,
                 ) {
                     LaneCheck::Dispatch
-                } else if self.eligibility.exclusive
+                } else if has_exclusive_target
                     && request.pinned_worker.is_none()
-                    && request.affinity_target.is_some()
                     && !routing.has_affinity_target()
                 {
                     // `QueueEligibility::with` keeps an exclusive target only while it is
@@ -169,11 +170,7 @@ impl<
             workers: &self.workers_with_configs,
             gate,
             gate_recheck_at: &gate_recheck_at,
-            reject: self
-                .pending
-                .has_affinity_backlog()
-                .then_some(self.reject_thresholds.as_ref())
-                .flatten(),
+            reject: self.reject_thresholds.as_ref(),
             full_ranks: &mut self.gate_full_ranks,
             full_ranks_fresh: false,
             class_room: &mut self.class_room,
@@ -326,17 +323,13 @@ impl<
                 self.turn_prepared.drop_judged_load();
             }
             let mut queued = candidate.into_payload();
-            // The gate's `Go` target replaces the soft affinity target unless the caller
-            // pinned a worker; the gate learns the head left the queue once, here.
+            // The request selects under the target its dispatch check judged; the gate learns
+            // the head left the queue once, here.
             if let Some(gate) = &gate
                 && !released
             {
+                queued.request.affinity_target = queued.affinity_target();
                 let target = queued.gate_target.take();
-                if queued.request.pinned_worker.is_none()
-                    && let Some(target) = target
-                {
-                    queued.request.affinity_target = Some(target.into());
-                }
                 let policy_class = &self.profile.class(class_index).name;
                 gate.dispatched(
                     &queued.dispatch_head(policy_class),
