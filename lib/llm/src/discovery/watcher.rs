@@ -20,14 +20,39 @@ use dynamo_runtime::{
 };
 use dynamo_scheduler::host::PrefillLoadEstimator;
 
-use dynamo_renderer::PromptFormatter;
-
 use crate::{
     backend::Backend,
-    discovery::{LoadThresholdHandle, RuntimeConfigWatch, WORKER_TYPE_DECODE, WorkerSet},
-    entrypoint::{self, ChatEngineFactoryCallback, RouterConfig},
+    discovery::{LoadThresholdHandle, RuntimeConfigWatch, WorkerSet},
+    entrypoint::{self, ChatEngineFactoryCallback},
     kv_router::plugins::RouterPluginBuilder,
     kv_router::{EncoderRouter, PrefillRouter, RouterLoadSource, RoutingLoadContext, role_routing},
+    preprocessor::OpenAIPreprocessor,
+    worker_type::WorkerType,
+};
+use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
+use dynamo_frontend_protocols::types::generic::realtime::{
+    DynamoRealtimeClientEvent, RealtimeServerEvent,
+};
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
+use dynamo_frontend_protocols::{
+    openai::{
+        audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
+        chat_completions::{NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse},
+        classify::{NvCreateClassifyRequest, NvCreateClassifyResponse},
+        completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
+        embeddings::{NvCreateEmbeddingRequest, NvCreateEmbeddingResponse},
+        images::{NvCreateImageRequest, NvImagesResponse},
+        pooling::{NvCreatePoolingRequest, NvCreatePoolingResponse},
+        rerank::{NvCreateRerankRequest, NvCreateRerankResponse},
+        transcriptions::{NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest},
+        videos::{NvCreateVideoRequest, NvVideosResponse},
+    },
+    tensor::{NvCreateTensorRequest, NvCreateTensorResponse},
+    worker::llm_backend::EmbeddingsEngineOutput,
+};
+use dynamo_metrics::request::Metrics;
+use dynamo_model_card::{
+    json::canonicalize_json_object_keys,
     local_model::runtime_config::{
         DISAGG_PREFILL_CANCEL_ANYTIME_V1, SGLANG_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
         TokenizerBackend, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
@@ -35,32 +60,8 @@ use crate::{
     },
     model_card::ModelDeploymentCard,
     model_type::{ModelInput, ModelType},
-    preprocessor::{
-        OpenAIPreprocessor, PreprocessedEmbeddingRequest, prompt::prompt_formatter_from_mdc,
-    },
-    protocols::{
-        common::llm_backend::EmbeddingsEngineOutput,
-        openai::{
-            audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest},
-            chat_completions::{
-                NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
-            },
-            classify::{NvCreateClassifyRequest, NvCreateClassifyResponse},
-            completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
-            embeddings::{NvCreateEmbeddingRequest, NvCreateEmbeddingResponse},
-            images::{NvCreateImageRequest, NvImagesResponse},
-            pooling::{NvCreatePoolingRequest, NvCreatePoolingResponse},
-            rerank::{NvCreateRerankRequest, NvCreateRerankResponse},
-            transcriptions::{NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest},
-            videos::{NvCreateVideoRequest, NvVideosResponse},
-        },
-        tensor::{NvCreateTensorRequest, NvCreateTensorResponse},
-    },
-    types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent},
-    utils::json::canonicalize_json_object_keys,
-    worker_type::WorkerType,
+    router_config::RouterConfig,
 };
-use dynamo_http_server::metrics::Metrics;
 
 use super::readiness::normalize_legacy_prefill_topology;
 use super::{
@@ -166,9 +167,6 @@ fn supports_enabled_engine_generate(card: &ModelDeploymentCard, capabilities: &[
         .iter()
         .any(|capability| supports_generate_capability(card, capability))
 }
-
-// Generate's opaque request state is not yet verified for migration replay.
-const GENERATE_MIGRATION_LIMIT: u32 = 0;
 
 /// Resolve the effective [`WorkerType`] for a card during the
 /// cross-version rollout.
@@ -814,6 +812,7 @@ impl ModelWatcher {
                             self.migration_limit,
                             self.migration_max_seq_len,
                             self.metrics.clone(),
+                            false,
                         )
                         .context("PreprocessedRouting::build_preprocessed_pipeline")?;
                     Some(
@@ -906,9 +905,11 @@ impl ModelWatcher {
                 let generate_engine = routing
                     .build_preprocessed_pipeline(
                         card,
-                        GENERATE_MIGRATION_LIMIT,
-                        None,
+                        self.migration_limit,
+                        self.migration_max_seq_len,
                         self.metrics.clone(),
+                        // The native body holds state only its format can rebuild.
+                        true,
                     )
                     .context("build generate (preprocessed) pipeline")?;
                 worker_set.generate_engine = Some(generate_engine);
@@ -1201,7 +1202,7 @@ fn check_unified_family_tokens(
     card: &ModelDeploymentCard,
     tokenizer: &mut Option<crate::tokenizers::Tokenizer>,
 ) -> anyhow::Result<()> {
-    use crate::protocols::openai::chat_completions::unified_parser;
+    use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
     let tool_call_parser = card.runtime_config.tool_call_parser.as_deref();
     let reasoning_parser = card.runtime_config.reasoning_parser.as_deref();
     if !should_validate_parser_version(card)
@@ -1598,7 +1599,7 @@ fn validate_card_parser_version(
                 card.runtime_config.reasoning_parser.as_deref(),
             )
         };
-        crate::protocols::openai::chat_completions::tool_parser_v2::validate_parser_version(
+        dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::validate_parser_version(
             tool, reasoning,
         )?;
     }
@@ -1701,27 +1702,24 @@ fn worker_set_chat_preprocessor(
     cancellation: &CancellationToken,
     runtime_configs: RuntimeConfigWatch,
 ) -> anyhow::Result<Arc<OpenAIPreprocessor>> {
-    let PromptFormatter::OAI(formatter) =
-        prompt_formatter_from_mdc(card).context("prompt_formatter_from_mdc")?;
     // A retained pipeline must stop its warmups when its WorkerSet is retired.
-    OpenAIPreprocessor::new_with_parts_and_runtime_configs(
+    OpenAIPreprocessor::new_with_model_formatter(
         card.clone(),
-        formatter,
         tokenizer,
         Some(cancellation.clone()),
-        runtime_configs,
+        Some(runtime_configs),
     )
-    .context("OpenAIPreprocessor.new_with_parts_and_runtime_configs")
+    .context("build chat preprocessor")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::discovery::Model;
-    use crate::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY;
-    use crate::model_card::ModelDeploymentCard;
     use crate::session_affinity::SessionAffinityMode;
     use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
+    use dynamo_model_card::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY;
+    use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_runtime::discovery::DiscoveryEvent;
     use dynamo_runtime::engine::AsyncEngine;
     use dynamo_runtime::pipeline::Error;
@@ -1788,8 +1786,8 @@ mod tests {
         let mut card = ModelDeploymentCard::with_name_only("mistral");
         card.model_type = ModelType::Chat;
         card.runtime_config.tool_call_parser = Some("mistral".to_string());
-        card.tokenizer = Some(crate::model_card::TokenizerKind::TekkenJson(
-            crate::common::checked_file::CheckedFile::from_disk(&path)?,
+        card.tokenizer = Some(dynamo_model_card::model_card::TokenizerKind::TekkenJson(
+            dynamo_model_card::checked_file::CheckedFile::from_disk(&path)?,
         ));
         let mut tokenizer = None;
         check_unified_family_tokens(&card, &mut tokenizer)?;
@@ -1821,7 +1819,7 @@ mod tests {
     async fn unavailable_chat_runtime_config_fixture(
         worker_type: WorkerType,
     ) -> UnavailableChatRuntimeConfigFixture {
-        use crate::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY;
+        use dynamo_model_card::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY;
         use dynamo_runtime::{distributed::DiscoveryBackend, storage::kv};
 
         let store = tempfile::tempdir().unwrap();
@@ -1916,7 +1914,7 @@ mod tests {
     /// through the representative card's immediate-grammar claim.
     #[tokio::test]
     async fn encode_chat_survives_unavailable_runtime_metadata_without_trusting_representative() {
-        use crate::protocols::common::llm_backend::{
+        use dynamo_frontend_protocols::worker::llm_backend::{
             FinishReason, LLMEngineOutput, PreprocessedRequest,
         };
         use dynamo_protocols::types::ChatCompletionMessageContent;
@@ -2105,7 +2103,7 @@ mod tests {
 
     #[test]
     fn direct_routing_gets_a_threshold_handle_that_ignores_thresholds() {
-        let thresholds = crate::discovery::LoadThresholdConfig {
+        let thresholds = dynamo_model_card::router_config::LoadThresholdConfig {
             active_decode_blocks_threshold: Some(0.9),
             ..Default::default()
         };
@@ -2174,7 +2172,7 @@ mod tests {
 
     #[tokio::test]
     async fn retired_worker_set_prevents_late_prefill_from_retained_chat_pipeline() {
-        use crate::protocols::common::llm_backend::{BackendOutput, PreprocessedRequest};
+        use dynamo_frontend_protocols::worker::llm_backend::{BackendOutput, PreprocessedRequest};
         use dynamo_runtime::engine::AsyncEngineContextProvider;
         use dynamo_runtime::pipeline::ResponseStream;
         use futures::StreamExt;
@@ -2720,7 +2718,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_transition_preserves_the_existing_hf_or_native_cohort() {
-        use crate::model_card::TokenizerKind;
+        use dynamo_model_card::model_card::TokenizerKind;
 
         mod fixture {
             include!(concat!(
@@ -2822,7 +2820,7 @@ mod tests {
     /// log-probability limit, the smallest among its admitted workers.
     #[tokio::test]
     async fn max_logprobs_follows_replicas_joining_and_leaving() {
-        use crate::local_model::runtime_config::MAX_LOGPROBS_RUNTIME_KEY;
+        use dynamo_model_card::local_model::runtime_config::MAX_LOGPROBS_RUNTIME_KEY;
         use dynamo_runtime::discovery::DiscoveryInstanceId;
         let runtime = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
@@ -3089,7 +3087,7 @@ request_classifier:
             card.model_input = ModelInput::Tokens;
             card.kv_cache_block_size = 16;
             card.worker_type = Some(WorkerType::Aggregated);
-            crate::local_model::register_model_card(&endpoint, &card)
+            dynamo_model_card::local_model::register_model_card(&endpoint, &card)
                 .await
                 .unwrap();
             // SelectionCore takes membership from runtime-config discovery,
@@ -3224,7 +3222,7 @@ request_classifier:
             .unwrap();
         let manager = Arc::new(ModelManager::new());
         let router_config = RouterConfig {
-            load_threshold_config: crate::discovery::LoadThresholdConfig {
+            load_threshold_config: dynamo_model_card::router_config::LoadThresholdConfig {
                 active_decode_blocks_threshold: Some(0.8),
                 ..Default::default()
             },
@@ -3621,7 +3619,7 @@ request_classifier:
         watcher.chat_engine_factory = Some(Arc::new(|_, _, _| {
             Box::pin(async {
                 Ok(Arc::new(UncalledEngine)
-                    as crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
+                    as dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
             })
         }));
         assert!(!spec.representative.card.is_systemone_serial_eligible());
@@ -3682,7 +3680,7 @@ request_classifier:
         base_card.worker_type = Some(WorkerType::Aggregated);
         let mut adapter_card = base_card.clone();
         adapter_card.set_name("lora-lifecycle-adapter");
-        adapter_card.lora = Some(crate::model_card::LoraInfo {
+        adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
             name: adapter_card.name().to_string(),
             max_gpu_lora_count: Some(1),
         });
@@ -4187,7 +4185,7 @@ request_classifier:
 
     #[tokio::test]
     async fn parser_validation_respects_engine_factory_ownership() {
-        use crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
+        use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
         use std::sync::atomic::Ordering;
 
         const SCENARIO: &str = "DYNAMO_FACTORY_PARSER_SCENARIO";
@@ -4296,7 +4294,7 @@ request_classifier:
             let worker_id = watcher.drt.discovery().instance_id();
             if accepted {
                 endpoint.register_endpoint_instance().await.unwrap();
-                crate::local_model::register_model_card(&endpoint, &card)
+                dynamo_model_card::local_model::register_model_card(&endpoint, &card)
                     .await
                     .unwrap();
                 let mut workers = manager
@@ -4340,7 +4338,7 @@ request_classifier:
                         worker_set.input_policy(),
                         crate::chat_input::ChatInputPolicy::Standard
                     );
-                    let mut request: crate::protocols::anthropic::types::AnthropicCreateMessageRequest = serde_json::from_value(serde_json::json!({
+                    let mut request: dynamo_frontend_protocols::anthropic::types::AnthropicCreateMessageRequest = serde_json::from_value(serde_json::json!({
                         "model":"test", "max_tokens":32, "messages":[
                             {"role":"user","content":"hi"}, {"role":"assistant","content":"hello"},
                             {"role":"system","content":"reminder"}
@@ -4489,7 +4487,9 @@ request_classifier:
 
     #[tokio::test]
     async fn discovery_normalizes_legacy_and_future_structural_tag_fields() {
-        use crate::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
+        use dynamo_model_card::local_model::runtime_config::{
+            StructuralTagConfig, StructuralTagScope,
+        };
 
         let runtime = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())

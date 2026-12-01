@@ -58,13 +58,13 @@ use rs::pipeline::{AsyncEngine, SingleIn};
 use rs::protocols::annotated::Annotated as RsAnnotated;
 use tracing::Instrument;
 
-use llm_rs::discovery::LoadThresholdConfig as RsLoadThresholdConfig;
+use dynamo_model_card::router_config::LoadThresholdConfig as RsLoadThresholdConfig;
 use llm_rs::kv_router::RoutingHost;
 type RsRoutingHost = RoutingHost;
 type RsManagedKvRouter = llm_rs::kv_router::ManagedKvRouter;
+use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
+use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
 use llm_rs::kv_router::publisher::{KvEventSourceConfig, create_stored_blocks};
-use llm_rs::protocols::common::timing::RequestTracker;
-use llm_rs::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
 use llm_rs::session_affinity::{
     MAX_SESSION_AFFINITY_TTL_SECS, SessionAffinityMode as RsSessionAffinityMode,
 };
@@ -1088,6 +1088,15 @@ impl SelectionService {
     }
 
     /// Current per-model active load (pending counts + per-worker potential loads).
+    ///
+    /// Each model entry also has `expired_requests`, the requests removed by expiry since
+    /// the service started. A worker row with an active request also has
+    /// `oldest_request_age_secs`. Treat that key as optional: the age is read after the
+    /// counts, so a request that finishes in between leaves it out.
+    ///
+    /// Each call reads every active request, so its cost grows with their number: poll it,
+    /// do not call it once per request. The call blocks its thread for that read; from an
+    /// event loop, run it with `asyncio.to_thread`.
     #[pyo3(signature = (*, model_name = None, routing_group = None))]
     fn loads(
         &self,
@@ -1095,9 +1104,11 @@ impl SelectionService {
         model_name: Option<String>,
         routing_group: Option<String>,
     ) -> PyResult<Py<PyAny>> {
-        let loads = self
-            .inner
-            .loads(model_name.as_deref(), routing_group.as_deref());
+        // The age scan walks every active request: release the GIL for it.
+        let loads = py.detach(|| {
+            self.inner
+                .inspect_loads(model_name.as_deref(), routing_group.as_deref())
+        });
         pythonize(py, &loads).map(|o| o.unbind()).map_err(to_pyerr)
     }
 
@@ -1988,16 +1999,16 @@ fn infer_metric_worker_type(
         || component.to_lowercase().contains("prefill")
         || endpoint.to_lowercase().contains("prefill");
     if endpoint_is_prefill || !track_active_blocks {
-        llm_rs::discovery::WORKER_TYPE_PREFILL
+        dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL
     } else {
-        llm_rs::discovery::WORKER_TYPE_DECODE
+        dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE
     }
 }
 
 /// Keep the advertised role for existing router metadata and require the same explicit role for
 /// custom-policy dispatch. Legacy cards are ambiguous between decode and aggregated workers.
 fn advertised_and_policy_worker_roles(
-    card: &llm_rs::model_card::ModelDeploymentCard,
+    card: &dynamo_model_card::model_card::ModelDeploymentCard,
 ) -> (
     Option<llm_rs::worker_type::WorkerType>,
     Option<llm_rs::worker_type::WorkerType>,
@@ -2027,11 +2038,12 @@ mod metric_worker_type_tests {
             .unwrap()
             .endpoint("generate".to_string());
         inner.register_endpoint_instance().await.unwrap();
-        let mut card = llm_rs::model_card::ModelDeploymentCard::with_name_only("encode-model");
+        let mut card =
+            dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("encode-model");
         card.worker_type = Some(llm_rs::worker_type::WorkerType::Encode);
-        card.model_input = llm_rs::model_type::ModelInput::Tokens;
-        card.model_type = llm_rs::model_type::ModelType::Chat;
-        llm_rs::local_model::register_model_card(&inner, &card)
+        card.model_input = dynamo_model_card::model_type::ModelInput::Tokens;
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+        dynamo_model_card::local_model::register_model_card(&inner, &card)
             .await
             .unwrap();
         let client = inner.client().await.unwrap();
@@ -2059,21 +2071,21 @@ mod metric_worker_type_tests {
     fn preserves_prefill_fallback_before_discovery() {
         assert_eq!(
             infer_metric_worker_type("prod", "prefill-workers", "generate", true),
-            llm_rs::discovery::WORKER_TYPE_PREFILL
+            dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL
         );
         assert_eq!(
             infer_metric_worker_type("prod", "workers", "generate", false),
-            llm_rs::discovery::WORKER_TYPE_PREFILL
+            dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL
         );
         assert_eq!(
             infer_metric_worker_type("prod", "decode-workers", "generate", true),
-            llm_rs::discovery::WORKER_TYPE_DECODE
+            dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE
         );
     }
 
     #[test]
     fn requires_explicit_policy_role_for_legacy_cards() {
-        let mut card = llm_rs::model_card::ModelDeploymentCard::with_name_only("legacy");
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("legacy");
         let (advertised, policy) = advertised_and_policy_worker_roles(&card);
         assert_eq!(advertised, None);
         assert_eq!(policy, None);
@@ -2219,7 +2231,7 @@ async fn create_kv_router_from_endpoint(
                 .await?;
             instances.into_iter().find_map(|instance| {
                 instance
-                    .deserialize_model::<llm_rs::model_card::ModelDeploymentCard>()
+                    .deserialize_model::<dynamo_model_card::model_card::ModelDeploymentCard>()
                     .ok()
             })
         };
@@ -2262,7 +2274,8 @@ async fn create_kv_router_from_endpoint(
                     false,
                     None,
                     None,
-                    if metric_worker_type == llm_rs::protocols::common::timing::WORKER_TYPE_PREFILL
+                    if metric_worker_type
+                        == dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL
                     {
                         llm_rs::kv_router::RouterLoadSource::Prefill
                     } else {
@@ -2336,7 +2349,7 @@ pub(crate) struct KvRouter {
 /// Attach worker_id info from the tracker to `routing_data` so it survives the
 /// Rust->Python->Rust router path to the frontend (data survives, annotations don't).
 fn inject_worker_id_from_tracker(
-    data: &mut llm_rs::protocols::common::llm_backend::LLMEngineOutput,
+    data: &mut dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
     tracker: &RequestTracker,
 ) {
     let Some(worker_info) = tracker.get_worker_info() else {
@@ -2351,7 +2364,7 @@ fn inject_worker_id_from_tracker(
 /// Attach the request's timing to `routing_data` so it survives the
 /// Rust->Python->Rust router path to the frontend (data survives, annotations don't).
 fn inject_timing_from_tracker(
-    data: &mut llm_rs::protocols::common::llm_backend::LLMEngineOutput,
+    data: &mut dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
     tracker: &RequestTracker,
 ) {
     data.routing_data
@@ -2365,7 +2378,7 @@ impl KvRouter {
     fn process_request_to_stream<'p>(
         py: Python<'p>,
         inner: Arc<RsRoutingHost>,
-        request: SingleIn<llm_rs::protocols::common::preprocessor::PreprocessedRequest>,
+        request: SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
         tracker: Option<Arc<RequestTracker>>,
         response_buffer_size: usize,
         dispatch_span: tracing::Span,
@@ -2424,7 +2437,7 @@ impl KvRouter {
     fn dispatch_request_to_stream<'p>(
         py: Python<'p>,
         inner: Arc<RsRoutingHost>,
-        request: SingleIn<llm_rs::protocols::common::preprocessor::PreprocessedRequest>,
+        request: SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
         tracker: Option<Arc<RequestTracker>>,
         response_buffer_mode: ResponseBufferMode,
         dispatch_span: tracing::Span,
@@ -2587,32 +2600,34 @@ impl KvRouter {
             .map(|obj| depythonize_block_mm_infos(obj.bind(py)))
             .transpose()?;
 
-        let multi_modal_data: Option<llm_rs::protocols::common::preprocessor::MultimodalDataMap> =
-            if let Some(obj) = multi_modal_data {
-                Some(depythonize(obj.bind(py)).map_err(to_pyerr)?)
-            } else {
-                None
-            };
+        let multi_modal_data: Option<
+            dynamo_frontend_protocols::worker::preprocessor::MultimodalDataMap,
+        > = if let Some(obj) = multi_modal_data {
+            Some(depythonize(obj.bind(py)).map_err(to_pyerr)?)
+        } else {
+            None
+        };
 
-        let mm_routing_info: Option<llm_rs::protocols::common::preprocessor::MmRoutingInfo> =
-            if let Some(obj) = mm_routing_info {
-                Some(depythonize(obj.bind(py)).map_err(to_pyerr)?)
-            } else {
-                block_mm_infos.map(
-                    |infos| llm_rs::protocols::common::preprocessor::MmRoutingInfo {
-                        routing_token_ids: token_ids.clone(),
-                        block_mm_infos: infos,
-                        expanded_prompt_len: token_ids.len(),
-                    },
-                )
-            };
+        let mm_routing_info: Option<
+            dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo,
+        > = if let Some(obj) = mm_routing_info {
+            Some(depythonize(obj.bind(py)).map_err(to_pyerr)?)
+        } else {
+            block_mm_infos.map(|infos| {
+                dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo {
+                    routing_token_ids: token_ids.clone(),
+                    block_mm_infos: infos,
+                    expanded_prompt_len: token_ids.len(),
+                }
+            })
+        };
 
         // Create tracker to capture worker routing info from KvRouter
         let tracker = Arc::new(RequestTracker::new());
 
         // Build the PreprocessedRequest
         let mut request_builder =
-            llm_rs::protocols::common::preprocessor::PreprocessedRequest::builder();
+            dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest::builder();
         request_builder
             .model(model)
             .token_ids(token_ids)
@@ -2627,7 +2642,7 @@ impl KvRouter {
 
         // Set routing hints if worker_id or dp_rank is provided
         if worker_id.is_some() || dp_rank.is_some() || routing_constraints.is_some() {
-            let routing = llm_rs::protocols::common::preprocessor::RoutingHints {
+            let routing = dynamo_frontend_protocols::worker::preprocessor::RoutingHints {
                 backend_instance_id: worker_id,
                 dp_rank,
                 routing_constraints: routing_constraints.map(Into::into),
@@ -2661,7 +2676,7 @@ impl KvRouter {
     ) -> PyResult<Bound<'p, PyAny>> {
         let response_buffer_size = validate_response_buffer_size(response_buffer_size)?;
         // Depythonize the request directly into PreprocessedRequest
-        let mut request: llm_rs::protocols::common::preprocessor::PreprocessedRequest =
+        let mut request: dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest =
             depythonize(request.bind(py)).map_err(to_pyerr)?;
 
         // The tracker captures worker routing info, and carries on from the age an upstream
