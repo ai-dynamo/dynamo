@@ -79,7 +79,15 @@ areas:
   - lib/llm/src/kv_router.rs
   - lib/llm/src/kv_router/
   - lib/llm/src/routing_policy.rs
-  - lib/llm/src/kv_router/indexer/
+  - lib/llm/src/scheduler_load.rs
+  - lib/state-sync/src/indexer/
+  - lib/state-sync/src/sequence.rs
+  - lib/state-sync/src/sequence/
+  - lib/state-sync/src/load/active_load.rs
+  - lib/state-sync/src/load/metrics_subscriber.rs
+  - lib/state-sync/src/load/routing_load.rs
+  - lib/state-sync/src/metrics.rs
+  - lib/state-sync/src/metrics/
   - lib/llm/src/kv_router/prefill_router/
   - lib/llm/src/kv_router/publisher/
   - tests/router/
@@ -236,6 +244,7 @@ areas:
   - lib/bindings/python/
   - lib/error/
   - lib/llm/
+  - lib/state-sync/
   - lib/llm/benches/
   - lib/llm/examples/
   - lib/llm/src/bin/
@@ -1082,10 +1091,14 @@ shared:
   - router
   - multimodal
   - kv-memory
-- glob: lib/llm/src/discovery/worker_monitor.rs
+- glob: lib/state-sync/src/load/worker_monitor.rs
   owners:
   - runtime
   - epp
+- glob: lib/state-sync/AGENTS.md
+  owners:
+  - runtime
+  - router
 - glob: lib/llm/src/entrypoint.rs
   owners:
   - frontend
@@ -1127,7 +1140,7 @@ shared:
   owners:
   - router
   - epp
-- glob: lib/llm/src/kv_router/routing_load.rs
+- glob: lib/state-sync/src/load/routing_load.rs
   owners:
   - router
   - epp
