@@ -852,7 +852,7 @@ The next four fields gate the decisions of load-based scaling, and the fifth sel
 </ParamField>
 
 <ParamField path="load_agg_itl_estimate" type="string" default="worst_case">
-  Aggregated ITL estimate that SLA-mode load scaling compares with `itl_ms`. `worst_case` is the duration of a forward pass that carries a typical prefill. `expected` approximates the mean inter-token latency of a request, from the share of recently sampled decode passes that also carried prefill work; it falls back to `worst_case` until a decode pass is sampled. Ignored unless `mode` is `agg` and `optimization_target` is `sla`.
+  Aggregated ITL estimate that SLA-mode load scaling compares with `itl_ms`. `worst_case` is the duration of a forward pass that carries a typical prefill. `expected` is the mean duration over decode passes with and without prefill work, an estimate of the mean inter-token latency of a request. The weight of the passes with prefill is their share among the decode passes sampled on recent load ticks, one last completed pass per engine and tick. It falls back to `worst_case` until a decode pass is sampled. Ignored unless `mode` is `agg` and `optimization_target` is `sla`.
 
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>worst_case</Badge> <Badge intent="note" minimal>expected</Badge></span>
 </ParamField>

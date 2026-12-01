@@ -79,6 +79,9 @@ class RequestFlowObservation:
     completions: float
     # Mean end-to-end duration of the completed requests; None when unknown.
     mean_request_duration_s: Optional[float] = None
+    # End of the interval on the planner clock; None when it ends with the
+    # tick that carries it.
+    end_s: Optional[float] = None
 
 
 @dataclass

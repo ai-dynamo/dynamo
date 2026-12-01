@@ -954,7 +954,9 @@ class NativePlannerBase:
                 traffic = await self._collect_traffic()
                 # Arrivals and completions of the window the pull covered,
                 # also when it gave no traffic observation.
-                request_flow = self.environment.metrics_state().request_flow()
+                # The window ends at the time taken before the pull, not after
+                # the batch I/O of the tick.
+                request_flow = self.environment.metrics_state().request_flow(now)
             else:
                 traffic = await self._collect_kv_hit_rate_observation(
                     tick.traffic_metrics_duration_s

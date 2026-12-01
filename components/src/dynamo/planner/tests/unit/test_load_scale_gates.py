@@ -147,6 +147,21 @@ def test_gate_holds_a_scale_down_and_publishes_its_reason(
         assert reasons == {pool: gate, ALL[1 - index]: "no_change"}
 
 
+def test_gate_reason_is_the_aggregate_when_the_other_pool_has_no_signal():
+    fleet = _armed(SPACING, "disagg", (4, 4), "decode")
+
+    def no_metadata(stats, num_workers):
+        fleet.st._diag_load_reason = "missing_engine_metadata"
+
+    fleet.st._prefill_load_decision = no_metadata
+
+    tick = fleet.tick(d=DOWN)
+
+    assert (tick.decision, tick.reason) == (None, SPACING)
+    assert tick.reason_prefill == "missing_engine_metadata"
+    assert tick.reason_decode == SPACING
+
+
 @pytest.mark.parametrize("managed", [False, True])
 @pytest.mark.parametrize("at_minimum", [False, True])
 @pytest.mark.parametrize("gate", list(GATES))
@@ -199,6 +214,7 @@ def test_cooldown_of_an_emitted_reduction_of_pending_startups_is_kept(managed):
     held = fleet.tick(p=UP)
 
     assert (cancelled.decision, cancelled.reason) == ((4, 4), "scale_down")
+    assert cancelled.changed
     # The ready counts are the same afterwards, yet the cooldown stays.
     assert held.reason == COOLDOWN
     assert fleet.st._load_cooldown_until_s == 35.0

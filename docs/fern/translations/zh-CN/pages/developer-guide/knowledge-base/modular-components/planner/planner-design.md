@@ -244,7 +244,7 @@ In-flight veto 和 spacing 读取 request flow：一个时间段内到达和完�
 - 离线 replay 在每个 tick 上提供，数据来自该 tick 的流量统计。请求时长取平均 TTFT 加上平均输出长度乘以平均 ITL。
 - 线上 Planner 在 throughput tick 上提供，数据来自为基于吞吐量的扩缩容拉取 Prometheus 流量指标的同一次拉取。设置了 veto 或 spacing 时，这次拉取会多一条查询已完成请求数的查询。使用 `frontend` 指标源时，到达数是 `dynamo_frontend_requests_started_total` 的增量，完成数是 `dynamo_frontend_requests_total`（所有状态）的增量，请求时长是 `dynamo_frontend_request_duration_seconds` 的平均值，三者都按 throughput interval 计算。使用 `router` 指标源时，两个计数来自 `dynamo_component_router_requests_started_total` 和 `dynamo_component_router_requests_total`，请求时长来自 Planner 所在 namespace 的 `dynamo_component_request_duration_seconds`。完成数查询失败或没有返回结果时，这个 tick 没有 flow，流量拉取本身不会失败。Flow 只需要这两个计数：某个 interval 内有请求到达而没有请求完成时仍然有 flow，尽管这时延迟平均值未定义、这次拉取不产生 traffic observation。`enable_throughput_scaling: false` 的线上 Planner 没有 request flow。
 
-Flow 窗口是最近 60 秒；如果宿主上报的间隔更长，则为一个上报间隔。结束时间落在窗口内的上报会被累加。因此线上的 veto 比较的是上一个 throughput interval 内的到达数和完成数，并把结果保持到下一个 throughput tick。如果窗口内没有任何上报，只要最近一次上报的年龄小于它自身间隔的两倍，就单独用它作为 flow，所以一次迟到的上报不会让 veto 失效。超过这个时间后 flow 为未知。
+Flow 窗口是最近 60 秒；如果宿主上报的间隔更长，则为一个上报间隔。结束时间落在窗口内的上报会被累加。因此当 throughput interval 不短于 60 秒时，线上的 veto 比较的是上一个 throughput interval 内的到达数和完成数，并把结果保持到下一个 throughput tick。Interval 更短时，窗口内有多次上报（20 秒时为三次），veto 比较的是这些上报的合计。如果窗口内没有任何上报，只要最近一次上报的年龄小于它自身间隔的两倍，就单独用它作为 flow，所以一次迟到的上报不会让 veto 失效。超过这个时间后 flow 为未知。
 
 两个 gate 在缺少数据时都不生效：flow 未知，或到达数少于 20 时，veto 不生效；不知道请求时长时，spacing 不生效。如果设置了其中任一字段，而 Planner 运行了 `max(300 s, 2 × throughput_adjustment_interval_seconds)` 之后仍没有收到任何 flow，Planner 会记录一条 warning。不带请求时长的 flow 也算作 flow：此时 spacing 不生效，也不会有 warning。这条 warning 只针对从未收到 flow 的情况；如果上报在之后中断，veto 会在没有 warning 的情况下失效，最近一次已知的请求时长则继续使用。
 
@@ -277,7 +277,7 @@ Flow 窗口是最近 60 秒；如果宿主上报的间隔更长，则为一个�
 1. **Lift。** Lower bound 只在满足以下条件之一的 load tick 上抬高一个池：
    - 该池经过上述 gates 之后的 load 决策是扩容，并且高于它的就绪副本数和 endpoint floor。延迟检查触发变更，模型决定变更的大小。抬高到 `min_endpoint` 不算这样的扩容：低于 endpoint floor 的池在这个 tick 上只升到 floor，即使延迟检查也要求更多副本；下一次扩容才会被抬高到 bound。
    - 上一个 throughput tick 的需求至少上升了一个副本的份额：`demand × n >= mean × (n + 1)`，其中 `n` 是该 tick 上这个池的就绪副本数，`mean` 是参考窗口 `max(300 s, 5 × throughput_adjustment_interval_seconds)` 内此前各 throughput tick 的平均需求。这个检查需要窗口内至少有四个此前的 tick 和非零的需求，结果保持到下一个 throughput tick。系数 `(n + 1) / n` 是这个池的整数粒度：只有一个副本的池需要需求翻倍，十个副本的池需要上升 10%。池很大时这个份额很小，需求的正常波动也可能通过检查。没有运行或什么都没有计算的 throughput tick 不会在窗口中留下记录：在默认 interval 下，此后四个 throughput tick 的检查结果都是 false。
-2. **Decode residence**，针对 disaggregated 部署的 decode 池。只有当 `mean output length × itl_ms` 不超过 `throughput_adjustment_interval_seconds` 时，这个池才会被抬高或 step-down。输出长度取最近一个有输出的 throughput tick 的预测 OSL；在第一个这样的 tick 之前，这个池不参与该模式。如果请求在 decode 池中停留的时间比测量到达速率的窗口还长，这个速率就不能很好地反映 decode 负载。
+2. **Decode residence**，针对 disaggregated 部署的 decode 池。只有当 `mean output length × itl_ms / 1000`（请求按 ITL 目标在这个池中停留的秒数）不超过 `throughput_adjustment_interval_seconds` 时，这个池才会被抬高或 step-down。输出长度取最近一个有输出的 throughput tick 的预测 OSL；在第一个这样的 tick 之前，这个池不参与该模式。如果请求在 decode 池中停留的时间比测量到达速率的窗口还长，这个速率就不能很好地反映 decode 负载。
 
 Prefill 池和 aggregated 池只有 lift 规则。
 
@@ -302,13 +302,13 @@ Step-down 与 SLA 模式的 idle 缩容有两点不同：它要求整个部署 i
 `load_agg_itl_estimate` 选择 decode 检查中与 ITL 目标比较的 ITL 估算：
 
 - `worst_case`（默认）：同时带有 prefill 工作的 decode pass 的时长。不含 prefill 工作的 decode pass 会按近期 passes 的平均 prefill 工作量来估算，因此每个 pass 都按 mixed pass 计算。
-- `expected`：一个请求实际经历的 decode pass 的期望时长，近似于该请求的平均 inter-token latency：
+- `expected`：含 prefill 工作与不含 prefill 工作的 decode pass 时长的平均值，用来估算一个请求的平均 inter-token latency：
 
   ```text
-  expected ITL = 1 / ((1 - s) / T_decode_only + s / T_mixed)
+  expected ITL = (1 - s) × T_decode_only + s × T_mixed
   ```
 
-  `T_decode_only` 和 `T_mixed` 是不含和含有 prefill 工作的 pass 的估算时长。`s` 是最近 24 个 load tick 采样到的 decode pass 中同时带有 prefill 的比例。Planner 每个 tick 采样每个 engine 最近完成的一个 pass，长 pass 被采到的概率与它的时长成正比，所以 `s` 是时间占比，上面的调和形式把它换算成按 pass 计的平均值。缩容检查会用 consolidation factor 放大 `s`，因为剩下的每个副本要承担更多 prefill 工作。当窗口内没有采样到 decode pass，或没有可用的 decode-only 时长时，估算回退到 `worst_case`。
+  `T_decode_only` 和 `T_mixed` 是不含和含有 prefill 工作的 pass 的估算时长。`s` 是最近 24 个 load tick 采样到的 decode pass 中同时带有 prefill 的观测比例。每个 load tick 采样每个 engine 最近完成的一个 pass，而在下一个 pass 运行期间，这个 pass 一直是最近完成的 pass。因此，当一个 pass 的类型与它之后那个 pass 的时长无关时，`s` 等于带有 prefill 的 decode pass 所占的比例，上面的公式就是按 decode pass 计的平均值。如果带有 prefill 的 pass 连续出现，例如长度超过 `max_num_batched_tokens` 的 prompt 要分多个 pass 完成 prefill，或者负载高到大多数带有 prefill 的 pass 运行期间都有新的 prompt 到达，`s` 会高于这个比例，估算高于平均值。如果每个带有 prefill 的 pass 之后都是不含 prefill 的 pass，例如请求均匀到达时，`s` 会低于这个比例，估算低于平均值。只有 load tick 会被采样：performance model 被重建时（例如某个 engine limit 发生变化之后），窗口从空开始。缩容检查会用 consolidation factor 放大 `s`，因为剩下的每个副本要承担更多 prefill 工作。`worst_case` 估算不会放大它的 prefill 工作量，所以在副本数很少的池中，这项检查里 `expected` 的估算可能是两者中较高的一个。当窗口内没有采样到 decode pass，或 performance model 对公式需要的某个时长没有正的估算时，估算回退到 `worst_case`。
 
 ## Known Limitations
 

@@ -1,13 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for ``load_agg_itl_estimate="expected"``: the expected
-decode-pass duration of an aggregated engine and its fallback.
+"""Unit tests for ``load_agg_itl_estimate="expected"``: the mean decode-pass
+duration of an aggregated engine and its fallback.
 
-With ``s`` the sampled share of decode passes that also carried prefill
-(a time share), the estimate is ``1 / ((1 - s) / T_decode_only + s /
-T_mixed)``. The forward-pass model is a fake whose fit is 10 ms for a pass
-without prefill plus 0.1 ms per prefill token.
+With ``s`` the share of the decode passes sampled by the load ticks that
+also carried prefill, the estimate is ``(1 - s) * T_decode_only + s *
+T_mixed``. The forward-pass model is a fake whose fit is 10 ms for a pass
+without prefill; a pass with prefill takes 5 ms more plus 0.1 ms per prefill
+token.
 """
 
 from __future__ import annotations
@@ -21,7 +22,8 @@ from dynamo.common.forward_pass_metrics import (
     ScheduledRequestMetrics,
 )
 from dynamo.planner.config.planner_config import PlannerConfig
-from dynamo.planner.core.perf_model import ais_adapter
+from dynamo.planner.core.perf_model import ais_adapter, engine_query
+from dynamo.planner.core.perf_model.ais_adapter import PlannerEnginePerfModel
 from dynamo.planner.core.perf_model.engine_query import (
     AISCoreEnginePerfModel,
     EnginePerfLimits,
@@ -44,7 +46,8 @@ Estimate = Callable[[list[dict[str, Any]]], Optional[float]]
 
 
 def _fit_ms(metrics_by_rank: list[dict[str, Any]]) -> float:
-    return 10.0 + 0.1 * metrics_by_rank[0]["scheduled_requests"]["sum_prefill_tokens"]
+    tokens = metrics_by_rank[0]["scheduled_requests"]["sum_prefill_tokens"]
+    return 10.0 + (5.0 + 0.1 * tokens if tokens else 0.0)
 
 
 class _FakeForwardPassModel:
@@ -60,6 +63,9 @@ class _FakeForwardPassModel:
 
     def tune_with_fpms(self, iterations: list[list[dict[str, Any]]]) -> None:
         pass
+
+    def diagnostics(self) -> dict[str, Any]:
+        return {"source": "fake", "readiness": "ready"}
 
     def prefill_tokens_of_calls(self) -> list[int]:
         return [
@@ -106,23 +112,29 @@ def _pass(
     )
 
 
-def _clean(worker: str, wall_ms: float = 12.0, **kw: Any) -> ForwardPassMetrics:
-    return _pass(worker, wall_ms=wall_ms, **kw)
+def _clean(worker: str, **kw: Any) -> ForwardPassMetrics:
+    return _pass(worker, **kw)
+
+
+def _load_tick(model: AISCoreEnginePerfModel, tick: list[list[Any]]) -> None:
+    """One load tick: its passes tune the fit and are the pass-mix sample."""
+    model.tune_with_fpms(tick)
+    model.observe_load_tick(tick)
 
 
 QUERY = [_pass("q", decode=5)]
 
 
-def _harmonic(share: float, decode_only_s: float, mixed_s: float) -> float:
-    return 1.0 / ((1.0 - share) / decode_only_s + share / mixed_s)
+def _mean(share: float, decode_only_s: float, mixed_s: float) -> float:
+    return (1.0 - share) * decode_only_s + share * mixed_s
 
 
-def test_expected_itl_weights_decode_only_and_mixed_passes_by_time_share():
+def test_expected_itl_is_the_mean_over_decode_only_and_mixed_passes():
     model, forward_pass_model = _model()
     # One load tick of four workers: one decode pass that also carried 2
     # prefill requests of 300 tokens, three decode-only passes.
-    mixed = _pass("w0", prefill_tokens=300, prefill_requests=2, wall_ms=45.0)
-    model.tune_with_fpms([[mixed]] + [[_clean(f"w{i}")] for i in (1, 2, 3)])
+    mixed = _pass("w0", prefill_tokens=300, prefill_requests=2)
+    _load_tick(model, [[mixed]] + [[_clean(f"w{i}")] for i in (1, 2, 3)])
 
     worst_case = model.get_scheduled_decode_itl(QUERY)
     not_expected = model.get_scheduled_decode_itl(QUERY, expected=False)
@@ -133,84 +145,74 @@ def test_expected_itl_weights_decode_only_and_mixed_passes_by_time_share():
 
     # The default estimate: a pass with the average prefill (1 request, 75
     # tokens).
-    assert worst_case == not_expected == pytest.approx(0.0175)
-    # Share 1/4, 10 ms decode-only, 40 ms with the prefill of a mixed pass.
-    assert expected == pytest.approx(_harmonic(0.25, 0.010, 0.040))
-    assert expected == pytest.approx(0.012308, abs=1e-6)
+    assert worst_case == not_expected == pytest.approx(0.0225)
+    # Share 1/4, 10 ms decode-only, 45 ms with the prefill of a mixed pass.
+    assert expected == pytest.approx(_mean(0.25, 0.010, 0.045))
+    assert expected == pytest.approx(0.01875)
     # Consolidation to half the workers doubles the share.
-    assert doubled == pytest.approx(_harmonic(0.5, 0.010, 0.040))
+    assert doubled == pytest.approx(_mean(0.5, 0.010, 0.045))
     # One query of the fit per default estimate; an expected one adds a pass
     # without prefill and one with the prefill of the sampled mixed pass.
     assert forward_pass_model.prefill_tokens_of_calls() == [75, 75] + [75, 0, 300] * 2
 
 
-@pytest.mark.parametrize("no_fit", [None, 0.0])
-def test_mixed_passes_are_averaged_per_pass_over_their_ranks_with_prefill(no_fit):
+def test_mixed_passes_are_averaged_per_pass_over_their_ranks_with_prefill():
     # One load tick of four two-rank workers. w0: both ranks carry prefill
     # (1 request of 200 tokens, 3 requests of 400 tokens); w1: one rank
     # carries 4 requests of 600 tokens; w2 and w3 decode only.
     tick = [
         [
-            _pass("w0", prefill_tokens=200, prefill_requests=1, wall_ms=45.0),
-            _pass(
-                "w0", prefill_tokens=400, prefill_requests=3, wall_ms=40.0, dp_rank=1
-            ),
+            _pass("w0", prefill_tokens=200, prefill_requests=1),
+            _pass("w0", prefill_tokens=400, prefill_requests=3, dp_rank=1),
         ],
         [
-            _pass("w1", prefill_tokens=600, prefill_requests=4, wall_ms=75.0),
-            _clean("w1", 70.0, dp_rank=1),
+            _pass("w1", prefill_tokens=600, prefill_requests=4),
+            _clean("w1", dp_rank=1),
         ],
-        [_clean("w2", 12.0), _clean("w2", 10.0, dp_rank=1)],
-        [_clean("w3", 16.0), _clean("w3", 14.0, dp_rank=1)],
+        [_clean("w2"), _clean("w2", dp_rank=1)],
+        [_clean("w3"), _clean("w3", dp_rank=1)],
     ]
     query = [_pass("q", decode=5, dp_rank=rank) for rank in (0, 1)]
     model, forward_pass_model = _model(attention_dp_size=2)
-    model.tune_with_fpms(tick)
-    # A fit that is not ready, or one clamped at zero: the sampled pass
-    # durations take its place.
-    sampled, _ = _model(lambda metrics_by_rank: no_fit, attention_dp_size=2)
-    sampled.tune_with_fpms(tick)
+    _load_tick(model, tick)
 
     expected = model.get_scheduled_decode_itl(query, expected=True)
 
     # The prefill of a mixed pass is the mean over its ranks with prefill,
     # (2 requests, 300 tokens) and (4, 600), then the mean over the passes:
-    # (3, 450), which the fit prices at 55 ms.
+    # (3, 450), which the fit prices at 60 ms.
     mixed = forward_pass_model.estimate_calls[-1][0]["scheduled_requests"]
     assert (mixed["num_prefill_requests"], mixed["sum_prefill_tokens"]) == (3, 450)
-    assert expected == pytest.approx(_harmonic(0.5, 0.010, 0.055))
-    # A sampled pass lasts as long as its slowest rank: 14 ms decode-only
-    # and 60 ms mixed on average.
-    assert sampled.get_scheduled_decode_itl(query, expected=True) == pytest.approx(
-        _harmonic(0.5, 0.014, 0.060)
-    )
+    assert expected == pytest.approx(_mean(0.5, 0.010, 0.060))
 
 
 def test_pass_mix_is_sampled_per_worker():
     # Two two-rank workers whose ranks arrive as separate iterations: w0 ran
     # a mixed pass (prefill on one rank), w1 a decode-only one.
     model, _ = _model()
-    model.tune_with_fpms(
+    _load_tick(
+        model,
         [
-            [_pass("w0", prefill_tokens=300, prefill_requests=2, wall_ms=45.0)],
-            [_clean("w0", 45.0, dp_rank=1)],
+            [_pass("w0", prefill_tokens=300, prefill_requests=2)],
+            [_clean("w0", dp_rank=1)],
             [_clean("w1")],
             [_clean("w1", dp_rank=1)],
-        ]
+        ],
     )
 
     expected = model.get_scheduled_decode_itl(QUERY, expected=True)
 
     # One of two worker passes is mixed: a share of one half, not one of the
     # four rank rows.
-    assert expected == pytest.approx(_harmonic(0.5, 0.010, 0.040))
+    assert expected == pytest.approx(_mean(0.5, 0.010, 0.045))
 
 
 def test_no_sampled_decode_pass_falls_back_to_the_default_estimate():
     never_tuned, _ = _model()
     only_prefill, forward_pass_model = _model()
-    only_prefill.tune_with_fpms(
-        [[_pass("w0", decode=0, prefill_tokens=400, prefill_requests=1, wall_ms=50)]]
+    _load_tick(
+        only_prefill,
+        [[_pass("w0", decode=0, prefill_tokens=400, prefill_requests=1)]],
     )
 
     assert never_tuned.get_scheduled_decode_itl(QUERY, expected=True) == pytest.approx(
@@ -218,27 +220,68 @@ def test_no_sampled_decode_pass_falls_back_to_the_default_estimate():
     )
     # Worst case: a pass with the typical prefill (400 tokens).
     assert only_prefill.get_scheduled_decode_itl(QUERY, expected=True) == (
-        pytest.approx(0.050)
+        pytest.approx(0.055)
     )
     assert forward_pass_model.prefill_tokens_of_calls() == [400]
 
 
-def test_no_usable_pass_duration_falls_back_to_the_default_estimate():
-    # One mixed pass in four, no wall time reported. The first fit is zero
-    # for a pass without prefill, the second has no answer above 30 ms (the
-    # mixed pass): neither the fit nor a sample gives that duration.
-    mixed = _pass("w0", prefill_tokens=300, prefill_requests=2)
-    tick = [[mixed]] + [[_clean(f"w{i}", 0.0)] for i in (1, 2, 3)]
+def test_a_fit_without_a_pass_duration_falls_back_to_the_default_estimate():
+    # One mixed pass in four. The first fit is zero for a pass without
+    # prefill, the second has no answer above 30 ms (the mixed pass). The
+    # wall times the passes report do not stand in for the fit: they do not
+    # follow the decode batch of the query.
+    mixed = _pass("w0", prefill_tokens=300, prefill_requests=2, wall_ms=45.0)
+    tick = [[mixed]] + [[_clean(f"w{i}", wall_ms=12.0)] for i in (1, 2, 3)]
     no_decode_only, _ = _model(lambda ranks: _fit_ms(ranks) - 10.0)
     no_mixed, _ = _model(lambda ranks: None if _fit_ms(ranks) > 30 else _fit_ms(ranks))
 
-    for model, default_s in ((no_decode_only, 0.0075), (no_mixed, 0.0175)):
-        model.tune_with_fpms(tick)
+    for model, default_s in ((no_decode_only, 0.0125), (no_mixed, 0.0225)):
+        _load_tick(model, tick)
         # The default estimate: a pass with the average prefill (75 tokens).
         assert model.get_scheduled_decode_itl(QUERY) == pytest.approx(default_s)
         assert model.get_scheduled_decode_itl(QUERY, expected=True) == (
             pytest.approx(default_s)
         )
+
+
+def _config(**fields: Any) -> PlannerConfig:
+    role = dict(worker_type="aggregated", model="m", system="s", backend="vllm")
+    settings = dict(mode="agg", optimization_target="sla", itl_ms=50.0)
+    return PlannerConfig.model_validate(dict(settings, ais_perf_model=[role], **fields))
+
+
+def test_only_a_load_tick_samples_the_pass_mix(monkeypatch):
+    # The planner's perf model over the fake fit.
+    monkeypatch.setattr(
+        engine_query.AISForwardPassPerfModel,
+        "best_available",
+        staticmethod(lambda ais_config: _FakeForwardPassModel(_fit_ms)),
+    )
+    limits = dict(max_num_batched_tokens=8192, max_kv_tokens=1_000_000)
+    model = PlannerEnginePerfModel(
+        worker_type="aggregated",
+        config=_config(load_agg_itl_estimate="expected"),
+        capabilities=EngineCapabilities(max_num_seqs=64, **limits),
+    )
+
+    def estimate(expected: bool) -> Optional[float]:
+        return model.estimate_scheduled_decode_itl(
+            QUERY, add_next_request=False, expected=expected
+        )
+
+    # Four load ticks of one worker, the first one a mixed pass.
+    mixed = _pass("w0", prefill_tokens=300, prefill_requests=2)
+    for latest in [mixed] + [_clean("w0")] * 3:
+        model.add_observations({("w0", 0): latest})
+    assert estimate(True) == pytest.approx(_mean(0.25, 0.010, 0.045))
+
+    # A changed engine limit rebuilds the model, which is tuned with the four
+    # ticks in one call. That call is not a load tick: the estimate is the
+    # default one until the next load tick samples a pass.
+    model.update_capabilities(EngineCapabilities(max_num_seqs=128, **limits))
+    assert estimate(True) == estimate(False) == pytest.approx(0.0225)
+    model.add_observations({("w0", 0): _clean("w0")})
+    assert estimate(True) == pytest.approx(0.010)
 
 
 class _FakeEngineModel:
@@ -275,10 +318,8 @@ def test_agg_decode_scaling_asks_for_the_configured_estimate(
         "best_available",
         classmethod(lambda cls, **kwargs: engine_model),
     )
-    role = dict(worker_type="aggregated", model="m", system="s", backend="vllm")
-    settings = dict(mode="agg", optimization_target="sla", itl_ms=50.0)
     state = PlannerScalingState(
-        PlannerConfig.model_validate(dict(settings, ais_perf_model=[role], **config)),
+        _config(**config),
         WorkerCapabilities(decode=EngineCapabilities(max_num_batched_tokens=8192)),
     )
     state.observe_worker_counts(WorkerCounts(ready_num_decode=2))

@@ -2122,9 +2122,10 @@ class PlannerConfig(BaseModel):
         description=(
             "Aggregated ITL estimate used by SLA load scaling. 'worst_case' "
             "(default) is the duration of a forward pass that carries a typical "
-            "prefill. 'expected' approximates the per-request mean inter-token "
-            "latency from the share of recently sampled decode passes that "
-            "also carried prefill work."
+            "prefill. 'expected' is the mean duration over decode passes with "
+            "and without prefill work, weighted by the share of the decode "
+            "passes sampled on recent load ticks (the last completed pass of "
+            "each engine) that carried prefill."
         ),
     )
     load_scale_cooldown_seconds: float = Field(

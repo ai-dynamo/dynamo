@@ -945,7 +945,10 @@ class OrchestratorEngineAdapter:
         flow = tick_input.request_flow
         if flow is not None:
             self._scaling_state.observe_request_flow(
-                tick_input.now_s, flow.duration_s, flow.arrivals, flow.completions
+                tick_input.now_s if flow.end_s is None else flow.end_s,
+                flow.duration_s,
+                flow.arrivals,
+                flow.completions,
             )
             if flow.mean_request_duration_s is not None:
                 self._scaling_state.observe_request_duration(

@@ -82,6 +82,8 @@ class RequestFlowTracker:
         if not self._samples:
             return None
         latest_s, interval_s, latest_arrivals, latest_completions = self._samples[-1]
+        if latest_s > now_s + 1e-9:
+            return None
         start_s = now_s - max(_REQUEST_FLOW_WINDOW_S, interval_s)
         arrivals = completions = 0.0
         inside = False
@@ -92,6 +94,6 @@ class RequestFlowTracker:
                 completions += sample_completions
         if inside:
             return arrivals, completions
-        if 0 <= now_s - latest_s < 2 * interval_s:
+        if now_s - latest_s < 2 * interval_s:
             return latest_arrivals, latest_completions
         return None

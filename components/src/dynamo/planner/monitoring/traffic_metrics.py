@@ -68,9 +68,10 @@ class Metrics:
     completed_req: Optional[float] = None
     traffic_window_s: Optional[float] = None
 
-    def request_flow(self) -> Optional[RequestFlowObservation]:
+    def request_flow(self, end_s: float) -> Optional[RequestFlowObservation]:
         """Requests that arrived (``num_req``) and completed
-        (``completed_req``) over the last traffic window.
+        (``completed_req``) over the last traffic window, which ended at
+        ``end_s``.
 
         None when a count or the window is unknown. The latency and length
         averages are not needed: a window in which requests arrived and none
@@ -93,6 +94,7 @@ class Metrics:
                 if duration is not None and math.isfinite(duration) and duration > 0
                 else None
             ),
+            end_s=end_s,
         )
 
     def normalize_idle_nans(self) -> list[str]:
@@ -469,8 +471,8 @@ class PrometheusAPIClient:
     ) -> Optional[float]:
         """Requests that completed over ``interval``, in any terminal status.
 
-        None when the count is unknown: no matching series, or the query
-        failed. Never raises.
+        None when the count is unknown: no matching series, the query
+        failed, or its answer is malformed. Never raises.
         """
         try:
             if self.metrics_source == "router":
@@ -495,16 +497,18 @@ class PrometheusAPIClient:
                     query=f"increase({requests_total_metric}[{interval}])"
                 )
                 completed = self._sum_frontend_metric(result, model_name)
-        except (
-            PrometheusApiClientException,
-            RequestsConnectionError,
-            RequestsTimeout,
-        ) as e:
+        except (PrometheusApiClientException, OSError) as e:
+            # The query got no answer. OSError covers every Requests error
+            # and an unreadable bearer token file.
             logger.warning("Error getting completed request count: %s", e)
             return None
+        except (KeyError, IndexError, TypeError, ValueError) as e:
+            # The answer is not a Prometheus instant vector.
+            logger.warning("Malformed completed request count response: %s", e)
+            return None
         except Exception:
-            # Never propagate: an unreadable count must degrade to an unknown
-            # request flow, not fail the traffic pull.
+            # Never propagate: an exception of the traffic pull stops the
+            # planner's tick loop, and this count is optional.
             logger.exception("Unexpected error getting completed request count")
             return None
         if completed is None or not math.isfinite(completed) or completed < 0:

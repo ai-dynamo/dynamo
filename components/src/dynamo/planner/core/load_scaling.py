@@ -36,7 +36,6 @@ _DECODE_THROUGHPUT_SCALE_DOWN = 0.6  # util < 60%
 _DECODE_LATENCY_SCALE_UP = 0.4  # util > 40%
 _DECODE_LATENCY_SCALE_DOWN = 0.1  # util < 10%
 
-# Reasons of a tick a load gate held (``_gate_pool_wishes``).
 _GATE_HOLD_REASONS = frozenset(
     {
         "scale_cooldown",
@@ -153,6 +152,7 @@ class LoadScalingMixin:
         if not self._config.enable_load_scaling:
             self._diag_load_reason = "disabled"
             return None
+        self._warn_request_flow_never_fed()
         mode = self._config.mode
         if mode == "agg":
             return self._advance_load_agg(obs)
@@ -491,9 +491,10 @@ class LoadScalingMixin:
             if d_reason is not None and d_reason != "no_change":
                 self._diag_load_reason_decode = d_reason
             # Aggregate reason: surface the most informative of the two
-            # so the non-per-component Enum/HTML view also reflects it.
+            # so the non-per-component Enum/HTML view also reflects it. A
+            # gate's hold comes before a sub-decision's reason.
             if budget_reason is None:
-                for candidate in (p_reason, d_reason):
+                for candidate in (p_gate_reason, d_gate_reason, p_reason, d_reason):
                     if candidate is not None and candidate != "no_change":
                         self._diag_load_reason = candidate
                         break
@@ -1062,8 +1063,8 @@ class LoadScalingMixin:
         d_caps = self._capabilities.decode
         max_kv = d_caps.max_kv_tokens if d_caps else None
         accept_length = self._current_decode_accept_length()
-        # "expected" estimates the per-request mean ITL (the expected decode
-        # pass) instead of a pass that carries a typical prefill.
+        # "expected" is the mean over decode passes with and without prefill,
+        # instead of a pass that carries a typical prefill.
         expected_itl = self._config.load_agg_itl_estimate == "expected"
 
         estimates: list[float] = []
@@ -1604,7 +1605,6 @@ class LoadScalingMixin:
         """
         cfg = self._config
         self._load_gate_pools.update(wishes)
-        self._warn_request_flow_never_fed()
         fleet_gpus = self._ready_fleet_gpus()
         out: dict[str, tuple[Optional[int], Optional[str]]] = {
             pool: (wish.desired, None) for pool, wish in wishes.items()

@@ -129,14 +129,10 @@ class _MovingAverage:
 
 @dataclass(frozen=True)
 class _PassMixSample:
-    """Per-worker pass mix of one tuning call (one load tick)."""
+    """Per-worker pass mix of one load tick."""
 
     decode_passes: int
     mixed_passes: int
-    clean_wall_sum: float
-    clean_wall_count: int
-    mixed_wall_sum: float
-    mixed_wall_count: int
     mixed_requests: float
     mixed_tokens: float
 
@@ -150,28 +146,19 @@ class _PassMixSample:
                 by_worker.setdefault(metrics.worker_id, []).append(metrics)
 
         decode_passes = mixed_passes = 0
-        clean_wall_sum = mixed_wall_sum = 0.0
-        clean_wall_count = mixed_wall_count = 0
         mixed_requests = mixed_tokens = 0.0
         for ranks in by_worker.values():
             if not any(m.scheduled_requests.num_decode_requests > 0 for m in ranks):
                 continue
             decode_passes += 1
-            wall = max(m.wall_time for m in ranks)
             prefill = [
                 m.scheduled_requests
                 for m in ranks
                 if m.scheduled_requests.sum_prefill_tokens > 0
             ]
             if not prefill:
-                if wall > 0:
-                    clean_wall_sum += wall
-                    clean_wall_count += 1
                 continue
             mixed_passes += 1
-            if wall > 0:
-                mixed_wall_sum += wall
-                mixed_wall_count += 1
             mixed_requests += sum(r.num_prefill_requests for r in prefill) / len(
                 prefill
             )
@@ -179,10 +166,6 @@ class _PassMixSample:
         return cls(
             decode_passes=decode_passes,
             mixed_passes=mixed_passes,
-            clean_wall_sum=clean_wall_sum,
-            clean_wall_count=clean_wall_count,
-            mixed_wall_sum=mixed_wall_sum,
-            mixed_wall_count=mixed_wall_count,
             mixed_requests=mixed_requests,
             mixed_tokens=mixed_tokens,
         )
@@ -196,44 +179,40 @@ class _AggLoadAverages:
     def __init__(self, max_observations: int) -> None:
         self._avg_num_prefill = _MovingAverage(max_observations)
         self._avg_prefill_tokens = _MovingAverage(max_observations)
-        # Expected-ITL inputs, one entry per tuning call (one load tick). They
-        # are sampled per worker: the ranks of one attention-DP worker finish a
-        # pass together, so their FPMs of one tick describe the same pass.
+        # Expected-ITL inputs, one entry per load tick. They are sampled per
+        # worker: the ranks of one attention-DP worker finish a pass
+        # together, so their FPMs of one tick describe the same pass.
         self._pass_mix: deque[_PassMixSample] = deque(maxlen=_PASS_MIX_WINDOW_TICKS)
 
     def observe_iterations(self, iterations: list[list[ForwardPassMetrics]]) -> None:
         for metrics_by_rank in iterations:
             self._observe_iteration(metrics_by_rank)
+
+    def observe_load_tick(self, iterations: list[list[ForwardPassMetrics]]) -> None:
+        """Sample the pass mix of one load tick: each worker's latest pass.
+
+        Only a load tick is a sample. Bootstrap FPMs and the history that is
+        replayed into a rebuilt model tune the fit and are not sampled here.
+        """
         if iterations:
             self._pass_mix.append(_PassMixSample.from_iterations(iterations))
 
-    def prefill_time_share(self) -> Optional[float]:
-        """Share of sampled decode passes that also carried prefill work.
+    def mixed_pass_share(self) -> Optional[float]:
+        """Share of the sampled decode passes that also carried prefill work.
 
-        A tick samples each worker's last completed pass, which over-samples
-        long passes roughly in proportion to their duration: the share
-        approximates the fraction of decode *time* spent in passes that carry
-        prefill, not the fraction of passes. ``None`` until a decode pass has
-        been sampled in the window.
+        A load tick samples each worker's last completed pass, and a pass
+        stays the last completed one for as long as the pass after it runs.
+        The share therefore equals the fraction of decode passes that carry
+        prefill when the kind of a pass does not tell how long the next pass
+        runs. Passes with prefill that come in runs (a prompt prefilled over
+        several passes) raise the share above that fraction; passes with
+        prefill that are each followed by a decode-only pass lower it.
+        ``None`` until a decode pass has been sampled in the window.
         """
         decode_passes = sum(entry.decode_passes for entry in self._pass_mix)
         if decode_passes == 0:
             return None
         return sum(entry.mixed_passes for entry in self._pass_mix) / decode_passes
-
-    def decode_only_pass_seconds(self) -> Optional[float]:
-        """Mean sampled duration of worker passes with decode and no prefill."""
-        count = sum(entry.clean_wall_count for entry in self._pass_mix)
-        if count == 0:
-            return None
-        return sum(entry.clean_wall_sum for entry in self._pass_mix) / count
-
-    def mixed_pass_seconds(self) -> Optional[float]:
-        """Mean sampled duration of worker passes with decode and prefill."""
-        count = sum(entry.mixed_wall_count for entry in self._pass_mix)
-        if count == 0:
-            return None
-        return sum(entry.mixed_wall_sum for entry in self._pass_mix) / count
 
     def prefill_of_mixed_pass(self) -> Optional[tuple[int, int]]:
         """Mean per-rank ``(requests, tokens)`` of prefill in a mixed pass."""
@@ -353,6 +332,10 @@ class AISCoreEnginePerfModel:
         )
         self._load_averages.observe_iterations(iterations)
 
+    def observe_load_tick(self, iterations: list[list[ForwardPassMetrics]]) -> None:
+        """Record the forward passes one load tick read, one per worker."""
+        self._load_averages.observe_load_tick(iterations)
+
     def diagnostics(self) -> dict[str, Any]:
         diagnostics = self._model.diagnostics()
         if not isinstance(diagnostics, dict):
@@ -435,10 +418,10 @@ class AISCoreEnginePerfModel:
     ) -> Optional[float]:
         """Estimate one scheduled decode iteration in seconds.
 
-        ``expected`` (aggregated only) returns the expected duration of a
-        decode pass as a request experiences it (its mean inter-token
-        latency), instead of the duration of a pass that carries a typical
-        prefill. See ``_expected_decode_itl``.
+        ``expected`` (aggregated only) returns the mean duration of a decode
+        pass over the sampled mix of passes with and without prefill, instead
+        of the duration of a pass that carries a typical prefill. See
+        ``_expected_decode_itl``.
         """
         if self._worker_type == "prefill":
             return None
@@ -455,37 +438,33 @@ class AISCoreEnginePerfModel:
     def _expected_decode_itl(
         self, metrics_by_rank: list[ForwardPassMetrics], prefill_share_scale: float
     ) -> Optional[float]:
-        """Expected decode-pass duration, ``(1 - p) * T_decode_only + p * T_mixed``.
+        """Mean decode-pass duration, ``(1 - s) * T_decode_only + s * T_mixed``.
 
-        ``p`` is the fraction of decode passes that also carry prefill. The
-        planner samples each worker's last completed pass per tick, which
-        over-samples long passes roughly in proportion to their duration, so
-        the sampled share ``s`` is a time share, ``p = (s / T_mixed) /
-        ((1 - s) / T_decode_only + s / T_mixed)``, and the expectation is
+        ``s`` is the sampled share of decode passes that also carried prefill
+        (``mixed_pass_share``), scaled by ``prefill_share_scale`` (the
+        consolidation factor: each survivor takes more prefill work) and
+        clamped to ``[0, 1]``. The result is the mean over decode passes,
+        which is the mean interval between two tokens of a decode request,
+        when ``s`` is the fraction of decode passes that carry prefill;
+        ``mixed_pass_share`` states when the sample is that fraction and in
+        which direction it differs otherwise.
 
-            1 / ((1 - s) / T_decode_only + s / T_mixed).
+        ``T_decode_only`` and ``T_mixed`` are the fit's estimates for the
+        queried group without prefill and with the prefill of a sampled mixed
+        pass, so both follow the decode batch of the query.
 
-        ``s`` is scaled by ``prefill_share_scale`` (the consolidation factor:
-        each survivor takes more prefill work) and clamped to ``[0, 1]``.
-
-        ``T_decode_only`` and ``T_mixed`` are the regression's predictions for
-        the group. The sampled worker-level pass duration replaces a fit that
-        is not ready.
-
-        Falls back to the default (worst-case) estimate while no decode pass
-        has been sampled in the window or no pure-decode time is available.
+        Returns the default (worst-case) estimate while no decode pass has
+        been sampled in the window or the fit has no positive answer for a
+        duration the formula needs.
         """
         averages = self._load_averages
         typical = averages.typical_prefill_for_mixed_itl()
         worst_case = self._decode_pass_seconds(metrics_by_rank, typical)
-        share = averages.prefill_time_share()
+        share = averages.mixed_pass_share()
         if share is None:
             return worst_case
 
         decode_only = self._decode_pass_seconds(metrics_by_rank, None)
-        if decode_only is None or decode_only <= 0.0:
-            # Not ready, or a fit clamped at zero: use the sampled duration.
-            decode_only = averages.decode_only_pass_seconds()
         if decode_only is None or decode_only <= 0.0:
             return worst_case
 
@@ -497,11 +476,8 @@ class AISCoreEnginePerfModel:
             metrics_by_rank, averages.prefill_of_mixed_pass() or typical
         )
         if mixed is None or mixed <= 0.0:
-            mixed = averages.mixed_pass_seconds()
-        if mixed is None or mixed <= 0.0:
-            # No usable mixed-pass time: same outcome as the default estimate.
             return worst_case
-        return 1.0 / ((1.0 - scaled_share) / decode_only + scaled_share / mixed)
+        return (1.0 - scaled_share) * decode_only + scaled_share * mixed
 
     def _decode_pass_seconds(
         self,

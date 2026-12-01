@@ -14,6 +14,8 @@ are the real code. The tracker and the replay feed: ``test_request_flow.py``.
 from __future__ import annotations
 
 import math
+import time
+from dataclasses import replace
 from typing import Any, Optional
 
 import pytest
@@ -168,7 +170,7 @@ async def _tick_input(
 ) -> TickInput:
     if builder == "observe_plugin":
         plugin = EnvironmentObservePlugin(
-            environment, require_prefill=True, require_decode=True
+            environment, require_prefill=True, require_decode=True, clock=time.time
         )
         request = ObserveStageRequest(scheduled_tick=tick, now_s=tick.at_s)
         return (await plugin.Observe(request)).tick_input
@@ -178,6 +180,15 @@ async def _tick_input(
 
 
 BUILDERS = pytest.mark.parametrize("builder", ["observe_plugin", "native_planner"])
+
+
+def _flow(tick_input: TickInput) -> Optional[RequestFlowObservation]:
+    """The flow of a tick without batch I/O: it ends at the tick's time."""
+    flow = tick_input.request_flow
+    if flow is None:
+        return None
+    assert flow.end_s == tick_input.now_s
+    return replace(flow, end_s=None)
 
 
 @pytest.mark.parametrize(
@@ -196,6 +207,27 @@ def test_completed_request_count_per_metrics_source(prometheus, source, answer, 
 
     assert client.get_completed_request_count("30s", MODEL) == count
     assert fake.queries == [COMPLETED_QUERY[source]]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        # A Requests error (each one is an OSError) or an unreadable bearer
+        # token file.
+        OSError("response cut short"),
+        # A sample without a value.
+        [{"metric": {}}],
+        # Any other exception: the tick loop would stop on it.
+        AttributeError("bug"),
+    ],
+)
+def test_completed_request_query_that_fails_is_an_unknown_count(prometheus, answer):
+    prometheus(requests_total=answer)
+    client = PrometheusAPIClient(
+        "http://prometheus", NAMESPACE, metrics_source="router"
+    )
+
+    assert client.get_completed_request_count("30s", MODEL) is None
 
 
 @pytest.mark.parametrize(
@@ -218,8 +250,8 @@ def test_metrics_request_flow(num_req, completed, duration, window_s, flow):
         traffic_window_s=window_s,
     )
 
-    assert metrics.request_flow() == (
-        None if flow is None else RequestFlowObservation(INTERVAL_S, *flow)
+    assert metrics.request_flow(30.0) == (
+        None if flow is None else RequestFlowObservation(INTERVAL_S, *flow, end_s=30.0)
     )
 
 
@@ -241,7 +273,7 @@ async def test_completed_requests_are_queried_only_for_a_gate_that_reads_them(
 
     # Without such a gate the pull is the one of a planner without the fields.
     assert tick_input.traffic == TrafficObservation(INTERVAL_S, 120.0, 1000.0, 100.0)
-    assert tick_input.request_flow == (FLOW if queried else None)
+    assert _flow(tick_input) == (FLOW if queried else None)
     assert sum("requests_total" in query for query in fake.queries) == int(queried)
 
 
@@ -262,13 +294,36 @@ async def test_count_of_an_earlier_pull_is_not_reported_again(
         fake.answers["requests_total"] = failed if lost == "failed" else []
     unknown = await _tick_input(builder, environment, THROUGHPUT_TICK)
 
-    assert known.request_flow == FLOW
+    assert _flow(known) == FLOW
     # A completions query that fails or is empty keeps the traffic observation.
     assert unknown.traffic == (None if lost == "no_pull" else known.traffic)
     assert unknown.request_flow is None
 
 
-async def test_engine_adapter_feeds_the_flow_to_the_load_gates():
+@BUILDERS
+async def test_flow_of_a_tick_with_batch_io_ends_at_its_pull(
+    prometheus, monkeypatch, builder
+):
+    prometheus()
+    environment = _Environment()
+    clock = [30.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    async def collect_batch_scheduling() -> None:
+        clock[0] += 70.0
+
+    environment.collect_batch_scheduling = collect_batch_scheduling  # type: ignore[attr-defined]
+    tick = replace(THROUGHPUT_TICK, need_batch_scheduling=True)
+
+    tick_input = await _tick_input(builder, environment, tick)
+
+    assert tick_input.now_s == 100.0
+    assert tick_input.request_flow == replace(FLOW, end_s=30.0)
+
+
+# A 30 s report that ended 70 s before the tick is past its window and grace.
+@pytest.mark.parametrize(("age_s", "flow"), [(None, (120.0, 90.0)), (70.0, None)])
+async def test_engine_adapter_feeds_the_flow_to_the_load_gates(age_s, flow):
     config = PlannerConfig.model_validate(
         {
             "mode": "disagg",
@@ -285,8 +340,10 @@ async def test_engine_adapter_feeds_the_flow_to_the_load_gates():
     )
     tick = adapter.initial_tick(start_s=0.0)
 
-    await adapter.tick(tick, TickInput(now_s=tick.at_s, request_flow=FLOW))
+    end_s = None if age_s is None else tick.at_s - age_s
+    report = replace(FLOW, end_s=end_s)
+    await adapter.tick(tick, TickInput(now_s=tick.at_s, request_flow=report))
 
     state = adapter._scaling_state
-    assert state.recent_request_flow() == (120.0, 90.0)
+    assert state.recent_request_flow() == flow
     assert state._request_flow.mean_duration_s == 2.5

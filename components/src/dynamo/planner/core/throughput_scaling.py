@@ -482,10 +482,11 @@ class ThroughputScalingMixin:
         if not sla_met:
             if self._config.throughput_require_eligible_capacity:
                 logger.warning(
-                    "Prefill capacity misses the TTFT SLA (%.1fms > %.1fms), "
-                    "not sizing the pool from it",
+                    "Prefill capacity misses the TTFT SLA (estimate %.1fms, "
+                    "target %.1fms, eligible=%s), not sizing the pool from it",
                     ttft_ms,
                     self._config.ttft_ms,
+                    capacity is not None and capacity.eligible,
                 )
                 self._diag_throughput_reason = "capacity_misses_sla"
                 return None
@@ -538,10 +539,11 @@ class ThroughputScalingMixin:
         if not sla_met:
             if self._config.throughput_require_eligible_capacity:
                 logger.warning(
-                    "Decode capacity misses the ITL SLA (%.1fms > %.1fms), "
-                    "not sizing the pool from it",
+                    "Decode capacity misses the ITL SLA (estimate %.1fms, "
+                    "target %.1fms, eligible=%s), not sizing the pool from it",
                     itl_ms,
                     self._config.itl_ms,
+                    capacity is not None and capacity.eligible,
                 )
                 self._diag_throughput_reason = "capacity_misses_sla"
                 return None
@@ -587,7 +589,6 @@ class ThroughputScalingMixin:
         return capacity.rps
 
     def _replicas_for(self, demand_rps: float, engine_rps: float) -> int:
-        """Replicas that carry ``demand_rps`` at the target utilization."""
         return math.ceil(
             demand_rps / (engine_rps * self._config.throughput_target_utilization)
         )

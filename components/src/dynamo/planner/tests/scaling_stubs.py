@@ -62,6 +62,8 @@ class Tick:
 
     t: float
     ready: tuple[int, int]
+    # Replica targets the host holds: ready plus starting.
+    expected: tuple[int, int]
     decision: Optional[tuple[Optional[int], Optional[int]]]
     reason: Optional[str]
     reason_prefill: Optional[str]
@@ -72,8 +74,8 @@ class Tick:
     @property
     def changed(self) -> bool:
         return self.decision is not None and any(
-            target is not None and target != ready
-            for target, ready in zip(self.decision, self.ready)
+            target is not None and target != expected
+            for target, expected in zip(self.decision, self.expected)
         )
 
     def gate_reason(self, pool: str = "decode") -> Optional[str]:
@@ -104,7 +106,9 @@ class StubFleet:
         settings.update(config)
         # PlannerConfig ignores unknown keys: a misspelled field would
         # silently test the default.
-        assert set(settings) <= set(PlannerConfig.model_fields)
+        unknown = set(settings) - set(PlannerConfig.model_fields)
+        if unknown:
+            raise ValueError(f"not PlannerConfig fields: {sorted(unknown)}")
         capabilities = [
             EngineCapabilities(
                 gpu_cost_per_replica=cost, max_num_batched_tokens=PASS_TOKENS
@@ -236,6 +240,7 @@ class StubFleet:
         tick = Tick(
             t=self.now,
             ready=(self.prefill, self.decode),
+            expected=expected,
             decision=decision and (decision.num_prefill, decision.num_decode),
             reason=diagnostics.load_decision_reason,
             reason_prefill=diagnostics.load_decision_reason_prefill,

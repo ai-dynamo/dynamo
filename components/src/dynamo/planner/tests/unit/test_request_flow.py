@@ -17,7 +17,7 @@ from dynamo.planner.core import RequestFlowObservation
 from dynamo.planner.core.request_flow import RequestFlowTracker
 from dynamo.planner.core.types import ScheduledTick
 from dynamo.planner.offline.replay_adapter import ReplayPlannerAdapter
-from dynamo.planner.tests.scaling_stubs import StubFleet
+from dynamo.planner.tests.scaling_stubs import ALL, StubFleet
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -60,8 +60,10 @@ SNAPSHOT = {
         (40.0, 60.0, (30.0, 1.0)),
         # 180 s reports: a window of one interval, the same grace.
         (180.0, 360.0, None),
-        # Read before the latest report ends: it is no flow.
+        # Read before the latest report ends: it is no flow, also when
+        # earlier reports lie inside the window.
         (180.0, -1.0, None),
+        (5.0, -1.0, None),
     ],
 )
 def test_flow_is_the_window_or_a_late_report_alone(interval_s, age_s, flow):
@@ -128,23 +130,26 @@ SPACING = {"load_scale_down_spacing_request_factor": 1.0}
 
 
 # The first tick is at 5 s. The host gets five minutes of ticks to report a
-# flow, or two throughput intervals when that is longer.
+# flow, or two throughput intervals when that is longer. Ticks without FPM
+# count like the others.
 @pytest.mark.parametrize(
-    ("gate", "interval_s", "fed", "warns_at"),
+    ("gate", "interval_s", "fed", "no_fpm", "warns_at"),
     [
-        (RATIO, 60, False, 305.0),
-        (SPACING, 600, False, 1205.0),
-        (RATIO, 180, True, None),
+        (RATIO, 60, False, (), 305.0),
+        (SPACING, 600, False, ALL, 1205.0),
+        (RATIO, 180, True, (), None),
     ],
 )
-def test_gates_warn_once_without_a_flow(gate, interval_s, fed, warns_at, caplog):
+def test_gates_warn_once_without_a_flow(
+    gate, interval_s, fed, no_fpm, warns_at, caplog
+):
     config = dict(gate, throughput_adjustment_interval_seconds=interval_s)
     fleet = StubFleet("agg", decode=2, **config)
     warned = []
 
     with caplog.at_level("WARNING"):
         for _ in range(300):
-            now = fleet.tick(flow=(1, 1) if fed else None).t
+            now = fleet.tick(flow=(1, 1) if fed else None, no_fpm=no_fpm).t
             messages = [record.getMessage() for record in caplog.records]
             warned += [(now, text) for text in messages if "no request flow" in text]
             caplog.clear()

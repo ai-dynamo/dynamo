@@ -402,7 +402,14 @@ class PlannerEnginePerfModel:
                 self._observe_for_next_request(fpm)
         if not valid:
             return
-        self._tune(self._iteration_groups(valid, for_query=False))
+        iterations = self._iteration_groups(valid, for_query=False)
+        self._tune(iterations)
+        if (
+            self._engine_model is not None
+            and self._worker_type == "aggregated"
+            and self._config.load_agg_itl_estimate == "expected"
+        ):
+            self._engine_model.observe_load_tick(iterations)
 
     def load_benchmark_fpms(self, fpms: list[ForwardPassMetrics]) -> None:
         valid = [fpm for fpm in fpms if self._is_supported_fpm(fpm)]
@@ -597,7 +604,7 @@ class PlannerEnginePerfModel:
     ) -> Optional[float]:
         """Estimate next-request ITL in seconds from scheduled decode work.
 
-        ``expected`` (aggregated only) asks for the expected decode-pass
+        ``expected`` (aggregated only) asks for the mean decode-pass
         duration instead of a pass that carries a typical prefill; the
         prefill-pass fraction grows with ``decode_scale`` (consolidation).
 
