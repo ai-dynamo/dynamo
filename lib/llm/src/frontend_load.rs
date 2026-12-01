@@ -15,9 +15,8 @@ use tokio_util::sync::CancellationToken;
 use dynamo_discovery::ModelManager;
 use dynamo_metrics::request::Metrics;
 use dynamo_runtime::utils::retry::{Backoff, FailureStreak};
+use dynamo_state_sync::load::{FRONTEND_LOAD_PUBLISH_INTERVAL, FRONTEND_LOAD_TOPIC};
 
-pub(crate) const FRONTEND_LOAD_TOPIC: &str = "frontend_load";
-pub(crate) const FRONTEND_LOAD_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 const PUBLISHER_RETRY_INITIAL: Duration = Duration::from_millis(100);
 const PUBLISHER_RETRY_MAX: Duration = Duration::from_secs(5);
 
