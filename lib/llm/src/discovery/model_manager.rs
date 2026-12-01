@@ -37,15 +37,7 @@ use dynamo_runtime::{
     protocols::EndpointId,
 };
 
-use crate::{
-    kv_router::shared_cache::HicacheSharedKvCache,
-    lora::{
-        LoadEstimatorSubscription, LoraFilter, LoraRoutingTable, LoraStateTracker,
-        load_estimator::LoadEstimator,
-        state_tracker::{LoraWorkerObservation, LoraWorkerProjection},
-    },
-    worker_type::WorkerType,
-};
+use crate::{kv_router::shared_cache::HicacheSharedKvCache, lora::LoadEstimatorSubscription};
 use dynamo_frontend_protocols::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
@@ -59,6 +51,11 @@ use dynamo_frontend_protocols::types::{
         videos::OpenAIVideosStreamingEngine,
     },
 };
+use dynamo_lora::{
+    LoraFilter, LoraRoutingTable, LoraStateTracker,
+    load_estimator::LoadEstimator,
+    state_tracker::{LoraWorkerObservation, LoraWorkerProjection},
+};
 use dynamo_model_card::{
     local_model::runtime_config::{
         DisaggregatedEndpoint, ModelRuntimeConfig, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
@@ -71,6 +68,7 @@ use dynamo_router_host::{
     KvRouter, SelectionPolicySource, prefill_router::PrefillEndpointProvider,
     worker_set_target::WorkerSetTarget,
 };
+use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_state_sync::indexer::KvEventSourceRequirement;
 
 struct LoraEndpointDomain {
@@ -292,7 +290,7 @@ impl ModelManager {
             kv_source_memberships: DashMap::new(),
             lora_domains: DashMap::new(),
             committed_lora_endpoints: parking_lot::Mutex::new(HashSet::new()),
-            lora_enabled: crate::lora::lora_serving_enabled(),
+            lora_enabled: dynamo_lora::lora_serving_enabled(),
             lora_load_feeds: DashMap::new(),
             lora_controller_cancel: parking_lot::Mutex::new(None),
             alias_to_primary: DashMap::new(),
@@ -347,7 +345,7 @@ impl ModelManager {
                 }
                 worker_projection.is_registration_required |= card
                     .runtime_config
-                    .runtime_flag_enabled(crate::lora::LORA_REQUIRES_REGISTRATION);
+                    .runtime_flag_enabled(dynamo_lora::LORA_REQUIRES_REGISTRATION);
 
                 for (adapter_key, adapter_card) in &group.adapters {
                     let Ok(adapter_mcid) = ModelCardInstanceId::from_path(adapter_key) else {
@@ -1726,7 +1724,7 @@ impl ModelManager {
 
     fn aggregated_local_card() -> ModelDeploymentCard {
         let mut card = ModelDeploymentCard::default();
-        card.worker_type = Some(crate::worker_type::WorkerType::Aggregated);
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
         card.needs = Vec::new();
         card
     }
@@ -1758,7 +1756,7 @@ impl ModelManager {
         mut card: ModelDeploymentCard,
         engine: OpenAIChatCompletionsStreamingEngine,
     ) -> Result<(), ModelManagerError> {
-        card.worker_type = Some(crate::worker_type::WorkerType::Aggregated);
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
         card.needs = Vec::new();
         let input_policy = crate::chat_input::ChatInputPolicy::from_card(&card);
         let _reservation = self.reservation_lock.lock();
@@ -2077,8 +2075,10 @@ impl ModelManager {
         }
         let namespace = format!("__local_prefill_{}", model);
         let mut card = ModelDeploymentCard::default();
-        card.worker_type = Some(crate::worker_type::WorkerType::Prefill);
-        card.needs = vec![vec![crate::worker_type::WorkerType::Decode]];
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Prefill);
+        card.needs = vec![vec![
+            dynamo_router_protocol::worker_type::WorkerType::Decode,
+        ]];
         let ws = WorkerSet::new(namespace.clone(), card_checksum.to_string(), card);
         model_entry.add_worker_set(namespace, Arc::new(ws));
         self.publish_catalog_locked();
@@ -2665,13 +2665,13 @@ impl ModelManager {
             return;
         }
 
-        let config = crate::lora::LoraAllocationConfig::from_env();
+        let config = dynamo_lora::LoraAllocationConfig::from_env();
         if !config.enabled {
             return;
         }
         domain
             .load_estimator
-            .set_config(crate::lora::LoadEstimatorConfig {
+            .set_config(dynamo_lora::LoadEstimatorConfig {
                 rate_window: std::time::Duration::from_secs(config.effective_rate_window_secs()),
                 buckets_per_second: config.buckets_per_second,
                 predictor_type: config.predictor_type,
@@ -2679,7 +2679,7 @@ impl ModelManager {
             });
         let domain_cancel = cancel_token.child_token();
         *domain.controller_cancel.lock() = Some(domain_cancel.clone());
-        let _handle = crate::lora::LoraController::start_for_endpoint_with_metrics(
+        let _handle = dynamo_lora::LoraController::start_for_endpoint_with_metrics(
             endpoint_id.clone(),
             config,
             domain.routing_table.clone(),
@@ -4504,7 +4504,7 @@ mod tests {
 
     #[test]
     fn sidecar_unload_preserves_routing_to_registered_replicas() {
-        use crate::lora::{LORA_REQUIRES_REGISTRATION, LoraAllocationConfig, LoraController};
+        use dynamo_lora::{LORA_REQUIRES_REGISTRATION, LoraAllocationConfig, LoraController};
 
         let manager = ModelManager::new();
         let mut base = ModelDeploymentCard::with_name_only("base");
@@ -4922,8 +4922,10 @@ mod tests {
     /// is not serving-ready.
     fn incomplete_decode_chat_ws(namespace: &str, mdcsum: &str) -> WorkerSet {
         let mut card = ModelDeploymentCard::default();
-        card.worker_type = Some(crate::worker_type::WorkerType::Decode);
-        card.needs = vec![vec![crate::worker_type::WorkerType::Prefill]];
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Decode);
+        card.needs = vec![vec![
+            dynamo_router_protocol::worker_type::WorkerType::Prefill,
+        ]];
         // Watch receiver keeps its last value after the sender drops, so
         // worker_count stays 1 without holding the sender.
         let (_tx, rx) = tokio::sync::watch::channel(vec![1u64]);

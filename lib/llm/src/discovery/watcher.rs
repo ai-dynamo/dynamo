@@ -25,7 +25,6 @@ use dynamo_renderer::PromptFormatter;
 use crate::{
     discovery::WorkerSet,
     entrypoint::{self, ChatEngineFactoryCallback},
-    worker_type::WorkerType,
 };
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::types::generic::realtime::{
@@ -66,6 +65,7 @@ use dynamo_router_host::{
     EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, role_routing,
     worker_set_target::CommittedWorkerSetTarget,
 };
+use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_state_sync::{
     load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext},
     runtime_configs::RuntimeConfigWatch,
@@ -76,7 +76,7 @@ use super::{
     ModelManager,
     controller::{ControllerHost, DesiredInstance, GroupKey, GroupSpec, ModelDiscoveryController},
 };
-use crate::namespace::{NamespaceFilter, NamespacePrefixMode};
+use dynamo_runtime::namespace::{NamespaceFilter, NamespacePrefixMode};
 use tokio_util::sync::CancellationToken;
 
 /// Constructs a collision-free WorkerSet storage key from its exact endpoint,
@@ -1208,7 +1208,7 @@ impl ModelWatcher {
 /// them. Prefill-only sets parse no output.
 fn check_unified_family_tokens(
     card: &ModelDeploymentCard,
-    tokenizer: &mut Option<crate::tokenizers::Tokenizer>,
+    tokenizer: &mut Option<dynamo_tokenizers::Tokenizer>,
 ) -> anyhow::Result<()> {
     use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
     let tool_call_parser = card.runtime_config.tool_call_parser.as_deref();
@@ -1657,7 +1657,7 @@ fn lora_projection_fingerprint(card: &ModelDeploymentCard) -> anyhow::Result<Str
         "aliases": &card.aliases,
         "lora": &card.lora,
         "base_capacity": card.runtime_config.max_gpu_lora_count,
-        "requires_registration": card.runtime_config.runtime_flag_enabled(crate::lora::LORA_REQUIRES_REGISTRATION),
+        "requires_registration": card.runtime_config.runtime_flag_enabled(dynamo_lora::LORA_REQUIRES_REGISTRATION),
     });
     canonicalize_json_object_keys(&mut value);
     Ok(blake3::hash(&serde_json::to_vec(&value)?).to_string())
@@ -1706,7 +1706,7 @@ fn chat_runtime_configs_or_unknown(
 
 fn worker_set_chat_preprocessor(
     card: &ModelDeploymentCard,
-    tokenizer: crate::tokenizers::Tokenizer,
+    tokenizer: dynamo_tokenizers::Tokenizer,
     cancellation: &CancellationToken,
     runtime_configs: RuntimeConfigWatch,
 ) -> anyhow::Result<Arc<OpenAIPreprocessor>> {
