@@ -908,6 +908,7 @@ impl KvRouter {
                 model_name.as_deref(),
                 cancellation_token.child_token(),
                 session_prefix_index.clone(),
+                plugins::mode_selectors(),
             )
             .await?;
             (
@@ -928,6 +929,7 @@ impl KvRouter {
                 kv_source_membership,
                 cancellation_token: cancellation_token.clone(),
                 session_prefix_index: session_prefix_index.clone(),
+                remote_indexer_selectors: plugins::mode_selectors(),
             })
             .await?;
             let indexer = runtime_ingress.indexer().clone();
