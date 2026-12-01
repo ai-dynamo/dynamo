@@ -491,7 +491,7 @@ mod tests {
             transport: TransportType::Nats("nats://localhost:4222".to_string()),
             device_type: None,
             request_plane_codec: None,
-            held: false,
+            ready: true,
         });
 
         metadata.register_endpoint(instance).unwrap();
@@ -520,7 +520,7 @@ mod tests {
                 transport: TransportType::Nats("nats://localhost:4222".to_string()),
                 device_type: None,
                 request_plane_codec: None,
-                held: false,
+                ready: true,
             });
             metadata.register_endpoint(instance).unwrap();
         }
@@ -694,7 +694,7 @@ mod tests {
             transport: TransportType::Nats("nats://localhost:4222".to_string()),
             device_type: None,
             request_plane_codec: None,
-            held: false,
+            ready: true,
         });
         metadata.register_endpoint(endpoint).unwrap();
 

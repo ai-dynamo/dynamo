@@ -114,6 +114,14 @@ pub struct Registry {
     pub(crate) inner: Arc<tokio::sync::Mutex<RegistryInner>>,
 }
 
+fn instance_ready_default() -> bool {
+    true
+}
+
+fn is_instance_ready(ready: &bool) -> bool {
+    *ready
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Instance {
     pub component: String,
@@ -127,14 +135,17 @@ pub struct Instance {
     /// Missing metadata identifies a legacy JSON-only worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_plane_codec: Option<RequestPlanePayloadCodec>,
-    /// Whether this instance is held out of automatic routing. Routers still discover a held
+    /// Whether automatic routing may select this instance. Routers still discover an unready
     /// instance and can dispatch a request that names it, but never select it on their own.
     ///
     /// A frontend that predates this field ignores it and routes to the instance as before.
-    /// A hold therefore takes effect only when every frontend that can route to the instance
-    /// reads the field, so upgrade those frontends before relying on a hold.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub held: bool,
+    /// `ready: false` therefore takes effect only when every frontend that can route to the instance
+    /// reads the field, so upgrade those frontends before relying on it.
+    #[serde(
+        default = "instance_ready_default",
+        skip_serializing_if = "is_instance_ready"
+    )]
+    pub ready: bool,
 }
 
 impl Instance {

@@ -1071,7 +1071,7 @@ where
     }
 
     /// Reject a target that automatic routing cannot select: one that local fault detection
-    /// has removed from routing, or one that is held.
+    /// has removed from routing, or one that is unready.
     ///
     /// For a target that the caller named, use [`Self::ensure_dispatchable`].
     pub fn ensure_routable(&self, instance_id: u64) -> anyhow::Result<()> {
@@ -1092,7 +1092,7 @@ where
 
     /// Reject an exact target that local fault detection has removed from routing.
     ///
-    /// A held instance passes: automatic routing never selects one, so an exact target that
+    /// An unready instance passes: automatic routing never selects one, so an exact target that
     /// names it came from the caller.
     pub fn ensure_dispatchable(&self, instance_id: u64) -> anyhow::Result<()> {
         if self
@@ -3372,10 +3372,10 @@ mod tests {
         rt.shutdown();
     }
 
-    /// A client over two synthetic workers, `1` held and `2` ready. A real instance is
+    /// A client over two synthetic workers, `1` unready and `2` ready. A real instance is
     /// registered first for the reason given in
     /// `round_robin_excludes_overloaded_workers_from_candidates`.
-    async fn client_with_a_held_and_a_ready_worker(
+    async fn client_with_an_unready_and_a_ready_worker(
         drt: &DistributedRuntime,
         namespace: &str,
     ) -> Client {
@@ -3392,12 +3392,12 @@ mod tests {
             .unwrap();
         endpoint.register_endpoint_instance().await.unwrap();
         client.wait_for_routable_instances().await.unwrap();
-        client.override_discovered_instances_with_held(vec![1, 2], vec![1]);
+        client.override_discovered_instances_with_unready(vec![1, 2], vec![1]);
         client
     }
 
     #[tokio::test]
-    async fn automatic_selection_never_picks_a_held_worker() {
+    async fn automatic_selection_never_picks_an_unready_worker() {
         let rt = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
             .await
@@ -3412,9 +3412,11 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let client =
-                client_with_a_held_and_a_ready_worker(&drt, &format!("test_held_skip_{index}"))
-                    .await;
+            let client = client_with_an_unready_and_a_ready_worker(
+                &drt,
+                &format!("test_unready_skip_{index}"),
+            )
+            .await;
             let router = PushRouter::<u64, TestResponse>::for_test(client, mode)
                 .await
                 .unwrap();
@@ -3429,12 +3431,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_exact_target_reaches_a_held_worker() {
+    async fn an_exact_target_reaches_an_unready_worker() {
         let rt = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
             .await
             .unwrap();
-        let client = client_with_a_held_and_a_ready_worker(&drt, "test_held_exact_target").await;
+        let client =
+            client_with_an_unready_and_a_ready_worker(&drt, "test_unready_exact_target").await;
         let router = PushRouter::<u64, TestResponse>::for_test(client, RouterMode::RoundRobin)
             .await
             .unwrap();
@@ -3442,13 +3445,13 @@ mod tests {
         router.ensure_dispatchable(1).unwrap();
         router.ensure_dispatchable(2).unwrap();
         assert!(router.ensure_dispatchable(3).is_err());
-        // The check for automatic routing still rejects the held worker.
+        // The check for automatic routing still rejects the unready worker.
         assert!(router.ensure_routable(1).is_err());
         router.ensure_routable(2).unwrap();
 
         let (selected, _permit) = router.select_exact_target(&42, Some(1)).await.unwrap();
         assert_eq!(selected, 1);
-        // Without a target the held worker is never the pick.
+        // Without a target the unready worker is never the pick.
         for _ in 0..6 {
             let (selected, _permit) = router.select_exact_target(&42, None).await.unwrap();
             assert_eq!(selected, 2);
@@ -3458,20 +3461,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_held_workers_is_reported_as_unavailable() {
+    async fn only_unready_workers_is_reported_as_unavailable() {
         let rt = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
             .await
             .unwrap();
-        let client = client_with_a_held_and_a_ready_worker(&drt, "test_only_held_workers").await;
-        client.override_discovered_instances_with_held(vec![1, 2], vec![1, 2]);
+        let client =
+            client_with_an_unready_and_a_ready_worker(&drt, "test_only_unready_workers").await;
+        client.override_discovered_instances_with_unready(vec![1, 2], vec![1, 2]);
         let router = PushRouter::<u64, TestResponse>::for_test(client, RouterMode::RoundRobin)
             .await
             .unwrap();
 
         assert_eq!(router.peek_next_worker(), None);
         let error = router.generate(SingleIn::new(42)).await.unwrap_err();
-        // Held workers are not busy workers: the caller must not see a retryable overload.
+        // Unready workers are not busy workers: the caller must not see a retryable overload.
         assert!(match_error_chain(
             error.as_ref(),
             &[ErrorType::Unavailable],
@@ -4095,7 +4099,7 @@ mod tests {
                 ),
                 device_type: None,
                 request_plane_codec: None,
-                held: false,
+                ready: true,
             })
             .await
             .unwrap();

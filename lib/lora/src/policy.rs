@@ -160,7 +160,7 @@ impl RequestPolicy {
     ) -> anyhow::Result<Vec<u64>> {
         if candidates.is_empty() {
             // No worker can serve the adapter now, for example while the only one that has
-            // it is held. The caller can retry, so this is not an internal error.
+            // it is unready. The caller can retry, so this is not an internal error.
             return Err(DynamoError::builder()
                 .error_type(ErrorType::Unavailable)
                 .message(format!(
