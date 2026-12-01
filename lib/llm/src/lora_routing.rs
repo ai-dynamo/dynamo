@@ -147,7 +147,6 @@ impl HostedCandidatePolicy for LoraHostedPolicy {
         &self,
         request: &PreprocessedRequest,
         pin: Option<u64>,
-        pin_is_unready: bool,
         live: &dyn Fn() -> Vec<u64>,
         free: &dyn Fn() -> Vec<u64>,
     ) -> Result<Option<CandidateSelection>, Error> {
@@ -172,9 +171,6 @@ impl HostedCandidatePolicy for LoraHostedPolicy {
         let constraints = routing
             .and_then(|routing| routing.routing_constraints.as_ref())
             .unwrap_or(&default_constraints);
-        // Legacy LoRA selects by adapter placement and ignores a pin, except one that names a
-        // unready worker: no other request reaches that worker, so it is the only candidate.
-        let pin = pin.filter(|_| policy.requires_candidate_policy() || pin_is_unready);
         let candidates: Vec<u64> = if policy.requires_candidate_policy() {
             policy
                 .restrict_workers(
@@ -192,6 +188,8 @@ impl HostedCandidatePolicy for LoraHostedPolicy {
                 .into_iter()
                 .collect()
         } else if let Some(pin) = pin {
+            // Legacy LoRA selects by adapter placement, except for a request that names its
+            // worker: that worker is the only candidate, whether it is ready or not.
             self.filter
                 .filter_worker_ids_for_lora_with_pin(Some(name), &live, Some(pin))
                 .into_iter()
@@ -583,7 +581,6 @@ mod tests {
             .select(
                 &request,
                 None,
-                false,
                 &|| panic!("base request must not collect live workers"),
                 &|| panic!("base request must not read free capacity"),
             )
@@ -640,7 +637,7 @@ mod tests {
             ..Default::default()
         });
         let selection = policy
-            .select(&request, None, false, &|| vec![1], &|| vec![1])
+            .select(&request, None, &|| vec![1], &|| vec![1])
             .unwrap()
             .unwrap();
         assert_eq!(selection.worker, 1);

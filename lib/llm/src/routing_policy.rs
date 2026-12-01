@@ -24,13 +24,12 @@ pub(crate) struct CandidateSelection {
 pub(crate) trait HostedCandidatePolicy: Send + Sync {
     /// `Ok(None)` defers to normal selection; policy rejections return `Err`, never fallback.
     ///
-    /// `pin_is_unready` says that `pin` names an unready worker. Only a request that names an unready
-    /// worker reaches it, so the policy keeps that worker as the only candidate or fails.
+    /// `pin` is the worker the request names. The policy keeps that worker as the only
+    /// candidate or fails: no other worker answers a request that names its worker.
     fn select(
         &self,
         request: &PreprocessedRequest,
         pin: Option<u64>,
-        pin_is_unready: bool,
         live: &dyn Fn() -> Vec<u64>,
         free: &dyn Fn() -> Vec<u64>,
     ) -> Result<Option<CandidateSelection>, Error>;

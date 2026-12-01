@@ -884,7 +884,7 @@ impl WorkerLoadMonitor for KvWorkerMonitor {
             let mut kv_metrics_rx = kv_metrics_rx;
             let mut runtime_configs_rx = runtime_configs_rx;
             let mut known_workers: HashSet<u64> =
-                instances_rx.borrow().ids.iter().copied().collect();
+                instances_rx.borrow().ids().iter().copied().collect();
 
             let mut known_worker_dp_ranks: HashMap<u64, std::collections::HashSet<u32>> =
                 HashMap::new();
@@ -1182,7 +1182,7 @@ impl WorkerLoadMonitor for KvWorkerMonitor {
                             break;
                         }
                         let current_instances: std::collections::HashSet<u64> =
-                            instances_rx.borrow_and_update().ids.iter().copied().collect();
+                            instances_rx.borrow_and_update().ids().iter().copied().collect();
 
                         let removed_workers: Vec<u64> = known_workers
                             .difference(&current_instances)

@@ -651,6 +651,9 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
         );
         let fingerprint_changed =
             status_checksum(&old_status).is_some_and(|previous| previous != fingerprint);
+        let below_initial_workers = members.first().is_some_and(|representative| {
+            admitted_ids(&members).len() < self.host.min_initial_workers(representative)
+        });
         let mut retained_commit = status_committed_members(&old_status).cloned();
         // The contract the currently committed pipeline serves with. While a rebuild
         // is pending, `old_status` names the replacement, so the retained pipeline is
@@ -816,17 +819,23 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             // These arms hold a replacement whose fingerprint has not moved. They carry
             // `retained_commit` rather than the commit the status arrived with, so a
             // commit withdrawn above is not claimed again by the pending rebuild.
+            //
+            // A build waits for its initial workers without a deadline and holds a build
+            // slot while it waits. A group that drops below that count is cancelled and
+            // queued again, where it takes no slot until it has the workers.
             GroupStatus::Building {
                 mdc_checksum: building_checksum,
                 generation,
                 cancellation,
                 ..
-            } if building_checksum == fingerprint => GroupStatus::Building {
-                mdc_checksum: fingerprint,
-                generation,
-                cancellation,
-                committed_members: retained_commit,
-            },
+            } if building_checksum == fingerprint && !below_initial_workers => {
+                GroupStatus::Building {
+                    mdc_checksum: fingerprint,
+                    generation,
+                    cancellation,
+                    committed_members: retained_commit,
+                }
+            }
             GroupStatus::Queued {
                 mdc_checksum: queued_checksum,
                 ..
@@ -2060,6 +2069,64 @@ mod tests {
         controller.apply_added(late.clone());
         controller.start_queued_builds();
         assert_eq!(starts.recv().await.unwrap().key, late.group_key);
+        assert_eq!(controller.active_builds, 2);
+    }
+
+    /// A build waits for its initial workers. When a worker leaves after the build has
+    /// started, the group gives its build slot back and queues again.
+    #[tokio::test]
+    async fn a_build_that_loses_an_initial_worker_gives_its_slot_back() {
+        const SLOTS: u64 = 8;
+        let in_group = |group: u64, worker: u64| {
+            let mut instance = instance(group * 10 + worker, "same");
+            instance.group_key.model_name = format!("model-{group}");
+            instance
+        };
+        let (host, mut starts) = FakeHost::new();
+        host.min_initial_workers.store(2, Ordering::SeqCst);
+        let mut controller =
+            ModelDiscoveryController::with_max_concurrent_builds(host.clone(), SLOTS as usize);
+
+        // Every slot goes to a group with both workers. The builds stay in their wait.
+        for group in 0..SLOTS {
+            controller.apply_added(in_group(group, 1));
+            controller.apply_added(in_group(group, 2));
+        }
+        controller.start_queued_builds();
+        for _ in 0..SLOTS {
+            starts.recv().await.unwrap();
+        }
+        assert_eq!(controller.active_builds, SLOTS as usize);
+
+        // A ninth group with both workers has no slot.
+        let ready = in_group(SLOTS, 1);
+        controller.apply_added(ready.clone());
+        controller.apply_added(in_group(SLOTS, 2));
+        controller.start_queued_builds();
+        assert!(starts.try_recv().is_err());
+
+        // One worker of every building group leaves. Each build is cancelled.
+        for group in 0..SLOTS {
+            controller.apply_removed(&in_group(group, 2).key);
+        }
+        for _ in 0..SLOTS {
+            tokio::time::timeout(Duration::from_secs(5), finish_build(&mut controller))
+                .await
+                .expect("a build that lost an initial worker kept its slot");
+        }
+        assert_eq!(controller.active_builds, 0);
+
+        // The ninth group builds, and the undersized groups stay queued without a slot.
+        controller.start_queued_builds();
+        assert_eq!(starts.recv().await.unwrap().key, ready.group_key);
+        assert_eq!(controller.active_builds, 1);
+        assert!(starts.try_recv().is_err());
+
+        // A group that gets its second worker back builds again.
+        let back = in_group(0, 2);
+        controller.apply_added(back.clone());
+        controller.start_queued_builds();
+        assert_eq!(starts.recv().await.unwrap().key, back.group_key);
         assert_eq!(controller.active_builds, 2);
     }
 

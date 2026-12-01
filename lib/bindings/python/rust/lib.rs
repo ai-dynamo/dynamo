@@ -2179,7 +2179,8 @@ impl Client {
             .collect()
     }
 
-    /// Wait for an instance to be available for work.
+    /// Wait for an instance that automatic routing can select: discovered and ready.
+    /// An unready instance does not end the wait.
     /// Replaces wait_for_endpoints.
     fn wait_for_instances<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let inner = self.router.client.clone();
