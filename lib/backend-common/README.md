@@ -250,9 +250,7 @@ Mid-stream errors have two equivalent terminal forms:
 - **String**: yield `Ok(LLMEngineOutput::error(msg))`. Convenient for
   pure message-level failures. Loses the typed `BackendError` variant.
 
-A tiny helper per backend keeps call sites clean — see the
-[guide's Rust Step 6](../../docs/fern/pages/developer-guide/advanced-customizations/writing-custom-backends/writing-unified-backends.md) for the
-`invalid_arg` pattern.
+Build errors with the constructors in `dynamo_backend_common::error`: `invalid_argument`, `engine_shutdown`, `cannot_connect`, `connection_timeout` and `stream_incomplete`, or `backend_error(kind, message)` for any other category.
 
 ## Conformance Kit
 
