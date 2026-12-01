@@ -402,7 +402,14 @@ class PlannerEnginePerfModel:
                 self._observe_for_next_request(fpm)
         if not valid:
             return
-        self._tune(self._iteration_groups(valid, for_query=False))
+        iterations = self._iteration_groups(valid, for_query=False)
+        self._tune(iterations)
+        if (
+            self._engine_model is not None
+            and self._worker_type == "aggregated"
+            and self._config.load_agg_itl_estimate == "expected"
+        ):
+            self._engine_model.observe_load_tick(iterations)
 
     def load_benchmark_fpms(self, fpms: list[ForwardPassMetrics]) -> None:
         valid = [fpm for fpm in fpms if self._is_supported_fpm(fpm)]
@@ -593,8 +600,12 @@ class PlannerEnginePerfModel:
         include_queued_decode: bool = True,
         include_queued_prefill_as_kv: bool = False,
         add_next_request: bool = True,
+        expected: bool = False,
     ) -> Optional[float]:
         """Estimate next-request ITL in seconds from scheduled decode work.
+
+        ``expected`` (aggregated only) asks for the mean decode-pass duration
+        instead of a pass that carries a typical prefill.
 
         AIS query failures are treated as unavailable estimates so load
         scaling can skip the current tick.
@@ -613,7 +624,12 @@ class PlannerEnginePerfModel:
             for fpm in metrics_by_rank
         ]
         try:
-            result = self._engine_model.get_scheduled_decode_itl(fpms)
+            if expected and self._worker_type == "aggregated":
+                result = self._engine_model.get_scheduled_decode_itl(
+                    fpms, expected=True, prefill_share_scale=decode_scale
+                )
+            else:
+                result = self._engine_model.get_scheduled_decode_itl(fpms)
         except _ENGINE_MODEL_EXCEPTIONS as e:
             logger.warning("AIS scheduled decode estimate failed: %s", e)
             return None
