@@ -542,7 +542,7 @@ fn responses_error_code(status_code: StatusCode) -> ResponseErrorCode {
 }
 
 fn stream_error_type(error: &dynamo_runtime::error::DynamoError) -> ErrorType {
-    use dynamo_metrics::request::{
+    use dynamo_error::{
         request_was_cancelled, request_was_rejected, request_was_timed_out, request_was_unavailable,
     };
 
@@ -992,13 +992,13 @@ impl ErrorMessage {
             );
         }
 
-        if let Some(error) = dynamo_metrics::request::queue_deadline_error(err.as_ref()) {
+        if let Some(error) = dynamo_error::queue_deadline_error(err.as_ref()) {
             dynamo_metrics::request::record_failure(error);
             let code = StatusCode::TOO_MANY_REQUESTS;
             return (
                 code,
                 Json(ErrorMessage {
-                    message: dynamo_metrics::request::REQUEST_DEADLINE_EXCEEDED_MESSAGE.to_string(),
+                    message: dynamo_error::REQUEST_DEADLINE_EXCEEDED_MESSAGE.to_string(),
                     error_type: map_error_code_to_error_type(code),
                     code: code.as_u16(),
                     details: None,
@@ -1008,7 +1008,7 @@ impl ErrorMessage {
             );
         }
 
-        if dynamo_metrics::request::request_was_cancelled(err.as_ref()) {
+        if dynamo_error::request_was_cancelled(err.as_ref()) {
             return ErrorMessage::sanitized_with_details(
                 SanitizedError::Cancelled,
                 format!("{err:#}"),
@@ -1024,7 +1024,7 @@ impl ErrorMessage {
         }
 
         // Check for ResourceExhausted anywhere in the error chain → HTTP 529
-        if dynamo_metrics::request::request_was_rejected(err.as_ref()) {
+        if dynamo_error::request_was_rejected(err.as_ref()) {
             return ErrorMessage::sanitized_with_details(
                 SanitizedError::Overloaded,
                 format!("{err:#}"),
@@ -1032,7 +1032,7 @@ impl ErrorMessage {
         }
 
         // No backend workers are currently routable → HTTP 503.
-        if dynamo_metrics::request::request_was_unavailable(err.as_ref()) {
+        if dynamo_error::request_was_unavailable(err.as_ref()) {
             return ErrorMessage::sanitized_with_details(
                 SanitizedError::Unavailable,
                 format!("{err:#}"),
@@ -1514,7 +1514,7 @@ async fn completions_single(
     // Covers preprocessing, routing and the wire handoff to the worker.
     let nvtx_generate = dynamo_nvtx_range!("frontend.http.completions.generate");
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::Completions);
@@ -1861,7 +1861,7 @@ async fn completions_batch(
         // prompt's preprocessing, routing and wire handoff.
         let nvtx_generate = dynamo_nvtx_range!("frontend.http.completions.generate");
         let stream = engine.generate(single_request_context).await.map_err(|e| {
-            if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+            if dynamo_error::request_was_rejected(e.as_ref()) {
                 state
                     .metrics_clone()
                     .inc_rejection(&model, dynamo_metrics::request::Endpoint::Completions);
@@ -2118,7 +2118,7 @@ async fn embeddings(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Embeddings);
@@ -2260,7 +2260,7 @@ async fn classify(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Classify);
@@ -2346,7 +2346,7 @@ async fn rerank(
     let mut response_collector = inflight.response_collector();
     let model_name = model.to_string();
     let stream = engine.generate(request).await.map_err(|error| {
-        if dynamo_metrics::request::request_was_rejected(error.as_ref()) {
+        if dynamo_error::request_was_rejected(error.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model_name, Endpoint::Rerank);
@@ -2626,7 +2626,7 @@ async fn pooling(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Pooling);
@@ -3238,11 +3238,11 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
         let overloaded = event
             .error
             .as_ref()
-            .is_some_and(|error| dynamo_metrics::request::request_was_rejected(error));
+            .is_some_and(|error| dynamo_error::request_was_rejected(error));
         let metric_error_type = event
             .error
             .as_ref()
-            .filter(|error| dynamo_metrics::request::request_was_timed_out(*error))
+            .filter(|error| dynamo_error::request_was_timed_out(*error))
             .map(|_| ErrorType::ResponseTimeout);
 
         // Parse the status-bearing node's own message. The diagnostic string
@@ -4441,7 +4441,7 @@ async fn chat_completions(
     // between the validated request and a live response stream.
     let nvtx_generate = dynamo_nvtx_range!("frontend.http.chat.generate");
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::ChatCompletions);
@@ -5290,7 +5290,7 @@ async fn responses(
 
     // issue the generate call on the engine
     let engine_stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::Responses);
@@ -6183,7 +6183,7 @@ async fn images_with_request(
     // a single response below.
     let stream = engine.generate(request).await.map_err(|e| {
         connection_handle.disarm();
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Images);
@@ -6316,7 +6316,7 @@ async fn videos(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Videos);
@@ -6444,7 +6444,7 @@ async fn video_stream(
     let mut response_collector = inflight.response_collector();
 
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Videos);
@@ -6739,7 +6739,7 @@ async fn audio_speech(
     let ctx = request.context();
     inflight.mark_error(ErrorType::Cancelled);
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Audios);
@@ -8307,7 +8307,7 @@ mod tests {
         ] {
             let err = delivered_refusal(error_type);
             assert!(
-                dynamo_metrics::request::request_was_rejected(err.as_ref()),
+                dynamo_error::request_was_rejected(err.as_ref()),
                 "{error_type:?}"
             );
             let response = ErrorMessage::from_anyhow(err, BACKUP_ERROR_MESSAGE);
@@ -8486,7 +8486,7 @@ mod tests {
 
         // The legacy shape has no capacity signal, so the overload override does
         // not engage.
-        assert!(!dynamo_metrics::request::request_was_rejected(
+        assert!(!dynamo_error::request_was_rejected(
             event.error.as_ref().expect("error is set")
         ));
 
@@ -8937,9 +8937,7 @@ mod tests {
             .message("internal deadline detail")
             .build()
             .into();
-        assert!(!dynamo_metrics::request::request_was_rejected(
-            error.as_ref()
-        ));
+        assert!(!dynamo_error::request_was_rejected(error.as_ref()));
 
         let response = ErrorMessage::from_anyhow(error, BACKUP_ERROR_MESSAGE);
         assert_eq!(response.0, StatusCode::TOO_MANY_REQUESTS);

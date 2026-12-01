@@ -770,16 +770,16 @@ async fn anthropic_messages(
         // keeps the deadline outcome, matching the OpenAI surface: HTTP 429
         // (`rate_limit_error`) with a `Cancelled` metric label and no
         // rejection accounting.
-        if let Some(error) = dynamo_metrics::request::queue_deadline_error(e.as_ref()) {
+        if let Some(error) = dynamo_error::queue_deadline_error(e.as_ref()) {
             dynamo_metrics::request::record_failure(error);
             inflight_guard.mark_error(dynamo_metrics::request::ErrorType::Cancelled);
             return anthropic_error_unrecorded(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
-                dynamo_metrics::request::REQUEST_DEADLINE_EXCEEDED_MESSAGE,
+                dynamo_error::REQUEST_DEADLINE_EXCEEDED_MESSAGE,
             );
         }
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::AnthropicMessages);
@@ -790,7 +790,7 @@ async fn anthropic_messages(
             )
             .into_marked_response(&mut inflight_guard);
         }
-        if dynamo_metrics::request::request_was_cancelled(e.as_ref()) {
+        if dynamo_error::request_was_cancelled(e.as_ref()) {
             return AnthropicHandlerError::sanitized(
                 SanitizedError::Cancelled,
                 format!("{e:#}"),
@@ -804,7 +804,7 @@ async fn anthropic_messages(
             inflight_guard.mark_error(super::openai::metric_error_type_for_class(error.class()));
             return response;
         }
-        if dynamo_metrics::request::request_was_unavailable(e.as_ref()) {
+        if dynamo_error::request_was_unavailable(e.as_ref()) {
             return AnthropicHandlerError::sanitized(
                 SanitizedError::Unavailable,
                 format!("{e:#}"),
@@ -1034,7 +1034,7 @@ async fn anthropic_messages(
             NvCreateChatCompletionResponse::from_annotated_stream(stream, aggregation_options)
                 .await
                 .map_err(|error| {
-                    let error_type = if dynamo_metrics::request::request_was_cancelled(&error) {
+                    let error_type = if dynamo_error::request_was_cancelled(&error) {
                         dynamo_metrics::request::ErrorType::Cancelled
                     } else {
                         super::openai::metric_error_type_for_class(error.class())
@@ -1496,7 +1496,7 @@ fn anthropic_stream_error_body(error: &dynamo_runtime::error::DynamoError) -> An
 }
 
 fn anthropic_non_streaming_aggregation_error(error: DynamoError) -> Response {
-    if dynamo_metrics::request::request_was_cancelled(&error) {
+    if dynamo_error::request_was_cancelled(&error) {
         return anthropic_sanitized_error_with_details(SanitizedError::Cancelled, error);
     }
     anthropic_semantic_error(&error)

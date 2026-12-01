@@ -1231,6 +1231,69 @@ pub fn match_error_chain(
     found
 }
 
+/// Check whether an error chain indicates the request was rejected.
+pub fn request_was_rejected(err: &(dyn std::error::Error + 'static)) -> bool {
+    // Both overload flavors are client-visible rejections (HTTP 529). They differ
+    // only in whether migration may retry elsewhere.
+    const REJECTION: &[ErrorClass] = &[ErrorClass::ResourceExhausted, ErrorClass::WorkerOverloaded];
+    const NON_REJECTION: &[ErrorClass] = &[];
+    match_error_chain(err, REJECTION, NON_REJECTION)
+}
+
+/// User-facing body for a request whose caller-supplied deadline elapsed
+/// before dispatch; shared by every HTTP surface so the wording stays uniform.
+pub const REQUEST_DEADLINE_EXCEEDED_MESSAGE: &str = "request deadline exceeded";
+
+/// Identify a deadline that expired while waiting in the router's queue.
+pub fn request_deadline_exceeded(err: &(dyn std::error::Error + 'static)) -> bool {
+    queue_deadline_error(err).is_some()
+}
+
+pub fn queue_deadline_error<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a DynamoError> {
+    let mut current = Some(err);
+    while let Some(error) = current {
+        if let Some(error) = error.downcast_ref::<DynamoError>()
+            && error.reason().as_str() == "router.queue_deadline_exceeded"
+        {
+            return Some(error);
+        }
+        current = error.source();
+    }
+    None
+}
+
+/// Check whether an error chain indicates that no backend worker is available
+/// to this request. Both flavors are HTTP 503; they differ only in whether
+/// migration may retry elsewhere.
+pub fn request_was_unavailable(err: &(dyn std::error::Error + 'static)) -> bool {
+    const UNAVAILABLE: &[ErrorClass] = &[ErrorClass::Unavailable, ErrorClass::WorkerUnavailable];
+    const AVAILABLE: &[ErrorClass] = &[];
+    match_error_chain(err, UNAVAILABLE, AVAILABLE)
+}
+
+/// Check whether an error chain indicates the request was cancelled.
+pub fn request_was_cancelled(err: &(dyn std::error::Error + 'static)) -> bool {
+    const CANCELLATION: &[ErrorClass] = &[
+        ErrorClass::Cancelled,
+        ErrorClass::Backend(BackendError::Cancelled),
+    ];
+    const NON_CANCELLATION: &[ErrorClass] = &[];
+    match_error_chain(err, CANCELLATION, NON_CANCELLATION)
+}
+
+pub fn request_was_timed_out(err: &(dyn std::error::Error + 'static)) -> bool {
+    const TIMEOUT: &[ErrorClass] = &[
+        ErrorClass::ResponseTimeout,
+        ErrorClass::ConnectionTimeout,
+        ErrorClass::Backend(BackendError::ResponseTimeout),
+        ErrorClass::Backend(BackendError::ConnectionTimeout),
+    ];
+    const NON_TIMEOUT: &[ErrorClass] = &[];
+    match_error_chain(err, TIMEOUT, NON_TIMEOUT)
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
