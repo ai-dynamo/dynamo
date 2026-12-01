@@ -1652,7 +1652,7 @@ mod tests {
     async fn anthropic_selection_keeps_canonical_model_after_alias_reassignment() {
         let service = service_v2::HttpService::builder().build().unwrap();
         let state = service.state_clone();
-        let engine: crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine =
+        let engine: dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine =
             Arc::new(crate::engines::StreamingEngineAdapter::new(
                 crate::engines::make_echo_engine(),
             ));

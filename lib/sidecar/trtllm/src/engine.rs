@@ -461,7 +461,7 @@ impl LLMEngine for TrtllmSidecarEngine {
                 }
             }
             config.runtime_data.insert(
-                dynamo_llm::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES.into(),
+                dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES.into(),
                 serde_json::json!(modalities),
             );
         }

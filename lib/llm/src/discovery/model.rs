@@ -2942,7 +2942,7 @@ mod tests {
         use crate::discovery::{CommittedWorkerSetTarget, WorkerSetTarget};
         use crate::kv_router::prefill_router::PrefillRouterLifecycle;
         use crate::kv_router::{EncoderRouter, PrefillRouter};
-        use crate::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
+        use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
         use dynamo_runtime::distributed::DistributedConfig;
         use dynamo_runtime::pipeline::network::Ingress;
         use dynamo_runtime::{DistributedRuntime, Runtime};
@@ -2981,7 +2981,7 @@ mod tests {
             let mut card = ModelDeploymentCard::with_name_only("test");
             card.worker_type = Some(worker_type);
             card.runtime_config.runtime_data.insert(
-                crate::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY.into(),
+                dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY.into(),
                 (namespace == "text").into(),
             );
             if let Some(modalities) = modalities {
@@ -3013,7 +3013,7 @@ mod tests {
         model.add_worker_set("vision".into(), Arc::new(vision));
         let selected = model
             .get_chat_engine_with_image_policy_for_capability(Some(
-                crate::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
+                dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
             ))
             .unwrap()
             .unwrap();
@@ -3139,7 +3139,7 @@ mod tests {
 
     #[test]
     fn input_modality_support_preserves_unknown_or_malformed_metadata() {
-        use crate::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
+        use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
         for (values, expected) in [
             (None, false),
             (Some(serde_json::json!([])), false),

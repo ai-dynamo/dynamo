@@ -4067,7 +4067,7 @@ async fn check_reject_media_openai(status: StatusCode) {
     let mut card = ModelDeploymentCard::with_name_only("text-only");
     card.runtime_config
         .set_engine_specific(
-            dynamo_llm::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES,
+            dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES,
             vec!["text"],
         )
         .unwrap();
@@ -4335,7 +4335,7 @@ async fn check_reject_media_anthropic(status: StatusCode) {
     let mut card = ModelDeploymentCard::with_name_only("text-only");
     card.runtime_config
         .set_engine_specific(
-            dynamo_llm::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES,
+            dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES,
             vec!["text"],
         )
         .unwrap();
@@ -4542,7 +4542,7 @@ struct ImageOmissionService {
 
 impl ImageOmissionService {
     async fn start() -> Self {
-        use dynamo_llm::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
+        use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
         let (listener, port) = bind_random_port().await;
         let service = HttpService::builder()
             .port(port)
@@ -4603,13 +4603,13 @@ fn test_chat_engine_tuple_apis_stay_public() {
         .unwrap();
     let (_, _): (
         OpenAIChatCompletionsStreamingEngine,
-        dynamo_llm::protocols::openai::ParsingOptions,
+        dynamo_frontend_protocols::openai::ParsingOptions,
     ) = manager
         .get_chat_completions_engine_with_parsing("model")
         .unwrap();
     let unsupported: Option<(
         OpenAIChatCompletionsStreamingEngine,
-        dynamo_llm::protocols::openai::ParsingOptions,
+        dynamo_frontend_protocols::openai::ParsingOptions,
     )> = manager
         .get_chat_completions_engine_with_parsing_for_capability("model", "unsupported")
         .unwrap();

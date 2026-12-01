@@ -898,7 +898,7 @@ mod tests {
         assert_eq!(base.input_policy(), adapter.input_policy());
         assert_ne!(adapter.input_policy(), ChatInputPolicy::Standard);
 
-        use crate::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
+        use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
         for (modalities, expected) in [
             (None, false),
             (Some(serde_json::json!(["text"])), true),

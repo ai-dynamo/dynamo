@@ -9,7 +9,7 @@ use dynamo_backend_common::testing::mock_context;
 use dynamo_backend_common::{
     FinishReason, GenerateContext, LLMEngine, MultimodalData, PreprocessedRequest,
 };
-use dynamo_llm::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
+use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
 use dynamo_sidecar_common::EngineBootstrapResult;
 use dynamo_sidecar_testkit::bounded;
 use dynamo_sidecar_testkit::control::{Controller, RequestPlan};

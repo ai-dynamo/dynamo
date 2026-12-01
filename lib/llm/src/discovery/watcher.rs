@@ -3648,7 +3648,7 @@ request_classifier:
 
     #[tokio::test]
     async fn prepare_worker_set_respects_cohort_excludes_images_over_representative_card() {
-        use crate::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
+        use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
         use dynamo_runtime::{Runtime, distributed::DistributedConfig};
 
         let runtime = Runtime::from_current().unwrap();
@@ -3670,7 +3670,7 @@ request_classifier:
         watcher.chat_engine_factory = Some(Arc::new(|_, _, _| {
             Box::pin(async {
                 Ok(Arc::new(UncalledEngine)
-                    as crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
+                    as dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
             })
         }));
 

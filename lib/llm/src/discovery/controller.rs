@@ -1750,7 +1750,7 @@ mod tests {
         card.kv_cache_block_size = kv_cache_block_size;
         if let Some(value) = modalities {
             card.runtime_config.runtime_data.insert(
-                crate::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES.into(),
+                dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES.into(),
                 value,
             );
         }
