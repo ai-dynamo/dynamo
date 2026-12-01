@@ -1158,11 +1158,10 @@ mod tests {
     async fn recurrent_presence_survives_dump_and_rank_replacement() {
         use crate::prelude::{
             ExternalSequenceBlockHash, KvCacheGroupKind, KvCacheGroupTag, KvCacheStoreData,
-            KvCacheStoredBlockData, ResidencyOwner,
+            KvCacheStoredBlockData,
         };
 
         let worker = WorkerWithDpRank::new(9, 0);
-        let owner = ResidencyOwner::worker(worker);
         let tagged = |event_id: u64, hashes: &[u64]| {
             RouterEvent::with_storage_tier(
                 worker.worker_id,
@@ -1193,13 +1192,11 @@ mod tests {
             let Indexer::Single { lower_tier, .. } = indexer else {
                 panic!("single indexer");
             };
-            let mut view = lower_tier.group_residency().read_view();
-            view.track_owner(owner);
             let mut held = false;
-            view.visit_owners(
+            lower_tier.group_residency().visit_checkpoint_workers(
                 ExternalSequenceBlockHash(hash),
-                StorageTier::Device,
-                |owners| held = owners.contains(&owner),
+                u64::MAX,
+                |workers| held = workers.contains(&worker),
             );
             held
         };
@@ -1267,14 +1264,11 @@ mod tests {
         {
             let _ = primary.flush().await;
             assert!(lower_tier.group_residency().is_active());
-            let mut view = lower_tier.group_residency().read_view();
-            let owner = crate::prelude::ResidencyOwner::worker(worker);
-            view.track_owner(owner);
             let mut held = false;
-            view.visit_owners(
+            lower_tier.group_residency().visit_checkpoint_workers(
                 ExternalSequenceBlockHash(77),
-                StorageTier::Device,
-                |owners| held = owners.contains(&owner),
+                u64::MAX,
+                |workers| held = workers.contains(&worker),
             );
             assert!(held);
         }
@@ -1291,14 +1285,11 @@ mod tests {
             .unwrap();
         if let Indexer::Single { lower_tier, .. } = &indexer {
             assert!(lower_tier.group_residency().is_active());
-            let mut view = lower_tier.group_residency().read_view();
-            let owner = crate::prelude::ResidencyOwner::worker(worker);
-            view.track_owner(owner);
             let mut held = false;
-            view.visit_owners(
+            lower_tier.group_residency().visit_checkpoint_workers(
                 ExternalSequenceBlockHash(77),
-                StorageTier::Device,
-                |owners| held = owners.contains(&owner),
+                u64::MAX,
+                |workers| held = workers.contains(&worker),
             );
             assert!(!held);
         }

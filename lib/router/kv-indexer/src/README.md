@@ -424,9 +424,9 @@ ends between two checkpoints is worth only the blocks up to the earlier one.
 
 **Checkpoint table.** A hybrid worker publishes one tagged event per complete
 checkpoint: a store when its state arrives in a storage tier, a removal when it
-leaves. `KvCacheGroupResidency` keeps one record per checkpoint hash with the
-owners that hold it on each tier. Tagged events never enter the attention
-indexes. A worker is hybrid from its first tagged event or from the layout its
+leaves. `KvCacheGroupResidency` keeps one record per checkpoint hash: the
+workers that hold it on Device, and, only while there are any, the owners that
+hold it on each lower tier. Tagged events never enter the attention indexes. A worker is hybrid from its first tagged event or from the layout its
 runtime configuration declares, and stays hybrid when it holds no checkpoint.
 
 **Evaluators.** A lookup first walks the attention tree as for a dense worker,

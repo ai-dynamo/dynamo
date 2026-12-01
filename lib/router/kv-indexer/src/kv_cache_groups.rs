@@ -101,12 +101,22 @@ fn checkpoint_worker_fingerprint(worker: WorkerWithDpRank) -> u64 {
 
 /// One current checkpoint record. Group completeness is resolved on the write
 /// side; readers need neither owner-layout joins nor publication certificates.
+///
+/// A holder is stored once. Device holders are workers, in `device_workers`;
+/// a cache owner holds no Device KV, so its Device bit is not recorded here.
 #[derive(Debug, Default)]
 struct CheckpointPresence {
-    owners: [TierOwners; 4],
     // Each hash owns its workers, even when another hash has identical members.
     device_workers: CheckpointWorkerSet,
+    /// The owners that hold the checkpoint on HostPinned, Disk and External,
+    /// in that order. Most checkpoints live on Device only, so the sets exist
+    /// only while one of them has an owner.
+    lower_owners: Option<Box<[TierOwners; 3]>>,
 }
+
+// One record per checkpoint hash: a Device-only checkpoint costs this and its
+// worker table.
+const _: () = assert!(std::mem::size_of::<CheckpointPresence>() == 48);
 
 /// Owners held on each lower tier, summed over all records. Zero is exact,
 /// so a query skips a lower tier that has no checkpoint; a nonzero value may
@@ -159,37 +169,39 @@ impl CheckpointPresence {
         mask: u8,
         members: &LowerTierMembers,
     ) -> DeviceMembership {
-        if self
-            .owners
-            .iter()
-            .enumerate()
-            .all(|(index, owners)| owners.contains(&owner) == (mask & (1 << index) != 0))
-        {
+        let lower_mask = mask >> 1;
+        if lower_mask != 0 || self.lower_owners.is_some() {
+            let lower = self.lower_owners.get_or_insert_with(Default::default);
+            for (index, owners) in lower.iter_mut().enumerate() {
+                // `members` counts by tier index, where Device is zero.
+                if lower_mask & (1 << index) != 0 {
+                    if owners.insert(owner) {
+                        members.joined(index + 1);
+                    }
+                } else if owners.remove(&owner) {
+                    members.left(index + 1);
+                }
+            }
+            if lower.iter().all(FxHashSet::is_empty) {
+                self.lower_owners = None;
+            }
+        }
+        let Some(worker) = owner.as_worker() else {
             return DeviceMembership::Unchanged;
-        }
-        for (index, owners) in self.owners.iter_mut().enumerate() {
-            if mask & (1 << index) != 0 {
-                if owners.insert(owner) {
-                    members.joined(index);
-                }
-            } else if owners.remove(&owner) {
-                members.left(index);
+        };
+        if mask & 1 != 0 {
+            if self.device_workers.insert(worker) {
+                return DeviceMembership::Joined;
             }
-        }
-        if let Some(worker) = owner.as_worker() {
-            if mask & 1 != 0 {
-                if self.device_workers.insert(worker) {
-                    return DeviceMembership::Joined;
-                }
-            } else if self.device_workers.remove(&worker) {
-                return DeviceMembership::Left;
-            }
+        } else if self.device_workers.remove(&worker) {
+            return DeviceMembership::Left;
         }
         DeviceMembership::Unchanged
     }
 
+    /// The lower-tier sets are dropped with their last owner.
     fn is_empty(&self) -> bool {
-        self.owners.iter().all(FxHashSet::is_empty)
+        self.device_workers.is_empty() && self.lower_owners.is_none()
     }
 }
 
@@ -477,7 +489,9 @@ impl CheckpointDirectory {
                     let change = record.update_counted(owner, mask, &self.lower_tier_members);
                     let holders = record.device_workers.len();
                     self.track_filter(hash, filter_bit, change, holders);
-                    entry.insert(Box::new(record));
+                    if !record.is_empty() {
+                        entry.insert(Box::new(record));
+                    }
                     change
                 }
                 Entry::Vacant(_) => DeviceMembership::Unchanged,
@@ -537,20 +551,24 @@ impl CheckpointDirectory {
         }
     }
 
-    /// Run `visit` on this hash's nonempty owner set of `tier` under the shard
-    /// read guard. Nothing is copied out of the record; the visitor must be
-    /// short and touch only query-local state.
+    /// Run `visit` on this hash's nonempty owner set of a lower `tier` under
+    /// the shard read guard. Nothing is copied out of the record; the visitor
+    /// must be short and touch only query-local state. Device holders are
+    /// read through [`Self::visit_device_workers`] and never visited here.
     fn visit_owners(
         &self,
         hash: ExternalSequenceBlockHash,
         tier: StorageTier,
         visit: impl FnOnce(&TierOwners),
     ) {
-        if let Some(record) = self.entries.get(&hash.0) {
-            let owners = &record.owners[tier_index(tier)];
-            if !owners.is_empty() {
-                visit(owners);
-            }
+        let Some(lower) = tier_index(tier).checked_sub(1) else {
+            return;
+        };
+        if let Some(record) = self.entries.get(&hash.0)
+            && let Some(owners) = &record.lower_owners
+            && !owners[lower].is_empty()
+        {
+            visit(&owners[lower]);
         }
     }
 
@@ -758,10 +776,11 @@ impl CheckpointReadView {
         Some(owner)
     }
 
-    /// Visit the owners that hold a complete checkpoint at `hash` on `tier`
-    /// now, in place: the visitor runs under the directory shard read guard,
-    /// so it must be short and touch only query-local state. Separate calls
-    /// may see newer versions.
+    /// Visit the owners that hold a complete checkpoint at `hash` on a lower
+    /// `tier` now, in place: the visitor runs under the directory shard read
+    /// guard, so it must be short and touch only query-local state. Separate
+    /// calls may see newer versions. Device is read through
+    /// [`Self::device_records`]; this visits nothing for it.
     pub(crate) fn visit_owners(
         &self,
         hash: ExternalSequenceBlockHash,
@@ -1301,14 +1320,14 @@ mod tests {
         tier: StorageTier,
     ) -> std::vec::IntoIter<ResidencyOwner> {
         let mut owners = Vec::new();
-        view.visit_owners(hash, tier, |current| {
-            owners.extend(
-                current
-                    .iter()
-                    .copied()
-                    .filter(|owner| view.layouts.get(owner).is_some_and(Option::is_some)),
-            );
-        });
+        if tier == StorageTier::Device {
+            view.device_records().visit(hash, u64::MAX, |workers| {
+                owners.extend(workers.iter().copied().map(ResidencyOwner::worker));
+            });
+        } else {
+            view.visit_owners(hash, tier, |current| owners.extend(current.iter().copied()));
+        }
+        owners.retain(|owner| view.layouts.get(owner).is_some_and(Option::is_some));
         owners.sort_by(compare_owners);
         owners.into_iter()
     }
@@ -1840,6 +1859,70 @@ mod tests {
         assert_eq!(*filter.slot(first_hash).records.lock(), 0);
     }
 
+    /// A holder is stored once, and the lower-tier sets exist only while an
+    /// owner holds the checkpoint below Device.
+    #[test]
+    fn a_record_allocates_lower_tier_sets_only_while_they_have_an_owner() {
+        let worker = WorkerWithDpRank::new(7, 0);
+        let owner = ResidencyOwner::worker(worker);
+        let mut record = CheckpointPresence::default();
+
+        assert_eq!(record.update(owner, 0b0001), DeviceMembership::Joined);
+        assert!(record.lower_owners.is_none());
+
+        // Device and Disk: the Device set is untouched, the Disk set gains it.
+        assert_eq!(record.update(owner, 0b0101), DeviceMembership::Unchanged);
+        let lower = record.lower_owners.as_ref().unwrap();
+        assert!(lower[0].is_empty() && lower[2].is_empty());
+        assert_eq!(lower[1], FxHashSet::from_iter([owner]));
+        assert_eq!(
+            record.device_workers.workers,
+            FxHashSet::from_iter([worker])
+        );
+
+        // Back to Device only: the lower-tier sets are freed.
+        assert_eq!(record.update(owner, 0b0001), DeviceMembership::Unchanged);
+        assert!(record.lower_owners.is_none());
+        assert!(!record.is_empty());
+
+        // Disk only, then nothing.
+        assert_eq!(record.update(owner, 0b0100), DeviceMembership::Left);
+        assert!(record.device_workers.is_empty() && !record.is_empty());
+        assert_eq!(record.update(owner, 0), DeviceMembership::Unchanged);
+        assert!(record.is_empty());
+    }
+
+    /// The lower-tier counters follow a record's lower-tier sets.
+    #[test]
+    fn lower_tier_members_follow_the_boxed_sets() {
+        let directory = CheckpointDirectory::default();
+        let owner = ResidencyOwner::worker(WorkerWithDpRank::new(7, 0));
+        assert!(!directory.tier_has_checkpoints(StorageTier::HostPinned));
+        directory.publish(owner, vec![(11, 0b0011), (12, 0b1000)]);
+        assert!(directory.tier_has_checkpoints(StorageTier::HostPinned));
+        assert!(!directory.tier_has_checkpoints(StorageTier::Disk));
+        assert!(directory.tier_has_checkpoints(StorageTier::External));
+        let mut seen = Vec::new();
+        directory.visit_owners(
+            ExternalSequenceBlockHash(11),
+            StorageTier::HostPinned,
+            |owners| {
+                seen.extend(owners.iter().copied());
+            },
+        );
+        assert_eq!(seen, [owner]);
+        // Device is not visited here, and a tier without the owner is not either.
+        let mut visited = false;
+        for tier in [StorageTier::Device, StorageTier::Disk] {
+            directory.visit_owners(ExternalSequenceBlockHash(11), tier, |_| visited = true);
+        }
+        assert!(!visited);
+        directory.publish(owner, vec![(11, 0b0001), (12, 0)]);
+        assert!(!directory.tier_has_checkpoints(StorageTier::HostPinned));
+        assert!(!directory.tier_has_checkpoints(StorageTier::External));
+        assert_eq!(directory.entries.len(), 1);
+    }
+
     #[test]
     fn checkpoint_removal_preserves_other_owners_and_reclaims_empty_records() {
         let directory = CheckpointDirectory::default();
@@ -1854,8 +1937,8 @@ mod tests {
             let entry = directory.entries.get(&11).unwrap();
             let record = entry.value();
             assert!(record.device_workers.is_empty());
-            assert!(record.owners[0].is_empty());
-            assert_eq!(record.owners[1], FxHashSet::from_iter([second]));
+            let lower = record.lower_owners.as_ref().unwrap();
+            assert_eq!(lower[0], FxHashSet::from_iter([second]));
         }
         directory.publish(second, vec![(11, 0)]);
         assert!(directory.is_empty());
@@ -1896,10 +1979,7 @@ mod tests {
             let entry = directory.entries.get(&hash).unwrap();
             let record = entry.value();
             let worker = WorkerWithDpRank::new(hash / 256, 0);
-            assert_eq!(
-                record.owners[0],
-                FxHashSet::from_iter([ResidencyOwner::worker(worker)])
-            );
+            assert!(record.lower_owners.is_none());
             assert_eq!(
                 record.device_workers.workers,
                 FxHashSet::from_iter([worker])
@@ -1907,7 +1987,6 @@ mod tests {
         }
         let entry = directory.entries.get(&u64::MAX).unwrap();
         let shared = entry.value();
-        assert_eq!(shared.owners[0].len(), 8);
         assert_eq!(
             shared.device_workers.workers,
             (0..8).map(|id| WorkerWithDpRank::new(id, 0)).collect()
