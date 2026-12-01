@@ -62,16 +62,16 @@ async fn update_model_taints_in_bucket(
     Err(kv::StoreError::Retry.into())
 }
 
-/// Set the hold of one endpoint record, leaving every other field as stored. Returns whether
+/// Set `ready` on one endpoint record, leaving every other field as stored. Returns whether
 /// the record changed.
-async fn set_endpoint_hold_in_bucket(
+async fn set_endpoint_ready_in_bucket(
     bucket: &dyn kv::Bucket,
     key: &kv::Key,
     instance_id: u64,
-    held: bool,
+    ready: bool,
 ) -> Result<bool> {
     for _ in 0..UPDATE_MODEL_TAINTS_MAX_ATTEMPTS {
-        // The endpoint was unregistered since it was listed: nothing to hold.
+        // The endpoint was unregistered since it was listed: nothing to update.
         let Some(existing_json) = bucket.get(key).await? else {
             return Ok(false);
         };
@@ -85,10 +85,10 @@ async fn set_endpoint_hold_in_bucket(
                 endpoint.instance_id
             )
         }
-        if endpoint.held == held {
+        if endpoint.ready == ready {
             return Ok(false);
         }
-        endpoint.held = held;
+        endpoint.ready = ready;
 
         let candidate_json = serde_json::to_vec(&candidate)?.into();
         match bucket
@@ -626,7 +626,7 @@ impl Discovery for KVStoreDiscovery {
         update_model_taints_in_bucket(bucket.as_ref(), &key, &target_id, &taints).await
     }
 
-    async fn set_endpoint_hold(&self, held: bool) -> Result<usize> {
+    async fn set_endpoint_ready(&self, ready: bool) -> Result<usize> {
         let Some(bucket) = self.store.get_bucket(INSTANCES_BUCKET).await? else {
             return Ok(0);
         };
@@ -640,7 +640,7 @@ impl Discovery for KVStoreDiscovery {
                 continue;
             }
             let key = kv::Key::new(Self::endpoint_key(endpoint));
-            if set_endpoint_hold_in_bucket(bucket.as_ref(), &key, instance_id, held).await? {
+            if set_endpoint_ready_in_bucket(bucket.as_ref(), &key, instance_id, ready).await? {
                 changed += 1;
             }
         }
@@ -1379,15 +1379,15 @@ mod tests {
         cancel_token.cancel();
     }
 
-    /// Releasing a worker's hold rewrites its own endpoint records in place: a watcher sees
-    /// one update per endpoint and no removal, every other field is kept, and another
-    /// worker's records are left alone.
+    /// Marking a worker ready rewrites its own endpoint records in place: a watcher sees one
+    /// update per endpoint and no removal, every other field is kept, and another worker's
+    /// records are left alone.
     #[tokio::test]
-    async fn releasing_the_hold_updates_only_this_instances_endpoints_in_place() {
+    async fn marking_ready_updates_only_this_instances_endpoints_in_place() {
         let client = KVStoreDiscovery::new(kv::Manager::memory(), CancellationToken::new());
         let own = client.instance_id();
         let other = own.wrapping_add(1);
-        let endpoint = |instance_id: u64, endpoint: &str, held: bool| {
+        let endpoint = |instance_id: u64, endpoint: &str, ready: bool| {
             DiscoveryInstance::Endpoint(crate::component::Instance {
                 namespace: "ns".to_string(),
                 component: "component".to_string(),
@@ -1396,13 +1396,13 @@ mod tests {
                 transport: TransportType::Nats(format!("nats://127.0.0.1:4222/{endpoint}")),
                 device_type: None,
                 request_plane_codec: None,
-                held,
+                ready,
             })
         };
         for instance in [
-            endpoint(own, "generate", true),
-            endpoint(own, "clear_kv_blocks", true),
-            endpoint(other, "generate", true),
+            endpoint(own, "generate", false),
+            endpoint(own, "clear_kv_blocks", false),
+            endpoint(other, "generate", false),
         ] {
             client.register_instance(instance).await.unwrap();
         }
@@ -1416,34 +1416,34 @@ mod tests {
             stream.next().await.unwrap().unwrap();
         }
 
-        assert_eq!(client.set_endpoint_hold(false).await.unwrap(), 2);
+        assert_eq!(client.set_endpoint_ready(true).await.unwrap(), 2);
         let mut updates = HashSet::new();
         for _ in 0..2 {
             let DiscoveryEvent::Added(instance) = stream.next().await.unwrap().unwrap() else {
-                panic!("a release must update the endpoint in place");
+                panic!("marking the worker ready must update the endpoint in place");
             };
             updates.insert(instance.id());
         }
         assert_eq!(
             updates,
             HashSet::from([
-                endpoint(own, "generate", false).id(),
-                endpoint(own, "clear_kv_blocks", false).id(),
+                endpoint(own, "generate", true).id(),
+                endpoint(own, "clear_kv_blocks", true).id(),
             ])
         );
 
         let listed = client.list(DiscoveryQuery::AllEndpoints).await.unwrap();
         assert_eq!(listed.len(), 3);
         for expected in [
-            endpoint(own, "generate", false),
-            endpoint(own, "clear_kv_blocks", false),
-            endpoint(other, "generate", true),
+            endpoint(own, "generate", true),
+            endpoint(own, "clear_kv_blocks", true),
+            endpoint(other, "generate", false),
         ] {
             assert!(listed.contains(&expected), "{expected:?} not in {listed:?}");
         }
 
-        // A repeated release has nothing to change.
-        assert_eq!(client.set_endpoint_hold(false).await.unwrap(), 0);
+        // A repeated call has nothing to change.
+        assert_eq!(client.set_endpoint_ready(true).await.unwrap(), 0);
     }
 
     #[tokio::test]

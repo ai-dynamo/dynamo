@@ -310,17 +310,10 @@ fn build_system_status_router(
             }),
         )
         .route(
-            HOLD_PATH,
-            get({
-                let state = Arc::clone(&server_state);
-                move || hold_status_handler(state)
-            }),
-        )
-        .route(
-            HOLD_RELEASE_PATH,
+            READY_PATH,
             post({
                 let state = Arc::clone(&server_state);
-                move |body| hold_release_handler(state, body)
+                move |body| mark_ready_handler(state, body)
             }),
         );
 
@@ -509,10 +502,12 @@ fn is_resource_exhaustion_error(error: &io::Error) -> bool {
 /// Which probe a health route answers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Probe {
-    /// Not ready while the worker is held: it takes no ordinary traffic yet, so nothing that
-    /// waits on its readiness, such as a rollout, should move on.
+    /// Not ready while a worker that started unready waits to be marked ready: it takes no
+    /// ordinary traffic yet, so nothing that waits on its readiness, such as a rollout, should
+    /// move on.
     Readiness,
-    /// Unaffected by the hold. A held worker is alive and must not be restarted for it.
+    /// Unaffected. A worker that waits to be marked ready is alive and must not be restarted
+    /// for it.
     Liveness,
 }
 
@@ -526,8 +521,8 @@ async fn health_handler(state: Arc<SystemStatusState>, probe: Probe) -> impl Int
     let uptime = Some(system_health_lock.uptime());
     drop(system_health_lock);
 
-    let held = probe == Probe::Readiness && state.drt().is_routing_held();
-    let healthy = healthy && !held;
+    let unready = probe == Probe::Readiness && state.drt().is_start_unready();
+    let healthy = healthy && !unready;
     let healthy_string = if healthy { "ready" } else { "notready" };
     let status_code = if healthy {
         StatusCode::OK
@@ -540,8 +535,8 @@ async fn health_handler(state: Arc<SystemStatusState>, probe: Probe) -> impl Int
         "uptime": uptime,
         "endpoints": endpoints,
     });
-    if held {
-        response["held"] = json!(true);
+    if unready {
+        response["reason"] = json!(START_UNREADY_REASON);
     }
 
     tracing::trace!("Response {}", response.to_string());
@@ -551,8 +546,8 @@ async fn health_handler(state: Arc<SystemStatusState>, probe: Probe) -> impl Int
 
 /// Sidecar readiness is independent of engine health and model registration.
 async fn runtime_health_handler(state: Arc<SystemStatusState>) -> impl IntoResponse {
-    let held = state.drt().is_routing_held();
-    let ready = !held
+    let unready = state.drt().is_start_unready();
+    let ready = !unready
         && matches!(
             tokio::time::timeout(Duration::from_secs(1), state.drt().check_dependencies()).await,
             Ok(Ok(()))
@@ -563,105 +558,103 @@ async fn runtime_health_handler(state: Arc<SystemStatusState>) -> impl IntoRespo
         (StatusCode::SERVICE_UNAVAILABLE, "notready")
     };
     let mut response = json!({ "status": status });
-    if held {
-        response["held"] = json!(true);
+    if unready {
+        response["reason"] = json!(START_UNREADY_REASON);
     }
     (code, Json(response))
 }
 
-/// Reports whether this worker is held out of automatic routing, and for which instance.
-const HOLD_PATH: &str = "/v1/hold";
-/// Releases this worker's hold. See [`hold_release_handler`].
-const HOLD_RELEASE_PATH: &str = "/v1/hold/release";
+/// Marks this worker ready. See [`mark_ready_handler`].
+const READY_PATH: &str = "/engine/ready";
 
-/// A worker instance ID in a request body. IDs can exceed the integers a JSON number carries
-/// exactly in some clients, so a decimal string is accepted too.
+/// The `reason` a health response gives while a worker that started unready waits to be
+/// marked ready.
+const START_UNREADY_REASON: &str = "start_unready";
+
+/// A worker ID in a request body. IDs can exceed the integers a JSON number carries exactly
+/// in some clients, so a decimal string is accepted too.
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
-enum InstanceIdField {
+enum WorkerIdField {
     Number(u64),
     Text(String),
 }
 
 #[derive(serde::Deserialize)]
-struct HoldReleaseRequest {
-    instance_id: InstanceIdField,
+struct MarkReadyRequest {
+    worker_id: WorkerIdField,
 }
 
-fn hold_status(drt: &crate::DistributedRuntime) -> serde_json::Value {
+/// The worker that runs in this process, and whether automatic routing may select it. The ID
+/// is a decimal string, so no client rounds it.
+fn worker_readiness(drt: &crate::DistributedRuntime) -> serde_json::Value {
     json!({
-        "instance_id": drt.connection_id(),
-        "held": drt.is_routing_held(),
+        "worker_id": drt.connection_id().to_string(),
+        "ready": !drt.is_start_unready(),
     })
 }
 
-/// `GET /v1/hold`: the hold of the worker instance that runs in this process. A controller
-/// reads the instance ID here to tell this worker from an older one at the same address.
-async fn hold_status_handler(state: Arc<SystemStatusState>) -> impl IntoResponse {
-    Json(hold_status(state.drt()))
-}
-
-/// `POST /v1/hold/release` with `{"instance_id": <id>}`: release the hold of that instance.
+/// `POST /engine/ready` with `{"worker_id": "<id>"}`: mark that worker ready, so automatic
+/// routing selects it. No call makes a worker unready again.
 ///
-/// - `200`: the worker is released. `released` is false when it already was, so a retry is safe.
-/// - `400`: the body names no instance.
-/// - `409`: the body names another instance. This worker keeps its hold.
-/// - `500`: the discovery records could not all be updated. The worker is still held, and
-///   repeating the release completes it.
-async fn hold_release_handler(state: Arc<SystemStatusState>, body: Bytes) -> Response {
-    use crate::routing_hold::{HoldRelease, HoldReleaseError};
+/// Every response names the worker that runs in this process, so a controller can tell it
+/// from an older one at the same address.
+///
+/// - `200`: the worker is ready. Repeating the call is safe.
+/// - `400`: the body names no worker.
+/// - `409`: the body names another worker. This worker stays unready.
+/// - `500`: the discovery records could not all be updated. The worker is still unready, and
+///   repeating the call completes it.
+async fn mark_ready_handler(state: Arc<SystemStatusState>, body: Bytes) -> Response {
+    use crate::start_unready::MarkReadyError;
 
     let drt = state.drt();
     let rejected = |code: StatusCode, error: String| {
-        let mut response = hold_status(drt);
+        let mut response = worker_readiness(drt);
         response["error"] = json!(error);
         (code, Json(response)).into_response()
     };
 
-    let instance_id = match serde_json::from_slice::<HoldReleaseRequest>(&body) {
-        Ok(HoldReleaseRequest {
-            instance_id: InstanceIdField::Number(instance_id),
-        }) => Some(instance_id),
-        Ok(HoldReleaseRequest {
-            instance_id: InstanceIdField::Text(instance_id),
-        }) => instance_id.parse::<u64>().ok(),
+    let worker_id = match serde_json::from_slice::<MarkReadyRequest>(&body) {
+        Ok(MarkReadyRequest {
+            worker_id: WorkerIdField::Number(worker_id),
+        }) => Some(worker_id),
+        Ok(MarkReadyRequest {
+            worker_id: WorkerIdField::Text(worker_id),
+        }) => worker_id.parse::<u64>().ok(),
         Err(_) => None,
     };
-    let Some(instance_id) = instance_id else {
+    let Some(worker_id) = worker_id else {
         return rejected(
             StatusCode::BAD_REQUEST,
-            "the request body must be a JSON object with the worker's instance_id".to_string(),
+            "the request body must be a JSON object with the worker's worker_id".to_string(),
         );
     };
 
-    // The release runs in its own task. A caller that hangs up must not stop it between
-    // writing the discovery records and clearing the hold: that would leave a worker that
-    // reports held while routers already send it ordinary traffic.
-    let release = {
+    // The call runs in its own task. A caller that hangs up must not stop it between writing
+    // the discovery records and clearing the worker's state: that would leave a worker that
+    // reports unready while routers already send it ordinary traffic.
+    let marking = {
         let drt = drt.clone();
-        tokio::spawn(async move { drt.release_routing_hold(instance_id).await })
+        tokio::spawn(async move { drt.mark_ready(worker_id).await })
     };
-    let outcome = match release.await {
+    let outcome = match marking.await {
         Ok(outcome) => outcome,
         Err(error) => {
-            tracing::error!(%error, "the worker routing hold release did not finish");
+            tracing::error!(%error, "marking the worker ready did not finish");
             return rejected(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "the release did not finish".to_string(),
+                "marking the worker ready did not finish".to_string(),
             );
         }
     };
     match outcome {
-        Ok(outcome) => {
-            let mut response = hold_status(drt);
-            response["released"] = json!(outcome == HoldRelease::Released);
-            Json(response).into_response()
-        }
-        Err(error @ HoldReleaseError::StaleInstance { .. }) => {
+        Ok(_) => Json(worker_readiness(drt)).into_response(),
+        Err(error @ MarkReadyError::OtherWorker { .. }) => {
             rejected(StatusCode::CONFLICT, error.to_string())
         }
-        Err(error @ HoldReleaseError::Discovery(_)) => {
-            tracing::error!(%error, "failed to release the worker routing hold");
+        Err(error @ MarkReadyError::Discovery(_)) => {
+            tracing::error!(%error, "failed to mark the worker ready");
             rejected(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
         }
     }
@@ -1156,10 +1149,10 @@ mod tests {
         (status, serde_json::from_slice(&body).unwrap())
     }
 
-    /// A worker that starts held is discovered as held and not ready, and stays alive. Only a
-    /// release for its own instance clears the hold, in place, and a repeat is a no-op.
+    /// A worker that starts unready is discovered unready, reports not ready, and stays alive.
+    /// Only a call that names this worker marks it ready, in place, and a repeat is a no-op.
     #[tokio::test]
-    async fn held_worker_reports_its_hold_and_releases_it_for_its_own_instance() {
+    async fn a_worker_that_starts_unready_is_marked_ready_only_by_a_call_that_names_it() {
         let runtime = crate::Runtime::from_current().unwrap();
         let drt = Arc::new(
             crate::DistributedRuntime::new(
@@ -1175,9 +1168,9 @@ mod tests {
         let (live_code, _) =
             status_and_body(health_handler(state.clone(), Probe::Liveness).await).await;
 
-        drt.hold_routing_for_test();
+        drt.start_unready_for_test();
         let endpoint = drt
-            .namespace("held-worker".to_string())
+            .namespace("unready-worker".to_string())
             .unwrap()
             .component("worker".to_string())
             .unwrap()
@@ -1185,119 +1178,117 @@ mod tests {
         endpoint.register_endpoint_instance().await.unwrap();
         let client = endpoint.client().await.unwrap();
         let registered = client.wait_for_instances().await.unwrap();
-        assert!(registered[0].held);
-        let instance_id = drt.connection_id();
+        assert!(!registered[0].ready);
+        let worker_id = drt.connection_id();
         // A router sees the worker and keeps it out of automatic routing.
         let mut dispatchable = client.instance_dispatch_watcher();
         tokio::time::timeout(
             Duration::from_secs(1),
-            dispatchable.wait_for(|instances| instances.is_held(instance_id)),
+            dispatchable.wait_for(|instances| instances.is_unready(worker_id)),
         )
         .await
-        .expect("the held worker was not discovered")
+        .expect("the unready worker was not discovered")
         .unwrap();
         let mut routable = client.instance_avail_watcher();
         assert!(routable.borrow_and_update().is_empty());
 
-        // Status names the instance. Readiness fails for the hold; liveness does not move.
-        let (code, body) = status_and_body(hold_status_handler(state.clone()).await).await;
-        assert_eq!(code, StatusCode::OK);
-        assert_eq!(body, json!({"instance_id": instance_id, "held": true}));
+        // Readiness fails and names the cause; liveness does not move.
         let (code, body) =
             status_and_body(health_handler(state.clone(), Probe::Readiness).await).await;
         assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["status"], "notready");
-        assert_eq!(body["held"], true);
+        assert_eq!(body["reason"], "start_unready");
         let (code, body) =
             status_and_body(health_handler(state.clone(), Probe::Liveness).await).await;
         assert_eq!(code, live_code);
-        assert!(body.get("held").is_none());
+        assert!(body.get("reason").is_none());
         let (code, body) = status_and_body(runtime_health_handler(state.clone()).await).await;
         assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(body["held"], true);
+        assert_eq!(body["reason"], "start_unready");
 
-        let release = |body: serde_json::Value| {
+        let mark_ready = |body: serde_json::Value| {
             let state = state.clone();
             async move {
                 status_and_body(
-                    hold_release_handler(state, Bytes::from(serde_json::to_vec(&body).unwrap()))
+                    mark_ready_handler(state, Bytes::from(serde_json::to_vec(&body).unwrap()))
                         .await,
                 )
                 .await
             }
         };
+        let unready = json!({"worker_id": worker_id.to_string(), "ready": false});
 
-        // A body that names no instance, and a release meant for another instance, leave
-        // the worker held.
-        let (code, body) = release(json!({})).await;
+        // A body that names no worker, and a call meant for another worker, leave the worker
+        // unready. Both responses name the worker that is here.
+        let (code, body) = mark_ready(json!({})).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
-        assert_eq!(body["held"], true);
-        let (code, body) = release(json!({"instance_id": instance_id.wrapping_add(1)})).await;
+        assert_eq!(body["worker_id"], unready["worker_id"]);
+        assert_eq!(body["ready"], false);
+        let (code, body) = mark_ready(json!({"worker_id": worker_id.wrapping_add(1)})).await;
         assert_eq!(code, StatusCode::CONFLICT);
-        assert_eq!(body["instance_id"], instance_id);
-        assert_eq!(body["held"], true);
-        assert!(drt.is_routing_held());
+        assert_eq!(body["worker_id"], unready["worker_id"]);
+        assert_eq!(body["ready"], false);
+        assert!(drt.is_start_unready());
 
-        // The release, with the instance ID as a decimal string.
-        let (code, body) = release(json!({"instance_id": instance_id.to_string()})).await;
+        // The call, with the worker ID as a decimal string.
+        let ready = json!({"worker_id": worker_id.to_string(), "ready": true});
+        let (code, body) = mark_ready(json!({"worker_id": worker_id.to_string()})).await;
         assert_eq!(code, StatusCode::OK);
-        assert_eq!(
-            body,
-            json!({"instance_id": instance_id, "held": false, "released": true})
-        );
-        // The discovery record changed in place: same instance, hold cleared.
+        assert_eq!(body, ready);
+        // The discovery record changed in place: same instance, now ready.
         let mut instances = client.instance_source.as_ref().clone();
-        let released = tokio::time::timeout(
+        let now_ready = tokio::time::timeout(
             Duration::from_secs(1),
-            instances.wait_for(|instances| instances.iter().all(|instance| !instance.held)),
+            instances.wait_for(|instances| instances.iter().all(|instance| instance.ready)),
         )
         .await
-        .expect("the endpoint record kept its hold")
+        .expect("the endpoint record stayed unready")
         .unwrap()
         .clone();
         assert_eq!(
-            released,
+            now_ready,
             vec![crate::component::Instance {
-                held: false,
+                ready: true,
                 ..registered[0].clone()
             }]
         );
         // The router that watched the record now routes to the worker.
         tokio::time::timeout(
             Duration::from_secs(1),
-            routable.wait_for(|instance_ids| instance_ids == &[instance_id]),
+            routable.wait_for(|instance_ids| instance_ids == &[worker_id]),
         )
         .await
-        .expect("the released worker did not become routable")
+        .expect("the worker that was marked ready did not become routable")
         .unwrap();
-        assert!(!client.is_instance_held(instance_id));
+        assert!(!client.is_instance_unready(worker_id));
 
-        // A retry is safe, and the worker is ready again.
-        let (code, body) = release(json!({"instance_id": instance_id})).await;
+        // A repeat is safe, with the worker ID as a number, and the probe is ready again.
+        let (code, body) = mark_ready(json!({"worker_id": worker_id})).await;
         assert_eq!(code, StatusCode::OK);
-        assert_eq!(body["released"], false);
+        assert_eq!(body, ready);
         let (code, body) =
             status_and_body(health_handler(state.clone(), Probe::Readiness).await).await;
         assert_eq!(code, ready_code);
-        assert!(body.get("held").is_none());
-        // An endpoint that registers after the release is not held.
+        assert!(body.get("reason").is_none());
+        // An endpoint that registers after the worker was marked ready is ready.
         let late = drt
-            .namespace("held-worker".to_string())
+            .namespace("unready-worker".to_string())
             .unwrap()
             .component("worker".to_string())
             .unwrap()
             .endpoint("late".to_string());
         late.register_endpoint_instance().await.unwrap();
         let late_client = late.client().await.unwrap();
-        assert!(!late_client.wait_for_instances().await.unwrap()[0].held);
+        assert!(late_client.wait_for_instances().await.unwrap()[0].ready);
 
         runtime.shutdown();
     }
 
-    /// A controller that gives up closes its connection, which drops the handler. The release
-    /// it asked for must still finish, or the records and the worker would disagree.
+    /// The route answers only `POST`, on the path the other worker lifecycle routes use.
     #[tokio::test]
-    async fn a_release_finishes_after_its_caller_goes_away() {
+    async fn the_ready_route_is_post_engine_ready() {
+        use tower::ServiceExt;
+
         let runtime = crate::Runtime::from_current().unwrap();
         let drt = Arc::new(
             crate::DistributedRuntime::new(
@@ -1308,21 +1299,60 @@ mod tests {
             .unwrap(),
         );
         let state = Arc::new(SystemStatusState::new(drt.clone(), None).unwrap());
-        drt.hold_routing_for_test();
+        let app = build_system_status_router(state, SystemProbePolicy::Worker);
+        let call = |method: &str, body: String| {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri("/engine/ready")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+
+        let body = json!({"worker_id": drt.connection_id().to_string()}).to_string();
+        assert_eq!(
+            call("POST", body).await.unwrap().status(),
+            StatusCode::OK,
+            "a worker that did not start unready is ready already"
+        );
+        assert_eq!(
+            call("GET", String::new()).await.unwrap().status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+
+        runtime.shutdown();
+    }
+
+    /// A controller that gives up closes its connection, which drops the handler. The call it
+    /// made must still finish, or the records and the worker would disagree.
+    #[tokio::test]
+    async fn marking_ready_finishes_after_its_caller_goes_away() {
+        let runtime = crate::Runtime::from_current().unwrap();
+        let drt = Arc::new(
+            crate::DistributedRuntime::new(
+                runtime.clone(),
+                crate::distributed::DistributedConfig::process_local(),
+            )
+            .await
+            .unwrap(),
+        );
+        let state = Arc::new(SystemStatusState::new(drt.clone(), None).unwrap());
+        drt.start_unready_for_test();
         let endpoint = drt
-            .namespace("held-worker-caller-gone".to_string())
+            .namespace("unready-worker-caller-gone".to_string())
             .unwrap()
             .component("worker".to_string())
             .unwrap()
             .endpoint("generate".to_string());
         endpoint.register_endpoint_instance().await.unwrap();
         let client = endpoint.client().await.unwrap();
-        assert!(client.wait_for_instances().await.unwrap()[0].held);
+        assert!(!client.wait_for_instances().await.unwrap()[0].ready);
 
-        // An endpoint that is registering makes the release wait, so the caller leaves first.
-        let registration = drt.routing_hold().registration().await;
-        let body = serde_json::to_vec(&json!({"instance_id": drt.connection_id()})).unwrap();
-        let mut call = Box::pin(hold_release_handler(state.clone(), Bytes::from(body)));
+        // An endpoint that is registering makes the call wait, so the caller leaves first.
+        let registration = drt.start_unready().registration().await;
+        let body = serde_json::to_vec(&json!({"worker_id": drt.connection_id()})).unwrap();
+        let mut call = Box::pin(mark_ready_handler(state.clone(), Bytes::from(body)));
         assert!(futures::poll!(&mut call).is_pending());
         drop(call);
         drop(registration);
@@ -1330,18 +1360,18 @@ mod tests {
         let mut instances = client.instance_source.as_ref().clone();
         tokio::time::timeout(
             Duration::from_secs(5),
-            instances.wait_for(|instances| instances.iter().all(|instance| !instance.held)),
+            instances.wait_for(|instances| instances.iter().all(|instance| instance.ready)),
         )
         .await
-        .expect("the release stopped when its caller went away")
+        .expect("marking the worker ready stopped when its caller went away")
         .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while drt.is_routing_held() {
+            while drt.is_start_unready() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("the worker still reports held after its records were released");
+        .expect("the worker still reports unready after its records were marked ready");
 
         runtime.shutdown();
     }

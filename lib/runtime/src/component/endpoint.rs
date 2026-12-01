@@ -243,9 +243,8 @@ impl EndpointConfigBuilder {
         let discovery = endpoint.drt().discovery();
 
         let registered = {
-            // Kept until the record is written, so a release of the worker's hold cannot
-            // miss it.
-            let registration = endpoint.drt().routing_hold().registration().await;
+            // Kept until the record is written, so marking the worker ready cannot miss it.
+            let registration = endpoint.drt().start_unready().registration().await;
             let discovery_spec = crate::discovery::DiscoverySpec::Endpoint {
                 namespace: endpoint_id.namespace.clone(),
                 component: endpoint_id.component.clone(),
@@ -253,7 +252,7 @@ impl EndpointConfigBuilder {
                 transport,
                 device_type: endpoint_device_type(),
                 request_plane_codec: Some(RequestPlanePayloadCodec::configured()),
-                held: registration.held(),
+                ready: !registration.unready(),
             };
             discovery.register(discovery_spec).await
         };
@@ -456,9 +455,8 @@ impl Endpoint {
 
         let discovery = drt.discovery();
         let registered = {
-            // Kept until the record is written, so a release of the worker's hold cannot
-            // miss it.
-            let registration = drt.routing_hold().registration().await;
+            // Kept until the record is written, so marking the worker ready cannot miss it.
+            let registration = drt.start_unready().registration().await;
             let spec = crate::discovery::DiscoverySpec::Endpoint {
                 namespace: endpoint_id.namespace,
                 component: endpoint_id.component,
@@ -466,7 +464,7 @@ impl Endpoint {
                 transport,
                 device_type: endpoint_device_type(),
                 request_plane_codec: Some(RequestPlanePayloadCodec::configured()),
-                held: registration.held(),
+                ready: !registration.unready(),
             };
             discovery.register(spec).await
         };

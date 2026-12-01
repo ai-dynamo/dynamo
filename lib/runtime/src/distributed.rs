@@ -182,8 +182,8 @@ pub struct DistributedRuntime {
     discovery_client: Arc<dyn discovery::Discovery>,
     endpoint_registrations: Arc<EndpointRegistrationManager>,
 
-    // Whether this worker's endpoint instances are held out of automatic routing.
-    routing_hold: Arc<crate::routing_hold::RoutingHold>,
+    // Whether this worker started unready and still waits to be marked ready.
+    start_unready: Arc<crate::start_unready::StartUnready>,
 
     // Discovery metadata (only used for Kubernetes backend)
     // Shared with system status server to expose via /metadata endpoint
@@ -302,7 +302,7 @@ impl DistributedRuntime {
             discovery_backend,
             DiscoveryBackend::KvStore(kv::Selector::Memory)
         );
-        let routing_hold = Arc::new(crate::routing_hold::RoutingHold::from_env(
+        let start_unready = Arc::new(crate::start_unready::StartUnready::from_env(
             matches!(discovery_backend, DiscoveryBackend::Kubernetes),
             config.system_server_enabled(),
         )?);
@@ -380,7 +380,7 @@ impl DistributedRuntime {
             system_status_server: Arc::new(OnceLock::new()),
             discovery_client,
             endpoint_registrations,
-            routing_hold,
+            start_unready,
             discovery_metadata,
             process_local_discovery,
             component_registry,
@@ -529,11 +529,12 @@ impl DistributedRuntime {
                         .expect("System status server info should only be set once");
                     tracing::info!(%address, ?policy, "System HTTP listener started");
                 }
-                // Preserve ordinary workers' optional-HTTP failure behavior. A held worker
-                // is the exception: without the server nothing could release it.
+                // Preserve ordinary workers' optional-HTTP failure behavior. A worker that
+                // starts unready is the exception: without the server nothing could mark it
+                // ready.
                 Err(error)
                     if policy == system_status_server::SystemProbePolicy::Worker
-                        && !distributed_runtime.is_routing_held() =>
+                        && !distributed_runtime.is_start_unready() =>
                 {
                     tracing::error!(%error, "System status server startup failed");
                 }
@@ -606,48 +607,47 @@ impl DistributedRuntime {
         self.discovery_client.instance_id()
     }
 
-    /// Whether this worker's endpoint instances are held out of automatic routing.
-    /// See [`crate::routing_hold`].
-    pub fn is_routing_held(&self) -> bool {
-        self.routing_hold.is_held()
+    /// Whether this worker started unready and still waits to be marked ready.
+    /// See [`crate::start_unready`].
+    pub fn is_start_unready(&self) -> bool {
+        self.start_unready.is_unready()
     }
 
-    /// Start this worker's routing hold, as `DYN_START_HELD` does at startup. Call it before
-    /// the worker registers its endpoints.
+    /// Start this worker unready, as `DYN_START_UNREADY` does at startup. Call it before the
+    /// worker registers its endpoints.
     #[cfg(any(test, feature = "testing"))]
-    pub fn hold_routing_for_test(&self) {
-        self.routing_hold.set(true);
+    pub fn start_unready_for_test(&self) {
+        self.start_unready.set(true);
     }
 
-    /// Release this worker's routing hold, on behalf of a controller that checked instance
-    /// `instance_id`.
+    /// Mark this worker ready, on behalf of a controller that checked worker `worker_id`.
     ///
-    /// The worker clears the hold on its own discovery records, so they keep their lease and
-    /// their other fields. A request for another instance changes nothing: it was meant for the
-    /// worker this process replaced. Releasing a worker that is not held is a no-op, and a
-    /// release that failed part-way is completed by repeating it.
-    pub async fn release_routing_hold(
+    /// The worker sets `ready` on its own discovery records, so they keep their lease and
+    /// their other fields. A request for another worker changes nothing: it was meant for the
+    /// worker this process replaced. Marking a worker that is ready is a no-op, and a call
+    /// that failed part-way is completed by repeating it.
+    pub async fn mark_ready(
         &self,
-        instance_id: u64,
-    ) -> Result<crate::routing_hold::HoldRelease, crate::routing_hold::HoldReleaseError> {
-        use crate::routing_hold::HoldReleaseError;
+        worker_id: u64,
+    ) -> Result<crate::start_unready::MarkReady, crate::start_unready::MarkReadyError> {
+        use crate::start_unready::MarkReadyError;
 
         let current = self.connection_id();
-        if instance_id != current {
-            return Err(HoldReleaseError::StaleInstance {
-                requested: instance_id,
+        if worker_id != current {
+            return Err(MarkReadyError::OtherWorker {
+                requested: worker_id,
                 current,
             });
         }
-        self.routing_hold
-            .release(self.discovery_client.set_endpoint_hold(false))
+        self.start_unready
+            .mark_ready(self.discovery_client.set_endpoint_ready(true))
             .await
     }
 
-    /// This worker's routing hold. An endpoint registers under
-    /// [`crate::routing_hold::RoutingHold::registration`].
-    pub(crate) fn routing_hold(&self) -> &crate::routing_hold::RoutingHold {
-        &self.routing_hold
+    /// Whether this worker still waits to be marked ready. An endpoint registers under
+    /// [`crate::start_unready::StartUnready::registration`].
+    pub(crate) fn start_unready(&self) -> &crate::start_unready::StartUnready {
+        &self.start_unready
     }
 
     pub fn shutdown(&self) {

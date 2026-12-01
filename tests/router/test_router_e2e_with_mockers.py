@@ -1897,7 +1897,7 @@ def test_update_model_taints_replaces_worker_routing_constraints(
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
 @pytest.mark.parametrize("event_plane", ["zmq"], indirect=True)
 @pytest.mark.parametrize("num_system_ports", [2], indirect=True)
-def test_held_worker_takes_only_named_requests_until_released(
+def test_unready_worker_takes_only_named_requests_until_marked_ready(
     request,
     runtime_services_dynamic_ports,
     dynamo_dynamic_ports,
@@ -1906,16 +1906,16 @@ def test_held_worker_takes_only_named_requests_until_released(
     num_system_ports,
     router_mode,
 ):
-    """A worker started with DYN_START_HELD is discovered, serves only a request that names
-    it, and joins automatic routing once its hold is released through its own admin API.
+    """A worker started with DYN_START_UNREADY is discovered, serves only a request that names
+    it, and joins automatic routing once it is marked ready through its own admin API.
     """
     assert event_plane == "zmq"
     assert num_system_ports == 2
-    held_system_port, ready_system_port = dynamo_dynamic_ports.system_ports
-    held_url = f"http://127.0.0.1:{held_system_port}"
+    unready_system_port, ready_system_port = dynamo_dynamic_ports.system_ports
+    unready_url = f"http://127.0.0.1:{unready_system_port}"
     ready_url = f"http://127.0.0.1:{ready_system_port}"
-    # Report health from the generate endpoint, as a deployed worker does, so that the hold is
-    # the only reason a worker is not ready.
+    # Report health from the generate endpoint, as a deployed worker does, so that starting
+    # unready is the only reason a worker is not ready.
     endpoint_health = {"DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS": '["generate"]'}
 
     def read_count(path: str) -> int:
@@ -1938,7 +1938,7 @@ def test_held_worker_takes_only_named_requests_until_released(
     async def run_test(workers: CounterWorkerProcess) -> None:
         frontend_url = f"http://127.0.0.1:{dynamo_dynamic_ports.frontend_port}"
         chat_url = f"{frontend_url}/v1/chat/completions"
-        held_count = workers.cpu_count_file
+        unready_count = workers.cpu_count_file
         ready_count = workers.gpu_count_file
 
         await wait_for_frontend_ready(
@@ -1968,98 +1968,91 @@ def test_held_worker_takes_only_named_requests_until_released(
                 async with session.post(chat_url, json=body) as response:
                     assert response.status == 200, await response.text()
 
-            # The held worker says so, is not ready, and stays alive. The other is neither.
-            status, hold = await get_json(f"{held_url}/v1/hold")
-            assert status == 200, hold
-            assert hold["held"] is True, hold
-            held_instance_id = hold["instance_id"]
-            status, health = await get_json(f"{held_url}/health")
+            # The unready worker is not ready, names the cause, and stays alive. The other
+            # worker is ready.
+            status, health = await get_json(f"{unready_url}/health")
             assert status == 503, health
-            assert health["held"] is True, health
-            status, _ = await get_json(f"{held_url}/live")
+            assert health["reason"] == "start_unready", health
+            status, _ = await get_json(f"{unready_url}/live")
             assert status == 200
-            status, hold = await get_json(f"{ready_url}/v1/hold")
-            assert (status, hold["held"]) == (200, False), hold
-            status, _ = await get_json(f"{ready_url}/health")
-            assert status == 200
+            status, health = await get_json(f"{ready_url}/health")
+            assert status == 200, health
+            assert "reason" not in health, health
 
-            # The frontend discovered both workers, and knows which one is held.
+            # A call that names another worker changes nothing, and its response names the
+            # worker that is here.
+            status, body = await post_json(
+                f"{unready_url}/engine/ready", {"worker_id": "0"}
+            )
+            assert status == 409, body
+            assert body["ready"] is False, body
+            unready_instance_id = int(body["worker_id"])
+
+            # The frontend discovered both workers, and knows which one is unready.
             status, health = await get_json(f"{frontend_url}/health?instances=true")
             assert status == 200, health
             discovered = {
-                instance["instance_id"]: instance.get("held", False)
+                instance["instance_id"]: instance.get("ready", True)
                 for instance in health["instances"]
                 if instance["namespace"] == workers.namespace
                 and instance["endpoint"] == "generate"
             }
             assert len(discovered) == 2, health
-            assert discovered[held_instance_id] is True, health
+            assert discovered[unready_instance_id] is False, health
             assert sorted(discovered.values()) == [False, True], health
 
-            # Ordinary traffic never lands on the held worker.
-            assert read_count(held_count) == 0
+            # Ordinary traffic never lands on the unready worker.
+            assert read_count(unready_count) == 0
             before_ready = read_count(ready_count)
             for index in range(10):
                 await chat(payload(f"unpinned {index}"))
-            assert read_count(held_count) == 0
+            assert read_count(unready_count) == 0
             assert read_count(ready_count) == before_ready + 10
 
-            # A request that names the held worker reaches it, and does not release it.
+            # A request that names the unready worker reaches it, and does not make it ready.
             await chat(
-                payload("pinned", nvext={"backend_instance_id": held_instance_id})
+                payload("pinned", nvext={"backend_instance_id": unready_instance_id})
             )
-            assert read_count(held_count) == 1
+            assert read_count(unready_count) == 1
             before_ready = read_count(ready_count)
             for index in range(10):
-                await chat(payload(f"still held {index}"))
-            assert read_count(held_count) == 1
+                await chat(payload(f"still unready {index}"))
+            assert read_count(unready_count) == 1
             assert read_count(ready_count) == before_ready + 10
 
-            # A release meant for another instance leaves the worker held.
+            # Mark the worker ready. Frontends see the record change and route to the worker.
             status, body = await post_json(
-                f"{held_url}/v1/hold/release", {"instance_id": held_instance_id + 1}
-            )
-            assert status == 409, body
-            assert body["held"] is True, body
-            assert body["instance_id"] == held_instance_id, body
-
-            # The release. Frontends see the record change and route to the worker.
-            status, body = await post_json(
-                f"{held_url}/v1/hold/release", {"instance_id": held_instance_id}
+                f"{unready_url}/engine/ready", {"worker_id": str(unready_instance_id)}
             )
             assert status == 200, body
-            assert body == {
-                "instance_id": held_instance_id,
-                "held": False,
-                "released": True,
-            }
+            assert body == {"worker_id": str(unready_instance_id), "ready": True}
             deadline = asyncio.get_running_loop().time() + 30
             index = 0
-            while read_count(held_count) < 2:
+            while read_count(unready_count) < 2:
                 assert (
                     asyncio.get_running_loop().time() < deadline
-                ), "the released worker took no unpinned request within 30s"
-                await chat(payload(f"released {index}"))
+                ), "the worker that was marked ready took no unpinned request within 30s"
+                await chat(payload(f"ready {index}"))
                 index += 1
                 await asyncio.sleep(0.05)
 
-            # The worker is ready, and repeating the release changes nothing.
-            status, health = await get_json(f"{held_url}/health")
+            # The worker reports ready, and repeating the call changes nothing.
+            status, health = await get_json(f"{unready_url}/health")
             assert status == 200, health
-            assert "held" not in health, health
+            assert "reason" not in health, health
             status, body = await post_json(
-                f"{held_url}/v1/hold/release", {"instance_id": held_instance_id}
+                f"{unready_url}/engine/ready", {"worker_id": unready_instance_id}
             )
             assert status == 200, body
-            assert (body["held"], body["released"]) == (False, False), body
+            assert body == {"worker_id": str(unready_instance_id), "ready": True}
 
     with CounterWorkerProcess(
         request,
         request_plane=request_plane,
         router_mode=router_mode,
-        system_ports=(held_system_port, ready_system_port),
+        system_ports=(unready_system_port, ready_system_port),
         worker_env=(
-            {**endpoint_health, "DYN_START_HELD": "true"},
+            {**endpoint_health, "DYN_START_UNREADY": "true"},
             endpoint_health,
         ),
     ) as workers:
@@ -2081,7 +2074,7 @@ def test_held_worker_takes_only_named_requests_until_released(
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
 @pytest.mark.parametrize("event_plane", ["zmq"], indirect=True)
 @pytest.mark.parametrize("num_system_ports", [2], indirect=True)
-def test_model_with_only_held_workers_serves_only_named_requests(
+def test_model_with_only_unready_workers_serves_only_named_requests(
     request,
     runtime_services_dynamic_ports,
     dynamo_dynamic_ports,
@@ -2090,17 +2083,17 @@ def test_model_with_only_held_workers_serves_only_named_requests(
     num_system_ports,
     router_mode,
 ):
-    """A model whose workers are all held is not listed and refuses ordinary requests, but
-    its pipeline is built: a request that names a worker is served. Releasing one worker
+    """A model whose workers are all unready is not listed and refuses ordinary requests, but
+    its pipeline is built: a request that names a worker is served. Marking one worker ready
     makes the model serve ordinary requests on that worker.
     """
     assert event_plane == "zmq"
     assert num_system_ports == 2
     first_system_port, second_system_port = dynamo_dynamic_ports.system_ports
     first_url = f"http://127.0.0.1:{first_system_port}"
-    held_env = {
+    unready_env = {
         "DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS": '["generate"]',
-        "DYN_START_HELD": "true",
+        "DYN_START_UNREADY": "true",
     }
 
     def read_count(path: str) -> int:
@@ -2148,51 +2141,55 @@ def test_model_with_only_held_workers_serves_only_named_requests(
                     ), f"timed out waiting for {description}"
                     await asyncio.sleep(0.2)
 
-            # The frontend discovers both workers, both held.
-            async def both_workers_discovered_held() -> bool:
+            # The frontend discovers both workers, both unready.
+            async def both_workers_discovered_unready() -> bool:
                 try:
                     status, health = await get_json(
                         f"{frontend_url}/health?instances=true"
                     )
                 except aiohttp.ClientError:
                     return False
-                held = [
-                    instance.get("held", False)
+                ready = [
+                    instance.get("ready", True)
                     for instance in health.get("instances", [])
                     if instance["namespace"] == workers.namespace
                     and instance["endpoint"] == "generate"
                 ]
-                return status == 200 and held == [True, True]
+                return status == 200 and ready == [False, False]
 
             await poll_until(
-                "the frontend to discover both held workers",
-                both_workers_discovered_held,
+                "the frontend to discover both unready workers",
+                both_workers_discovered_unready,
             )
-            status, hold = await get_json(f"{first_url}/v1/hold")
-            assert (status, hold["held"]) == (200, True), hold
-            first_instance_id = hold["instance_id"]
+            # A call that names another worker changes nothing, and tells which worker is here.
+            async with session.post(
+                f"{first_url}/engine/ready", json={"worker_id": "0"}
+            ) as response:
+                body = await response.json(content_type=None)
+                assert (response.status, body["ready"]) == (409, False), body
+            first_instance_id = int(body["worker_id"])
             named = payload(nvext={"backend_instance_id": first_instance_id})
 
-            # The pipeline is built while every worker is held: a named request is served.
+            # The pipeline is built while every worker is unready: a named request is served.
             async def named_request_served() -> bool:
                 return await chat_status(named) == 200
 
             await poll_until(
-                "a request that names a held worker to be served", named_request_served
+                "a request that names an unready worker to be served", named_request_served
             )
-            served_while_held = read_count(first_count)
-            assert served_while_held >= 1
+            served_while_unready = read_count(first_count)
+            assert served_while_unready >= 1
             assert read_count(second_count) == 0
 
             # The model takes no ordinary request and is not listed.
             assert await chat_status(payload()) == 503
             assert COUNTER_TEST_PAYLOAD["model"] not in await listed_models()
-            assert read_count(first_count) == served_while_held
+            assert read_count(first_count) == served_while_unready
             assert read_count(second_count) == 0
 
-            # Releasing one worker makes the model serve ordinary requests, on that worker.
+            # Marking one worker ready makes the model serve ordinary requests, on that worker.
             async with session.post(
-                f"{first_url}/v1/hold/release", json={"instance_id": first_instance_id}
+                f"{first_url}/engine/ready", json={"worker_id": str(first_instance_id)}
             ) as response:
                 assert response.status == 200, await response.text()
 
@@ -2200,12 +2197,12 @@ def test_model_with_only_held_workers_serves_only_named_requests(
                 return await chat_status(payload()) == 200
 
             await poll_until(
-                "the released worker to take an ordinary request",
+                "the worker that was marked ready to take an ordinary request",
                 ordinary_request_served,
             )
             for _ in range(5):
                 assert await chat_status(payload()) == 200
-            assert read_count(first_count) >= served_while_held + 6
+            assert read_count(first_count) >= served_while_unready + 6
             assert read_count(second_count) == 0
             assert COUNTER_TEST_PAYLOAD["model"] in await listed_models()
 
@@ -2214,7 +2211,7 @@ def test_model_with_only_held_workers_serves_only_named_requests(
         request_plane=request_plane,
         router_mode=router_mode,
         system_ports=(first_system_port, second_system_port),
-        worker_env=(held_env, held_env),
+        worker_env=(unready_env, unready_env),
     ) as workers:
         with FrontendRouterProcess(
             request=request,
