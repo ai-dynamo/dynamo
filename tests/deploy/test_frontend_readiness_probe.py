@@ -310,7 +310,6 @@ def test_held_candidate_completion_probe(
                 ["-m", "dynamo.frontend", "--router-mode", "round-robin"],
                 {
                     **env,
-                    "DYN_KUBE_DISCOVERY_HELD_PODS": "true",
                     "DYN_HTTP_HOST": "0.0.0.0",
                     "DYN_HTTP_PORT": str(FRONTEND_PORT),
                 },
