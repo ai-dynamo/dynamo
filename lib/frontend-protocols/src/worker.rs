@@ -58,6 +58,7 @@ pub mod llm_backend;
 pub mod metadata_upload;
 pub mod preprocessor;
 pub mod timing;
+pub mod unique_json;
 
 /// SamplingOptionsProvider is a trait that allows the caller to extract the sampling options from
 /// the object that implements it. This will mutate the object.
