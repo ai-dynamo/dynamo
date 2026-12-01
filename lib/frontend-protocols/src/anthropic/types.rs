@@ -927,11 +927,16 @@ pub fn chat_completion_to_anthropic_response(
         // Extract tool calls, keyed by backend id so they can be placed in
         // generated order below.
         let mut tool_blocks = Vec::new();
+        let mut repeated_ids = false;
         if let Some(tool_calls) = choice.message.tool_calls {
             let last_call = tool_calls.len().saturating_sub(1);
             // Derived before suppression so a suppressed call still counts as
             // an occurrence of its backend id, as it does in the request trace.
             let backend_ids: Vec<String> = tool_calls.iter().map(|tc| tc.id.clone()).collect();
+            repeated_ids = backend_ids
+                .iter()
+                .enumerate()
+                .any(|(index, id)| backend_ids[..index].contains(id));
             for (call_index, tc) in tool_calls.into_iter().enumerate() {
                 let occurrence = backend_id_occurrence(
                     backend_ids[..call_index].iter().map(String::as_str),
@@ -1000,7 +1005,11 @@ pub fn chat_completion_to_anthropic_response(
         };
         let refusal = choice.message.refusal.filter(|r| !r.is_empty());
         let tool_ids: Vec<&str> = tool_blocks.iter().map(|(id, _)| id.as_str()).collect();
-        let order = generated_order(&response_events, text.as_deref(), &tool_ids);
+        // The aggregator records one event per backend id, so calls that repeat an
+        // id cannot each be matched to their own event; they keep the fixed order.
+        let order = (!repeated_ids)
+            .then(|| generated_order(&response_events, text.as_deref(), &tool_ids))
+            .flatten();
         let mut tool_blocks: Vec<Option<AnthropicResponseContentBlock>> = tool_blocks
             .into_iter()
             .map(|(_, block)| Some(block))
@@ -3265,6 +3274,37 @@ mod anthropic_types_tests {
         );
 
         assert_eq!(block_labels(&response.content), expected);
+    }
+
+    /// The aggregator records one event per backend id. When two calls share an id
+    /// and the first is suppressed, its event must not place the second call ahead
+    /// of the text generated before it, so the turn keeps the fixed order.
+    #[test]
+    fn repeated_backend_id_keeps_fixed_order() {
+        let mut chat_resp = phased_response(
+            "Checking. Done.",
+            &["call_a", "call_a"],
+            vec![
+                ResponseOutputEvent::Text("Checking.".into()),
+                ResponseOutputEvent::ToolCall("call_a".into()),
+                ResponseOutputEvent::Text(" Done.".into()),
+            ],
+        );
+        // Arguments that are not an object suppress the first call.
+        chat_resp.inner.choices[0]
+            .message
+            .tool_calls
+            .as_mut()
+            .unwrap()[0]
+            .function
+            .arguments = "[]".into();
+
+        let response = chat_completion_to_anthropic_response(chat_resp, "test-model", None);
+
+        assert_eq!(
+            block_labels(&response.content),
+            ["thinking", "text:Checking. Done.", "tool_use:call_a"]
+        );
     }
 
     #[test]
