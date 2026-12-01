@@ -13,7 +13,7 @@ use tokio::time::Instant;
 
 use dynamo_runtime::config::parse_bool;
 
-use crate::error::DynamoError;
+use crate::error::{DynamoError, invalid_argument};
 
 const DEFAULT_MOUNT_PATH: &str = "/etc/dynamo/topology";
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -60,13 +60,13 @@ async fn apply_from_env(
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
-            invalid_config("DYN_TOPOLOGY_ENABLED is set but DYN_KV_TRANSFER_DOMAIN is not")
+            invalid_argument("DYN_TOPOLOGY_ENABLED is set but DYN_KV_TRANSFER_DOMAIN is not")
         })?;
     let enforcement = match env("DYN_KV_TRANSFER_ENFORCEMENT").as_deref() {
         None | Some("required") => KvTransferEnforcement::Required,
         Some("preferred") => KvTransferEnforcement::Preferred,
         Some(value) => {
-            return Err(invalid_config(format!(
+            return Err(invalid_argument(format!(
                 "DYN_KV_TRANSFER_ENFORCEMENT must be required or preferred, got {value:?}"
             )));
         }
@@ -75,7 +75,7 @@ async fn apply_from_env(
         .filter(|value| !value.is_empty())
         .map(|value| {
             value.trim().parse::<f32>().map_err(|error| {
-                invalid_config(format!("invalid DYN_KV_TRANSFER_PREFERRED_WEIGHT: {error}"))
+                invalid_argument(format!("invalid DYN_KV_TRANSFER_PREFERRED_WEIGHT: {error}"))
             })
         })
         .transpose()?;
@@ -93,7 +93,7 @@ async fn apply_from_env(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(invalid_config(format!(
+            return Err(invalid_argument(format!(
                 "topology domain {domain:?} in {} was not populated within {poll_timeout:?}",
                 mount_path.display()
             )));
@@ -168,10 +168,6 @@ async fn read_topology_domains(mount_path: &Path) -> HashMap<String, String> {
         }
     }
     domains
-}
-
-fn invalid_config(message: impl Into<String>) -> DynamoError {
-    crate::error::invalid_argument(message)
 }
 
 #[cfg(test)]
