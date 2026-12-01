@@ -294,7 +294,7 @@ deepest checkpoint. The flag implies `--router-lookup`.
 
 | Policy | Checkpoints | What it shows |
 |---|---|---|
-| `none` | None | Every match is cut to zero: the lookup searches each worker's whole match for a checkpoint and finds none. |
+| `none` | None | Every match is cut to zero. No worker holds a Device checkpoint, so the lookup skips the checkpoint search: this is the cost of the hybrid gate alone. |
 | `store-end` | The last block of each store | One checkpoint at the end of each stored run of blocks, the nearest this trace offers to vLLM's default retention. |
 | `every-block` | Every stored block | Dense retention: the largest table and the most events. |
 

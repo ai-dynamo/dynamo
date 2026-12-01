@@ -20,6 +20,11 @@ pub struct MatchEdge<'a> {
 /// actual coverage. Callbacks must not mutate or reenter the indexer and should
 /// only update query-local state: concurrent trees invoke them under their
 /// existing node read guard.
+///
+/// Only the concurrent compressed tree calls `begin_edge` and
+/// `emit_match_details`. The single-thread `RadixTree` reports workers and
+/// blocks through the deferred callbacks and emits the credit itself, so an
+/// observer that relies on either hook must not be given to it.
 pub trait MatchObserver: Send {
     /// Return true to observe each block immediately after it matches and to
     /// take candidate coverage from `edge`, in place of the deferred per-worker
@@ -37,15 +42,16 @@ pub trait MatchObserver: Send {
 
     /// Consume the query-owned surviving set while emitting final credit. Prior
     /// cutoff results are already in `details`; implementations must handle
-    /// those too. Returning the set delegates ordinary emission to the tree.
+    /// those too. Returning the set hands it back for the tree's ordinary
+    /// emission; `None` means this observer emitted the credit.
     fn emit_match_details(
         &mut self,
         active: FxHashSet<WorkerWithDpRank>,
         _raw_end: u32,
         _raw_hash: Option<ExternalSequenceBlockHash>,
         _details: &mut MatchDetails,
-    ) -> Result<(), FxHashSet<WorkerWithDpRank>> {
-        Err(active)
+    ) -> Option<FxHashSet<WorkerWithDpRank>> {
+        Some(active)
     }
 }
 

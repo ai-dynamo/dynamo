@@ -5,7 +5,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::kv_cache_groups::DeviceRecords;
 use super::{KvCacheGroupResidency, MatchDetails, MatchEdge, MatchObserver};
-use crate::kv_hints::{KvTransferCandidateSource, KvTransferCandidates};
 use crate::prelude::{ExternalSequenceBlockHash, WorkerWithDpRank};
 
 /// One known hybrid candidate waiting for its resume point.
@@ -430,10 +429,6 @@ impl<'a> ForwardDeviceEvaluator<'a> {
         if !self.emitted {
             self.emit_supported(FxHashSet::default(), 0, None, details);
         }
-        trim_forward_candidates(
-            &mut details.kv_transfer_candidates,
-            &details.hybrid_resume_caps,
-        );
     }
 }
 
@@ -472,51 +467,9 @@ impl MatchObserver for ForwardDeviceEvaluator<'_> {
         raw_end: u32,
         raw_hash: Option<ExternalSequenceBlockHash>,
         details: &mut MatchDetails,
-    ) -> Result<(), FxHashSet<WorkerWithDpRank>> {
+    ) -> Option<FxHashSet<WorkerWithDpRank>> {
         self.emit_supported(active, raw_end, raw_hash, details);
-        Ok(())
-    }
-}
-
-fn trim_forward_candidates(
-    candidates: &mut Option<KvTransferCandidates>,
-    caps: &super::HybridResumeCaps,
-) {
-    let Some(data) = candidates.as_mut() else {
-        return;
-    };
-    let snapshot = data.routing_snapshot.as_deref();
-    let cap_for = |source| {
-        let worker = match source {
-            KvTransferCandidateSource::Worker(worker) => Some(worker),
-            KvTransferCandidateSource::CacheOwner(key) => {
-                snapshot.and_then(|snapshot| snapshot.projection().project_key(key))
-            }
-        };
-        worker.and_then(|worker| caps.get(&worker).copied())
-    };
-    data.owner_prefix_blocks.retain_mut(|(source, blocks)| {
-        if let Some(cap) = cap_for(*source) {
-            *blocks = (*blocks).min(cap as usize);
-        }
-        *blocks > 0
-    });
-    data.source_intervals.retain_mut(|interval| {
-        if let Some(cap) = cap_for(interval.source) {
-            interval.end = interval.end.min(cap as usize);
-        }
-        interval.start < interval.end
-    });
-    let end = data
-        .owner_prefix_blocks
-        .iter()
-        .map(|(_, blocks)| *blocks)
-        .chain(data.source_intervals.iter().map(|interval| interval.end))
-        .max()
-        .unwrap_or(0);
-    data.block_hashes.truncate(end);
-    if end == 0 {
-        *candidates = None;
+        None
     }
 }
 
@@ -524,7 +477,6 @@ fn trim_forward_candidates(
 mod tests {
     use super::*;
     use crate::hybrid_prefix::HybridPrefixEvaluator;
-    use crate::kv_hints::KvTransferSourceInterval;
     use crate::prelude::{ResidencyOwner, StorageTier};
 
     #[test]
@@ -1027,7 +979,7 @@ mod tests {
         assert!(
             evaluator
                 .emit_match_details(workers, 8, Some(ExternalSequenceBlockHash(8)), &mut details)
-                .is_ok()
+                .is_none()
         );
         evaluator.finish(&mut details);
         assert_eq!(details.hybrid_resume_caps.get(&first), Some(&3));
@@ -1057,7 +1009,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_device_fused_emission_preserves_partial_unknowns_caps_and_hints() {
+    fn forward_device_fused_emission_preserves_partial_unknowns_and_caps() {
         let residency = KvCacheGroupResidency::new();
         let partial = WorkerWithDpRank::new(1, 0);
         let full = WorkerWithDpRank::new(2, 0);
@@ -1070,7 +1022,7 @@ mod tests {
             }
         }
         for limit in [None, Some(0), Some(7), Some(8)] {
-            let mut raw = raw_device(
+            let raw = raw_device(
                 [
                     (partial, 3),
                     (full, 8),
@@ -1079,21 +1031,6 @@ mod tests {
                 ]
                 .into_iter(),
             );
-            raw.kv_transfer_candidates = Some(KvTransferCandidates {
-                block_hashes: (1..=8).map(ExternalSequenceBlockHash).collect(),
-                owner_prefix_blocks: vec![
-                    (partial.into(), 3),
-                    (full.into(), 8),
-                    (unknown_full.into(), 8),
-                    (unknown_partial.into(), 5),
-                ],
-                source_intervals: vec![KvTransferSourceInterval {
-                    source: full.into(),
-                    start: 0,
-                    end: 8,
-                }],
-                routing_snapshot: None,
-            });
             let (_, expected) = forward_and_legacy(&residency, &raw, limit, 8);
             let mut evaluator = ForwardDeviceEvaluator::new(&residency, limit);
             begin_forward(&mut evaluator, &raw, 8);
@@ -1113,24 +1050,13 @@ mod tests {
                         Some(ExternalSequenceBlockHash(8)),
                         &mut details,
                     )
-                    .is_ok()
+                    .is_none()
             );
             evaluator.finish(&mut details);
             assert_forward_parity(&details, &expected);
             assert_eq!(details.hybrid_resume_caps.len(), 2);
             assert_eq!(details.hybrid_resume_caps.get(&partial), Some(&0));
             assert_eq!(details.hybrid_resume_caps.get(&unknown_partial), None);
-            let actual_hints = details.kv_transfer_candidates.unwrap();
-            let expected_hints = expected.kv_transfer_candidates.unwrap();
-            assert_eq!(actual_hints.block_hashes, expected_hints.block_hashes);
-            assert_eq!(
-                actual_hints.owner_prefix_blocks,
-                expected_hints.owner_prefix_blocks
-            );
-            assert_eq!(
-                actual_hints.source_intervals,
-                expected_hints.source_intervals
-            );
         }
     }
 

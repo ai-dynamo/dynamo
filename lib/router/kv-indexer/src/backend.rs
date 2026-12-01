@@ -136,6 +136,14 @@ impl SideIndexer {
         ))
     }
 
+    /// How long a recorded routing decision stays in this index.
+    pub fn ttl(&self) -> Option<Duration> {
+        match self {
+            Self::KvIndexer(indexer) => indexer.approximate_ttl(),
+            Self::Concurrent(indexer) => indexer.approximate_ttl(),
+        }
+    }
+
     pub(super) async fn find_matches_input(
         &self,
         sequence: HashInput<'_>,
@@ -859,12 +867,24 @@ impl Indexer {
         sequence: Vec<LocalBlockHash>,
         options: LowerTierQueryOptions,
     ) -> Result<TieredMatchDetails, KvRouterError> {
+        self.find_tiered_matches_with_limit(sequence, options, None)
+            .await
+    }
+
+    /// [`Self::find_tiered_matches_with_options`] for a request whose engine can reuse at most
+    /// `max_reusable_blocks` blocks: its prefix lookup excludes the final
+    /// prompt token.
+    pub async fn find_tiered_matches_with_limit(
+        &self,
+        sequence: Vec<LocalBlockHash>,
+        options: LowerTierQueryOptions,
+        max_reusable_blocks: Option<usize>,
+    ) -> Result<TieredMatchDetails, KvRouterError> {
         let options = LowerTierQueryOptions {
             retain_kv_transfer_chain: options.retain_kv_transfer_chain
                 && self.supports_kv_transfer_chain_retention(),
-            max_reusable_blocks: options.max_reusable_blocks,
         };
-        self.find_matches_by_tier_with_options(sequence, options)
+        self.find_matches_by_tier_with_limit(sequence, options, max_reusable_blocks)
             .await
     }
 
@@ -874,12 +894,22 @@ impl Indexer {
         sequence: &[LocalBlockHash],
         options: LowerTierQueryOptions,
     ) -> Result<TieredMatchDetails, KvRouterError> {
+        self.find_tiered_matches_ref_with_limit(sequence, options, None)
+            .await
+    }
+
+    /// Borrowed variant of [`Self::find_tiered_matches_with_limit`].
+    pub async fn find_tiered_matches_ref_with_limit(
+        &self,
+        sequence: &[LocalBlockHash],
+        options: LowerTierQueryOptions,
+        max_reusable_blocks: Option<usize>,
+    ) -> Result<TieredMatchDetails, KvRouterError> {
         let options = LowerTierQueryOptions {
             retain_kv_transfer_chain: options.retain_kv_transfer_chain
                 && self.supports_kv_transfer_chain_retention(),
-            max_reusable_blocks: options.max_reusable_blocks,
         };
-        self.find_matches_by_tier_ref_with_options(sequence, options)
+        self.find_matches_by_tier_ref_with_limit(sequence, options, max_reusable_blocks)
             .await
     }
 
@@ -992,6 +1022,16 @@ impl TieredMatchProvider for Indexer {
         options: LowerTierQueryOptions,
     ) -> Result<TieredMatchDetails, KvRouterError> {
         self.find_tiered_matches_ref_with_options(sequence, options)
+            .await
+    }
+
+    async fn find_tiered_matches_with_limit(
+        &self,
+        sequence: &[LocalBlockHash],
+        options: LowerTierQueryOptions,
+        max_reusable_blocks: Option<usize>,
+    ) -> Result<TieredMatchDetails, KvRouterError> {
+        self.find_tiered_matches_ref_with_limit(sequence, options, max_reusable_blocks)
             .await
     }
 }
@@ -1217,8 +1257,13 @@ mod tests {
             };
             let mut view = lower_tier.group_residency().read_view();
             view.track_owner(owner);
-            view.owners_at(ExternalSequenceBlockHash(hash), StorageTier::Device)
-                .any(|known| known == owner)
+            let mut held = false;
+            view.visit_owners(
+                ExternalSequenceBlockHash(hash),
+                StorageTier::Device,
+                |owners| held = owners.contains(&owner),
+            );
+            held
         };
 
         let source = create_indexer(4, 1);
@@ -1287,10 +1332,13 @@ mod tests {
             let mut view = lower_tier.group_residency().read_view();
             let owner = crate::prelude::ResidencyOwner::worker(worker);
             view.track_owner(owner);
-            assert!(
-                view.owners_at(ExternalSequenceBlockHash(77), StorageTier::Device)
-                    .any(|known| known == owner)
+            let mut held = false;
+            view.visit_owners(
+                ExternalSequenceBlockHash(77),
+                StorageTier::Device,
+                |owners| held = owners.contains(&owner),
             );
+            assert!(held);
         }
         // The attention tree never saw the hash.
         let scores = indexer
@@ -1308,10 +1356,13 @@ mod tests {
             let mut view = lower_tier.group_residency().read_view();
             let owner = crate::prelude::ResidencyOwner::worker(worker);
             view.track_owner(owner);
-            assert!(
-                view.owners_at(ExternalSequenceBlockHash(77), StorageTier::Device)
-                    .all(|known| known != owner)
+            let mut held = false;
+            view.visit_owners(
+                ExternalSequenceBlockHash(77),
+                StorageTier::Device,
+                |owners| held = owners.contains(&owner),
             );
+            assert!(!held);
         }
     }
 
@@ -1383,7 +1434,6 @@ mod tests {
                 sequence.clone(),
                 LowerTierQueryOptions {
                     retain_kv_transfer_chain: true,
-                    max_reusable_blocks: None,
                 },
             )
             .await
@@ -1507,7 +1557,6 @@ mod tests {
                     sequence,
                     LowerTierQueryOptions {
                         retain_kv_transfer_chain: true,
-                        max_reusable_blocks: None,
                     },
                 )
                 .await
@@ -2225,11 +2274,7 @@ pub fn create_indexer_with_policy(
         }
     };
     let primary_records_routing_decisions = retention.is_some();
-    // A predicted checkpoint lives as long as the predicted blocks beside it.
     let lower_tier = LowerTierIndexers::new(num_threads.max(1), block_size);
-    lower_tier
-        .group_residency()
-        .set_prediction_ttl(policy.side_ttl);
     if num_threads > 1 {
         Indexer::Concurrent {
             primary: Arc::new(

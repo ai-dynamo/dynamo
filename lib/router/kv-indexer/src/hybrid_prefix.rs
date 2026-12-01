@@ -508,13 +508,16 @@ impl HybridPrefixEvaluator {
             }
             state.resume_cap.get_or_insert(0);
             let mut point = state.checkpoint;
+            let mut predicted_point = false;
             let reach = (*blocks as usize).min(self.max_blocks);
             if reach > point.position
                 && let Some(request) = request
             {
-                let chain = request_chain.get_or_init(|| compute_seq_hash_for_block(request));
+                // The request is hashed only once a live prediction of this
+                // worker is compared with it.
                 let predicted = self.view.predicted_checkpoint(*worker, reach, |position| {
-                    chain
+                    request_chain
+                        .get_or_init(|| compute_seq_hash_for_block(request))
                         .get(position.checked_sub(1)?)
                         .map(|hash| ExternalSequenceBlockHash(*hash))
                 });
@@ -522,11 +525,14 @@ impl HybridPrefixEvaluator {
                     && position > point.position
                 {
                     point = Checkpoint { position, hash };
+                    predicted_point = true;
                 }
             }
             let cap = point.position;
             *blocks = (*blocks).min(cap as u32);
-            if cap == 0 {
+            // A predicted checkpoint is named by the router's own sequence
+            // hash. The map holds the engine's hashes, so it gets no entry.
+            if cap == 0 || predicted_point {
                 device.last_matched_hashes.remove(worker);
             } else {
                 device.last_matched_hashes.insert(*worker, point.hash);

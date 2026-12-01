@@ -857,11 +857,15 @@ mod tests {
         let worker_owner = ResidencyOwner::worker(worker);
         let cache_owner = ResidencyOwner::cache_owner(cache_owner_id());
         let owners = |table: &KvCacheGroupResidency| {
-            let mut view = table.read_view();
-            view.track_owner(worker_owner);
-            view.track_owner(cache_owner);
-            view.owners_at(ExternalSequenceBlockHash(333), StorageTier::HostPinned)
-                .collect::<Vec<_>>()
+            let mut owners = Vec::new();
+            table.read_view().visit_owners(
+                ExternalSequenceBlockHash(333),
+                StorageTier::HostPinned,
+                |current| owners.extend(current.iter().copied()),
+            );
+            // The worker before the cache owner.
+            owners.sort_by_key(|owner| owner.as_worker().is_none());
+            owners
         };
         assert_eq!(owners(&restored), vec![worker_owner, cache_owner]);
         let clear = RouterEvent::with_cache_owner(

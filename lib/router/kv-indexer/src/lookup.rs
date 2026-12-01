@@ -150,8 +150,25 @@ impl Indexer {
         sequence: Vec<LocalBlockHash>,
         lower_tier_options: LowerTierQueryOptions,
     ) -> Result<TieredMatchDetails, KvRouterError> {
+        self.find_matches_by_tier_with_limit(sequence, lower_tier_options, None)
+            .await
+    }
+
+    /// [`Self::find_matches_by_tier_with_options`] for a request whose engine can reuse at most
+    /// `max_reusable_blocks` blocks: its prefix lookup excludes the final
+    /// prompt token.
+    pub async fn find_matches_by_tier_with_limit(
+        &self,
+        sequence: Vec<LocalBlockHash>,
+        lower_tier_options: LowerTierQueryOptions,
+        max_reusable_blocks: Option<usize>,
+    ) -> Result<TieredMatchDetails, KvRouterError> {
         self.lookup_pipeline()
-            .find_matches_by_tier(HashInput::Owned(sequence), lower_tier_options)
+            .find_matches_by_tier(
+                HashInput::Owned(sequence),
+                lower_tier_options,
+                max_reusable_blocks,
+            )
             .await
     }
 
@@ -160,8 +177,23 @@ impl Indexer {
         sequence: &[LocalBlockHash],
         lower_tier_options: LowerTierQueryOptions,
     ) -> Result<TieredMatchDetails, KvRouterError> {
+        self.find_matches_by_tier_ref_with_limit(sequence, lower_tier_options, None)
+            .await
+    }
+
+    /// Borrowed variant of [`Self::find_matches_by_tier_with_limit`].
+    pub async fn find_matches_by_tier_ref_with_limit(
+        &self,
+        sequence: &[LocalBlockHash],
+        lower_tier_options: LowerTierQueryOptions,
+        max_reusable_blocks: Option<usize>,
+    ) -> Result<TieredMatchDetails, KvRouterError> {
         self.lookup_pipeline()
-            .find_matches_by_tier(HashInput::Borrowed(sequence), lower_tier_options)
+            .find_matches_by_tier(
+                HashInput::Borrowed(sequence),
+                lower_tier_options,
+                max_reusable_blocks,
+            )
             .await
     }
 
@@ -171,7 +203,7 @@ impl Indexer {
         sequence: Vec<LocalBlockHash>,
     ) -> Result<TieredMatchDetails, KvRouterError> {
         self.lookup_pipeline()
-            .find_primary_matches_by_tier(HashInput::Owned(sequence))
+            .find_primary_matches_by_tier(HashInput::Owned(sequence), None)
             .await
     }
 }
@@ -192,14 +224,7 @@ impl Indexer {
         max_blocks: Option<usize>,
     ) -> Result<TieredMatchDetails, KvRouterError> {
         self.lookup_pipeline()
-            .local_tiered(
-                &HashInput::Owned(sequence),
-                LowerTierQueryOptions {
-                    retain_kv_transfer_chain: false,
-                    max_reusable_blocks: max_blocks,
-                },
-                false,
-            )
+            .find_primary_matches_by_tier(HashInput::Owned(sequence), max_blocks)
             .await
     }
 }
@@ -318,18 +343,22 @@ impl<'a> LookupPipeline<'a> {
         &self,
         sequence: &HashInput<'_>,
         options: LowerTierQueryOptions,
+        max_blocks: Option<usize>,
         with_side: bool,
     ) -> Result<TieredMatchDetails, KvRouterError> {
         let Some(lower_tier) = self.lower_tier else {
             return Ok(TieredMatchDetails::default());
         };
         let (mut device, lower) = if let Some(residency) = self.group_residency() {
-            if lower_tier.is_empty()
+            // One read of the tier list: a tier created during this lookup is
+            // seen by the next one.
+            let no_lower_tier = lower_tier.is_empty();
+            if no_lower_tier
                 && (!with_side || self.side.is_none())
                 && let Some(device) = self.primary.find_forward_device(
                     sequence,
                     options.retain_kv_transfer_chain,
-                    options.max_reusable_blocks,
+                    max_blocks,
                     residency,
                     options.retain_kv_transfer_chain || !with_side,
                 )
@@ -339,13 +368,13 @@ impl<'a> LookupPipeline<'a> {
                     lower_tier: Default::default(),
                 });
             }
-            let mut evaluator = HybridPrefixEvaluator::new(residency, options.max_reusable_blocks);
+            let mut evaluator = HybridPrefixEvaluator::new(residency, max_blocks);
             evaluator.reserve_blocks(sequence.as_slice().len());
             let (mut raw, mut evaluator) = self
                 .primary
                 .find_observed(sequence, options.retain_kv_transfer_chain, evaluator)
                 .await?;
-            let (mut lower, snapshot) = if lower_tier.is_empty() {
+            let (mut lower, snapshot) = if no_lower_tier {
                 evaluator.prepare_device(&raw);
                 (Default::default(), None)
             } else {
@@ -378,7 +407,7 @@ impl<'a> LookupPipeline<'a> {
                 .find_match_details_retained_with_options(
                     sequence,
                     options.retain_kv_transfer_chain,
-                    options.max_reusable_blocks,
+                    max_blocks,
                 )
                 .await?;
             let lower =
@@ -403,17 +432,16 @@ impl<'a> LookupPipeline<'a> {
         &self,
         sequence: HashInput<'_>,
         options: LowerTierQueryOptions,
+        max_blocks: Option<usize>,
     ) -> Result<TieredMatchDetails, KvRouterError> {
         let mut tiered = match self.primary {
             PrimaryLookup::KvIndexer(_) | PrimaryLookup::Concurrent(_) => {
-                return self.local_tiered(&sequence, options, true).await;
+                return self
+                    .local_tiered(&sequence, options, max_blocks, true)
+                    .await;
             }
             PrimaryLookup::Remote(primary) => primary
-                .find_matches_by_tier_with_limit(
-                    sequence.clone_for_boundary(),
-                    false,
-                    options.max_reusable_blocks,
-                )
+                .find_matches_by_tier_with_limit(sequence.clone_for_boundary(), false, max_blocks)
                 .await
                 .map_err(|error| {
                     tracing::warn!(%error, "Remote indexer tiered query failed");
@@ -428,14 +456,24 @@ impl<'a> LookupPipeline<'a> {
     async fn find_primary_matches_by_tier(
         &self,
         sequence: HashInput<'_>,
+        max_blocks: Option<usize>,
     ) -> Result<TieredMatchDetails, KvRouterError> {
         match self.primary {
             PrimaryLookup::KvIndexer(_) | PrimaryLookup::Concurrent(_) => {
-                self.local_tiered(&sequence, LowerTierQueryOptions::default(), false)
-                    .await
+                self.local_tiered(
+                    &sequence,
+                    LowerTierQueryOptions::default(),
+                    max_blocks,
+                    false,
+                )
+                .await
             }
             PrimaryLookup::Remote(primary) => primary
-                .find_matches_by_tier(sequence.into_owned_at_boundary(), false)
+                .find_matches_by_tier_with_limit(
+                    sequence.into_owned_at_boundary(),
+                    false,
+                    max_blocks,
+                )
                 .await
                 .map_err(|error| {
                     tracing::warn!(%error, "Remote indexer tiered query failed");
@@ -498,7 +536,11 @@ impl<'a> PrimaryLookup<'a> {
                 );
                 Ok((details, evaluator))
             }
-            _ => unreachable!("only local primaries collect checkpoint evidence"),
+            // Only a local primary walks its own tree. A remote one applies
+            // the checkpoints on its side and never reaches this.
+            Self::Remote(_) | Self::None => Err(KvRouterError::Unsupported(
+                "checkpoint evidence is collected by a local primary only".to_string(),
+            )),
         }
     }
 
@@ -519,7 +561,10 @@ impl<'a> PrimaryLookup<'a> {
                 .find_matches_by_tier(sequence.into_owned_at_boundary(), true)
                 .await
                 .map(|tiered| tiered.device)
-                .map_err(|_| KvRouterError::IndexerOffline),
+                .map_err(|error| {
+                    tracing::warn!(%error, "Remote indexer query failed");
+                    KvRouterError::IndexerOffline
+                }),
             Self::None => Ok(MatchDetails::default()),
         }
     }
@@ -790,7 +835,6 @@ mod tests {
                     sequence.clone(),
                     LowerTierQueryOptions {
                         retain_kv_transfer_chain: true,
-                        max_reusable_blocks: None,
                     },
                 )
                 .await
@@ -873,12 +917,12 @@ mod tests {
                 evaluator.prepare_device(&expected);
                 evaluator.finish(&mut expected, &mut Default::default(), &Default::default());
                 let actual = indexer
-                    .find_matches_by_tier_with_options(
+                    .find_matches_by_tier_with_limit(
                         sequence.clone(),
                         LowerTierQueryOptions {
                             retain_kv_transfer_chain: true,
-                            max_reusable_blocks: limit,
                         },
+                        limit,
                     )
                     .await
                     .unwrap()
@@ -950,7 +994,6 @@ mod tests {
                         sequence.clone(),
                         LowerTierQueryOptions {
                             retain_kv_transfer_chain: true,
-                            max_reusable_blocks: None,
                         },
                     )
                     .await
@@ -1041,7 +1084,6 @@ mod tests {
                     sequence,
                     LowerTierQueryOptions {
                         retain_kv_transfer_chain: true,
-                        max_reusable_blocks: None,
                     },
                 )
                 .await
@@ -1106,12 +1148,12 @@ mod tests {
         );
         for retain in [false, true] {
             let result = indexer
-                .find_tiered_matches_with_options(
+                .find_tiered_matches_with_limit(
                     sequence.clone(),
                     LowerTierQueryOptions {
                         retain_kv_transfer_chain: retain,
-                        max_reusable_blocks: Some(2),
                     },
+                    Some(2),
                 )
                 .await
                 .unwrap();
@@ -1510,130 +1552,76 @@ mod tests {
         );
     }
 
-    /// Predicted attention alone cannot lift confirmed recurrent credit.
+    /// Predicted attention alone cannot lift confirmed recurrent credit: the
+    /// overlay's blocks count only up to the worker's checkpoint, and not at
+    /// all when its only checkpoint is off the prefix. The blocks are written
+    /// past `record_hashed_routing_decision`, so no prediction covers them.
     #[tokio::test]
     async fn side_merge_does_not_lift_hybrid_worker_above_its_checkpoint() {
-        let primary = Arc::new(ThreadPoolIndexer::new(
-            ConcurrentRadixTreeCompressed::new(),
-            2,
-            4,
-        ));
-        let side = Arc::new(ThreadPoolIndexer::new_with_pruning(
-            ConcurrentRadixTreeCompressed::new(),
-            1,
-            4,
-            PruneConfig {
-                ttl: Duration::from_secs(60),
-            },
-        ));
-        let side_for_flush = side.clone();
-        let indexer = Indexer::Concurrent {
-            primary,
-            lower_tier: LowerTierIndexers::new(2, 4),
-            approx: Some(super::SideIndexer::Concurrent(side)),
-            primary_records_routing_decisions: false,
-            session_updates: None,
-        };
         let hybrid = WorkerWithDpRank::new(10, 0);
         let local = [11_u64, 12, 13];
-        indexer
-            .try_apply_event(store_event(10, 0, 1, &[], &local, StorageTier::Device))
-            .await
-            .unwrap();
         let block_hashes: Vec<LocalBlockHash> = local.iter().copied().map(LocalBlockHash).collect();
         let chain = compute_seq_hash_for_block(&block_hashes);
-        indexer
-            .try_apply_event(checkpoint(hybrid, StorageTier::Device, chain[0]))
-            .await
-            .unwrap();
-        indexer
-            .record_hashed_routing_decision(hybrid, block_hashes.clone(), chain.clone())
-            .await
-            .unwrap();
-        flush_indexer(&indexer).await;
-        side_for_flush.flush().await;
+        // A checkpoint on the prefix at block one, then one off the prefix.
+        for (checkpoint_hash, expected) in [(chain[0], Some(1)), (0xdead_beef, None)] {
+            let primary = Arc::new(ThreadPoolIndexer::new(
+                ConcurrentRadixTreeCompressed::new(),
+                2,
+                4,
+            ));
+            let side = Arc::new(ThreadPoolIndexer::new_with_pruning(
+                ConcurrentRadixTreeCompressed::new(),
+                1,
+                4,
+                PruneConfig {
+                    ttl: Duration::from_secs(60),
+                },
+            ));
+            let indexer = Indexer::Concurrent {
+                primary,
+                lower_tier: LowerTierIndexers::new(2, 4),
+                approx: Some(super::SideIndexer::Concurrent(side.clone())),
+                primary_records_routing_decisions: false,
+                session_updates: None,
+            };
+            indexer
+                .try_apply_event(store_event(10, 0, 1, &[], &local, StorageTier::Device))
+                .await
+                .unwrap();
+            indexer
+                .try_apply_event(checkpoint(hybrid, StorageTier::Device, checkpoint_hash))
+                .await
+                .unwrap();
+            side.process_routing_decision_hash_slices(hybrid, &block_hashes, &chain)
+                .await
+                .unwrap();
+            flush_indexer(&indexer).await;
+            side.flush().await;
 
-        let tiered = indexer
-            .find_matches_by_tier(block_hashes.clone())
-            .await
-            .unwrap();
-        assert_eq!(
-            tiered.device.overlap_scores.scores.get(&hybrid).copied(),
-            Some(1)
-        );
-        assert!(tiered.device.kv_transfer_candidates.is_none());
-        let details = indexer
-            .find_match_details(block_hashes.clone())
-            .await
-            .unwrap();
-        assert_eq!(details.overlap_scores.scores.get(&hybrid).copied(), Some(1));
-        let scores = indexer.find_matches(block_hashes).await.unwrap();
-        assert_eq!(scores.scores.get(&hybrid).copied(), Some(1));
+            let tiered = indexer
+                .find_matches_by_tier(block_hashes.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                tiered.device.overlap_scores.scores.get(&hybrid).copied(),
+                expected
+            );
+            assert!(tiered.device.kv_transfer_candidates.is_none());
+            let details = indexer
+                .find_match_details(block_hashes.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                details.overlap_scores.scores.get(&hybrid).copied(),
+                expected
+            );
+            let scores = indexer.find_matches(block_hashes.clone()).await.unwrap();
+            assert_eq!(scores.scores.get(&hybrid).copied(), expected);
+        }
     }
 
-    /// Off-prefix checkpoints cannot revive a predicted match.
-    #[tokio::test]
-    async fn side_merge_does_not_revive_hybrid_worker_without_state_on_prefix() {
-        let primary = Arc::new(ThreadPoolIndexer::new(
-            ConcurrentRadixTreeCompressed::new(),
-            2,
-            4,
-        ));
-        let side = Arc::new(ThreadPoolIndexer::new_with_pruning(
-            ConcurrentRadixTreeCompressed::new(),
-            1,
-            4,
-            PruneConfig {
-                ttl: Duration::from_secs(60),
-            },
-        ));
-        let side_for_flush = side.clone();
-        let indexer = Indexer::Concurrent {
-            primary,
-            lower_tier: LowerTierIndexers::new(2, 4),
-            approx: Some(super::SideIndexer::Concurrent(side)),
-            primary_records_routing_decisions: false,
-            session_updates: None,
-        };
-        let hybrid = WorkerWithDpRank::new(10, 0);
-        let local = [11_u64, 12, 13];
-        indexer
-            .try_apply_event(store_event(10, 0, 1, &[], &local, StorageTier::Device))
-            .await
-            .unwrap();
-        indexer
-            .try_apply_event(checkpoint(hybrid, StorageTier::Device, 0xdead_beef))
-            .await
-            .unwrap();
-        let block_hashes: Vec<LocalBlockHash> = local.iter().copied().map(LocalBlockHash).collect();
-        let chain = compute_seq_hash_for_block(&block_hashes);
-        indexer
-            .record_hashed_routing_decision(hybrid, block_hashes.clone(), chain)
-            .await
-            .unwrap();
-        flush_indexer(&indexer).await;
-        side_for_flush.flush().await;
-
-        let tiered = indexer
-            .find_matches_by_tier(block_hashes.clone())
-            .await
-            .unwrap();
-        assert!(
-            !tiered.device.overlap_scores.scores.contains_key(&hybrid),
-            "tiered: {:?}",
-            tiered.device.overlap_scores.scores
-        );
-        let details = indexer
-            .find_match_details(block_hashes.clone())
-            .await
-            .unwrap();
-        assert!(!details.overlap_scores.scores.contains_key(&hybrid));
-        let scores = indexer.find_matches(block_hashes).await.unwrap();
-        assert!(!scores.scores.contains_key(&hybrid));
-    }
-
-    /// A concurrent indexer with a predict-on-route overlay whose routing
-    /// decisions also predict a checkpoint that lives for `ttl`.
+    /// A concurrent indexer with a predict-on-route overlay that keeps a
+    /// routing decision for `ttl`. A predicted checkpoint lives as long.
     fn predicting_indexer(
         ttl: Duration,
     ) -> (
@@ -1649,12 +1637,9 @@ mod tests {
             ConcurrentRadixTreeCompressed::new(),
             1,
             4,
-            PruneConfig {
-                ttl: Duration::from_secs(60),
-            },
+            PruneConfig { ttl },
         ));
         let lower_tier = LowerTierIndexers::new(2, 4);
-        lower_tier.group_residency().set_prediction_ttl(Some(ttl));
         let indexer = Indexer::Concurrent {
             primary,
             lower_tier,
@@ -1778,7 +1763,8 @@ mod tests {
         flush_indexer(&indexer).await;
         side.flush().await;
         tokio::time::sleep(Duration::from_millis(120)).await;
-        // The predicted blocks are still in the overlay; the checkpoint is not.
+        // The prediction has expired, whether or not the overlay has pruned
+        // its blocks yet.
         let scores = indexer.find_matches(routed.clone()).await.unwrap();
         assert!(!scores.scores.contains_key(&hybrid), "{:?}", scores.scores);
 
@@ -2299,13 +2285,7 @@ mod tests {
             .unwrap();
         assert_eq!(limited_device.overlap_scores.scores.get(&capped), Some(&1));
         let limited_tiers = indexer
-            .find_matches_by_tier_with_options(
-                sequence,
-                LowerTierQueryOptions {
-                    max_reusable_blocks: Some(3),
-                    ..Default::default()
-                },
-            )
+            .find_matches_by_tier_with_limit(sequence, LowerTierQueryOptions::default(), Some(3))
             .await
             .unwrap();
         assert_eq!(

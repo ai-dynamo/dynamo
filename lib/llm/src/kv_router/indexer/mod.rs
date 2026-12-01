@@ -322,3 +322,82 @@ pub(super) mod test_util {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dynamo_kv_hashing::LocalBlockHash;
+    use dynamo_kv_hashing::routing::compute_seq_hash_for_block;
+    use dynamo_kv_indexer::host::KvIndexerInterface;
+    use dynamo_router_protocol::worker::WorkerWithDpRank;
+    use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+
+    /// With `router_predicted_ttl_secs` set, a routing decision must predict
+    /// the routed hybrid worker's checkpoint on the index the frontend builds
+    /// here. Without the prediction the worker's predicted blocks are cut
+    /// back to its confirmed checkpoint and predict-on-route gives it nothing.
+    #[tokio::test]
+    async fn built_indexer_predicts_the_checkpoint_of_a_routed_hybrid_worker() {
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+            .await
+            .unwrap();
+        for router_event_threads in [1, 2] {
+            let component = drt
+                .namespace(format!(
+                    "test-ns-predicted-checkpoint-{router_event_threads}"
+                ))
+                .unwrap()
+                .component("router")
+                .unwrap();
+            let config = KvRouterConfig {
+                use_kv_events: true,
+                router_predicted_ttl_secs: Some(60.0),
+                router_event_threads,
+                ..Default::default()
+            };
+            let indexer = build(&component, &config, 4, None, CancellationToken::new(), None)
+                .await
+                .unwrap();
+            let hybrid = WorkerWithDpRank::new(10, 0);
+            let dense = WorkerWithDpRank::new(20, 0);
+            indexer.declare_recurrent_layout(hybrid, true, 1);
+
+            let routed: Vec<_> = [11, 12, 13].into_iter().map(LocalBlockHash).collect();
+            for worker in [hybrid, dense] {
+                indexer
+                    .record_hashed_routing_decision(
+                        worker,
+                        routed.clone(),
+                        compute_seq_hash_for_block(&routed),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let (Indexer::Single { approx, .. } | Indexer::Concurrent { approx, .. }) = &indexer
+            else {
+                panic!("the frontend builds a local index here");
+            };
+            match approx.as_ref().expect("predict-on-route side indexer") {
+                SideIndexer::KvIndexer(side) => {
+                    let _ = side.flush().await;
+                }
+                SideIndexer::Concurrent(side) => {
+                    let _ = side.flush().await;
+                }
+            }
+
+            let scores = indexer.find_matches(routed.clone()).await.unwrap();
+            assert_eq!(
+                scores.scores.get(&dense).copied(),
+                Some(3),
+                "threads={router_event_threads}"
+            );
+            assert_eq!(
+                scores.scores.get(&hybrid).copied(),
+                Some(3),
+                "threads={router_event_threads}"
+            );
+        }
+    }
+}

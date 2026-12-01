@@ -167,10 +167,10 @@ pub use lower_tier::{
 pub(crate) use lower_tier_indexers::query_lower_tiers_with_hybrid;
 pub use lower_tier_indexers::{
     LowerTierIndexers, LowerTierQueryOptions, TieredMatchDetails, TieredMatchProvider,
-    lower_tier_query_order, query_lower_tiers_with_options,
+    lower_tier_query_order, max_reusable_blocks, query_lower_tiers_with_options,
     query_lower_tiers_with_options_and_snapshot,
 };
-pub use match_observer::{MatchEdge, MatchObserver};
+pub(crate) use match_observer::{MatchEdge, MatchObserver};
 pub use metrics::{
     EventKind, EventWarningKind, KvIndexerMetrics, METRIC_EVENT_CLEARED, METRIC_EVENT_REMOVED,
     METRIC_EVENT_STORED, METRIC_STATUS_ALLOCATION_FAILED, METRIC_STATUS_BLOCK_NOT_FOUND,

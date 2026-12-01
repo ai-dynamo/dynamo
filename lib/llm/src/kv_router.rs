@@ -14,8 +14,8 @@ use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_kv_hashing::routing::{BlockHashOptions, TokensWithHashes, compute_block_hash_for_seq};
 use dynamo_kv_hints::KvHint;
 use dynamo_kv_indexer::host::{
-    ApproximateLruIncarnation, ApproximateLruStats, KvRouterError, RoutingDecisionHashes,
-    SessionPrefixIndexer,
+    ApproximateLruIncarnation, ApproximateLruStats, KvRouterError, LowerTierQueryOptions,
+    RoutingDecisionHashes, SessionPrefixIndexer, max_reusable_blocks,
 };
 use dynamo_kv_router::config::{KvRouterConfig, min_initial_workers_from_env};
 use dynamo_kv_router::plugins::experimental::resident_blocks::RESIDENT_BLOCKS;
@@ -1963,6 +1963,23 @@ impl KvRouter {
             .rounded_overlap_blocks())
     }
 
+    /// Tiered matches for a prompt of `prompt_tokens`, with the limit worker
+    /// selection applies: an engine reuses nothing past the block before its
+    /// final prompt token.
+    async fn find_matches_by_tier_for_prompt(
+        &self,
+        block_hashes: Vec<dynamo_kv_hashing::LocalBlockHash>,
+        prompt_tokens: usize,
+    ) -> Result<indexer::TieredMatchDetails, KvRouterError> {
+        self.indexer
+            .find_matches_by_tier_with_limit(
+                block_hashes,
+                LowerTierQueryOptions::default(),
+                Some(max_reusable_blocks(prompt_tokens, self.block_size)),
+            )
+            .await
+    }
+
     pub(crate) async fn get_cache_hit_estimate(
         &self,
         tokens: &[u32],
@@ -1981,7 +1998,9 @@ impl KvRouter {
                 is_eagle: Some(self.is_eagle),
             },
         );
-        let tiered_matches = self.indexer.find_matches_by_tier(block_hashes).await?;
+        let tiered_matches = self
+            .find_matches_by_tier_for_prompt(block_hashes, tokens.len())
+            .await?;
         let cache_hit_estimates = self.cache_hit_estimates_from_tiered_matches(&tiered_matches);
         Ok(self.cache_hit_for_worker(&cache_hit_estimates, worker))
     }
@@ -2017,7 +2036,9 @@ impl KvRouter {
         let track_prefill_tokens = self
             .kv_router_config
             .track_prefill_tokens(router_config_override);
-        let tiered_matches = self.indexer.find_matches_by_tier(block_hashes).await?;
+        let tiered_matches = self
+            .find_matches_by_tier_for_prompt(block_hashes, tokens.len())
+            .await?;
         let cache_hit_estimates = self.cache_hit_estimates_from_tiered_matches(&tiered_matches);
 
         Ok(self.selection.scheduler().get_potential_loads(
@@ -2051,7 +2072,9 @@ impl KvRouter {
         let block_hashes = compute_block_hash_for_seq(tokens, self.block_size, hash_options);
         let num_blocks = block_hashes.len();
 
-        let tiered_matches = self.indexer.find_matches_by_tier(block_hashes).await?;
+        let tiered_matches = self
+            .find_matches_by_tier_for_prompt(block_hashes, tokens.len())
+            .await?;
 
         let (shared_hits, shared_error) = if include_shared && lora_name.is_none_or(str::is_empty) {
             if let Some(shared_cache) = self.shared_cache.as_ref() {

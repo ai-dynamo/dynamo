@@ -4,6 +4,7 @@
 //! Read-only partition queries: loads, potential loads and overlap scores.
 
 use super::*;
+use dynamo_kv_indexer::max_reusable_blocks;
 
 impl SelectionCore {
     pub fn loads(
@@ -80,7 +81,7 @@ impl SelectionCore {
             .routing_tokens_and_mm_infos()
             .map(|(tokens, _)| tokens.len())
             .or(prompt.isl_tokens)
-            .map(|tokens| tokens.saturating_sub(1) / entry.block_size as usize);
+            .map(|tokens| max_reusable_blocks(tokens, entry.block_size));
         let block_hashes = req
             .prompt
             .view()
@@ -88,12 +89,10 @@ impl SelectionCore {
         let num_blocks = block_hashes.len();
         let tiered = entry
             .indexer
-            .find_tiered_matches_with_options(
+            .find_tiered_matches_with_limit(
                 block_hashes,
-                LowerTierQueryOptions {
-                    retain_kv_transfer_chain: false,
-                    max_reusable_blocks,
-                },
+                LowerTierQueryOptions::default(),
+                max_reusable_blocks,
             )
             .await
             .map_err(|error| SelectionError::Internal(error.to_string()))?;

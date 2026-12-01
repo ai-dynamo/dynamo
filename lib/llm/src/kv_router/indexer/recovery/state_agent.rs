@@ -2863,7 +2863,6 @@ mod tests {
                 &MatchDetails::default(),
                 LowerTierQueryOptions {
                     retain_kv_transfer_chain: true,
-                    max_reusable_blocks: None,
                 },
             )
         };

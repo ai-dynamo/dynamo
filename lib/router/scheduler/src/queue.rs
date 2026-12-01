@@ -20,7 +20,7 @@ use super::filter::{RoutingEligibility, worker_config_for_rank};
 use super::overlap::SelectedWorkerTierSnapshot;
 use super::overlap_refresh::{
     NoopOverlapScoresRefresh, OVERLAP_REFRESH_TIMEOUT, OverlapScoresRefresh, RefreshedOverlap,
-    read_overlap_refresh_after, refresh_overlap, should_refresh_overlap,
+    read_overlap_refresh_after, refresh_overlap_with_limit, should_refresh_overlap,
 };
 use super::prefill_load::{PrefillLoadEstimator, effective_prefill_tokens};
 use super::selector::{
@@ -45,7 +45,7 @@ use dynamo_admission::{
 use dynamo_admission::{PolicyClassConfig, PolicyProfile};
 use dynamo_admission::{PolicyQueue, QueueMetadata, QueueSnapshot};
 use dynamo_kv_hashing::LocalBlockHash;
-use dynamo_kv_indexer::ResidentBlockCountsHandle;
+use dynamo_kv_indexer::{ResidentBlockCountsHandle, max_reusable_blocks};
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_slot_tracker::PrefillLoadHint;
 use dynamo_slot_tracker::host::BusyThresholdsHostExt;
@@ -2871,12 +2871,15 @@ impl<
         // One timeout for the whole refresh: the events handled below never restart it.
         let refresh = tokio::time::timeout(
             OVERLAP_REFRESH_TIMEOUT,
-            refresh_overlap(
+            refresh_overlap_with_limit(
                 refresher.as_deref(),
                 self.overlap_refresh_after,
                 queued.block_hashes.as_deref(),
                 queued.request.retain_kv_transfer_chain,
-                Some(queued.request.isl_tokens.saturating_sub(1) / self.block_size as usize),
+                Some(max_reusable_blocks(
+                    queued.request.isl_tokens,
+                    self.block_size,
+                )),
                 queued.enqueue_at,
                 decay_now,
             ),

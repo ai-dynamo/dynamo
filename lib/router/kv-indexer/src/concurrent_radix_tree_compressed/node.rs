@@ -654,9 +654,6 @@ impl Node {
         let edge_len = state.edge.len();
         let walk_len = edge_len.min(input.sequence.len() - input.seq_pos);
 
-        let all_workers_continue = !input.first_node
-            && state.worker_cutoffs.is_empty()
-            && input.active.same_members(&state.full_edge_workers);
         let edge = crate::MatchEdge {
             full_workers: &state.full_edge_workers,
             worker_cutoffs: &state.worker_cutoffs,
@@ -768,7 +765,7 @@ impl Node {
                         false
                     }
                 });
-            } else if !all_workers_continue {
+            } else if !input.active.same_members(&state.full_edge_workers) {
                 // Matching size and fingerprint skip the intersection; see README
                 // "Equal-set skip".
                 input.active.retain(|worker| {

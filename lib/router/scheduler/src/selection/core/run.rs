@@ -43,6 +43,7 @@
 //!   `dropped_book_selection_during_routing_record_frees_booking_and_claim`).
 
 use super::hint::{BookingHint, booking_hint};
+use dynamo_kv_indexer::max_reusable_blocks;
 use dynamo_session_affinity::{SessionAffinityMode, validate_dispatch_target};
 
 /// `try_acquire` then `join_initializing` attempts before a commit that finds
@@ -790,14 +791,12 @@ impl SelectionCore {
             } else {
                 entry
                     .indexer
-                    .find_tiered_matches_ref_with_options(
+                    .find_tiered_matches_ref_with_limit(
                         &normalized.block_hashes,
                         LowerTierQueryOptions {
                             retain_kv_transfer_chain,
-                            max_reusable_blocks: Some(
-                                normalized.isl_tokens.saturating_sub(1) / entry.block_size as usize,
-                            ),
                         },
+                        Some(max_reusable_blocks(normalized.isl_tokens, entry.block_size)),
                     )
                     .instrument(tracing::info_span!("kv_router.find_matches"))
                     .await

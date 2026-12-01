@@ -254,8 +254,15 @@ pub fn lower_tier_query_order() -> [StorageTier; 3] {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LowerTierQueryOptions {
     pub retain_kv_transfer_chain: bool,
-    /// Engine prefix lookup excludes the final prompt token.
-    pub max_reusable_blocks: Option<usize>,
+}
+
+/// The most blocks an engine can reuse for a prompt of `prompt_tokens`: its
+/// prefix lookup excludes the final prompt token, which it always computes.
+pub fn max_reusable_blocks(prompt_tokens: usize, block_size: u32) -> usize {
+    prompt_tokens
+        .saturating_sub(1)
+        .checked_div(block_size as usize)
+        .unwrap_or(0)
 }
 
 #[async_trait]
@@ -272,6 +279,21 @@ pub trait TieredMatchProvider: Send + Sync {
     ) -> Result<TieredMatchDetails, KvRouterError> {
         let _ = options;
         self.find_tiered_matches(sequence).await
+    }
+
+    /// [`Self::find_tiered_matches_with_options`] for a request whose engine can reuse at most
+    /// `max_reusable_blocks` blocks: its prefix lookup excludes the final
+    /// prompt token. The default
+    /// ignores the limit.
+    async fn find_tiered_matches_with_limit(
+        &self,
+        sequence: &[LocalBlockHash],
+        options: LowerTierQueryOptions,
+        max_reusable_blocks: Option<usize>,
+    ) -> Result<TieredMatchDetails, KvRouterError> {
+        let _ = max_reusable_blocks;
+        self.find_tiered_matches_with_options(sequence, options)
+            .await
     }
 }
 
@@ -707,7 +729,6 @@ mod tests {
             &device_matches,
             LowerTierQueryOptions {
                 retain_kv_transfer_chain: true,
-                max_reusable_blocks: None,
             },
         );
         let candidates = result
@@ -764,7 +785,6 @@ mod tests {
             &device_matches,
             LowerTierQueryOptions {
                 retain_kv_transfer_chain: true,
-                max_reusable_blocks: None,
             },
         );
         let candidates = result
@@ -801,7 +821,6 @@ mod tests {
             &MatchDetails::default(),
             LowerTierQueryOptions {
                 retain_kv_transfer_chain: true,
-                max_reusable_blocks: None,
             },
         );
         let candidates = result
@@ -867,7 +886,6 @@ mod tests {
                 &device,
                 LowerTierQueryOptions {
                     retain_kv_transfer_chain: true,
-                    max_reusable_blocks: None,
                 },
             );
             let candidates = result[&StorageTier::HostPinned]
@@ -983,7 +1001,6 @@ mod tests {
                 &device,
                 LowerTierQueryOptions {
                     retain_kv_transfer_chain: true,
-                    max_reusable_blocks: None,
                 },
                 snapshot,
             );
@@ -1114,7 +1131,6 @@ mod tests {
                 &device,
                 LowerTierQueryOptions {
                     retain_kv_transfer_chain,
-                    max_reusable_blocks: None,
                 },
                 snapshot.clone(),
             )

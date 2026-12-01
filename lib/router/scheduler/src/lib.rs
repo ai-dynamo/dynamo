@@ -54,7 +54,7 @@ pub use overlap::{
 pub use overlap_refresh::{
     DEFAULT_OVERLAP_REFRESH_AFTER_SECS, NoopOverlapScoresRefresh, OVERLAP_REFRESH_TIMEOUT,
     OverlapScoresRefresh, RefreshedOverlap, TieredOverlapRefresher, read_overlap_refresh_after,
-    refresh_overlap, should_refresh_overlap,
+    refresh_overlap, refresh_overlap_with_limit, should_refresh_overlap,
 };
 pub use overlap_summary::{MooncakeOverlapSummary, build_mooncake_overlap_summaries};
 pub use prefill_load::{

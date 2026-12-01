@@ -4,6 +4,7 @@
 #[cfg(feature = "bench")]
 use std::time::Instant;
 
+use std::time::Duration;
 use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
@@ -376,6 +377,8 @@ pub struct KvIndexer {
     approximate_lru: Option<ApproximateLruClient>,
     /// The size of the KV block this indexer can handle.
     kv_block_size: u32,
+    /// How long an approximate entry lives. None in event-driven mode.
+    approximate_ttl: Option<Duration>,
     /// Reference counter for Clone-aware Drop.
     /// Only the last clone should cancel the token on drop.
     _ref_count: Arc<()>,
@@ -384,6 +387,12 @@ pub struct KvIndexer {
 impl KvIndexer {
     pub fn approximate_lru_enabled(&self) -> bool {
         self.approximate_lru.is_some()
+    }
+
+    /// How long a recorded routing decision stays in this index: the TTL of
+    /// approximate mode, or the fallback TTL under LRU retention.
+    pub fn approximate_ttl(&self) -> Option<Duration> {
+        self.approximate_ttl
     }
 
     /// Create a new `KvIndexer`.
@@ -454,6 +463,7 @@ impl KvIndexer {
             Some(ApproximateRetentionConfig::Lru { fallback_ttl }) => (Some(fallback_ttl), true),
             None => (None, false),
         };
+        let approximate_ttl = prune_config.as_ref().map(|config| config.ttl);
         super::warn_on_unit_block_size("single", kv_block_size);
 
         let (mutation_tx, mutation_rx) = mpsc::channel::<MutationRequest>(16384);
@@ -697,6 +707,7 @@ impl KvIndexer {
             routing_tx,
             approximate_lru,
             kv_block_size,
+            approximate_ttl,
             _ref_count: Arc::new(()),
         }
     }

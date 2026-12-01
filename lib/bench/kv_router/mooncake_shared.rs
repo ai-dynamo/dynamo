@@ -503,7 +503,11 @@ pub(crate) fn prepare_scaled_benchmark(
                         totals.removed_events += 1;
                         totals.removed_blocks += remove.block_hashes.len();
                     }
-                    KvCacheEventData::Cleared => totals.cleared_events += 1,
+                    KvCacheEventData::Cleared => {
+                        totals.cleared_events += 1;
+                        // A worker's clear drops its checkpoints too.
+                        checkpoints_live.clear();
+                    }
                 },
                 WorkerTraceEntry::Checkpoint {
                     event,

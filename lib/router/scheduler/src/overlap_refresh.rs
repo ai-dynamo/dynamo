@@ -112,12 +112,12 @@ impl<P: TieredMatchProvider> OverlapScoresRefresh for TieredOverlapRefresher<P> 
         }
         let tiered = match self
             .provider
-            .find_tiered_matches_with_options(
+            .find_tiered_matches_with_limit(
                 block_hashes,
                 LowerTierQueryOptions {
                     retain_kv_transfer_chain,
-                    max_reusable_blocks,
                 },
+                max_reusable_blocks,
             )
             .await
         {
@@ -207,6 +207,28 @@ pub fn should_refresh_overlap(
 }
 
 pub async fn refresh_overlap<RF: OverlapScoresRefresh + ?Sized>(
+    refresher: Option<&RF>,
+    refresh_after: Option<Duration>,
+    block_hashes: Option<&[LocalBlockHash]>,
+    retain_kv_transfer_chain: bool,
+    enqueue_at: tokio::time::Instant,
+    now: tokio::time::Instant,
+) -> Option<RefreshedOverlap> {
+    refresh_overlap_with_limit(
+        refresher,
+        refresh_after,
+        block_hashes,
+        retain_kv_transfer_chain,
+        None,
+        enqueue_at,
+        now,
+    )
+    .await
+}
+
+/// [`refresh_overlap`] for a request whose engine can reuse at most
+/// `max_reusable_blocks` blocks.
+pub async fn refresh_overlap_with_limit<RF: OverlapScoresRefresh + ?Sized>(
     refresher: Option<&RF>,
     refresh_after: Option<Duration>,
     block_hashes: Option<&[LocalBlockHash]>,
@@ -338,7 +360,6 @@ mod tests {
                 Some(Duration::from_secs(10)),
                 Some(&hashes),
                 false,
-                None,
                 enqueue_at,
                 now,
             )

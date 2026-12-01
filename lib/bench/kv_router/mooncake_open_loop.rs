@@ -440,12 +440,12 @@ impl RouterRun {
 
     async fn lookup(&self, hashes: &[LocalBlockHash]) -> Result<TieredMatchDetails, KvRouterError> {
         self.indexer
-            .find_tiered_matches_ref_with_options(
+            .find_tiered_matches_ref_with_limit(
                 hashes,
                 LowerTierQueryOptions {
                     retain_kv_transfer_chain: self.retain_kv_transfer_chain,
-                    max_reusable_blocks: Some(hashes.len()),
                 },
+                Some(hashes.len()),
             )
             .await
     }

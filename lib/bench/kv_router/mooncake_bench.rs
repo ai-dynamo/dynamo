@@ -181,13 +181,13 @@ struct Args {
     resident_blocks_reader_cpu: Option<usize>,
 
     /// Make every lookup through the router's `Indexer`, as the scheduler does
-    /// (`find_tiered_matches_ref_with_options`), instead of calling the backend
+    /// (`find_tiered_matches_ref_with_limit`), instead of calling the backend
     /// (concurrent-radix-tree-compressed only).
     #[clap(long)]
     router_lookup: bool,
 
-    /// Make every worker a hybrid worker with three recurrent groups, which publishes a state
-    /// checkpoint on the blocks this policy picks. Implies `--router-lookup`.
+    /// Make every worker a hybrid worker, which publishes a state checkpoint on the blocks
+    /// this policy picks. Implies `--router-lookup`.
     #[clap(long, value_enum)]
     recurrent_checkpoints: Option<CheckpointPolicy>,
 

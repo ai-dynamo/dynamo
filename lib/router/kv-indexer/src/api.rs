@@ -183,6 +183,9 @@ pub struct IndexerQueryRequest {
     /// `false`, preserving the full tiered response.
     #[serde(default)]
     pub device_only: bool,
+    /// The most blocks the request's engine can reuse: its prefix lookup
+    /// excludes the final prompt token. Older clients omit it, which leaves
+    /// the match unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_reusable_blocks: Option<usize>,
 }

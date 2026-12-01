@@ -40,9 +40,11 @@ type TierOwners = FxHashSet<ResidencyOwner>;
 
 /// An independently owned set with the same equal-set shortcut as CRTC's
 /// `WorkerSet`: compare length and a 64-bit XOR fingerprint. Unequal sets can
-/// collide (about 2^-64 per comparison), which can overestimate a worker's
-/// resumable checkpoint. This deliberately adopts CRTC's probabilistic
-/// equality contract; the members themselves are never shared between hashes.
+/// collide (about 2^-64 per comparison). The evaluator uses the comparison
+/// only to skip a record whose set it has already checked, so a collision can
+/// lower a worker's resume point and never raise it. This deliberately adopts
+/// CRTC's probabilistic equality contract; the members themselves are never
+/// shared between hashes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CheckpointWorkerSet {
     workers: FxHashSet<WorkerWithDpRank>,
@@ -66,12 +68,6 @@ impl CheckpointWorkerSet {
         removed
     }
 
-    /// Constant-time comparison, subject to the documented collision risk.
-    #[cfg(test)]
-    fn same_members(&self, other: &Self) -> bool {
-        self.workers.len() == other.workers.len() && self.fingerprint == other.fingerprint
-    }
-
     /// Size and fingerprint. Equal signatures mean equal members, subject to
     /// the documented collision risk.
     pub(crate) fn signature(&self) -> (usize, u64) {
@@ -84,17 +80,6 @@ impl Deref for CheckpointWorkerSet {
 
     fn deref(&self) -> &Self::Target {
         &self.workers
-    }
-}
-
-#[cfg(test)]
-impl FromIterator<WorkerWithDpRank> for CheckpointWorkerSet {
-    fn from_iter<T: IntoIterator<Item = WorkerWithDpRank>>(workers: T) -> Self {
-        let mut set = Self::default();
-        for worker in workers {
-            set.insert(worker);
-        }
-        set
     }
 }
 
@@ -164,11 +149,6 @@ enum DeviceMembership {
 }
 
 impl CheckpointPresence {
-    #[cfg(test)]
-    fn update(&mut self, owner: ResidencyOwner, mask: u8) -> DeviceMembership {
-        self.update_counted(owner, mask, &Default::default())
-    }
-
     /// `members` counts, per lower tier, the owners held across all records.
     /// It is raised before a record that gained an owner becomes visible and
     /// lowered after one lost it, under the record's shard guard.
@@ -347,8 +327,9 @@ struct CheckpointDirectory {
     lower_tier_members: LowerTierMembers,
     /// Checkpoints that routing decisions predict, by worker.
     predicted: DashMap<WorkerWithDpRank, Vec<PredictedCheckpoint>, FxBuildHasher>,
-    /// How long a prediction lives, in milliseconds. Zero turns prediction off.
-    prediction_ttl_ms: AtomicU64,
+    /// Set by the first prediction, so a router that never predicts does
+    /// not probe the map on a lookup.
+    predicts: AtomicBool,
 }
 
 /// A checkpoint the router expects a worker to hold soon: the last full block
@@ -361,16 +342,25 @@ struct PredictedCheckpoint {
     expires: Instant,
 }
 
-/// Predictions kept per worker. Only a repeat or a continuation of a recent
-/// prompt can match one, so a few are enough.
-const PREDICTED_PER_WORKER: usize = 8;
+/// Predictions kept per worker, beyond which the oldest is dropped. A
+/// prediction matters from the routing decision until the worker's
+/// checkpoint event arrives, so the bound covers the prompts a worker has in
+/// flight (32 per worker in the runs this was sized for); expired
+/// predictions are dropped first. Not tuned by measurement.
+const PREDICTED_PER_WORKER: usize = 64;
 
 impl CheckpointDirectory {
-    fn predict(&self, worker: WorkerWithDpRank, position: usize, hash: ExternalSequenceBlockHash) {
-        let ttl = self.prediction_ttl_ms.load(Ordering::Relaxed);
-        if ttl == 0 || position == 0 {
+    fn predict(
+        &self,
+        worker: WorkerWithDpRank,
+        position: usize,
+        hash: ExternalSequenceBlockHash,
+        ttl: Duration,
+    ) {
+        if ttl.is_zero() || position == 0 {
             return;
         }
+        self.predicts.store(true, Ordering::Relaxed);
         let now = Instant::now();
         let mut points = self.predicted.entry(worker).or_default();
         points.retain(|point| {
@@ -382,7 +372,7 @@ impl CheckpointDirectory {
         points.push(PredictedCheckpoint {
             position,
             hash,
-            expires: now + Duration::from_millis(ttl),
+            expires: now + ttl,
         });
     }
 
@@ -394,7 +384,7 @@ impl CheckpointDirectory {
         end: usize,
         request_hash_at: impl Fn(usize) -> Option<ExternalSequenceBlockHash>,
     ) -> Option<(usize, ExternalSequenceBlockHash)> {
-        if self.prediction_ttl_ms.load(Ordering::Relaxed) == 0 {
+        if !self.predicts.load(Ordering::Relaxed) {
             return None;
         }
         let points = self.predicted.get(&worker)?;
@@ -408,17 +398,6 @@ impl CheckpointDirectory {
             })
             .map(|point| (point.position, point.hash))
             .max_by_key(|&(position, _)| position)
-    }
-
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Directory-only publication for tests that do not read the owner count.
-    #[cfg(test)]
-    fn publish(&self, owner: ResidencyOwner, updates: Vec<(u64, u8)>) {
-        self.publish_counted(owner, updates, &AtomicUsize::new(0), 1);
     }
 
     /// `device_checkpoints` counts the records whose Device worker set holds
@@ -546,27 +525,6 @@ impl CheckpointDirectory {
     fn tier_has_checkpoints(&self, tier: StorageTier) -> bool {
         self.lower_tier_members.any(tier_index(tier))
     }
-
-    #[cfg(test)]
-    fn with_owners(
-        &self,
-        hash: ExternalSequenceBlockHash,
-        tier: StorageTier,
-        visit: impl FnOnce(&TierOwners),
-    ) -> bool {
-        let owners = {
-            let Some(record) = self.entries.get(&hash.0) else {
-                return false;
-            };
-            let owners = &record.owners[tier_index(tier)];
-            if owners.is_empty() {
-                return false;
-            }
-            owners.clone()
-        };
-        visit(&owners);
-        true
-    }
 }
 
 /// The Device checkpoint records, for an evaluator that settles workers
@@ -583,16 +541,6 @@ impl DeviceRecords<'_> {
         visit: impl FnOnce(&CheckpointWorkerSet),
     ) {
         self.0.visit_device_workers(hash, bits, visit);
-    }
-}
-
-#[cfg(test)]
-fn compare_owners(left: &ResidencyOwner, right: &ResidencyOwner) -> std::cmp::Ordering {
-    match (left, right) {
-        (ResidencyOwner::Worker(left), ResidencyOwner::Worker(right)) => left.cmp(right),
-        (ResidencyOwner::CacheOwner(left), ResidencyOwner::CacheOwner(right)) => left.cmp(right),
-        (ResidencyOwner::Worker(_), ResidencyOwner::CacheOwner(_)) => std::cmp::Ordering::Less,
-        (ResidencyOwner::CacheOwner(_), ResidencyOwner::Worker(_)) => std::cmp::Ordering::Greater,
     }
 }
 
@@ -710,13 +658,6 @@ pub(crate) struct KnownWorkerRead {
 }
 
 impl KnownWorkerRead {
-    #[cfg(test)]
-    pub(crate) fn is_known_worker(&self, worker: WorkerWithDpRank) -> bool {
-        self.registry
-            .owners
-            .contains_key(&ResidencyOwner::worker(worker))
-    }
-
     /// How many checkpoint records currently credit this worker on Device,
     /// and the worker's Device filter bit; `None` for a worker that was
     /// unknown when this view was captured. A zero count is exact; a nonzero
@@ -824,49 +765,6 @@ impl CheckpointReadView {
         self.checkpoints
             .predicted_point(worker, end, request_hash_at)
     }
-
-    /// The callback receives a copy of the current complete owners. All guards
-    /// are released before invoking the callback; separate calls may see newer
-    /// versions.
-    #[cfg(test)]
-    pub fn with_owners(
-        &self,
-        hash: ExternalSequenceBlockHash,
-        tier: StorageTier,
-        visit: impl FnOnce(&FxHashSet<ResidencyOwner>),
-    ) -> bool {
-        self.checkpoints.with_owners(hash, tier, visit)
-    }
-
-    /// Compatibility enumeration for explicitly tracked owners. Unlike the old
-    /// implementation this does not retain checkpoint or shard snapshots.
-    #[cfg(test)]
-    pub fn owners_at(
-        &self,
-        hash: ExternalSequenceBlockHash,
-        tier: StorageTier,
-    ) -> impl Iterator<Item = ResidencyOwner> {
-        let mut owners = Vec::new();
-        self.with_owners(hash, tier, |current| {
-            owners.extend(
-                current
-                    .iter()
-                    .copied()
-                    .filter(|owner| self.layouts.get(owner).is_some_and(Option::is_some)),
-            );
-        });
-        owners.sort_by(compare_owners);
-        owners.into_iter()
-    }
-}
-
-/// A query keeps its own worker set. Matching size and fingerprint reuse that
-/// query-local set; otherwise return an independent copy of this hash's workers.
-#[cfg(test)]
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum CheckpointWorkers {
-    Unchanged,
-    Changed(CheckpointWorkerSet),
 }
 
 #[derive(Debug, Default)]
@@ -892,31 +790,6 @@ impl KvCacheGroupResidency {
         }
     }
 
-    /// Read this hash's complete Device workers. Each record owns
-    /// its set independently. Compare size and fingerprint with the query's
-    /// current set under the shard read guard, copying when they differ. This
-    /// uses the probabilistic equality contract of `CheckpointWorkerSet`.
-    /// The returned set owns its storage; matching runs after all guards drop.
-    #[cfg(test)]
-    pub(crate) fn checkpoint_workers_since(
-        &self,
-        hash: ExternalSequenceBlockHash,
-        previous: Option<&CheckpointWorkerSet>,
-    ) -> Option<CheckpointWorkers> {
-        let record = self.checkpoints.entries.get(&hash.0)?;
-        let workers = &record.device_workers;
-        if workers.is_empty() {
-            return None;
-        }
-        if let Some(previous) = previous
-            && previous.same_members(workers)
-        {
-            debug_assert_eq!(previous.workers, workers.workers);
-            return Some(CheckpointWorkers::Unchanged);
-        }
-        Some(CheckpointWorkers::Changed(workers.clone()))
-    }
-
     /// Visit this hash's complete Device workers in place.
     /// `bits` are the Device filter bits of the workers the caller is looking
     /// for; a record that cannot hold any of them is skipped without a
@@ -933,30 +806,6 @@ impl KvCacheGroupResidency {
 
     pub(crate) fn device_records(&self) -> DeviceRecords<'_> {
         DeviceRecords(&self.checkpoints)
-    }
-
-    #[cfg(test)]
-    fn checkpoint_workers(
-        &self,
-        hash: ExternalSequenceBlockHash,
-    ) -> Option<FxHashSet<WorkerWithDpRank>> {
-        match self.checkpoint_workers_since(hash, None)? {
-            CheckpointWorkers::Changed(workers) => Some(workers.workers),
-            CheckpointWorkers::Unchanged => unreachable!("no prior query set was supplied"),
-        }
-    }
-
-    #[cfg(test)]
-    fn with_checkpoint_workers(
-        &self,
-        hash: ExternalSequenceBlockHash,
-        visit: impl FnOnce(&FxHashSet<WorkerWithDpRank>),
-    ) -> bool {
-        let Some(workers) = self.checkpoint_workers(hash) else {
-            return false;
-        };
-        visit(&workers);
-        true
     }
 
     pub fn read_view(&self) -> CheckpointReadView {
@@ -1284,25 +1133,19 @@ impl KvCacheGroupResidency {
             .contains_key(&ResidencyOwner::worker(worker))
     }
 
-    /// Let a routing decision predict a checkpoint for `ttl`, the lifetime of
-    /// the predict-on-route overlay. `None` turns prediction off, the default.
-    pub fn set_prediction_ttl(&self, ttl: Option<Duration>) {
-        let millis = ttl.map_or(0, |ttl| ttl.as_millis().min(u128::from(u64::MAX)) as u64);
-        self.checkpoints
-            .prediction_ttl_ms
-            .store(millis, Ordering::Relaxed);
-    }
-
     /// A hybrid worker that was just routed a prompt of `position` full blocks
-    /// ending at `hash` is expected to keep a checkpoint there.
+    /// ending at `hash` is expected to keep a checkpoint there. The
+    /// prediction lives for `ttl`, the lifetime of the predict-on-route
+    /// overlay that holds the predicted blocks beside it.
     pub fn predict_checkpoint(
         &self,
         worker: WorkerWithDpRank,
         position: usize,
         hash: ExternalSequenceBlockHash,
+        ttl: Duration,
     ) {
         if self.is_hybrid(worker) {
-            self.checkpoints.predict(worker, position, hash);
+            self.checkpoints.predict(worker, position, hash, ttl);
         }
     }
 }
@@ -1311,6 +1154,42 @@ impl KvCacheGroupResidency {
 mod tests {
     use super::*;
     use crate::prelude::KvCacheRemoveData;
+
+    // Shortcuts for tests that build a record or the directory by hand.
+    impl FromIterator<WorkerWithDpRank> for CheckpointWorkerSet {
+        fn from_iter<T: IntoIterator<Item = WorkerWithDpRank>>(workers: T) -> Self {
+            let mut set = Self::default();
+            for worker in workers {
+                set.insert(worker);
+            }
+            set
+        }
+    }
+
+    impl CheckpointPresence {
+        fn update(&mut self, owner: ResidencyOwner, mask: u8) -> DeviceMembership {
+            self.update_counted(owner, mask, &Default::default())
+        }
+    }
+
+    impl CheckpointDirectory {
+        fn is_empty(&self) -> bool {
+            self.entries.is_empty()
+        }
+
+        /// Directory-only publication for tests that do not read the owner count.
+        fn publish(&self, owner: ResidencyOwner, updates: Vec<(u64, u8)>) {
+            self.publish_counted(owner, updates, &AtomicUsize::new(0), 1);
+        }
+    }
+
+    impl KnownWorkerRead {
+        fn is_known_worker(&self, worker: WorkerWithDpRank) -> bool {
+            self.registry
+                .owners
+                .contains_key(&ResidencyOwner::worker(worker))
+        }
+    }
 
     fn checkpoint(worker: WorkerWithDpRank, tier: StorageTier, hash: u64) -> RouterEvent {
         RouterEvent::with_storage_tier(
@@ -1336,6 +1215,52 @@ mod tests {
         })
     }
 
+    fn compare_owners(left: &ResidencyOwner, right: &ResidencyOwner) -> std::cmp::Ordering {
+        match (left, right) {
+            (ResidencyOwner::Worker(left), ResidencyOwner::Worker(right)) => left.cmp(right),
+            (ResidencyOwner::CacheOwner(left), ResidencyOwner::CacheOwner(right)) => {
+                left.cmp(right)
+            }
+            (ResidencyOwner::Worker(_), ResidencyOwner::CacheOwner(_)) => std::cmp::Ordering::Less,
+            (ResidencyOwner::CacheOwner(_), ResidencyOwner::Worker(_)) => {
+                std::cmp::Ordering::Greater
+            }
+        }
+    }
+
+    /// The owners the view tracks that hold a checkpoint at `hash` on `tier`,
+    /// in a fixed order, read through the production reader.
+    fn owners_at(
+        view: &CheckpointReadView,
+        hash: ExternalSequenceBlockHash,
+        tier: StorageTier,
+    ) -> std::vec::IntoIter<ResidencyOwner> {
+        let mut owners = Vec::new();
+        view.visit_owners(hash, tier, |current| {
+            owners.extend(
+                current
+                    .iter()
+                    .copied()
+                    .filter(|owner| view.layouts.get(owner).is_some_and(Option::is_some)),
+            );
+        });
+        owners.sort_by(compare_owners);
+        owners.into_iter()
+    }
+
+    /// The Device workers of `hash`, read through the production reader with
+    /// every filter bit set.
+    fn device_workers(
+        table: &KvCacheGroupResidency,
+        hash: ExternalSequenceBlockHash,
+    ) -> Option<FxHashSet<WorkerWithDpRank>> {
+        let mut workers = None;
+        table.visit_checkpoint_workers(hash, u64::MAX, |current| {
+            workers = Some(current.workers.clone());
+        });
+        workers
+    }
+
     fn has_checkpoint(
         table: &KvCacheGroupResidency,
         owner: ResidencyOwner,
@@ -1344,8 +1269,7 @@ mod tests {
     ) -> bool {
         let mut view = table.read_view();
         view.track_owner(owner);
-        view.owners_at(ExternalSequenceBlockHash(hash), tier)
-            .any(|candidate| candidate == owner)
+        owners_at(&view, ExternalSequenceBlockHash(hash), tier).any(|candidate| candidate == owner)
     }
 
     /// One owner through its life: announced without a checkpoint, dumped and
@@ -1434,8 +1358,7 @@ mod tests {
         let mut declared = table.read_view();
         assert!(declared.track_owner(owners[0]).unwrap().complete_layout);
         assert!(
-            declared
-                .owners_at(hash, StorageTier::Device)
+            owners_at(&declared, hash, StorageTier::Device)
                 .next()
                 .is_none()
         );
@@ -1454,13 +1377,11 @@ mod tests {
             view.track_owner(owner);
         }
         assert_eq!(
-            view.owners_at(hash, StorageTier::Device)
-                .collect::<Vec<_>>(),
+            owners_at(&view, hash, StorageTier::Device).collect::<Vec<_>>(),
             owners
         );
         assert_eq!(
-            view.owners_at(hash, StorageTier::HostPinned)
-                .collect::<Vec<_>>(),
+            owners_at(&view, hash, StorageTier::HostPinned).collect::<Vec<_>>(),
             [owners[0]]
         );
 
@@ -1473,25 +1394,22 @@ mod tests {
         table.apply(&removal);
         table.apply(&removal);
         assert_eq!(
-            view.owners_at(hash, StorageTier::Device)
-                .collect::<Vec<_>>(),
+            owners_at(&view, hash, StorageTier::Device).collect::<Vec<_>>(),
             [owners[1]]
         );
         assert_eq!(
-            view.owners_at(hash, StorageTier::HostPinned)
-                .collect::<Vec<_>>(),
+            owners_at(&view, hash, StorageTier::HostPinned).collect::<Vec<_>>(),
             [owners[0]]
         );
 
         // Retiring one rank leaves the other's checkpoints.
         table.remove_worker_rank(first);
         assert_eq!(
-            view.owners_at(hash, StorageTier::Device)
-                .collect::<Vec<_>>(),
+            owners_at(&view, hash, StorageTier::Device).collect::<Vec<_>>(),
             [owners[1]]
         );
         assert!(
-            view.owners_at(hash, StorageTier::HostPinned)
+            owners_at(&view, hash, StorageTier::HostPinned)
                 .next()
                 .is_none()
         );
@@ -1525,8 +1443,7 @@ mod tests {
         let mut unsupported = table.read_view();
         assert!(!unsupported.track_owner(owner).unwrap().complete_layout);
         assert!(
-            unsupported
-                .owners_at(hash, StorageTier::Device)
+            owners_at(&unsupported, hash, StorageTier::Device)
                 .next()
                 .is_none()
         );
@@ -1566,7 +1483,7 @@ mod tests {
         assert!(view.layout(ResidencyOwner::worker(a)).is_none());
         view.track_owner(ResidencyOwner::worker(a));
         assert_eq!(
-            view.owners_at(ExternalSequenceBlockHash(11), StorageTier::Device)
+            owners_at(&view, ExternalSequenceBlockHash(11), StorageTier::Device)
                 .collect::<Vec<_>>()
                 .as_slice(),
             &[ResidencyOwner::worker(a)]
@@ -1574,7 +1491,7 @@ mod tests {
         assert!(view.layout(ResidencyOwner::worker(b)).is_none());
         view.track_owner(ResidencyOwner::worker(b));
         assert_eq!(
-            view.owners_at(ExternalSequenceBlockHash(11), StorageTier::Device)
+            owners_at(&view, ExternalSequenceBlockHash(11), StorageTier::Device)
                 .collect::<Vec<_>>()
                 .as_slice(),
             &[ResidencyOwner::worker(a), ResidencyOwner::worker(b)]
@@ -1626,9 +1543,12 @@ mod tests {
             Some(cache_owner)
         );
         view.track_owner(worker_owner);
-        let owners = view
-            .owners_at(ExternalSequenceBlockHash(11), StorageTier::HostPinned)
-            .collect::<Vec<_>>();
+        let owners = owners_at(
+            &view,
+            ExternalSequenceBlockHash(11),
+            StorageTier::HostPinned,
+        )
+        .collect::<Vec<_>>();
         assert_eq!(owners.len(), 2);
         assert!(owners.contains(&cache_owner));
         assert!(owners.contains(&worker_owner));
@@ -1652,10 +1572,13 @@ mod tests {
         cleared.track_owner(worker_owner);
         assert!(cleared.layout(cache_owner).unwrap().complete_layout);
         assert_eq!(
-            cleared
-                .owners_at(ExternalSequenceBlockHash(11), StorageTier::HostPinned)
-                .collect::<Vec<_>>()
-                .as_slice(),
+            owners_at(
+                &cleared,
+                ExternalSequenceBlockHash(11),
+                StorageTier::HostPinned
+            )
+            .collect::<Vec<_>>()
+            .as_slice(),
             &[worker_owner]
         );
     }
@@ -1747,82 +1670,6 @@ mod tests {
         record.update(other_owner, 0);
         assert!(record.is_empty());
         assert_eq!(record.device_workers, CheckpointWorkerSet::default());
-    }
-
-    #[test]
-    fn checkpoint_worker_changes_distinguish_equal_counts_and_dp_ranks() {
-        let table = KvCacheGroupResidency::new();
-        let first = WorkerWithDpRank::new(7, 0);
-        let other_rank = WorkerWithDpRank::new(7, 1);
-        let hash = ExternalSequenceBlockHash(11);
-        let previous = CheckpointWorkerSet::from_iter([first]);
-        assert_eq!(table.checkpoint_workers_since(hash, Some(&previous)), None);
-
-        table.apply(&checkpoint(first, StorageTier::Device, hash.0));
-        assert_eq!(
-            table.checkpoint_workers_since(hash, Some(&previous)),
-            Some(CheckpointWorkers::Unchanged)
-        );
-        let same_size_different_members = CheckpointWorkerSet::from_iter([other_rank]);
-        assert_eq!(
-            table.checkpoint_workers_since(hash, Some(&same_size_different_members)),
-            Some(CheckpointWorkers::Changed(previous.clone()))
-        );
-
-        table.clear_worker(first);
-        assert_eq!(table.checkpoint_workers_since(hash, Some(&previous)), None);
-        table.apply(&checkpoint(other_rank, StorageTier::Device, hash.0));
-        assert_eq!(
-            table.checkpoint_workers_since(hash, Some(&previous)),
-            Some(CheckpointWorkers::Changed(same_size_different_members))
-        );
-        assert_eq!(previous.workers, FxHashSet::from_iter([first]));
-    }
-
-    #[test]
-    fn equal_checkpoint_records_and_query_sets_mutate_independently() {
-        let table = KvCacheGroupResidency::new();
-        let first = WorkerWithDpRank::new(7, 0);
-        let second = WorkerWithDpRank::new(8, 0);
-        let first_hash = ExternalSequenceBlockHash(11);
-        let second_hash = ExternalSequenceBlockHash(22);
-        for worker in [first, second] {
-            table.checkpoints.publish(
-                ResidencyOwner::worker(worker),
-                vec![(first_hash.0, 1), (second_hash.0, 1)],
-            );
-        }
-        let mut captured =
-            CheckpointWorkerSet::from_iter(table.checkpoint_workers(first_hash).unwrap());
-        assert_eq!(
-            table.checkpoint_workers_since(second_hash, Some(&captured)),
-            Some(CheckpointWorkers::Unchanged)
-        );
-
-        table
-            .checkpoints
-            .publish(ResidencyOwner::worker(second), vec![(first_hash.0, 0)]);
-        assert_eq!(
-            table.checkpoint_workers_since(first_hash, Some(&captured)),
-            Some(CheckpointWorkers::Changed(CheckpointWorkerSet::from_iter(
-                [first]
-            )))
-        );
-        assert_eq!(
-            table.checkpoint_workers_since(second_hash, Some(&captured)),
-            Some(CheckpointWorkers::Unchanged)
-        );
-
-        // Query-local mutation cannot alter either record's independently owned set.
-        captured.remove(&first);
-        assert_eq!(
-            table.checkpoint_workers(first_hash).unwrap(),
-            FxHashSet::from_iter([first])
-        );
-        assert_eq!(
-            table.checkpoint_workers(second_hash).unwrap(),
-            FxHashSet::from_iter([first, second])
-        );
     }
 
     #[test]
@@ -1955,99 +1802,6 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_snapshot_readers_share_the_shard_lock() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        let table = Arc::new(KvCacheGroupResidency::new());
-        let worker = WorkerWithDpRank::new(7, 0);
-        let owner = ResidencyOwner::worker(worker);
-        let hash = ExternalSequenceBlockHash(11);
-        table.apply(&checkpoint(worker, StorageTier::Device, hash.0));
-        let reader = table.checkpoints.entries.get(&hash.0).unwrap();
-        let (send, receive) = mpsc::channel();
-        let shared = table.clone();
-        let thread = std::thread::spawn(move || {
-            assert_eq!(
-                shared.checkpoint_workers(hash).unwrap(),
-                FxHashSet::from_iter([worker])
-            );
-            let found = shared
-                .checkpoints
-                .with_owners(hash, StorageTier::Device, |owners| {
-                    assert_eq!(owners.len(), 1);
-                    assert!(owners.contains(&owner));
-                });
-            send.send(found).unwrap();
-        });
-        let result = receive.recv_timeout(Duration::from_secs(5));
-        drop(reader);
-        thread.join().unwrap();
-        assert!(result.expect("snapshot readers of the same shard must coexist"));
-    }
-
-    #[test]
-    fn held_workers_snapshot_does_not_block_updates_or_change_its_contents() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-        let table = Arc::new(KvCacheGroupResidency::new());
-        let first = WorkerWithDpRank::new(7, 0);
-        let second = WorkerWithDpRank::new(8, 0);
-        let hash = ExternalSequenceBlockHash(11);
-        table.apply(&checkpoint(first, StorageTier::Device, 11));
-        let captured = table.checkpoint_workers(hash).unwrap();
-        let (send, receive) = mpsc::channel();
-        let shared = table.clone();
-        let thread = std::thread::spawn(move || {
-            shared.apply(&checkpoint(second, StorageTier::Device, 11));
-            send.send(()).unwrap();
-        });
-        let result = receive.recv_timeout(Duration::from_secs(5));
-        thread.join().unwrap();
-        result.expect("retaining a worker snapshot must not block its writer");
-        assert_eq!(captured, FxHashSet::from_iter([first]));
-        assert_eq!(
-            table.checkpoint_workers(hash).unwrap(),
-            FxHashSet::from_iter([first, second])
-        );
-    }
-
-    #[test]
-    fn owner_and_worker_snapshot_callbacks_run_after_unlocking() {
-        let table = KvCacheGroupResidency::new();
-        let first = WorkerWithDpRank::new(7, 0);
-        let second = WorkerWithDpRank::new(8, 0);
-        let hash = ExternalSequenceBlockHash(11);
-        table.apply(&checkpoint(first, StorageTier::Device, 11));
-        assert!(table.with_checkpoint_workers(hash, |workers| {
-            assert!(matches!(
-                table.checkpoints.entries.try_get_mut(&hash.0),
-                dashmap::try_result::TryResult::Present(_)
-            ));
-            table.apply(&checkpoint(second, StorageTier::Device, 11));
-            assert_eq!(workers, &FxHashSet::from_iter([first]));
-        }));
-        assert!(
-            table
-                .read_view()
-                .with_owners(hash, StorageTier::Device, |owners| {
-                    assert!(matches!(
-                        table.checkpoints.entries.try_get_mut(&hash.0),
-                        dashmap::try_result::TryResult::Present(_)
-                    ));
-                    assert_eq!(owners.len(), 2);
-                    table.clear_worker(first);
-                    assert_eq!(owners.len(), 2);
-                    assert!(owners.contains(&ResidencyOwner::worker(first)));
-                })
-        );
-        assert_eq!(
-            table.checkpoint_workers(hash).unwrap(),
-            FxHashSet::from_iter([second])
-        );
-    }
-
-    #[test]
     fn concurrent_delete_readd_preserves_shared_and_independent_memberships() {
         use std::sync::Barrier;
         let directory = Arc::new(CheckpointDirectory::default());
@@ -2104,16 +1858,14 @@ mod tests {
         table.apply(&checkpoint(worker, StorageTier::Device, 11));
         let mut view = table.read_view();
         view.track_owner(owner);
-        let mut retained_workers = None;
-        table.with_checkpoint_workers(hash, |workers| retained_workers = Some(workers.clone()));
+        let retained_workers = device_workers(&table, hash);
         table.clear_worker(worker);
-        assert!(view.owners_at(hash, StorageTier::Device).next().is_none());
+        assert!(owners_at(&view, hash, StorageTier::Device).next().is_none());
         assert!(table.checkpoints.is_empty());
         assert!(retained_workers.unwrap().contains(&worker));
         table.apply(&checkpoint(worker, StorageTier::Device, 11));
         assert_eq!(
-            view.owners_at(hash, StorageTier::Device)
-                .collect::<Vec<_>>(),
+            owners_at(&view, hash, StorageTier::Device).collect::<Vec<_>>(),
             vec![owner]
         );
     }
@@ -2140,7 +1892,7 @@ mod tests {
         assert!(known.is_known_worker(worker));
         assert!(!view.track_owner(owner).unwrap().complete_layout);
         assert!(
-            view.owners_at(ExternalSequenceBlockHash(11), StorageTier::Device)
+            owners_at(&view, ExternalSequenceBlockHash(11), StorageTier::Device)
                 .next()
                 .is_none()
         );
@@ -2207,7 +1959,7 @@ mod tests {
         }
         barrier.wait();
         for _ in 0..256 {
-            table.with_checkpoint_workers(ExternalSequenceBlockHash(11), |_| {});
+            table.visit_checkpoint_workers(ExternalSequenceBlockHash(11), u64::MAX, |_| {});
         }
         for writer in writers {
             writer.join().unwrap();
@@ -2239,7 +1991,7 @@ mod tests {
             });
             barrier.wait();
             for hash in 0..256 {
-                table.with_checkpoint_workers(ExternalSequenceBlockHash(hash), |_| {});
+                table.visit_checkpoint_workers(ExternalSequenceBlockHash(hash), u64::MAX, |_| {});
             }
         });
         table.remove_worker_rank(worker);
@@ -2302,8 +2054,12 @@ mod tests {
             let mut view = presence.read_view();
             let owner = stored.residency_owner().unwrap();
             view.track_owner(owner);
-            view.owners_at(ExternalSequenceBlockHash(333), StorageTier::HostPinned)
-                .any(|known| known == owner)
+            owners_at(
+                &view,
+                ExternalSequenceBlockHash(333),
+                StorageTier::HostPinned,
+            )
+            .any(|known| known == owner)
         };
         assert!(has_checkpoint());
         let removed = normalizer

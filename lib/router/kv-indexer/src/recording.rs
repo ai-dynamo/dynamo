@@ -175,24 +175,26 @@ impl Indexer {
     ) {
         let (Self::Single {
             lower_tier,
-            approx: Some(_),
+            approx: Some(side),
             ..
         }
         | Self::Concurrent {
             lower_tier,
-            approx: Some(_),
+            approx: Some(side),
             ..
         }) = self
         else {
             return;
         };
-        let Some(&last) = sequence_hashes.last() else {
+        // The prediction lives as long as the predicted blocks beside it.
+        let (Some(&last), Some(ttl)) = (sequence_hashes.last(), side.ttl()) else {
             return;
         };
         lower_tier.group_residency().predict_checkpoint(
             worker,
             sequence_hashes.len(),
             ExternalSequenceBlockHash(last),
+            ttl,
         );
     }
 

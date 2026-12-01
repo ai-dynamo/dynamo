@@ -198,8 +198,8 @@ impl ConcurrentRadixTreeCompressed {
                 walk_result.prev_edge_last_hash,
                 details,
             ) {
-                Ok(()) => return,
-                Err(workers) => active = workers,
+                None => return,
+                Some(workers) => active = workers,
             }
         }
         for worker in &active {
