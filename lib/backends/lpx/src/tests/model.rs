@@ -27,7 +27,6 @@ fn assert_rejected(
     }
 }
 
-/// Options for an engine at a fixed endpoint, with `worker` applied.
 fn with_worker(worker: impl FnOnce(&mut WorkerConfig)) -> LpxEngineOptions {
     let mut options = options("127.0.0.1:50051");
     worker(&mut options.worker);
