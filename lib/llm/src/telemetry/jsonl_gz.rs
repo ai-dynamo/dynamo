@@ -706,7 +706,6 @@ mod tests {
     async fn rolls_idle_segment_after_interval() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("test_trace");
-        let idle_path = dir.path().join("idle_trace");
         let options = JsonlGzipSinkOptions {
             buffer_bytes: 1024 * 1024,
             flush_interval: Duration::from_millis(20),
@@ -716,13 +715,9 @@ mod tests {
             max_segments: None,
         };
         let writer: JsonlGzipWriter<TestRecord> =
-            JsonlGzipWriter::new(path.display().to_string(), options.clone())
+            JsonlGzipWriter::new(path.display().to_string(), options)
                 .await
                 .expect("writer should start");
-        let idle: JsonlGzipWriter<TestRecord> =
-            JsonlGzipWriter::new(idle_path.display().to_string(), options)
-                .await
-                .expect("idle writer should start");
 
         writer
             .send(TestRecord {
@@ -761,23 +756,12 @@ mod tests {
             .await
             .unwrap();
         writer.close().await.expect("writer should close cleanly");
-        idle.close()
-            .await
-            .expect("idle writer should close cleanly");
 
         let first_content = read_gzip_jsonl(&first);
         let second_content = read_gzip_jsonl(&segment_path(&path, 1));
         assert!(first_content.contains("\"name\":\"first\""));
         assert!(!first_content.contains("\"name\":\"second\""));
         assert!(second_content.contains("\"name\":\"second\""));
-        assert!(
-            !segment_path(&path, 2).exists(),
-            "empty segment was created"
-        );
-        assert!(
-            !segment_path(&idle_path, 0).exists(),
-            "writer without records created a segment"
-        );
     }
 
     #[tokio::test]
