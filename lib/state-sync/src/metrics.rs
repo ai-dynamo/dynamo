@@ -6,7 +6,9 @@
 //! - [`WorkerLoadMetrics`]: Per-worker active decode blocks, prefill tokens, and
 //!   active requests by request phase.
 //!   Registered on the frontend's own `prometheus::Registry` (default port 8000).
-//!   Populated by `KvWorkerMonitor` in the frontend when receiving ActiveLoad events.
+//!   Populated by `SenderLoadSink` in `dynamo_llm::kv_router::embedded` from local
+//!   `ActiveSequencesMultiWorker` load updates, and cleaned up by `KvWorkerMonitor` when workers
+//!   disappear.
 //!   - Frontend (aggregated and disaggregated): available on default port 8000
 //!   - Standalone router (`python -m dynamo.router`): not created (frontend-only)
 //!
