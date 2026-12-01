@@ -93,6 +93,8 @@ flag, toolchain pin) and write the engine.
 
 ## Implementing a New Backend
 
+This section shows the one-crate layout of a standalone or out-of-tree backend, as in [`examples/mocker`](examples/mocker/). An engine in this repository is a library crate under `lib/backends/<backend>/`, with its command line in a separate binary crate: follow "Adding a New Engine" in [`AGENTS.md`](AGENTS.md).
+
 Implement the `LLMEngine` trait on your engine struct, expose an
 inherent `from_args`, and write a three-line `main.rs`:
 
