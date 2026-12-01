@@ -518,9 +518,13 @@ pub async fn abort(client: &mut Client, rid: &str, timeout: Duration) -> Result<
         rid: rid.to_string(),
         abort_all: false,
     };
-    rpc_with_deadline("Abort", Instant::now() + timeout, client.abort(request))
-        .await
-        .map(|response| response.into_inner().success)
+    // `timeout`, not a deadline: a timeout the clock cannot represent must
+    // not panic here, on the request path.
+    deadline_result(
+        "Abort",
+        tokio::time::timeout(timeout, client.abort(request)).await,
+    )
+    .map(|response| response.into_inner().success)
 }
 
 /// The Abort RPC on one connection. It also cancels requests opened through
@@ -913,6 +917,17 @@ mod tests {
             error.to_string().contains("within the startup deadline"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_abort_timeout_past_the_clocks_range_does_not_panic() {
+        // `now + Duration::MAX` overflows. The RPC still runs, and fails here
+        // because nothing listens at the endpoint.
+        let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let mut client = super::client_from_channel(channel);
+        super::abort(&mut client, "rid", Duration::MAX)
+            .await
+            .unwrap_err();
     }
 
     #[tokio::test]
