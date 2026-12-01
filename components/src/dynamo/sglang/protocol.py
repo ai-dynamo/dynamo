@@ -181,6 +181,7 @@ class SglangMultimodalRequest(BaseModel):
 
 
 class DisaggSglangMultimodalRequest(BaseModel):
+    score_rid: str | None = None
     request: SglangMultimodalRequest
     sampling_params: dict
     data_parallel_rank: Optional[int] = None
