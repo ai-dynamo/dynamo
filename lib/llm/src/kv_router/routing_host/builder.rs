@@ -32,11 +32,11 @@ use super::{HostedOccupancy, RoutingHost, RoutingPolicy};
 use crate::{
     kv_router::{KvRouter, RoutingLoadContext, metrics::RouterRequestMetrics},
     lora::{LoadEstimator, LoraFilter},
-    preprocessor::PreprocessedRequest,
-    protocols::common::llm_backend::LLMEngineOutput,
     routing_policy::HostedCandidatePolicy,
     session_affinity::AffinityCoordinator,
 };
+use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 
 /// The transport a [`RoutingHost`] sends through.
 type LlmPushRouter = PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>;

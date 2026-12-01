@@ -2323,6 +2323,8 @@ class LoRADownloader:
 class MediaDecoder:
     """Media decoder for image and video preprocessing."""
 
+    apply_exif_orientation: bool
+
     def __init__(self) -> None: ...
     def enable_image(self, decoder_options: Dict[str, Any]) -> None: ...
 

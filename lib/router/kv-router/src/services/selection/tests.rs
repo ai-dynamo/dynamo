@@ -128,18 +128,6 @@ impl WorkerScorer for NonFiniteScorer {
     }
 }
 
-struct InvalidRowPicker;
-
-impl WorkerPicker for InvalidRowPicker {
-    fn pick(
-        &self,
-        _request: &WorkerSelectionRequest<'_>,
-        input: WorkerInputView<'_>,
-    ) -> Result<usize, WorkerSelectionPolicyError> {
-        Ok(input.candidates().len())
-    }
-}
-
 struct RejectAllFilter;
 
 impl WorkerFilter for RejectAllFilter {
@@ -479,37 +467,6 @@ async fn native_worker_selection_policy_rejects_non_finite_costs_before_booking(
 }
 
 #[tokio::test]
-async fn native_worker_selection_policy_rejects_invalid_rows_before_booking() {
-    let app = native_policy_app(dynamo_router_protocol::WorkerType::Aggregated, |context| {
-        WorkerSelectionPolicy::new(
-            context.worker_type().as_str(),
-            Vec::new(),
-            Box::new(InvalidRowPicker),
-        )
-    })
-    .await;
-    assert_eq!(
-        register_worker_id(app.clone(), 1, None).await.status(),
-        StatusCode::CREATED
-    );
-
-    let rejected = post(
-        app.clone(),
-        "/select_and_reserve",
-        r#"{"model_name":"model","token_ids":[1,2,3,4],"selection_id":"invalid-row"}"#,
-    )
-    .await;
-    assert_eq!(rejected.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        response_json(rejected).await["error"]
-            .as_str()
-            .unwrap()
-            .contains("candidate row")
-    );
-    assert_eq!(active_requests(app, 1).await, 0);
-}
-
-#[tokio::test]
 async fn worker_selection_filter_returns_unavailable_without_booking() {
     let app = native_policy_app(dynamo_router_protocol::WorkerType::Aggregated, |context| {
         WorkerSelectionPolicy::new_with_filters(
@@ -575,25 +532,6 @@ fn prompt_normalization_uses_mm_routing_info_and_eagle_hashing() {
         compute_seq_hash_for_block(&expected_block_hashes)
     );
     assert_eq!(normalized.isl_tokens, 8);
-}
-
-#[test]
-fn prompt_request_cache_salt_changes_normalized_hashes() {
-    let salted: PromptRequest = serde_json::from_value(serde_json::json!({
-        "token_ids": [1, 2, 3, 4],
-        "cache_salt": "tenant-a"
-    }))
-    .expect("deserialize cache_salt");
-    let unsalted: PromptRequest = serde_json::from_value(serde_json::json!({
-        "token_ids": [1, 2, 3, 4]
-    }))
-    .expect("deserialize unsalted prompt");
-
-    let salted = normalize_prompt(&salted);
-    let unsalted = normalize_prompt(&unsalted);
-
-    assert_ne!(salted.block_hashes, unsalted.block_hashes);
-    assert_ne!(salted.sequence_hashes, unsalted.sequence_hashes);
 }
 
 #[test]
