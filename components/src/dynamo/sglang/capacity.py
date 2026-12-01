@@ -7,11 +7,8 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from dynamo.common.constants import MAX_LOGPROBS_RUNTIME_KEY
 from dynamo.common.native_offloading import native_offloading_capacity
-
-# Must match `MAX_LOGPROBS_RUNTIME_KEY` in
-# `lib/llm/src/local_model/runtime_config.rs`.
-MAX_LOGPROBS_RUNTIME_KEY = "max_logprobs"
 
 # Default `max_top_logprobs_num` of SGLang's
 # `sglang.srt.disaggregation.utils.MetadataBuffers`. The prefill leg raises

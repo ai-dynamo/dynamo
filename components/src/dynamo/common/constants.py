@@ -12,6 +12,10 @@ IMAGE_FETCH_ERROR_MESSAGES: Final = {
     404: "Image download returned HTTP 404. Verify the image URL or resend the image data before retrying.",
 }
 
+# Must match `MAX_LOGPROBS_RUNTIME_KEY` in
+# `lib/llm/src/local_model/runtime_config.rs`.
+MAX_LOGPROBS_RUNTIME_KEY = "max_logprobs"
+
 # TODO: Rename these constants and wire values with the matching KVCC names.
 KV_HINT_TRANSFER_CAPABILITY_KEY = "router_hint"
 KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY = "router_hint_worker_type"

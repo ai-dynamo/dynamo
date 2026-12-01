@@ -9,9 +9,9 @@ from unittest.mock import Mock
 
 import pytest
 
+from dynamo.common.constants import MAX_LOGPROBS_RUNTIME_KEY
 from dynamo.common.token_budget import TOKEN_BUDGET_RUNTIME_KEY, TokenBudget
 from dynamo.sglang.capacity import (
-    MAX_LOGPROBS_RUNTIME_KEY,
     SGLANG_DISAGG_MAX_TOP_LOGPROBS,
     get_hicache_native_offloading_capacity,
     get_spec_decode_runtime_data,
@@ -213,31 +213,19 @@ def test_token_budget_matches_sglang_policy(
     assert _get_token_budget(engine, server_args) == expected
 
 
-@pytest.mark.parametrize(
-    "disaggregation_mode, vocab_size, expected",
-    [
-        (None, 32000, 32000),
-        ("null", 32000, 32000),
-        ("prefill", 32000, SGLANG_DISAGG_MAX_TOP_LOGPROBS),
-        ("decode", 32000, SGLANG_DISAGG_MAX_TOP_LOGPROBS),
-        ("prefill", 100, 100),
-    ],
-)
-def test_sglang_max_logprobs_matches_engine_limit(
-    disaggregation_mode, vocab_size, expected
-):
+def test_sglang_disagg_max_logprobs_keeps_vocab_below_cap():
+    # Registration tests cover the vocabulary and the cap; this covers a
+    # vocabulary smaller than the disaggregation cap.
     runtime_config = SimpleNamespace(set_engine_specific=Mock())
     engine = SimpleNamespace(
-        tokenizer_manager=SimpleNamespace(
-            model_config=SimpleNamespace(vocab_size=vocab_size)
-        )
+        tokenizer_manager=SimpleNamespace(model_config=SimpleNamespace(vocab_size=100))
     )
-    server_args = SimpleNamespace(disaggregation_mode=disaggregation_mode)
+    server_args = SimpleNamespace(disaggregation_mode="prefill")
 
     publish_sglang_max_logprobs(runtime_config, engine, server_args)
 
     runtime_config.set_engine_specific.assert_called_once_with(
-        MAX_LOGPROBS_RUNTIME_KEY, json.dumps(expected)
+        MAX_LOGPROBS_RUNTIME_KEY, json.dumps(100)
     )
 
 
