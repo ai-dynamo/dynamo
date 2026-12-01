@@ -8,15 +8,19 @@ use std::sync::LazyLock;
 
 use crate::preprocessor::mistral_grammar::CallMode;
 use crate::preprocessor::structural_tag::{
-    SelectedStructuralTagBuilder, is_beam_parser, requires_native_tool_call_format,
+    SelectedStructuralTagBuilder, requires_native_tool_call_format,
 };
-use crate::preprocessor::{OpenAIPreprocessor, PreprocessedRequest, PromptReasoningPrefill};
-use crate::protocols::openai::chat_completions::{NvCreateChatCompletionRequest, unified_parser};
-use crate::protocols::openai::common_ext::CommonExtProvider;
-use crate::protocols::openai::tools::{
+use crate::preprocessor::{OpenAIPreprocessor, PromptReasoningPrefill};
+use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+use dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::is_beam_parser;
+#[cfg(test)]
+use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
+use dynamo_frontend_protocols::openai::common_ext::CommonExtProvider;
+use dynamo_frontend_protocols::openai::tools::{
     ToolChoiceGuidance, get_tool_choice_guidance_from_tools, validate_openai_tool_choice,
 };
-use crate::protocols::openai::{GuidedToolConstraint, validate};
+use dynamo_frontend_protocols::openai::{GuidedToolConstraint, validate};
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 
 use dynamo_parsers::tool_calling::{ToolChoice, ToolDefinition};
 use dynamo_protocols::types::{
@@ -687,7 +691,7 @@ fn beam_turn_structural_tag(
         PromptChannel, StructuralTagContext, StructuralTagSchemaMode, StructuralTagToolChoice,
     };
     let builder = dynamo_parsers_v2::structural_tag_builder_for_family(
-        crate::protocols::openai::chat_completions::unified_parser::BEAM_UNIFIED_FAMILY,
+        dynamo_model_card::parser_family::BEAM_UNIFIED_FAMILY,
     )?;
     let v2_tools: Vec<dynamo_parsers_v2::Tool> = tools
         .iter()
@@ -941,7 +945,7 @@ fn forced_choice_keeps_native_format(
     requires_native_tool_call_format(tool_call_parser, tool_choice)
         || requires_native_tool_call_format(reasoning_parser, tool_choice)
         || (matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_))
-            && unified_family == Some(unified_parser::MISTRAL_UNIFIED_FAMILY))
+            && unified_family == Some(dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY))
 }
 
 /// Whether either configured parser selects the Muse Spark native grammar.
@@ -949,10 +953,8 @@ pub(super) fn uses_muse_spark_parser(
     tool_call_parser: Option<&str>,
     reasoning_parser: Option<&str>,
 ) -> bool {
-    crate::protocols::openai::chat_completions::unified_parser::configured_family(
-        tool_call_parser,
-        reasoning_parser,
-    ) == Some("muse_spark")
+    dynamo_model_card::parser_family::configured_family(tool_call_parser, reasoning_parser)
+        == Some("muse_spark")
 }
 
 /// Map a forced `tool_choice` onto the guided-JSON parser constraint for its grammar.
@@ -977,11 +979,11 @@ mod tests {
     use std::{path::PathBuf, sync::Arc};
 
     use super::*;
-    use crate::local_model::runtime_config::{
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_model_card::local_model::runtime_config::{
         LLGUIDANCE_LARK_GRAMMAR_RUNTIME_KEY, StructuralTagMode,
     };
-    use crate::model_card::ModelDeploymentCard;
-    use crate::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_protocols::types::{ChatCompletionNamedToolChoice, FunctionName};
     use dynamo_runtime::config::environment_names::llm as env_llm;
     use serde_json::{Value, json};
@@ -1021,7 +1023,7 @@ mod tests {
             .join("tests/data/sample-models/mock-llama-3.1-8b-instruct");
         let mut mdc = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
         mdc.runtime_config.structural_tag = (mode == StructuralTagMode::On)
-            .then(crate::local_model::runtime_config::StructuralTagConfig::default);
+            .then(dynamo_model_card::local_model::runtime_config::StructuralTagConfig::default);
         mdc.runtime_config.tool_call_parser = Some(parser.to_string());
         OpenAIPreprocessor::new(mdc).unwrap()
     }
@@ -1421,7 +1423,7 @@ mod tests {
         tool_parser: Option<&str>,
         reasoning_parser: Option<&str>,
     ) -> std::sync::Arc<OpenAIPreprocessor> {
-        let mut mdc = crate::model_card::ModelDeploymentCard::load_from_disk(
+        let mut mdc = dynamo_model_card::model_card::ModelDeploymentCard::load_from_disk(
             "tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
         )
@@ -1633,7 +1635,7 @@ mod tests {
             "tool_choice": {"type": "function", "function": {"name": "get_weather"}}
         }));
         for parser in ["muse_spark", "hermes"] {
-            let mut mdc = crate::model_card::ModelDeploymentCard::load_from_disk(
+            let mut mdc = dynamo_model_card::model_card::ModelDeploymentCard::load_from_disk(
                 "tests/data/sample-models/mock-llama-3.1-8b-instruct",
                 None,
             )
@@ -1667,7 +1669,7 @@ mod tests {
 
     #[test]
     fn muse_spark_named_responses_prompt_keeps_qualified_name_and_full_schema() {
-        let response: crate::protocols::openai::responses::NvCreateResponse = serde_json::from_value(json!({
+        let response: dynamo_frontend_protocols::openai::responses::NvCreateResponse = serde_json::from_value(json!({
             "model": "test-model", "input": "Get the weather",
             "tools": [{"type": "namespace", "name": "weather", "defer_loading": true, "tools": [
                 {"type": "function", "name": "get_weather", "parameters": {"type": "object", "properties": {"location": {"type": "string"}}, "required": ["location"]}},
@@ -1681,7 +1683,7 @@ mod tests {
         let dynamo_renderer::PromptFormatter::OAI(formatter) =
             dynamo_renderer::PromptFormatter::from_parts(template, Default::default(), false)
                 .unwrap();
-        let mut mdc = crate::model_card::ModelDeploymentCard::load_from_disk(
+        let mut mdc = dynamo_model_card::model_card::ModelDeploymentCard::load_from_disk(
             "tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
         )
@@ -1707,7 +1709,7 @@ mod tests {
         let dynamo_renderer::PromptFormatter::OAI(formatter) =
             dynamo_renderer::PromptFormatter::from_parts(template, Default::default(), false)
                 .unwrap();
-        let mut mdc = crate::model_card::ModelDeploymentCard::load_from_disk(
+        let mut mdc = dynamo_model_card::model_card::ModelDeploymentCard::load_from_disk(
             "tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
         )
@@ -1749,13 +1751,15 @@ mod tests {
 
     #[test]
     fn muse_spark_named_deferred_chat_prompt_includes_parameter_schema() {
-        let source = include_str!("../../tests/data/muse_spark_open_deferred_tools.jinja");
+        let source = include_str!(
+            "../../../frontend-protocols/tests/data/muse_spark_open_deferred_tools.jinja"
+        );
         let template = serde_json::from_value(json!({"chat_template": source})).unwrap();
         let dynamo_renderer::PromptFormatter::OAI(formatter) =
             dynamo_renderer::PromptFormatter::from_parts(template, Default::default(), false)
                 .unwrap();
         for parser in ["muse_spark", "muse_spark_open"] {
-            let mut mdc = crate::model_card::ModelDeploymentCard::load_from_disk(
+            let mut mdc = dynamo_model_card::model_card::ModelDeploymentCard::load_from_disk(
                 "tests/data/sample-models/mock-llama-3.1-8b-instruct",
                 None,
             )
@@ -2762,7 +2766,7 @@ mod tests {
         let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/data/sample-models/mock-mistral-tekken");
         let mut mdc = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
-        mdc.model_type = crate::model_type::ModelType::Chat;
+        mdc.model_type = dynamo_model_card::model_type::ModelType::Chat;
         mdc.runtime_config.tool_call_parser = Some("mistral".to_string());
         mdc.runtime_config.reasoning_parser = Some("mistral".to_string());
         if llguidance_lark_grammar {
@@ -2914,8 +2918,10 @@ mod tests {
     }
 
     /// `guided_json` as preprocessing sets it from the request's reply schema.
-    fn guided_json(schema: &Value) -> Option<crate::protocols::common::GuidedDecodingOptions> {
-        crate::protocols::common::GuidedDecodingOptions::from_optional(
+    fn guided_json(
+        schema: &Value,
+    ) -> Option<dynamo_frontend_protocols::worker::GuidedDecodingOptions> {
+        dynamo_frontend_protocols::worker::GuidedDecodingOptions::from_optional(
             Some(schema.clone()),
             None,
             None,
@@ -3088,5 +3094,56 @@ mod tests {
             .apply_tool_choice_guided_decoding(&auto, &mut common_request, false)
             .unwrap();
         assert!(common_request.sampling_options.guided_decoding.is_none());
+    }
+
+    #[test]
+    fn test_tool_choice_conversion_preserves_request_level_parser_policy() {
+        use dynamo_frontend_protocols::anthropic::types::AnthropicCreateMessageRequest;
+
+        for (label, tool_choice, parsing_enabled) in [
+            ("auto", serde_json::json!({"type": "auto"}), true),
+            ("any", serde_json::json!({"type": "any"}), true),
+            (
+                "named",
+                serde_json::json!({"type": "tool", "name": "get_weather"}),
+                true,
+            ),
+            ("none", serde_json::json!({"type": "none"}), false),
+        ] {
+            let req: AnthropicCreateMessageRequest = serde_json::from_value(serde_json::json!({
+                "model": "test-model",
+                "max_tokens": 100,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tools": [{
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "input_schema": {"type": "object"}
+                }],
+                "tool_choice": tool_choice
+            }))
+            .unwrap();
+
+            let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
+            assert_eq!(
+                chat_req.inner.tools.as_ref().map(Vec::len),
+                Some(1),
+                "{label} must preserve tools"
+            );
+            assert_eq!(
+                crate::preprocessor::OpenAIPreprocessor::tool_call_parsing_enabled(&chat_req),
+                parsing_enabled,
+                "unexpected parser policy for Anthropic {label}"
+            );
+
+            match (label, chat_req.inner.tool_choice.as_ref()) {
+                ("auto", Some(ChatCompletionToolChoiceOption::Auto))
+                | ("any", Some(ChatCompletionToolChoiceOption::Required))
+                | ("none", Some(ChatCompletionToolChoiceOption::None)) => {}
+                ("named", Some(ChatCompletionToolChoiceOption::Named(named))) => {
+                    assert_eq!(named.function.name, "get_weather");
+                }
+                (_, actual) => panic!("unexpected converted tool choice for {label}: {actual:?}"),
+            }
+        }
     }
 }

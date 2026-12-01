@@ -6,8 +6,9 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use dynamo_metrics::format_instance_id_label;
 use dynamo_router_protocol::worker::WorkerId;
-use dynamo_runtime::metrics::{PrometheusMetric, format_instance_id_label};
+use dynamo_runtime::metrics::PrometheusMetric;
 use parking_lot::Mutex;
 use prometheus::{
     IntGaugeVec, Opts,
@@ -119,7 +120,7 @@ impl Collector for RouterWorkerRegistered {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_model::runtime_config::ModelRuntimeConfig;
+    use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
     use prometheus::{Registry, TextEncoder};
     use std::collections::HashMap;
     use tokio::sync::watch;

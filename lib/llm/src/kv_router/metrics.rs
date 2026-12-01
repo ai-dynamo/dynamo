@@ -48,11 +48,12 @@
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
+use dynamo_metrics::format_instance_id_label;
 use dynamo_runtime::component::Component;
+use dynamo_runtime::metrics::MetricsHierarchy;
 use dynamo_runtime::metrics::prometheus_names::{
     frontend_service, kv_publisher, labels, name_prefix, router, router_request, routing_overhead,
 };
-use dynamo_runtime::metrics::{MetricsHierarchy, format_instance_id_label};
 
 /// Build a router metric name: `"router_" + frontend_service_suffix`.
 fn router_metric(suffix: &str) -> String {
@@ -63,11 +64,11 @@ use prometheus::{
     HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
 };
 
-use crate::protocols::common::timing::RequestPhase;
-use dynamo_http_server::metrics::generate_log_buckets;
+use dynamo_frontend_protocols::request_state::tracker::RequestPhase;
+use dynamo_metrics::request::generate_log_buckets;
 
 mod worker_registered;
-use crate::protocols::common::timing::WORKER_TYPE_PREFILL;
+use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL;
 use dynamo_kv_indexer::host::ApproximateLruStats;
 use dynamo_slot_tracker::host::LocalWorkerLoad;
 use worker_registered::RouterWorkerRegistered;
@@ -1687,7 +1688,7 @@ dynamo_frontend_worker_active_requests{dp_rank=\"0\",request_phase=\"prefill\",w
         let (workers_tx, workers_rx) =
             tokio::sync::watch::channel(std::collections::HashMap::from([(
                 123,
-                crate::local_model::runtime_config::ModelRuntimeConfig::default(),
+                dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig::default(),
             )]));
         let _registration = metrics.watch_workers(
             workers_rx,
