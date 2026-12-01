@@ -10,9 +10,8 @@ from typing import Any
 from dynamo.common.constants import MAX_LOGPROBS_RUNTIME_KEY
 from dynamo.common.native_offloading import native_offloading_capacity
 
-# Default `max_top_logprobs_num` of SGLang's
-# `sglang.srt.disaggregation.utils.MetadataBuffers`. The prefill leg raises
-# `RuntimeError` when a request asks for more alternatives than this.
+# Default `max_top_logprobs_num` of SGLang's disaggregation `MetadataBuffers`;
+# the prefill leg raises `RuntimeError` above it.
 SGLANG_DISAGG_MAX_TOP_LOGPROBS = 128
 
 
