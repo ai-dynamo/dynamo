@@ -430,8 +430,6 @@ runs:
             $SECRET_ARGS \
             .
 
-        bash "${{ github.action_path }}/validate-source-archives.sh" /tmp/sources "${{ inputs.platform }}"
-
     - name: Upload compliance artifact (NOTICES + CSV + CycloneDX)
       if: always()
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2

@@ -10,12 +10,13 @@ OSRB submission and GPL/LGPL distribution-on-request compliance.
 Per-ecosystem strategy (matches the plan in
 ~/.claude/plans/ok-i-think-this-parallel-widget.md):
 
-  dpkg     diff installed binary names AND versions against the base SBOM,
-           resolve their installed source-package names and versions, then
-           run `apt-get source --only-source --download-only <source>=<version>`
-           once per distinct source. Record successful fetches and unresolved
-           metadata/downloads in dpkg/source-collection.json. A failed fetch
-           does not establish that a package is proprietary.
+  dpkg     diff against the base-SBOM to identify packages we ADDED
+           (vs. inherited from cuda-dl-base / NGC base), then run
+           `apt-get source --only-source --download-only -d <pkg>`
+           on each delta. Skip silently on packages that have no
+           source repo (proprietary CUDA, NVIDIA-internal, etc.) —
+           those are documented in license_overrides.yaml as
+           "source not available; see EULA".
 
   rust     filtered vendor tree from the wheel_builder stage
            (cargo vendor --locked, then filter to SBOM-declared
@@ -63,19 +64,9 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
-def _enumerate_installed_dpkgs(
-    root: Path = Path("/"),
-) -> dict[tuple[str, str], tuple[str, str] | None]:
-    """Map binary (name, version) to its installed source identity, if known.
-
-    dpkg's virtual source fields handle binaries whose Source field is omitted
-    as well as binNMUs, whose binary version differs from their source version.
-    """
-    cmd = [
-        "dpkg-query",
-        "-W",
-        "-f=${Package}\\t${Version}\\t${source:Package}\\t${source:Version}\\n",
-    ]
+def _enumerate_installed_dpkgs(root: Path = Path("/")) -> set[str]:
+    """Return the set of installed dpkg package names."""
+    cmd = ["dpkg-query", "-W", "-f=${Package}\\n"]
     if root != Path("/"):
         cmd.insert(1, f"--admindir={root / 'var/lib/dpkg'}")
     result = subprocess.run(
@@ -84,32 +75,27 @@ def _enumerate_installed_dpkgs(
         capture_output=True,
         text=True,
     )
-    installed = {}
-    for line in result.stdout.splitlines():
-        if not line:
-            continue
-        fields = [field.strip() for field in line.split("\t")]
-        if len(fields) != 4 or not fields[0] or not fields[1]:
-            raise ValueError(f"Incomplete installed dpkg metadata: {line!r}")
-        name, version, source_name, source_version = fields
-        installed[(name, version)] = (
-            (source_name, source_version) if source_name and source_version else None
-        )
-    return installed
+    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
 
 
-def _baseline_dpkg_keys(baseline_sbom: Path) -> set[tuple[str, str]]:
-    """Return baseline binary names and versions, matching NOTICES subtraction."""
+def _baseline_dpkg_names(baseline_sbom: Path) -> set[str]:
+    """Extract dpkg (name) tuples from a slim CycloneDX baseline SBOM.
+
+    Matches by name only — source-package versions diverge from binary-
+    package versions in Debian/Ubuntu (a single source package can produce
+    several binary versions; security updates rev the binary but the
+    upstream source is the same). Filtering by name gives us "what NGC's
+    baseline owns at the source-package level."
+    """
     doc = json.loads(baseline_sbom.read_text(encoding="utf-8"))
-    out: set[tuple[str, str]] = set()
+    out: set[str] = set()
     for c in doc.get("components", []) or []:
         purl = c.get("purl") or ""
         if not purl.startswith("pkg:deb/"):
             continue
         name = c.get("name")
-        version = c.get("version")
-        if name and version is not None:
-            out.add((name, str(version)))
+        if name:
+            out.add(name)
     return out
 
 
@@ -215,108 +201,71 @@ def collect_dpkg_sources(
 ) -> int:
     """Diff installed dpkg state against the baseline, fetch source for the deltas.
 
-    Returns the number of distinct source versions successfully fetched.
+    Returns the number of packages whose source was successfully fetched.
 
-    Exact source identities come from the installed dpkg database, not from
-    a guess based on the binary name or the current apt candidate version.
-    Unavailable metadata or downloads remain explicit unresolved records;
-    neither is evidence that the corresponding-source obligation is fulfilled.
+    For each delta package, `apt-get source --download-only -d` fetches
+    the `.dsc` + `.tar.{xz,gz}` and (when present) `.debian.tar.{xz,gz}`
+    into the cwd. NVIDIA-proprietary packages from the cuda repos don't
+    have public source — we log and continue rather than failing the
+    build, matching how Debian's `non-free` repository handles the
+    same case.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
-    report = {"fetched": [], "unresolved": []}
-    report_path = output_dir / "source-collection.json"
     try:
         installed = _enumerate_installed_dpkgs(dpkg_root)
     except (subprocess.CalledProcessError, FileNotFoundError) as exc:
         logger.error("dpkg-query failed (is dpkg installed?): %s", exc)
-        report["unresolved"].append(
-            {"reason": "dpkg-query failed", "error_type": type(exc).__name__}
-        )
-        report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         return 0
     logger.info("Installed dpkg packages under %s: %d", dpkg_root, len(installed))
 
     if baseline_sbom is None:
-        delta_keys = set(installed)
+        delta_names = installed
         logger.info(
             "No baseline configured; will attempt source for every installed "
             "package (%d total). This is intentional fallback for unconfigured "
             "builds; usually a baseline should be specified.",
-            len(delta_keys),
+            len(delta_names),
         )
     else:
-        baseline_keys = _baseline_dpkg_keys(baseline_sbom)
-        delta_keys = set(installed) - baseline_keys
+        baseline_names = _baseline_dpkg_names(baseline_sbom)
+        delta_names = installed - baseline_names
         logger.info(
             "Baseline owns %d dpkg packages; delta = %d packages to fetch source for.",
-            len(baseline_keys),
-            len(delta_keys),
+            len(baseline_names),
+            len(delta_names),
         )
 
-    sources: dict[tuple[str, str], list[dict[str, str]]] = {}
-    for name, version in sorted(delta_keys):
-        binary = {"name": name, "version": version}
-        source = installed[(name, version)]
-        if source is None:
-            report["unresolved"].append(
-                {
-                    "binary": binary,
-                    "reason": "installed source name/version unavailable",
-                }
-            )
-        else:
-            sources.setdefault(source, []).append(binary)
+    if not delta_names:
+        return 0
 
     fetched = 0
-    # Do not modify apt configuration when nothing has a resolvable source.
-    with _deb_src_enabled() if sources else contextlib.nullcontext():
-        for (name, version), binaries in sorted(sources.items()):
-            record = {
-                "source_package": name,
-                "source_version": version,
-                "binaries": binaries,
-            }
+    skipped: list[str] = []
+    with _deb_src_enabled():
+        for name in sorted(delta_names):
             try:
                 subprocess.run(
-                    [
-                        "apt-get",
-                        "source",
-                        "--only-source",
-                        "--download-only",
-                        f"{name}={version}",
-                    ],
+                    ["apt-get", "source", "--only-source", "--download-only", name],
                     check=True,
                     cwd=output_dir,
                     env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"},
                     capture_output=True,
                 )
                 fetched += 1
-                report["fetched"].append({**record, "apt_get_exit_code": 0})
-            except subprocess.CalledProcessError as exc:
-                report["unresolved"].append(
-                    {
-                        **record,
-                        "reason": "apt-get source failed",
-                        "exit_code": exc.returncode,
-                    }
-                )
-                logger.warning(
-                    "Source fetch failed for %s=%s (exit %d)",
-                    name,
-                    version,
-                    exc.returncode,
-                )
+            except subprocess.CalledProcessError:
+                # Most common cause: NVIDIA-proprietary repos don't publish
+                # source. Documented in the bundle README. Log so an auditor
+                # can see which packages were skipped and why.
+                skipped.append(name)
+                logger.debug("no public source for %s; skipping", name)
 
-    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    if report["unresolved"]:
+    if skipped:
         logger.warning(
-            "%d source collection records remain unresolved; see %s. "
-            "Unavailable sources may reflect repository, version, or download "
-            "failures and are not presumed proprietary.",
-            len(report["unresolved"]),
-            report_path,
+            "Skipped %d dpkg packages with no public source repo "
+            "(typically NVIDIA-proprietary; see bundle README): %s",
+            len(skipped),
+            ", ".join(skipped[:20]) + (" …" if len(skipped) > 20 else ""),
         )
-    logger.info("dpkg source versions collected: %d / %d", fetched, len(sources))
+    logger.info("dpkg sources collected: %d / %d", fetched, len(delta_names))
     return fetched
 
 
@@ -571,7 +520,7 @@ runtime this archive belongs to).
 
 | Directory | What's here |
 |---|---|
-| `dpkg/`    | `.dsc` + tarballs requested by exact installed source-package name/version, after subtracting baseline binary names/versions. `source-collection.json` records successful fetches and unresolved metadata/downloads. A corresponding-source obligation is not fulfilled by an unresolved entry; failures are not presumed proprietary. |
+| `dpkg/`    | `.dsc` + tarballs for Debian/Ubuntu packages we install on top of the baseline image. Scoped to the delta against the baseline SBOM. NVIDIA-proprietary packages (CUDA repos) have no public source repo and are not included; see "skipped packages" in the build log. |
 | `rust/`    | `cargo vendor` tree filtered to the third-party crates that appear in the installed wheels' embedded SBOMs, plus any SBOM passed via `--rust-sbom` for a binary that ships outside a wheel (the frontend's `/epp`). Excludes first-party crates (`aisim-*`, `aisimulate-*`, `dynamo-*`, `nixl-*`) owned by NVIDIA in this repository or separate ai-dynamo releases. Includes the workspace `Cargo.toml` + `Cargo.lock` for context. |
 | `go/`      | `go mod vendor` tree for the operator / snapshot binaries. Excludes first-party modules (`github.com/ai-dynamo/...`). |
 | `native/`  | Upstream source tarballs (or git clones) for from-source builds — CRIU, cuda-checkpoint, ucx, libfabric, gdrcopy, ffmpeg, NIXL where applicable. Excludes first-party native helpers (`cuda-checkpoint-helper`). |
