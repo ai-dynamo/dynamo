@@ -74,6 +74,14 @@ export interface Publication {
 
 export const PUBLICATIONS: Publication[] = [
   {
+    title: "Cerebras and NVIDIA Collaborate to Accelerate Agentic Inference",
+    url: "https://www.cerebras.ai/press-release/cerebras-and-nvidia-collaborate-to-accelerate-agentic-inference",
+    partner: "Cerebras",
+    date: "Dec 1, 2026",
+    iso: "2026-12-01",
+    tags: ["Agentic", "Disaggregated serving", "Announcements"],
+  },
+  {
     title: "分離推論の KV 転送を push と pull で整理する",
     url: "https://zenn.dev/tosshi/articles/4e75a768f14852",
     partner: "Zenn",
