@@ -2671,11 +2671,19 @@ mod tests {
         }
     }
 
+    /// Keep the callsite-interest cache valid across thread-local capture subscribers.
+    /// tracing-core's single-dispatcher fast path consults the logging thread's default.
+    /// A thread without capture can therefore cache Interest::never for a shared callsite;
+    /// retaining a second dispatcher disables that fast path during capture.
+    fn tracing_interest_guard() -> tracing::Dispatch {
+        tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+    }
+
     #[tokio::test]
     async fn local_catchup_warns_through_gaps_without_rpc() {
         let logs = CapturedLogs::default();
         let writer = logs.clone();
-        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let _interest_guard = tracing_interest_guard();
         let _guard = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
                 .without_time()
