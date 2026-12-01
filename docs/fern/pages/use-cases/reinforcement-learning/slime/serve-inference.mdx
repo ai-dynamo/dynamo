@@ -82,7 +82,7 @@ spec:
         spec:
           containers:
             - name: main
-              image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.6.1
+              image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.7.0
               env:
                 - name: DYN_SGLANG_ENABLE_GENERATE
                   value: "1"
@@ -100,7 +100,7 @@ spec:
                 claimName: slime-data
           containers:
             - name: main
-              image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.6.1
+              image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.0
               command:
                 - python3
                 - -m
@@ -156,7 +156,7 @@ spec:
                 claimName: slime-data
           containers:
             - name: main
-              image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.6.1
+              image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.0
               command:
                 - python3
                 - -m
@@ -222,7 +222,7 @@ kubectl wait -n "$NAMESPACE" --for=condition=Ready dgd/slime-sglang --timeout=15
 dynamographdeployment.nvidia.com/slime-sglang condition met
 ```
 
-The first start pulls the SGLang runtime image, which is about 14 GB. With the image cached, the DGD is ready in about a minute. Startup probe failures are normal while the engines load the model.
+The first start pulls the SGLang runtime image, which is about 16 GB. With the image cached, the DGD is ready in about a minute. Startup probe failures are normal while the engines load the model.
 
 If the worker Pods stay in `ContainerCreating`, check the volume. The operator runs DGD Pods with `fsGroup: 1000`. With some CSI drivers, kubelet then changes the group of every file on the volume before the Pod starts, which takes a long time on a volume with many files. Use a new volume for these pages.
 
