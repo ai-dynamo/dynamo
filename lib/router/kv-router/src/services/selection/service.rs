@@ -33,9 +33,10 @@ use dynamo_scheduler::host::KvIndexSource;
 use dynamo_scheduler::host::SelectionCacheConfig;
 use dynamo_scheduler::host::SelectionError;
 use dynamo_scheduler::host::{
-    ModelLoadResponse, OverlapScoresRequest, OverlapScoresResponse, PotentialLoadsRequest,
-    ReadyResponse, ReservationRequest, ReservationResponse, SelectAndReserveRequest, SelectRequest,
-    SelectResponse, WorkerCatalogRecord, WorkerPatchRequest, WorkerRequest,
+    ModelLoadInspection, ModelLoadResponse, OverlapScoresRequest, OverlapScoresResponse,
+    PotentialLoadsRequest, ReadyResponse, ReservationRequest, ReservationResponse,
+    SelectAndReserveRequest, SelectRequest, SelectResponse, WorkerCatalogRecord,
+    WorkerPatchRequest, WorkerRequest,
 };
 use dynamo_scheduler::host::{SelectionCore, SelectionHost};
 use dynamo_session_affinity::{SessionAffinityConfig, SessionAffinityMode};
@@ -681,6 +682,18 @@ impl SelectionService {
         routing_group: Option<&str>,
     ) -> Vec<ModelLoadResponse> {
         self.core.loads(model_name, routing_group)
+    }
+
+    /// [`Self::loads`] with each worker's oldest request age and each partition's
+    /// expired-request count, for `GET /loads`. Scans the active requests of every worker
+    /// that has one, so do not call it from a periodic publisher or on an async worker
+    /// thread.
+    pub fn inspect_loads(
+        &self,
+        model_name: Option<&str>,
+        routing_group: Option<&str>,
+    ) -> Vec<ModelLoadInspection> {
+        self.core.inspect_loads(model_name, routing_group)
     }
 
     pub async fn potential_loads(
