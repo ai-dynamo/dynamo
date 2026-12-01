@@ -22,7 +22,7 @@ from dynamo.runtime import DistributedRuntime, dynamo_worker
 @dynamo_worker()
 async def parity_planner(runtime: DistributedRuntime):
     config = PlannerConfig.model_construct(
-        namespace="parity",
+        namespace=os.environ.get("PLANNER_NAMESPACE", "parity"),
         mode="agg",
         environment="virtual",
         backend="vllm",
@@ -51,8 +51,13 @@ async def parity_planner(runtime: DistributedRuntime):
     planner = NativePlannerBase(runtime, config, environment)
     with patch.object(planner, "_bootstrap_engine_plugins_if_needed", AsyncMock()):
         await planner._async_init()
+    planner.prometheus_metrics.engine_queued_prefill_tokens.labels(
+        worker_id="parity-worker", dp_rank="0"
+    ).set(7)
     try:
-        await runtime.endpoint("parity.Planner.generate").serve_endpoint(generate)
+        await runtime.endpoint(f"{config.namespace}.Planner.generate").serve_endpoint(
+            generate
+        )
     finally:
         await planner._shutdown_runtime()
 

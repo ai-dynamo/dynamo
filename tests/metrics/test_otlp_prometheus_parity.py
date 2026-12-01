@@ -28,6 +28,7 @@ from typing import Optional
 
 import pytest
 import requests
+from prometheus_client.parser import text_string_to_metric_families
 
 from tests.utils.managed_process import ManagedProcess
 
@@ -94,12 +95,22 @@ class _OtlpReceiver(metrics_service_pb2_grpc.MetricsServiceServicer):
         self._lock = threading.Lock()
         self._names: set[str] = set()
         self._types: dict[str, str] = {}
+        self._instances: dict[str, set[str]] = {}
+        self._points: dict[str, set[tuple[tuple[tuple[str, str], ...], float]]] = {}
         self._exports = 0
 
     def Export(self, request, context):  # noqa: N802 - gRPC method name
         with self._lock:
             self._exports += 1
             for resource in request.resource_metrics:
+                instance_id = next(
+                    (
+                        a.value.string_value
+                        for a in resource.resource.attributes
+                        if a.key == "service.instance.id"
+                    ),
+                    "",
+                )
                 for scope in resource.scope_metrics:
                     for metric in scope.metrics:
                         self._names.add(metric.name)
@@ -107,6 +118,22 @@ class _OtlpReceiver(metrics_service_pb2_grpc.MetricsServiceServicer):
                         if kind == "sum":
                             kind = "counter" if metric.sum.is_monotonic else "gauge"
                         self._types[metric.name] = kind
+                        self._instances.setdefault(metric.name, set()).add(instance_id)
+                        if kind in ("gauge", "counter"):
+                            data = (
+                                metric.sum if metric.HasField("sum") else metric.gauge
+                            )
+                            for point in data.data_points:
+                                attributes = tuple(
+                                    sorted(
+                                        (a.key, a.value.string_value)
+                                        for a in point.attributes
+                                    )
+                                )
+                                value = getattr(point, point.WhichOneof("value"))
+                                self._points.setdefault(metric.name, set()).add(
+                                    (attributes, value)
+                                )
         return metrics_service_pb2.ExportMetricsServiceResponse()
 
     @property
@@ -121,6 +148,14 @@ class _OtlpReceiver(metrics_service_pb2_grpc.MetricsServiceServicer):
     def types(self, prefix: str) -> dict[str, str]:
         with self._lock:
             return {n: k for n, k in self._types.items() if n.startswith(prefix)}
+
+    def instances(self, name: str) -> set[str]:
+        with self._lock:
+            return set(self._instances.get(name, set()))
+
+    def points(self, name: str) -> set:
+        with self._lock:
+            return set(self._points.get(name, set()))
 
     def wait_for_export(self, timeout: float) -> bool:
         deadline = time.time() + timeout
@@ -425,10 +460,15 @@ def _assert_prefixed_surfaces_agree(
     """Compare both names and types, without hiding a changed counter suffix."""
     scrape = requests.get(metrics_url, timeout=10)
     scrape.raise_for_status()
+    sampled = {
+        family.name
+        for family in text_string_to_metric_families(scrape.text)
+        if family.samples
+    }
     declared = {
         n: k
         for n, k in _prometheus_families(scrape.text).items()
-        if n.startswith(prefix)
+        if n.startswith(prefix) and (n in sampled or _comparable(n) in sampled)
     }
     assert declared, f"no {prefix} families on {metrics_url}"
     deadline = time.monotonic() + 30
@@ -443,13 +483,23 @@ def _assert_prefixed_surfaces_agree(
 
 
 class _Planner(_Worker):
-    def __init__(self, request, system_port: int, otlp_port: int, planner_port: int):
+    def __init__(
+        self,
+        request,
+        system_port: int,
+        otlp_port: int,
+        planner_port: int,
+        instance_id: str,
+    ):
         super().__init__(request, system_port, otlp_port)
         self.command = [
             "python3",
             os.path.join(os.path.dirname(__file__), "parity_planner.py"),
         ]
         self.env["PLANNER_PROMETHEUS_PORT"] = str(planner_port)
+        self.env["PLANNER_NAMESPACE"] = instance_id
+        self.env["OTEL_RESOURCE_ATTRIBUTES"] = f"service.instance.id={instance_id}"
+        self.log_dir += f"_{system_port}"
         self.straggler_commands = ["parity_planner.py"]
         self.timeout = 60
 
@@ -474,9 +524,29 @@ def test_planner_otlp_and_prometheus_expose_the_same_metrics(
         planner_reservation.close()
         stack.enter_context(
             _Planner(
-                request, system_port, otlp_port, planner_port if metrics_enabled else 0
+                request,
+                system_port,
+                otlp_port,
+                planner_port if metrics_enabled else 0,
+                "planner-a",
             )
         )
+        if metrics_enabled:
+            second_system_port, second_system_reservation = _reserved_port()
+            second_planner_port, second_planner_reservation = _reserved_port()
+            stack.callback(second_system_reservation.close)
+            stack.callback(second_planner_reservation.close)
+            second_system_reservation.close()
+            second_planner_reservation.close()
+            stack.enter_context(
+                _Planner(
+                    request,
+                    second_system_port,
+                    otlp_port,
+                    second_planner_port,
+                    "planner-b",
+                )
+            )
         seen = receiver.exports
         deadline = time.monotonic() + 30
         while receiver.exports < seen + 2 and time.monotonic() < deadline:
@@ -487,6 +557,18 @@ def test_planner_otlp_and_prometheus_expose_the_same_metrics(
                 f"http://localhost:{planner_port}/metrics", receiver, "dynamo_planner_"
             )
             assert "dynamo_planner_sla_target_ttft_ms" in receiver.names()
+            name = "dynamo_planner_sla_target_ttft_ms"
+            deadline = time.monotonic() + 30
+            while (
+                receiver.instances(name) != {"planner-a", "planner-b"}
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.25)
+            assert receiver.instances(name) == {"planner-a", "planner-b"}
+            assert (
+                (("dp_rank", "0"), ("worker_id", "parity-worker")),
+                7.0,
+            ) in receiver.points("dynamo_planner_engine_queued_prefill_tokens")
         else:
             assert not receiver.types(
                 "dynamo_planner_"

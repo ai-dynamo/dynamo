@@ -92,7 +92,7 @@ FROM debian:bookworm-slim AS github_runner_tools
 # newer one via LD_LIBRARY_PATH and breaks its consumers — libpython needs
 # GLIBC_2.38 symbols that bookworm's 2.36 libm lacks.
 RUN set -eux; \
-    tools="bash tail tar gzip cat grep env tr head mkdir chmod mv sleep find"; \
+    tools="bash tail tar gzip cat grep env tr head mkdir chmod mv sleep find sed tee"; \
     mkdir -p /github-runner-tools/usr/local/bin /github-runner-tools/opt/dynamo/lib; \
     for tool in ${tools}; do \
         tool_path="$(command -v "${tool}")"; \
@@ -124,6 +124,16 @@ FROM test_distroless AS test_planner
 # installs the AISimulate wheel, so its test image can execute the optional
 # Dynamo replay and Sweeper integration contracts.
 USER root
+COPY --chmod=664 --chown=dynamo:0 tests/conftest.py tests/hf_cache.py /workspace/tests/
+COPY --chmod=775 --chown=dynamo:0 tests/metrics/ /workspace/tests/metrics/
+# The parity tests use the shared runtime-service fixtures and process helpers.
+COPY --chmod=664 --chown=dynamo:0 \
+    tests/utils/collection_env_guard.py \
+    tests/utils/constants.py \
+    tests/utils/http_checks.py \
+    tests/utils/managed_process.py \
+    tests/utils/output_paths.py \
+    tests/utils/port_utils.py /workspace/tests/utils/
 COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/aisimulate/tests/ /workspace/components/src/dynamo/aisimulate/tests/
 COPY --chmod=775 --chown=dynamo:0 lib/bindings/python/tests/replay/ /workspace/lib/bindings/python/tests/replay/
 COPY --chmod=664 --chown=dynamo:0 components/src/dynamo/mocker/config.py /workspace/components/src/dynamo/mocker/config.py

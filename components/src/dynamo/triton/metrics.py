@@ -51,7 +51,23 @@ class TritonMetricsBridge:
 
             # Native and parse errors propagate; the runtime logs them and
             # skips this callback for the export.
-            families = list(text_string_to_metric_families(self._server.metrics()))
+            text = self._server.metrics()
+            # prometheus_client strips _total from counter family names. Triton
+            # declares the public name in TYPE, and OTLP must keep that name.
+            counter_names = {}
+            for line in text.splitlines():
+                parts = line.split()
+                if (
+                    len(parts) == 4
+                    and parts[:2] == ["#", "TYPE"]
+                    and parts[3] == "counter"
+                ):
+                    name = parts[2]
+                    counter_names[name.removesuffix("_total")] = name
+            families = list(text_string_to_metric_families(text))
+            for family in families:
+                if family.type == "counter":
+                    family.name = counter_names.get(family.name, family.name)
             return get_prometheus_typed(_ParsedFamilies(families))
 
     def close(self) -> None:

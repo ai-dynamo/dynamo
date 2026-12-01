@@ -30,6 +30,27 @@ These are the standard OpenTelemetry variables, and they mean the same thing for
 
 Header values are split on the first `=` only, so a bearer token containing base64 padding survives intact. Percent-decoding is not applied.
 
+### Writer Identity
+
+Set a unique `service.instance.id` in `OTEL_RESOURCE_ATTRIBUTES` for each process that exports metrics. Dynamo supplies `service.name=dynamo` by default but does not generate an instance ID. A Planner's Dynamo namespace and callback endpoint do not become OTLP resource attributes. Triton replicas serving the same model can also emit counters with identical metric names and point attributes. Without a distinct resource, a collector cannot tell those independent writers apart.
+
+For example, start two frontend processes against the same collector with a new ID for each launch. These assignments keep any existing resource attributes and add `service.instance.id`; if that key is already configured, replace its value instead of adding it twice.
+
+```bash
+export OTEL_METRICS_EXPORTER=otlp
+export OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://localhost:4317
+
+OTEL_RESOURCE_ATTRIBUTES="${OTEL_RESOURCE_ATTRIBUTES:+${OTEL_RESOURCE_ATTRIBUTES},}service.instance.id=$(python3 -c 'import uuid; print(uuid.uuid4())')" \
+  DYN_SYSTEM_PORT=8082 \
+  python3 -m dynamo.frontend --http-port 8000 --discovery-backend file --request-plane tcp &
+
+OTEL_RESOURCE_ATTRIBUTES="${OTEL_RESOURCE_ATTRIBUTES:+${OTEL_RESOURCE_ATTRIBUTES},}service.instance.id=$(python3 -c 'import uuid; print(uuid.uuid4())')" \
+  DYN_SYSTEM_PORT=8083 \
+  python3 -m dynamo.frontend --http-port 8001 --discovery-backend file --request-plane tcp &
+```
+
+Apply the same environment assignment to each Planner or Triton launch command. Keep the ID unchanged while that process runs, and choose a new ID when it restarts. All metrics exported by that runtime, including Planner and Triton metrics, carry its resource attributes. Preserve `service.instance.id` in the collector and storage backend so the two resources remain distinct.
+
 ## Relationship to `/metrics`
 
 Enabling OTLP export does not change `/metrics` in any way. The scrape path renders exactly what it always has: Dynamo's own metrics encoded by the Prometheus text encoder, followed by each engine's exposition text appended verbatim.

@@ -47,6 +47,9 @@ _TRITON_METRICS_TEXT = """\
 # HELP nv_inference_count Number of inferences performed
 # TYPE nv_inference_count counter
 nv_inference_count{model="m",version="1"} 7
+# HELP vllm:prompt_tokens_total Number of prompt tokens
+# TYPE vllm:prompt_tokens_total counter
+vllm:prompt_tokens_total{model="m",version="1"} 11
 # HELP nv_gpu_utilization GPU utilization rate [0.0 - 1.0)
 # TYPE nv_gpu_utilization gauge
 nv_gpu_utilization{gpu_uuid="GPU-0"} 0.5
@@ -80,6 +83,7 @@ def test_bridge_returns_metrics_then_stops_after_close():
     families = {family[0]: family for family in bridge.collect_typed()}
     assert {name: family[2] for name, family in families.items()} == {
         "nv_inference_count": "counter",
+        "vllm:prompt_tokens_total": "counter",
         "nv_gpu_utilization": "gauge",
         "nv_inference_first_response_histogram_ms": "histogram",
     }
@@ -87,6 +91,9 @@ def test_bridge_returns_metrics_then_stops_after_close():
     # counter by its family name, so it still exports as nv_inference_count.
     assert families["nv_inference_count"][4] == [
         ("nv_inference_count_total", [("model", "m"), ("version", "1")], 7.0, None)
+    ]
+    assert families["vllm:prompt_tokens_total"][4] == [
+        ("vllm:prompt_tokens_total", [("model", "m"), ("version", "1")], 11.0, None)
     ]
     assert families["nv_gpu_utilization"][4] == [
         ("nv_gpu_utilization", [("gpu_uuid", "GPU-0")], 0.5, None)
