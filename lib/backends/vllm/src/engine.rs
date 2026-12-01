@@ -1532,7 +1532,6 @@ mod tests {
     use dynamo_backend_common::{BackendError, ErrorType};
     use dynamo_model_card::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
 
-    /// Options with only the gRPC endpoint set.
     fn base_options() -> VllmEngineOptions {
         VllmEngineOptions::new(GrpcEndpoint::parse("127.0.0.1:12345", "--grpc-endpoint").unwrap())
     }
