@@ -40,16 +40,18 @@ use super::*;
 use crate::lora::{LoadEstimator, LoraFilter};
 use crate::{
     kv_router::{RoutingLoadContext, routing_host::request_guard::RouteObservation},
-    local_model::runtime_config::ModelRuntimeConfig,
     lora::{LoraReplicaConfig, LoraRoutingTable, LoraStateTracker},
     migration::Migration,
-    protocols::common::{
-        extensions::{AgentContextBuilder, SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
-        preprocessor::{MmRoutingInfo, RoutingHints},
-        timing::RequestTracker,
+};
+use dynamo_frontend_protocols::{
+    nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
+    request_state::tracker::RequestTracker,
+    worker::preprocessor::{
+        AgentContextBuilder, BootstrapInfo, MmRoutingInfo, PrefillResult, RoutingHints,
     },
 };
-use dynamo_http_server::metrics::Metrics;
+use dynamo_metrics::request::Metrics;
+use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_protocols::types::CompletionUsage;
 
 fn request() -> PreprocessedRequest {
@@ -1451,13 +1453,13 @@ async fn decode_leg_usage_is_not_engine_reuse(
 ) {
     let mut req = request();
     if prefill_result {
-        req.prefill_result = Some(crate::protocols::common::preprocessor::PrefillResult {
+        req.prefill_result = Some(PrefillResult {
             disaggregated_params: serde_json::json!({}),
             prompt_tokens_details: usage(100, Some(48)).prompt_tokens_details,
         });
     }
     if bootstrap {
-        req.bootstrap_info = Some(crate::protocols::common::preprocessor::BootstrapInfo {
+        req.bootstrap_info = Some(BootstrapInfo {
             bootstrap_host: "127.0.0.1".to_string(),
             bootstrap_port: 8998,
             bootstrap_room: 1,
@@ -5939,7 +5941,7 @@ async fn explicit_worker_validation_preserves_precedence_and_discovery_membershi
     ];
     host.inner.client.override_instance_avail(vec![]);
     for (value, phase) in cases {
-        let _: crate::protocols::common::extensions::NvExt =
+        let _: dynamo_frontend_protocols::nvext::NvExt =
             serde_json::from_value(value.clone()).unwrap();
         let mut content = request();
         content.routing = Some(serde_json::from_value(value).unwrap());

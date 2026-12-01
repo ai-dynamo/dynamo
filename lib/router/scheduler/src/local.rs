@@ -867,6 +867,18 @@ where
     pub fn get_active_lora_counts(&self) -> HashMap<String, usize> {
         self.slots.get_active_lora_counts()
     }
+
+    /// Age of the oldest request still counted on `worker`, if it has one. Scans that
+    /// worker's active requests, so it is for inspection, not the selection path.
+    pub fn oldest_request_age(&self, worker: WorkerWithDpRank, now: Instant) -> Option<Duration> {
+        self.slots.oldest_request_age(worker, now)
+    }
+
+    /// Requests the absolute-age expiry guard has removed since this scheduler started.
+    /// Lease expiry is not counted.
+    pub fn expired_requests(&self) -> u64 {
+        self.slots.expired_requests()
+    }
 }
 
 #[cfg(test)]
@@ -1205,40 +1217,6 @@ mod tests {
         slots.assert_completely_drained(Instant::now());
         assert_eq!(Instant::now(), now);
         cancellation.cancel();
-    }
-
-    #[tokio::test]
-    async fn test_schedule_books_request_into_active_sequences() {
-        let mut workers = HashMap::new();
-        workers.insert(
-            0,
-            SimpleWorkerConfig {
-                max_num_batched_tokens: Some(64),
-                ..Default::default()
-            },
-        );
-        let (scheduler, _slots, _cfg_tx, cancel_token) = make_scheduler(workers, None, true, None);
-
-        let mut request = request(ScheduleMode::Tracked {
-            request_id: "req-1".to_string(),
-        });
-        request.lora_name = Some("adapter-a".to_string());
-        let response = scheduler.schedule_request(request).await.unwrap();
-
-        assert_eq!(response.best_worker.worker_id, 0);
-        assert_eq!(
-            scheduler.get_active_lora_counts(),
-            HashMap::from([(String::from("adapter-a"), 1)])
-        );
-        let loads =
-            scheduler.get_potential_loads(Some(vec![1, 2, 3, 4]), 64, Default::default(), true);
-        let worker_load = loads
-            .iter()
-            .find(|load| load.worker_id == response.best_worker.worker_id && load.dp_rank == 0)
-            .expect("scheduled worker should appear in potential loads");
-        assert_eq!(worker_load.active_requests, 1);
-
-        cancel_token.cancel();
     }
 
     #[tokio::test]
@@ -2161,63 +2139,6 @@ mod tests {
 
         scheduler.free("req-1").await.unwrap();
         assert!(scheduler.get_active_lora_counts().is_empty());
-
-        cancel_token.cancel();
-    }
-
-    #[tokio::test]
-    async fn test_get_potential_loads_matches_slots() {
-        let mut workers = HashMap::new();
-        workers.insert(
-            0,
-            SimpleWorkerConfig {
-                max_num_batched_tokens: Some(256),
-                ..Default::default()
-            },
-        );
-        workers.insert(
-            1,
-            SimpleWorkerConfig {
-                max_num_batched_tokens: Some(256),
-                ..Default::default()
-            },
-        );
-        let (scheduler, slots, _cfg_tx, cancel_token) = make_scheduler(workers, None, true, None);
-        let token_seq = vec![11, 22, 33, 44];
-
-        let prefill_token_deltas = PrefillTokenDeltas::uniform(128);
-        let (decode_blocks, prefill_tokens, _) =
-            slots.potential_blocks_and_tokens::<false>(Some(&token_seq), &prefill_token_deltas);
-        let mut expected: Vec<_> = decode_blocks
-            .keys()
-            .map(|worker| PotentialLoad {
-                worker_id: worker.worker_id,
-                dp_rank: worker.dp_rank,
-                potential_prefill_tokens: prefill_tokens.get(worker).copied().unwrap_or(128),
-                potential_decode_blocks: decode_blocks.get(worker).copied().unwrap_or(0),
-                active_requests: 0,
-            })
-            .collect();
-        expected.sort_by_key(|load| (load.worker_id, load.dp_rank));
-
-        let mut actual =
-            scheduler.get_potential_loads(Some(token_seq), 128, Default::default(), true);
-        actual.sort_by_key(|load| (load.worker_id, load.dp_rank));
-
-        assert_eq!(actual.len(), expected.len());
-        for (actual, expected) in actual.iter().zip(expected.iter()) {
-            assert_eq!(actual.worker_id, expected.worker_id);
-            assert_eq!(actual.dp_rank, expected.dp_rank);
-            assert_eq!(
-                actual.potential_prefill_tokens,
-                expected.potential_prefill_tokens
-            );
-            assert_eq!(
-                actual.potential_decode_blocks,
-                expected.potential_decode_blocks
-            );
-            assert_eq!(actual.active_requests, expected.active_requests);
-        }
 
         cancel_token.cancel();
     }

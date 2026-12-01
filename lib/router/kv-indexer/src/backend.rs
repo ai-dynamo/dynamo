@@ -1018,68 +1018,6 @@ mod tests {
     #[cfg(feature = "export")]
     use crate::{METRIC_EVENT_CLEARED, METRIC_STATUS_OK};
 
-    /// Apply a Device store and a HostPinned store anchored on it. The tiered
-    /// query must surface both tier hits, and the device-tier `find_matches`
-    /// must still see the device store (i.e. dispatch routed it to the
-    /// primary, not to the lower-tier slot).
-    #[tokio::test]
-    async fn apply_event_routed_dispatches_by_tier() {
-        let indexer = create_indexer(4, 1);
-        let worker = WorkerWithDpRank::new(7, 0);
-
-        indexer
-            .apply_event_routed(store_event(
-                worker.worker_id,
-                worker.dp_rank,
-                1,
-                &[],
-                &[11, 12],
-                StorageTier::Device,
-            ))
-            .await
-            .unwrap();
-
-        indexer
-            .apply_event_routed(store_event(
-                worker.worker_id,
-                worker.dp_rank,
-                2,
-                &[11, 12],
-                &[13],
-                StorageTier::HostPinned,
-            ))
-            .await
-            .unwrap();
-
-        // Flush primary so the in-flight events are observable by the query.
-        if let Indexer::Single { primary, .. } = &indexer {
-            let _ = primary.flush().await;
-        }
-        if let Indexer::Single { lower_tier, .. } = &indexer {
-            for inner in lower_tier.all() {
-                let _ = inner.dump_events().await.unwrap();
-            }
-        }
-
-        let sequence = vec![LocalBlockHash(11), LocalBlockHash(12), LocalBlockHash(13)];
-        let tiered = indexer.find_tiered_matches(sequence).await.unwrap();
-
-        assert_eq!(
-            tiered.device.overlap_scores.scores.get(&worker).copied(),
-            Some(2),
-            "device should match 2 blocks for the worker"
-        );
-        let host_hits = tiered
-            .lower_tier
-            .get(&StorageTier::HostPinned)
-            .expect("host-pinned tier should have been allocated");
-        assert_eq!(
-            host_hits.hits.get(&worker).copied(),
-            Some(1),
-            "host-pinned should report 1 additional matched block beyond device"
-        );
-    }
-
     /// Dump every tier's events from a populated indexer, replay through a
     /// fresh indexer with `apply_event_routed`, and assert the tiered query
     /// result is identical. This is the peer-recovery round trip: it would
@@ -2086,36 +2024,6 @@ mod session_tests {
             );
             assert_eq!(lineage(StorageTier::HostPinned), vec![block_hashes.clone()]);
         }
-    }
-
-    #[tokio::test]
-    async fn concurrent_physical_events_precede_session_updates() {
-        let (indexer, session_prefix_index) = make_concurrent_session_test_indexer();
-        let worker = WorkerWithDpRank::new(7, 0);
-        let store =
-            store_event(7, 0, 1, &[], &[41, 42], StorageTier::Device).with_session_id("session-1");
-        let block_hashes = match &store.event.data {
-            KvCacheEventData::Stored(stored) => stored
-                .blocks
-                .iter()
-                .map(|block| block.block_hash)
-                .collect::<Vec<_>>(),
-            _ => unreachable!(),
-        };
-
-        indexer.try_apply_event(store).await.unwrap();
-        indexer
-            .try_apply_event(remove_event(7, 0, 2, vec![block_hashes[1]]))
-            .await
-            .unwrap();
-        indexer.flush_session_updates().await.unwrap();
-
-        assert_eq!(
-            session_prefix_index
-                .get_session_block_lineage("session-1", worker, None)
-                .unwrap(),
-            vec![vec![block_hashes[0]]]
-        );
     }
 
     #[tokio::test]

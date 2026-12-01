@@ -24,25 +24,56 @@ use crate::{
     chat_input::ChatInputPolicy,
     discovery::{LoadThresholdHandle, allocator::AllocatorTrimOnDrop},
     kv_router::{EncoderRouter, RoutingLoadContext, prefill_router::PrefillRouterLifecycle},
-    model_card::ModelDeploymentCard,
     preprocessor::OpenAIPreprocessor,
-    types::{
-        RealtimeBidirectionalEngine,
-        generic::tensor::TensorStreamingEngine,
-        openai::{
-            audios::OpenAIAudiosStreamingEngine,
-            chat_completions::OpenAIChatCompletionsStreamingEngine,
-            classify::OpenAIClassifyStreamingEngine, completions::OpenAICompletionsStreamingEngine,
-            embeddings::OpenAIEmbeddingsStreamingEngine, generate::GenerateStreamingEngine,
-            images::OpenAIImagesStreamingEngine, pooling::OpenAIPoolingStreamingEngine,
-            rerank::OpenAIRerankStreamingEngine,
-            transcriptions::OpenAITranscriptionsStreamingEngine,
-            videos::OpenAIVideosStreamingEngine,
-        },
+};
+use dynamo_frontend_protocols::types::{
+    RealtimeBidirectionalEngine,
+    generic::tensor::TensorStreamingEngine,
+    openai::{
+        audios::OpenAIAudiosStreamingEngine,
+        chat_completions::OpenAIChatCompletionsStreamingEngine,
+        classify::OpenAIClassifyStreamingEngine, completions::OpenAICompletionsStreamingEngine,
+        embeddings::OpenAIEmbeddingsStreamingEngine, generate::GenerateStreamingEngine,
+        images::OpenAIImagesStreamingEngine, pooling::OpenAIPoolingStreamingEngine,
+        rerank::OpenAIRerankStreamingEngine, transcriptions::OpenAITranscriptionsStreamingEngine,
+        videos::OpenAIVideosStreamingEngine,
     },
 };
+use dynamo_model_card::model_card::ModelDeploymentCard;
 
 type StreamingEngine<Req, Resp> = Arc<dyn AsyncEngine<SingleIn<Req>, ManyOut<Resp>, Error>>;
+
+/// Whether a card advertises a complete input-modality list without images.
+/// A missing or malformed list is unknown and keeps images.
+pub(super) fn card_excludes_images(card: &ModelDeploymentCard) -> bool {
+    card.runtime_config
+        .runtime_data
+        .get(dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES)
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|modalities| {
+            !modalities.is_empty()
+                && modalities
+                    .iter()
+                    .all(|modality| matches!(modality.as_str(), Some("text" | "video" | "audio")))
+        })
+}
+
+/// Snapshot inspected while the router holds its target publication lock.
+pub(crate) enum RouterTargetState<'a> {
+    Absent,
+    Pending,
+    Active(Option<&'a WorkerSetTarget>),
+}
+
+fn target_allows_image_omission(state: RouterTargetState<'_>) -> bool {
+    match state {
+        RouterTargetState::Absent => true,
+        RouterTargetState::Active(Some(WorkerSetTarget::Committed(target))) => {
+            target.excludes_images
+        }
+        RouterTargetState::Pending | RouterTargetState::Active(_) => false,
+    }
+}
 
 /// A topology hop must retain the provider's admission and configuration, even
 /// when other cards share its endpoint or the endpoint is reused by a successor.
@@ -53,6 +84,8 @@ pub(crate) struct CommittedWorkerSetTarget {
     pub(crate) generation: u64,
     pub(crate) card: Arc<ModelDeploymentCard>,
     pub(crate) admitted_ids: watch::Receiver<Vec<u64>>,
+    /// Every admitted worker advertised a text-only input contract.
+    pub(crate) excludes_images: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,16 +205,24 @@ struct LoraGenerateEngine {
 #[async_trait]
 impl
     AsyncEngine<
-        SingleIn<crate::protocols::common::preprocessor::PreprocessedRequest>,
-        ManyOut<crate::types::Annotated<crate::protocols::common::llm_backend::LLMEngineOutput>>,
+        SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
+        ManyOut<
+            dynamo_frontend_protocols::types::Annotated<
+                dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
+            >,
+        >,
         Error,
     > for LoraGenerateEngine
 {
     async fn generate(
         &self,
-        mut request: SingleIn<crate::protocols::common::preprocessor::PreprocessedRequest>,
+        mut request: SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
     ) -> Result<
-        ManyOut<crate::types::Annotated<crate::protocols::common::llm_backend::LLMEngineOutput>>,
+        ManyOut<
+            dynamo_frontend_protocols::types::Annotated<
+                dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
+            >,
+        >,
         Error,
     > {
         request.routing.get_or_insert_default().lora_name = Some(self.lora_name.clone());
@@ -207,10 +248,10 @@ fn lora_context_engine<Req: Data, Resp: Data>(
 fn published_max_logprobs(card: &ModelDeploymentCard) -> u8 {
     card.runtime_config
         .runtime_data
-        .get(crate::local_model::runtime_config::MAX_LOGPROBS_RUNTIME_KEY)
+        .get(dynamo_model_card::local_model::runtime_config::MAX_LOGPROBS_RUNTIME_KEY)
         .and_then(serde_json::Value::as_u64)
         .map(|published| u8::try_from(published).unwrap_or(u8::MAX))
-        .unwrap_or(crate::protocols::openai::validate::MAX_TOP_LOGPROBS)
+        .unwrap_or(dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS)
 }
 
 /// A set of workers from the same namespace/configuration with their own pipeline.
@@ -230,6 +271,9 @@ pub struct WorkerSet {
 
     /// The model deployment card used to build this set's pipeline
     card: ModelDeploymentCard,
+
+    /// Image support belongs to the serving pool, including for adapter views.
+    excludes_images: bool,
 
     // Engines — each WorkerSet owns its own pipelines
     pub(crate) chat_engine: Option<OpenAIChatCompletionsStreamingEngine>,
@@ -275,6 +319,9 @@ pub struct WorkerSet {
     allocator_trim: Option<Arc<AllocatorTrimOnDrop>>,
     allocator_trim_wrapped: bool,
 
+    /// `chat_engine` came from a Python chat-engine factory, which parses its
+    /// own output.
+    pub(crate) chat_engine_parses_output: bool,
     input_policy: ChatInputPolicy,
 
     /// Smallest `max_logprobs` published by the set's admitted workers. The
@@ -285,6 +332,7 @@ pub struct WorkerSet {
 impl WorkerSet {
     /// Create an unbound set; engines and discovery admission are installed later.
     pub fn new(namespace: String, mdcsum: String, card: ModelDeploymentCard) -> Self {
+        let excludes_images = card_excludes_images(&card);
         let max_logprobs = Arc::new(AtomicU8::new(published_max_logprobs(&card)));
         Self {
             namespace,
@@ -292,6 +340,7 @@ impl WorkerSet {
             topology_target: None,
             mdcsum,
             card,
+            excludes_images,
             chat_engine: None,
             completions_engine: None,
             embeddings_engine: None,
@@ -315,6 +364,7 @@ impl WorkerSet {
             lifecycle_cancellation: None,
             allocator_trim: None,
             allocator_trim_wrapped: false,
+            chat_engine_parses_output: false,
             input_policy: ChatInputPolicy::default(),
             max_logprobs,
         }
@@ -350,6 +400,18 @@ impl WorkerSet {
 
     pub(crate) fn topology_target(&self) -> Option<&CommittedWorkerSetTarget> {
         self.topology_target.as_ref()
+    }
+
+    pub(super) fn allows_image_omission(&self) -> bool {
+        self.excludes_images
+            && self
+                .prefill_router
+                .as_ref()
+                .is_none_or(|router| router.inspect_target(&target_allows_image_omission))
+            && self
+                .encoder_router
+                .as_ref()
+                .is_none_or(|router| router.inspect_target(&target_allows_image_omission))
     }
 
     pub fn mdcsum(&self) -> &str {
@@ -488,6 +550,11 @@ impl WorkerSet {
         !self.is_encode_set() && !self.has_any_serving_engine()
     }
 
+    /// The cohort's policy replaces the representative card's own list.
+    pub(crate) fn set_excludes_images(&mut self, excludes: bool) {
+        self.excludes_images = excludes;
+    }
+
     pub(crate) fn set_input_policy(&mut self, policy: ChatInputPolicy) {
         self.input_policy = policy;
     }
@@ -497,8 +564,8 @@ impl WorkerSet {
     }
 
     /// Build ParsingOptions from this WorkerSet's card configuration.
-    pub fn parsing_options(&self) -> crate::protocols::openai::ParsingOptions {
-        crate::protocols::openai::ParsingOptions {
+    pub fn parsing_options(&self) -> dynamo_frontend_protocols::openai::ParsingOptions {
+        dynamo_frontend_protocols::openai::ParsingOptions {
             default_thinking_mode: self
                 .card
                 .runtime_config
@@ -507,11 +574,13 @@ impl WorkerSet {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string),
             structural_tag: self.card.runtime_config.structural_tag.clone(),
+            responses_emit_raw_reasoning: self.card.runtime_config.responses_emit_raw_reasoning(),
             exclude_tools_when_tool_choice_none: self
                 .card
                 .runtime_config
                 .exclude_tools_when_tool_choice_none,
-            ..crate::protocols::openai::ParsingOptions::new(
+            output_parsed_by_chat_processor: self.chat_engine_parses_output,
+            ..dynamo_frontend_protocols::openai::ParsingOptions::new(
                 self.card.runtime_config.tool_call_parser.clone(),
                 self.card.runtime_config.reasoning_parser.clone(),
             )
@@ -644,6 +713,7 @@ impl WorkerSet {
             topology_target: self.topology_target.clone(),
             mdcsum: self.mdcsum.clone(),
             card,
+            excludes_images: self.excludes_images,
             chat_engine: lora_context_engine(&self.chat_engine, &lora_name),
             completions_engine: lora_context_engine(&self.completions_engine, &lora_name),
             embeddings_engine: lora_context_engine(&self.embeddings_engine, &lora_name),
@@ -672,6 +742,7 @@ impl WorkerSet {
                 .map(CancellationToken::child_token),
             allocator_trim: None,
             allocator_trim_wrapped: false,
+            chat_engine_parses_output: self.chat_engine_parses_output,
             // An adapter renders through the base model's chat engine and tokenizer.
             input_policy: self.input_policy.clone(),
             // An adapter runs on the base set's engines, so it has their limit.
@@ -695,28 +766,44 @@ impl Drop for WorkerSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model_card::ModelDeploymentCard;
-    use crate::protocols::common::llm_backend::LLMEngineOutput;
-    use crate::protocols::common::preprocessor::PreprocessedRequest;
-    use crate::types::Annotated;
-    use crate::types::generic::tensor::{NvCreateTensorRequest, NvCreateTensorResponse};
-    use crate::types::openai::audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest};
-    use crate::types::openai::chat_completions::{
+    use async_trait::async_trait;
+    use dynamo_frontend_protocols::types::Annotated;
+    use dynamo_frontend_protocols::types::generic::tensor::{
+        NvCreateTensorRequest, NvCreateTensorResponse,
+    };
+    use dynamo_frontend_protocols::types::openai::audios::{
+        NvAudioSpeechResponse, NvCreateAudioSpeechRequest,
+    };
+    use dynamo_frontend_protocols::types::openai::chat_completions::{
         NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
     };
-    use crate::types::openai::classify::{NvCreateClassifyRequest, NvCreateClassifyResponse};
-    use crate::types::openai::completions::{
+    use dynamo_frontend_protocols::types::openai::classify::{
+        NvCreateClassifyRequest, NvCreateClassifyResponse,
+    };
+    use dynamo_frontend_protocols::types::openai::completions::{
         NvCreateCompletionRequest, NvCreateCompletionResponse,
     };
-    use crate::types::openai::embeddings::{NvCreateEmbeddingRequest, NvCreateEmbeddingResponse};
-    use crate::types::openai::images::{NvCreateImageRequest, NvImagesResponse};
-    use crate::types::openai::pooling::{NvCreatePoolingRequest, NvCreatePoolingResponse};
-    use crate::types::openai::rerank::{NvCreateRerankRequest, NvCreateRerankResponse};
-    use crate::types::openai::transcriptions::{
+    use dynamo_frontend_protocols::types::openai::embeddings::{
+        NvCreateEmbeddingRequest, NvCreateEmbeddingResponse,
+    };
+    use dynamo_frontend_protocols::types::openai::images::{
+        NvCreateImageRequest, NvImagesResponse,
+    };
+    use dynamo_frontend_protocols::types::openai::pooling::{
+        NvCreatePoolingRequest, NvCreatePoolingResponse,
+    };
+    use dynamo_frontend_protocols::types::openai::rerank::{
+        NvCreateRerankRequest, NvCreateRerankResponse,
+    };
+    use dynamo_frontend_protocols::types::openai::transcriptions::{
         NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest,
     };
-    use crate::types::openai::videos::{NvCreateVideoRequest, NvVideosResponse};
-    use async_trait::async_trait;
+    use dynamo_frontend_protocols::types::openai::videos::{
+        NvCreateVideoRequest, NvVideosResponse,
+    };
+    use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
+    use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+    use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_runtime::engine::AsyncEngine;
     use dynamo_runtime::pipeline::{Error, ManyOut, SingleIn};
     use std::{marker::PhantomData, sync::Mutex};
@@ -808,7 +895,7 @@ mod tests {
         let mut base = WorkerSet::new("ns1".to_string(), "abc123".to_string(), card);
         base.set_input_policy(ChatInputPolicy::from_card(base.card()));
         let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
-        adapter_card.lora = Some(crate::model_card::LoraInfo {
+        adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
             name: "adapter-model".to_string(),
             max_gpu_lora_count: Some(4),
         });
@@ -816,6 +903,34 @@ mod tests {
         assert!(adapter.card.tokenizer.is_none());
         assert_eq!(base.input_policy(), adapter.input_policy());
         assert_ne!(adapter.input_policy(), ChatInputPolicy::Standard);
+
+        use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
+        for (modalities, expected) in [
+            (None, false),
+            (Some(serde_json::json!(["text"])), true),
+            (Some(serde_json::json!(["text", "image"])), false),
+        ] {
+            let mut base_card = base.card().clone();
+            base_card
+                .runtime_config
+                .runtime_data
+                .remove(SUPPORTED_INPUT_MODALITIES);
+            if let Some(modalities) = modalities {
+                base_card
+                    .runtime_config
+                    .runtime_data
+                    .insert(SUPPORTED_INPUT_MODALITIES.into(), modalities);
+            }
+            let base = WorkerSet::new("ns1".into(), "abc123".into(), base_card);
+            let mut adapter_card = adapter.card().clone();
+            adapter_card.runtime_config.runtime_data.insert(
+                SUPPORTED_INPUT_MODALITIES.into(),
+                serde_json::json!(["text"]),
+            );
+            let adapter = base.adapter_view(adapter_card);
+            assert_eq!(base.allows_image_omission(), expected);
+            assert_eq!(adapter.allows_image_omission(), expected);
+        }
     }
 
     #[tokio::test]
@@ -826,7 +941,7 @@ mod tests {
             observed_lora: observed_lora.clone(),
         }));
         let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
-        adapter_card.lora = Some(crate::model_card::LoraInfo {
+        adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
             name: "adapter-model".to_string(),
             max_gpu_lora_count: Some(4),
         });
@@ -863,7 +978,7 @@ mod tests {
         base.set_lifecycle_cancellation(cancellation.clone());
 
         let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
-        adapter_card.lora = Some(crate::model_card::LoraInfo {
+        adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
             name: "adapter-model".to_string(),
             max_gpu_lora_count: Some(4),
         });
@@ -886,7 +1001,7 @@ mod tests {
         base.set_lifecycle_cancellation(cancellation.clone());
 
         let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
-        adapter_card.lora = Some(crate::model_card::LoraInfo {
+        adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
             name: "adapter-model".to_string(),
             max_gpu_lora_count: Some(4),
         });
@@ -904,7 +1019,7 @@ mod tests {
         let mut base = make_worker_set("ns1", "abc123");
         base.realtime_engine = Some(Arc::new(crate::engines::EchoBidirectionalEngine));
         let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
-        adapter_card.lora = Some(crate::model_card::LoraInfo {
+        adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
             name: "adapter-model".to_string(),
             max_gpu_lora_count: Some(4),
         });

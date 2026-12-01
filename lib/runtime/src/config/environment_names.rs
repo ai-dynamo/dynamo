@@ -47,8 +47,17 @@ pub mod logging {
 
     /// OTLP (OpenTelemetry Protocol) tracing and logging configuration
     pub mod otlp {
-        /// Enable OTLP export for traces and logs (set to "1" to enable)
+        /// Enable OTLP export for traces and logs (set to "1" to enable). Fallback for
+        /// each signal whose OTEL_TRACES_EXPORTER / OTEL_LOGS_EXPORTER is unset or blank.
         pub const OTEL_EXPORT_ENABLED: &str = "OTEL_EXPORT_ENABLED";
+
+        /// Set to "otlp" to export traces over OTLP. Any other non-blank value
+        /// (e.g. "none") disables it. Unset or blank defers to OTEL_EXPORT_ENABLED.
+        pub const OTEL_TRACES_EXPORTER: &str = "OTEL_TRACES_EXPORTER";
+
+        /// Set to "otlp" to export logs over OTLP. Any other non-blank value
+        /// (e.g. "none") disables it. Unset or blank defers to OTEL_EXPORT_ENABLED.
+        pub const OTEL_LOGS_EXPORTER: &str = "OTEL_LOGS_EXPORTER";
 
         /// OTLP exporter transport protocol. Supported values: "grpc", "http/protobuf".
         pub const OTEL_EXPORTER_OTLP_PROTOCOL: &str = "OTEL_EXPORTER_OTLP_PROTOCOL";
@@ -505,6 +514,9 @@ pub mod llm {
     /// `HttpServiceConfigBuilder::streaming_backend_error_check` replaces it.
     pub const DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS: &str = "DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS";
 
+    /// Enable base64 Responses reasoning replay for legacy TensorRT-LLM clients.
+    pub const DYN_RESPONSES_LEGACY_REASONING_REPLAY: &str = "DYN_RESPONSES_LEGACY_REASONING_REPLAY";
+
     /// Enable the LoRA allocation controller (set to "true" to enable)
     pub const DYN_LORA_ALLOCATION_ENABLED: &str = "DYN_LORA_ALLOCATION_ENABLED";
 
@@ -558,25 +570,30 @@ pub mod llm {
     /// Metrics configuration
     pub mod metrics {
         /// Custom metrics prefix (overrides default "dynamo_frontend")
-        pub const DYN_METRICS_PREFIX: &str = "DYN_METRICS_PREFIX";
+        pub const DYN_METRICS_PREFIX: &str = dynamo_metrics::environment_names::DYN_METRICS_PREFIX;
 
         /// Histogram bucket configuration prefixes. Each is suffixed with `_MIN`,
         /// `_MAX`, or `_COUNT` to form the variable that tunes one frontend
         /// histogram's log-spaced buckets, for example `DYN_METRICS_ITL_MAX`.
         /// Values are read once, when the frontend builds its metrics.
-        pub const DYN_METRICS_REQUEST_DURATION: &str = "DYN_METRICS_REQUEST_DURATION";
+        pub const DYN_METRICS_REQUEST_DURATION: &str =
+            dynamo_metrics::environment_names::DYN_METRICS_REQUEST_DURATION;
         /// See [`DYN_METRICS_REQUEST_DURATION`].
-        pub const DYN_METRICS_INPUT_SEQUENCE: &str = "DYN_METRICS_INPUT_SEQUENCE";
+        pub const DYN_METRICS_INPUT_SEQUENCE: &str =
+            dynamo_metrics::environment_names::DYN_METRICS_INPUT_SEQUENCE;
         /// See [`DYN_METRICS_REQUEST_DURATION`].
-        pub const DYN_METRICS_OUTPUT_SEQUENCE: &str = "DYN_METRICS_OUTPUT_SEQUENCE";
+        pub const DYN_METRICS_OUTPUT_SEQUENCE: &str =
+            dynamo_metrics::environment_names::DYN_METRICS_OUTPUT_SEQUENCE;
         /// See [`DYN_METRICS_REQUEST_DURATION`].
-        pub const DYN_METRICS_TTFT: &str = "DYN_METRICS_TTFT";
+        pub const DYN_METRICS_TTFT: &str = dynamo_metrics::environment_names::DYN_METRICS_TTFT;
         /// See [`DYN_METRICS_REQUEST_DURATION`].
-        pub const DYN_METRICS_ITL: &str = "DYN_METRICS_ITL";
+        pub const DYN_METRICS_ITL: &str = dynamo_metrics::environment_names::DYN_METRICS_ITL;
         /// Comma-separated inter-token latency histogram bucket boundaries.
-        pub const DYN_METRICS_ITL_BUCKETS: &str = "DYN_METRICS_ITL_BUCKETS";
+        pub const DYN_METRICS_ITL_BUCKETS: &str =
+            dynamo_metrics::environment_names::DYN_METRICS_ITL_BUCKETS;
         /// See [`DYN_METRICS_REQUEST_DURATION`].
-        pub const DYN_METRICS_EMBEDDING_LATENCY: &str = "DYN_METRICS_EMBEDDING_LATENCY";
+        pub const DYN_METRICS_EMBEDDING_LATENCY: &str =
+            dynamo_metrics::environment_names::DYN_METRICS_EMBEDDING_LATENCY;
 
         /// Deprecated prefix for the histogram bucket variables above.
         ///
@@ -584,7 +601,8 @@ pub mod llm {
         /// `DYN_METRICS_`, so the variables were read under doubled names such as
         /// `DYN_HISTOGRAM_DYN_METRICS_ITL_MAX`. The doubled form is still accepted
         /// as a fallback, with a warning, and will be removed in a future release.
-        pub const DEPRECATED_HISTOGRAM_PREFIX: &str = "DYN_HISTOGRAM_";
+        pub const DEPRECATED_HISTOGRAM_PREFIX: &str =
+            dynamo_metrics::environment_names::DEPRECATED_HISTOGRAM_PREFIX;
 
         /// Former name of [`DEPRECATED_HISTOGRAM_PREFIX`], kept so that code outside
         /// this workspace importing it keeps compiling. Remove together with the
@@ -1115,6 +1133,8 @@ mod tests {
             logging::DYN_LOG_USE_LOCAL_TZ,
             logging::DYN_LOGGING_SPAN_EVENTS,
             logging::otlp::OTEL_EXPORT_ENABLED,
+            logging::otlp::OTEL_TRACES_EXPORTER,
+            logging::otlp::OTEL_LOGS_EXPORTER,
             logging::otlp::OTEL_EXPORTER_OTLP_PROTOCOL,
             logging::otlp::OTEL_EXPORTER_OTLP_TRACES_PROTOCOL,
             logging::otlp::OTEL_EXPORTER_OTLP_LOGS_PROTOCOL,
@@ -1174,6 +1194,7 @@ mod tests {
             llm::DYN_HTTP_OVERLOAD_STATUS_CODE,
             llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS,
             llm::DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS,
+            llm::DYN_RESPONSES_LEGACY_REASONING_REPLAY,
             llm::DYN_LORA_ENABLED,
             llm::DYN_LORA_RUNTIME_LOAD_ENABLED,
             llm::DYN_LORA_DOWNLOADER_PLUGIN,
@@ -1359,6 +1380,8 @@ mod tests {
 
         // OpenTelemetry vars should start with OTEL_
         assert!(logging::otlp::OTEL_EXPORT_ENABLED.starts_with("OTEL_"));
+        assert!(logging::otlp::OTEL_TRACES_EXPORTER.starts_with("OTEL_"));
+        assert!(logging::otlp::OTEL_LOGS_EXPORTER.starts_with("OTEL_"));
         assert!(logging::otlp::OTEL_EXPORTER_OTLP_ENDPOINT.starts_with("OTEL_"));
         assert!(logging::otlp::OTEL_SERVICE_NAME.starts_with("OTEL_"));
     }

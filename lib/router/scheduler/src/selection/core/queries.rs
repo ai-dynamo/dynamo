@@ -6,21 +6,34 @@
 use super::*;
 
 impl SelectionCore {
+    /// The initialized partitions the filters select, ordered by model name and routing
+    /// group: the rows of [`Self::loads`] and [`Self::inspect_loads`].
+    fn load_partitions(
+        &self,
+        model_name: Option<&str>,
+        routing_group: Option<&str>,
+    ) -> Vec<Arc<SelectionEntry>> {
+        let mut entries = self.initialized_entries();
+        entries.retain(|entry| {
+            model_name.is_none_or(|model_name| entry.key.model_name == model_name)
+                && routing_group
+                    .is_none_or(|routing_group| entry.key.routing_group == routing_group)
+        });
+        entries.sort_by(|a, b| {
+            (&a.key.model_name, &a.key.routing_group)
+                .cmp(&(&b.key.model_name, &b.key.routing_group))
+        });
+        entries
+    }
+
     pub fn loads(
         &self,
         model_name: Option<&str>,
         routing_group: Option<&str>,
     ) -> Vec<ModelLoadResponse> {
-        let entries = self.initialized_entries();
-        let mut loads = Vec::new();
-        for entry in entries {
-            if model_name.is_some_and(|model_name| entry.key.model_name != model_name)
-                || routing_group
-                    .is_some_and(|routing_group| entry.key.routing_group != routing_group)
-            {
-                continue;
-            }
-            loads.push(ModelLoadResponse {
+        self.load_partitions(model_name, routing_group)
+            .into_iter()
+            .map(|entry| ModelLoadResponse {
                 model_name: entry.key.model_name.clone(),
                 routing_group: entry.key.routing_group.clone(),
                 loads: entry
@@ -28,12 +41,48 @@ impl SelectionCore {
                     .get_potential_loads(None, 0, Default::default(), false),
                 pending_count: entry.scheduler.pending_count(),
                 pending_isl_tokens: entry.scheduler.pending_isl_tokens(),
-            });
-        }
-        loads.sort_by(|a, b| {
-            (&a.model_name, &a.routing_group).cmp(&(&b.model_name, &b.routing_group))
-        });
-        loads
+            })
+            .collect()
+    }
+
+    /// [`Self::loads`] for an inspection endpoint: adds each worker's oldest request age and
+    /// the partition's expired-request count.
+    ///
+    /// The age scans the active requests of every worker that has one, under that worker's
+    /// lock. Call this to answer an inspection request, not from a periodic publisher, and
+    /// not on an async worker thread: an async handler runs it with `spawn_blocking`.
+    pub fn inspect_loads(
+        &self,
+        model_name: Option<&str>,
+        routing_group: Option<&str>,
+    ) -> Vec<ModelLoadInspection> {
+        let now = tokio::time::Instant::now();
+        self.load_partitions(model_name, routing_group)
+            .into_iter()
+            .map(|entry| {
+                let loads = entry
+                    .scheduler
+                    .get_potential_loads(None, 0, Default::default(), false)
+                    .into_iter()
+                    .map(|load| WorkerLoadInspection {
+                        // A worker with no request has no age: skip its lock.
+                        oldest_request_age_secs: (load.active_requests > 0)
+                            .then(|| WorkerWithDpRank::new(load.worker_id, load.dp_rank))
+                            .and_then(|worker| entry.scheduler.oldest_request_age(worker, now))
+                            .map(|age| age.as_secs()),
+                        load,
+                    })
+                    .collect();
+                ModelLoadInspection {
+                    model_name: entry.key.model_name.clone(),
+                    routing_group: entry.key.routing_group.clone(),
+                    loads,
+                    pending_count: entry.scheduler.pending_count(),
+                    pending_isl_tokens: entry.scheduler.pending_isl_tokens(),
+                    expired_requests: entry.scheduler.expired_requests(),
+                }
+            })
+            .collect()
     }
 
     pub async fn potential_loads(
