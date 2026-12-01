@@ -24,7 +24,7 @@ use dynamo_router_protocol::worker_type::WorkerType;
 /// does not merge with it. Two settings stay the frontend's: its worker-selection policy
 /// overrides, which are process-local and never travel on a card, and the session-affinity
 /// mode.
-pub(crate) fn serving_set_routing<'a>(
+pub fn serving_set_routing<'a>(
     advertised: Option<&'a RouterConfig>,
     frontend: &'a RouterConfig,
 ) -> Cow<'a, RouterConfig> {
@@ -115,7 +115,7 @@ fn without_block_tracking(mut config: KvRouterConfig) -> Result<KvRouterConfig, 
 /// These are the resolved values, not what a card or a flag asked for: an advertisement
 /// replaces the frontend's configuration whole, so a worker set that names a mode without
 /// restating its tuning runs on defaults, and this line is what shows it.
-pub(crate) fn log_serving_set_routing(
+pub fn log_serving_set_routing(
     model_name: &str,
     group: &str,
     worker_type: WorkerType,
