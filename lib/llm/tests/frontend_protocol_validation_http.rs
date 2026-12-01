@@ -6,13 +6,14 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dynamo_llm::{
-    discovery::UNKNOWN_METRIC_MODEL,
-    local_model::runtime_config::MAX_LOGPROBS_RUNTIME_KEY,
-    model_card::ModelDeploymentCard,
-    protocols::{Annotated, openai::chat_completions::NvCreateChatCompletionStreamResponse},
+use dynamo_frontend_protocols::{
+    Annotated, openai::chat_completions::NvCreateChatCompletionStreamResponse,
 };
+use dynamo_llm::discovery::UNKNOWN_METRIC_MODEL;
 use dynamo_metrics::request::{Endpoint, ErrorType, RequestType, Status};
+use dynamo_model_card::{
+    local_model::runtime_config::MAX_LOGPROBS_RUNTIME_KEY, model_card::ModelDeploymentCard,
+};
 use dynamo_runtime::{
     config::environment_names::llm::{
         DYN_DISABLE_FRONTEND_NVEXT, DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION,
@@ -646,7 +647,7 @@ async fn beam_request_normalization_precedes_generic_validation() {
         svc.shutdown().await;
 
         let script = load_agent_fixture("text.sse").await.unwrap();
-        let mut card = dynamo_llm::model_card::ModelDeploymentCard::with_name_only(MODEL);
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only(MODEL);
         card.runtime_config.tool_call_parser = Some("beam".to_string());
         card.runtime_config.reasoning_parser = Some("beam".to_string());
         let engine = Arc::new(ScriptedChatEngine::new(

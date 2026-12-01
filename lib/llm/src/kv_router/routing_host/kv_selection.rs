@@ -18,12 +18,11 @@ use dynamo_session_affinity::host::WorkerAffinityTarget;
 
 use crate::{
     kv_router::{FindBestMatchAdmission, FindBestMatchOutcome, routing_host::RoutingHost},
-    preprocessor::PreprocessedRequest,
-    protocols::{
-        TokenIdType,
-        common::{preprocessor::RoutingHints, timing::RequestPhase},
-    },
     session_affinity::AffinityTarget,
+};
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_frontend_protocols::{
+    TokenIdType, request_state::tracker::RequestPhase, worker::preprocessor::RoutingHints,
 };
 
 #[cfg(test)]
@@ -523,13 +522,13 @@ mod tests {
     use dynamo_scheduler::host::{RoutingConstraints, RoutingEligibility, WorkerEligibilityError};
 
     use super::*;
-    use crate::{
-        local_model::runtime_config::ModelRuntimeConfig,
-        lora::{
-            filter::LoraFilter, routing::table::LoraRoutingTable, state_tracker::LoraStateTracker,
-        },
-        protocols::common::{preprocessor::RoutingHints, timing::RequestPhase},
+    use crate::lora::{
+        filter::LoraFilter, routing::table::LoraRoutingTable, state_tracker::LoraStateTracker,
     };
+    use dynamo_frontend_protocols::{
+        request_state::tracker::RequestPhase, worker::preprocessor::RoutingHints,
+    };
+    use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 
     fn runtime_config(capability: &str, scheme: &str) -> ModelRuntimeConfig {
         let mut config = ModelRuntimeConfig::default();
