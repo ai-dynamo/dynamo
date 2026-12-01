@@ -185,7 +185,7 @@ class OverridesSpec(BaseModel):
     )
     omitHuggingFaceTokenSecretRefs: bool = Field(
         default=False,
-        description="OmitHuggingFaceTokenSecretRefs removes every reference to the hf-token-secret Secret from the generated profiling Job and DynamoGraphDeployment after overrides are applied, so their pods start without waiting for the Secret. Set this for public models that need no Hugging Face credentials, and only with a profiler image that supports this option. When false or omitted, both keep referencing the Secret as required and their pods block until it exists.",
+        description="OmitHuggingFaceTokenSecretRefs removes every reference to the hf-token-secret Secret from the generated profiling Job and DynamoGraphDeployment after overrides are applied. Set this for public models that need no Hugging Face credentials. When false or omitted, both keep referencing the Secret as required and their pods block until it exists.",
     )
     dgd: Optional[Dict[str, Any]] = Field(
         default=None,

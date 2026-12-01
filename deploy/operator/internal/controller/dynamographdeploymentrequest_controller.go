@@ -1625,7 +1625,6 @@ func (r *DynamoGraphDeploymentRequestReconciler) createProfilingJob(ctx context.
 		// Common environment variables
 		profilerEnv := huggingFaceTokenEnv(dgdr)
 
-		// DGDR metadata for setting ownerReferences
 		profilerEnv = append(profilerEnv,
 			corev1.EnvVar{
 				Name:  "DGDR_NAME",

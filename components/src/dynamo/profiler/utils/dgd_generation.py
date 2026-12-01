@@ -112,9 +112,10 @@ def assemble_final_config(
        initialize its direct AISimulate model with native identity. When
        ``aic_spec`` is given (rapid mode), it is embedded so the planner can
        run AIC interpolation at bootstrap if the endpoint is unavailable.
-    6. **Unauthenticated** — when the DGDR declares the model needs no
-       Hugging Face credentials, strip every hf-token-secret reference from
-       the generated components.
+    6. **Unauthenticated** — when ``overrides.omitHuggingFaceTokenSecretRefs``
+       is true, strip every hf-token-secret reference from the generated
+       component and role pod templates and the graph-level env defaults;
+       volume references to the Secret are rejected with their field path.
     7. **Profile data** — attach interpolation-data ConfigMap when mocker
        or planner-thorough is enabled. The ConfigMap is only emitted when
        the picked config is disaggregated AND the interpolation NPZ files
@@ -192,7 +193,7 @@ def assemble_final_config(
 
 
 def apply_unauthenticated_mode(dgdr, config_dict: dict) -> None:
-    """Omit hf-token-secret references for unauthenticated model access.
+    """Omit hf-token-secret references for the omitHuggingFaceTokenSecretRefs opt-in.
 
     When the DGDR declares the model needs no Hugging Face credentials, the
     generated deployment must not reference hf-token-secret at all. Every
