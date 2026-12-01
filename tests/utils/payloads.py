@@ -29,7 +29,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from fractions import Fraction
 from io import BytesIO
-from typing import Any, Callable, Dict, List, Optional, cast
+from typing import Any, Callable, ClassVar, Dict, List, Optional, cast
 
 import psutil
 import requests
@@ -513,22 +513,19 @@ class ChatPayload(BasePayload):
 class MediaAccuracyPayload(ChatPayload):
     """Native media accuracy and expanded usage through the public frontend."""
 
-    media: str = field(kw_only=True)
+    media_part: ClassVar[str]
+    require_expanded_prompt: ClassVar[bool] = True
     media_source: Callable[[int], str] = field(kw_only=True, repr=False)
-    expected_colors: tuple[str, str] = ("red", "blue")
     _iteration: int = field(default=0, init=False, repr=False)
     _request_body: dict = field(default_factory=dict, init=False, repr=False)
 
     def body_for_iteration(self, iteration: int) -> dict:
         self._iteration = iteration
         body = deepcopy(self.body)
-        part_type = {"image": "image_url", "video": "video_url", "audio": "audio_url"}[
-            self.media
-        ]
         content = body["messages"][0]["content"]
         content[0] = {
-            "type": part_type,
-            part_type: {"url": self.media_source(iteration)},
+            "type": self.media_part,
+            self.media_part: {"url": self.media_source(iteration)},
         }
         self._request_body = body
         return body
@@ -540,17 +537,6 @@ class MediaAccuracyPayload(ChatPayload):
     def validate(self, response: Any, content: str) -> None:
         self._validate_usage(response)
         super().validate(response, content)
-        words = re.findall(r"[a-z]+", content.lower())
-        if self.media == "image":
-            colors = [word for word in words if word in ("red", "blue")]
-            if colors[:2] != list(self.expected_colors):
-                raise AssertionError(content)
-        elif self.media == "video":
-            if not {"triangle", "triangular"}.intersection(words):
-                raise AssertionError(content)
-        else:
-            if "thoughts affected hester" not in " ".join(words):
-                raise AssertionError(content)
 
     def _validate_usage(self, response: Any) -> dict[str, Any]:
         result = response.json()
@@ -562,7 +548,7 @@ class MediaAccuracyPayload(ChatPayload):
             raise ValueError(f"Invalid media token usage: {usage}")
         if result["choices"][0]["finish_reason"] not in ("stop", "length"):
             raise ValueError(f"Unexpected media finish reason: {result}")
-        if self.media != "audio":
+        if self.require_expanded_prompt:
             prompt_ids = result.get("nvext", {}).get("prompt_token_ids")
             if not isinstance(prompt_ids, list) or not prompt_ids:
                 raise ValueError(f"Missing media prompt token IDs: {result}")
@@ -572,7 +558,45 @@ class MediaAccuracyPayload(ChatPayload):
 
 
 @dataclass
-class ImageCacheIdentityPayload(MediaAccuracyPayload):
+class ImageAccuracyPayload(MediaAccuracyPayload):
+    media_part: ClassVar[str] = "image_url"
+    expected_colors: tuple[str, str] = ("red", "blue")
+
+    def validate(self, response: Any, content: str) -> None:
+        super().validate(response, content)
+        colors = [
+            word
+            for word in re.findall(r"[a-z]+", content.lower())
+            if word in ("red", "blue")
+        ]
+        assert colors[:2] == list(self.expected_colors), content
+
+
+@dataclass
+class VideoAccuracyPayload(MediaAccuracyPayload):
+    media_part: ClassVar[str] = "video_url"
+
+    def validate(self, response: Any, content: str) -> None:
+        super().validate(response, content)
+        assert {"triangle", "triangular"}.intersection(
+            re.findall(r"[a-z]+", content.lower())
+        ), content
+
+
+@dataclass
+class AudioAccuracyPayload(MediaAccuracyPayload):
+    media_part: ClassVar[str] = "audio_url"
+    require_expanded_prompt: ClassVar[bool] = False
+
+    def validate(self, response: Any, content: str) -> None:
+        super().validate(response, content)
+        assert "thoughts affected hester" in " ".join(
+            re.findall(r"[a-z]+", content.lower())
+        ), content
+
+
+@dataclass
+class ImageCacheIdentityPayload(ImageAccuracyPayload):
     """Warm one image, isolate aliases, then reject stale identity for changed pixels."""
 
     cache_block_size: int = 64
