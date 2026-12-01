@@ -152,7 +152,9 @@ pub struct DeltaAggregator {
     unclassified_scores: usize,
     /// Whether the last content chunk was reasoning or a tool call.
     last_scores_hidden: bool,
-    recorded_calls: std::collections::HashSet<String>,
+    /// `(choice, tool-call index)` of each call with a `ToolCall` event. Keyed by
+    /// index, not backend ID, so calls that share a backend ID each get one.
+    recorded_calls: std::collections::HashSet<(u32, u32)>,
     id: String,
     /// Model name used for the chat completion.
     model: String,
@@ -536,7 +538,7 @@ impl DeltaAggregator {
                             }
                         }
                         for call in choice.delta.tool_calls.iter().flatten() {
-                            if let Some(id) = &call.id && aggregator.recorded_calls.insert(id.clone()) {
+                            if let Some(id) = &call.id && aggregator.recorded_calls.insert((choice.index, call.index)) {
                                 aggregator.response_events.push(ResponseOutputEvent::ToolCall(id.clone()));
                             }
                         }
@@ -1235,6 +1237,49 @@ mod tests {
             .and_then(|lp| lp.content.as_ref())
             .map(Vec::len);
         assert_eq!(scored, Some(6));
+    }
+
+    /// Calls at different indices can share a backend ID; each gets its own
+    /// ordered `ToolCall` event, so a Responses projection keeps both.
+    #[tokio::test]
+    async fn phase_events_keep_calls_that_share_a_backend_id() {
+        use crate::openai::chat_completions::MessageBoundary;
+        use dynamo_protocols::types::responses::MessagePhase;
+
+        let call = |index: u32| dynamo_protocols::types::ChatCompletionMessageToolCallChunk {
+            custom: None,
+            index,
+            id: Some("call_1".to_string()),
+            r#type: Some(dynamo_protocols::types::FunctionType::Function),
+            function: Some(dynamo_protocols::types::FunctionCallStream {
+                name: Some("exec".to_string()),
+                arguments: Some("{}".to_string()),
+            }),
+        };
+        let mut start = create_test_delta(0, "Checking.", None, None, None, None);
+        start.data.as_mut().unwrap().message_boundary =
+            Some(MessageBoundary::Start(MessagePhase::Commentary));
+        let deltas = vec![
+            start,
+            create_test_delta_with_tool_chunks(0, vec![call(0)], None, None),
+            create_test_delta_with_tool_chunks(
+                0,
+                vec![call(1)],
+                Some(dynamo_protocols::types::FinishReason::ToolCalls),
+                None,
+            ),
+        ];
+        let resp = DeltaAggregator::apply(stream::iter(deltas), ParsingOptions::default())
+            .await
+            .unwrap();
+        let tool_events = resp
+            .response_events
+            .iter()
+            .filter(|event| matches!(event, ResponseOutputEvent::ToolCall(id) if id == "call_1"))
+            .count();
+        assert_eq!(tool_events, 2);
+        let calls = resp.inner.choices[0].message.tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 2);
     }
 
     /// Buffered tool-call scores arrive on content-less chunks before the chunk that
