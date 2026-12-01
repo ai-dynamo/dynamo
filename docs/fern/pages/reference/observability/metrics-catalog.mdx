@@ -402,6 +402,22 @@ The embedding cache metrics require `--multimodal-embedding-cache-capacity-gb` g
 | `dynamo_embedding_batch_size` | histogram | — | Inputs per `/v1/embeddings` request. SGLang embedding workers (`--embedding-worker`) only. | |
 | `dynamo_embedding_input_tokens` | histogram | — | Prompt tokens per `/v1/embeddings` request. SGLang embedding workers only. | |
 
+### Decode Regulation
+
+vLLM workers with `DYN_DECODE_REGULATION_MODE` set to `observe` or `class_blind` only; see [Decode Regulation](../../use-cases/agents/decode-regulation.md). The vLLM scheduler records them once per data-parallel rank, and they carry `model`, `model_name`, `dp_rank`, `dynamo_namespace`, `dynamo_component`, `dynamo_endpoint`, and `worker_id`. A request-step is one request in one scheduler step.
+
+| Metric | Type | Labels | Description | Status |
+|---|---|---|---|---|
+| `dynamo_component_decode_regulation_steps_total` | counter | — | Scheduler steps evaluated. | |
+| `dynamo_component_decode_regulation_engaged_steps_total` | counter | — | Steps where the decode batch did not fit the interactive target. | |
+| `dynamo_component_decode_regulation_interactive_total` | counter | — | Interactive decode request-steps, never deferred. | |
+| `dynamo_component_decode_regulation_regulated_total` | counter | — | Regulated decode request-steps. | |
+| `dynamo_component_decode_regulation_skipped_total` | counter | — | Regulated request-steps deferred by one step. In observe mode, the request-steps regulation would have deferred. | |
+| `dynamo_component_decode_regulation_forced_total` | counter | — | Regulated request-steps run because of the progress bound `K`. | |
+| `dynamo_component_decode_regulation_decision_seconds_total` | counter | — | Time spent choosing each step's decodes. | |
+| `dynamo_component_decode_regulation_enabled` | gauge | — | `1` while regulating, `0` after the fail-open guard turns regulation off. | |
+| `dynamo_component_decode_regulation_step_time_bias` | gauge | — | Measured over predicted step time, smoothed. Near `1.0` when the step-time coefficients fit. | |
+
 ### TensorRT-LLM Metrics Computed by Dynamo
 
 TensorRT-LLM workers started with `--publish-metrics` add these to the engine's own `trtllm_*` metrics; the `trtllm_kv_transfer_*` metrics also need `--publish-per-request-metrics`. They carry `model_name`, `disaggregation_mode`, and `engine_type`, plus the labels Dynamo adds to [engine metrics](#engine-metrics).

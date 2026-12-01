@@ -25,16 +25,16 @@ Agentic workloads, such as coding, research and browsing agents, keep many long-
 
 Every scheduler step, over the running requests in the decode phase:
 
-1. **Classify.** Requests with priority at or above `DYN_DECODE_REGULATION_PRIORITY_MIN` are interactive and are never deferred. Every other request is regulated.
+1. **Classify.** Requests with priority at or above `DYN_DECODE_REGULATION_PRIORITY_MIN` are interactive and are never deferred. Every other request is regulated. The scheduler reads the priority and agent session ID that Dynamo passes to vLLM with every request, so classification works the same with Dynamo's tokenizer, `--use-vllm-tokenizer` and token-in, token-out requests.
 2. **Set the step target.** With `DYN_DECODE_REGULATION_DEADLINE` set, each interactive request gets the per-token time it can still afford:
 
    ```text
    tau = margin × (arrival + ttft_ms + per_token_ms × max_tokens − now) / (max_tokens − generated)
    ```
 
-   The step target is the smallest `tau` among running interactive requests. Without `DYN_DECODE_REGULATION_DEADLINE`, the target is the fixed `DYN_DECODE_REGULATION_TAU_INTERACTIVE_MS`.
+   The step target is the smallest `tau` among running interactive requests. A request already past its deadline, or sent without `max_tokens`, gets the fixed `DYN_DECODE_REGULATION_TAU_INTERACTIVE_MS` instead: protecting a late request harder cannot bring it back on time, and would hold back every regulated request until it finishes. Without `DYN_DECODE_REGULATION_DEADLINE`, every interactive request gets the fixed target.
 3. **Predict step time** as `bias × (a + b × n + c × L)`, where `n` is the number of decodes in the step and `L` their total context in tokens. `a, b, c` come from `DYN_DECODE_REGULATION_COEFFS`; `bias` tracks the ratio of measured to predicted time on decode-only steps.
-4. **Choose decodes.** If no interactive request is decoding, or every running decode fits the target, all of them run. Otherwise interactive requests run, plus any regulated request that has been deferred `K − 1` steps in a row. The remaining regulated requests are added longest-deferred first, then smallest context first, while the predicted step stays within the target. The rest skip this step.
+4. **Choose decodes.** If no interactive request is decoding, or every running decode fits the target, all of them run. Otherwise interactive requests run, plus any regulated request that has gone `K − 1` steps without decoding, whether regulation deferred it or vLLM left it out of the step. The remaining regulated requests are added longest-deferred first, then smallest context first, while the predicted step stays within the target. The rest skip this step.
 5. **Fail open.** If `bias` stays pinned at its 0.5 or 2.0 limit for `DYN_DECODE_REGULATION_FAILSAFE_STEPS` decode-only steps, the coefficients do not fit this deployment. Regulation turns off and the worker schedules like stock vLLM until it restarts.
 
 ```mermaid
@@ -103,7 +103,7 @@ The coefficients above were fitted for MiniMax-M2.7 with tensor parallelism 4 an
 2. Fit the coefficients from the trace:
 
    ```bash
-   python3 -m dynamo.vllm.decode_regulation_fit /tmp/decode-regulation-trace.jsonl
+   python3 -m dynamo.vllm.decode_regulation_fit /tmp/decode-regulation-trace.jsonl*
    ```
 
    The tool reports the fit error by batch size, then prints an `export DYN_DECODE_REGULATION_COEFFS=a,b,c` line to use.
@@ -118,19 +118,19 @@ Set these on the vLLM worker.
 
 | Environment variable | Default | Description |
 |---|---|---|
-| `DYN_DECODE_REGULATION_MODE` | `off` | `off`, `observe` (decide and report, never skip) or `class_blind` (regulate). |
+| `DYN_DECODE_REGULATION_MODE` | `off` | `off`, `observe` (decide and report, never skip) or `class_blind` (regulate). Boolean values also work: `true` means `class_blind` and `false` means `off`. |
 | `DYN_DECODE_REGULATION_PRIORITY_MIN` | unset | Requests with priority at or above this value are interactive. Unset: a request is interactive unless it carries an agent session ID that does not start with `DYN_DECODE_REGULATION_INTERACTIVE_PREFIX`. |
 | `DYN_DECODE_REGULATION_INTERACTIVE_PREFIX` | `interactive-` | Agent session IDs with this prefix are interactive. Used only when `DYN_DECODE_REGULATION_PRIORITY_MIN` is unset. |
 | `DYN_DECODE_REGULATION_DEADLINE` | unset | `ttft_ms,per_token_ms` of the interactive end-to-end deadline. Unset: the fixed per-token target below. |
-| `DYN_DECODE_REGULATION_SLACK_MARGIN` | `0.9` | Share of the remaining deadline the target plans on. Lower values protect more. |
+| `DYN_DECODE_REGULATION_SLACK_MARGIN` | `0.9` | Share of the remaining deadline the target plans on, above 0 and at most 1. Lower values protect more. |
 | `DYN_DECODE_REGULATION_TAU_INTERACTIVE_MS` | `18.48` | Fixed per-token target, used when `DYN_DECODE_REGULATION_DEADLINE` is unset. |
-| `DYN_DECODE_REGULATION_K` | `4` | A regulated request decodes at least once every `K` steps. |
-| `DYN_DECODE_REGULATION_RHO` | `0.8` | Share of the remaining step budget that regulated requests may fill. |
+| `DYN_DECODE_REGULATION_K` | `4` | A regulated request that has gone `K − 1` steps without decoding is never deferred. |
+| `DYN_DECODE_REGULATION_RHO` | `0.8` | Share of the remaining step budget that regulated requests may fill, from 0 to 1. |
 | `DYN_DECODE_REGULATION_COEFFS` | MiniMax-M2.7, TP4, H200 | `a,b,c` of the step-time model, in ms, with `L` in tokens. The worker logs a warning at startup while this is unset. |
 | `DYN_DECODE_REGULATION_PREFILL_COEFFS` | `0,0` | `q,p`: a step that also carries `P` prefill tokens takes `q + p × P` ms longer. |
 | `DYN_DECODE_REGULATION_MAX_OPP_CTX` | `0` | Cap, in tokens, on the total context of regulated requests added to a step. `0`: no cap. |
 | `DYN_DECODE_REGULATION_FAILSAFE_STEPS` | `200` | Decode-only steps with the bias at its limit before regulation turns off. `0` disables the guard. Not applied in observe mode. |
-| `DYN_DECODE_REGULATION_TRACE` | unset | Path for a per-step JSONL trace. |
+| `DYN_DECODE_REGULATION_TRACE` | unset | Path for a per-step JSONL trace. With data parallelism, rank `r` above 0 writes `<path>.dp<r>`. |
 | `DYN_DECODE_REGULATION_LOG_S` | `10` | Seconds between summary log lines. |
 
 Regulation turns itself off, with a warning, when the worker uses pipeline parallelism or speculative decoding, or when the installed vLLM no longer has the scheduler internals it relies on. The worker then serves with stock vLLM scheduling.
@@ -195,7 +195,6 @@ Two choices matter for the agents' cost. A fixed per-token target (`DYN_DECODE_R
 
 - The in-process vLLM worker only. The vLLM sidecar (`vllm-rs`), SGLang and TensorRT-LLM need their own adapters.
 - One deadline per worker. Requests cannot set their own deadline.
-- An interactive request that is already past its deadline keeps the target at its tightest until it finishes.
 - Not supported with pipeline parallelism or speculative decoding.
 - The decision runs in Python on every step. It costs about 1.3 µs per running request, under 1% of step time on the reference deployment.
 
