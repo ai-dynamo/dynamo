@@ -27,7 +27,7 @@ use dynamo_protocols::types::{
 use uuid::Uuid;
 
 use crate::openai::chat_completions::{
-    NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
+    NvCreateChatCompletionRequest, NvCreateChatCompletionResponse, ResponseOutputEvent,
 };
 use crate::openai::common_ext::CommonExt;
 
@@ -824,6 +824,70 @@ pub(super) fn anthropic_stop_fields(
     }
 }
 
+/// A content block of a non-streaming response in generated order: text, or the
+/// tool_use block at this index of the converted calls.
+enum GeneratedBlock {
+    Text(String),
+    ToolUse(usize),
+}
+
+/// The order in which the model generated text and tool calls. A chat message
+/// keeps them in separate fields, but a parser with message phases also records
+/// the order in `response_events`, as the Responses projection uses it.
+///
+/// Returns `None`, and the caller keeps the fixed order, unless the events name a
+/// tool call, their text is the message's text, and every converted call appears
+/// in them. Thinking stays first and phases do not split text, as when streaming.
+fn generated_order(
+    events: &[ResponseOutputEvent],
+    text: Option<&str>,
+    tool_ids: &[&str],
+) -> Option<Vec<GeneratedBlock>> {
+    if !events
+        .iter()
+        .any(|event| matches!(event, ResponseOutputEvent::ToolCall(_)))
+    {
+        return None;
+    }
+    let event_text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            ResponseOutputEvent::Text(delta) => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    if event_text != text.unwrap_or_default() {
+        return None;
+    }
+
+    let mut order = Vec::new();
+    let mut pending = String::new();
+    let mut placed = vec![false; tool_ids.len()];
+    for event in events {
+        match event {
+            ResponseOutputEvent::Text(delta) => pending.push_str(delta),
+            ResponseOutputEvent::ToolCall(id) => {
+                // A suppressed call has no block, so the text around it stays together.
+                let Some(index) = (0..tool_ids.len())
+                    .find(|&index| !placed[index] && tool_ids[index] == id.as_str())
+                else {
+                    continue;
+                };
+                placed[index] = true;
+                if !pending.is_empty() {
+                    order.push(GeneratedBlock::Text(std::mem::take(&mut pending)));
+                }
+                order.push(GeneratedBlock::ToolUse(index));
+            }
+            _ => {}
+        }
+    }
+    if !pending.is_empty() {
+        order.push(GeneratedBlock::Text(pending));
+    }
+    placed.iter().all(|&placed| placed).then_some(order)
+}
+
 /// Convert a completed chat completion response into an Anthropic Messages response.
 pub fn chat_completion_to_anthropic_response(
     chat_resp: NvCreateChatCompletionResponse,
@@ -833,6 +897,7 @@ pub fn chat_completion_to_anthropic_response(
     let single_tool = api_context.is_some_and(|ctx| ctx.disable_parallel_tool_use);
     let msg_id = format!("msg_{}", Uuid::new_v4().simple());
 
+    let response_events = chat_resp.response_events;
     let choice = chat_resp.inner.choices.into_iter().next();
     let mut content = Vec::new();
     let mut stop_reason = None;
@@ -859,7 +924,9 @@ pub fn chat_completion_to_anthropic_response(
             stop_sequence = fields.1;
         }
 
-        // Extract tool calls
+        // Extract tool calls, keyed by backend id so they can be placed in
+        // generated order below.
+        let mut tool_blocks = Vec::new();
         if let Some(tool_calls) = choice.message.tool_calls {
             let last_call = tool_calls.len().saturating_sub(1);
             // Derived before suppression so a suppressed call still counts as
@@ -883,11 +950,14 @@ pub fn chat_completion_to_anthropic_response(
                     emitted_id = %emitted_id,
                     "minting Anthropic tool_use id"
                 );
-                content.push(AnthropicResponseContentBlock::ToolUse {
-                    id: emitted_id,
-                    name: tc.function.name,
-                    input,
-                });
+                tool_blocks.push((
+                    tc.id,
+                    AnthropicResponseContentBlock::ToolUse {
+                        id: emitted_id,
+                        name: tc.function.name,
+                        input,
+                    },
+                ));
                 if single_tool {
                     break;
                 }
@@ -899,11 +969,7 @@ pub fn chat_completion_to_anthropic_response(
         // client sends it back, so the conversation cannot continue. Report the turn
         // as ended instead. `max_tokens` and `refusal` already explain themselves and
         // stay as they are.
-        if stop_reason == Some(AnthropicStopReason::ToolUse)
-            && !content
-                .iter()
-                .any(|block| matches!(block, AnthropicResponseContentBlock::ToolUse { .. }))
-        {
+        if stop_reason == Some(AnthropicStopReason::ToolUse) && tool_blocks.is_empty() {
             tracing::warn!(
                 "every tool_use block was suppressed; reporting end_turn instead of tool_use"
             );
@@ -915,13 +981,10 @@ pub fn chat_completion_to_anthropic_response(
         // as reasoning_content on the message. Map this to a Thinking block
         // so clients see proper extended thinking in the Anthropic response.
         if let Some(thinking) = choice.message.reasoning_content.filter(|t| !t.is_empty()) {
-            content.insert(
-                0,
-                AnthropicResponseContentBlock::Thinking {
-                    thinking,
-                    signature: String::new(),
-                },
-            );
+            content.push(AnthropicResponseContentBlock::Thinking {
+                thinking,
+                signature: String::new(),
+            });
         }
 
         // Extract text content
@@ -935,27 +998,54 @@ pub fn chat_completion_to_anthropic_response(
             }
             None => None,
         };
-        // Anthropic Messages has no refusal block, so dedicated refusal text
-        // is appended to the text block, after any content text, as sent.
-        let text = match (text, choice.message.refusal.filter(|r| !r.is_empty())) {
-            (Some(text), Some(refusal)) => Some(text + &refusal),
-            (text, refusal) => text.or(refusal),
-        };
-        if let Some(text) = text {
+        let refusal = choice.message.refusal.filter(|r| !r.is_empty());
+        let tool_ids: Vec<&str> = tool_blocks.iter().map(|(id, _)| id.as_str()).collect();
+        let order = generated_order(&response_events, text.as_deref(), &tool_ids);
+        let mut tool_blocks: Vec<Option<AnthropicResponseContentBlock>> = tool_blocks
+            .into_iter()
+            .map(|(_, block)| Some(block))
+            .collect();
+        if let Some(order) = order {
+            for block in order {
+                match block {
+                    GeneratedBlock::Text(text) => {
+                        content.push(AnthropicResponseContentBlock::Text {
+                            text,
+                            citations: None,
+                        });
+                    }
+                    GeneratedBlock::ToolUse(index) => content.extend(tool_blocks[index].take()),
+                }
+            }
+            // Anthropic Messages has no refusal block, so dedicated refusal text
+            // follows the generated text, as when streaming.
+            if let Some(refusal) = refusal {
+                if let Some(AnthropicResponseContentBlock::Text { text, .. }) = content.last_mut() {
+                    text.push_str(&refusal);
+                } else {
+                    content.push(AnthropicResponseContentBlock::Text {
+                        text: refusal,
+                        citations: None,
+                    });
+                }
+            }
+        } else {
+            // Anthropic Messages has no refusal block, so dedicated refusal text
+            // is appended to the text block, after any content text, as sent.
+            let text = match (text, refusal) {
+                (Some(text), Some(refusal)) => Some(text + &refusal),
+                (text, refusal) => text.or(refusal),
+            };
             // Text goes after any thinking block and before the tool_use blocks. This
             // is a fixed order, not the generated one: a chat message does not record
             // where text fell among its tool calls, and streaming keeps arrival order.
-            let index = content
-                .iter()
-                .position(|block| matches!(block, AnthropicResponseContentBlock::ToolUse { .. }))
-                .unwrap_or(content.len());
-            content.insert(
-                index,
-                AnthropicResponseContentBlock::Text {
+            if let Some(text) = text {
+                content.push(AnthropicResponseContentBlock::Text {
                     text,
                     citations: None,
-                },
-            );
+                });
+            }
+            content.extend(tool_blocks.into_iter().flatten());
         }
     }
 
@@ -2964,6 +3054,8 @@ mod tests {
 #[cfg(test)]
 mod anthropic_types_tests {
     use super::*;
+    use crate::openai::chat_completions::MessageBoundary;
+    use dynamo_protocols::types::responses::MessagePhase;
 
     /// A chat message does not record where its text fell among its tool calls, so
     /// the text goes before them in a fixed order. Streaming keeps arrival order, so
@@ -3026,6 +3118,153 @@ mod anthropic_types_tests {
             "unexpected block order: {:?}",
             response.content
         );
+    }
+
+    /// A non-streaming response with reasoning, the given text and one call per id
+    /// (named after the id), whose events are what a parser with message phases
+    /// records.
+    #[allow(deprecated)]
+    fn phased_response(
+        text: &str,
+        call_ids: &[&str],
+        response_events: Vec<ResponseOutputEvent>,
+    ) -> NvCreateChatCompletionResponse {
+        let tool_calls = call_ids
+            .iter()
+            .map(
+                |id| dynamo_protocols::types::ChatCompletionMessageToolCall {
+                    custom: None,
+                    id: (*id).into(),
+                    r#type: dynamo_protocols::types::FunctionType::Function,
+                    function: dynamo_protocols::types::FunctionCall {
+                        name: (*id).into(),
+                        arguments: "{}".into(),
+                    },
+                },
+            )
+            .collect();
+        NvCreateChatCompletionResponse {
+            response_events,
+            inner: dynamo_protocols::types::CreateChatCompletionResponse {
+                id: "chatcmpl-phased".into(),
+                choices: vec![dynamo_protocols::types::ChatChoice {
+                    index: 0,
+                    message: dynamo_protocols::types::ChatCompletionResponseMessage {
+                        content: Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
+                            text.into(),
+                        )),
+                        refusal: None,
+                        tool_calls: Some(tool_calls),
+                        role: dynamo_protocols::types::Role::Assistant,
+                        function_call: None,
+                        audio: None,
+                        reasoning_content: Some("Plan.".into()),
+                    },
+                    finish_reason: Some(dynamo_protocols::types::FinishReason::ToolCalls),
+                    logprobs: None,
+                }],
+                created: 1726000000,
+                model: "test-model".into(),
+                service_tier: None,
+                system_fingerprint: None,
+                object: "chat.completion".into(),
+                usage: None,
+            },
+            prompt_logprobs: None,
+            nvext: None,
+        }
+    }
+
+    fn block_labels(content: &[AnthropicResponseContentBlock]) -> Vec<String> {
+        content
+            .iter()
+            .map(|block| match block {
+                AnthropicResponseContentBlock::Thinking { .. } => "thinking".to_string(),
+                AnthropicResponseContentBlock::Text { text, .. } => format!("text:{text}"),
+                AnthropicResponseContentBlock::ToolUse { name, .. } => format!("tool_use:{name}"),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// When a parser with message phases records the generated order, text keeps
+    /// its place among the tool calls, as when the same turn is streamed. Events
+    /// that do not account for the message's text and calls keep the fixed order.
+    #[rstest::rstest]
+    #[case::text_after_call(
+        "Checking. Done.",
+        &["call_a"],
+        vec![
+            ResponseOutputEvent::Text("Checking.".into()),
+            ResponseOutputEvent::ToolCall("call_a".into()),
+            ResponseOutputEvent::Text(" Done.".into()),
+        ],
+        &["thinking", "text:Checking.", "tool_use:call_a", "text: Done."]
+    )]
+    #[case::text_between_calls(
+        "Now the sandbox.",
+        &["call_a", "call_b"],
+        vec![
+            ResponseOutputEvent::ToolCall("call_a".into()),
+            ResponseOutputEvent::Text("Now the sandbox.".into()),
+            ResponseOutputEvent::ToolCall("call_b".into()),
+        ],
+        &["thinking", "tool_use:call_a", "text:Now the sandbox.", "tool_use:call_b"]
+    )]
+    #[case::phases_do_not_split_text(
+        "Checking. Still checking. Done.",
+        &["call_a"],
+        vec![
+            ResponseOutputEvent::Boundary(MessageBoundary::Start(MessagePhase::Commentary)),
+            ResponseOutputEvent::Text("Checking.".into()),
+            ResponseOutputEvent::Boundary(MessageBoundary::End),
+            ResponseOutputEvent::Boundary(MessageBoundary::Start(MessagePhase::Commentary)),
+            ResponseOutputEvent::Text(" Still checking.".into()),
+            ResponseOutputEvent::Boundary(MessageBoundary::End),
+            ResponseOutputEvent::ToolCall("call_a".into()),
+            ResponseOutputEvent::Boundary(MessageBoundary::Start(MessagePhase::FinalAnswer)),
+            ResponseOutputEvent::Text(" Done.".into()),
+            ResponseOutputEvent::Boundary(MessageBoundary::End),
+        ],
+        &["thinking", "text:Checking. Still checking.", "tool_use:call_a", "text: Done."]
+    )]
+    #[case::other_text_keeps_fixed_order(
+        "Checking.",
+        &["call_a"],
+        vec![
+            ResponseOutputEvent::ToolCall("call_a".into()),
+            ResponseOutputEvent::Text("Something else.".into()),
+        ],
+        &["thinking", "text:Checking.", "tool_use:call_a"]
+    )]
+    #[case::unrecorded_call_keeps_fixed_order(
+        "Done.",
+        &["call_a", "call_b"],
+        vec![
+            ResponseOutputEvent::ToolCall("call_a".into()),
+            ResponseOutputEvent::Text("Done.".into()),
+        ],
+        &["thinking", "text:Done.", "tool_use:call_a", "tool_use:call_b"]
+    )]
+    #[case::scores_only_keep_fixed_order(
+        "Done.",
+        &["call_a"],
+        vec![ResponseOutputEvent::Scores(2)],
+        &["thinking", "text:Done.", "tool_use:call_a"]
+    )]
+    fn non_streaming_response_follows_generated_order(
+        #[case] text: &str,
+        #[case] call_ids: &[&str],
+        #[case] events: Vec<ResponseOutputEvent>,
+        #[case] expected: &[&str],
+    ) {
+        let response = chat_completion_to_anthropic_response(
+            phased_response(text, call_ids, events),
+            "test-model",
+            None,
+        );
+
+        assert_eq!(block_labels(&response.content), expected);
     }
 
     #[test]
