@@ -790,6 +790,10 @@ mod tests {
             bytes: Some(b"hi".to_vec()),
         }];
         let expected = convert_backend_top_logprobs(&candidates, "hello", 1, -0.5, false);
+        assert_eq!(expected[0].token_id, Some(2));
+        assert_eq!(expected[1].token_id, Some(1));
+        assert_eq!(expected[0].token, "hi");
+        assert_eq!(expected[1].token, "hello");
         let logprobs = generator
             .create_logprobs(
                 vec![Some("hello".into())],
