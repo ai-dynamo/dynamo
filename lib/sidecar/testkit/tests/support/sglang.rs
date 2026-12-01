@@ -11,12 +11,12 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
-use dynamo_llm::local_model::runtime_config::{
+use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
+use dynamo_mocker::common::protocols::EngineType;
+use dynamo_model_card::local_model::runtime_config::{
     TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
 };
-use dynamo_llm::model_card::ModelDeploymentCard;
-use dynamo_llm::protocols::common::preprocessor::RoutingHints;
-use dynamo_mocker::common::protocols::EngineType;
+use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_sglang::SglangEngine;
 use dynamo_sglang::proto::{
     self as pb, generate_stream_item::Item, sglang_service_server::SglangServiceServer,

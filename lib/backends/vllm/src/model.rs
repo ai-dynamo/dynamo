@@ -6,7 +6,7 @@ use std::ops::Range;
 use dynamo_backend_common::{
     DynamoError, EngineConfig, LlmRegistration, RlAdminBaseUrl, RlWorkerMetadata,
 };
-use dynamo_llm::local_model::runtime_config::{
+use dynamo_model_card::local_model::runtime_config::{
     TOKEN_BUDGET_RUNTIME_KEY, TokenBudget, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
 };
 use pep440_rs::Version;
@@ -185,7 +185,7 @@ impl DiscoveredModel {
             None if parallelism.world_size == 0 => {
                 let world_size = configured_world_size.ok_or_else(|| {
                     client::invalid_argument(
-                        "`rl_world_size` is required when vLLM omits engine world size from gRPC metadata",
+                        "`rl_world_size` (`--vllm-rl-world-size` on the sidecar) is required when vLLM omits engine world size from gRPC metadata",
                     )
                 })?;
                 let expected_total_world_size = expected_minimum_world_size
@@ -195,7 +195,7 @@ impl DiscoveredModel {
                     })?;
                 if world_size % expected_total_world_size != 0 {
                     return Err(client::invalid_argument(
-                        "`rl_world_size` must be divisible by TP * PP * DP",
+                        "`rl_world_size` (`--vllm-rl-world-size` on the sidecar) must be divisible by TP * PP * DP",
                     ));
                 }
                 world_size

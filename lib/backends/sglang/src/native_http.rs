@@ -10,7 +10,7 @@ use dynamo_backend_common::{
     DisaggregationMode, DynamoError, FirstTokenNotifier, GenerateContext, LLMEngineOutput,
     PreprocessedRequest,
 };
-use dynamo_llm::protocols::response_merge::PREFILL_OUTPUT_ANNOTATION;
+use dynamo_frontend_protocols::response_merge::PREFILL_OUTPUT_ANNOTATION;
 use dynamo_sidecar_common::{GrpcEndpoint, HttpEndpoint};
 use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream::BoxStream};
 use reqwest::{Response, StatusCode, header};
@@ -307,7 +307,11 @@ impl NativeHttp {
                     "SGLang HTTP endpoint {endpoint} did not become ready: {failure}"
                 )));
             }
-            tokio::time::sleep_until((Instant::now() + retry_interval).min(deadline)).await;
+            // A retry the clock cannot represent waits out the deadline.
+            let retry_at = Instant::now()
+                .checked_add(retry_interval)
+                .unwrap_or(deadline);
+            tokio::time::sleep_until(retry_at.min(deadline)).await;
         }
     }
 
@@ -535,7 +539,7 @@ async fn next_response(
             })?
             .map_err(|error| match error {
                 LinesCodecError::MaxLineLengthExceeded => client::protocol_error(format!(
-                    "SGLang /generate event exceeded {max_event_bytes} bytes; raise --native-http-max-event-bytes (DYN_SGLANG_NATIVE_HTTP_MAX_EVENT_BYTES)"
+                    "SGLang /generate event exceeded {max_event_bytes} bytes; raise `native_http_max_event_bytes` (`--native-http-max-event-bytes` or `DYN_SGLANG_NATIVE_HTTP_MAX_EVENT_BYTES` on the sidecar)"
                 )),
                 error => client::stream_incomplete(format!("invalid SGLang /generate stream: {error}")),
             })?;
@@ -953,6 +957,21 @@ mod tests {
             )
             .await
             .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn readiness_probe_with_a_retry_interval_past_the_clocks_range_fails_at_the_deadline() {
+        let (port, server) = serve_once(String::new(), "503 Service Unavailable").await;
+        // `now + Duration::MAX` overflows. The probe waits out its deadline
+        // and reports the endpoint as not ready.
+        native_http(port)
+            .await_ready(
+                tokio::time::Instant::now() + Duration::from_millis(200),
+                Duration::MAX,
+            )
+            .await
+            .unwrap_err();
         server.await.unwrap();
     }
 

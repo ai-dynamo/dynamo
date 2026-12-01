@@ -15,7 +15,7 @@ use dynamo_backend_common::{
     KvEventSource, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, ModelInput,
     PreprocessedRequest, WorkerConfig, usage,
 };
-use dynamo_llm::local_model::runtime_config::{
+use dynamo_model_card::local_model::runtime_config::{
     TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
 };
 use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
@@ -74,8 +74,11 @@ pub enum BootstrapHostFallback {
     /// routable. For a process that runs beside SGLang, as the sidecar does.
     #[default]
     LocalAddress,
-    /// The host `endpoint` dials. For a process on another host, whose own
-    /// address is not SGLang's.
+    /// The host `endpoint` dials, as it is given. For a process on another
+    /// host, whose own address is not SGLang's. The caller dials SGLang at an
+    /// address its decode engines can reach: a loopback or Unix-socket
+    /// endpoint advertises loopback, which reaches SGLang only from its own
+    /// host.
     EndpointHost,
 }
 
@@ -96,11 +99,11 @@ pub struct SglangEngineOptions {
     /// An explicit structural-tag setting. When unset, structural tags are on.
     pub structural_tag: Option<StructuralTagFlag>,
     /// The caller's worker settings. [`SglangEngine::connect`] replaces
-    /// `disaggregation_mode`, `model_name`, `served_model_name` and
-    /// `model_input` with what SGLang reports, and a disaggregated role's
-    /// `component` with that role's. A parser the caller set is kept; one left
-    /// unset is SGLang's. `structural_tag` comes from the option above, not
-    /// from this field.
+    /// `disaggregation_mode`, `model_name` and `served_model_name` with what
+    /// SGLang reports, sets `model_input` to `Tokens`, and replaces a
+    /// disaggregated role's `component` with that role's. A parser the caller
+    /// set is kept; one left unset is SGLang's. `structural_tag` comes from
+    /// the option above, not from this field.
     pub worker: WorkerConfig,
 }
 
@@ -718,7 +721,7 @@ fn resolve_bootstrap_host_with_local(
         .filter(|host| is_routable_host(host));
     from_endpoint.map(Some).ok_or_else(|| {
         client::invalid_argument(
-            "could not derive a routable prefill bootstrap host; set `bootstrap_host`",
+            "could not derive a routable prefill bootstrap host; set `bootstrap_host` (`--bootstrap-host` on the sidecar)",
         )
     })
 }
@@ -922,7 +925,7 @@ mod tests {
 
     use dynamo_backend_common::args::StructuralTagFlag;
     use dynamo_backend_common::{BackendError, DynamoError, ErrorType, ModelInput, WorkerConfig};
-    use dynamo_llm::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
+    use dynamo_model_card::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
     use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
     use serde_json::json;
 
@@ -1680,7 +1683,7 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_host_fallback_never_advertises_this_process() {
+    fn endpoint_host_fallback_advertises_the_dialed_host() {
         let dialed = GrpcEndpoint::parse("[fd00::7]:30001", "--grpc-endpoint").unwrap();
         let host = |explicit: Option<&str>, info: EngineInfo| {
             resolve_bootstrap_host(
@@ -1702,6 +1705,21 @@ mod tests {
         assert_eq!(host(None, hosts("", Some("10.0.0.2:20000"))), "10.0.0.2");
         // Otherwise the dialed host, in the bracketed form an address needs.
         assert_eq!(host(None, hosts("0.0.0.0", None)), "[fd00::7]");
+
+        // The dialed host is used as it is given, never this process's
+        // address: a loopback or Unix-socket endpoint advertises loopback, for
+        // decode engines on SGLang's own host.
+        for endpoint in ["127.0.0.1:30001", "unix:///run/sglang.sock"] {
+            let dialed = GrpcEndpoint::parse(endpoint, "--grpc-endpoint").unwrap();
+            let host = resolve_bootstrap_host(
+                None,
+                BootstrapHostFallback::EndpointHost,
+                &dialed,
+                &hosts("0.0.0.0", None),
+            )
+            .unwrap();
+            assert_eq!(host.as_deref(), Some("127.0.0.1"), "{endpoint}");
+        }
     }
 
     #[test]
@@ -1713,7 +1731,10 @@ mod tests {
             "127.0.0.1",
         )
         .unwrap_err();
-        assert!(error.to_string().contains("set `bootstrap_host`"));
+        let message = error.to_string();
+        // The option field for a typed caller, and the flag for the sidecar's operator.
+        assert!(message.contains("set `bootstrap_host`"), "{message}");
+        assert!(message.contains("`--bootstrap-host`"), "{message}");
     }
 
     #[test]

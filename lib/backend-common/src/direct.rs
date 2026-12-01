@@ -23,12 +23,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dynamo_llm::local_model::model_card_instance;
-use dynamo_llm::local_model::runtime_config::{
+use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_model_card::local_model::model_card_instance;
+use dynamo_model_card::local_model::runtime_config::{
     DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY, DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY,
 };
-use dynamo_llm::protocols::common::llm_backend::LLMEngineOutput;
-use dynamo_llm::protocols::common::preprocessor::PreprocessedRequest;
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::component::{Instance, TransportType};
 use dynamo_runtime::discovery::DiscoveryInstance;
@@ -732,14 +732,14 @@ mod tests {
 
     use crate::disagg::DisaggregationMode;
 
-    use dynamo_llm::discovery::{ModelManager, ModelWatcher};
-    use dynamo_llm::entrypoint::RouterConfig;
-    use dynamo_llm::model_card::ModelDeploymentCard;
-    use dynamo_llm::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
-    use dynamo_llm::types::openai::chat_completions::{
+    use dynamo_frontend_protocols::types::openai::chat_completions::{
         NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
     };
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_llm::discovery::{ModelManager, ModelWatcher};
     use dynamo_metrics::request::Metrics;
+    use dynamo_model_card::model_card::ModelDeploymentCard;
+    use dynamo_model_card::router_config::RouterConfig;
     use dynamo_runtime::Runtime;
     use dynamo_runtime::discovery::DiscoveryQuery;
     use dynamo_runtime::distributed::DistributedConfig;
@@ -1677,7 +1677,7 @@ mod tests {
         let state = Arc::new(EngineState::default());
         state.up.store(true, Ordering::SeqCst);
         let text = WorkerConfig {
-            model_input: dynamo_llm::model_type::ModelInput::Text,
+            model_input: dynamo_model_card::model_type::ModelInput::Text,
             ..WorkerConfig::default()
         };
         let dispatch = serve_direct_engines(

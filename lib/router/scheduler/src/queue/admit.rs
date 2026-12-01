@@ -109,6 +109,7 @@ impl<
     ) -> Result<SelectedWorkerForRequest, KvSchedulerError> {
         self.eligibility.with(
             request,
+            request.affinity_target,
             &self.workers_with_configs,
             &self.full_ranks,
             true,

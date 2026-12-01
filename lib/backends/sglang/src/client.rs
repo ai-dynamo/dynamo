@@ -279,7 +279,8 @@ where
             Retry::Again(reason) => reason,
         };
         let now = Instant::now();
-        let retry_at = now + retry_interval;
+        // A retry the clock cannot represent is past any deadline.
+        let retry_at = now.checked_add(retry_interval).unwrap_or(deadline);
         if retry_at >= deadline {
             return Err(timed_out(reason));
         }
@@ -517,9 +518,13 @@ pub async fn abort(client: &mut Client, rid: &str, timeout: Duration) -> Result<
         rid: rid.to_string(),
         abort_all: false,
     };
-    rpc_with_deadline("Abort", Instant::now() + timeout, client.abort(request))
-        .await
-        .map(|response| response.into_inner().success)
+    // `timeout`, not a deadline: a timeout the clock cannot represent must
+    // not panic here, on the request path.
+    deadline_result(
+        "Abort",
+        tokio::time::timeout(timeout, client.abort(request)).await,
+    )
+    .map(|response| response.into_inner().success)
 }
 
 /// The Abort RPC on one connection. It also cancels requests opened through
@@ -890,6 +895,45 @@ mod tests {
             error.to_string().contains("within the startup deadline"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_retry_interval_past_the_clocks_range_ends_the_wait() {
+        // `now + Duration::MAX` overflows. The wait ends as it does for any
+        // retry that would start after the deadline.
+        let unbound = || status_to_dynamo("GetServerInfo", tonic::Status::unavailable("unbound"));
+        let error = super::retry_unavailable::<(), _>(
+            Duration::MAX,
+            Instant::now() + Duration::from_secs(60),
+            || async move { Err(unbound()) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::CannotConnect)
+        );
+        assert!(
+            error.to_string().contains("within the startup deadline"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_abort_timeout_past_the_clocks_range_does_not_panic() {
+        // `now + Duration::MAX` overflows. The RPC still runs, and fails here
+        // because nothing listens at the endpoint.
+        let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let mut client = super::client_from_channel(channel);
+        // Bounded here, so a connect that blocks fails the test instead of
+        // hanging it.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            super::abort(&mut client, "rid", Duration::MAX),
+        )
+        .await
+        .expect("the refused connection must fail the Abort at once")
+        .unwrap_err();
     }
 
     #[tokio::test]
