@@ -1549,7 +1549,7 @@ jobs:
       if: matrix.dir == '.'
       shell: bash
       run: |
-        cargo llvm-cov --locked --bench '*' --no-report 2>&1 | tee "$GITHUB_WORKSPACE/rust-test-results/benchmarks.log"
+        cargo llvm-cov --locked --benches --no-report 2>&1 | tee "$GITHUB_WORKSPACE/rust-test-results/benchmarks.log"
     - name: Generate Rust Coverage Reports
       working-directory: ${{ matrix.dir }}
       shell: bash

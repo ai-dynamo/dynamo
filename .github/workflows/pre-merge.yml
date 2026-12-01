@@ -474,7 +474,7 @@ jobs:
       if: matrix.dir == '.'
       shell: bash
       run: |
-        cargo test --locked --bench '*' 2>&1 | tee "$GITHUB_WORKSPACE/rust-test-results/benchmarks.log"
+        cargo test --locked --benches 2>&1 | tee "$GITHUB_WORKSPACE/rust-test-results/benchmarks.log"
     - name: Generate frontend OpenAPI specification
       if: matrix.dir == '.'
       # The preceding integration-test build also builds the normal binary.
