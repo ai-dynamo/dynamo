@@ -349,60 +349,70 @@ spec:
     assert calls[0][1:] == ("trtllm", "Qwen/Qwen3-32B")
 
 
-@pytest.mark.parametrize("backend", ["trtllm", "vllm"])
-def test_worker_resources_follow_disaggregated_candidate_topology(
-    backend: str,
-) -> None:
-    def worker(component_type: str) -> dict:
-        return {
-            "type": component_type,
-            "multinode": {"nodeCount": 4},
-            "podTemplate": {
-                "spec": {
-                    "containers": [
-                        {
-                            "name": "main",
-                            "resources": {
-                                "limits": {"nvidia.com/gpu": "32"},
-                                "requests": {"nvidia.com/gpu": "32"},
-                            },
-                        }
-                    ]
-                }
-            },
-        }
-
-    dgd = {"spec": {"components": [worker("prefill"), worker("decode")]}}
-    candidate = _candidate(
-        backend=backend,
-        deployment_mode="disagg",
-        prefill_tp=16,
-        prefill_pp=1,
-        prefill_attention_dp=16,
-        prefill_moe_tp=1,
-        prefill_moe_ep=16,
-        prefill_cp=1,
-        decode_tp=1,
-        decode_pp=1,
-        decode_attention_dp=8,
-        decode_moe_tp=1,
-        decode_moe_ep=8,
-        decode_cp=1,
+def test_aic_generator_uses_physical_candidate_gpu_topology(monkeypatch) -> None:
+    from_candidate, generate = aic_renderer._load_generator_api()
+    monkeypatch.setattr(
+        aic_renderer,
+        "_load_generator_api",
+        lambda: (
+            functools.partial(
+                from_candidate,
+                model_facts=ModelFacts(
+                    is_moe=True,
+                    architecture="GptOssForCausalLM",
+                ),
+            ),
+            generate,
+        ),
+    )
+    _stub_dgd_finalization(monkeypatch)
+    candidate = _SweeperCandidate(
+        config={
+            "deployment_mode": "agg",
+            "backend": "trtllm",
+            "backend_version": "1.3.0rc10",
+            "model_name": "openai/gpt-oss-120b",
+            "hardware_sku": "gb200",
+            "tp": 2,
+            "pp": 1,
+            "attention_dp": 2,
+            "moe_tp": 1,
+            "moe_ep": 2,
+            "replicas": 1,
+            "agg_max_num_batched_tokens": 16384,
+            "agg_max_num_seqs": 512,
+            "agg_block_size": 64,
+            "agg_gpu_memory_utilization": 0.9,
+            "agg_enable_prefix_caching": True,
+        },
+        used_gpus=2,
     )
 
-    base_module._apply_worker_resources(dgd, candidate, num_gpus_per_node=8)
+    rendered = render_dgd(
+        candidate,
+        {"isl": 128, "osl": 1000},
+        _options(
+            runtime_image=("nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.5.0"),
+            num_gpus_per_node=4,
+        ),
+        dgd_name="sweeper-dgd",
+    )
 
-    prefill, decode = dgd["spec"]["components"]
-    assert prefill["multinode"] == {"nodeCount": 2}
-    assert prefill["podTemplate"]["spec"]["containers"][0]["resources"] == {
-        "limits": {"nvidia.com/gpu": "8"},
-        "requests": {"nvidia.com/gpu": "8"},
-    }
-    assert "multinode" not in decode
-    assert decode["podTemplate"]["spec"]["containers"][0]["resources"] == {
-        "limits": {"nvidia.com/gpu": "8"},
-        "requests": {"nvidia.com/gpu": "8"},
-    }
+    worker = next(
+        component
+        for component in yaml.safe_load(rendered)["spec"]["components"]
+        if component.get("type") == "worker"
+    )
+    args = worker["podTemplate"]["spec"]["containers"][0]["args"]
+    assert args[args.index("--tensor-parallel-size") + 1] == "2"
+    assert "--enable-attention-dp" in args
+    assert "multinode" not in worker
+    assert (
+        worker["podTemplate"]["spec"]["containers"][0]["resources"]["limits"][
+            "nvidia.com/gpu"
+        ]
+        == "2"
+    )
 
 
 def test_patch_manifest_router_configuration_round_trips_through_frontend(

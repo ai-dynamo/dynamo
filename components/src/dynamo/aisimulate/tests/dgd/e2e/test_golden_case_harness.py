@@ -92,6 +92,30 @@ def test_fetch_mirror_propagates_failure_without_partial_cache(
     assert not list((tmp_path / "cache").glob("**/*"))
 
 
+def test_fetch_mirror_removes_partial_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(case_runner, "_CACHE_ROOT", tmp_path / "cache")
+
+    class InterruptedResponse(io.BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            chunk = super().read(size)
+            if chunk:
+                return chunk
+            raise URLError("connection lost")
+
+    monkeypatch.setattr(
+        case_runner.urllib.request,
+        "urlopen",
+        lambda _source, *, timeout: InterruptedResponse(b"partial"),
+    )
+
+    with pytest.raises(URLError, match="connection lost"):
+        case_runner.fetch_mirror("https://example.invalid/revision/config.json")
+
+    assert not list((tmp_path / "cache").glob("**/*"))
+
+
 def test_run_case_executes_generic_command_and_compares_goldens(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

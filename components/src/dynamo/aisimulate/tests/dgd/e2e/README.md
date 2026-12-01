@@ -9,6 +9,10 @@ This directory contains one automatic CPU suite for AISimulate's public CLI.
 Feature, model/backend/hardware, and expected-error scenarios use the same case
 format and the same parametrized test entrypoint.
 
+Planner CPU CI excludes this stateless table from the stateful `loadscope`
+invocation and runs it separately with xdist `load`, so individual cases can
+use both workers without changing scheduling for unrelated tests.
+
 Each directory under `cases/` owns:
 
 - `case.yaml`: the command, expected outcome, declared output files, and optional

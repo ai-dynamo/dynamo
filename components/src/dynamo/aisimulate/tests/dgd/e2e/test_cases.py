@@ -11,6 +11,7 @@ pytestmark = [
     pytest.mark.pre_merge,
     pytest.mark.parallel,
     pytest.mark.planner,
+    pytest.mark.aisimulate_golden,
     pytest.mark.gpu_0,
     pytest.mark.timeout(240),
 ]

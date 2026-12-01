@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import importlib
+from dataclasses import replace
 from typing import Any
 
 from dynamo.aisimulate.output.dgd.renderers.base import (
@@ -14,6 +15,7 @@ from dynamo.aisimulate.output.dgd.renderers.base import (
     DGDGenerationOptions,
     patch_dgd_manifest,
 )
+from dynamo.common.gpu_topology import physical_gpu_count
 
 
 def _load_generator_api() -> tuple[Any, Any]:
@@ -45,6 +47,40 @@ def _generator_overrides(
     }
 
 
+def _correct_worker_topology(request: Any, candidate: CandidateLike) -> Any:
+    """Replace AIC's multiplicative GPU estimate with the evaluated topology."""
+    roles = {}
+    for role, sizing in request.topology.roles.items():
+        gpus_per_worker = physical_gpu_count(
+            tensor=sizing.tensor_parallel_size or 1,
+            pipeline=sizing.pipeline_parallel_size or 1,
+            attention_data=sizing.data_parallel_size or 1,
+            moe_tensor=sizing.moe_tensor_parallel_size or 1,
+            moe_expert=sizing.moe_expert_parallel_size or 1,
+        ) * sizing.extra.get("context_parallel_size", 1)
+        roles[role] = replace(
+            sizing,
+            extra={**sizing.extra, "gpus_per_worker": gpus_per_worker},
+        )
+    expected_gpus = sum(
+        request.topology.workers[role] * sizing.extra["gpus_per_worker"]
+        for role, sizing in roles.items()
+    )
+    try:
+        candidate_used_gpus = candidate.used_gpus
+    except AttributeError:
+        candidate_used_gpus = candidate.config.get("used_gpus")
+    if candidate_used_gpus is not None and candidate_used_gpus != expected_gpus:
+        raise CandidateMaterializationError(
+            "candidate GPU count cannot be lowered losslessly: "
+            f"used_gpus={candidate_used_gpus}, topology={expected_gpus}"
+        )
+    return replace(
+        request,
+        topology=replace(request.topology, roles=roles),
+    )
+
+
 def render(
     candidate: CandidateLike,
     workload: Any,
@@ -54,11 +90,14 @@ def render(
 ) -> str:
     """Lower one Sweeper result through AIC and Dynamo's v1 templates."""
     from_sweeper_candidate, generate_from_request = _load_generator_api()
-    request = from_sweeper_candidate(
+    request = _correct_worker_topology(
+        from_sweeper_candidate(
+            candidate.config,
+            workload=workload,
+            deployment_target="dynamo-python",
+            generator_overrides=_generator_overrides(options, dgd_name=dgd_name),
+        ),
         candidate,
-        workload=workload,
-        deployment_target="dynamo-python",
-        generator_overrides=_generator_overrides(options, dgd_name=dgd_name),
     )
     artifacts = generate_from_request(request)
     rendered = artifacts.get("k8s_deploy.yaml")

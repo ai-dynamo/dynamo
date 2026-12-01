@@ -36,12 +36,31 @@ def _load_structured(path: Path, content: str) -> Any:
     raise ValueError(f"unsupported golden format: {path}")
 
 
+def _structures_match(expected: Any, actual: Any) -> bool:
+    if type(expected) is not type(actual):
+        return False
+    if isinstance(expected, dict):
+        expected_by_key = {(type(key), key): value for key, value in expected.items()}
+        actual_by_key = {(type(key), key): value for key, value in actual.items()}
+        return expected_by_key.keys() == actual_by_key.keys() and all(
+            _structures_match(value, actual_by_key[key])
+            for key, value in expected_by_key.items()
+        )
+    if isinstance(expected, list):
+        return len(expected) == len(actual) and all(
+            _structures_match(expected_item, actual_item)
+            for expected_item, actual_item in zip(expected, actual)
+        )
+    return expected == actual
+
+
 def compare_structured_golden(golden: Path, actual: Path) -> str | None:
     actual_content = actual.read_text()
     expected_content = golden.read_text() if golden.exists() else None
-    if expected_content is not None and _load_structured(
-        golden, expected_content
-    ) == _load_structured(actual, actual_content):
+    if expected_content is not None and _structures_match(
+        _load_structured(golden, expected_content),
+        _load_structured(actual, actual_content),
+    ):
         return None
 
     proposal = golden.with_name(f"{golden.stem}.new{golden.suffix}")

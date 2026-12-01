@@ -55,6 +55,31 @@ def test_structured_golden_accepts_parsed_equivalence(
     assert not golden.with_name(f"expected.new{suffix}").exists()
 
 
+@pytest.mark.parametrize(
+    ("suffix", "expected", "actual"),
+    [
+        (".yaml", "components:\n- replicas: 1\n", "components:\n- replicas: true\n"),
+        (
+            ".json",
+            '{"components": [{"replicas": 1}]}\n',
+            '{"components": [{"replicas": true}]}\n',
+        ),
+    ],
+)
+def test_structured_golden_preserves_nested_scalar_types(
+    tmp_path: Path, suffix: str, expected: str, actual: str
+) -> None:
+    golden = tmp_path / f"expected{suffix}"
+    output = tmp_path / f"actual{suffix}"
+    golden.write_text(expected)
+    output.write_text(actual)
+
+    message = compare_structured_golden(golden, output)
+
+    assert message is not None
+    assert golden.with_name(f"expected.new{suffix}").read_text() == actual
+
+
 @pytest.mark.parametrize("existing", [True, False], ids=["changed", "missing"])
 def test_structured_golden_writes_proposal_and_reports_diff(
     tmp_path: Path, existing: bool

@@ -161,6 +161,7 @@ def _cache_path(source: str) -> Path:
 
 
 def fetch_mirror(source: str) -> Path:
+    """Return a URL-keyed immutable mirror published atomically in the shared cache."""
     cached = _cache_path(source)
     if cached.is_file():
         return cached
@@ -172,10 +173,10 @@ def fetch_mirror(source: str) -> Path:
             with tempfile.NamedTemporaryFile(
                 dir=cached.parent, delete=False
             ) as temporary:
+                temporary_path = Path(temporary.name)
                 shutil.copyfileobj(response, temporary)
                 temporary.flush()
                 os.fsync(temporary.fileno())
-                temporary_path = Path(temporary.name)
         os.replace(temporary_path, cached)
     finally:
         if temporary_path is not None:
@@ -200,6 +201,7 @@ def _ignore_staged_files(_directory: str, names: list[str]) -> set[str]:
 
 
 def stage_case(case: GoldenCase, workspace: Path) -> Path:
+    """Copy writable case inputs and mirrors into a private path with layout intact."""
     staged_root = workspace / "e2e"
     staged_case = staged_root / "cases" / case.path.relative_to(_CASES_ROOT)
     shutil.copytree(case.path, staged_case, ignore=_ignore_staged_files)
@@ -217,6 +219,12 @@ def stage_case(case: GoldenCase, workspace: Path) -> Path:
 
 
 def run_case(case: GoldenCase, tmp_path: Path) -> None:
+    """Stage and execute one opaque case, then compare its declared artifacts.
+
+    Reviewed expectations remain in the source case. Mismatch proposals are
+    written beside them while all command inputs and outputs stay private.
+    """
+    # Materialize writable inputs separately from reviewed source expectations.
     staged_case = stage_case(case, tmp_path / "workspace")
     output = tmp_path / "output"
     output.mkdir()
@@ -240,6 +248,7 @@ def run_case(case: GoldenCase, tmp_path: Path) -> None:
     except subprocess.TimeoutExpired as exc:
         raise AssertionError(f"{case.case_id}: command timed out: {command}") from exc
 
+    # Validate the process contract before inspecting any generated artifacts.
     expected_code = case.exit_code
     if expected_code == "nonzero":
         exit_matches = result.returncode > 0
@@ -261,6 +270,7 @@ def run_case(case: GoldenCase, tmp_path: Path) -> None:
             )
         return
 
+    # Compare every declared public artifact and report all mismatches together.
     missing = [str(path) for path in case.goldens if not (output / path).is_file()]
     if missing:
         raise AssertionError(
