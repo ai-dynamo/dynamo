@@ -48,7 +48,7 @@ type StreamingEngine<Req, Resp> = Arc<dyn AsyncEngine<SingleIn<Req>, ManyOut<Res
 pub(super) fn card_excludes_images(card: &ModelDeploymentCard) -> bool {
     card.runtime_config
         .runtime_data
-        .get(crate::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES)
+        .get(dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES)
         .and_then(serde_json::Value::as_array)
         .is_some_and(|modalities| {
             !modalities.is_empty()
