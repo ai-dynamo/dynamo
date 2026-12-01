@@ -642,7 +642,7 @@ impl WorkerSet {
     /// Falls back to [`Self::worker_count`] where no dispatch watcher is set.
     pub(crate) fn dispatchable_worker_count(&self) -> usize {
         match &self.dispatch_rx {
-            Some(rx) => rx.borrow().ids.len(),
+            Some(rx) => rx.borrow().ids().len(),
             None => self.worker_count(),
         }
     }

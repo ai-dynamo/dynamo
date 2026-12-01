@@ -339,6 +339,10 @@ struct PrefillBuildContext {
 
 pub(crate) trait PrefillRouterLifecycle: Send + Sync {
     fn set_target(&self, target: Option<WorkerSetTarget>);
+    fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
+        inspect(RouterTargetState::Pending)
+    }
+
     /// Whether the prefill hop of this router is bound to the group, whatever the state of
     /// its binding.
     fn targets_group(&self, group_id: &str, endpoint: &EndpointId) -> bool;
@@ -354,6 +358,21 @@ pub(crate) trait PrefillRouterLifecycle: Send + Sync {
 impl PrefillRouterLifecycle for PrefillRouter {
     fn set_target(&self, target: Option<WorkerSetTarget>) {
         self.set_target(target);
+    }
+
+    fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
+        let current_target = self.target.lock();
+        if current_target.is_none() {
+            return inspect(RouterTargetState::Absent);
+        }
+        // Activation and target changes publish under the same lock.
+        if self.lifecycle_state() != PrefillLifecycleState::Active {
+            return inspect(RouterTargetState::Pending);
+        }
+        match &self.target_tx {
+            Some(target_tx) => inspect(RouterTargetState::Active(target_tx.borrow().as_ref())),
+            None => inspect(RouterTargetState::Active(None)),
+        }
     }
 
     fn targets_group(&self, group_id: &str, endpoint: &EndpointId) -> bool {

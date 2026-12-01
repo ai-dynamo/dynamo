@@ -201,7 +201,7 @@ pub struct NamedWorkers {
 
 impl NamedWorkers {
     /// The workers `nvext` names, once the frontend has merged the routing headers into it.
-    pub fn from_nvext(nvext: Option<&crate::protocols::common::extensions::NvExt>) -> Self {
+    pub fn from_nvext(nvext: Option<&dynamo_frontend_protocols::nvext::NvExt>) -> Self {
         let Some(nvext) = nvext else {
             return Self::default();
         };
@@ -215,7 +215,7 @@ impl NamedWorkers {
     /// its `nvext`. Headers win, as they do in that merge. Names nothing when client `nvext`
     /// is disabled.
     pub fn from_request(
-        nvext: Option<&crate::protocols::common::extensions::NvExt>,
+        nvext: Option<&dynamo_frontend_protocols::nvext::NvExt>,
         headers: &axum::http::HeaderMap,
         nvext_enabled: bool,
     ) -> Self {
@@ -223,7 +223,7 @@ impl NamedWorkers {
             return Self::default();
         }
         let body = Self::from_nvext(nvext);
-        let (worker, prefill) = crate::protocols::common::extensions::worker_id_headers(headers);
+        let (worker, prefill) = dynamo_frontend_protocols::nvext::worker_id_headers(headers);
         Self {
             worker: worker.or(body.worker),
             prefill: prefill.or(body.prefill),
@@ -1135,14 +1135,16 @@ impl Model {
     /// Keep omission aligned with the selected deployment, including its media-processing peers.
     pub(crate) fn get_chat_engine_with_image_policy(
         &self,
+        named: NamedWorkers,
     ) -> Result<ChatEngineSelection, ModelManagerError> {
-        self.get_chat_engine_with_image_policy_for_capability(None)?
+        self.get_chat_engine_with_image_policy_for_capability(None, named)?
             .ok_or_else(|| self.engine_error(self.has_chat_engine()))
     }
 
     pub(crate) fn get_chat_engine_with_image_policy_for_capability(
         &self,
         capability: Option<&str>,
+        named: NamedWorkers,
     ) -> Result<Option<ChatEngineSelection>, ModelManagerError> {
         if let Some(capability) = capability
             && !self.has_chat_engine_for_capability(capability)
@@ -1153,7 +1155,8 @@ impl Model {
                 Err(self.engine_error(false))
             };
         }
-        self.select_worker_set_with_projection(
+        self.select_worker_set_for_with_projection(
+            named,
             |ws| {
                 if capability.is_some_and(|capability| !ws.supports_runtime_capability(capability))
                 {
@@ -1163,7 +1166,6 @@ impl Model {
                     .clone()
                     .map(|engine| (engine, ws.parsing_options()))
             },
-            WorkerSet::worker_count,
             |(engine, parsing_options), selected| ChatEngineSelection {
                 engine,
                 parsing_options,
@@ -1184,20 +1186,9 @@ impl Model {
         named: NamedWorkers,
     ) -> Result<Option<(OpenAIChatCompletionsStreamingEngine, ParsingOptions)>, ModelManagerError>
     {
-        if !self.has_chat_engine_for_capability(capability) {
-            return if self.has_chat_engine() {
-                Ok(None)
-            } else {
-                Err(self.engine_error(false))
-            };
-        }
-        self.select_worker_set_for(named, |ws| {
-            ws.supports_runtime_capability(capability)
-                .then(|| ws.chat_engine.clone().map(|e| (e, ws.parsing_options())))
-                .flatten()
-        })
-        .map(Some)
-        .ok_or_else(|| self.engine_error(true))
+        Ok(self
+            .get_chat_engine_with_image_policy_for_capability(Some(capability), named)?
+            .map(|selection| (selection.engine, selection.parsing_options)))
     }
 
     pub fn get_completions_engine_with_parsing(
@@ -1308,12 +1299,32 @@ impl Model {
     where
         F: Fn(&WorkerSet) -> Option<T>,
     {
+        self.select_worker_set_for_with_projection(named, extract, |value, _| value)
+    }
+
+    /// [`Self::select_worker_set_for`] with `project` applied to the selected WorkerSet.
+    fn select_worker_set_for_with_projection<T, U, F, M>(
+        &self,
+        named: NamedWorkers,
+        extract: F,
+        project: M,
+    ) -> Option<U>
+    where
+        F: Fn(&WorkerSet) -> Option<T>,
+        M: Fn(T, &WorkerSet) -> U,
+    {
         if named.is_empty() {
-            return self.select_worker_set_with(extract);
+            return self.select_worker_set_with_projection(
+                extract,
+                WorkerSet::worker_count,
+                project,
+            );
         }
         let worker_sets = self.worker_sets.load();
         match self.resolve_named(&worker_sets, named) {
-            NamedSelection::Unowned => self.select_worker_set_with(extract),
+            NamedSelection::Unowned => {
+                self.select_worker_set_with_projection(extract, WorkerSet::worker_count, project)
+            }
             NamedSelection::Owned(serving) => Self::pick_weighted(
                 serving
                     .into_iter()
@@ -1322,10 +1333,11 @@ impl Model {
                         (count > 0)
                             .then(|| extract(ws))
                             .flatten()
-                            .map(|val| (val, count))
+                            .map(|val| ((val, ws), count))
                     })
                     .collect(),
-            ),
+            )
+            .map(|(val, ws)| project(val, ws)),
         }
     }
 
@@ -1387,18 +1399,18 @@ impl Model {
         // a namespace whose worker set is incomplete.
         // In-process models (no discovery watcher) return count=1, so they always participate.
         // Discovery models with count=0 have no available workers and are skipped.
-        let eligible: Vec<(T, usize, &WorkerSet)> = snapshot
+        let eligible: Vec<((T, &WorkerSet), usize)> = snapshot
             .iter()
             .filter_map(|&ws| {
                 let count = count_workers(ws);
                 if count == 0 || !ready_namespaces.contains(ws.namespace()) {
                     return None;
                 }
-                extract(ws).map(|val| (val, count, ws))
+                extract(ws).map(|val| ((val, ws), count))
             })
             .collect();
 
-        Self::pick_weighted(eligible)
+        Self::pick_weighted(eligible).map(|(val, ws)| project(val, ws))
     }
 
     /// Pick one value at random, weighted by its worker count.
@@ -1408,18 +1420,15 @@ impl Model {
         }
 
         if eligible.len() == 1 {
-            return eligible
-                .into_iter()
-                .next()
-                .map(|(val, _, ws)| project(val, ws));
+            return eligible.into_iter().next().map(|(val, _)| val);
         }
 
         // Weighted random selection proportional to worker count
-        let total_weight: usize = eligible.iter().map(|(_, w, _)| w).sum();
+        let total_weight: usize = eligible.iter().map(|(_, w)| w).sum();
         let mut pick = rand::rng().random_range(0..total_weight);
-        for (val, weight, ws) in eligible {
+        for (val, weight) in eligible {
             if pick < weight {
-                return Some(project(val, ws));
+                return Some(val);
             }
             pick -= weight;
         }
@@ -1850,8 +1859,10 @@ mod tests {
         ));
 
         assert!(matches!(
-            model
-                .get_chat_engine_with_image_policy_for_capability(Some(JSON_MULTIMODAL_CAPABILITY)),
+            model.get_chat_engine_with_image_policy_for_capability(
+                Some(JSON_MULTIMODAL_CAPABILITY),
+                NamedWorkers::default(),
+            ),
             Err(ModelManagerError::ModelNotFound(_))
         ));
         model.add_worker_set("text".to_string(), chat_set("text", false));
@@ -1867,7 +1878,10 @@ mod tests {
 
         assert!(
             model
-                .get_chat_engine_with_image_policy_for_capability(Some(JSON_MULTIMODAL_CAPABILITY))
+                .get_chat_engine_with_image_policy_for_capability(
+                    Some(JSON_MULTIMODAL_CAPABILITY),
+                    NamedWorkers::default(),
+                )
                 .unwrap()
                 .is_none()
         );
@@ -1891,8 +1905,10 @@ mod tests {
         ));
 
         assert!(matches!(
-            model
-                .get_chat_engine_with_image_policy_for_capability(Some(JSON_MULTIMODAL_CAPABILITY)),
+            model.get_chat_engine_with_image_policy_for_capability(
+                Some(JSON_MULTIMODAL_CAPABILITY),
+                NamedWorkers::default(),
+            ),
             Err(ModelManagerError::ModelUnavailable(_))
         ));
         let flagged = chat_set("vllm", true);
@@ -1908,7 +1924,10 @@ mod tests {
                 .unwrap();
             assert!(Arc::ptr_eq(&engine, &flagged_engine));
             let selected = model
-                .get_chat_engine_with_image_policy_for_capability(Some(JSON_MULTIMODAL_CAPABILITY))
+                .get_chat_engine_with_image_policy_for_capability(
+                    Some(JSON_MULTIMODAL_CAPABILITY),
+                    NamedWorkers::default(),
+                )
                 .unwrap()
                 .unwrap();
             assert!(Arc::ptr_eq(&selected.engine, &flagged_engine));
@@ -3200,6 +3219,233 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn image_omission_follows_selected_deployment_and_pipeline_peers() {
+        use crate::discovery::{CommittedWorkerSetTarget, WorkerSetTarget};
+        use crate::kv_router::prefill_router::PrefillRouterLifecycle;
+        use crate::kv_router::{EncoderRouter, PrefillRouter};
+        use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
+        use dynamo_runtime::distributed::DistributedConfig;
+        use dynamo_runtime::pipeline::network::Ingress;
+        use dynamo_runtime::{DistributedRuntime, Runtime};
+
+        let model = Model::new("test".into());
+        let text_engine = make_test_chat_engine();
+        let vision_engine = make_test_chat_engine();
+        let runtime = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let component = runtime
+            .namespace("text".to_string())
+            .unwrap()
+            .component("workers".to_string())
+            .unwrap();
+        let (_activation_tx, activation_rx) = tokio::sync::oneshot::channel();
+        let prefill = PrefillRouter::new(
+            activation_rx,
+            Arc::new(crate::discovery::ModelManager::new()),
+            dynamo_runtime::pipeline::RouterMode::RoundRobin,
+            1,
+            None,
+            None,
+            None,
+            crate::session_affinity::SessionAffinityMode::Hard,
+            "test".to_string(),
+            "text".to_string(),
+            crate::discovery::LoadThresholdHandle::new(Default::default()),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let encoder = EncoderRouter::new("test".into(), "text".into());
+        let make_set = |namespace: &str, modalities: Option<Vec<&str>>, worker_type| {
+            let mut card = ModelDeploymentCard::with_name_only("test");
+            card.worker_type = Some(worker_type);
+            card.runtime_config.runtime_data.insert(
+                dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY.into(),
+                (namespace == "text").into(),
+            );
+            if let Some(modalities) = modalities {
+                card.runtime_config.runtime_data.insert(
+                    SUPPORTED_INPUT_MODALITIES.into(),
+                    serde_json::json!(modalities),
+                );
+            }
+            WorkerSet::new(namespace.into(), card.mdcsum().to_string(), card)
+        };
+        let mut text = make_set("text", Some(vec!["text"]), WorkerType::Aggregated);
+        let (text_workers, text_workers_rx) = watch::channel(vec![1]);
+        text.set_instance_watcher(text_workers_rx);
+        text.chat_engine = Some(text_engine.clone());
+        text.set_input_policy(ChatInputPolicy::Mistral);
+        text.prefill_router = Some(prefill.clone());
+        text.encoder_router = Some(encoder.clone());
+        model.add_worker_set("text".into(), Arc::new(text));
+        assert!(
+            model
+                .get_chat_engine_with_image_policy(NamedWorkers::default())
+                .unwrap()
+                .omit_images
+        );
+        let mut vision = make_set("vision", Some(vec!["image"]), WorkerType::Aggregated);
+        let (vision_workers, vision_workers_rx) = watch::channel(vec![2]);
+        vision.set_instance_watcher(vision_workers_rx);
+        vision.chat_engine = Some(vision_engine.clone());
+        model.add_worker_set("vision".into(), Arc::new(vision));
+        let selected = model
+            .get_chat_engine_with_image_policy_for_capability(
+                Some(dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY),
+                NamedWorkers::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&selected.engine, &text_engine));
+        assert!(selected.omit_images);
+        assert_eq!(selected.input_policy, ChatInputPolicy::Mistral);
+        for (text_ids, vision_ids, text_selected) in
+            [(vec![1], vec![], true), (vec![], vec![2], false)]
+        {
+            text_workers.send_replace(text_ids);
+            vision_workers.send_replace(vision_ids);
+            let selected = model
+                .get_chat_engine_with_image_policy(NamedWorkers::default())
+                .unwrap();
+            let expected_engine = if text_selected {
+                &text_engine
+            } else {
+                &vision_engine
+            };
+            assert!(Arc::ptr_eq(&selected.engine, expected_engine));
+            assert_eq!(selected.omit_images, text_selected);
+            assert_eq!(
+                selected.input_policy == ChatInputPolicy::Mistral,
+                text_selected
+            );
+        }
+        text_workers.send_replace(vec![1]);
+        model.remove_worker_set("vision");
+
+        let mut inactive = make_set("text", Some(vec!["image"]), WorkerType::Aggregated);
+        inactive.chat_engine = Some(vision_engine.clone());
+        let (_workers_tx, workers_rx) = watch::channel(Vec::new());
+        inactive.set_instance_watcher(workers_rx);
+        model.add_worker_set("text:idle".into(), Arc::new(inactive));
+        assert!(
+            model
+                .get_chat_engine_with_image_policy(NamedWorkers::default())
+                .unwrap()
+                .omit_images
+        );
+
+        for (index, (role, modalities, omit_images)) in [
+            (WorkerType::Prefill, Some(vec!["text"]), true),
+            (WorkerType::Prefill, Some(vec!["image"]), false),
+            (WorkerType::Prefill, None, false),
+            (WorkerType::Encode, Some(vec!["text"]), true),
+            (WorkerType::Encode, Some(vec!["image"]), false),
+            (WorkerType::Encode, None, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let peer = make_set("text", modalities, role);
+            let endpoint = component.endpoint(format!("peer-{index}"));
+            let worker = endpoint
+                .endpoint_builder()
+                .handler(Ingress::for_engine(Arc::new(StubGenerateEngine)).unwrap())
+                .start_with_registration()
+                .await
+                .unwrap();
+            let worker_id = worker.instance().id();
+            let (_admitted_tx, admitted_ids) = watch::channel(vec![worker_id]);
+            let group = format!("peer-{index}");
+            let endpoint_id = endpoint.id();
+            let target = WorkerSetTarget::Committed(CommittedWorkerSetTarget {
+                endpoint,
+                group: group.clone(),
+                generation: 1,
+                card: Arc::new(peer.card().clone()),
+                admitted_ids,
+                excludes_images: omit_images,
+            });
+            model.add_worker_set("text:peer".into(), Arc::new(peer));
+            assert!(
+                model
+                    .get_chat_engine_with_image_policy(NamedWorkers::default())
+                    .unwrap()
+                    .omit_images
+            );
+            match role {
+                WorkerType::Prefill => prefill.set_target(Some(target)),
+                WorkerType::Encode => encoder.set_target(Some(target)),
+                _ => unreachable!(),
+            }
+            // The current-thread runtime has not run asynchronous activation yet.
+            assert!(
+                !model
+                    .get_chat_engine_with_image_policy(NamedWorkers::default())
+                    .unwrap()
+                    .omit_images,
+                "a pending {role:?} target must preserve images"
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let available = match role {
+                        WorkerType::Prefill => {
+                            prefill.available_worker_ids_for(&group, &endpoint_id)
+                        }
+                        WorkerType::Encode => {
+                            encoder.available_worker_ids_for(&group, &endpoint_id)
+                        }
+                        _ => unreachable!(),
+                    };
+                    if available.is_some_and(|ids| ids.contains(&worker_id)) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("committed peer target must become active");
+            assert_eq!(
+                model
+                    .get_chat_engine_with_image_policy(NamedWorkers::default())
+                    .unwrap()
+                    .omit_images,
+                omit_images,
+                "the selected active {role:?} target determines image omission"
+            );
+            model.remove_worker_set("text:peer");
+            prefill.set_target(None);
+            encoder.set_target(None);
+        }
+    }
+
+    #[test]
+    fn input_modality_support_preserves_unknown_or_malformed_metadata() {
+        use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
+        for (values, expected) in [
+            (None, false),
+            (Some(serde_json::json!([])), false),
+            (Some(serde_json::json!(["text"])), true),
+            (Some(serde_json::json!(["text", "audio"])), true),
+            (Some(serde_json::json!(["text", "image"])), false),
+            (Some(serde_json::json!(["text", "unknown"])), false),
+            (Some(serde_json::json!(["text", 7])), false),
+            (Some(serde_json::json!("text")), false),
+        ] {
+            let mut card = ModelDeploymentCard::with_name_only("test");
+            if let Some(value) = values {
+                card.runtime_config
+                    .runtime_data
+                    .insert(SUPPORTED_INPUT_MODALITIES.into(), value);
+            }
+            let set = WorkerSet::new("pipeline".into(), card.mdcsum().to_string(), card);
+            assert_eq!(set.allows_image_omission(), expected);
+        }
+    }
+
     /// Build a serving WorkerSet whose `unready_ids` are discovered but unready, so out of automatic
     /// routing: they are dispatchable and absent from the routable instance watcher.
     fn ws_with_unready(
@@ -3243,11 +3489,9 @@ mod tests {
         let mut ids = [routable_ids.clone(), unready_ids.clone()].concat();
         ids.sort_unstable();
         let (routable_tx, routable_rx) = watch::channel(routable_ids);
-        let (dispatch_tx, dispatch_rx) =
-            watch::channel(dynamo_runtime::component::DispatchableInstances {
-                ids,
-                unready: unready_ids,
-            });
+        let (dispatch_tx, dispatch_rx) = watch::channel(
+            dynamo_runtime::component::DispatchableInstances::new(ids, unready_ids),
+        );
         let mut ws = WorkerSet::new(namespace.to_string(), mdcsum.to_string(), card);
         ws.set_instance_watcher(routable_rx);
         ws.set_dispatch_watcher(dispatch_rx);
@@ -3347,10 +3591,10 @@ mod tests {
         // Ready: the worker becomes routable and the set takes automatic requests.
         new_routable.send(vec![7]).unwrap();
         new_dispatch
-            .send(dynamo_runtime::component::DispatchableInstances {
-                ids: vec![7],
-                unready: vec![],
-            })
+            .send(dynamo_runtime::component::DispatchableInstances::new(
+                vec![7],
+                vec![],
+            ))
             .unwrap();
         assert!(model.has_ready_workers());
         assert_eq!(
@@ -3459,6 +3703,7 @@ mod tests {
                 generation: 1,
                 card,
                 admitted_ids: watch::channel(Vec::new()).1,
+                excludes_images: false,
             },
         );
         let hop = Arc::new(PrefillHop(parking_lot::Mutex::new(Some(group))));
@@ -3523,12 +3768,11 @@ mod tests {
         );
         // The generic worker ID next to the decode one names no prefill worker, so the unready
         // prefill worker is left to automatic selection.
-        let generic =
-            NamedWorkers::from_nvext(Some(&crate::protocols::common::extensions::NvExt {
-                decode_worker_id: Some(7),
-                backend_instance_id: Some(8),
-                ..Default::default()
-            }));
+        let generic = NamedWorkers::from_nvext(Some(&dynamo_frontend_protocols::nvext::NvExt {
+            decode_worker_id: Some(7),
+            backend_instance_id: Some(8),
+            ..Default::default()
+        }));
         assert_eq!(generic, named(7));
         assert!(!model.has_ready_workers_for(generic));
 
@@ -3536,10 +3780,10 @@ mod tests {
         // the request is served by the namespace's decode WorkerSet.
         decode_routable.send(vec![7]).unwrap();
         decode_dispatch
-            .send(dynamo_runtime::component::DispatchableInstances {
-                ids: vec![7],
-                unready: vec![],
-            })
+            .send(dynamo_runtime::component::DispatchableInstances::new(
+                vec![7],
+                vec![],
+            ))
             .unwrap();
         assert!(!model.has_ready_workers());
         assert!(model.has_ready_workers_for(PREFILL_ONLY));
@@ -3734,11 +3978,10 @@ mod tests {
         }
 
         // A request that names only the aggregated worker is served, by either field.
-        let generic =
-            NamedWorkers::from_nvext(Some(&crate::protocols::common::extensions::NvExt {
-                backend_instance_id: Some(7),
-                ..Default::default()
-            }));
+        let generic = NamedWorkers::from_nvext(Some(&dynamo_frontend_protocols::nvext::NvExt {
+            backend_instance_id: Some(7),
+            ..Default::default()
+        }));
         assert_eq!(generic, named(7));
         assert_eq!(
             model
@@ -3841,7 +4084,7 @@ mod tests {
 
     #[test]
     fn named_workers_follow_the_routing_header_merge() {
-        use crate::protocols::common::extensions::{
+        use dynamo_frontend_protocols::nvext::{
             HEADER_PREFILL_INSTANCE_ID, HEADER_WORKER_INSTANCE_ID, NvExt,
             apply_header_routing_overrides,
         };

@@ -484,12 +484,13 @@ async fn handler_anthropic_messages(
             .into_marked_response(&mut inflight_guard));
         }
     }
-    let engine_selection = state
-        .manager()
-        .get_chat_completions_selection(resolved_model);
     let mut request = request.into_request(&headers).map_err(|error| {
         AnthropicHandlerError::validation(error).into_marked_response(&mut inflight_guard)
     })?;
+    let engine_selection = state.manager().get_chat_completions_selection(
+        resolved_model,
+        named_workers(&request, &headers, state.nvext_enabled()),
+    );
     if engine_selection
         .as_ref()
         .is_ok_and(|(_, selected)| selected.omit_images)
@@ -625,36 +626,37 @@ async fn anthropic_messages(
     let (mut orig_request, context) = request.into_parts();
     let model_for_resp = orig_request.model.clone();
 
-    // Looked up after the media refusal so a refused request gets the
-    // configured status, not this lookup's 404/503.
-    let (engine, parsing_options, input_policy) = state
-        .manager()
-        .get_chat_completions_engine_with_input_policy(
-            &model,
-            named_workers(&orig_request, &headers, state.nvext_enabled()),
+    // Surface selection errors after media refusal to preserve its configured status.
+    let (
+        _,
+        crate::discovery::ChatEngineSelection {
+            engine,
+            parsing_options,
+            input_policy,
+            ..
+        },
+    ) = engine_selection.map_err(|e| match e {
+        // Registered but not ready to serve yet → retryable 503 (mapped to
+        // "overloaded_error" by `anthropic_error`). Reuses the OpenAI path's
+        // canonical, customer-facing message so both APIs report the same
+        // text. Anything else is a genuine missing model → 404.
+        crate::discovery::ModelManagerError::ModelUnavailable(_) => AnthropicHandlerError::new(
+            ErrorClass::Unavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            super::openai::model_not_ready_message(&model),
+            ErrorType::Unavailable,
         )
-        .map_err(|e| match e {
-            // Registered but not ready to serve yet → retryable 503 (mapped to
-            // "overloaded_error" by `anthropic_error`). Reuses the OpenAI path's
-            // canonical, customer-facing message so both APIs report the same
-            // text. Anything else is a genuine missing model → 404.
-            crate::discovery::ModelManagerError::ModelUnavailable(_) => AnthropicHandlerError::new(
-                ErrorClass::Unavailable,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "overloaded_error",
-                super::openai::model_not_ready_message(&model),
-                ErrorType::Unavailable,
-            )
-            .into_marked_response(&mut inflight_guard),
-            _ => AnthropicHandlerError::new(
-                ErrorClass::NotFound,
-                StatusCode::NOT_FOUND,
-                "not_found_error",
-                format!("Model '{}' not found", model),
-                ErrorType::NotFound,
-            )
-            .into_marked_response(&mut inflight_guard),
-        })?;
+        .into_marked_response(&mut inflight_guard),
+        _ => AnthropicHandlerError::new(
+            ErrorClass::NotFound,
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            format!("Model '{}' not found", model),
+            ErrorType::NotFound,
+        )
+        .into_marked_response(&mut inflight_guard),
+    })?;
 
     input_policy.prepare_anthropic(&mut orig_request);
 
@@ -1422,7 +1424,7 @@ fn named_workers(
     headers: &HeaderMap,
     nvext_enabled: bool,
 ) -> crate::discovery::NamedWorkers {
-    use crate::protocols::common::extensions::NvExt;
+    use dynamo_frontend_protocols::nvext::NvExt;
     use serde::Deserialize;
 
     #[derive(Deserialize)]
@@ -1698,7 +1700,9 @@ mod tests {
                 .unwrap();
         }
         assert!(state.manager().register_alias("alias", "original"));
-        let selection = state.manager().get_chat_completions_selection("alias");
+        let selection = state
+            .manager()
+            .get_chat_completions_selection("alias", crate::discovery::NamedWorkers::default());
         state
             .manager()
             .unregister_alias_if_empty("alias", "original");
@@ -1792,8 +1796,7 @@ mod tests {
         };
         assert_eq!(named_workers(&request, &headers, true), named);
         // The IDs are the ones the conversion that follows gives the request.
-        let nvext =
-            crate::protocols::common::extensions::parse_nvext(request.nvext.clone()).unwrap();
+        let nvext = dynamo_frontend_protocols::nvext::parse_nvext(request.nvext.clone()).unwrap();
         assert_eq!(NamedWorkers::from_nvext(nvext.as_ref()), named);
         assert_eq!(
             named_workers(&request, &headers, false),
@@ -1803,7 +1806,7 @@ mod tests {
         // The routing headers win, as they do in the merge that follows.
         let mut worker_header = HeaderMap::new();
         worker_header.insert(
-            crate::protocols::common::extensions::HEADER_WORKER_INSTANCE_ID,
+            dynamo_frontend_protocols::nvext::HEADER_WORKER_INSTANCE_ID,
             "9".parse().unwrap(),
         );
         assert_eq!(
