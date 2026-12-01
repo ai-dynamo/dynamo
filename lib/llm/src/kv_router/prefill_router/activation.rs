@@ -27,15 +27,14 @@ pub(super) enum ActivationSnapshot {
 }
 use crate::{
     discovery::{LoadThresholdHandle, ModelManager, WorkerSetTarget},
-    entrypoint::RouterConfig,
     kv_router::{
         RouterLoadSource, RoutingHost, RoutingLoadContext, SelectionPolicySource,
         role_routing::{self, DecodeRouting},
     },
-    model_card::ModelDeploymentCard,
-    protocols::common::timing::WORKER_TYPE_PREFILL,
     session_affinity::{SessionAffinityMode, create_affinity_coordinator},
 };
+use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL;
+use dynamo_model_card::{model_card::ModelDeploymentCard, router_config::RouterConfig};
 
 /// What the prefill worker set's cards say about how to route to it.
 #[derive(Debug)]
@@ -320,7 +319,8 @@ impl PrefillRouter {
                 session_affinity_ttl: context.session_affinity_ttl,
                 session_affinity_mode: context.session_affinity_mode,
             },
-        );
+        )
+        .map_err(anyhow::Error::msg)?;
         let prefill_router_mode = routing.router_mode;
 
         // A block size of 0 means the card never declared one, so it cannot be
@@ -663,8 +663,9 @@ mod tests {
     use super::*;
     use crate::discovery::CommittedWorkerSetTarget;
     use crate::kv_router::prefill_router::PrefillRouterLifecycle;
-    use crate::protocols::common::llm_backend::{LLMEngineOutput, PreprocessedRequest};
+    use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
     use dynamo_kv_router::config::KvRouterConfig;
+    use dynamo_model_card::router_config::RouterConfig;
     use dynamo_runtime::protocols::annotated::Annotated;
     use dynamo_runtime::{
         DistributedRuntime, Runtime,
@@ -900,9 +901,10 @@ mod tests {
             .iter()
             .map(|worker| worker.instance().id())
             .collect();
+        // What a prefill worker started with `--router-track-output-blocks` advertises.
         let kv_config = KvRouterConfig {
             use_kv_events: false,
-            router_track_active_blocks: false,
+            router_track_output_blocks: true,
             ..Default::default()
         };
         let group_id = endpoint.id().to_string();
@@ -915,6 +917,7 @@ mod tests {
                 generation,
                 card: Arc::new(selected),
                 admitted_ids,
+                excludes_images: false,
             })
         };
         let router = PrefillRouter::new_with_selection_policy(
@@ -1198,13 +1201,24 @@ mod tests {
             .start_with_registration()
             .await
             .unwrap();
-        let kv_config = KvRouterConfig {
+        // The prefill pool advertises nothing, so the hop inherits the frontend's
+        // config: its policy file turns block tracking on, and the frontend hands
+        // the config down with active blocks off.
+        let policy_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            policy_file.path(),
+            "router:\n  router_track_active_blocks: true\n  router_track_output_blocks: true\n",
+        )
+        .unwrap();
+        let mut kv_config = KvRouterConfig {
             use_kv_events: false,
-            router_track_active_blocks: false,
+            router_policy_config: Some(policy_file.path().display().to_string()),
             ..Default::default()
         };
-        let mut advertised = card(Some(RouterConfig::new(RouterMode::KV, kv_config)));
-        advertised.kv_cache_block_size = 64;
+        kv_config.apply_policy_config().unwrap();
+        kv_config.router_track_active_blocks = false;
+        let mut silent = card(None);
+        silent.kv_cache_block_size = 64;
         worker_runtime
             .discovery()
             .register(
@@ -1212,7 +1226,7 @@ mod tests {
                     namespace.clone(),
                     "workers".into(),
                     "prefill".into(),
-                    &advertised,
+                    &silent,
                 )
                 .unwrap(),
             )
@@ -1231,7 +1245,7 @@ mod tests {
             RouterMode::KV,
             false,
             64,
-            None,
+            Some(kv_config),
             SelectionPolicySource::Registry,
             None,
             None,
@@ -1247,8 +1261,9 @@ mod tests {
             group: endpoint.id().to_string(),
             endpoint,
             generation: 1,
-            card: Arc::new(advertised),
+            card: Arc::new(silent),
             admitted_ids,
+            excludes_images: false,
         })));
         tokio::time::timeout(Duration::from_secs(5), async {
             while router.lifecycle_state() != PrefillLifecycleState::Active {
@@ -1257,6 +1272,16 @@ mod tests {
         })
         .await
         .expect("prefill target must activate");
+        let binding = router.binding.load_full().unwrap();
+        let hop_config = binding
+            .router
+            .kv_router_if_enabled()
+            .expect("the hop inherits KV mode")
+            .kv_router_config();
+        assert!(
+            !hop_config.router_track_active_blocks && !hop_config.router_track_output_blocks,
+            "the policy file must not turn block tracking back on for the prefill hop"
+        );
 
         // Exercise the production generate path, discovery, TCP dispatch, and
         // cancellation propagation for all output modes and both refusal paths.
@@ -1429,7 +1454,7 @@ mod tests {
             1,
             None,
             "test-model".into(),
-            Arc::new(crate::http::service::metrics::Metrics::new()),
+            Arc::new(dynamo_metrics::request::Metrics::new()),
         );
         let next: dynamo_runtime::pipeline::ServerStreamingEngine<
             PreprocessedRequest,
@@ -1567,6 +1592,7 @@ mod tests {
             generation: 1,
             card: Arc::new(advertised),
             admitted_ids,
+            excludes_images: false,
         })));
         tokio::time::timeout(Duration::from_secs(5), async {
             while router.lifecycle_state() != PrefillLifecycleState::Active {
@@ -1743,6 +1769,7 @@ mod tests {
                 generation,
                 card: Arc::new(selected),
                 admitted_ids,
+                excludes_images: false,
             });
             let target_id = target.id();
             let router = PrefillRouter::new_with_selection_policy(
