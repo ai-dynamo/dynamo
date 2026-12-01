@@ -23,9 +23,9 @@ use dynamo_runtime::{
 };
 
 use crate::discovery::{WorkerSetTarget, WorkerSetTargetId};
-use crate::protocols::common::{
+use dynamo_frontend_protocols::worker::{
     llm_backend::{LLMEngineOutput, PreprocessedRequest},
-    preprocessor::TraceLink,
+    preprocessor::{MultimodalData, TraceLink},
 };
 
 type EncodePushRouter = PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>;
@@ -342,10 +342,13 @@ impl EncoderRouter {
     fn should_encode(request: &PreprocessedRequest) -> bool {
         !request.is_probe
             && request.encoder_result.is_none()
-            && request
-                .multi_modal_data
-                .as_ref()
-                .is_some_and(|media| media.values().any(|items| !items.is_empty()))
+            && request.multi_modal_data.as_ref().is_some_and(|media| {
+                media.values().any(|items| !items.is_empty())
+                    && !media
+                        .values()
+                        .flatten()
+                        .any(|item| matches!(item, MultimodalData::Json(_)))
+            })
     }
 
     async fn consume_encode_stream(
@@ -455,9 +458,9 @@ mod tests {
     };
 
     use crate::discovery::CommittedWorkerSetTarget;
-    use crate::model_card::ModelDeploymentCard;
-    use crate::protocols::common::preprocessor::MultimodalData;
-    use crate::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_frontend_protocols::worker::preprocessor::MultimodalData;
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_model_card::model_card::ModelDeploymentCard;
 
     use super::*;
 
@@ -490,6 +493,17 @@ mod tests {
                 request.context(),
             ))
         }
+    }
+
+    #[test]
+    fn opaque_json_skips_the_encoder_even_when_mixed_with_media() {
+        let mut request = multimodal_request();
+        assert!(EncoderRouter::should_encode(&request));
+        request.multi_modal_data.as_mut().unwrap().insert(
+            "chemistry".into(),
+            vec![MultimodalData::Json(serde_json::json!({"atoms":["C"]}))],
+        );
+        assert!(!EncoderRouter::should_encode(&request));
     }
 
     fn multimodal_request() -> PreprocessedRequest {

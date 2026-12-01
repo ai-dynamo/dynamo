@@ -9,6 +9,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -17,6 +19,7 @@ import (
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/multicluster"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -520,6 +523,54 @@ func TestDiscoveryModeFollowsPodTemplatePrecedence(t *testing.T) {
 	}
 }
 
+func TestDiscoveryResolvesSemanticEnvironment(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		general  []corev1.EnvVar
+		authored []corev1.EnvVar
+		want     bool
+		wantOld  bool
+	}{
+		{name: "cross layer mode", general: []corev1.EnvVar{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "$(MODE)"}}, authored: []corev1.EnvVar{{Name: "MODE", Value: "pod"}}, want: true},
+		{name: "cross layer backend", general: []corev1.EnvVar{{Name: "DYN_DISCOVERY_BACKEND", Value: "$(BACKEND)"}}, authored: []corev1.EnvVar{{Name: "BACKEND", Value: "kubernetes"}}, want: true},
+		{name: "same layer alias without main", general: []corev1.EnvVar{{Name: "MODE", Value: "pod"}, {Name: "DYN_KUBE_DISCOVERY_MODE", Value: "$(MODE)"}}, want: true},
+		{name: "container mode without main", general: []corev1.EnvVar{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "container"}}},
+		{name: "other backend without main", general: []corev1.EnvVar{{Name: "DYN_DISCOVERY_BACKEND", Value: "etcd"}}},
+		{name: "unknown mode", general: []corev1.EnvVar{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "$(PROVIDER_MODE)"}}},
+		{name: "opaque mode", general: []corev1.EnvVar{{Name: "DYN_KUBE_DISCOVERY_MODE", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{Name: "discovery", Key: "mode"}}}}},
+		{name: "container override", general: []corev1.EnvVar{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "container"}}, authored: []corev1.EnvVar{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "pod"}}, want: true, wantOld: true},
+		{name: "literal discovery survives unrelated pending cycle", general: []corev1.EnvVar{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "pod"}, {Name: "DYNAMO_RANK", Value: "$(USER)"}}, authored: []corev1.EnvVar{{Name: "USER", Value: "$(DYNAMO_RANK)"}}, want: true, wantOld: true},
+	} {
+		for _, origin := range []string{"1.8.0", "1.7.99", ""} {
+			t.Run(tc.name+"/origin="+origin, func(t *testing.T) {
+				t.Log("Observe graph/container sources without changing authored configuration")
+				component := v1beta1.DynamoComponentDeploymentSharedSpec{ComponentName: "worker", ComponentType: v1beta1.ComponentTypeWorker}
+				if tc.authored != nil {
+					component.PodTemplate = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: commonconsts.MainContainerName, Env: tc.authored}}}}
+				}
+				dgd := &v1beta1.DynamoGraphDeployment{Annotations: map[string]string{commonconsts.KubeAnnotationDynamoOperatorOriginVersion: origin},
+					Spec: v1beta1.DynamoGraphDeploymentSpec{Env: tc.general, Components: []v1beta1.DynamoComponentDeploymentSharedSpec{component}},
+				}
+				original := dgd.DeepCopy()
+				supported, err := supportsPodDiscovery(dgd, configv1alpha1.DiscoveryBackendKubernetes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := tc.want
+				if origin != "1.8.0" {
+					want = tc.wantOld
+				}
+				if supported != want {
+					t.Fatalf("supported=%t, want=%t", supported, want)
+				}
+				if !reflect.DeepEqual(original, dgd) {
+					t.Fatal("discovery lookup mutated the DGD")
+				}
+			})
+		}
+	}
+}
+
 func TestDiscoveryUsesPreservedServiceAnnotationsAndHubEnvironment(t *testing.T) {
 	alpha := &v1alpha1.DynamoGraphDeployment{
 		Spec: v1alpha1.DynamoGraphDeploymentSpec{Services: map[string]*v1alpha1.DynamoComponentDeploymentSharedSpec{
@@ -549,6 +600,49 @@ func TestDiscoveryUsesPreservedServiceAnnotationsAndHubEnvironment(t *testing.T)
 	}}}}
 	if supported, err := supportsPodDiscovery(&hub, configv1alpha1.DiscoveryBackendKubernetes); err != nil || !supported {
 		t.Fatalf("hub PodTemplate did not override preserved alpha settings: supported=%t err=%v", supported, err)
+	}
+}
+
+func TestDiscoveryUsesEffectiveLayeredDefinitions(t *testing.T) {
+	for _, origin := range []string{"1.8.0", "1.7.0", "1.6.0", ""} {
+		for _, runtimeSidecar := range []bool{false, true} {
+			for _, sourcedOverride := range []bool{false, true} {
+				t.Run(fmt.Sprintf("origin=%s/runtime=%t/sourced=%t", origin, runtimeSidecar, sourcedOverride), func(t *testing.T) {
+					t.Log("A container definition replaces a graph-level valueFrom before discovery is inspected")
+					sourced := &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+						Name: "discovery", Key: "value",
+					}}
+					runtime := corev1.Container{Name: "main", Image: "engine:test", Env: []corev1.EnvVar{
+						{Name: commonconsts.DynamoDiscoveryBackendEnvVar, Value: "kubernetes"},
+						{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "pod"},
+					}}
+					if sourcedOverride {
+						runtime.Env[1] = corev1.EnvVar{Name: "DYN_KUBE_DISCOVERY_MODE", ValueFrom: sourced.DeepCopy()}
+					}
+					pod := &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{runtime}}}
+					if runtimeSidecar {
+						runtime.Name = "runtime"
+						policy := corev1.ContainerRestartPolicyAlways
+						runtime.RestartPolicy = &policy
+						pod.Spec.Containers = []corev1.Container{{Name: "main", Image: "engine:test"}}
+						pod.Spec.InitContainers = []corev1.Container{runtime}
+					}
+					dgd := &v1beta1.DynamoGraphDeployment{Annotations: map[string]string{commonconsts.KubeAnnotationDynamoOperatorOriginVersion: origin},
+						Spec: v1beta1.DynamoGraphDeploymentSpec{
+							Env: []corev1.EnvVar{
+								{Name: commonconsts.DynamoDiscoveryBackendEnvVar, ValueFrom: sourced.DeepCopy()},
+								{Name: "DYN_KUBE_DISCOVERY_MODE", ValueFrom: sourced.DeepCopy()},
+							},
+							Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{ComponentName: "worker", ComponentType: v1beta1.ComponentTypeWorker, PodTemplate: pod}},
+						},
+					}
+					supported, err := supportsPodDiscovery(dgd, configv1alpha1.DiscoveryBackendKubernetes)
+					if err != nil || supported == sourcedOverride {
+						t.Fatalf("supported=%t, err=%v; want supported=%t", supported, err, !sourcedOverride)
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -710,7 +804,7 @@ func TestDiscoveryConversionErrorDoesNotWithdrawPublishedRelay(t *testing.T) {
 			{ComponentName: "decode", ComponentType: v1beta1.ComponentTypeWorker},
 		}},
 	}
-	childKey := types.NamespacedName{Name: serviceName(key.Name), Namespace: key.Namespace}
+	childKey := types.NamespacedName{Name: multicluster.PoolRelayServiceName(key.Name), Namespace: key.Namespace}
 	service := &corev1.Service{Name: childKey.Name, Namespace: childKey.Namespace}
 	deployment := &appsv1.Deployment{Name: childKey.Name, Namespace: childKey.Namespace}
 	for _, obj := range []client.Object{service, deployment} {
@@ -794,7 +888,7 @@ func TestApplyFailureWithdrawsStaleReadiness(t *testing.T) {
 			{ComponentName: "decode", ComponentType: v1beta1.ComponentTypeWorker},
 		}},
 	}
-	childKey := types.NamespacedName{Namespace: key.Namespace, Name: serviceName(key.Name)}
+	childKey := types.NamespacedName{Namespace: key.Namespace, Name: multicluster.PoolRelayServiceName(key.Name)}
 	denyDeployment := false
 	apiClient := fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(relay, dgd, &appsv1.Deployment{}).
@@ -865,7 +959,7 @@ func TestWithdrawUsesVerifiedUIDAndPreservesGenerationOnFailure(t *testing.T) {
 		Spec:   relaySpec("east"),
 		Status: v1alpha1.DynamoPoolRelayStatus{ObservedGeneration: 2},
 	}
-	childKey := types.NamespacedName{Name: serviceName(relay.Name), Namespace: relay.Namespace}
+	childKey := types.NamespacedName{Name: multicluster.PoolRelayServiceName(relay.Name), Namespace: relay.Namespace}
 	service := &corev1.Service{Name: childKey.Name, Namespace: childKey.Namespace, UID: "old-service"}
 	if err := controllerutil.SetControllerReference(relay, service, scheme); err != nil {
 		t.Fatal(err)
@@ -905,7 +999,7 @@ func TestPrerequisiteOwnershipConflictWithdrawsRelay(t *testing.T) {
 		}
 	}
 	key := types.NamespacedName{Namespace: "inference", Name: "green"}
-	childKey := types.NamespacedName{Namespace: key.Namespace, Name: serviceName(key.Name)}
+	childKey := types.NamespacedName{Namespace: key.Namespace, Name: multicluster.PoolRelayServiceName(key.Name)}
 	relay := &v1alpha1.DynamoPoolRelay{
 		Name: key.Name, Namespace: key.Namespace, UID: "relay-uid",
 		Spec: relaySpec("east"),
@@ -1020,7 +1114,7 @@ func TestWithdrawCleansOwnedDeploymentAfterForeignService(t *testing.T) {
 		ObjectMeta: relayMeta,
 		Spec:       relaySpec("east"),
 	}
-	key := types.NamespacedName{Name: serviceName(relay.Name), Namespace: relay.Namespace}
+	key := types.NamespacedName{Name: multicluster.PoolRelayServiceName(relay.Name), Namespace: relay.Namespace}
 	resourceMeta := metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}
 	foreignService := &corev1.Service{ObjectMeta: resourceMeta}
 	deployment := &appsv1.Deployment{ObjectMeta: resourceMeta}

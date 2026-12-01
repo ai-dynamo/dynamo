@@ -5,34 +5,34 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use dynamo_renderer::PromptFormatter;
 
 use crate::{
     backend::{Backend, ExecutionContext},
     discovery::{ModelManager, ModelWatcher},
     engines::StreamingEngineAdapter,
     entrypoint::EngineConfig,
-    http::service::metrics::Metrics,
     kv_router::indexer::{preprocessed_multimodal_cache_keys, try_build_cache_indexer},
     kv_router::{EncoderRouter, KvRouter, PrefillRouter, RoutingHost, RoutingLoadContext},
     migration::Migration,
-    model_card::ModelDeploymentCard,
     namespace::NamespaceFilter,
-    preprocessor::{OpenAIPreprocessor, prompt::prompt_formatter_from_mdc},
-    protocols::common::llm_backend::{BackendOutput, LLMEngineOutput, PreprocessedRequest},
-    request_template::RequestTemplate,
+    preprocessor::OpenAIPreprocessor,
     session_affinity::{SessionAffinityMode, create_affinity_coordinator},
-    types::{
-        Annotated,
-        openai::{
-            chat_completions::{
-                NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
-                OpenAIChatCompletionsStreamingEngine,
-            },
-            completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
+};
+use dynamo_frontend_protocols::types::{
+    Annotated,
+    openai::{
+        chat_completions::{
+            NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
+            OpenAIChatCompletionsStreamingEngine,
         },
+        completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
     },
 };
+use dynamo_frontend_protocols::worker::llm_backend::{
+    BackendOutput, LLMEngineOutput, PreprocessedRequest,
+};
+use dynamo_metrics::request::Metrics;
+use dynamo_model_card::{model_card::ModelDeploymentCard, request_template::RequestTemplate};
 
 use dynamo_kv_router::config::min_initial_workers_from_env;
 use dynamo_lora::policy::validate_router_mode_for_lora;
@@ -386,9 +386,15 @@ where
             Pin<Box<dyn AsyncEngineStream<Annotated<BackendOutput>>>>,
         >,
 {
-    let PromptFormatter::OAI(formatter) = prompt_formatter_from_mdc(card)?;
+    // In-process cards have no model type, so the preprocessor skips this check, yet
+    // `mistral` still selects `mistral_4`, which would drop every pre-v11 tool call.
+    dynamo_frontend_protocols::openai::chat_completions::unified_parser::check_family_tokens(
+        card.runtime_config.tool_call_parser.as_deref(),
+        card.runtime_config.reasoning_parser.as_deref(),
+        tokenizer.as_ref(),
+    )?;
     let preprocessor =
-        OpenAIPreprocessor::new_with_parts(card.clone(), formatter, tokenizer.clone())?;
+        OpenAIPreprocessor::new_with_model_formatter(card.clone(), tokenizer.clone(), None, None)?;
     link_pipeline(engine, tokenizer, preprocessor)
 }
 
@@ -487,6 +493,7 @@ impl PreprocessedRouting {
         migration_limit: u32,
         migration_max_seq_len: Option<u32>,
         metrics: Arc<Metrics>,
+        requires_continuation: bool,
     ) -> anyhow::Result<
         ServiceEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>>,
     > {
@@ -494,8 +501,12 @@ impl PreprocessedRouting {
             SingleIn<PreprocessedRequest>,
             ManyOut<Annotated<LLMEngineOutput>>,
         >::new();
-        let migration = Migration::from_mdc(card, migration_limit, migration_max_seq_len, metrics)
-            .into_operator_for::<LLMEngineOutput>();
+        let migration = if requires_continuation {
+            Migration::requiring_continuation(card, migration_limit, migration_max_seq_len, metrics)
+        } else {
+            Migration::from_mdc(card, migration_limit, migration_max_seq_len, metrics)
+        }
+        .into_operator_for::<LLMEngineOutput>();
         let prefill_op = self.prefill_router.into_operator();
         let encoder_op = self.encoder_router.into_operator();
         let backend = ServiceBackend::from_engine(self.backend_engine.clone());
@@ -517,6 +528,64 @@ impl PreprocessedRouting {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct UnusedEngine;
+
+    #[dynamo_runtime::pipeline::async_trait]
+    impl
+        dynamo_runtime::pipeline::AsyncEngine<
+            SingleIn<PreprocessedRequest>,
+            ManyOut<Annotated<LLMEngineOutput>>,
+            dynamo_runtime::pipeline::Error,
+        > for UnusedEngine
+    {
+        async fn generate(
+            &self,
+            _: SingleIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, dynamo_runtime::pipeline::Error> {
+            unreachable!("building a pipeline sends no request")
+        }
+    }
+
+    // The `mistral` parser needs `[ARGS]` unless DYN_PARSER_VERSION=1 selects the v1
+    // parsers, which read the pre-v11 call format.
+    #[tokio::test]
+    async fn in_process_pipeline_rejects_pre_v11_mistral_tokenizer() {
+        const MODE: &str = "DYN_TEST_IN_PROCESS_MISTRAL_MODE";
+        let Ok(mode) = std::env::var(MODE) else {
+            for mode in ["auto", "1"] {
+                assert!(crate::test_utils::run_isolated(
+                    concat!(
+                        module_path!(),
+                        "::in_process_pipeline_rejects_pre_v11_mistral_tokenizer"
+                    ),
+                    &[("DYN_PARSER_VERSION", mode), (MODE, mode)],
+                ));
+            }
+            return;
+        };
+        for (fixture, has_args) in [("TinyLlama_v1.1", false), ("mock-mistral-tekken", true)] {
+            let mut card = ModelDeploymentCard::load_from_disk(
+                format!("tests/data/sample-models/{fixture}"),
+                None,
+            )
+            .unwrap();
+            card.runtime_config.tool_call_parser = Some("mistral".to_string());
+            card.runtime_config.reasoning_parser = Some("mistral".to_string());
+            let tokenizer = card.tokenizer().unwrap();
+            let result = build_pipeline::<
+                NvCreateChatCompletionRequest,
+                NvCreateChatCompletionStreamResponse,
+            >(&card, Arc::new(UnusedEngine), tokenizer)
+            .await;
+            if has_args || mode == "1" {
+                result.unwrap();
+            } else {
+                let error = format!("{:#}", result.err().unwrap());
+                assert!(error.contains("DYN_PARSER_VERSION=1"), "{fixture}: {error}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn invalid_runtime_lora_configuration_fails_before_waiting_for_workers() {

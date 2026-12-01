@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use dynamo_backend_common::{DisaggregationMode, DynamoError, KvEventSource};
 use dynamo_llm::discovery::{RuntimeConfigWatch, runtime_config_watch};
 use dynamo_llm::kv_router::publisher::{KvEventPublisher, KvEventSourceConfig};
-use dynamo_llm::local_model::runtime_config::ModelRuntimeConfig;
+use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_runtime::config::HealthStatus;
 use dynamo_runtime::distributed::DistributedRuntime;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -118,6 +118,7 @@ pub(crate) async fn relay(
                 topic,
                 dp_rank: rank,
                 heartbeat_timeout,
+                idempotent_stores,
                 ..
             } = crate::engine::to_kv_event_source(source, heartbeat)?
             else {
@@ -136,6 +137,7 @@ pub(crate) async fn relay(
                     expected_rank: Some(rank),
                     liveness: heartbeat_timeout.map(|timeout| (rank, timeout)),
                     engine_owned_mm_identity: false,
+                    idempotent_stores,
                     recovery: None,
                 }),
                 leader_config.enable_local_indexer,
