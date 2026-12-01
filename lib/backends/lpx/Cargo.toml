@@ -11,6 +11,11 @@ homepage.workspace = true
 repository.workspace = true
 description = "Dynamo's LPX integration: the engine for the LPX engines' OpenEngine gRPC servers."
 
+[features]
+# Off by default; the LPX sidecar turns it on so its SBOM lists the
+# multimodal crates the shared sidecar image build links into it.
+mm-routing = ["dynamo-trtllm/mm-routing"]
+
 [dependencies]
 dynamo-backend-common = { workspace = true }
 # `logging::get_distributed_tracing_context` for W3C trace metadata and the

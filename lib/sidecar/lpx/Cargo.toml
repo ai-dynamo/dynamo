@@ -16,7 +16,10 @@ name = "dynamo-lpx-sidecar"
 path = "src/main.rs"
 
 [features]
-default = ["jemalloc"]
+# On for the sidecar image's SBOM (its shared build links vLLM's mm-routing
+# here). The Python bindings turn them off so the default wheel stays lean.
+default = ["mm-routing", "jemalloc"]
+mm-routing = ["dynamo-lpx/mm-routing"]
 # jemalloc as the binary's global allocator.
 jemalloc = ["dynamo-sidecar-common/jemalloc"]
 
