@@ -163,6 +163,7 @@ impl PrefillTokenDeltas {
 pub(super) struct TrackedPrefill {
     load: PrefillLoadState,
     order: u64,
+    confirmed_credit: usize,
 }
 
 #[derive(Debug, Default)]
@@ -170,6 +171,7 @@ pub(super) struct PrefillLoadTracker {
     pub(super) prefills: HashMap<RequestId, TrackedPrefill>,
     pub(super) prefill_order: BTreeMap<u64, RequestId>,
     next_order: u64,
+    confirmed_credit_sum: usize,
     pub(super) prefill_full_tokens_sum: usize,
     pub(super) unmodeled_prefill_count: usize,
     /// The front of `prefill_order` plus its effective decay anchor time.
@@ -200,6 +202,7 @@ impl PrefillLoadTracker {
             request_id.clone(),
             TrackedPrefill {
                 load: prefill,
+                confirmed_credit: 0,
                 order,
             },
         );
@@ -212,6 +215,30 @@ impl PrefillLoadTracker {
             self.anchored_prefill = Some((request_id.clone(), decay_now));
             self.anchored_load = Some(prefill);
         }
+    }
+
+    /// Apply an absolute remaining-work bound from the current booking.
+    /// Passing None restores the original charge when the engine invalidates progress.
+    pub(super) fn set_remaining_bound(
+        &mut self,
+        request_id: &RequestId,
+        remaining: Option<usize>,
+    ) -> bool {
+        let Some(entry) = self.prefills.get_mut(request_id) else {
+            return false;
+        };
+        if entry.load.expected_prefill_duration.is_some() {
+            return false;
+        }
+        let booked = entry.load.initial_effective_prefill_tokens;
+        let credit = booked.saturating_sub(remaining.unwrap_or(booked));
+        if credit == entry.confirmed_credit {
+            return false;
+        }
+        self.confirmed_credit_sum -= entry.confirmed_credit;
+        self.confirmed_credit_sum += credit;
+        entry.confirmed_credit = credit;
+        true
     }
 
     fn discard_prearrival_progress(&mut self, now: Instant) {
@@ -242,6 +269,7 @@ impl PrefillLoadTracker {
         decay_now: Instant,
     ) -> Option<PrefillLoadState> {
         let tracked = self.prefills.remove(request_id)?;
+        self.confirmed_credit_sum -= tracked.confirmed_credit;
         let prefill = tracked.load;
         self.prefill_full_tokens_sum = self
             .prefill_full_tokens_sum
@@ -331,17 +359,18 @@ impl PrefillLoadTracker {
             self.prefill_full_tokens_sum
                 .saturating_add(self.discarded_completed_tokens)
         } else {
-            self.prefill_full_tokens_sum
+            self.prefill_full_tokens_sum - self.confirmed_credit_sum
         };
 
         PrefillLoadSnapshot {
             prefill_full_tokens_sum,
-            anchored_prefill: self.anchored_prefill.as_ref().map(|(_, anchored_since)| {
+            anchored_prefill: self.anchored_prefill.as_ref().map(|(id, anchored_since)| {
                 let prefill = self
                     .anchored_load
                     .expect("anchored prefill missing cached load state");
                 AnchoredPrefillSnapshot {
-                    initial_effective_prefill_tokens: prefill.initial_effective_prefill_tokens,
+                    initial_effective_prefill_tokens: prefill.initial_effective_prefill_tokens
+                        - if self.confirmed_credit_sum == 0 { 0 } else { self.prefills[id].confirmed_credit },
                     expected_prefill_duration: prefill.expected_prefill_duration,
                     anchored_since: *anchored_since,
                 }
@@ -438,6 +467,26 @@ mod tests {
             initial_effective_prefill_tokens: tokens,
             expected_prefill_duration: None,
         }
+    }
+
+    #[test]
+    fn remaining_bound_preserves_new_bookings_and_restores_invalidated_work() {
+        let mut tracker = PrefillLoadTracker::default();
+        let now = Instant::now();
+        let a = String::from("a");
+        let b = String::from("b");
+        tracker.insert(&a, unmodeled_prefill_state(80), now);
+        assert!(!tracker.set_remaining_bound(&a, Some(100)));
+        assert!(tracker.set_remaining_bound(&a, Some(30)));
+        assert!(!tracker.set_remaining_bound(&a, Some(30)));
+        tracker.insert(&b, unmodeled_prefill_state(40), now);
+        assert_eq!(tracker.snapshot().active_tokens_at(now), 70);
+        assert!(tracker.set_remaining_bound(&a, None));
+        assert_eq!(tracker.snapshot().active_tokens_at(now), 120);
+        tracker.set_remaining_bound(&a, Some(20));
+        tracker.remove(&a, now);
+        assert_eq!(tracker.snapshot().active_tokens_at(now), 40);
+        assert!(!tracker.set_remaining_bound(&a, Some(10)));
     }
 
     #[test]
