@@ -3142,9 +3142,7 @@ impl OpenAIPreprocessor {
         let context_length = mdc.effective_context_length();
 
         // Capture MM-routing inputs before mdc is partially moved into MediaLoader.
-        // model_type comes from config.json (e.g. "qwen3_vl") and lets the
-        // image-processor registry resolve fine-tunes loaded from
-        // custom-named directories where the family substring isn't in the path.
+        // model_type from config.json (e.g. "qwen3_vl") selects the image planner.
         #[cfg(feature = "mm-routing")]
         let model_dir_for_routing: Option<std::path::PathBuf> = mdc_model_dir(&mdc);
         #[cfg(feature = "mm-routing")]
@@ -3152,14 +3150,14 @@ impl OpenAIPreprocessor {
         // TODO(mm-routing): fastokens lacks a special-token mutator, so it
         // can't merge tokenizer_config.json specials and would BPE-shatter
         // placeholders (e.g. Qwen2-VL `<|image_pad|>`). Disable MM-routing
-        // token resolution here, but keep SMG image-token counting enabled.
+        // token resolution here, but keep image-token counting enabled.
         // Remove this split once fastokens upstream exposes the mutator.
         #[cfg(feature = "mm-routing")]
         if fastokens_active && model_dir_for_routing.is_some() {
             tracing::warn!(
                 target: "mm_routing",
                 "fastokens tokenizer backend is active; MM-aware KV routing disabled. \
-                 Image-token metrics remain enabled when SMG supports the model."
+                 Image-token metrics remain enabled when the model has an image planner."
             );
         }
         #[cfg(feature = "mm-routing")]

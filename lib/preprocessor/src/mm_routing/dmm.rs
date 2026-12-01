@@ -154,29 +154,54 @@ pub(crate) mod tests {
         dir
     }
 
-    /// The `preprocessor_config.json` of Qwen/Qwen3-VL-2B-Instruct.
-    pub(crate) fn qwen3_vl_model_dir() -> tempfile::TempDir {
+    fn qwen_vl_model_dir(
+        model_type: &str,
+        image_token_id: u32,
+        preprocessor: &serde_json::Value,
+    ) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         write_json(
             dir.path(),
             "config.json",
-            &serde_json::json!({"model_type": "qwen3_vl", "image_token_id": 151655}),
+            &serde_json::json!({"model_type": model_type, "image_token_id": image_token_id}),
         );
-        write_json(
-            dir.path(),
-            "preprocessor_config.json",
-            &serde_json::json!({
-                "size": {"longest_edge": 16777216, "shortest_edge": 65536},
-                "patch_size": 16,
-                "temporal_patch_size": 2,
-                "merge_size": 2,
-                "image_mean": [0.5, 0.5, 0.5],
-                "image_std": [0.5, 0.5, 0.5],
-                "processor_class": "Qwen3VLProcessor",
-                "image_processor_type": "Qwen2VLImageProcessorFast"
-            }),
-        );
+        write_json(dir.path(), "preprocessor_config.json", preprocessor);
         dir
+    }
+
+    /// The `preprocessor_config.json` of Qwen/Qwen3-VL-2B-Instruct, which
+    /// Qwen3-VL-MoE, Qwen3.5 and Qwen3.6 share.
+    fn qwen3_vl_preprocessor() -> serde_json::Value {
+        serde_json::json!({
+            "size": {"longest_edge": 16777216, "shortest_edge": 65536},
+            "patch_size": 16,
+            "temporal_patch_size": 2,
+            "merge_size": 2,
+            "image_mean": [0.5, 0.5, 0.5],
+            "image_std": [0.5, 0.5, 0.5],
+            "processor_class": "Qwen3VLProcessor",
+            "image_processor_type": "Qwen2VLImageProcessorFast"
+        })
+    }
+
+    /// The `preprocessor_config.json` of Qwen/Qwen2-VL-7B-Instruct, which
+    /// Qwen2.5-VL shares.
+    fn qwen2_vl_preprocessor() -> serde_json::Value {
+        serde_json::json!({
+            "min_pixels": 3136,
+            "max_pixels": 12845056,
+            "patch_size": 14,
+            "temporal_patch_size": 2,
+            "merge_size": 2,
+            "image_mean": [0.48145466, 0.4578275, 0.40821073],
+            "image_std": [0.26862954, 0.26130258, 0.27577711],
+            "processor_class": "Qwen2VLProcessor",
+            "image_processor_type": "Qwen2VLImageProcessor"
+        })
+    }
+
+    pub(crate) fn qwen3_vl_model_dir() -> tempfile::TempDir {
+        qwen_vl_model_dir("qwen3_vl", 151655, &qwen3_vl_preprocessor())
     }
 
     /// The image knobs of moonshotai/Kimi-K3's `preprocessor_config.json`.
@@ -244,6 +269,49 @@ pub(crate) mod tests {
             resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
             Some(151655)
         );
+    }
+
+    #[test]
+    fn every_qwen_vl_model_type_counts_like_transformers() {
+        // transformers 5.22.2 on Qwen2-VL-7B, Qwen2.5-VL-7B, Qwen3-VL-30B-A3B,
+        // Qwen3.5-0.8B and Qwen3.6-35B-A3B.
+        let qwen2 = [
+            ((1, 1), 4),
+            ((448, 448), 256),
+            ((1920, 1080), 2691),
+            ((15, 2048), 73),
+            ((4097, 8193), 16290),
+        ];
+        let qwen3 = [
+            ((1, 1), 64),
+            ((448, 448), 196),
+            ((1920, 1080), 2040),
+            ((15, 2048), 94),
+            ((4097, 8193), 16290),
+        ];
+        for (model_type, image_token_id, preprocessor, counts) in [
+            ("qwen2_vl", 151655, qwen2_vl_preprocessor(), qwen2),
+            ("qwen2_5_vl", 151655, qwen2_vl_preprocessor(), qwen2),
+            ("qwen3_vl_moe", 151655, qwen3_vl_preprocessor(), qwen3),
+            ("qwen3_5", 248056, qwen3_vl_preprocessor(), qwen3),
+            ("qwen3_5_moe", 248056, qwen3_vl_preprocessor(), qwen3),
+        ] {
+            let dir = qwen_vl_model_dir(model_type, image_token_id, &preprocessor);
+            let processor = counter(model_type, dir.path());
+            for ((w, h), expected) in counts {
+                assert_eq!(
+                    processor.count_tokens(w, h).unwrap(),
+                    expected,
+                    "{model_type} {w}x{h}"
+                );
+            }
+            assert!(processor.count_tokens(1, 255).is_err(), "{model_type}");
+            assert_eq!(
+                resolve_exact_routing_image_token_id("/models/internal-checkpoint", dir.path()),
+                Some(image_token_id),
+                "{model_type}"
+            );
+        }
     }
 
     // The checkpoint's own navit_resize_image (moonshotai/Kimi-K3 f831ab66).

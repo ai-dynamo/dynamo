@@ -313,8 +313,7 @@ pub struct RoutingTokens {
     pub image_token_id: Option<TokenIdType>,
     /// Token id the chat template emits per image. Read from `config.json`'s
     /// literal `image_token_id` field, falling back to `image_token_id`
-    /// above. Equals `image_token_id` for most VLMs; Qwen2-VL / Qwen2.5-VL
-    /// emit `<|image_pad|>` here while the per-patch id is `<|vision_pad|>`.
+    /// above.
     pub chat_placeholder_token_id: Option<TokenIdType>,
     /// Model-specific shape of the routing-side image prompt, derived from
     /// the same selected vision processor used for image-token counting.
@@ -427,8 +426,6 @@ fn read_json(model_dir: &Path, filename: &str) -> Option<serde_json::Value> {
 }
 
 /// Read the literal `image_token_id` field from a pre-parsed `config.json`.
-/// Used by Qwen2-VL / Qwen2.5-VL where the chat-template-emitted placeholder
-/// differs from the per-patch expansion token returned by the spec.
 fn extract_chat_placeholder_from_config(config: &serde_json::Value) -> Option<TokenIdType> {
     config
         .get("image_token_id")
@@ -438,7 +435,7 @@ fn extract_chat_placeholder_from_config(config: &serde_json::Value) -> Option<To
 
 /// Return the `bos_token` string from a pre-parsed `tokenizer_config.json`
 /// when `add_bos_token: true`. The routing-side sequence must prepend it to
-/// match the backend's HF-processor output (LLaVA-1.5 and other
+/// match the backend's HF-processor output (for example
 /// `LlamaTokenizer`-family models). Returns `None` otherwise.
 fn extract_bos_token_from_tokenizer_config(cfg: &serde_json::Value) -> Option<String> {
     if !cfg
