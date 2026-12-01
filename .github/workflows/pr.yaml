@@ -7,6 +7,9 @@ on:
   push:
     branches:
       - "pull-request/[0-9]+"
+  # Testing only: lets a PR run CI without the copy-pr-bot pull-request/N branch.
+  pull_request:
+    types: [opened, synchronize, reopened]
 
 concurrency:
   # The group name is the ref_name, so that workflows on the same PR/branch have the same group name for cancelling.
@@ -15,6 +18,10 @@ concurrency:
 
 env:
   BUILDER_NAME: b-${{ github.run_id }}-${{ github.run_attempt }}
+  # Non-sensitive CI constants as literals, not repository variables, so the
+  # workflow also runs for forked pull requests.
+  AWS_DEFAULT_REGION: us-west-2
+  ECR_REGISTRY: 210086341041.dkr.ecr.us-west-2.amazonaws.com
 
 jobs:
   # ============================================================================
@@ -49,11 +56,19 @@ jobs:
       builder_name: ${{ steps.export-builder-name.outputs.builder_name }}
       run_deploy_tests: ${{ steps.deploy-test-configuration.outputs.enabled }}
       run_multigpu_tests: ${{ steps.multigpu-test-configuration.outputs.enabled }}
+      untrusted: ${{ steps.classify-trust.outputs.untrusted }}
     steps:
+      # Placeholder until the trusted/untrusted qualifier exists. Every run is
+      # untrusted for now: builds use the untrusted runner, BuildKit service,
+      # ECR repository and sccache bucket, and the jobs that need prod
+      # resources or secrets are skipped.
+      - name: Classify event trust
+        id: classify-trust
+        run: echo 'untrusted=true' >> "$GITHUB_OUTPUT"
       - name: Validate deploy test configuration
         id: deploy-test-configuration
         env:
-          RUN_DEPLOY_TESTS: ${{ vars.RUN_DEPLOY_TESTS }}
+          RUN_DEPLOY_TESTS: 'true'
         run: |
           case "$RUN_DEPLOY_TESTS" in
             true)
@@ -83,7 +98,7 @@ jobs:
       - name: Validate multi-GPU test configuration
         id: multigpu-test-configuration
         env:
-          RUN_MULTIGPU_TESTS: ${{ vars.RUN_MULTIGPU_TESTS }}
+          RUN_MULTIGPU_TESTS: 'true'
         run: |
           case "$RUN_MULTIGPU_TESTS" in
             true)
@@ -249,7 +264,10 @@ jobs:
       needs.changed-files.outputs.snapshot_sglang == 'true' ||
       needs.changed-files.outputs.snapshot_trtllm == 'true'
     name: Operator
-    runs-on: dynamo-cpu-4gi-amd64
+    runs-on: ${{ needs.changed-files.outputs.untrusted == 'true' && 'stg-builder-untrusted-v1' || 'dynamo-cpu-4gi-amd64' }}
+    env:
+      BUILDKIT_NAMESPACE: ${{ needs.changed-files.outputs.untrusted == 'true' && 'untrusted-buildkit' || 'buildkit' }}
+      ECR_REPOSITORY: ${{ needs.changed-files.outputs.untrusted == 'true' && 'ai-dynamo/dynamo-untrusted' || 'ai-dynamo/dynamo' }}
     # actions: read lets the compliance step download a prior run's baseline
     # operator compliance artifact to diff the OSRB CSV against. Missing -> the
     # diff soft-degrades, build stays green.
@@ -269,22 +287,23 @@ jobs:
           component: operator
           image_tag: ${{ github.sha }}-operator
           builder_name: ${{ needs.changed-files.outputs.builder_name }}
-          namespace: ${{ vars.BUILDKIT_NAMESPACE }}
-          aws_default_region: ${{ vars.AWS_DEFAULT_REGION }}
-          ecr_registry: ${{ vars.ECR_REGISTRY }}
-          ecr_repository: ${{ vars.ECR_REPOSITORY }}
-          azure_acr_hostname: ${{ secrets.AZURE_ACR_HOSTNAME }}
-          azure_acr_user: ${{ secrets.AZURE_ACR_USER }}
-          azure_acr_password: ${{ secrets.AZURE_ACR_PASSWORD }}
-          extra_tags: |
-            ${{ secrets.AZURE_ACR_HOSTNAME }}/${{ vars.ACR_REPOSITORY }}:${{ github.sha }}-operator
+          namespace: ${{ env.BUILDKIT_NAMESPACE }}
+          aws_default_region: ${{ env.AWS_DEFAULT_REGION }}
+          ecr_registry: ${{ env.ECR_REGISTRY }}
+          ecr_repository: ${{ env.ECR_REPOSITORY }}
+          # ACR login and the extra ACR tag are for the deploy tests, which run
+          # in ACR. Untrusted runs push to the untrusted ECR repository only.
+          azure_acr_hostname: ${{ needs.changed-files.outputs.untrusted != 'true' && secrets.AZURE_ACR_HOSTNAME || '' }}
+          azure_acr_user: ${{ needs.changed-files.outputs.untrusted != 'true' && secrets.AZURE_ACR_USER || '' }}
+          azure_acr_password: ${{ needs.changed-files.outputs.untrusted != 'true' && secrets.AZURE_ACR_PASSWORD || '' }}
+          extra_tags: ${{ needs.changed-files.outputs.untrusted != 'true' && format('{0}/ai-dynamo/dynamo:{1}-operator', secrets.AZURE_ACR_HOSTNAME, github.sha) || '' }}
           # OSRB CSV diff baseline: the target branch selects the rule, while the
           # merge-base pins PR->main diffs to the PR's fork point.
           diff_event_context: pr
           diff_current_branch: ${{ github.ref_name }}
           diff_base_branch: ${{ needs.changed-files.outputs.base_ref }}
           diff_merge_base_sha: ${{ needs.changed-files.outputs.merge_base_sha }}
-          gh_token: ${{ secrets.GITHUB_TOKEN }}
+          gh_token: ${{ github.token }}
 
 
 # ============================================================================
@@ -319,7 +338,10 @@ jobs:
     needs: changed-files
     if: needs.changed-files.outputs.power_agent == 'true'
     name: Power Agent
-    runs-on: dynamo-cpu-4gi-amd64
+    runs-on: ${{ needs.changed-files.outputs.untrusted == 'true' && 'stg-builder-untrusted-v1' || 'dynamo-cpu-4gi-amd64' }}
+    env:
+      BUILDKIT_NAMESPACE: ${{ needs.changed-files.outputs.untrusted == 'true' && 'untrusted-buildkit' || 'buildkit' }}
+      ECR_REPOSITORY: ${{ needs.changed-files.outputs.untrusted == 'true' && 'ai-dynamo/dynamo-untrusted' || 'ai-dynamo/dynamo' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
@@ -331,10 +353,10 @@ jobs:
           target: runtime  # push the slim shipped stage, not the test stage
           image_tag: ${{ github.sha }}-power-agent
           builder_name: ${{ needs.changed-files.outputs.builder_name }}
-          namespace: ${{ vars.BUILDKIT_NAMESPACE }}
-          aws_default_region: ${{ vars.AWS_DEFAULT_REGION }}
-          ecr_registry: ${{ vars.ECR_REGISTRY }}
-          ecr_repository: ${{ vars.ECR_REPOSITORY }}
+          namespace: ${{ env.BUILDKIT_NAMESPACE }}
+          aws_default_region: ${{ env.AWS_DEFAULT_REGION }}
+          ecr_registry: ${{ env.ECR_REGISTRY }}
+          ecr_repository: ${{ env.ECR_REPOSITORY }}
       - name: Refresh BuildKit builder
         # The runtime build above can leave the remote BuildKit connection stale;
         # re-establish it (re-routing only if unhealthy) before the test build.
@@ -343,7 +365,7 @@ jobs:
           builder_name: ${{ needs.changed-files.outputs.builder_name }}
           flavor: general
           arch: linux/amd64
-          namespace: ${{ vars.BUILDKIT_NAMESPACE }}
+          namespace: ${{ env.BUILDKIT_NAMESPACE }}
       - name: Run unit tests inside the container image
         # Build the Dockerfile `test` stage (FROM runtime): its RUN pytest runs
         # the suite against the exact shipped image (Python 3.12 + baked deps),
@@ -352,7 +374,7 @@ jobs:
         # (runtime layers are a cache hit); no --push/--load runs pytest without
         # exporting the never-shipped test image.
         env:
-          ECR_HOSTNAME: ${{ vars.ECR_REGISTRY }}
+          ECR_HOSTNAME: ${{ env.ECR_REGISTRY }}
         run: |
           docker buildx build --builder ${{ needs.changed-files.outputs.builder_name }} \
             --target test \
@@ -392,6 +414,7 @@ jobs:
     uses: $/.github/workflows/shared-build-sidecar.yml
     with:
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       # Default (60) is tight for a cold cache: multi-arch cargo build of 3
       # sidecar crates + dynamo-llm/dynamo-runtime, plus the compliance and
       # binary-extraction steps that follow it. Observed a legitimate cold
@@ -436,6 +459,7 @@ jobs:
       cuda_version: '["13.0"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       inline_compliance: true
       artifact_retention_days: '7'
       # Include cold multi-arch compilation and the later test-image/compliance stages.
@@ -452,7 +476,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    secrets: inherit
 
   vllm-dev-build:
     name: vllm-dev
@@ -465,9 +488,9 @@ jobs:
       cuda_version: '["13.0"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       push_image: false
       build_timeout_minutes: 60
-    secrets: inherit
 
   vllm-local-dev-build:
     name: vllm-local-dev
@@ -480,13 +503,13 @@ jobs:
       cuda_version: '["13.0"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       push_image: false
       build_timeout_minutes: 60
       # local-dev remaps to the host user; ARG USER_UID/USER_GID have no defaults.
       extra_build_args: |
         USER_UID=1000
         USER_GID=1000
-    secrets: inherit
 
   sglang-build:
     name: sglang-runtime # This name overlaps with other sglang jobs to group them in the UI
@@ -508,6 +531,7 @@ jobs:
       cuda_version: '["13.0"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       inline_compliance: true
       artifact_retention_days: '7'
       build_timeout_minutes: 60
@@ -523,7 +547,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    secrets: inherit
 
   sglang-dev-build:
     name: sglang-dev
@@ -536,9 +559,9 @@ jobs:
       cuda_version: '["13.0"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       push_image: false
       build_timeout_minutes: 60
-    secrets: inherit
 
   sglang-local-dev-build:
     name: sglang-local-dev
@@ -551,13 +574,13 @@ jobs:
       cuda_version: '["13.0"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       push_image: false
       build_timeout_minutes: 60
       # local-dev remaps to the host user; ARG USER_UID/USER_GID have no defaults.
       extra_build_args: |
         USER_UID=1000
         USER_GID=1000
-    secrets: inherit
 
   trtllm-build:
     name: trtllm-runtime # This name overlaps with other trtllm jobs to group them in the UI
@@ -579,6 +602,7 @@ jobs:
       cuda_version: '["13.4"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       inline_compliance: true
       artifact_retention_days: '7'
       build_timeout_minutes: 60
@@ -594,7 +618,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    secrets: inherit
 
   trtllm-dev-build:
     name: trtllm-dev
@@ -607,9 +630,9 @@ jobs:
       cuda_version: '["13.4"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       push_image: false
       build_timeout_minutes: 60
-    secrets: inherit
 
   trtllm-local-dev-build:
     name: trtllm-local-dev
@@ -622,13 +645,13 @@ jobs:
       cuda_version: '["13.4"]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       push_image: false
       build_timeout_minutes: 60
       # local-dev remaps to the host user; ARG USER_UID/USER_GID have no defaults.
       extra_build_args: |
         USER_UID=1000
         USER_GID=1000
-    secrets: inherit
 
   triton-build:
     name: triton-runtime
@@ -641,8 +664,8 @@ jobs:
       cuda_version: '[""]'
       platform: 'linux/amd64' # @whoisj to enable ARM64 support in a future patch.
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       build_timeout_minutes: 60
-    secrets: inherit
 
   vllm-efa-build:
     name: vllm-runtime-efa
@@ -656,6 +679,7 @@ jobs:
       platform: 'linux/amd64,linux/arm64'
       make_efa: true
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       inline_compliance: true
       artifact_retention_days: '7'
       build_timeout_minutes: 60
@@ -671,7 +695,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    secrets: inherit
 
   sglang-efa-build:
     name: sglang-runtime-efa
@@ -685,6 +708,7 @@ jobs:
       platform: 'linux/amd64,linux/arm64'
       make_efa: true
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       inline_compliance: true
       artifact_retention_days: '7'
       build_timeout_minutes: 60
@@ -700,7 +724,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    secrets: inherit
 
   trtllm-efa-build:
     name: trtllm-runtime-efa
@@ -714,6 +737,7 @@ jobs:
       platform: 'linux/amd64,linux/arm64'
       make_efa: true
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       inline_compliance: true
       artifact_retention_days: '7'
       build_timeout_minutes: 60
@@ -729,7 +753,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    secrets: inherit
 
   planner-build:
     name: planner # This name overlaps with other planner jobs to group them in the UI
@@ -746,6 +769,7 @@ jobs:
       cuda_version: '[""]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       inline_compliance: true
       artifact_retention_days: '7'
       build_timeout_minutes: 60
@@ -761,16 +785,17 @@ jobs:
     permissions:
       contents: read
       actions: read
-    secrets: inherit
 
   operator-integration:
     name: Operator Integration
     needs: [changed-files, planner-build, operator]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       always() && !cancelled() &&
       needs.changed-files.outputs.operator == 'true' &&
       needs.planner-build.result == 'success' &&
       needs.operator.result == 'success'
+      )
     runs-on: prod-builder-amd-v1
     permissions:
       contents: read
@@ -821,6 +846,7 @@ jobs:
       cuda_version: '[""]'
       platform: 'linux/amd64,linux/arm64'
       builder_name: ${{ needs.changed-files.outputs.builder_name }}
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       inline_compliance: true
       artifact_retention_days: '7'
       # Include cold multi-arch compilation and the later test-image/compliance stages.
@@ -837,7 +863,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-    secrets: inherit
 
   # ============================================================================
   # TEST PIPELINES
@@ -846,7 +871,7 @@ jobs:
   vllm-test:
     name: vllm-runtime # This name overlaps with other vllm jobs to group them in the UI
     needs: [changed-files, vllm-build]
-    if: needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.vllm == 'true' || needs.changed-files.outputs.deploy == 'true' || needs.changed-files.outputs.sample == 'true'
+    if: needs.changed-files.outputs.untrusted != 'true' && (needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.vllm == 'true' || needs.changed-files.outputs.deploy == 'true' || needs.changed-files.outputs.sample == 'true')
     uses: $/.github/workflows/shared-test.yml
     with:
       test_suite_name: vllm
@@ -878,10 +903,12 @@ jobs:
     name: vllm-runtime # This name overlaps with other vllm jobs to group them in the UI
     needs: [changed-files, vllm-build]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_multigpu_tests == 'true' &&
       (needs.changed-files.outputs.core == 'true' ||
        needs.changed-files.outputs.vllm == 'true' ||
        needs.changed-files.outputs.deploy == 'true')
+      )
     uses: $/.github/workflows/shared-test.yml
     with:
       test_suite_name: vllm
@@ -899,7 +926,7 @@ jobs:
   sglang-test:
     name: sglang-runtime # This name overlaps with other sglang jobs to group them in the UI
     needs: [changed-files, sglang-build]
-    if: needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.sglang == 'true' || needs.changed-files.outputs.deploy == 'true'
+    if: needs.changed-files.outputs.untrusted != 'true' && (needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.sglang == 'true' || needs.changed-files.outputs.deploy == 'true')
     uses: $/.github/workflows/shared-test.yml
     with:
       test_suite_name: sglang
@@ -926,10 +953,12 @@ jobs:
     name: sglang-runtime # This name overlaps with other sglang jobs to group them in the UI
     needs: [changed-files, sglang-build]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_multigpu_tests == 'true' &&
       (needs.changed-files.outputs.core == 'true' ||
        needs.changed-files.outputs.sglang == 'true' ||
        needs.changed-files.outputs.deploy == 'true')
+      )
     uses: $/.github/workflows/shared-test.yml
     with:
       test_suite_name: sglang
@@ -947,7 +976,7 @@ jobs:
   trtllm-test:
     name: trtllm-runtime # This name overlaps with other trtllm jobs to group them in the UI
     needs: [changed-files, trtllm-build]
-    if: needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.trtllm == 'true' || needs.changed-files.outputs.deploy == 'true'
+    if: needs.changed-files.outputs.untrusted != 'true' && (needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.trtllm == 'true' || needs.changed-files.outputs.deploy == 'true')
     uses: $/.github/workflows/shared-test.yml
     with:
       test_suite_name: trtllm
@@ -972,10 +1001,12 @@ jobs:
     name: trtllm-runtime # This name overlaps with other trtllm jobs to group them in the UI
     needs: [changed-files, trtllm-build]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_multigpu_tests == 'true' &&
       (needs.changed-files.outputs.core == 'true' ||
        needs.changed-files.outputs.trtllm == 'true' ||
        needs.changed-files.outputs.deploy == 'true')
+      )
     uses: $/.github/workflows/shared-test.yml
     with:
       test_suite_name: trtllm
@@ -993,7 +1024,7 @@ jobs:
   triton-test:
     name: triton-runtime
     needs: [changed-files, triton-build]
-    if: needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.triton == 'true'
+    if: needs.changed-files.outputs.untrusted != 'true' && (needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.triton == 'true')
     uses: $/.github/workflows/shared-test.yml
     with:
       test_suite_name: triton
@@ -1034,7 +1065,7 @@ jobs:
   planner-test:
     name: planner # This name overlaps with other planner jobs to group them in the UI
     needs: [changed-files, planner-build]
-    if: needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.planner == 'true'
+    if: needs.changed-files.outputs.untrusted != 'true' && (needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.planner == 'true')
     uses: $/.github/workflows/shared-test.yml
     with:
       test_suite_name: planner
@@ -1055,7 +1086,7 @@ jobs:
   frontend-test:
     name: frontend
     needs: [changed-files, frontend-build]
-    if: needs.changed-files.outputs.frontend == 'true'
+    if: needs.changed-files.outputs.untrusted != 'true' && (needs.changed-files.outputs.frontend == 'true')
     # The frontend process hosts the KV router. Validate the experimental
     # --router-prefill-load-model=aic dependency and native prefill predictor in
     # the shipped frontend image on both architectures.
@@ -1098,6 +1129,7 @@ jobs:
     name: dynamo-runtime
     needs: [changed-files]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.core == 'true' ||
       needs.changed-files.outputs.planner == 'true' ||
       needs.changed-files.outputs.frontend == 'true' ||
@@ -1106,6 +1138,7 @@ jobs:
       needs.changed-files.outputs.trtllm == 'true' ||
       needs.changed-files.outputs.triton == 'true' ||
       needs.changed-files.outputs.benchmarks == 'true'
+      )
     uses: $/.github/workflows/dynamo-pipeline.yml
     with:
       gpu_runner_labels: '["gpu-1","amd64","runner-version-v1","gpu-generic","us-west-2"]'
@@ -1143,7 +1176,7 @@ jobs:
   vllm-compliance-audit:
     name: vllm-runtime # grouped in the UI with other vllm jobs
     needs: [changed-files, vllm-build]
-    if: needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.vllm == 'true' || needs.changed-files.outputs.deploy == 'true'
+    if: needs.changed-files.outputs.untrusted != 'true' && (needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.vllm == 'true' || needs.changed-files.outputs.deploy == 'true')
     uses: $/.github/workflows/shared-compliance-audit.yml
     with:
       framework: vllm
@@ -1157,7 +1190,7 @@ jobs:
   sglang-compliance-audit:
     name: sglang-runtime # grouped in the UI with other sglang jobs
     needs: [changed-files, sglang-build]
-    if: needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.sglang == 'true' || needs.changed-files.outputs.deploy == 'true'
+    if: needs.changed-files.outputs.untrusted != 'true' && (needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.sglang == 'true' || needs.changed-files.outputs.deploy == 'true')
     uses: $/.github/workflows/shared-compliance-audit.yml
     with:
       framework: sglang
@@ -1169,7 +1202,7 @@ jobs:
   trtllm-compliance-audit:
     name: trtllm-runtime # grouped in the UI with other trtllm jobs
     needs: [changed-files, trtllm-build]
-    if: needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.trtllm == 'true' || needs.changed-files.outputs.deploy == 'true'
+    if: needs.changed-files.outputs.untrusted != 'true' && (needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.trtllm == 'true' || needs.changed-files.outputs.deploy == 'true')
     uses: $/.github/workflows/shared-compliance-audit.yml
     with:
       framework: trtllm
@@ -1184,6 +1217,7 @@ jobs:
     # Mirror frontend-build's trigger so every rebuilt frontend image gets an
     # audit report, including operator/snapshot/deploy-driven rebuilds.
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.frontend == 'true' ||
       needs.changed-files.outputs.operator == 'true' ||
       needs.changed-files.outputs.snapshot == 'true' ||
@@ -1191,6 +1225,7 @@ jobs:
       needs.changed-files.outputs.snapshot_sglang == 'true' ||
       needs.changed-files.outputs.snapshot_trtllm == 'true' ||
       needs.changed-files.outputs.deploy == 'true'
+      )
     uses: $/.github/workflows/shared-compliance-audit.yml
     with:
       framework: dynamo
@@ -1206,7 +1241,7 @@ jobs:
   planner-compliance:
     name: planner # This name overlaps with other planner jobs to group them in the UI
     needs: [changed-files, planner-build]
-    if: needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.planner == 'true'
+    if: needs.changed-files.outputs.untrusted != 'true' && (needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.planner == 'true')
     uses: $/.github/workflows/shared-compliance.yml
     with:
       framework: dynamo
@@ -1224,6 +1259,7 @@ jobs:
     name: vllm-runtime # This name overlaps with other vllm jobs to group them in the UI
     needs: [changed-files, vllm-build]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       always() && !cancelled() &&
       (needs.changed-files.outputs.core == 'true' ||
        needs.changed-files.outputs.vllm == 'true' ||
@@ -1232,6 +1268,7 @@ jobs:
        needs.changed-files.outputs.snapshot == 'true' ||
        needs.changed-files.outputs.snapshot_vllm == 'true') &&
       needs.vllm-build.result == 'success'
+      )
     uses: $/.github/workflows/shared-copy.yml
     with:
       target_tag_plain: ${{ needs.vllm-build.outputs.target_tag_plain }}
@@ -1243,6 +1280,7 @@ jobs:
     name: frontend
     needs: [changed-files, frontend-build]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       always() && !cancelled() &&
       (needs.changed-files.outputs.frontend == 'true' ||
        needs.changed-files.outputs.vllm == 'true' ||
@@ -1255,6 +1293,7 @@ jobs:
       needs.changed-files.outputs.snapshot_sglang == 'true' ||
       needs.changed-files.outputs.snapshot_trtllm == 'true') &&
       needs.frontend-build.result == 'success'
+      )
     uses: $/.github/workflows/shared-copy.yml
     with:
       target_tag_plain: ${{ needs.frontend-build.outputs.target_tag_plain }}
@@ -1267,10 +1306,12 @@ jobs:
     name: planner
     needs: [changed-files, planner-build]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       always() && !cancelled() &&
       (needs.changed-files.outputs.operator == 'true' ||
        needs.changed-files.outputs.dgdr == 'true') &&
       needs.planner-build.result == 'success'
+      )
     uses: $/.github/workflows/shared-copy.yml
     with:
       target_tag_plain: ${{ needs.planner-build.outputs.target_tag_plain }}
@@ -1289,6 +1330,7 @@ jobs:
     name: sglang-runtime # This name overlaps with other sglang jobs to group them in the UI
     needs: [changed-files, sglang-build]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       always() && !cancelled() &&
       (needs.changed-files.outputs.core == 'true' ||
        needs.changed-files.outputs.sglang == 'true' ||
@@ -1297,6 +1339,7 @@ jobs:
        needs.changed-files.outputs.snapshot == 'true' ||
        needs.changed-files.outputs.snapshot_sglang == 'true') &&
       needs.sglang-build.result == 'success'
+      )
     uses: $/.github/workflows/shared-copy.yml
     with:
       target_tag_plain: ${{ needs.sglang-build.outputs.target_tag_plain }}
@@ -1308,6 +1351,7 @@ jobs:
     name: trtllm-runtime # This name overlaps with other trtllm jobs to group them in the UI
     needs: [changed-files, trtllm-build]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       always() && !cancelled() &&
       (needs.changed-files.outputs.core == 'true' ||
        needs.changed-files.outputs.trtllm == 'true' ||
@@ -1316,6 +1360,7 @@ jobs:
        needs.changed-files.outputs.snapshot == 'true' ||
        needs.changed-files.outputs.snapshot_trtllm == 'true') &&
       needs.trtllm-build.result == 'success'
+      )
     uses: $/.github/workflows/shared-copy.yml
     with:
       target_tag_plain: ${{ needs.trtllm-build.outputs.target_tag_plain }}
@@ -1329,6 +1374,7 @@ jobs:
 
   deploy-operator:
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       !cancelled() && !failure() &&
       (needs.changed-files.outputs.operator == 'true' ||
@@ -1338,6 +1384,7 @@ jobs:
        needs.changed-files.outputs.deploy == 'true' ||
        needs.changed-files.outputs.dgdr == 'true') &&
       needs.operator.result == 'success'
+      )
     needs: [changed-files, operator]
     runs-on: prod-deploy-tester-v1
     permissions:
@@ -1371,6 +1418,7 @@ jobs:
     name: vllm Deploy Test
     needs: [changed-files, deploy-operator, vllm-copy-to-acr, frontend-copy-to-acr]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       !cancelled() && !failure() &&
       needs.deploy-operator.result == 'success' &&
@@ -1378,6 +1426,7 @@ jobs:
       (needs.changed-files.outputs.vllm == 'true' ||
        needs.changed-files.outputs.deploy == 'true' ||
        needs.changed-files.outputs.operator == 'true')
+      )
     uses: $/.github/workflows/shared-deploy-test.yml
     with:
       framework: vllm
@@ -1393,6 +1442,7 @@ jobs:
     name: sglang Deploy Test
     needs: [changed-files, deploy-operator, sglang-copy-to-acr, frontend-copy-to-acr]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       !cancelled() && !failure() &&
       needs.deploy-operator.result == 'success' &&
@@ -1400,6 +1450,7 @@ jobs:
       (needs.changed-files.outputs.sglang == 'true' ||
        needs.changed-files.outputs.deploy == 'true' ||
        needs.changed-files.outputs.operator == 'true')
+      )
     uses: $/.github/workflows/shared-deploy-test.yml
     with:
       framework: sglang
@@ -1415,6 +1466,7 @@ jobs:
     name: trtllm Deploy Test
     needs: [changed-files, deploy-operator, trtllm-copy-to-acr, frontend-copy-to-acr]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       !cancelled() && !failure() &&
       needs.deploy-operator.result == 'success' &&
@@ -1422,6 +1474,7 @@ jobs:
       (needs.changed-files.outputs.trtllm == 'true' ||
        needs.changed-files.outputs.deploy == 'true' ||
        needs.changed-files.outputs.operator == 'true')
+      )
     uses: $/.github/workflows/shared-deploy-test.yml
     with:
       framework: trtllm
@@ -1437,11 +1490,13 @@ jobs:
     name: DGDR Deploy Test
     needs: [changed-files, deploy-operator, planner-copy-to-acr]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       !cancelled() && !failure() &&
       needs.deploy-operator.result == 'success' &&
       needs.planner-copy-to-acr.result == 'success' &&
       (needs.changed-files.outputs.operator == 'true' ||
        needs.changed-files.outputs.dgdr == 'true')
+      )
     uses: $/.github/workflows/shared-dgdr-deploy-test.yml
     with:
       namespace: ${{ needs.deploy-operator.outputs.namespace }}
@@ -1460,11 +1515,13 @@ jobs:
   deploy-operator-checkpoint-vllm:
     name: vLLM Snapshot Operator Setup
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always() && !cancelled() &&
       (needs.changed-files.outputs.snapshot == 'true' ||
        needs.changed-files.outputs.snapshot_vllm == 'true') &&
       needs.operator.result == 'success'
+      )
     needs: [changed-files, operator]
     runs-on: prod-deploy-tester-v1
     permissions:
@@ -1497,6 +1554,7 @@ jobs:
   deploy-operator-checkpoint-sglang:
     name: SGLang Snapshot Operator Setup
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always() && !cancelled() &&
       (needs.changed-files.outputs.snapshot == 'true' ||
@@ -1506,6 +1564,7 @@ jobs:
        (needs.deploy-cleanup-checkpoint-vllm.result == 'skipped' &&
         needs.changed-files.outputs.snapshot != 'true' &&
         needs.changed-files.outputs.snapshot_vllm != 'true'))
+      )
     needs: [changed-files, operator, deploy-cleanup-checkpoint-vllm]
     runs-on: prod-deploy-tester-v1
     permissions:
@@ -1540,6 +1599,7 @@ jobs:
   deploy-operator-checkpoint-trtllm:
     name: TRTLLM Snapshot Operator Setup
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always() && !cancelled() &&
       (needs.changed-files.outputs.snapshot == 'true' ||
@@ -1553,6 +1613,7 @@ jobs:
        (needs.deploy-cleanup-checkpoint-sglang.result == 'skipped' &&
         needs.changed-files.outputs.snapshot != 'true' &&
         needs.changed-files.outputs.snapshot_sglang != 'true'))
+      )
     needs: [changed-files, operator, deploy-cleanup-checkpoint-vllm, deploy-cleanup-checkpoint-sglang]
     runs-on: prod-deploy-tester-v1
     permissions:
@@ -1586,11 +1647,13 @@ jobs:
     name: vLLM Snapshot Agent Setup
     needs: [changed-files, deploy-operator-checkpoint-vllm]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always() && !cancelled() &&
       (needs.changed-files.outputs.snapshot == 'true' ||
        needs.changed-files.outputs.snapshot_vllm == 'true') &&
       needs.deploy-operator-checkpoint-vllm.result == 'success'
+      )
     runs-on: prod-deploy-tester-v1
     timeout-minutes: 30
     permissions:
@@ -1639,11 +1702,13 @@ jobs:
     name: SGLang Snapshot Agent Setup
     needs: [changed-files, deploy-operator-checkpoint-sglang]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always() && !cancelled() &&
       (needs.changed-files.outputs.snapshot == 'true' ||
        needs.changed-files.outputs.snapshot_sglang == 'true') &&
       needs.deploy-operator-checkpoint-sglang.result == 'success'
+      )
     runs-on: prod-deploy-tester-v1
     timeout-minutes: 30
     permissions:
@@ -1692,11 +1757,13 @@ jobs:
     name: TRTLLM Snapshot Agent Setup
     needs: [changed-files, deploy-operator-checkpoint-trtllm]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always() && !cancelled() &&
       (needs.changed-files.outputs.snapshot == 'true' ||
        needs.changed-files.outputs.snapshot_trtllm == 'true') &&
       needs.deploy-operator-checkpoint-trtllm.result == 'success'
+      )
     runs-on: prod-deploy-tester-v1
     timeout-minutes: 30
     permissions:
@@ -1745,6 +1812,7 @@ jobs:
     name: vLLM Snapshot Deploy Test
     needs: [changed-files, deploy-operator-checkpoint-vllm, deploy-snapshot-agent-checkpoint-vllm, vllm-copy-to-acr, frontend-copy-to-acr]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always() && !cancelled() &&
       (needs.changed-files.outputs.snapshot == 'true' ||
@@ -1752,6 +1820,7 @@ jobs:
       needs.deploy-snapshot-agent-checkpoint-vllm.result == 'success' &&
       needs.vllm-copy-to-acr.result == 'success' &&
       needs.frontend-copy-to-acr.result == 'success'
+      )
     runs-on: prod-deploy-tester-v1
     timeout-minutes: 30
     permissions:
@@ -1820,6 +1889,7 @@ jobs:
     name: SGLang Snapshot Deploy Test
     needs: [changed-files, deploy-operator-checkpoint-sglang, deploy-snapshot-agent-checkpoint-sglang, sglang-copy-to-acr, frontend-copy-to-acr]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always() && !cancelled() &&
       (needs.changed-files.outputs.snapshot == 'true' ||
@@ -1827,6 +1897,7 @@ jobs:
       needs.deploy-snapshot-agent-checkpoint-sglang.result == 'success' &&
       needs.sglang-copy-to-acr.result == 'success' &&
       needs.frontend-copy-to-acr.result == 'success'
+      )
     runs-on: prod-deploy-tester-v1
     timeout-minutes: 30
     permissions:
@@ -1895,6 +1966,7 @@ jobs:
     name: TRTLLM Snapshot Deploy Test
     needs: [changed-files, deploy-operator-checkpoint-trtllm, deploy-snapshot-agent-checkpoint-trtllm, trtllm-copy-to-acr, frontend-copy-to-acr]
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always() && !cancelled() &&
       (needs.changed-files.outputs.snapshot == 'true' ||
@@ -1902,6 +1974,7 @@ jobs:
       needs.deploy-snapshot-agent-checkpoint-trtllm.result == 'success' &&
       needs.trtllm-copy-to-acr.result == 'success' &&
       needs.frontend-copy-to-acr.result == 'success'
+      )
     runs-on: prod-deploy-tester-v1
     timeout-minutes: 30
     permissions:
@@ -1968,8 +2041,10 @@ jobs:
 
   deploy-cleanup:
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always()
+      )
     needs: [changed-files, deploy-operator, deploy-test-vllm, deploy-test-sglang, deploy-test-trtllm, deploy-test-dgdr]
     runs-on: prod-deploy-tester-v1
     steps:
@@ -1986,10 +2061,12 @@ jobs:
   deploy-cleanup-checkpoint-vllm:
     name: vLLM Snapshot Cleanup
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always() &&
       (needs.changed-files.outputs.snapshot == 'true' ||
        needs.changed-files.outputs.snapshot_vllm == 'true')
+      )
     needs: [changed-files, deploy-operator-checkpoint-vllm, deploy-snapshot-agent-checkpoint-vllm, deploy-test-checkpoint-vllm]
     runs-on: prod-deploy-tester-v1
     steps:
@@ -2003,10 +2080,12 @@ jobs:
   deploy-cleanup-checkpoint-sglang:
     name: SGLang Snapshot Cleanup
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always() &&
       (needs.changed-files.outputs.snapshot == 'true' ||
        needs.changed-files.outputs.snapshot_sglang == 'true')
+      )
     needs: [changed-files, deploy-operator-checkpoint-sglang, deploy-snapshot-agent-checkpoint-sglang, deploy-test-checkpoint-sglang]
     runs-on: prod-deploy-tester-v1
     steps:
@@ -2020,10 +2099,12 @@ jobs:
   deploy-cleanup-checkpoint-trtllm:
     name: TRTLLM Snapshot Cleanup
     if: |
+      needs.changed-files.outputs.untrusted != 'true' && (
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always() &&
       (needs.changed-files.outputs.snapshot == 'true' ||
        needs.changed-files.outputs.snapshot_trtllm == 'true')
+      )
     needs: [changed-files, deploy-operator-checkpoint-trtllm, deploy-snapshot-agent-checkpoint-trtllm, deploy-test-checkpoint-trtllm]
     runs-on: prod-deploy-tester-v1
     steps:
@@ -2037,7 +2118,7 @@ jobs:
   clean-k8s-builder:
     name: Clean K8s builder if exists
     runs-on: prod-default-small-v2
-    if: always()
+    if: needs.changed-files.outputs.untrusted != 'true' && (always())
     # Wait for every builder consumer, including jobs that can fall back to
     # the same K8s pair. Test-only jobs use published images, not the builder.
     needs:
@@ -2110,7 +2191,7 @@ jobs:
       - deploy-test-checkpoint-vllm
       - deploy-test-checkpoint-sglang
       - deploy-test-checkpoint-trtllm
-    if: false
+    if: needs.changed-files.outputs.untrusted != 'true' && (false)
     # Disabled: gh-pages branch bloated to ~1GB after 72 commits of Allure reports
     # if: ${{ !cancelled() }}
     uses: $/.github/workflows/generate-allure-report.yml
