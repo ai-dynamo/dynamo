@@ -22,10 +22,10 @@ use serde_json::Value;
 
 pub(crate) use dynamo_parsers_v2::unified::mistral::CallMode;
 
-use crate::tokenizers::traits::Tokenizer;
 use dynamo_model_card::local_model::runtime_config::{
     LLGUIDANCE_LARK_GRAMMAR_RUNTIME_KEY, ModelRuntimeConfig,
 };
+use dynamo_tokenizers::traits::Tokenizer;
 
 /// The tool-call grammar for one model, resolved at setup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,7 +135,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/data/sample-models/mock-mistral-tekken/tekken.json"
         );
-        let tokenizer = crate::tokenizers::TekkenTokenizer::from_file(path).unwrap();
+        let tokenizer = dynamo_tokenizers::TekkenTokenizer::from_file(path).unwrap();
         let mut runtime_config = ModelRuntimeConfig::default();
         assert!(MistralToolCallGrammar::for_model(&runtime_config, &tokenizer).is_err());
 

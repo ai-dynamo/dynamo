@@ -62,11 +62,9 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use tracing::{self, Instrument};
 
-use crate::discovery::RuntimeConfigWatch;
 #[cfg(feature = "mm-routing")]
 use crate::preprocessor::media::MediaFetcherPolicy;
 use crate::preprocessor::media::{MediaLoader, max_data_url_bytes};
-use crate::tokenizers::Encoding;
 use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 use dynamo_frontend_protocols::worker::preprocessor::{
     MultimodalData, MultimodalDataMap, MultimodalItemRef, MultimodalUuidMap,
@@ -85,6 +83,7 @@ use dynamo_model_card::media_config::MediaDecoder;
 #[cfg(feature = "mm-routing")]
 use dynamo_model_card::model_card::ModelInfoType;
 use dynamo_model_card::model_card::{ModelDeploymentCard, ModelInfo, PromptFormatterArtifact};
+use dynamo_tokenizers::Encoding;
 
 use dynamo_parsers::{
     ReasoningParser, ReasoningParserType, reasoning::ParserResult,
@@ -96,7 +95,6 @@ use dynamo_runtime::pipeline::{
 };
 use dynamo_runtime::protocols::annotated::{Annotated, AnnotationsProvider};
 
-use crate::tokenizers::traits::Tokenizer;
 use dynamo_frontend_protocols::{
     TokenIdType,
     nvext::{
@@ -114,6 +112,7 @@ use dynamo_frontend_protocols::{
     },
     worker::{OutputOptionsProvider, SamplingOptionsProvider, StopConditionsProvider},
 };
+use dynamo_tokenizers::traits::Tokenizer;
 
 use crate::preprocessor::prompt::{
     MediaRequestExt, apply_continue_final_message, prompt_formatter_from_mdc,
@@ -1216,7 +1215,7 @@ fn encode_routing_segment(
     text: &str,
     allow_special: bool,
 ) -> Result<Vec<TokenIdType>> {
-    let segment = crate::tokenizers::EncodeSegment::new(text, allow_special);
+    let segment = dynamo_tokenizers::EncodeSegment::new(text, allow_special);
     Ok(tokenizer.encode_segments(&[segment])?.token_ids().to_vec())
 }
 
@@ -2120,7 +2119,7 @@ impl EmbeddingTokenizerState {
         }
 
         let initialized = self.model_card.embedding_tokenizer_with_options(
-            crate::tokenizers::TokenizerOptions { add_special_tokens },
+            dynamo_tokenizers::TokenizerOptions { add_special_tokens },
         )?;
         let initialized: Arc<dyn Tokenizer> = (*initialized).clone();
         Ok(tokenizer.get_or_init(|| initialized).clone())
@@ -2143,7 +2142,11 @@ pub struct OpenAIPreprocessor {
     /// Per-model runtime configuration propagated to response generator (e.g., reasoning/tool parser)
     runtime_config: dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
     /// Resolve grammar timing against the selected worker during mixed-version serving.
-    runtime_configs: Option<RuntimeConfigWatch>,
+    runtime_configs: Option<
+        tokio::sync::watch::Receiver<
+            HashMap<u64, dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig>,
+        >,
+    >,
     structural_tag_reasoning_boundary: structural_tag::ResolvedReasoningBoundary,
     /// KV cache block size published in the model deployment card.
     kv_cache_block_size: usize,
@@ -3056,7 +3059,7 @@ impl OpenAIPreprocessor {
 
     pub(crate) fn new_for_completions(
         mdc: ModelDeploymentCard,
-        tokenizer: crate::tokenizers::Tokenizer,
+        tokenizer: dynamo_tokenizers::Tokenizer,
     ) -> Result<Arc<Self>> {
         let PromptFormatter::OAI(formatter) = PromptFormatter::no_op();
         Self::new_with_parts_inner(mdc, formatter, tokenizer, None, None, false, None)
@@ -3065,7 +3068,7 @@ impl OpenAIPreprocessor {
     pub fn new_with_parts(
         mdc: ModelDeploymentCard,
         formatter: Arc<dyn OAIPromptFormatter>,
-        tokenizer: crate::tokenizers::Tokenizer,
+        tokenizer: dynamo_tokenizers::Tokenizer,
     ) -> Result<Arc<Self>> {
         Self::new_with_parts_and_cancel(mdc, formatter, tokenizer, None)
     }
@@ -3074,7 +3077,7 @@ impl OpenAIPreprocessor {
     pub fn new_with_parts_and_cancel(
         mdc: ModelDeploymentCard,
         formatter: Arc<dyn OAIPromptFormatter>,
-        tokenizer: crate::tokenizers::Tokenizer,
+        tokenizer: dynamo_tokenizers::Tokenizer,
         speculative_prefill_cancel: Option<CancellationToken>,
     ) -> Result<Arc<Self>> {
         Self::new_with_parts_inner(
@@ -3092,9 +3095,11 @@ impl OpenAIPreprocessor {
     pub fn new_with_parts_and_runtime_configs(
         mdc: ModelDeploymentCard,
         formatter: Arc<dyn OAIPromptFormatter>,
-        tokenizer: crate::tokenizers::Tokenizer,
+        tokenizer: dynamo_tokenizers::Tokenizer,
         speculative_prefill_cancel: Option<CancellationToken>,
-        runtime_configs: RuntimeConfigWatch,
+        runtime_configs: tokio::sync::watch::Receiver<
+            HashMap<u64, dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig>,
+        >,
     ) -> Result<Arc<Self>> {
         Self::new_with_parts_inner(
             mdc,
@@ -3114,11 +3119,15 @@ impl OpenAIPreprocessor {
     fn new_with_parts_inner(
         mdc: ModelDeploymentCard,
         formatter: Arc<dyn OAIPromptFormatter>,
-        tokenizer: crate::tokenizers::Tokenizer,
+        tokenizer: dynamo_tokenizers::Tokenizer,
         embedding_tokenizers: Option<EmbeddingTokenizerState>,
         speculative_prefill_cancel: Option<CancellationToken>,
         chat_pipeline: bool,
-        runtime_configs: Option<RuntimeConfigWatch>,
+        runtime_configs: Option<
+            tokio::sync::watch::Receiver<
+                HashMap<u64, dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig>,
+            >,
+        >,
     ) -> Result<Arc<Self>> {
         let validate_chat_parsers = chat_pipeline && mdc.model_type.supports_chat();
         use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
@@ -12319,7 +12328,7 @@ mod tests {
 
     struct SystemOneCountingTokenizer(Arc<std::sync::atomic::AtomicUsize>);
 
-    impl crate::tokenizers::traits::Encoder for SystemOneCountingTokenizer {
+    impl dynamo_tokenizers::traits::Encoder for SystemOneCountingTokenizer {
         fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(Encoding::Sp(input.bytes().map(u32::from).collect()))
@@ -12330,13 +12339,13 @@ mod tests {
         }
     }
 
-    impl crate::tokenizers::traits::Decoder for SystemOneCountingTokenizer {
+    impl dynamo_tokenizers::traits::Decoder for SystemOneCountingTokenizer {
         fn decode(
             &self,
             _token_ids: &[TokenIdType],
             _skip_special_tokens: bool,
-        ) -> anyhow::Result<crate::tokenizers::traits::DecodeResult> {
-            Ok(crate::tokenizers::traits::DecodeResult::Complete(
+        ) -> anyhow::Result<dynamo_tokenizers::traits::DecodeResult> {
+            Ok(dynamo_tokenizers::traits::DecodeResult::Complete(
                 String::new(),
             ))
         }
@@ -14110,7 +14119,7 @@ mod tests {
 
     struct HiddenStopTokenizer;
 
-    impl crate::tokenizers::traits::Encoder for HiddenStopTokenizer {
+    impl dynamo_tokenizers::traits::Encoder for HiddenStopTokenizer {
         fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
             match input {
                 "<|call|>" => Ok(Encoding::Sp(vec![HARMONY_CALL_TOKEN_ID])),
@@ -14124,13 +14133,13 @@ mod tests {
         }
     }
 
-    impl crate::tokenizers::traits::Decoder for HiddenStopTokenizer {
+    impl dynamo_tokenizers::traits::Decoder for HiddenStopTokenizer {
         fn decode(
             &self,
             _token_ids: &[TokenIdType],
             _skip_special_tokens: bool,
-        ) -> anyhow::Result<crate::tokenizers::traits::DecodeResult> {
-            Ok(crate::tokenizers::traits::DecodeResult::Complete(
+        ) -> anyhow::Result<dynamo_tokenizers::traits::DecodeResult> {
+            Ok(dynamo_tokenizers::traits::DecodeResult::Complete(
                 String::new(),
             ))
         }
@@ -14576,7 +14585,7 @@ mod tests {
     }
 
     #[cfg(feature = "mm-routing")]
-    impl crate::tokenizers::traits::Encoder for RoutingTestTokenizer {
+    impl dynamo_tokenizers::traits::Encoder for RoutingTestTokenizer {
         fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
             let ids = match input {
                 "<image>" => vec![18],
@@ -14593,7 +14602,7 @@ mod tests {
 
         fn encode_segments(
             &self,
-            segments: &[crate::tokenizers::EncodeSegment<'_>],
+            segments: &[dynamo_tokenizers::EncodeSegment<'_>],
         ) -> anyhow::Result<Encoding> {
             let mut ids = Vec::new();
             for segment in segments {
@@ -14623,13 +14632,13 @@ mod tests {
     }
 
     #[cfg(feature = "mm-routing")]
-    impl crate::tokenizers::traits::Decoder for RoutingTestTokenizer {
+    impl dynamo_tokenizers::traits::Decoder for RoutingTestTokenizer {
         fn decode(
             &self,
             _token_ids: &[TokenIdType],
             _skip_special_tokens: bool,
-        ) -> anyhow::Result<crate::tokenizers::traits::DecodeResult> {
-            Ok(crate::tokenizers::traits::DecodeResult::Complete(
+        ) -> anyhow::Result<dynamo_tokenizers::traits::DecodeResult> {
+            Ok(dynamo_tokenizers::traits::DecodeResult::Complete(
                 String::new(),
             ))
         }

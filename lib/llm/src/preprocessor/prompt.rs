@@ -353,7 +353,7 @@ pub(crate) fn prompt_formatter_from_mdc_with(
                 )
             })?;
             let mut config: ChatTemplate = serde_json::from_str(&contents).inspect_err(|err| {
-                crate::log_json_err(&file.display().to_string(), &contents, err)
+                dynamo_tokenizers::log_json_err(&file.display().to_string(), &contents, err)
             })?;
 
             // Some HF models (e.g. DeepSeek-R1) list their chat markers only in
