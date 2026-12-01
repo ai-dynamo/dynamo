@@ -4749,7 +4749,7 @@ mod tests {
     }
 
     /// Topology reconciliation binds the prefill hop of a decode WorkerSet only while its
-    /// namespace has one Prefill WorkerSet. A request that names a held prefill worker is
+    /// namespace has one Prefill WorkerSet. A request that names an unready prefill worker is
     /// ready while the hop is bound to that worker's WorkerSet. Once a second Prefill
     /// WorkerSet clears the hop, the decode pipeline would forward to its backend, so the
     /// request is refused.
@@ -4768,18 +4768,18 @@ mod tests {
         let manager = Arc::new(ModelManager::new());
         let mut prefill_router = None;
         let mut watches = Vec::new();
-        let mut commit = |key: &str, id: u64, role: WorkerType, held: bool| {
+        let mut commit = |key: &str, id: u64, role: WorkerType, unready: bool| {
             let (mut worker_set, router, _) =
                 topology_worker_set(manager.clone(), role, component.endpoint(key));
             if router.is_some() {
                 prefill_router = router;
             }
             let (routable_tx, routable_rx) =
-                tokio::sync::watch::channel(if held { vec![] } else { vec![id] });
+                tokio::sync::watch::channel(if unready { vec![] } else { vec![id] });
             let (dispatch_tx, dispatch_rx) =
                 tokio::sync::watch::channel(dynamo_runtime::component::DispatchableInstances {
                     ids: vec![id],
-                    held: if held { vec![id] } else { vec![] },
+                    unready: if unready { vec![id] } else { vec![] },
                 });
             worker_set.set_instance_watcher(routable_rx);
             worker_set.set_dispatch_watcher(dispatch_rx);
@@ -4798,7 +4798,7 @@ mod tests {
             worker: None,
             prefill: Some(8),
         };
-        // The only prefill worker is held: no automatic request, and the named one is ready.
+        // The only prefill worker is unready: no automatic request, and the named one is ready.
         assert!(!model.has_ready_workers());
         assert!(model.has_ready_workers_for(named));
 

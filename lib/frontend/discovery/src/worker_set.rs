@@ -243,7 +243,7 @@ pub struct WorkerSet {
     /// None for in-process models (http/grpc) which don't have a discovery client.
     instance_count_rx: Option<watch::Receiver<Vec<u64>>>,
 
-    /// Watcher for the instances a request that names its worker can reach, held ones included.
+    /// Watcher for the instances a request that names its worker can reach, unready ones included.
     /// None for in-process models, like `instance_count_rx`.
     dispatch_rx: Option<watch::Receiver<DispatchableInstances>>,
 
@@ -590,14 +590,14 @@ impl WorkerSet {
     }
 
     /// Whether a request that names `worker_id` can be dispatched to this set. True for a
-    /// held worker, which [`Self::worker_count`] leaves out.
+    /// unready worker, which [`Self::worker_count`] leaves out.
     pub(crate) fn has_dispatchable_worker(&self, worker_id: u64) -> bool {
         self.dispatch_rx
             .as_ref()
             .is_some_and(|rx| rx.borrow().contains(worker_id))
     }
 
-    /// Number of workers a request that names its worker can reach, held ones included.
+    /// Number of workers a request that names its worker can reach, unready ones included.
     /// Falls back to [`Self::worker_count`] where no dispatch watcher is set.
     pub(crate) fn dispatchable_worker_count(&self) -> usize {
         match &self.dispatch_rx {

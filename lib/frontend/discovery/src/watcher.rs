@@ -4972,7 +4972,7 @@ request_classifier:
         assert_eq!(enc_key, r#"["dynamo","workers","generate","","encode"]"#);
     }
 
-    /// A text-input engine sends a request that names a worker to that worker, held or not,
+    /// A text-input engine sends a request that names a worker to that worker, unready or not,
     /// and to no other. `PushRouter::generate` alone would pick a worker by router mode.
     #[tokio::test]
     async fn a_text_input_engine_sends_a_named_request_to_its_worker() {
@@ -5038,12 +5038,12 @@ request_classifier:
                 transport: TransportType::Nats(format!("named-text-engine.{instance_id}")),
                 device_type: None,
                 request_plane_codec: None,
-                held: instance_id == 7,
+                ready: instance_id != 7,
             })
             .collect::<Vec<_>>();
         let (_instances_tx, instances_rx) = tokio::sync::watch::channel(instances);
         client.instance_source = Arc::new(instances_rx);
-        client.override_discovered_instances_with_held(vec![7, 8], vec![7]);
+        client.override_discovered_instances_with_unready(vec![7, 8], vec![7]);
 
         let destinations = Arc::new(Destinations::default());
         let engine = NamedWorkerEngine(
@@ -5077,7 +5077,7 @@ request_classifier:
             }
         };
 
-        // Held worker 7 takes the requests that name it. Its routable sibling takes none of
+        // Unready worker 7 takes the requests that name it. Its routable sibling takes none of
         // them, and takes every request that names no worker.
         assert_eq!(
             sent(serde_json::json!({"backend_instance_id": 7})).await,
@@ -5102,8 +5102,8 @@ request_classifier:
         );
         assert!(destinations.0.lock().unwrap().is_empty());
 
-        // With every worker held, the named request is still served and no other is.
-        client.override_discovered_instances_with_held(vec![7, 8], vec![7, 8]);
+        // With every worker unready, the named request is still served and no other is.
+        client.override_discovered_instances_with_unready(vec![7, 8], vec![7, 8]);
         assert_eq!(
             sent(serde_json::json!({"backend_instance_id": 7})).await,
             [7; 4]
@@ -5117,7 +5117,7 @@ request_classifier:
 
         // The open streams of named requests count toward the load of their worker. With
         // four open on worker 7, least-loaded selection sends automatic requests to worker 8.
-        client.override_discovered_instances_with_held(vec![7, 8], vec![]);
+        client.override_discovered_instances_with_unready(vec![7, 8], vec![]);
         let least_loaded = NamedWorkerEngine(
             PushRouter::from_client_with_options(
                 client.clone(),
