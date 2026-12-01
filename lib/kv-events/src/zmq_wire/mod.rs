@@ -7,6 +7,7 @@
 //! engines over ZMQ PUB sockets. They are independent of the dynamo runtime
 //! and can be used by any crate that needs to decode the raw ZMQ payloads.
 
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
@@ -102,6 +103,15 @@ pub struct ZmqEventNormalizer {
     /// each group on its own; a checkpoint is published only while every
     /// group is resident in one tier. See [`Self::join_recurrent_groups`].
     recurrent_presence: FxHashMap<(WorkerWithDpRank, u64), [u32; STORAGE_TIERS]>,
+    /// Stores of one group at one hash and tier beyond the first, keyed by
+    /// worker, hash, tier slot and group position. vLLM can cache one hash in
+    /// several physical blocks and reports a removal for each, so the group
+    /// stays resident until its last copy is removed. Few hashes have an
+    /// entry. Unused when `idempotent_stores` is set.
+    recurrent_copies: FxHashMap<(WorkerWithDpRank, u64, u8, u8), u32>,
+    /// The source reports one removal per block however often it stored it,
+    /// so repeated stores of a recurrent group are not counted.
+    idempotent_stores: bool,
 }
 
 const STORAGE_TIERS: usize = 4;
@@ -179,6 +189,8 @@ impl ZmqEventNormalizer {
             recurrent_groups: None,
             recurrent_alignment_blocks: 1,
             recurrent_presence: FxHashMap::default(),
+            recurrent_copies: FxHashMap::default(),
+            idempotent_stores: false,
         }
     }
 
@@ -195,6 +207,8 @@ impl ZmqEventNormalizer {
             recurrent_groups: None,
             recurrent_alignment_blocks: 1,
             recurrent_presence: FxHashMap::default(),
+            recurrent_copies: FxHashMap::default(),
+            idempotent_stores: false,
         }
     }
 
@@ -209,6 +223,18 @@ impl ZmqEventNormalizer {
             groups
         });
         self.recurrent_presence.clear();
+        self.recurrent_copies.clear();
+        self
+    }
+
+    /// Mark the source as reporting one removal per block however often it
+    /// stored it (SGLang). Repeated stores of a recurrent group are then not
+    /// counted, as the publisher's `EventDedupPolicy::SetLike` does for
+    /// attention blocks. The default counts them, because vLLM reports a
+    /// removal per store.
+    pub fn with_idempotent_stores(mut self, idempotent: bool) -> Self {
+        self.idempotent_stores = idempotent;
+        self.recurrent_copies.clear();
         self
     }
 
@@ -376,6 +402,8 @@ impl ZmqEventNormalizer {
                 // checkpoints downstream too; the groups start over here.
                 self.recurrent_presence
                     .retain(|(known_worker, _), _| *known_worker != worker);
+                self.recurrent_copies
+                    .retain(|(known_worker, ..), _| *known_worker != worker);
             }
             _ => {}
         }
@@ -709,8 +737,12 @@ impl ZmqEventNormalizer {
     /// An engine can resume only where every recurrent group holds its state,
     /// and it reports each group on its own. Joining them here means one
     /// event per checkpoint on the event plane instead of one per group, and
-    /// consumers keep no per-group state. Presence is set-like per group and
-    /// tier: a repeated store or removal changes nothing.
+    /// consumers keep no per-group state.
+    ///
+    /// A group's stores at one hash and tier are counted, as the publisher
+    /// counts attention stores: vLLM can cache one hash in several physical
+    /// blocks and reports a removal for each, so the group leaves only with
+    /// its last copy. A source with idempotent stores is set-like instead.
     fn join_recurrent_groups(
         &mut self,
         raw: &mut RawKvEvent,
@@ -732,7 +764,11 @@ impl ZmqEventNormalizer {
         let slot = tier_slot(tier);
         let bit = 1u32 << position;
         let complete = u32::MAX >> (u32::BITS as usize - groups.len());
+        let counted = !self.idempotent_stores;
         let presence = &mut self.recurrent_presence;
+        let copies = &mut self.recurrent_copies;
+        // `position` is below 32 and `slot` below `STORAGE_TIERS`.
+        let copy_key = |hash: u64| (worker, hash, slot as u8, position as u8);
         match raw {
             RawKvEvent::BlockStored {
                 block_hashes,
@@ -747,20 +783,40 @@ impl ZmqEventNormalizer {
                     return true;
                 }
                 block_hashes.retain(|hash| {
-                    let resident =
-                        &mut presence.entry((worker, (*hash).into_u64())).or_default()[slot];
-                    let was_complete = *resident == complete;
+                    let hash = (*hash).into_u64();
+                    let resident = &mut presence.entry((worker, hash)).or_default()[slot];
+                    if *resident & bit != 0 {
+                        // Another physical block of a group that is already
+                        // resident: no checkpoint changes.
+                        if counted {
+                            *copies.entry(copy_key(hash)).or_default() += 1;
+                        }
+                        return false;
+                    }
                     *resident |= bit;
-                    !was_complete && *resident == complete
+                    *resident == complete
                 });
                 !block_hashes.is_empty()
             }
             RawKvEvent::BlockRemoved { block_hashes, .. } => {
                 block_hashes.retain(|hash| {
-                    let key = (worker, (*hash).into_u64());
+                    let hash = (*hash).into_u64();
+                    let key = (worker, hash);
                     let Some(tiers) = presence.get_mut(&key) else {
                         return false;
                     };
+                    if tiers[slot] & bit == 0 {
+                        return false;
+                    }
+                    if let Entry::Occupied(mut extra) = copies.entry(copy_key(hash)) {
+                        // The engine still holds this group's state in
+                        // another block.
+                        *extra.get_mut() -= 1;
+                        if *extra.get() == 0 {
+                            extra.remove();
+                        }
+                        return false;
+                    }
                     let was_complete = tiers[slot] == complete;
                     tiers[slot] &= !bit;
                     if tiers.iter().all(|resident| *resident == 0) {
@@ -779,6 +835,10 @@ impl ZmqEventNormalizer {
         metadata: KvCacheEventMetadata,
         dp_rank: DpRank,
     ) -> Option<ZmqEventFilterReason> {
+        // A recurrent group's events are kept only when the worker declared
+        // the group: `join_recurrent_groups` then folds them into checkpoint
+        // events. Every other recurrent event is filtered like any group that
+        // is not main attention.
         if let Some((_, KvCacheSpecKind::Mamba)) = self.resolved_kind(metadata, dp_rank) {
             return if self.recurrent_groups.as_ref().is_some_and(|groups| {
                 metadata
@@ -793,12 +853,7 @@ impl ZmqEventNormalizer {
             };
         }
         if let Some(kind) = metadata.kv_cache_spec_kind {
-            if kind == KvCacheSpecKind::Mamba && metadata.group_idx.is_none() {
-                return Some(ZmqEventFilterReason::UnlearnedGroupIdx);
-            }
-            if kind.is_main_attention() || kind == KvCacheSpecKind::Mamba {
-                // Recurrent state groups are kept and tagged; they are indexed
-                // as per-group presence, not in the attention tree.
+            if kind.is_main_attention() {
                 return None;
             }
             if kind == KvCacheSpecKind::Unknown {
@@ -811,7 +866,7 @@ impl ZmqEventNormalizer {
 
         if let Some(metadata) = self.group_metadata.get(&(dp_rank, group_idx)) {
             let _sliding_window = metadata.sliding_window;
-            if metadata.kind.is_main_attention() || metadata.kind == KvCacheSpecKind::Mamba {
+            if metadata.kind.is_main_attention() {
                 return None;
             }
             if metadata.kind == KvCacheSpecKind::Unknown {

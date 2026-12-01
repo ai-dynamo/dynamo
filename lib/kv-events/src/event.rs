@@ -385,34 +385,6 @@ mod tests {
             assert!(malformed.targets_primary().is_err());
         }
 
-        /// A publisher that predates the worker-side join tags one event per
-        /// recurrent group with kind `mamba`. One group's state is not a
-        /// checkpoint, so that kind must not decode as one.
-        #[test]
-        fn per_group_tag_of_an_older_publisher_is_not_a_checkpoint() {
-            let tagged = RouterEvent::with_storage_tier(7, stored(1), StorageTier::Device)
-                .with_kv_cache_group(KvCacheGroupTag {
-                    kind: KvCacheGroupKind::RecurrentCheckpoint,
-                    alignment_blocks: Some(1),
-                });
-            let mut wire = serde_json::to_value(tagged).unwrap();
-            wire["kv_cache_group"] = serde_json::json!({
-                "group_idx": 2,
-                "kind": "mamba",
-                "expected_group_count": 3,
-                "alignment_blocks": 1
-            });
-            let decoded: RouterEvent = serde_json::from_value(wire).unwrap();
-            assert_eq!(
-                decoded.kv_cache_group,
-                Some(KvCacheGroupTag {
-                    kind: KvCacheGroupKind::Unknown,
-                    alignment_blocks: Some(1),
-                })
-            );
-            assert!(!decoded.targets_primary().unwrap());
-        }
-
         #[test]
         fn tagged_events_are_unsupported_for_pre_tag_consumers_and_parsed_by_new_ones() {
             let tagged = RouterEvent::with_storage_tier(7, stored(1), StorageTier::HostPinned)

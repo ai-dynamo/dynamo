@@ -15,6 +15,8 @@ logger = logging.getLogger(__name__)
 
 DYNAMO_KV_CACHE_GROUPS_KEY = "dynamo_kv_cache_groups"
 DYNAMO_KV_EVENT_BLOCK_SIZE_KEY = "dynamo_kv_event_block_size"
+# Runtime metadata of the layout the KV event publisher was set up with.
+DYNAMO_RECURRENT_KV_LAYOUT_KEY = "dynamo_recurrent_kv_layout"
 MAIN_ATTENTION_KV_CACHE_KINDS = {
     "full_attention",
     "mla_attention",
@@ -26,30 +28,17 @@ MAX_RECURRENT_KV_GROUPS = 32
 
 @dataclass(frozen=True)
 class RecurrentKvLayout:
-    """The fixed-common-unit vLLM resume contract supported by this publisher."""
+    """What the publisher and the router need to know about a hybrid worker."""
 
+    # The engine's recurrent cache groups, which the publisher joins.
     recurrent_groups: list[int]
-    cache_groups: list[dict[str, Any]]
-    indexer_block_size: int
-    hash_block_size: int
-    scheduler_block_size: int
-    cache_hit_alignment_tokens: int
-
-    @property
-    def alignment_blocks(self) -> int:
-        return self.cache_hit_alignment_tokens // self.indexer_block_size
+    # Spacing of the positions the engine can resume from, in indexer blocks.
+    alignment_blocks: int
 
     def runtime_metadata(self) -> dict[str, Any]:
         return {
-            "contract": "vllm_fixed_common_unit_v1",
-            "geometry_source": "validated_common_unit",
             "recurrent_groups": self.recurrent_groups,
             "alignment_blocks": self.alignment_blocks,
-            "indexer_block_size": self.indexer_block_size,
-            "hash_block_size": self.hash_block_size,
-            "scheduler_block_size": self.scheduler_block_size,
-            "cache_hit_alignment_tokens": self.cache_hit_alignment_tokens,
-            "cache_groups": self.cache_groups,
         }
 
 
@@ -129,6 +118,12 @@ def recurrent_kv_layout(
         type(group) is not int or not 0 <= group <= 0xFFFFFFFF for group in groups
     ) or len(set(groups)) != len(groups):
         raise ValueError("KV cache group ids must be unique unsigned integers")
+    recurrent_groups = [
+        group["group_idx"] for group in metadata if group.get("kind") == "mamba"
+    ]
+    # A model without recurrent state is left alone, whatever its other groups.
+    if not recurrent_groups:
+        return None
     supported_kinds = MAIN_ATTENTION_KV_CACHE_KINDS | {"mamba"}
     if any(
         not isinstance(group.get("kind"), str) or group["kind"] not in supported_kinds
@@ -138,11 +133,6 @@ def recurrent_kv_layout(
             "Recurrent KV events support only full-attention and Mamba groups; "
             "sliding-window, chunked-local, and unknown groups are unsupported"
         )
-    recurrent_groups = [
-        group["group_idx"] for group in metadata if group["kind"] == "mamba"
-    ]
-    if not recurrent_groups:
-        return None
     # The publisher joins the groups into one event per complete checkpoint and
     # tracks which groups are resident in a 32-bit mask per checkpoint and tier.
     if len(recurrent_groups) > MAX_RECURRENT_KV_GROUPS:
@@ -215,12 +205,6 @@ def recurrent_kv_layout(
 
     # With no CP, no speculative tail, equal physical group sizes and no finer
     # prefix-match override, vLLM's scheduler LCM, hash GCD and hit alignment
-    # are all this same unit. This is intentionally narrower than general HMA.
-    return RecurrentKvLayout(
-        recurrent_groups=recurrent_groups,
-        cache_groups=metadata,
-        indexer_block_size=unit,
-        hash_block_size=unit,
-        scheduler_block_size=unit,
-        cache_hit_alignment_tokens=unit,
-    )
+    # are all the indexer block, so the engine can resume at every block.
+    # This is intentionally narrower than general HMA.
+    return RecurrentKvLayout(recurrent_groups=recurrent_groups, alignment_blocks=1)

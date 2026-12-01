@@ -75,7 +75,7 @@ def test_recurrent_opt_in_requires_successfully_fetched_layout():
 
 @pytest.mark.parametrize("unit", [32, 64, 576])
 @pytest.mark.parametrize("explicit_prefix_unit", [False, True])
-def test_supported_geometry_publishes_fixed_common_unit_contract(
+def test_supported_geometry_publishes_its_groups_and_alignment(
     unit, explicit_prefix_unit
 ):
     config = _config(unit)
@@ -83,16 +83,10 @@ def test_supported_geometry_publishes_fixed_common_unit_contract(
         config.cache_config.prefix_match_unit = unit
     layout = recurrent_kv_layout(config, enabled=True)
     assert layout is not None
+    # The router reads exactly these two keys (reconcile_recurrent_layouts).
     assert layout.runtime_metadata() == {
-        "contract": "vllm_fixed_common_unit_v1",
-        "geometry_source": "validated_common_unit",
         "recurrent_groups": [0, 1],
         "alignment_blocks": 1,
-        "indexer_block_size": unit,
-        "hash_block_size": unit,
-        "scheduler_block_size": unit,
-        "cache_hit_alignment_tokens": unit,
-        "cache_groups": config.additional_config[DYNAMO_KV_CACHE_GROUPS_KEY],
     }
 
 
@@ -241,12 +235,12 @@ def test_default_off_does_not_read_or_validate_new_capabilities():
     assert recurrent_kv_layout(SimpleNamespace()) is None
 
 
-def test_dense_worker_does_not_need_a_recurrent_capability_contract():
-    config = SimpleNamespace(
-        additional_config={
-            DYNAMO_KV_CACHE_GROUPS_KEY: [
-                {"group_idx": 0, "kind": "full_attention", "block_size": 16}
-            ]
-        }
-    )
+@pytest.mark.parametrize("other_kind", [None, "sliding_window", "future_kind"])
+def test_dense_worker_does_not_need_a_recurrent_capability_contract(other_kind):
+    groups = [{"group_idx": 0, "kind": "full_attention", "block_size": 16}]
+    if other_kind is not None:
+        # The option leaves a model without recurrent state alone, whatever
+        # its other groups are.
+        groups.append({"group_idx": 1, "kind": other_kind, "block_size": 16})
+    config = SimpleNamespace(additional_config={DYNAMO_KV_CACHE_GROUPS_KEY: groups})
     assert recurrent_kv_layout(config, enabled=True) is None

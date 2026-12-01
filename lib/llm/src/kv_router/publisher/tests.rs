@@ -1407,7 +1407,8 @@ mod tests_startup_helpers {
                 Some(0),
                 heartbeat_source.then_some((0, std::time::Duration::from_millis(500))),
                 false,
-                Some(vec![0, 1, 2]),
+                false,
+                None,
                 1,
                 None,
             )
@@ -1416,19 +1417,15 @@ mod tests_startup_helpers {
         // Build synthetic 3-frame message: [topic, seq(8B), payload]
         let seq: u64 = 77;
 
-        // The engine reports each of the three recurrent groups on its own.
-        let mut events: Vec<_> = [0, 1, 2]
-            .into_iter()
-            .map(|group_idx| MapKvEvent::BlockStored {
+        let events = vec![
+            MapKvEvent::BlockStored {
                 block_hashes: vec![41],
                 parent_block_hash: None,
                 token_ids: vec![0, 1, 2, 3],
                 block_size: 4,
-                group_idx: Some(group_idx),
+                group_idx: Some(1),
                 kv_cache_spec_kind: Some("mamba"),
-            })
-            .collect();
-        events.extend([
+            },
             MapKvEvent::BlockStored {
                 block_hashes: vec![42],
                 parent_block_hash: None,
@@ -1440,7 +1437,7 @@ mod tests_startup_helpers {
             MapKvEvent::BlockRemoved {
                 block_hashes: vec![42],
             },
-        ]);
+        ];
 
         let batch = (0.0, events, Some(0_i32));
 
@@ -1477,28 +1474,11 @@ mod tests_startup_helpers {
 
         assert_eq!(
             event_batch.len(),
-            3,
+            2,
             "one native payload must produce one input containing all accepted events"
         );
-        // The three group stores are joined into one tagged checkpoint store.
-        // The two that did not complete it are filtered and take no event id.
-        let mamba = &event_batch[0];
-        assert_eq!(mamba.event.event_id, 0);
-        assert_eq!(
-            mamba.placement.kv_cache_group,
-            Some(dynamo_kv_events::residency::KvCacheGroupTag {
-                kind: dynamo_kv_events::residency::KvCacheGroupKind::RecurrentCheckpoint,
-                alignment_blocks: Some(1),
-            })
-        );
-        let KvCacheEventData::Stored(KvCacheStoreData { blocks, .. }) = &mamba.event.data else {
-            panic!("expected KvCacheStoreData");
-        };
-        assert_eq!(blocks[0].block_hash.0, 41);
-
-        let event = &event_batch[1].event;
-        assert_eq!(event.event_id, 1);
-        assert_eq!(event_batch[1].placement.kv_cache_group, None);
+        let event = &event_batch[0].event;
+        assert_eq!(event.event_id, 0);
 
         let KvCacheEventData::Stored(KvCacheStoreData {
             parent_hash,
@@ -1514,7 +1494,7 @@ mod tests_startup_helpers {
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].block_hash.0, 42);
 
-        let KvCacheEventData::Removed(removed) = &event_batch[2].event.data else {
+        let KvCacheEventData::Removed(removed) = &event_batch[1].event.data else {
             panic!("expected KvCacheRemoveData");
         };
         assert_eq!(removed.block_hashes, vec![ExternalSequenceBlockHash(42)]);
@@ -1557,34 +1537,21 @@ mod tests_startup_helpers {
             .expect("timed out waiting for gap recovery")
             .expect("listener channel closed")
             .into_events();
-        // The replayed payload carries the same events. A heartbeat-aware
-        // source cleared first, so the group stores complete the checkpoint
-        // again and it is published again. On a legacy stream the checkpoint
-        // is still complete: the group stores change nothing and are filtered.
-        let attention = if heartbeat_source {
+        let offset = usize::from(heartbeat_source);
+        assert_eq!(recovery.len(), 2 + offset);
+        if heartbeat_source {
             assert!(matches!(recovery[0].event.data, KvCacheEventData::Cleared));
-            assert!(recovery[1].placement.kv_cache_group.is_some());
-            assert!(matches!(
-                recovery[1].event.data,
-                KvCacheEventData::Stored(_)
-            ));
-            2
-        } else {
-            0
-        };
-        assert_eq!(recovery.len(), attention + 2);
-        assert_eq!(recovery[attention].placement.kv_cache_group, None);
+        }
         assert!(matches!(
-            recovery[attention].event.data,
+            recovery[offset].event.data,
             KvCacheEventData::Stored(_)
         ));
         assert!(matches!(
-            recovery[attention + 1].event.data,
+            recovery[offset + 1].event.data,
             KvCacheEventData::Removed(_)
         ));
-        let first_id = recovery[0].event.event_id;
         for (index, event) in recovery.iter().enumerate() {
-            assert_eq!(event.event.event_id, first_id + index as u64);
+            assert_eq!(event.event.event_id, 2 + index as u64);
             assert_eq!(event.event.dp_rank, 0);
         }
 
@@ -1598,6 +1565,117 @@ mod tests_startup_helpers {
         }
 
         // Stop the listener
+        token.cancel();
+        let _ = listener_handle.await;
+    }
+
+    /// A source that declares its recurrent groups: the listener joins the
+    /// engine's per-group stores into one tagged checkpoint store, and the
+    /// group stores that complete nothing take no event id.
+    #[tokio::test]
+    async fn test_start_zmq_listener_joins_recurrent_groups() {
+        #[derive(serde::Serialize)]
+        struct MapBlockStored {
+            #[serde(rename = "type")]
+            event_type: &'static str,
+            block_hashes: Vec<u64>,
+            parent_block_hash: Option<u64>,
+            token_ids: Vec<u32>,
+            block_size: usize,
+            group_idx: Option<u32>,
+            kv_cache_spec_kind: Option<&'static str>,
+        }
+        let store = |hash, group_idx: Option<u32>| MapBlockStored {
+            event_type: "BlockStored",
+            block_hashes: vec![hash],
+            parent_block_hash: None,
+            token_ids: vec![0, 1, 2, 3],
+            block_size: 4,
+            group_idx,
+            kv_cache_spec_kind: group_idx.map(|_| "mamba"),
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<PublisherInput>();
+        let (_ipc_dir, endpoint) = unique_ipc_endpoint();
+        let pub_socket = bind_pub_socket(&endpoint).await.unwrap();
+        let token = dynamo_runtime::CancellationToken::new();
+        let listener_handle = tokio::spawn(start_zmq_listener(
+            endpoint.to_string(),
+            String::new(),
+            1,
+            tx,
+            token.clone(),
+            4,
+            Arc::new(AtomicU64::new(0)),
+            None,
+            None,
+            Some(0),
+            None,
+            false,
+            false,
+            Some(vec![0, 1, 2]),
+            1,
+            None,
+        ));
+
+        // The engine reports each of the three recurrent groups on its own,
+        // then an attention block.
+        let events = vec![
+            store(41, Some(0)),
+            store(41, Some(1)),
+            store(41, Some(2)),
+            store(42, None),
+        ];
+        let frames = vec![
+            Vec::new(),
+            77_u64.to_be_bytes().to_vec(),
+            rmps::to_vec_named(&(0.0, events, Some(0_i32))).unwrap(),
+        ];
+        // Republish until the subscription is established, as the test above does.
+        let event_batch = tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+            let mut publish_interval =
+                tokio::time::interval(tokio::time::Duration::from_millis(50));
+            loop {
+                tokio::select! {
+                    event_batch = rx.recv() => {
+                        return event_batch.expect("listener channel closed").into_events();
+                    }
+                    _ = publish_interval.tick() => {
+                        send_multipart(&pub_socket, frames.clone())
+                            .await
+                            .expect("failed to send ZMQ test event");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for listener event");
+
+        assert_eq!(event_batch.len(), 2);
+        let checkpoint = &event_batch[0];
+        assert_eq!(checkpoint.event.event_id, 0);
+        assert_eq!(
+            checkpoint.placement.kv_cache_group,
+            Some(dynamo_kv_events::residency::KvCacheGroupTag {
+                kind: dynamo_kv_events::residency::KvCacheGroupKind::RecurrentCheckpoint,
+                alignment_blocks: Some(1),
+            })
+        );
+        let KvCacheEventData::Stored(KvCacheStoreData { blocks, .. }) = &checkpoint.event.data
+        else {
+            panic!("expected KvCacheStoreData");
+        };
+        assert_eq!(blocks[0].block_hash.0, 41);
+
+        let attention = &event_batch[1];
+        assert_eq!(attention.event.event_id, 1);
+        assert_eq!(attention.placement.kv_cache_group, None);
+        let KvCacheEventData::Stored(KvCacheStoreData { blocks, .. }) = &attention.event.data
+        else {
+            panic!("expected KvCacheStoreData");
+        };
+        assert_eq!(blocks[0].block_hash.0, 42);
+
         token.cancel();
         let _ = listener_handle.await;
     }
@@ -1643,7 +1721,8 @@ mod tests_startup_helpers {
                 None,
                 None,
                 false,
-                Some(vec![0, 1, 2]),
+                false,
+                None,
                 1,
                 None,
             )
@@ -1748,7 +1827,8 @@ mod tests_startup_helpers {
                 None,
                 None,
                 false,
-                Some(vec![0, 1, 2]),
+                false,
+                None,
                 1,
                 None,
             )
@@ -1790,8 +1870,6 @@ mod tests_startup_helpers {
         };
         assert_eq!(data.block_hashes, vec![ExternalSequenceBlockHash(40)]);
 
-        // A windowed-attention group is still filtered at ingress (recurrent
-        // groups are kept and joined into tagged checkpoint events).
         let filtered_batch = (
             0.0,
             vec![FilterTestEvent::BlockStored {
@@ -1800,7 +1878,7 @@ mod tests_startup_helpers {
                 token_ids: vec![0, 1, 2, 3],
                 block_size: 4,
                 group_idx: Some(1),
-                kv_cache_spec_kind: Some("sliding_window"),
+                kv_cache_spec_kind: Some("mamba"),
             }],
             Some(0_i32),
         );
@@ -1848,7 +1926,8 @@ mod tests_startup_helpers {
                 None,
                 None,
                 false,
-                Some(vec![0, 1, 2]),
+                false,
+                None,
                 1,
                 None,
             )
