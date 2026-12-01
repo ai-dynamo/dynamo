@@ -194,6 +194,17 @@ def test_idle_fleet_steps_to_the_demand_over_the_capacity(config, demand_rps, ta
     assert (idle.decision, idle.reason) == ((None, target), STEP)
 
 
+def test_target_rounds_like_the_lower_bound():
+    # 2.1 rps over 0.7 x 1 rps per worker is 3.0000000000000004 in floats.
+    fleet = agg(12, capacity=1.0, throughput_target_utilization=0.7)
+
+    fleet.tick(arrivals=rps(2.1))
+    idle = fleet.tick(idle=ALL)
+
+    assert (fleet.floors[1], fleet.targets[1]) == (4, 4)
+    assert (idle.decision, idle.reason) == ((None, 4), STEP)
+
+
 @pytest.mark.parametrize(
     ("idle", "straggler", "no_fpm", "decision"),
     [

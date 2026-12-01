@@ -682,13 +682,10 @@ class ThroughputScalingMixin:
         else:
             if state.sizing_rps is None:
                 return
-            rate = self._config.throughput_target_utilization * state.sizing_rps
-            if rate <= 0:
-                return
-            # With a constant predictor the demand is the arrival count that
-            # also gave the observed rate, so the quotient is a whole number
-            # of workers in exact arithmetic; do not let rounding add one.
-            state.target = max(neutral, math.ceil(demand_rps / rate - 1e-9))
+            # The lower bound's count: the two never differ by rounding.
+            state.target = max(
+                neutral, self._replicas_for(demand_rps, state.sizing_rps)
+            )
         if self._clock_now_s is not None:
             state.target_at = self._clock_now_s
 
