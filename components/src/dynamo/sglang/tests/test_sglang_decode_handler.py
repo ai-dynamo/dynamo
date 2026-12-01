@@ -3228,6 +3228,7 @@ async def test_supported_sampling_reaches_engine(mode, n, scores, monkeypatch):
             "bootstrap_host": "prefill.invalid",
             "bootstrap_port": 1234,
             "bootstrap_room": 123,
+            "handoff_id": "f931e717-9093-4f35-b14a-c326f65268b6",
         },
     }
 
@@ -3257,7 +3258,11 @@ async def test_supported_sampling_reaches_engine(mode, n, scores, monkeypatch):
         )
         assert kwargs["session_id"] == "test-session"
         assert kwargs["rid"] not in (kwargs["session_id"], context.id())
-        assert handles.pop(0) == {"owner": "scorer-a", "rid": kwargs["rid"]}
+        expected_rid = kwargs["rid"]
+        if mode == DisaggregationMode.DECODE:
+            expected_rid = request["bootstrap_info"]["handoff_id"].replace("-", "")
+            assert kwargs["rid"] != expected_rid
+        assert handles.pop(0) == {"owner": "scorer-a", "rid": expected_rid}
     assert all(handle is None for handle in handles)
     assert [out["index"] for out in outputs if out.get("finish_reason")] == list(
         range(n)
