@@ -227,7 +227,7 @@ Gate 判断的是一个池将要得到的目标值。以下两种请求都算作
 
 一个池的缩减请求按以下顺序检查。第一个适用的 gate 会让这个池 hold，并给出 decision reason：
 
-1. **In-flight veto**（`load_scale_down_min_completion_ratio`）。在 request-flow 窗口内至少有 20 个请求到达，且完成数小于 `ratio × arrivals` 时 hold：in-flight 的工作还在增长，fleet 尚未看到稳态负载。Reason：`scale_down_refused_inflight_growing`。Idle 的池不受限制。在 disaggregated 模式下，如果另一个池的队列已经饱和，并且 `G` 加上那个池的一个副本会超过 `max_gpu_budget`，则当前池也不受限制，因为此时只有缩小当前池才能腾出空间。Prefill 队列的饱和标准是每个 engine rank 排队的 prompt tokens 达到一次完整的 forward pass；decode 队列的饱和标准是排队的 decode KV tokens 达到已调度 decode KV tokens 的 20%。
+1. **In-flight veto**（`load_scale_down_min_completion_ratio`）。在 request-flow 窗口内至少有 20 个请求到达，且完成数小于 `ratio × arrivals` 时 hold：in-flight 的工作还在增长，fleet 尚未看到稳态负载。Reason：`scale_down_refused_inflight_growing`。Idle 的池不受限制；部署中其他的池都会 hold。
 2. **Spacing**（`load_scale_down_spacing_request_factor`）。该池上一次基于负载的缩容距今不足 `min(factor × mean request duration, 600 s)` 时 hold。Reason：`scale_down_spacing`。Idle 的池不受限制。
 3. **Hold**（`load_scale_down_hold_share_ticks`）。该池必须连续 `floor(k × G / g)` 个 load tick 都提出缩减才会放行，`k` 是字段的值。Reason：`scale_down_pending_consecutive`。Idle 的池不受限制。以下情况会让计数重新开始：veto 或 spacing 让该池 hold、某个 tick 没有缩减请求、任意一个池发生了变更、该池在某个 tick 上没有被评估（例如没有 FPM 数据，或扩缩容正在进行）。Hold 随 fleet 规模增大，因为 fleet 越大，一个副本占的份额越小：多保留几个 tick 的成本很低，而因为一次有噪声的延迟估算就移除它，可能让很多请求违反 SLA。结果为 0 或 1 时没有延迟。
 

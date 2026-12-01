@@ -60,13 +60,6 @@ _REQUEST_DURATION_CAP_S = 600.0
 # A host that has reported no request flow after this much planner time, or
 # after two throughput intervals when those are longer, gets one warning.
 _REQUEST_FLOW_GRACE_S = 300.0
-# A decode pool with this much of its in-flight KV waiting for admission
-# (QueuedRequestMetrics.sum_decode_kv_tokens; on vLLM: preempted requests)
-# is saturated.
-_DECODE_SATURATED_BACKLOG = 0.2
-# A prefill pool with a full forward pass of prompt tokens queued per FPM
-# publisher (worker and attention-DP rank) is saturated.
-_PREFILL_SATURATED_BACKLOG = 1.0
 
 
 @dataclass
@@ -80,9 +73,6 @@ class _PoolWish:
     idle: bool = False
     # Replicas still starting; a wish at or below ``num_workers`` gives them up.
     pending: int = 0
-    # Queue pressure (``_prefill_backlog`` / ``_decode_backlog``, different
-    # units); None when not measured.
-    backlog: Optional[float] = None
 
     @property
     def reduces(self) -> bool:
@@ -339,7 +329,6 @@ class LoadScalingMixin:
                     idle=self._idle_sla_target(p_stats, self._num_p_workers, "prefill")
                     is not None,
                     pending=self._pending_num_p,
-                    backlog=self._prefill_backlog(p_stats),
                 )
             if d_stats:
                 wishes["decode"] = _PoolWish(
@@ -348,7 +337,6 @@ class LoadScalingMixin:
                     idle=self._idle_sla_target(d_stats, self._num_d_workers, "decode")
                     is not None,
                     pending=self._pending_num_d,
-                    backlog=self._decode_backlog(d_stats),
                 )
             gated = self._gate_pool_wishes(wishes)
             if "prefill" in gated:
@@ -1527,55 +1515,6 @@ class LoadScalingMixin:
             gpus += self._num_d_workers * self._pool_gpu_cost("decode")
         return gpus
 
-    def _prefill_backlog(
-        self, fpm_stats: dict[tuple[str, int], ForwardPassMetrics]
-    ) -> Optional[float]:
-        """Mean queued prefill tokens per FPM publisher (worker and
-        attention-DP rank), in full forward passes."""
-        p_caps = self._capabilities.prefill
-        max_tokens = p_caps.max_num_batched_tokens if p_caps else None
-        if not fpm_stats or not max_tokens or max_tokens <= 0:
-            return None
-        queued = sum(
-            fpm.queued_requests.sum_prefill_tokens for fpm in fpm_stats.values()
-        )
-        return queued / (len(fpm_stats) * max_tokens)
-
-    def _decode_backlog(
-        self, fpm_stats: dict[tuple[str, int], ForwardPassMetrics]
-    ) -> Optional[float]:
-        """Decode KV tokens waiting for admission over KV tokens being served,
-        pool-wide; ``inf`` when tokens wait and none are being served."""
-        if not fpm_stats:
-            return None
-        queued = sum(
-            fpm.queued_requests.sum_decode_kv_tokens for fpm in fpm_stats.values()
-        )
-        scheduled = sum(
-            fpm.scheduled_requests.sum_decode_kv_tokens for fpm in fpm_stats.values()
-        )
-        if queued <= 0:
-            return 0.0
-        return queued / scheduled if scheduled > 0 else float("inf")
-
-    def _queue_saturated_pool(self, wishes: dict[str, _PoolWish]) -> Optional[str]:
-        """Disagg pool whose own queue shows it is saturated, if any. When
-        both are, the deeper queue wins, each in multiples of its own
-        threshold (the raw numbers have different units); decode on a tie."""
-        if len(wishes) < 2:
-            return None
-        p_backlog = wishes["prefill"].backlog or 0.0
-        d_backlog = wishes["decode"].backlog or 0.0
-        p_saturated = p_backlog >= _PREFILL_SATURATED_BACKLOG
-        d_saturated = d_backlog >= _DECODE_SATURATED_BACKLOG
-        if d_saturated and not (
-            p_saturated
-            and p_backlog / _PREFILL_SATURATED_BACKLOG
-            > d_backlog / _DECODE_SATURATED_BACKLOG
-        ):
-            return "decode"
-        return "prefill" if p_saturated else None
-
     def _gate_pool_wishes(
         self, wishes: dict[str, _PoolWish]
     ) -> dict[str, tuple[Optional[int], Optional[str]]]:
@@ -1605,19 +1544,6 @@ class LoadScalingMixin:
                     arrivals >= _INFLIGHT_VETO_MIN_ARRIVALS
                     and completions < min_ratio * arrivals
                 )
-        saturated_pool = self._queue_saturated_pool(wishes)
-        # The other pool may shrink while in-flight work grows only when that
-        # is the one way to make room: the GPU budget cannot take one more
-        # replica of the saturated pool. With room left, a saturated prefill
-        # queue means the decode load is still on its way, so decode holds.
-        exempt_pool: Optional[str] = None
-        if saturated_pool is not None and cfg.max_gpu_budget >= 0:
-            if fleet_gpus + self._pool_gpu_cost(saturated_pool) > cfg.max_gpu_budget:
-                exempt_pool = "decode" if saturated_pool == "prefill" else "prefill"
-
-        def inflight_veto(pool: str, wish: _PoolWish) -> bool:
-            return inflight_growing and not wish.idle and pool != exempt_pool
-
         now_s = self._clock_now_s
         # A removed replica drains for about one request lifetime while it is
         # still charged: space scale-downs of a pool accordingly.
@@ -1635,7 +1561,7 @@ class LoadScalingMixin:
             if not wish.reduces:
                 self._load_down_streak[pool] = 0
                 continue
-            if inflight_veto(pool, wish):
+            if inflight_growing and not wish.idle:
                 self._load_down_streak[pool] = 0
                 out[pool] = (None, "scale_down_refused_inflight_growing")
                 continue

@@ -17,7 +17,6 @@ from typing import Any, Collection, Optional, Union
 
 from dynamo.common.forward_pass_metrics import (
     ForwardPassMetrics,
-    QueuedRequestMetrics,
     ScheduledRequestMetrics,
 )
 from dynamo.planner.config.planner_config import PlannerConfig
@@ -115,10 +114,6 @@ class StubFleet:
         )
         self.prefill, self.decode = prefill, decode
         self.now = 0.0
-        # The queue each worker reports next to 4096 decode KV tokens in
-        # service.
-        self.queued_prefill_tokens = 0
-        self.queued_decode_kv = 0
         self._straggler: Collection[str] = ()
         self._wish: dict[str, Optional[int]] = {"prefill": None, "decode": None}
         self._gate_out: dict[str, tuple[Optional[int], Optional[str]]] = {}
@@ -156,26 +151,16 @@ class StubFleet:
         reports no work, except its first worker when it has a straggler."""
 
         def fpm(worker: int) -> ForwardPassMetrics:
-            scheduled, queued = ScheduledRequestMetrics(), QueuedRequestMetrics()
+            scheduled = ScheduledRequestMetrics()
             works = not idle or (pool in self._straggler and worker == 0)
             if works:
                 scheduled = ScheduledRequestMetrics(
                     num_decode_requests=4, sum_decode_kv_tokens=4096
                 )
-            if works and pool == "prefill" and self.queued_prefill_tokens:
-                queued = QueuedRequestMetrics(
-                    num_prefill_requests=1,
-                    sum_prefill_tokens=self.queued_prefill_tokens,
-                )
-            if works and pool == "decode" and self.queued_decode_kv:
-                queued = QueuedRequestMetrics(
-                    num_decode_requests=1, sum_decode_kv_tokens=self.queued_decode_kv
-                )
             return ForwardPassMetrics(
                 worker_id=f"{pool}-{worker}",
                 wall_time=0.02 if works else 0.0,
                 scheduled_requests=scheduled,
-                queued_requests=queued,
             )
 
         return {(f"{pool}-{worker}", 0): fpm(worker) for worker in range(count)}

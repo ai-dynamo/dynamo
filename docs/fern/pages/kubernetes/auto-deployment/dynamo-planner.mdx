@@ -215,8 +215,8 @@ Under managed allocation a scale-down that the Global Planner has not granted ye
 - **Symptom:** load-based scaling removes replicas while more requests arrive than finish. The latency estimate still reflects the lighter load from before the ramp, so the scale-down is followed by a scale-up or by latency over target.
 - **How to see it:** `scale_down` decisions while `dynamo_planner_observed_requests_per_second` rises from one throughput tick to the next, or while `rate(dynamo_frontend_requests_started_total[1m])` stays above `rate(dynamo_frontend_requests_total[1m])` and `dynamo_frontend_active_requests` grows. Once the field is set, blocked ticks report `scale_down_refused_inflight_growing`.
 - **Start with:** `0.5`, which blocks scale-downs while fewer than half as many requests completed as arrived.
-- **Cost:** capacity stays up through a ramp, and for about one request duration after a step up, until completions catch up with arrivals.
-- **Do not use it when:** traffic is low. The veto needs at least 20 arrivals in its window and otherwise never applies. It also does nothing without the request flow. Like the hold and the spacing, the veto exempts a pool whose engines are all idle under `optimization_target: sla`; in `disagg` mode it also exempts a pool while the other pool's queue is saturated and the GPU budget has no room for one more replica of that other pool.
+- **Cost:** capacity stays up through a ramp, and for about one request duration after a step up, until completions catch up with arrivals. In a disaggregated deployment that has used up its GPU budget, the veto also holds a pool that would have to shrink before the other pool can grow.
+- **Do not use it when:** traffic is low. The veto needs at least 20 arrivals in its window and otherwise never applies. It also does nothing without the request flow. Like the hold and the spacing, the veto exempts a pool whose engines are all idle under `optimization_target: sla`.
 - **Needs:** arrivals and completions from the request flow: throughput-based scaling on, with either metrics source.
 
 #### Request flow in a live deployment

@@ -18,15 +18,7 @@ from typing import Any, Optional
 
 import pytest
 
-from dynamo.planner.tests.scaling_stubs import (
-    ALL,
-    DOWN,
-    MANAGED,
-    PASS_TOKENS,
-    UP,
-    StubFleet,
-    Tick,
-)
+from dynamo.planner.tests.scaling_stubs import ALL, DOWN, MANAGED, UP, StubFleet, Tick
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -464,39 +456,6 @@ def test_inflight_veto_thresholds(earlier, last, window, refused):
     assert fleet.st.recent_request_flow() == window
     assert tick.gate == {"prefill": gated, "decode": gated}
     assert tick.decision == (None if refused else (3, 3))
-
-
-@pytest.mark.parametrize(
-    ("budget", "queued_prefill_tokens", "queued_decode_kv", "decision", "held"),
-    [
-        # No queue marks a pool: both are held, also at the budget.
-        (64, 0, 0, None, ALL),
-        # The budget (8 replicas of 8 GPUs) is full. Decode queue saturated
-        # (a fifth of the 4096 KV tokens in service per engine is waiting):
-        # prefill is exempt and may free its GPUs.
-        (64, 0, 820, (3, 4), ("decode",)),
-        # Prefill queue saturated (one pass per publisher): decode is exempt.
-        (64, PASS_TOKENS, 0, (4, 3), ("prefill",)),
-        # Room for one more replica of the saturated pool: nothing has to
-        # shrink, both pools are held.
-        (72, 0, 1024, None, ALL),
-    ],
-)
-def test_inflight_veto_exempts_the_other_pool_only_at_the_gpu_budget(
-    budget, queued_prefill_tokens, queued_decode_kv, decision, held
-):
-    fleet = _fleet(INFLIGHT, max_gpu_budget=budget)
-    fleet.warm_up(60, RAMP)
-    fleet.queued_prefill_tokens = queued_prefill_tokens
-    fleet.queued_decode_kv = queued_decode_kv
-
-    tick = fleet.tick(p=DOWN, d=DOWN)
-
-    assert tick.decision == decision
-    # A held pool publishes the veto as its reason, also while the other
-    # pool changes.
-    reasons = zip(ALL, (tick.reason_prefill, tick.reason_decode))
-    assert tuple(pool for pool, reason in reasons if reason == INFLIGHT) == held
 
 
 def test_gates_apply_in_order_and_the_first_names_the_reason():
