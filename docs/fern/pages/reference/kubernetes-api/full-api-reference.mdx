@@ -10,13 +10,13 @@ subtitle: Full Kubernetes CRD + operator-config API reference, generated from th
 > [!WARNING]
 > **Auto-generated from source.** This page is regenerated from the Dynamo operator CRDs by `docs/fern/scripts/gen_kubernetes_api.py` and covers **every** type across all three API packages: the deprecated `nvidia.com/v1alpha1` surface, the supported `nvidia.com/v1beta1` surface, and the operator's own `operator.config.dynamo.nvidia.com/v1alpha1` configuration. The trimmed [DGD](dynamo-graph-deployment.mdx), [DGDR](dynamo-graph-deployment-request.mdx), and [DCD](dynamo-component-deployment.mdx) references cover only user-facing `v1beta1` fields. To edit the surface, change the Go types under `deploy/operator/api/` and let CI regenerate this page.
 
-Dynamo publishes 4 Kubernetes API packages with 220 typed CRD and config sections.
+Dynamo publishes 4 Kubernetes API packages with 223 typed CRD and config sections.
 
 <CardGroup cols={3}>
 <Card title="nvidia.com/v1alpha1" href="#nvidia-com-v1alpha1">74 types</Card>
 <Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">76 types</Card>
-<Card title="nvidia.com/v1beta2" href="#nvidia-com-v1beta2">41 types</Card>
-<Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">29 types</Card>
+<Card title="nvidia.com/v1beta2" href="#nvidia-com-v1beta2">42 types</Card>
+<Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">31 types</Card>
 </CardGroup>
 
 <div id="nvidia-com-v1alpha1" />
@@ -564,6 +564,12 @@ DynamoComponentDeploymentSpec defines the desired state of DynamoComponentDeploy
 <ParamField path="backendFramework" type="string">
 BackendFramework specifies the backend framework (e.g., "sglang", "vllm", "trtllm")
 **Validation:** Enum: [sglang vllm trtllm]  Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="env" type="EnvVar array">
+Env supplies general environment defaults, distinct from component Envs and extraPodSpec.mainContainer.env. It maps directly to v1beta1 spec.env. Container-specific definitions take precedence. Semantic ordering is selected by the immutable operator origin; older origins retain legacy composition. No default is applied. For origins &gt;= 1.8.0, admission requires unique names within this list, even when the list is unchanged on update. Component overrides remain allowed.
+See [EnvVar](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#envvar-v1-core).
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="annotations" type="object (keys:string, values:string)">
@@ -1184,7 +1190,7 @@ See [DynamoComponentDeploymentSharedSpec](#dynamocomponentdeploymentsharedspec).
 </ParamField>
 
 <ParamField path="envs" type="EnvVar array">
-Envs are environment variables applied to all services in the deployment unless overridden by service-specific configuration.
+Envs are environment variables applied to all services in the deployment unless overridden by service-specific configuration. Names must be unique within this list. For origins &gt;= 1.8.0, admission rejects duplicates even on unchanged updates. Earlier or missing origins permit only a completely unchanged pre-existing duplicate list; changing the list requires unique names. Same-named service overrides remain allowed.
 See [EnvVar](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#envvar-v1-core).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
@@ -1446,7 +1452,7 @@ AvailableReplicas is the number of Relay Pods the Deployment reports available.
 </ParamField>
 
 <ParamField path="conditions" type="Condition array">
-Conditions includes Ready for listener availability, not model or KV readiness. Its reason is ListenerAvailable, DeploymentProgressing, DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers, InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict.
+Conditions includes Ready for listener availability, not model or KV readiness. Its reason is ListenerAvailable, DeploymentProgressing, DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers, InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict. With multi-cluster export configured, Conditions also includes Exported: True with reason Exported once the pool's Services are exported, or False with reason Withdrawn, ServiceNotOwned, InvalidServiceName, ServiceNameTooLong, NoFrontend, ClusterIDMismatch, or ExportFailed.
 See [Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#condition-v1-meta).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
@@ -2443,12 +2449,12 @@ Name references a PVC name defined in the top-level PVCs map
 </ParamField>
 
 <ParamField path="mountPoint" type="string">
-MountPoint specifies where to mount the volume. If useAsCompilationCache is true and mountPoint is not specified, a backend-specific default will be used.
+MountPoint specifies where to mount the volume. If useAsCompilationCache is true and mountPoint is not specified, only vLLM has a backend-specific default; other engines require mountPoint.
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="useAsCompilationCache" type="boolean" default="false">
-UseAsCompilationCache indicates this volume should be used as a compilation cache. When true, backend-specific environment variables will be set and default mount points may be used.
+UseAsCompilationCache indicates this volume should be used as a compilation cache. Only vLLM gets cache environment variables and a default mount point; other engines require mountPoint and only get the PVC mounted.
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
@@ -2535,8 +2541,9 @@ CheckpointStartupPolicy defines when worker pods should wait for a checkpoint.
 
 <Accordion id="compilationcacheconfig" title="CompilationCacheConfig">
 CompilationCacheConfig configures a PVC-backed compilation cache for a component.
-The operator handles backend-specific mount paths and environment variables so
-users do not need to hand-wire them into the pod template.
+Only vLLM has a default mount path and operator-managed cache environment
+variables. Other engines require an explicit mountPath, and the operator only
+mounts the PVC for them.
 
 
 **Kind:** `type`
@@ -2548,7 +2555,7 @@ pvcName references a user-created PVC by name. The PVC must exist in the same na
 </ParamField>
 
 <ParamField path="mountPath" type="string">
-mountPath overrides the backend-specific default mount path. When empty, the operator selects a default appropriate for the backend framework.
+mountPath overrides the backend-specific default mount path. Only vLLM has a default; for other engines mountPath is required.
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
@@ -3044,7 +3051,7 @@ frontendSidecar optionally designates a container in each selected PodTemplate a
 </ParamField>
 
 <ParamField path="compilationCache" type="CompilationCacheConfig">
-compilationCache configures a PVC-backed compilation cache. The operator handles backend-specific mount paths and environment variables, so users do not need to hand-wire them into `podTemplate`. Extracted from v1alpha1's `volumeMount.useAsCompilationCache` flag.
+compilationCache configures a PVC-backed compilation cache. Only vLLM has a default mount path and operator-managed cache environment variables; other engines require an explicit mountPath and only get the PVC mounted. Extracted from v1alpha1's `volumeMount.useAsCompilationCache` flag.
 See [CompilationCacheConfig](#compilationcacheconfig).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
@@ -3072,6 +3079,12 @@ DynamoComponentDeploymentSpec defines the desired state of a DynamoComponentDepl
 <ParamField path="backendFramework" type="string">
 backendFramework specifies the backend framework.
 **Validation:** Enum: [sglang vllm trtllm]  Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="env" type="EnvVar array">
+env supplies general environment defaults for main and declared runtime containers. Container-specific env overrides entries with the same name. For origins using semantic environment composition, source-list order is preserved and cross-layer references are topologically ordered; cycles fail rendering. Graph-generated DCDs carry the DGD spec.env here so the original layers remain separate until operator defaults are available. Older origins retain legacy sorted composition. No default is applied. For origins &gt;= 1.8.0, admission requires unique names within this list, even when the list is unchanged on update. Container overrides remain allowed.
+See [EnvVar](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#envvar-v1-core).
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="name" type="string" required={true}>
@@ -3152,7 +3165,7 @@ frontendSidecar optionally designates a container in each selected PodTemplate a
 </ParamField>
 
 <ParamField path="compilationCache" type="CompilationCacheConfig">
-compilationCache configures a PVC-backed compilation cache. The operator handles backend-specific mount paths and environment variables, so users do not need to hand-wire them into `podTemplate`. Extracted from v1alpha1's `volumeMount.useAsCompilationCache` flag.
+compilationCache configures a PVC-backed compilation cache. Only vLLM has a default mount path and operator-managed cache environment variables; other engines require an explicit mountPath and only get the PVC mounted. Extracted from v1alpha1's `volumeMount.useAsCompilationCache` flag.
 See [CompilationCacheConfig](#compilationcacheconfig).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
@@ -3681,7 +3694,7 @@ See [DynamoComponentDeploymentSharedSpec](#v1beta1-dynamocomponentdeploymentshar
 </ParamField>
 
 <ParamField path="env" type="EnvVar array">
-env is prepended to every component's environment. Component-specific env entries with the same name take precedence and may reference values from this list.
+env supplies general environment defaults for main and declared runtime containers. Container-specific definitions with the same name take precedence. For operator origins &gt;= 1.8.0, relative order is preserved within each source list and cross-layer references are topologically ordered; cycles fail rendering. Earlier or missing origins retain legacy sorted composition. Generated DCDs preserve this list as spec.env. Names must be unique within this list. For origins &gt;= 1.8.0, admission rejects duplicates even on unchanged updates. Earlier or missing origins permit only a completely unchanged pre-existing duplicate list; changing the list requires unique names. Same-named container overrides remain allowed.
 See [EnvVar](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#envvar-v1-core).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
@@ -4753,7 +4766,7 @@ planner image.
 **Appears in:** [DynamoGraphDeploymentRequestNativeSpec](#v1beta2-dynamographdeploymentrequestnativespec), [DynamoGraphDeploymentRequestSpec](#v1beta2-dynamographdeploymentrequestspec), [DynamoGraphDeploymentRunSpec](#dynamographdeploymentrunspec), [NativeSearchInput](#nativesearchinput)
 
 <ParamField path="inputOverrides" type="RawExtension">
-InputOverrides is an RFC 7386 JSON Merge Patch over the input lowered from the typed fields. It uses the upstream AISimulate JSON contract, including snake_case names. Values here take precedence, and null deletes a lowered field. The dgdr_run member must remain an object, and its operator-owned transport, identity, and runtime fields name, max_candidates, snapshot_dir, runtime_image, runtime_version_override, derive_runtime_images, num_gpus_per_node, and namespace are operator-owned. Request and Run admission rejects them, and the Run controller enforces its values while lowering the immutable snapshot. A typed spec.workload.trace is an underlay like the other typed fields: it supplies the default traffic.source (type trace, format dynamo and the mounted trace file in paths) and the recorded-arrival traffic.load. Overrides can replace those values, including traffic.source.type, format, and paths, and null deletes the named field or parent object; the Run controller does not restore it. The typed PersistentVolumeClaim source alone decides the Run Job's trace mount and its claim dependency, so overriding a native path adds no volume mount. The operator runs the AISimulate version from its configured planner image; Requests and Runs cannot select a different image or version. Request and Run creation validate the merged input against the bundled AISimulate input schema. Request spec changes require the same validation; Run specs are immutable. Unchanged specs remain metadata-updatable after a bundled schema change.
+InputOverrides is an RFC 7386 JSON Merge Patch over the input lowered from the typed fields. It uses the upstream AISimulate JSON contract, including snake_case names. Values here take precedence, and null deletes a lowered field. The exact `{"$null":true}` alias is valid only as an object-field value outside arrays; all other uses of $null are rejected on every write. Use the alias with client-side kubectl apply, which removes native nulls; kubectl create and server-side apply preserve them. A null document supplies no overrides. The dgdr_run member must remain an object, and its operator-owned transport, identity, and runtime fields name, max_candidates, snapshot_dir, runtime_image, runtime_version_override, derive_runtime_images, num_gpus_per_node, and namespace are operator-owned. Request and Run admission rejects them, and the Run controller enforces its values while lowering the immutable snapshot. A typed spec.workload.trace is an underlay like the other typed fields: it supplies the default traffic.source (type trace, format dynamo and the mounted trace file in paths) and the recorded-arrival traffic.load. Overrides can replace those values, including traffic.source.type, format, and paths, and null deletes the named field or parent object; the Run controller does not restore it. The typed PersistentVolumeClaim source alone decides the Run Job's trace mount and its claim dependency, so overriding a native path adds no volume mount. The operator runs the AISimulate version from its configured planner image; Requests and Runs cannot select a different image or version. Request and Run creation validate the merged input against the bundled AISimulate input schema. Request spec changes require the same validation; Run specs are immutable. Unchanged specs remain metadata-updatable after a bundled schema change.
 See [RawExtension](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#rawextension-runtime-pkg).
 **Validation:** Type: object  Optional: \&#123;\&#125;
 </ParamField>
@@ -5384,6 +5397,25 @@ See [GPUHardwareSpec](#gpuhardwarespec).
 <ParamField path="numGpusPerNode" type="integer">
 NumGPUsPerNode is the number of GPUs available to one candidate on each node. It lowers to AISimulate's num_gpus_per_node input. An explicit value is authoritative. In a nonempty hardware object, admission discovers an omitted value from the selected cluster node shape. The Run controller never discovers this value. An exactly empty hardware object opts out of all operator hardware discovery and typed hardware defaults, leaving AISimulate input and defaults authoritative.
 **Validation:** Minimum: 1  Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="interconnect" type="InterconnectSpec">
+Interconnect describes the links between candidate workers. Like gpu, it makes the hardware object nonempty, so admission still discovers omitted GPU fields.
+See [InterconnectSpec](#interconnectspec).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
+<Accordion id="interconnectspec" title="InterconnectSpec">
+InterconnectSpec describes the links that move data between candidate workers.
+
+
+**Kind:** `type`
+**Appears in:** [HardwareSpec](#v1beta2-hardwarespec)
+
+<ParamField path="kvTransferBandwidthGBps" type="float">
+KVTransferBandwidthGBps is the sustained bandwidth, in decimal gigabytes per second, that one GPU has for moving KV cache from a prefill worker to a decode worker. It is a per-GPU value, not the aggregate of a node or of a parallel group. It lowers to AISimulate's engine.kv_transfer.bandwidth_gb_per_second; AISimulate's KV-transfer documentation (https://github.com/ai-dynamo/aisimulate/blob/main/docs/replay/engine/kv-transfer.md) describes how candidates use it, including link sharing. When omitted, no bandwidth is lowered and AISimulate's default applies, which models the transfer as instantaneous.
+**Validation:** ExclusiveMinimum: true  Minimum: 0  Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
 
@@ -6194,6 +6226,21 @@ Format is the log format (e.g., "json", "text")
 </ParamField>
 </Accordion>
 
+<Accordion id="mcsimplementation" title="MCSImplementation">
+MCSImplementation identifies an implementation of the Multi-Cluster Services API.
+
+
+**Kind:** `enum`
+**Underlying type:** `string`
+**Appears in:** [MultiClusterConfiguration](#multiclusterconfiguration)
+
+**Allowed values**
+
+- <Badge intent="note" minimal>``</Badge> MCSImplementationNone exports nothing.
+- <Badge intent="note" minimal>mcs</Badge> MCSImplementationStandard is an implementation of the SIG Multicluster API that imports Services into ServiceImports and EndpointSlices with the standard labels.
+- <Badge intent="note" minimal>karmada</Badge> MCSImplementationKarmada is Karmada, which reads the same ServiceExport in member clusters but names imported EndpointSlices after the source cluster.
+</Accordion>
+
 <Accordion id="mpiconfiguration" title="MPIConfiguration">
 MPIConfiguration holds MPI SSH secret settings.
 
@@ -6231,6 +6278,23 @@ Port is the port the server listens on
 
 <ParamField path="secure" type="boolean">
 Secure enables secure serving for the metrics endpoint. nil = default to true (secure by default).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
+<Accordion id="multiclusterconfiguration" title="MultiClusterConfiguration">
+MultiClusterConfiguration configures how the operator exports Global Router
+pools through the Kubernetes Multi-Cluster Services (MCS) API, for the Global
+Discovery Service's Kubernetes stores. The operator exports a pool only when
+MCSImplementation is set and a DynamoPoolRelay with its DGD's name exists.
+
+
+**Kind:** `type`
+**Appears in:** [OperatorConfiguration](#operatorconfiguration)
+
+<ParamField path="mcsImplementation" type="MCSImplementation">
+MCSImplementation is the MCS implementation that imports the exports. Empty, the default, exports nothing: Global Router pools are then discovered without Kubernetes. Clearing it leaves earlier exports in place until their DynamoPoolRelays are deleted.
+See [MCSImplementation](#mcsimplementation).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
@@ -6358,6 +6422,12 @@ See [CheckpointConfiguration](#checkpointconfiguration).
 Discovery backend configuration
 See [DiscoveryConfiguration](#discoveryconfiguration).
 **Validation:** Required: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="multiCluster" type="MultiClusterConfiguration">
+MultiCluster configures exporting Global Router pools to other clusters.
+See [MultiClusterConfiguration](#multiclusterconfiguration).
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="gpu" type="GPUConfiguration" required={true}>

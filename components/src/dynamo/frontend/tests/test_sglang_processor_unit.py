@@ -96,6 +96,8 @@ from dynamo.llm.exceptions import (
 from dynamo.sglang.thinking_budget import apply_thinking_budget
 
 # Needs sglang packages (gpu_1 container), but does not allocate GPU VRAM.
+pytest_plugins = ["_deepseek_recipe_fixtures"]
+
 pytestmark = [
     pytest.mark.unit,
     pytest.mark.sglang,
@@ -1061,6 +1063,30 @@ class TestConvertTools:  # FRONTEND.3 — OpenAI tool schema → SGLang Tool/Fun
         dumped = result[0].model_dump()
         assert dumped["function"]["name"] == "search"
         assert "properties" in dumped["function"]["parameters"]
+
+    def test_guidance_copy_leaves_out_patterns_the_backend_cannot_compile(self):
+        parameters = {
+            "type": "object",
+            "properties": {"value": {"type": "string", "pattern": r"^(?!\s*$).+"}},
+            "required": ["value"],
+        }
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": "record_value", "parameters": parameters},
+            }
+        ]
+
+        guided = convert_tools(tools, structural_tag_schema="auto")
+
+        assert guided[0].function.parameters == {
+            "type": "object",
+            "properties": {"value": {"type": "string"}},
+            "required": ["value"],
+        }
+        assert guided[0].function.strict is True
+        # Prompt and parser copies keep the client's schema.
+        assert convert_tools(tools)[0].function.parameters == parameters
 
 
 # ---------------------------------------------------------------------------
@@ -4123,7 +4149,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
 
         def render_recipe(request, *, spec, **kwargs):
             assert spec == "dsv41"
-            return [1, 2, 3]
+            return sglang_prepost_module.RenderedDeepSeekPrompt([1, 2, 3])
 
         monkeypatch.setattr(
             sglang_processor_module,
@@ -4273,7 +4299,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
 
         def render(request, **kwargs):
             captured.update(kwargs)
-            return [1, 2, 3]
+            return sglang_prepost_module.RenderedDeepSeekPrompt([1, 2, 3])
 
         class CheckpointTokenizer:
             def __init__(self):
@@ -4285,7 +4311,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         monkeypatch.setattr(sglang_prompt_renderer_module, "recipe_renderer", object())
         monkeypatch.setattr(
             sglang_prompt_renderer_module,
-            "_render_deepseek_v4_prompt_token_ids",
+            "_render_deepseek_prompt",
             render,
         )
         tokenizer = CheckpointTokenizer()
@@ -4306,7 +4332,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
     def test_deepseek_v41_rejects_legacy_v4_encoder(self, monkeypatch):
         monkeypatch.setattr(sglang_prompt_renderer_module, "recipe_renderer", None)
         with pytest.raises(ValueError, match="DeepSeek-V4.1 preprocessing requires"):
-            sglang_prompt_renderer_module._render_deepseek_v4_prompt_token_ids(
+            sglang_prompt_renderer_module._render_deepseek_prompt(
                 {}, messages=[], tokenizer=object(), template_tools=None, spec="dsv41"
             )
 
@@ -4958,14 +4984,16 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         assert result.reasoning_parser.force_reasoning is expected
 
     @pytest.mark.multimodal
+    @pytest.mark.parametrize("native_renderer", [False, True])
     def test_kimi_k3_normalizes_template_media_but_forwards_original_url(
         self,
         monkeypatch,
+        native_renderer,
     ):
         captured = {}
 
         class CapturingTokenizer:
-            chat_template = "template"
+            chat_template = None if native_renderer else "template"
 
             def apply_chat_template(self, messages, **kwargs):
                 captured["messages"] = messages
@@ -4998,6 +5026,11 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
                 }
             ],
         }
+        positional_history = copy.deepcopy(request["messages"])
+        positional_history[0]["content"][1]["image_url"][
+            "url"
+        ] = "https://example.com/replayed.png"
+        request["positional_tool_history"] = positional_history
 
         result = preprocess_chat_request(
             request,
@@ -5006,16 +5039,23 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
             reasoning_parser_name=None,
         )
         dynamo_preproc = _build_dynamo_preproc(
-            result.request,
+            request,
             result.prompt_token_ids,
             request["model"],
             None,
+            positional_tool_history=result.positional_tool_history,
         )
 
+        expected_url = (
+            "https://example.com/replayed.png"
+            if native_renderer
+            else "https://example.com/k3.png"
+        )
         assert captured["messages"][0]["content"][1]["type"] == "image"
+        assert captured["messages"][0]["content"][1]["image_url"]["url"] == expected_url
         assert request["messages"][0]["content"][1]["type"] == "image_url"
         assert dynamo_preproc["multi_modal_data"] == {
-            "image_url": [{"Url": "https://example.com/k3.png"}]
+            "image_url": [{"Url": expected_url}]
         }
 
     def _preprocess_with_kimi_k3_template_capture(
@@ -5369,6 +5409,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         ("model", "tool_parser", "reasoning_parser", "is_kimi"),
         [
             ("moonshotai/Kimi-K3.1-Pro", None, None, True),
+            ("team/Kimi--K3", None, None, True),
             ("local-model", "kimi_k3", None, True),
             ("local-model", None, "kimi-k3", True),
             ("moonshotai/Kimi-K2.5", None, "kimi_k2", False),
@@ -5381,6 +5422,9 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         request = {
             "model": model,
             "messages": [{"role": "developer", "content": "Hello"}],
+            "positional_tool_history": [
+                {"role": "developer", "content": "Positional view"}
+            ],
             "reasoning_effort": "high",
         }
 
@@ -5393,6 +5437,9 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         )
 
         assert captured["messages"][0]["role"] == ("system" if is_kimi else "developer")
+        assert captured["messages"][0]["content"] == (
+            "Positional view" if is_kimi else "Hello"
+        )
         assert (
             captured["kwargs"].get("thinking_effort" if is_kimi else "reasoning_effort")
             == "high"
@@ -5405,6 +5452,9 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         request = {
             "model": "moonshotai/Kimi-K3",
             "messages": [{"role": "developer", "content": "Hello"}],
+            "positional_tool_history": [
+                {"role": "developer", "content": "Positional view"}
+            ],
             "tools": [
                 parity_tool(),
                 {"type": "function", "function": {"name": "get_time"}},
@@ -5528,6 +5578,67 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         )
 
         assert request["response_format"] == original_response_format
+
+
+@pytest.mark.multimodal
+@pytest.mark.parametrize("mode", ["inline", "worker"])
+def test_recipe_image_order_reaches_worker_payload(
+    recipe_tokenizer, tool_image_request, monkeypatch, mode
+):
+    request, expected = tool_image_request
+    original = copy.deepcopy(request)
+    if mode == "worker":
+        for key, value in {
+            "_w_tokenizer": recipe_tokenizer,
+            "_w_tool_call_parser_name": None,
+            "_w_reasoning_parser_name": None,
+            "_w_prompt_renderer": sglang_prompt_renderer_module.DeepSeekPromptRenderer(
+                recipe_tokenizer,
+                "dsv41",
+                tool_call_parser_name=None,
+                reasoning_parser_name=None,
+            ),
+            "_w_template_force_reasoning": False,
+            "_w_default_thinking_mode": None,
+            "_w_structural_tag_mode": "off",
+        }.items():
+            monkeypatch.setattr(sglang_processor_module, key, value)
+        result = _preprocess_worker(request, request["model"], None).dynamo_preproc
+    else:
+        engine = FakeRoutedEngine(items=[])
+        processor = SglangProcessor(
+            tokenizer=recipe_tokenizer,
+            routed_engine=engine,
+            tool_call_parser_name=None,
+            reasoning_parser_name=None,
+            eos_token_ids=None,
+            prompt_renderer=sglang_prompt_renderer_module.DeepSeekPromptRenderer(
+                recipe_tokenizer,
+                "dsv41",
+                tool_call_parser_name=None,
+                reasoning_parser_name=None,
+            ),
+        )
+
+        async def collect():
+            return [item async for item in processor.generator(request)]
+
+        asyncio.run(collect())
+        result = engine.requests[0]
+    assert result["multi_modal_data"]["image_url"] == [{"Url": url} for url in expected]
+    wire_images = {
+        part["image_url"]["url"]: part["image_url"]["url"]
+        for message in request["messages"]
+        if message["role"] == "tool"
+        for part in message["content"]
+    }
+    assert all(
+        media["Url"] is wire_images[url]
+        for media, url in zip(result["multi_modal_data"]["image_url"], expected)
+    )
+    image_id = recipe_tokenizer.backend_tokenizer.token_to_id("<｜deepseek_image｜>")
+    assert result["token_ids"].count(image_id) == len(expected)
+    assert request == original
 
 
 # ---------------------------------------------------------------------------
@@ -6029,9 +6140,11 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             "D",
         ]
         assert [
-            choice["logprobs"]["content"][0]["logprob"]
-            if choice["logprobs"] is not None
-            else None
+            (
+                choice["logprobs"]["content"][0]["logprob"]
+                if choice["logprobs"] is not None
+                else None
+            )
             for choice in choices
         ] == [-0.1, -0.2, None, -0.4]
         assert choices[-1]["finish_reason"] == "stop"
@@ -6367,9 +6480,9 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
                         "logprobs": True,
                         "stream": True,
                         "nvext": {
-                            "extra_fields": ["prompt_logprobs"]
-                            if include_prompt_logprobs
-                            else []
+                            "extra_fields": (
+                                ["prompt_logprobs"] if include_prompt_logprobs else []
+                            )
                         },
                         "stream_options": {"include_usage": True},
                     },
@@ -6637,9 +6750,11 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
                 )
             ]
             return [
-                item["data"]
-                if item.get("_dynamo_annotated") and "data" in item
-                else item
+                (
+                    item["data"]
+                    if item.get("_dynamo_annotated") and "data" in item
+                    else item
+                )
                 for item in raw_items
             ]
 

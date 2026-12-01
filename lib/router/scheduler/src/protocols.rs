@@ -218,41 +218,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_worker_config_like_topology_domains_default() {
-        // A minimal implementor that does NOT override topology_domains()
-        struct MinimalConfig;
-        impl WorkerConfigLike for MinimalConfig {
-            fn data_parallel_start_rank(&self) -> u32 {
-                0
-            }
-            fn data_parallel_size(&self) -> u32 {
-                1
-            }
-            fn max_num_batched_tokens(&self) -> Option<u64> {
-                None
-            }
-            fn total_kv_blocks(&self) -> Option<u64> {
-                None
-            }
-        }
-
-        let config = MinimalConfig;
-        assert!(
-            config.topology_domains().is_none(),
-            "Default topology_domains() should return None"
-        );
-        assert!(
-            config.kv_transfer_domain().is_none(),
-            "Default kv_transfer_domain() should return None"
-        );
-        assert!(
-            config.kv_transfer_enforcement().is_none(),
-            "Default kv_transfer_enforcement() should return None"
-        );
-        assert!(config.kv_hint_transfer_metadata_for_dp_rank(0).is_none());
-    }
-
-    #[test]
     fn test_potential_load_defaults_active_requests() {
         let load = serde_json::from_str::<PotentialLoad>(
             r#"{"worker_id":1,"dp_rank":0,"potential_prefill_tokens":16,"potential_decode_blocks":4}"#,

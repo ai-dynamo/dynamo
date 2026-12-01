@@ -24,20 +24,22 @@ use dynamo_worker_selection::host::ConditionalDisaggPolicy;
 use futures::stream::{self, StreamExt};
 
 use crate::{
-    discovery::{ModelManager, WorkerSetTarget, WorkerSetTargetId},
+    discovery::{ModelManager, RouterTargetState, WorkerSetTarget, WorkerSetTargetId},
     kv_router::{RoutingHost, SelectionPolicySource, routing_host::PrefillDispatch},
-    local_model::runtime_config::DISAGG_PREFILL_CANCEL_ANYTIME_V1,
-    protocols::common::{
-        extensions::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
-        llm_backend::{LLMEngineOutput, PreprocessedRequest},
-        preprocessor::{BootstrapInfo, PrefillResult, TraceLink},
-        timing::RequestPhase,
-    },
-    protocols::response_merge::{
-        PREFILL_OUTPUT_ANNOTATION, PREFILL_OUTPUT_FIRST_ANNOTATION, PrefillNeed,
-    },
     session_affinity::{AffinityTarget, SessionAffinityMode},
 };
+use dynamo_frontend_protocols::response_merge::{
+    PREFILL_OUTPUT_ANNOTATION, PREFILL_OUTPUT_FIRST_ANNOTATION, PrefillNeed,
+};
+use dynamo_frontend_protocols::{
+    nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
+    request_state::tracker::RequestPhase,
+    worker::{
+        llm_backend::{LLMEngineOutput, PreprocessedRequest},
+        preprocessor::{BootstrapInfo, PrefillResult, TraceLink},
+    },
+};
+use dynamo_model_card::local_model::runtime_config::DISAGG_PREFILL_CANCEL_ANYTIME_V1;
 
 mod activation;
 mod admission;
@@ -323,6 +325,10 @@ struct PrefillBuildContext {
 
 pub(crate) trait PrefillRouterLifecycle: Send + Sync {
     fn set_target(&self, target: Option<WorkerSetTarget>);
+    fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
+        inspect(RouterTargetState::Pending)
+    }
+
     /// Returns `None` when this router does not target the group, and an empty
     /// set when it targets the endpoint but its binding is not yet available.
     fn available_worker_ids_for(
@@ -335,6 +341,21 @@ pub(crate) trait PrefillRouterLifecycle: Send + Sync {
 impl PrefillRouterLifecycle for PrefillRouter {
     fn set_target(&self, target: Option<WorkerSetTarget>) {
         self.set_target(target);
+    }
+
+    fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
+        let current_target = self.target.lock();
+        if current_target.is_none() {
+            return inspect(RouterTargetState::Absent);
+        }
+        // Activation and target changes publish under the same lock.
+        if self.lifecycle_state() != PrefillLifecycleState::Active {
+            return inspect(RouterTargetState::Pending);
+        }
+        match &self.target_tx {
+            Some(target_tx) => inspect(RouterTargetState::Active(target_tx.borrow().as_ref())),
+            None => inspect(RouterTargetState::Active(None)),
+        }
     }
 
     fn available_worker_ids_for(
@@ -634,7 +655,7 @@ impl
                 })
                 .await?;
             if let (Some(state), Some(booking)) = (req.migration_state.as_ref(), booking) {
-                state.store_prefill_release(booking);
+                state.store_prefill_release(Box::new(booking));
             }
             let topology_constraints = prepared.topology_constraints;
             let outcome = if let Some(bootstrap_info) = prepared.bootstrap_info {
@@ -930,10 +951,13 @@ mod tests {
     };
     use tokio::sync::oneshot;
 
-    use crate::protocols::common::{
-        FinishReason,
-        preprocessor::{PreprocessedRequest, RoutingHints},
-        timing::{RequestTracker, RoutingData},
+    use dynamo_frontend_protocols::{
+        request_state::tracker::RequestTracker,
+        worker::{
+            FinishReason,
+            preprocessor::{PreprocessedRequest, RoutingHints},
+            timing::RoutingData,
+        },
     };
 
     const MAX_ROOM: u64 = i64::MAX as u64;
@@ -1345,7 +1369,8 @@ mod tests {
 
     #[tokio::test]
     async fn conditional_disagg_rejects_unknown_decode_target_before_fallback() {
-        use crate::{kv_router::KvRouter, local_model::runtime_config::ModelRuntimeConfig};
+        use crate::kv_router::KvRouter;
+        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
         use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
 
         let runtime = Runtime::from_current().unwrap();
@@ -1506,8 +1531,9 @@ mod tests {
 
     #[tokio::test]
     async fn generate_forwards_bypass_marker_only_to_opted_in_clients() {
+        use crate::kv_router::KvRouter;
         use crate::kv_router::LlmDispatch;
-        use crate::{kv_router::KvRouter, local_model::runtime_config::ModelRuntimeConfig};
+        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
         use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
 
         let runtime = Runtime::from_current().unwrap();

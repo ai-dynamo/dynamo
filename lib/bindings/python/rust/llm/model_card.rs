@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use llm_rs::model_card::ModelDeploymentCard as RsModelDeploymentCard;
+use dynamo_model_card::model_card::ModelDeploymentCard as RsModelDeploymentCard;
 use pyo3::exceptions::PyValueError;
 
 #[pyclass]
@@ -57,7 +57,7 @@ impl ModelDeploymentCard {
         }
     }
 
-    fn runtime_config(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn runtime_config(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let rc = pythonize::pythonize(py, &self.inner.runtime_config).map_err(to_pyerr)?;
         Ok(rc.unbind())
     }
