@@ -16,8 +16,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{ScoreReader, Scorers};
-use crate::protocols::common::extensions::NvExt;
-use crate::types::Annotated;
+use dynamo_frontend_protocols::nvext::NvExt;
+use dynamo_frontend_protocols::types::Annotated;
 
 pub(in crate::http::service) struct ScoreConfig {
     pub(in crate::http::service) scorers: Option<Arc<Scorers>>,

@@ -16,22 +16,18 @@ use axum::{
     extract::{Query, State},
     routing::get,
 };
-use dynamo_llm::{
-    http::service::service_v2::HttpService,
-    model_card::ModelDeploymentCard,
-    protocols::{
-        Annotated,
-        codec::create_message_stream,
-        common::metrics::LLMMetricAnnotation,
-        openai::{
-            DeltaGeneratorExt,
-            chat_completions::{
-                NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
-            },
-            completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
-        },
+use dynamo_frontend_protocols::{
+    Annotated,
+    annotations::LLMMetricAnnotation,
+    codec::create_message_stream,
+    openai::{
+        DeltaGeneratorExt,
+        chat_completions::{NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse},
+        completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
     },
 };
+use dynamo_llm::http::service::service_v2::HttpService;
+use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_runtime::{
     CancellationToken,
     pipeline::{
@@ -124,7 +120,7 @@ generate!(
 );
 
 fn worker_itl() -> f64 {
-    dynamo_http_server::metrics::WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE
+    dynamo_metrics::request::WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE
         .with_label_values(&["42", "0", "decode"])
         .get()
 }
@@ -302,7 +298,7 @@ async fn aligns_inline_scores_on_chat_and_text_http_routes() -> Result<()> {
             let metrics_url = format!("http://127.0.0.1:{port}/metrics");
             let mut before_itl = (0.0, 0);
             if check_arrival {
-                dynamo_http_server::metrics::WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE
+                dynamo_metrics::request::WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE
                     .with_label_values(&["42", "0", "decode"])
                     .set(-1.0);
                 let (last, sum, count) = generation_metrics(&metrics_url).await;
