@@ -109,6 +109,7 @@ from dynamo.runtime import Client
 from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.vllm.kv_connector_protocols import (
     KvConnectorProtocol,
+    bootstrap_handoff_supported,
     make_kv_connector_protocol,
 )
 from dynamo.vllm.kv_hints import publish_kv_hint_capabilities
@@ -3735,6 +3736,10 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             enable_frontend_decoding=enable_frontend_decoding,
             encode_worker_client=encode_worker_client,
         )
+        self._supports_bootstrap_handoff = (
+            config.disaggregation_mode == DisaggregationMode.DECODE
+            and bootstrap_handoff_supported(engine.vllm_config)
+        )
         self._first_token_source = first_token_source
         self._external_encoder_handoff_consumer: Optional[
             ExternalEncoderHandoffConsumer
@@ -3965,6 +3970,16 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 "running request as AGG (prefill+decode on this worker)."
             )
             mode = DisaggregationMode.AGGREGATED
+        if (
+            mode == DisaggregationMode.DECODE
+            and prefill_result is None
+            and (bootstrap := request.get("bootstrap_info")) is not None
+        ):
+            if not self._supports_bootstrap_handoff:
+                raise RuntimeError(
+                    "Configured KV connector does not support bootstrap_info"
+                )
+            kv_params = {"bootstrap_info": bootstrap}
         has_external_encoder_result = request.get("encoder_result") is not None
         if has_external_encoder_result and mode != DisaggregationMode.AGGREGATED:
             yield {
@@ -4092,8 +4107,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         if kv_params is not None:
             _update_kv_transfer_params(sampling_params, kv_params)
             logger.debug(
-                f"Using disaggregated params from prefill for request {request_id}"
+                "Using disaggregated KV transfer params for request %s", request_id
             )
+        # vLLM counts transferred KV as cached. Only completed prefill can
+        # supply the original prompt cache usage, which is unknown at bootstrap.
+        use_prefill_usage = prefill_result is not None or kv_params is not None
         prefill_prompt_tokens_details = (
             prefill_result.get("prompt_tokens_details") if prefill_result else None
         )
@@ -4291,7 +4309,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                                     **tok,
                                     "top_logprobs": [[] for _ in tok["token_ids"]],
                                 }
-                        if prefill_result is not None and "completion_usage" in tok:
+                        if use_prefill_usage and "completion_usage" in tok:
                             tok["completion_usage"][
                                 "prompt_tokens_details"
                             ] = prefill_prompt_tokens_details
