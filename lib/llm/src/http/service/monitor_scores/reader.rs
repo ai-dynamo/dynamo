@@ -4,6 +4,7 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, ensure};
+use futures::future::BoxFuture;
 use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -39,6 +40,8 @@ struct Page {
     output_length: Option<usize>,
 }
 
+type PageRead = BoxFuture<'static, anyhow::Result<Option<Page>>>;
+
 pub(in crate::http::service) struct ScoreReader {
     scorers: Arc<Scorers>,
     endpoint: Url,
@@ -49,6 +52,7 @@ pub(in crate::http::service) struct ScoreReader {
     buffered: std::vec::IntoIter<Value>,
     done: bool,
     poll_after: Instant,
+    pending: Option<PageRead>,
 }
 
 impl Scorers {
@@ -71,6 +75,7 @@ impl Scorers {
             buffered: Vec::new().into_iter(),
             done: false,
             poll_after: Instant::now(),
+            pending: None,
         })
     }
 }
@@ -103,13 +108,18 @@ impl ScoreReader {
                 if self.offset >= end || self.done || now >= deadline {
                     break;
                 }
-                if self.poll_after > now {
-                    sleep_until(self.poll_after).await;
-                    continue;
+                if self.pending.is_none() {
+                    if self.poll_after > now {
+                        sleep_until(self.poll_after).await;
+                        continue;
+                    }
+                    self.poll_after = now + POLL_INTERVAL;
+                    // Releasing a chunk at its deadline must not cancel a scorer read.
+                    self.pending = Some(self.page());
                 }
-                // Keep the retry time across chunks even if the request to the scorer times out.
-                self.poll_after = now + POLL_INTERVAL;
-                let page = match self.page().await {
+                let result = self.pending.as_mut().unwrap().await;
+                self.pending = None;
+                let page = match result {
                     Ok(Some(page)) => page,
                     Ok(None) => continue,
                     Err(error) if error.is::<reqwest::Error>() => {
@@ -145,32 +155,31 @@ impl ScoreReader {
         rows
     }
 
-    async fn page(&mut self) -> anyhow::Result<Option<Page>> {
-        let mut response = self
-            .scorers
-            .client
-            .get(self.endpoint.clone())
-            .query(&[
-                ("rid", self.rid.as_str()),
-                ("scope", "output"),
-                ("since", self.cursor.as_str()),
-                ("limit", &PAGE_SIZE.to_string()),
-            ])
-            .send()
-            .await?;
+    fn page(&self) -> PageRead {
+        let first = self.schema.is_none();
+        let request = self.scorers.client.get(self.endpoint.clone()).query(&[
+            ("rid", self.rid.as_str()),
+            ("scope", "output"),
+            ("since", self.cursor.as_str()),
+            ("limit", &PAGE_SIZE.to_string()),
+        ]);
+        Box::pin(Self::fetch(request, first))
+    }
+
+    async fn fetch(request: reqwest::RequestBuilder, first: bool) -> anyhow::Result<Option<Page>> {
+        let mut response = request.send().await?;
+        let status = response.status();
         // The first generation result can arrive before the sidecar registers its request.
-        if response.status() == StatusCode::NOT_FOUND && self.schema.is_none() {
+        if status == StatusCode::NOT_FOUND && first {
             return Ok(None);
         }
-        let status = response.status();
         if status.is_server_error()
             || matches!(
                 status,
                 StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
             )
         {
-            self.poll_after = Instant::now() + RETRY_INTERVAL;
-            return Ok(None);
+            response.error_for_status_ref()?;
         }
         ensure!(status.is_success(), "scorer HTTP {status}");
         let mut body = Vec::new();
@@ -322,6 +331,58 @@ mod tests {
             *bad.pointer_mut(path).unwrap() = value;
             assert!(reader.accept(serde_json::from_value(bad).unwrap()).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_page_survives_the_first_chunks_deadline() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let route = get({
+            let (started, release, attempts) = (started.clone(), release.clone(), attempts.clone());
+            move || {
+                let (started, release) = (started.clone(), release.clone());
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Json(page(0, "next", &[Some(0.0), Some(1.0)]))
+                }
+            }
+        });
+        let mut servers = JoinSet::new();
+        let origin = super::super::tests::serve(
+            &mut servers,
+            Router::new().route(super::super::PATH, route),
+        )
+        .await;
+        let scorers =
+            Scorers::new(&json!({"a":origin}).to_string(), CancellationToken::new()).unwrap();
+        let mut reader = scorers.reader(&json!({"owner":"a","rid":"gen/a"})).unwrap();
+        {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let first = reader.rows(0, 1, deadline, std::future::pending());
+            tokio::pin!(first);
+            tokio::select! {
+                _ = started.notified() => {},
+                _ = &mut first => panic!("first chunk finished before the GET arrived"),
+            }
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(5)).await;
+            assert_eq!(first.await, [Value::Null]);
+            tokio::time::resume();
+        }
+        release.notify_one();
+        let rows = reader
+            .rows(
+                1,
+                1,
+                Instant::now() + Duration::from_secs(5),
+                std::future::pending(),
+            )
+            .await;
+        assert_eq!(rows, [json!({"cyber":[1.0],"other":null})]);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
