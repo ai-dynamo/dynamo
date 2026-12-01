@@ -40,6 +40,7 @@ use super::{
     ResponseParams, chat_logprobs_to_output_text, output_text_logprobs_to_events,
     responses_incomplete_reason, tool_call_item_id,
 };
+use crate::anthropic::types::backend_id_occurrence;
 use crate::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use crate::unified::ResponsesContext;
 
@@ -664,6 +665,13 @@ impl ResponseStreamConverter {
                     if self.params.parallel_tool_calls == Some(false) && call.index > 0 {
                         continue;
                     }
+                    // A flushed call's public call_id counts lower-index IDs,
+                    // including one that arrives in this chunk.
+                    if let Some(state) = self.function_call_items.get_mut(call.index as usize)
+                        && let Some(id) = &call.id
+                    {
+                        state.call_id.clone_from(id);
+                    }
                     if let Some(state) = self.function_call_items.get_mut(call.index as usize)
                         && state.deferred
                         && let Some(arguments) =
@@ -992,14 +1000,26 @@ impl ResponseStreamConverter {
     ) {
         if !self.function_call_items[tc_index].started {
             // Derive the item ID as the unary conversion and the request trace
-            // do, so they agree on the public call_id.
+            // do, so they agree on the public call_id. A boundary can flush a
+            // higher-index call before this call's ID arrives; skip any ID that
+            // call took, so the client never receives the same call_id twice.
             let call_id = &self.function_call_items[tc_index].call_id;
-            let occurrence = self.function_call_items[..tc_index]
+            let mut occurrence = backend_id_occurrence(
+                self.function_call_items[..tc_index]
+                    .iter()
+                    .map(|call| call.call_id.as_str()),
+                call_id,
+            );
+            let mut item_id = tool_call_item_id(&self.chat_id, call_id, occurrence);
+            while self
+                .function_call_items
                 .iter()
-                .filter(|call| call.call_id == *call_id)
-                .count() as u32;
-            self.function_call_items[tc_index].item_id =
-                tool_call_item_id(&self.chat_id, call_id, occurrence);
+                .any(|call| call.started && call.item_id == item_id)
+            {
+                occurrence += 1;
+                item_id = tool_call_item_id(&self.chat_id, call_id, occurrence);
+            }
+            self.function_call_items[tc_index].item_id = item_id;
         }
         let state = &mut self.function_call_items[tc_index];
         let item_added = if !state.started {
@@ -3843,6 +3863,64 @@ mod tests {
         let _ = conv.process_chunk(&tool_call_chunk(0, Some(calls[0].0), None, None));
         let _ = conv.process_chunk(&finish_chunk(FinishReason::ToolCalls));
         assert_eq!(call_ids(&conv.completed_output()), expected);
+
+        // Here index 0's ID arrives with text, which publishes the deferred
+        // calls before index 0 starts. They still count index 0's ID.
+        let mut conv = ResponseStreamConverter::new("test-model".into(), params.clone());
+        let _ = conv.emit_start_events();
+        let _ = conv.process_chunk(&tool_call_chunk(0, None, Some(calls[0].1), Some("{}")));
+        for (index, (id, name)) in calls.iter().enumerate().skip(1) {
+            let _ = conv.process_chunk(&tool_call_chunk(
+                index as u32,
+                Some(id),
+                Some(name),
+                Some("{}"),
+            ));
+        }
+        let mut chunk = tool_call_chunk(0, Some(calls[0].0), None, None);
+        chunk.inner.choices[0].delta.content =
+            Some(ChatCompletionMessageContent::Text("hi".into()));
+        let _ = conv.process_chunk(&chunk);
+        let _ = conv.process_chunk(&finish_chunk(FinishReason::ToolCalls));
+        let streamed: Vec<String> = conv
+            .completed_output()
+            .iter()
+            .filter_map(|item| match item {
+                OutputItem::FunctionCall(call) => Some(call.call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            streamed,
+            [&expected[1], &expected[2], &expected[0]].map(String::clone)
+        );
+
+        // If text publishes index 1 before index 0's ID arrives at all, index 1
+        // takes occurrence 0 and index 0 must take a different ID.
+        let mut conv = ResponseStreamConverter::new("test-model".into(), params.clone());
+        let _ = conv.emit_start_events();
+        let _ = conv.process_chunk(&tool_call_chunk(0, None, Some(calls[0].1), Some("{}")));
+        let _ = conv.process_chunk(&tool_call_chunk(
+            1,
+            Some(calls[1].0),
+            Some(calls[1].1),
+            Some("{}"),
+        ));
+        let mut chunk = tool_call_chunk(0, None, None, None);
+        chunk.inner.choices[0].delta.content =
+            Some(ChatCompletionMessageContent::Text("hi".into()));
+        let _ = conv.process_chunk(&chunk);
+        let _ = conv.process_chunk(&tool_call_chunk(0, Some(calls[0].0), None, None));
+        let _ = conv.process_chunk(&finish_chunk(FinishReason::ToolCalls));
+        let streamed: Vec<String> = conv
+            .completed_output()
+            .iter()
+            .filter_map(|item| match item {
+                OutputItem::FunctionCall(call) => Some(call.call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed, [&expected[0], &expected[1]].map(String::clone));
 
         let mut unary: crate::openai::chat_completions::NvCreateChatCompletionResponse =
             serde_json::from_value(serde_json::json!({
