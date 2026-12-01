@@ -364,7 +364,9 @@ where
     ) -> Result<ManyOut<Annotated<Resp>>> {
         // NOTE: Keep the migration operator in the request path at limit zero. The limit controls
         // replacement attempts; RetryManager continues to own the initial attempt uniformly.
-        let (preprocessed_request, context) = request.transfer(());
+        let (mut preprocessed_request, context) = request.transfer(());
+        crate::monitor_scores::admission::configured_pools()?
+            .admit(&self.model_name, &mut preprocessed_request);
         let engine_ctx = context.context();
         let engine_ctx_ = engine_ctx.clone();
         let session_affinity = context

@@ -304,6 +304,9 @@ pub mod llm {
     /// Maximum batch file transfer lifetime, including response consumption (default 600 seconds).
     pub const DYN_BATCH_FILE_TRANSFER_TIMEOUT_SECS: &str = "DYN_BATCH_FILE_TRANSFER_TIMEOUT_SECS";
 
+    /// Per-model allowlists of SGLang scorer IDs for trusted request admission.
+    pub const DYN_SGLANG_SCORER_POOLS: &str = "DYN_SGLANG_SCORER_POOLS";
+
     /// Map from worker score owner names to private HTTP(S) scorer origins.
     pub const DYN_MONITOR_SCORES_ENDPOINTS: &str = "DYN_MONITOR_SCORES_ENDPOINTS";
 
@@ -1192,6 +1195,7 @@ mod tests {
             llm::DYN_BATCH_MAX_FILE_TRANSFERS,
             llm::DYN_BATCH_FILE_TRANSFER_TIMEOUT_SECS,
             llm::DYN_MONITOR_SCORES_ENDPOINTS,
+            llm::DYN_SGLANG_SCORER_POOLS,
             llm::DYN_HTTP_LISTEN_BACKLOG,
             llm::DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS,
             llm::DYN_HTTP_WRITE_IDLE_TIMEOUT_SECS,
