@@ -130,12 +130,33 @@ RUN apt-get update && \
 {% endif %}
 
 # Create dynamo user with group 0 for OpenShift compatibility.
+{%- if variant == "enterprise" %}
+# The base image already occupies UID 1000 with its own service account, so take
+# the entry over by renaming it rather than deleting it. `userdel -r` would
+# remove a home directory the base image's runtime may still need, and a plain
+# `userdel` would strand every file that account owns at an unallocated UID.
+# Renaming keeps those files owned by the same UID, which is now `dynamo`. `-d`
+# without `-m` repoints HOME without moving the old directory, so the base
+# image's own assets stay in place.
+#
+# The occupant is resolved via getent rather than hardcoded by name: the account
+# name has changed across base image releases, and a stale literal would
+# silently skip the rename and fail the assertion below.
+RUN occupant="$(getent passwd 1000 | cut -d: -f1 || true)" \
+    && if [ -z "${occupant}" ]; then \
+        useradd -u 1000 -m -s /bin/bash -g 0 dynamo; \
+    elif [ "${occupant}" != "dynamo" ]; then \
+        usermod -l dynamo -d /home/dynamo -s /bin/bash -g 0 "${occupant}"; \
+    fi \
+    && [ "$(id -u dynamo)" -eq 1000 ] \
+{%- else %}
 # Pin -u 1000 explicitly: the vllm/vllm-openai >=0.22 image ships a `vllm` user at
 # UID 2000, so after freeing 1000 (ubuntu) useradd would otherwise auto-assign the
 # next-highest UID (2001) and fail the `id -u dynamo` == 1000 assertion below.
 RUN userdel -r ubuntu > /dev/null 2>&1 || true \
     && useradd -u 1000 -m -s /bin/bash -g 0 dynamo \
     && [ `id -u dynamo` -eq 1000 ] \
+{%- endif %}
     && mkdir -p /home/dynamo/.cache/vllm /opt/dynamo \
     && ln -sf /usr/bin/python3 /usr/local/bin/python \
     && chown dynamo:0 /home/dynamo /home/dynamo/.cache /home/dynamo/.cache/vllm /opt/dynamo /workspace \
