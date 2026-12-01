@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 use dynamo_backend_common::{BackendError, DisaggregationMode, FinishReason, LLMEngine};
 use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
 use dynamo_llm::discovery::ModelManager;
-use dynamo_llm::kv_router::PrefillRouter;
-use dynamo_llm::session_affinity::SessionAffinityMode;
 use dynamo_llm::worker_type::WorkerType;
 use dynamo_model_card::model_card::TokenizerKind;
+use dynamo_router_host::PrefillRouter;
+use dynamo_router_host::session_affinity::SessionAffinityMode;
 use dynamo_runtime::pipeline::{AsyncEngine, AsyncEngineContextProvider, Operator, RouterMode};
 use dynamo_sidecar_testkit::{
     assert::{failure, terminal},

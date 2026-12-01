@@ -21,13 +21,13 @@ use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::types::openai::completions::NvCreateCompletionRequest;
 use dynamo_kv_router::config::try_kv_router_config_from_dynamo_env;
 use dynamo_llm::discovery::ModelManager;
-use dynamo_llm::kv_router::prefill_router::PrefillReservation;
-use dynamo_llm::kv_router::{FindBestMatchOutcome, ManagedKvRouter, PrefillRouter};
 use dynamo_llm::tokenizers::Encoding;
 use dynamo_llm::worker_type::WorkerType;
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_protocols::types::Prompt;
+use dynamo_router_host::prefill_router::PrefillReservation;
+use dynamo_router_host::{FindBestMatchOutcome, ManagedKvRouter, PrefillRouter};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_runtime::discovery::{
     DiscoveryInstance, DiscoveryQuery, hash_container_name, hash_pod_name,
@@ -347,7 +347,7 @@ impl Router {
             Some(prefill_config),
             None,
             None,
-            dynamo_llm::session_affinity::SessionAffinityMode::Hard,
+            dynamo_router_host::session_affinity::SessionAffinityMode::Hard,
             model_name.clone(),
             actual_namespace.to_string(),
             decode_router.load_context().load_thresholds(),
@@ -3234,9 +3234,9 @@ mod tests {
     #[tokio::test]
     async fn unknown_prefill_class_fails_the_pick_instead_of_falling_back() {
         use dynamo_kv_router::config::KvRouterConfig;
-        use dynamo_llm::kv_router::prefill_router::PrefillError;
-        use dynamo_llm::kv_router::{KvRouter, SelectionPolicySource};
         use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+        use dynamo_router_host::prefill_router::PrefillError;
+        use dynamo_router_host::{KvRouter, SelectionPolicySource};
         use dynamo_runtime::distributed::DistributedConfig;
         use dynamo_scheduler::host::KvSchedulerError;
 
