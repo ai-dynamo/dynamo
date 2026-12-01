@@ -50,7 +50,7 @@ use dynamo_frontend_protocols::{
 };
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
-use dynamo_sync::load::RoutingLoadContext;
+use dynamo_state_sync::load::RoutingLoadContext;
 
 fn request() -> PreprocessedRequest {
     PreprocessedRequest::builder()
@@ -66,8 +66,8 @@ fn request() -> PreprocessedRequest {
 async fn test_load_context(client: &Client) -> Arc<RoutingLoadContext> {
     RoutingLoadContext::start(
         client.clone(),
-        dynamo_sync::load::RouterLoadSource::Aggregated,
-        dynamo_sync::load::LoadThresholdHandle::new(Default::default()),
+        dynamo_state_sync::load::RouterLoadSource::Aggregated,
+        dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
         &client.endpoint.drt().child_token(),
         None,
     )

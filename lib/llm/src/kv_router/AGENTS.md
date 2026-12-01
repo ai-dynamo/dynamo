@@ -39,8 +39,8 @@ and the booking lifecycle these rules protect.
 - `plugins.rs`: installs the linked router plugin registry.
 - `shared_cache.rs`: the HiCache shared KV cache client (SGLang + Mooncake).
 
-The state these stages read is kept up to date by the crate `dynamo-sync`
-([`lib/sync`](../../../sync/AGENTS.md)), not by this module:
+The state these stages read is kept up to date by the crate `dynamo-state-sync`
+([`lib/state-sync`](../../../state-sync/AGENTS.md)), not by this module:
 
 - `indexer/`: tracks which KV-cache blocks each worker holds; lookups run in
   `lib/router/kv-router`.
@@ -78,20 +78,20 @@ The state these stages read is kept up to date by the crate `dynamo-sync`
   `prefill_router/mod.rs`, or the two hosts score decode differently.
 - Keep `README.md` in step with changes to the layer map, per-stage roles, booking lifecycle,
   cancellation, or prefill activation.
-- `dynamo-sync` is below this crate and cannot import it. Pass what it needs in, as `KvRouter`
+- `dynamo-state-sync` is below this crate and cannot import it. Pass what it needs in, as `KvRouter`
   does with the router-mode selectors of the remote indexer.
 
 ## Performance
 
 The selection path's rules are in `lib/router/scheduler/AGENTS.md`, the index's in
 `lib/router/kv-indexer/AGENTS.md`, and the ingest and sync path's in
-[`lib/sync/AGENTS.md`](../../../sync/AGENTS.md#performance).
+[`lib/state-sync/AGENTS.md`](../../../state-sync/AGENTS.md#performance).
 
 ## Testing
 
 - Unit tests live beside the code: `routing_host/tests.rs` and the tests in `prefill_router/`.
   On macOS run `cargo test -p dynamo-llm --no-default-features --lib kv_router::` (and
-  `cargo test -p dynamo-sync` for the state sync).
+  `cargo test -p dynamo-state-sync` for the state sync).
 - Some ZMQ, event-plane, and replica-sync tests bind local ports and can fail inside a sandbox
   or in a full parallel run. Rerun a failing one alone before treating it as a regression.
 - End-to-end router tests are described in the

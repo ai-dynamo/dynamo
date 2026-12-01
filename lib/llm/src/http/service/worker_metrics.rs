@@ -17,7 +17,7 @@ use dynamo_metrics::request::{
     UNSET_DP_RANK_LABEL, WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE,
     WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE, WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE,
 };
-use dynamo_sync::metrics::WORKER_LOAD_METRICS;
+use dynamo_state_sync::metrics::WORKER_LOAD_METRICS;
 
 const GROUP_LABELS: &[&str] = &[
     "model",

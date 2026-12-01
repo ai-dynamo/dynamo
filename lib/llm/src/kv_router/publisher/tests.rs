@@ -2102,7 +2102,7 @@ mod worker_metrics_tests {
     use std::time::Duration;
 
     use anyhow::Result;
-    use dynamo_sync::load::ActiveLoad;
+    use dynamo_state_sync::load::ActiveLoad;
 
     use super::super::worker_metrics::{WorkerMetricsPublisher, WorkerMetricsSink};
 
@@ -2159,8 +2159,8 @@ mod test_integration_publisher {
     use super::*;
     use dynamo_runtime::distributed_test_utils::create_test_drt_async;
     use dynamo_runtime::transports::event_plane::{EventPublisher, EventSubscriber};
-    use dynamo_sync::load::ActiveLoad;
-    use dynamo_sync::load::KV_METRICS_SUBJECT;
+    use dynamo_state_sync::load::ActiveLoad;
+    use dynamo_state_sync::load::KV_METRICS_SUBJECT;
 
     #[tokio::test]
     #[ignore] // Mark as ignored as requested, because CI's integrations still don't have NATS

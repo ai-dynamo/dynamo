@@ -40,7 +40,7 @@ use dynamo_frontend_protocols::types::{
     },
 };
 use dynamo_model_card::model_card::ModelDeploymentCard;
-use dynamo_sync::load::{LoadThresholdHandle, RoutingLoadContext};
+use dynamo_state_sync::load::{LoadThresholdHandle, RoutingLoadContext};
 
 type StreamingEngine<Req, Resp> = Arc<dyn AsyncEngine<SingleIn<Req>, ManyOut<Resp>, Error>>;
 

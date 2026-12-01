@@ -11,7 +11,7 @@ use dynamo_scheduler::host::{RoutingConstraints, SchedulingRequest};
 
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
-use dynamo_sync::runtime_configs::RuntimeConfigWatch;
+use dynamo_state_sync::runtime_configs::RuntimeConfigWatch;
 
 pub(crate) type AttemptLease = Box<dyn Send + Sync>;
 

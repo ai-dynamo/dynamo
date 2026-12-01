@@ -63,7 +63,7 @@ use dynamo_model_card::{
     model_type::{ModelInput, ModelType},
     router_config::RouterConfig,
 };
-use dynamo_sync::{
+use dynamo_state_sync::{
     load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext},
     runtime_configs::RuntimeConfigWatch,
 };

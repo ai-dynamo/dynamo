@@ -26,7 +26,7 @@ Examples:
 
 - `lib/router/kv-indexer/src/tests.rs`
 - `lib/router/slot-tracker/src/*`
-- `lib/sync/src/indexer/recovery/worker_query.rs`
+- `lib/state-sync/src/indexer/recovery/worker_query.rs`
 
 Typical commands:
 

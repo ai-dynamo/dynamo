@@ -31,8 +31,8 @@ use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use dynamo_sync::indexer::{RecoveryResetReason, RecoveryTarget};
-use dynamo_sync::membership::PublisherId;
+use dynamo_state_sync::indexer::{RecoveryResetReason, RecoveryTarget};
+use dynamo_state_sync::membership::PublisherId;
 
 use super::host::PoolRelayError;
 
@@ -1474,8 +1474,8 @@ mod tests {
     use tokio::sync::watch;
 
     use super::*;
-    use dynamo_sync::indexer::{WorkerQueryClient, WorkerQueryTransport};
-    use dynamo_sync::membership::{
+    use dynamo_state_sync::indexer::{WorkerQueryClient, WorkerQueryTransport};
+    use dynamo_state_sync::membership::{
         KvEventSource, KvSourceMembershipView, KvSourceStatus, KvStateEndpointResolution,
     };
 

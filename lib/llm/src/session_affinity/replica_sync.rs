@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use dynamo_session_affinity::host::{
     AffinityReplicaSink, AffinityTarget, AffinityVersion, WeakSessionAffinity,
 };
-use dynamo_sync::direct_zmq_fan_in::{
+use dynamo_state_sync::direct_zmq_fan_in::{
     ContinuityMode, FanInEvent, FanInObservation, start_direct_zmq_fan_in,
 };
 
