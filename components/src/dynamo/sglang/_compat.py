@@ -121,6 +121,18 @@ def get_sglang_model_config(server_args: Any) -> Any:
     return sglang_model_config_of(server_args)
 
 
+def get_tokenizer_worker_class(server_args: Any) -> Any:
+    """Resolve the gateway worker factory across its SGLang module move."""
+    manager = importlib.import_module("sglang.srt.managers.tokenizer_manager")
+    factory = getattr(manager, "get_tokenizer_worker_class", None)
+    if factory is None:
+        # SGLang 0.5.23 and older builds keep the factory in the mixin.
+        # Remove when the minimum supported release includes the module move.
+        mixin = importlib.import_module("sglang.srt.managers.multi_tokenizer_mixin")
+        factory = mixin.get_tokenizer_worker_class
+    return factory(server_args)
+
+
 def sglang_uses_mla_backend(server_args: Any) -> bool:
     """Return whether this configuration selects SGLang's MLA attention backend.
 
@@ -704,6 +716,7 @@ __all__ = [
     "get_encoder_preprocessor_modules",
     "get_mm_encoder_class",
     "get_sglang_model_config",
+    "get_tokenizer_worker_class",
     "mm_encode",
     "override_server_args",
     "publish_server_args",

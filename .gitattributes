@@ -25,3 +25,6 @@ lib/llm/src/protocols/openai/media_schemas/*.json linguist-generated
 components/src/dynamo/common/protocols/audio_protocol.py linguist-generated
 components/src/dynamo/common/protocols/image_protocol.py linguist-generated
 components/src/dynamo/common/protocols/video_protocol.py linguist-generated
+
+# Preserve the synthetic SentencePiece tokenizer fixture byte for byte.
+lib/llm/tests/data/ergo.model binary -eol

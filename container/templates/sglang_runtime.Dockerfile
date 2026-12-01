@@ -9,6 +9,15 @@
 
 FROM ${RUNTIME_IMAGE}:${RUNTIME_IMAGE_TAG} AS pre_runtime
 
+{% set preserve_sglang_stack = device == "cuda" and context.sglang[device_key].get("preserve_runtime_stack", false) %}
+
+{% if preserve_sglang_stack %}
+# Fail the build if any later package installation replaces the published stack.
+RUN --mount=type=bind,source=./container/check_sglang_stack.py,target=/tmp/check_sglang_stack.py \
+    python3 /tmp/check_sglang_stack.py snapshot /opt/dynamo-sglang-base-stack.json \
+        --source-revision {{ context.sglang[device_key].source_revision }}
+{% endif %}
+
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
     {% include "templates/verify_ca_certificates.Dockerfile" %}
@@ -180,7 +189,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     if [ "${ENABLE_GPU_MEMORY_SERVICE}" = "true" ]; then \
         export PIP_CACHE_DIR=/root/.cache/pip && \
         GMS_WHEEL=$(ls /opt/dynamo/wheelhouse/gpu_memory_service*.whl 2>/dev/null | head -1); \
-        if [ -n "$GMS_WHEEL" ]; then pip install --no-cache-dir --break-system-packages "$GMS_WHEEL"; fi; \
+        if [ -n "$GMS_WHEEL" ]; then pip install --no-cache-dir --break-system-packages{% if preserve_sglang_stack %} --no-deps{% endif %} "$GMS_WHEEL"; fi; \
     fi
 
 {% if context.sglang.enable_modelexpress == "true" %}
@@ -193,7 +202,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     export PIP_CACHE_DIR=/root/.cache/pip; \
     pip install --break-system-packages --no-deps \
         "modelexpress==${MODELEXPRESS_VERSION}"; \
-    pip install --break-system-packages "google-crc32c>=1.5.0"; \
+    pip install --break-system-packages{% if preserve_sglang_stack %} --no-deps{% endif %} "google-crc32c>=1.5.0"; \
     python3 -c "import modelexpress.engines.sglang"
 {% endif %}
 {% endif %}
@@ -208,29 +217,37 @@ RUN --mount=type=bind,source=./container/deps/requirements.common.txt,target=/tm
     export PIP_CACHE_DIR=/root/.cache/pip && \
     pip install --break-system-packages --no-deps $(grep -E '^nvtx==' /tmp/requirements.common.txt)
 
-{% if device == "xpu" %}
-# The upstream SGLang XPU base installs uv to /root/.local/bin, outside any Python
-# distribution, so requirements.sglang.txt cannot refresh it. Replace every uv on
-# PATH with the pinned release.
-{%- else %}
-# The upstream SGLang base copies a uv binary into /usr/local/bin, outside any
-# Python distribution, so requirements.sglang.txt cannot refresh it. Replace it
-# with the release carrying the current fix line where the base ships one.
-{%- endif %}
+# SGLang bases can ship uv in /usr/local/bin, a Python environment, or
+# /root/.local/bin. Refresh every copy on PATH so an inherited copy cannot
+# shadow the pinned release.
 # Nothing on the runtime path runs uv.
+{% if preserve_sglang_stack %}
+# The published base also ships uv's Python metadata and embedded Rust SBOM.
+# Install the complete pinned wheel, then use its own binaries for every PATH
+# copy so the module, executables, metadata and attribution describe one build.
+RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+    python3 -m pip install --break-system-packages --no-deps --force-reinstall --only-binary=:all: "uv=={{ context.dynamo.uv_version }}" && \
+    UV_BIN_DIR="$(python3 -c 'import sysconfig; print(sysconfig.get_path("scripts"))')" && \
+    for u in $(which -a uv uvx); do \
+        UV_SOURCE="${UV_BIN_DIR}/$(basename "$u")"; \
+        if [ "$(readlink -f "$UV_SOURCE")" != "$(readlink -f "$u")" ]; then \
+            install -m 0755 "$UV_SOURCE" "$u" || exit 1; \
+        fi; \
+    done && \
+    for u in $(which -a uv uvx); do \
+        "$u" --version | grep -q '^uvx\{0,1\} {{ context.dynamo.uv_version | replace(".", "\\.") }} ' || { echo "unexpected uv at $u" >&2; exit 1; }; \
+    done && \
+    python3 -m uv --version | grep -q '^uv {{ context.dynamo.uv_version | replace(".", "\\.") }} ' && \
+    python3 -c 'import importlib.metadata as m, json; d = m.distribution("uv"); assert d.version == "{{ context.dynamo.uv_version }}", d.version; f = next(f for f in d.files if str(f).endswith("/sboms/uv.cyclonedx.json")); s = json.loads(d.locate_file(f).read_text()); assert s["metadata"]["component"]["version"] == d.version'
+{% else -%}
 RUN --mount=type=bind,from=ghcr.io/astral-sh/uv:{{ context.dynamo.uv_version }},source=/,target=/tmp/uv-image \
-{%- if device == "xpu" %}
     for u in $(which -a uv uvx); do \
         install -m 0755 "/tmp/uv-image/$(basename "$u")" "$u"; \
     done && \
-{%- else %}
-    if [ -e /usr/local/bin/uv ]; then \
-        install -m 0755 /tmp/uv-image/uv /tmp/uv-image/uvx /usr/local/bin/; \
-    fi && \
-{%- endif %}
     for u in $(which -a uv uvx); do \
         "$u" --version | grep -q '^uvx\{0,1\} {{ context.dynamo.uv_version | replace(".", "\\.") }} ' || { echo "unexpected uv at $u" >&2; exit 1; }; \
     done
+{% endif %}
 
 # Install SGLang-specific runtime dependencies without changing the upstream
 # dependency solution. imageio-ffmpeg is installed from source (no bundled
@@ -489,6 +506,12 @@ RUN set -eux; \
         exit 1; \
     fi; \
     python3 -c 'import soundfile, torchaudio; from PIL import Image'
+{% endif %}
+
+{% if preserve_sglang_stack %}
+RUN --mount=type=bind,source=./container/check_sglang_stack.py,target=/tmp/check_sglang_stack.py \
+    python3 /tmp/check_sglang_stack.py verify /opt/dynamo-sglang-base-stack.json \
+        --source-revision {{ context.sglang[device_key].source_revision }}
 {% endif %}
 
 USER dynamo

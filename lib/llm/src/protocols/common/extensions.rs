@@ -11,15 +11,15 @@ use dynamo_protocols::types::StopReason;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::protocols::TokenIdType;
 use crate::protocols::agents::{
-    AgentContextHeaderValues, agent_context_header_values, session_affinity_header_value,
+    agent_context_header_values, session_affinity_header_value, AgentContextHeaderValues,
 };
-use crate::protocols::common::FinishReason;
 use crate::protocols::common::llm_backend::PromptLogprobs;
 use crate::protocols::common::metadata_upload::ArtifactMode;
 pub use crate::protocols::common::metadata_upload::MetadataUpload;
 use crate::protocols::common::timing::{RequestTracker, TimingInfo};
+use crate::protocols::common::FinishReason;
+use crate::protocols::TokenIdType;
 
 /// Request-level taint constraints carried by `nvext.routing_constraints`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -1109,29 +1109,23 @@ mod tests {
         );
         assert!(!NvExtResponseFieldSelection::from_nvext(Some(&nvext)).engine_data);
 
-        assert!(
-            serde_json::from_value::<NvExt>(serde_json::json!({
-                "metadata_upload": {}
-            }))
-            .is_err()
-        );
-        assert!(
-            serde_json::from_value::<NvExt>(serde_json::json!({
-                "metadata_upload": {
-                    "url": ""
-                }
-            }))
-            .is_err()
-        );
-        assert!(
-            serde_json::from_value::<NvExt>(serde_json::json!({
-                "metadata_upload": {
-                    "url": "s3://bucket/root/rollouts",
-                    "format": "json"
-                }
-            }))
-            .is_err()
-        );
+        assert!(serde_json::from_value::<NvExt>(serde_json::json!({
+            "metadata_upload": {}
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<NvExt>(serde_json::json!({
+            "metadata_upload": {
+                "url": ""
+            }
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<NvExt>(serde_json::json!({
+            "metadata_upload": {
+                "url": "s3://bucket/root/rollouts",
+                "format": "json"
+            }
+        }))
+        .is_err());
     }
 
     #[test]
@@ -1159,10 +1153,10 @@ mod tests {
             serde_json::json!({"kind": "generation_artifact", "contents": [], "mode": "object_store", "destination": {"kind": "mooncake_store", "profile": "relay", "consumer_group": "trainers", "retention_seconds": 120}}),
             serde_json::json!({"kind": "generation_artifact", "contents": ["a", "a"], "mode": "inline_base64"}),
         ] {
-            assert!(
-                serde_json::from_value::<NvExt>(serde_json::json!({"metadata_upload": upload}))
-                    .is_err()
-            );
+            assert!(serde_json::from_value::<NvExt>(
+                serde_json::json!({"metadata_upload": upload})
+            )
+            .is_err());
         }
     }
 
@@ -1184,14 +1178,12 @@ mod tests {
         let wire = serde_json::to_value(response).unwrap();
         assert_eq!(wire["metadata_upload"], result);
         assert!(wire.get("engine_data").is_none());
-        assert!(
-            NvExtResponseFieldSelection::default()
-                .build_response_nvext(NvExtResponseInput {
-                    engine_data: Some(serde_json::json!({"metadata_upload": result})),
-                    ..Default::default()
-                })
-                .is_none()
-        );
+        assert!(NvExtResponseFieldSelection::default()
+            .build_response_nvext(NvExtResponseInput {
+                engine_data: Some(serde_json::json!({"metadata_upload": result})),
+                ..Default::default()
+            })
+            .is_none());
     }
 
     #[test]
@@ -1200,31 +1192,25 @@ mod tests {
             "metadata_upload": {"kind": "generation_artifact", "contents": [], "mode": "inline_base64"}
         })).unwrap();
         let selection = NvExtResponseFieldSelection::from_nvext(Some(&ext));
-        assert!(
-            selection
-                .validate_metadata_upload_result(None, None)
-                .is_ok()
-        );
+        assert!(selection
+            .validate_metadata_upload_result(None, None)
+            .is_ok());
         for result in [
             serde_json::json!({"url": "s3://bucket/legacy"}),
             serde_json::json!({"kind": "generation_artifact", "mode": "object_store"}),
             serde_json::json!({"kind": "other", "mode": "inline_base64"}),
             serde_json::json!({"kind": "generation_artifact", "mode": {"inline_base64": null}}),
         ] {
-            assert!(
-                selection
-                    .validate_metadata_upload_result(
-                        Some(&FinishReason::Stop),
-                        Some(&serde_json::json!({"metadata_upload": result})),
-                    )
-                    .is_err()
-            );
+            assert!(selection
+                .validate_metadata_upload_result(
+                    Some(&FinishReason::Stop),
+                    Some(&serde_json::json!({"metadata_upload": result})),
+                )
+                .is_err());
         }
-        assert!(
-            selection
-                .validate_metadata_upload_result(Some(&FinishReason::Stop), None)
-                .is_err()
-        );
+        assert!(selection
+            .validate_metadata_upload_result(Some(&FinishReason::Stop), None)
+            .is_err());
         let error = selection
             .validate_metadata_upload_result(Some(&FinishReason::Stop), None)
             .unwrap_err();
@@ -1235,14 +1221,12 @@ mod tests {
                 .class(),
             dynamo_runtime::error::ErrorType::BackendProtocol
         );
-        assert!(
-            selection
-                .validate_metadata_upload_result(
-                    Some(&FinishReason::Stop),
-                    Some(&serde_json::json!({"metadata_upload": null}))
-                )
-                .is_err()
-        );
+        assert!(selection
+            .validate_metadata_upload_result(
+                Some(&FinishReason::Stop),
+                Some(&serde_json::json!({"metadata_upload": null}))
+            )
+            .is_err());
         assert!(
             selection
                 .validate_metadata_upload_result(
@@ -1257,24 +1241,18 @@ mod tests {
                 Some(&serde_json::json!({"metadata_upload": {"kind": "generation_artifact", "mode": {"inline_base64": null}}})),
             )
             .is_err());
-        assert!(
-            selection
-                .validate_metadata_upload_result(
-                    Some(&FinishReason::Error("worker failed".into())),
-                    None
-                )
-                .is_ok()
-        );
-        assert!(
-            selection
-                .validate_metadata_upload_result(Some(&FinishReason::Cancelled), None)
-                .is_ok()
-        );
-        assert!(
-            NvExtResponseFieldSelection::default()
-                .validate_metadata_upload_result(Some(&FinishReason::Stop), None)
-                .is_ok()
-        );
+        assert!(selection
+            .validate_metadata_upload_result(
+                Some(&FinishReason::Error("worker failed".into())),
+                None
+            )
+            .is_ok());
+        assert!(selection
+            .validate_metadata_upload_result(Some(&FinishReason::Cancelled), None)
+            .is_ok());
+        assert!(NvExtResponseFieldSelection::default()
+            .validate_metadata_upload_result(Some(&FinishReason::Stop), None)
+            .is_ok());
     }
 
     #[test]
@@ -1310,13 +1288,11 @@ mod tests {
             let chat: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({"model": "test", "messages": [{"role": "user", "content": "hello"}], "stop": stop, "nvext": artifact})).unwrap();
             assert!(chat.validate().unwrap_err().to_string().contains("stop"));
             let completion: NvCreateCompletionRequest = serde_json::from_value(serde_json::json!({"model": "test", "prompt": "hello", "stop": stop, "nvext": artifact})).unwrap();
-            assert!(
-                completion
-                    .validate()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("stop")
-            );
+            assert!(completion
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("stop"));
         }
 
         let chat: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({"model": "test", "messages": [{"role": "user", "content": "hello"}], "stop_token_ids": [42], "nvext": artifact})).unwrap();
@@ -1992,32 +1968,32 @@ mod tests {
         );
     }
 
-    fn tracker_with_prefill_worker()
-    -> std::sync::Arc<crate::protocols::common::timing::RequestTracker> {
+    fn tracker_with_prefill_worker(
+    ) -> std::sync::Arc<crate::protocols::common::timing::RequestTracker> {
         use crate::protocols::common::timing::{RequestTracker, WORKER_TYPE_PREFILL};
         let tracker = std::sync::Arc::new(RequestTracker::new());
         tracker.record_worker(42, Some(0), WORKER_TYPE_PREFILL);
         tracker
     }
 
-    fn tracker_with_query_token_ids()
-    -> std::sync::Arc<crate::protocols::common::timing::RequestTracker> {
+    fn tracker_with_query_token_ids(
+    ) -> std::sync::Arc<crate::protocols::common::timing::RequestTracker> {
         use crate::protocols::common::timing::RequestTracker;
         let tracker = std::sync::Arc::new(RequestTracker::new());
         tracker.set_external_query_token_ids(vec![11u32, 22, 33]);
         tracker
     }
 
-    fn tracker_with_prompt_token_ids()
-    -> std::sync::Arc<crate::protocols::common::timing::RequestTracker> {
+    fn tracker_with_prompt_token_ids(
+    ) -> std::sync::Arc<crate::protocols::common::timing::RequestTracker> {
         use crate::protocols::common::timing::RequestTracker;
         let tracker = std::sync::Arc::new(RequestTracker::new());
         tracker.set_prompt_token_ids(vec![101u32, 102, 103]);
         tracker
     }
 
-    fn tracker_with_forwarded_worker_info()
-    -> std::sync::Arc<crate::protocols::common::timing::RequestTracker> {
+    fn tracker_with_forwarded_worker_info(
+    ) -> std::sync::Arc<crate::protocols::common::timing::RequestTracker> {
         use crate::protocols::common::timing::RequestTracker;
         let tracker = std::sync::Arc::new(RequestTracker::new());
         tracker.set_external_worker_info(WorkerIdInfo {
@@ -2032,14 +2008,12 @@ mod tests {
     #[test]
     fn build_response_nvext_all_false_returns_none() {
         let finish_reason = FinishReason::Cancelled;
-        assert!(
-            NvExtResponseFieldSelection::default()
-                .build_response_nvext(NvExtResponseInput {
-                    finish_reason: Some(&finish_reason),
-                    ..Default::default()
-                })
-                .is_none()
-        );
+        assert!(NvExtResponseFieldSelection::default()
+            .build_response_nvext(NvExtResponseInput {
+                finish_reason: Some(&finish_reason),
+                ..Default::default()
+            })
+            .is_none());
     }
 
     #[test]
@@ -2097,14 +2071,12 @@ mod tests {
         };
         let tracker = tracker_with_prefill_worker();
 
-        assert!(
-            selection
-                .build_response_nvext(NvExtResponseInput {
-                    tracker: Some(&tracker),
-                    ..Default::default()
-                })
-                .is_none()
-        );
+        assert!(selection
+            .build_response_nvext(NvExtResponseInput {
+                tracker: Some(&tracker),
+                ..Default::default()
+            })
+            .is_none());
 
         let finish_reason = FinishReason::Stop;
         let out = selection
@@ -2200,14 +2172,12 @@ mod tests {
         };
         let tracker = tracker_with_prompt_token_ids();
 
-        assert!(
-            selection
-                .build_response_nvext(NvExtResponseInput {
-                    tracker: Some(&tracker),
-                    ..Default::default()
-                })
-                .is_none()
-        );
+        assert!(selection
+            .build_response_nvext(NvExtResponseInput {
+                tracker: Some(&tracker),
+                ..Default::default()
+            })
+            .is_none());
 
         let finish_reason = FinishReason::Stop;
         let out = selection
@@ -2237,14 +2207,12 @@ mod tests {
         );
         let payload: PromptLogprobs = vec![None, Some(entry)];
 
-        assert!(
-            selection
-                .build_response_nvext(NvExtResponseInput {
-                    prompt_logprobs: Some(payload.clone()),
-                    ..Default::default()
-                })
-                .is_none()
-        );
+        assert!(selection
+            .build_response_nvext(NvExtResponseInput {
+                prompt_logprobs: Some(payload.clone()),
+                ..Default::default()
+            })
+            .is_none());
 
         let finish_reason = FinishReason::Stop;
         let out = selection

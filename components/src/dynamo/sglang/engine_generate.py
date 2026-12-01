@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Any
 from uuid import uuid4
@@ -37,7 +38,15 @@ def native_generate_payload(
     if not isinstance(extra_args, dict):
         return None
     payload = extra_args.get(_PAYLOAD_KEY)
-    return payload if isinstance(payload, dict) else None
+    if payload is None:
+        return None
+    if isinstance(payload, str):
+        # Native chat conversion keeps its numeric sampling/grammar fields
+        # opaque across the Rust request-plane's arbitrary-precision codec.
+        payload = json.loads(payload)
+    if not isinstance(payload, dict):
+        raise ValueError("extra_args.sglang_tito must be a JSON object")
+    return payload
 
 
 def _media_urls(value: Any) -> Iterator[str]:

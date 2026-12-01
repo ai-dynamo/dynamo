@@ -12,6 +12,11 @@
 //! The Preprocessor will accept any IngressRequest and transform it to a BackendRequest.
 
 mod edit;
+pub(crate) mod ergo;
+mod ergo_grammar;
+#[cfg(test)]
+mod ergo_integration_tests;
+mod ergo_request;
 pub mod media;
 pub(crate) mod mistral_grammar;
 #[cfg(feature = "mm-routing")]
@@ -2006,6 +2011,10 @@ impl<R: OAIChatLikeRequest> OAIChatLikeRequest for NormalizedArgsRequest<'_, R> 
         self.inner.should_add_generation_prompt()
     }
 
+    fn continue_final_message(&self) -> bool {
+        self.inner.continue_final_message()
+    }
+
     fn extract_text(&self) -> Option<TextInput> {
         self.inner.extract_text()
     }
@@ -2272,6 +2281,9 @@ fn resolve_qwen_video_processor_contract(
 }
 
 impl OpenAIPreprocessor {
+    fn is_ergo(&self) -> bool {
+        self.model_info.model_type() == "ergo"
+    }
     fn omitted_max_tokens_default(
         prompt_len: usize,
         token_limit: Option<u32>,
@@ -2705,6 +2717,9 @@ impl OpenAIPreprocessor {
         let thinking_enabled = dynamo_renderer::thinking_bool_from_args(chat_template_args);
 
         match reasoning_parser {
+            Some("ergo") => {
+                dynamo_renderer::ergo::thinking_enabled(chat_template_args).unwrap_or(false)
+            }
             // These SGLang reasoners are enabled unless the request opts out.
             Some("qwen3" | "glm45" | "nemotron_nano" | "nemotron3" | "nemotron_v3") => {
                 thinking_enabled != Some(false)
@@ -3110,7 +3125,7 @@ impl OpenAIPreprocessor {
     /// Embedding and completion constructors skip chat-parser validation while
     /// preserving the deployment card's identity and decode defaults.
     fn new_with_parts_inner(
-        mdc: ModelDeploymentCard,
+        mut mdc: ModelDeploymentCard,
         formatter: Arc<dyn OAIPromptFormatter>,
         tokenizer: crate::tokenizers::Tokenizer,
         embedding_tokenizers: Option<EmbeddingTokenizerState>,
@@ -3121,7 +3136,6 @@ impl OpenAIPreprocessor {
         let validate_chat_parsers = validate_chat_parsers && mdc.model_type.supports_chat();
         use crate::protocols::openai::chat_completions::unified_parser;
 
-        let mdcsum = mdc.mdcsum().to_string();
         let tokenizer: Arc<dyn Tokenizer> = (*tokenizer).clone();
         let lora_name = mdc.lora.as_ref().map(|l| l.name.clone());
         let Some(model_info) = mdc.resolved_model_info()? else {
@@ -3129,6 +3143,26 @@ impl OpenAIPreprocessor {
                 "Blank ModelDeploymentCard cannot be used for pre-processing, no model_info"
             );
         };
+        if validate_chat_parsers && model_info.model_type() == "ergo" {
+            for selector in [
+                &mut mdc.runtime_config.tool_call_parser,
+                &mut mdc.runtime_config.reasoning_parser,
+            ] {
+                anyhow::ensure!(
+                    selector.as_deref().is_none_or(|name| name == "ergo"),
+                    "Ergo checkpoints require the token-native ergo parser"
+                );
+                selector.get_or_insert_with(|| "ergo".to_owned());
+            }
+            ergo::protocol(tokenizer.as_ref())?;
+        } else if validate_chat_parsers {
+            anyhow::ensure!(
+                mdc.runtime_config.tool_call_parser.as_deref() != Some("ergo")
+                    && mdc.runtime_config.reasoning_parser.as_deref() != Some("ergo"),
+                "The ergo parser requires an Ergo checkpoint and native SentencePiece tokenizer"
+            );
+        }
+        let mdcsum = mdc.mdcsum().to_string();
         // The tokenizer trait exposes no ids, so the card keeps the bound.
         let tokenizer_id_bound = mdc.tokenizer_id_bound().unwrap_or_else(|| {
             tracing::warn!(
@@ -3876,6 +3910,11 @@ impl OpenAIPreprocessor {
     }
 
     fn validate_model_request<R: OAIChatLikeRequest>(&self, request: &R) -> Result<()> {
+        if self.is_ergo() {
+            ergo_request::validate_text_only_request(request)?;
+            dynamo_renderer::ergo::thinking_enabled(request.chat_template_args())
+                .map_err(Self::map_prompt_render_error)?;
+        }
         if crate::protocols::openai::chat_completions::unified_parser::selected_family(
             self.tool_call_parser.as_deref(),
             self.runtime_config.reasoning_parser.as_deref(),
@@ -6058,6 +6097,11 @@ impl OpenAIPreprocessor {
     ) -> anyhow::Result<ToolProcessingRoute> {
         use crate::protocols::openai::chat_completions::{tool_parser_v2, unified_parser};
 
+        // The token-native adapter has already emitted ordered parser events.
+        if self.is_ergo() {
+            return Ok(ToolProcessingRoute::PassThrough);
+        }
+
         let family = unified_parser::selected_request_family(
             self.tool_call_parser.as_deref(),
             self.runtime_config.reasoning_parser.as_deref(),
@@ -6214,6 +6258,14 @@ impl OpenAIPreprocessor {
             require_reasoning,
             tracker,
         } = grammar_context;
+        if self.is_ergo() {
+            return Ok(Self::apply_unified_response_policies(
+                Box::pin(stream),
+                Self::tool_call_parsing_enabled(request),
+                Self::wants_reasoning_as_content_when_empty(request.chat_template_args.as_ref()),
+                false,
+            ));
+        }
         let prompt_prefill = prompt_injected_reasoning;
         let prompt_injected_reasoning = prompt_prefill.for_route(&tool_processing_route);
         let uses_tool_call_structural_tag = guided_tool_constraint.uses_structural_tag();
@@ -7382,6 +7434,7 @@ impl OpenAIPreprocessor {
                     llm_metrics,
                     tool_call_completion: Vec::new(),
                     model_eos: Vec::new(),
+                    token_parsed_choices: Vec::new(),
                 }),
                 id: a.id,
                 event: a.event,
@@ -7535,6 +7588,7 @@ impl OpenAIPreprocessor {
                                 llm_metrics,
                                 tool_call_completion: Vec::new(),
                                 model_eos: Vec::new(),
+                                token_parsed_choices: Vec::new(),
                             }),
                             id: None,
                             event: None,
@@ -7563,6 +7617,12 @@ impl OpenAIPreprocessor {
         tool_call_parser: Option<&str>,
         reasoning_parser: Option<&str>,
     ) -> Result<bool> {
+        if unified_family == Some("ergo")
+            || tool_call_parser == Some("ergo")
+            || reasoning_parser == Some("ergo")
+        {
+            return Ok(true);
+        }
         if let Some(family) = unified_family {
             // The unified grammar owns token preservation, including native tool markers.
             return dynamo_parsers_v2::create_unified_parser_for_family(family, &[])
@@ -9035,12 +9095,16 @@ impl
         let thinking_control_from_client = Self::request_has_client_thinking_control(&request);
         self.validate_reasoning_request(&request)?;
         self.apply_default_thinking_mode(&mut request);
-        Self::normalize_thinking_arg_with_source(
-            &mut request,
-            self.runtime_config.reasoning_parser.as_deref(),
-            self.tool_call_parser.as_deref(),
-            thinking_control_from_client,
-        );
+        // Ergo consumes only its native boolean/null `thinking` argument.
+        // Generic alias coercion would change native prompt/worker parity.
+        if !self.is_ergo() {
+            Self::normalize_thinking_arg_with_source(
+                &mut request,
+                self.runtime_config.reasoning_parser.as_deref(),
+                self.tool_call_parser.as_deref(),
+                thinking_control_from_client,
+            );
+        }
         Self::normalize_kimi_k3_named_tool_choice(&mut request, self.tool_call_parser.as_deref());
         crate::preprocessor::tool_choice::declare_legacy_builtin_tools_for_beam(
             &mut request,
@@ -9077,6 +9141,17 @@ impl
             tracked.add_input_tokens(common_request.token_ids.len());
         }
         attach_request_context_metadata(&mut common_request, &context);
+
+        let ergo_config = if self.is_ergo() {
+            Some(ergo::ErgoStreamConfig::prepare(
+                self.tokenizer.clone(),
+                &request,
+                &mut common_request,
+                tracker.clone(),
+            )?)
+        } else {
+            None
+        };
 
         let guided_tool_constraint = self.apply_tool_choice_guided_decoding(
             &request,
@@ -9163,6 +9238,13 @@ impl
         let response_stream = next.generate(common_request).await?;
         // Extract context once
         let context = response_stream.context();
+
+        let response_stream: Pin<Box<dyn Stream<Item = Annotated<BackendOutput>> + Send>> =
+            if let Some(config) = ergo_config {
+                ergo::parse_stream(response_stream, config, context.clone())
+            } else {
+                Box::pin(response_stream)
+            };
 
         // transform the postprocessor stream (no boxing yet) - detokenize
         let stream = Self::transform_postprocessor_stream_with_image_tokens(
@@ -13043,6 +13125,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Vec::new(),
         })
     }
 
@@ -17205,6 +17288,7 @@ mod tests {
                 engine_data: None,
                 routing_data: None,
                 jailed_text: None,
+                token_parser_output: None,
             };
             Ok(ResponseStream::new(
                 Box::pin(stream::once(async move {

@@ -613,6 +613,7 @@ mod tests {
             encoder_result: None,
             routing_data: None,
             jailed_text: None,
+            token_parser_output: None,
         }
     }
 
@@ -713,6 +714,7 @@ mod tests {
             }))),
             routing_data: None,
             jailed_text: None,
+            token_parser_output: None,
         }
     }
 
@@ -1125,6 +1127,7 @@ mod tests {
             engine_data: None, // engine didn't provide any data
             routing_data: None,
             jailed_text: None,
+            token_parser_output: None,
         };
 
         let response = generator

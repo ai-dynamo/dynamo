@@ -236,7 +236,7 @@ jobs:
           ref: ${{ inputs.source_ref != '' && inputs.source_ref || github.sha }}
           lfs: true
       - name: Docker Login
-        uses: $/.github/actions/docker-login
+        uses: ./.github/actions/docker-login
         with:
           aws_default_region: ${{ vars.AWS_DEFAULT_REGION }}
           ecr_registry: ${{ vars.ECR_REGISTRY }}
@@ -314,7 +314,7 @@ jobs:
             echo "builder_flavor=${{ inputs.framework }}" >> $GITHUB_OUTPUT
           fi
       - name: Initialize Dynamo Builder
-        uses: $/.github/actions/init-dynamo-builder
+        uses: ./.github/actions/init-dynamo-builder
         with:
           builder_name: ${{ inputs.builder_name }}
           flavor: ${{ steps.calculate-builder-flavor.outputs.builder_flavor }}
@@ -439,7 +439,7 @@ jobs:
             EXTRA_BUILD_ARGS="${CACHE_ARGS}"
       - name: Refresh BuildKit builder (For Frontend Only)
         if: ${{ inputs.target == 'frontend' }}
-        uses: $/.github/actions/builder-refresher
+        uses: ./.github/actions/builder-refresher
         with:
           builder_name: ${{ inputs.builder_name }}
           flavor: ${{ steps.calculate-builder-flavor.outputs.builder_flavor }}
@@ -494,7 +494,7 @@ jobs:
       - name: Build and Push Image
         id: build-image
         if: ${{ !inputs.compliance_only }}
-        uses: $/.github/actions/docker-remote-build
+        uses: ./.github/actions/docker-remote-build
         with:
           image_tag: ${{ steps.calculate-target-tag.outputs.image_uri }}
           framework: ${{ inputs.framework }}
@@ -583,7 +583,7 @@ jobs:
       # re-route first or the extract just dies on buildx's 20s connect timeout.
       - name: Refresh BuildKit builder
         if: ${{ (inputs.compliance_only || inputs.inline_compliance) && inputs.target != 'dev' && inputs.target != 'local-dev' }}
-        uses: $/.github/actions/builder-refresher
+        uses: ./.github/actions/builder-refresher
         with:
           builder_name: ${{ inputs.builder_name }}
           flavor: ${{ steps.calculate-builder-flavor.outputs.builder_flavor }}
@@ -593,7 +593,7 @@ jobs:
           namespace: ${{ vars.BUILDKIT_NAMESPACE }}
       - name: Compliance extract
         if: ${{ (inputs.compliance_only || inputs.inline_compliance) && inputs.target != 'dev' && inputs.target != 'local-dev' }}
-        uses: $/.github/actions/compliance-extract
+        uses: ./.github/actions/compliance-extract
         with:
           # Diff baseline resolved above (empty when diffing is disabled or no
           # baseline applies); gh_token lets the action fetch it cross-run.
@@ -630,8 +630,8 @@ jobs:
           # RC promotions inherit the source archive.
           archive_sources: ${{ inputs.archive_sources }}
       - name: Refresh BuildKit builder
-        if: ${{ inputs.target != 'dev' && inputs.target != 'local-dev' && inputs.target != 'frontend' }}
-        uses: $/.github/actions/builder-refresher
+        if: ${{ !inputs.build_only && inputs.target != 'dev' && inputs.target != 'local-dev' && inputs.target != 'frontend' }}
+        uses: ./.github/actions/builder-refresher
         with:
           builder_name: ${{ inputs.builder_name }}
           flavor: ${{ steps.calculate-builder-flavor.outputs.builder_flavor }}
@@ -640,7 +640,7 @@ jobs:
           fresh_builder: ${{ inputs.fresh_builder }}
           namespace: ${{ vars.BUILDKIT_NAMESPACE }}
       - name: Build and Push Test Image
-        if: ${{ !inputs.compliance_only && inputs.target != 'dev' && inputs.target != 'local-dev' && inputs.target != 'frontend' }}
+        if: ${{ !inputs.build_only && !inputs.compliance_only && inputs.target != 'dev' && inputs.target != 'local-dev' && inputs.target != 'frontend' }}
         shell: bash
         env:
           ECR_REGISTRY: ${{ vars.ECR_REGISTRY }}

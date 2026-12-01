@@ -24,6 +24,7 @@ import sglang as sgl
 
 from dynamo.common.snapshot.constants import SNAPSHOT_CONTROL_DIR_ENV
 from dynamo.common.utils.graceful_shutdown import get_grace_period_seconds
+from dynamo.sglang._compat import get_tokenizer_worker_class
 
 ENV_PARENT_PID = "DYN_SGLANG_GATEWAY_PARENT_PID"
 ENV_CHILD_INDEX = "DYN_SGLANG_GATEWAY_CHILD_INDEX"
@@ -285,10 +286,7 @@ def build_gateway_engine():
         )
         return engine
 
-    from sglang.srt.managers.multi_tokenizer_mixin import (
-        get_tokenizer_worker_class,
-        read_from_shared_memory,
-    )
+    from sglang.srt.managers.multi_tokenizer_mixin import read_from_shared_memory
     from sglang.srt.runtime_context import publish
 
     port_args, server_args, scheduler_info = read_from_shared_memory(

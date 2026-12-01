@@ -21,11 +21,11 @@ use crate::protocols::{
     },
 };
 use dynamo_protocols::types::{
-    ChatCompletionRequestMessage, CreateChatCompletionRequest,
     responses::{
         InputItem, InputParam, InputRole, Item, MessageItem, Role as ResponseRole,
         ToolSearchExecutionType,
     },
+    ChatCompletionRequestMessage, CreateChatCompletionRequest,
 };
 
 /// Classify an OpenAI Chat Completions request by its last causal message.

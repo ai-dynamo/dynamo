@@ -309,6 +309,10 @@ impl OAIChatLikeRequest for NvCreateChatCompletionRequest {
         self.common.add_generation_prompt.unwrap_or(true)
     }
 
+    fn continue_final_message(&self) -> bool {
+        self.common.continue_final_message == Some(true)
+    }
+
     fn extract_text(&self) -> Option<TextInput> {
         Some(TextInput::Single(String::new()))
     }

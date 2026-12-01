@@ -381,6 +381,11 @@ pub struct ToolCallCompletion {
 /// `CreateChatCompletionStreamResponse` with optional NVIDIA extension metadata.
 #[derive(ToSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct NvCreateChatCompletionStreamResponse {
+    /// Choices already parsed from model token IDs. Even a choice without calls
+    /// must bypass unary text parsing: literal marker text is ordinary content.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub token_parsed_choices: Vec<u32>,
     #[serde(skip)]
     pub message_boundary: Option<MessageBoundary>,
     #[serde(flatten)]

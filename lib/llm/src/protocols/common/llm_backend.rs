@@ -4,8 +4,8 @@
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
 
-pub use super::FinishReason;
 pub use super::preprocessor::PreprocessedRequest;
+pub use super::FinishReason;
 use crate::protocols::TokenIdType;
 use dynamo_protocols::types::CompletionUsage;
 use dynamo_protocols::types::StopReason;
@@ -128,10 +128,22 @@ pub struct TopLogprob {
 }
 pub type TopLogprobs = Vec<Vec<TopLogprob>>; // num_tokens x top_logprobs
 
+/// Ordered, already-decoded parser events owned by the Rust frontend.
+/// This state never crosses the worker wire and must not be parsed as text again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TokenParserOutput {
+    pub events: Vec<dynamo_parsers_v2::UnifiedParserEvent>,
+    pub separate_reasoning: bool,
+    pub has_tool_calls: bool,
+}
+
 /// Backend's output, one stream item per token or chunk. As in [`LLMEngineOutput`], the large
 /// fields that are `None` on the default path are boxed.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct BackendOutput {
+    #[serde(skip)]
+    pub token_parser_output: Option<Box<TokenParserOutput>>,
+
     /// New token_ids generated from the LLM Engine
     pub token_ids: Vec<TokenIdType>,
 
@@ -205,8 +217,9 @@ pub struct BackendOutput {
     /// Frontend-only decoder checkpoint for a possible migration retry. Its serialized
     /// representation remains the historical optional `jailed_text` string; pending token
     /// IDs are in-memory-only and let the retry reconstruct incremental decoding state.
+    /// Box this rare checkpoint to keep the per-token output within its size budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jailed_text: Option<DecoderCheckpoint>,
+    pub jailed_text: Option<Box<DecoderCheckpoint>>,
 }
 
 /// The LLM engine and backnd with manage it's own state, specifically translating how a
@@ -521,7 +534,8 @@ mod tests {
             worker_trace_link: None,
             engine_data: None,
             routing_data: None,
-            jailed_text: checkpoint,
+            jailed_text: checkpoint.map(Box::new),
+            token_parser_output: None,
         }
     }
 
@@ -615,8 +629,8 @@ mod tests {
         );
         let decoded_legacy: BackendOutput = serde_json::from_value(legacy).unwrap();
         let checkpoint = decoded_legacy.jailed_text.unwrap();
-        assert_eq!(&*checkpoint, "ST");
-        assert!(checkpoint.into_parts().1.is_empty());
+        assert_eq!(&**checkpoint, "ST");
+        assert!((*checkpoint).into_parts().1.is_empty());
 
         let populated = serde_json::to_value(checkpoint_output(Some(DecoderCheckpoint::new(
             "ST".to_string(),

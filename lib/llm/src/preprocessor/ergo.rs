@@ -1,0 +1,730 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Token-native Ergo ingestion. One decoder owns bytes and stop trimming;
+//! CONTROL identities travel beside those bytes, never through printable text.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    pin::Pin,
+    sync::Arc,
+};
+
+use anyhow::{Context, Result, ensure};
+use dynamo_parsers_v2::unified::ergo::{ErgoParser, ErgoProtocol};
+use dynamo_parsers_v2::{
+    UnifiedParser, UnifiedParserInit, UnifiedParserOutput, UnifiedParserStartingState,
+};
+use dynamo_runtime::{engine::AsyncEngineContext, protocols::annotated::Annotated};
+use dynamo_tokenizers::{Tokenizer, traits::Tokenizer as TokenizerTrait};
+use futures::{Stream, StreamExt};
+
+use crate::{
+    backend::{Decoder, StopTrigger},
+    protocols::{
+        common::{
+            StopConditions,
+            llm_backend::{BackendOutput, FinishReason, PreprocessedRequest, TokenParserOutput},
+            timing::RequestTracker,
+        },
+        openai::chat_completions::NvCreateChatCompletionRequest,
+    },
+};
+
+/// The tokenizer implementation validates piece types when it loads the model.
+/// Requiring special membership here also rejects ordinary spelling lookalikes.
+pub(crate) fn protocol(tokenizer: &dyn TokenizerTrait) -> Result<ErgoProtocol> {
+    let special = tokenizer.special_token_ids()?;
+    let id = |piece: &str| -> Result<u32> {
+        let id = tokenizer
+            .token_to_id(piece)?
+            .with_context(|| format!("Ergo tokenizer is missing {piece}"))?;
+        ensure!(
+            special.contains(&id),
+            "Ergo {piece} must be a CONTROL/EOS piece"
+        );
+        Ok(id)
+    };
+    let protocol = ErgoProtocol {
+        interaction_open: id("<ctrl0>")?,
+        interaction_close: id("<ctrl100>")?,
+        reasoning_open: id("<ctrl1>")?,
+        reasoning_close: id("<ctrl2>")?,
+        tool_call_open: id("<ctrl3>")?,
+        tool_call_close: id("<ctrl4>")?,
+        eos: id("<eos>")?,
+    };
+    protocol.validate()?;
+    Ok(protocol)
+}
+
+pub(super) struct ErgoStreamConfig {
+    tokenizer: Tokenizer,
+    protocol: ErgoProtocol,
+    stops: StopConditions,
+    include_stop: bool,
+    no_stop_trim: bool,
+    starts_in_reasoning: bool,
+    parse_tools: bool,
+    separate_reasoning: bool,
+    choices: usize,
+    tracker: Option<Arc<RequestTracker>>,
+}
+
+impl ErgoStreamConfig {
+    pub(super) fn prepare(
+        tokenizer: Arc<dyn TokenizerTrait>,
+        request: &NvCreateChatCompletionRequest,
+        common: &mut PreprocessedRequest,
+        tracker: Option<Arc<RequestTracker>>,
+    ) -> Result<Self> {
+        let protocol = protocol(tokenizer.as_ref())?;
+        if common.output_options.logprobs.is_some() {
+            return Err(super::invalid_argument_error(
+                "Ergo token-native chat logprobs are not yet supported",
+            ));
+        }
+        if common.jail_seed.is_some() || common.migration_state.is_some() {
+            return Err(super::invalid_argument_error(
+                "Ergo token-native chat does not support decoder migration checkpoints yet",
+            ));
+        }
+        let thinking =
+            dynamo_renderer::ergo::thinking_enabled(request.chat_template_args.as_ref())?;
+        // Native Chat keeps this worker flag true on thinking continuations,
+        // even though its output parser starts in the response channel.
+        common.require_reasoning = thinking;
+        if !common.stop_conditions.ignore_eos.unwrap_or(false) {
+            let hidden = common
+                .stop_conditions
+                .stop_token_ids_hidden
+                .get_or_insert_default();
+            for id in [protocol.eos, protocol.interaction_close] {
+                if !hidden.contains(&id) {
+                    hidden.push(id);
+                }
+                if !common.eos_token_ids.contains(&id) {
+                    common.eos_token_ids.push(id);
+                }
+            }
+        }
+        let config = Self {
+            tokenizer: tokenizer.into(),
+            protocol,
+            stops: common.stop_conditions.clone(),
+            include_stop: common
+                .sampling_options
+                .include_stop_str_in_output
+                .unwrap_or(false),
+            no_stop_trim: common.output_options.no_stop_trim.unwrap_or(false),
+            starts_in_reasoning: thinking
+                && !(request.common.continue_final_message == Some(true)
+                    && matches!(
+                        request.inner.messages.last(),
+                        Some(dynamo_protocols::types::ChatCompletionRequestMessage::Assistant(_))
+                    )),
+            parse_tools: super::OpenAIPreprocessor::tool_call_parsing_enabled(request),
+            separate_reasoning: request
+                .chat_template_args
+                .as_ref()
+                .and_then(|args| args.get("separate_reasoning"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
+            choices: common.sampling_options.n.unwrap_or(1) as usize,
+            tracker,
+        };
+        // Workers still receive prompt IDs with their tokenizer initialized.
+        // String stops belong to the frontend decoder so worker-side text
+        // trimming cannot remove or resurrect a partial token's bytes.
+        common.stop_conditions.stop = None;
+        common.output_options.skip_special_tokens = Some(false);
+        common.token_id_parsing = true;
+        Ok(config)
+    }
+
+    fn choice(&self) -> Result<Choice> {
+        let decoder = Decoder::new(
+            self.tokenizer.decode_stream(&[], false),
+            self.stops.clone(),
+            self.include_stop,
+            self.no_stop_trim,
+            false,
+            self.tracker.clone(),
+            None,
+        );
+        let mut parser = ErgoParser::from_decoded_pieces(self.protocol, self.parse_tools)?;
+        parser.initialize_request(UnifiedParserInit {
+            starting_state: if self.starts_in_reasoning {
+                UnifiedParserStartingState::Reasoning
+            } else {
+                UnifiedParserStartingState::Response
+            },
+            ..Default::default()
+        })?;
+        Ok(Choice {
+            decoder,
+            parser,
+            pending: VecDeque::new(),
+            finished: false,
+        })
+    }
+}
+
+enum Piece {
+    Text(String),
+    Control(u32),
+}
+
+struct Choice {
+    decoder: Decoder,
+    parser: ErgoParser,
+    pending: VecDeque<Piece>,
+    finished: bool,
+}
+
+impl Choice {
+    fn enqueue(&mut self, source: Option<String>, control: Option<u32>) {
+        if let Some(text) = source.filter(|text| !text.is_empty()) {
+            self.pending.push_back(Piece::Text(text));
+        }
+        if let Some(id) = control {
+            self.pending.push_back(Piece::Control(id));
+        }
+    }
+
+    /// Admit only the exact prefix released by the canonical stop filter.
+    /// A CONTROL behind a withheld stop prefix waits with that prefix.
+    fn admit(&mut self, admitted: Option<&str>, out: &mut UnifiedParserOutput) -> Result<()> {
+        let mut remaining = admitted.unwrap_or("");
+        while let Some(piece) = self.pending.pop_front() {
+            match piece {
+                Piece::Control(id) => self.parser.parse_token_piece_into(id, None, out)?,
+                Piece::Text(mut text) => {
+                    let count = text.len().min(remaining.len());
+                    ensure!(
+                        text.is_char_boundary(count) && remaining.is_char_boundary(count),
+                        "Ergo stop filter split UTF-8"
+                    );
+                    ensure!(
+                        text[..count] == remaining[..count],
+                        "Ergo decoder and stop-filter prefixes differ"
+                    );
+                    if count != 0 {
+                        self.parser.parse_text_piece_into(&text[..count], out)?;
+                    }
+                    remaining = &remaining[count..];
+                    if count < text.len() {
+                        self.pending.push_front(Piece::Text(text.split_off(count)));
+                        break;
+                    }
+                }
+            }
+        }
+        ensure!(
+            remaining.is_empty(),
+            "Ergo stop filter released bytes without token provenance"
+        );
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        flush_decoder: bool,
+        out: &mut UnifiedParserOutput,
+    ) -> Result<Option<StopTrigger>> {
+        let mut trigger = None;
+        if flush_decoder {
+            let (step, source) = self.decoder.finish_with_decoded_text()?;
+            self.enqueue(source, None);
+            self.admit(step.released_text.as_deref(), out)?;
+            trigger = step.stop_trigger;
+        }
+        // On a matched stop, queued bytes are deliberately unadmitted. Finishing
+        // flushes an incomplete call as ordinary text without decoding its ID.
+        self.pending.clear();
+        out.events.extend(self.parser.finish()?.events);
+        self.finished = true;
+        Ok(trigger)
+    }
+
+    fn process(&mut self, data: &mut BackendOutput, config: &ErgoStreamConfig) -> Result<()> {
+        ensure!(
+            data.text.as_deref().is_none_or(str::is_empty) || !data.token_ids.is_empty(),
+            "Ergo requires generated token IDs; a text-only worker chunk cannot preserve CONTROL framing"
+        );
+        let mut out = UnifiedParserOutput::default();
+        let mut consumed = 0;
+        let mut stop = None;
+        for &id in &data.token_ids {
+            let (step, source) = self.decoder.step_with_decoded_text(id)?;
+            consumed += 1;
+            self.enqueue(source, config.protocol.is_boundary(id).then_some(id));
+            self.admit(step.released_text.as_deref(), &mut out)?;
+            if step.stop_trigger.is_some() {
+                stop = step.stop_trigger;
+                break;
+            }
+        }
+        data.token_ids.truncate(consumed);
+        data.tokens.clear();
+        data.text = None;
+        if let Some(logprobs) = data.log_probs.as_mut() {
+            logprobs.truncate(consumed);
+        }
+        if let Some(top) = data.top_logprobs.as_mut() {
+            top.truncate(consumed);
+        }
+        if stop.is_some() || data.finish_reason.is_some() {
+            let successful = !matches!(
+                data.finish_reason,
+                Some(FinishReason::Error(_) | FinishReason::Cancelled)
+            );
+            let flush_stop = self.finish(stop.is_none() && successful, &mut out)?;
+            if stop.is_none() {
+                stop = flush_stop;
+            }
+            if let Some(stop) = stop {
+                let (reason, detail) = stop.reasons();
+                data.finish_reason = Some(reason);
+                data.stop_reason = detail;
+            } else if data.finish_reason.is_none() {
+                data.finish_reason = Some(FinishReason::Stop);
+            }
+        }
+        data.token_parser_output = Some(Box::new(TokenParserOutput {
+            events: out.events,
+            separate_reasoning: config.separate_reasoning,
+            has_tool_calls: self.parser.has_tool_calls(),
+        }));
+        Ok(())
+    }
+}
+
+pub(super) fn parse_stream<S>(
+    stream: S,
+    config: ErgoStreamConfig,
+    context: Arc<dyn AsyncEngineContext>,
+) -> Pin<Box<dyn Stream<Item = Annotated<BackendOutput>> + Send>>
+where
+    S: Stream<Item = Annotated<BackendOutput>> + Send + 'static,
+{
+    Box::pin(async_stream::stream! {
+        let mut stream = Box::pin(stream);
+        let mut choices: HashMap<u32, Choice> = HashMap::new();
+        let mut failed = false;
+        while let Some(mut response) = stream.next().await {
+            if response.error.is_some() { failed = true; yield response; break; }
+            if let Some(data) = response.data.as_mut() {
+                let index = data.index.unwrap_or(0);
+                if choices.get(&index).is_some_and(|choice| choice.finished) { continue; }
+                if index as usize >= config.choices {
+                    context.stop_generating();
+                    failed = true;
+                    yield Annotated::from_error("Ergo worker returned an out-of-range choice index");
+                    break;
+                }
+                let result = (|| -> Result<()> {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = choices.entry(index) { entry.insert(config.choice()?); }
+                    let choice = choices.get_mut(&index).expect("choice initialized");
+                    if choice.finished { return Ok(()); }
+                    choice.process(data, &config)
+                })();
+                if let Err(error) = result {
+                    context.stop_generating();
+                    failed = true;
+                    yield Annotated::from_error(error.to_string());
+                    break;
+                }
+            }
+            yield response;
+            if choices.len() == config.choices && choices.values().all(|choice| choice.finished) {
+                context.stop_generating();
+                break;
+            }
+        }
+        if !failed {
+            // Preserve buffered text on transport EOF, but do not invent a
+            // successful terminal reason; the outer stream handles missing EOF.
+            for (index, choice) in &mut choices {
+                if !choice.finished {
+                    let mut out = UnifiedParserOutput::default();
+                    match choice.finish(true, &mut out) {
+                        Ok(_) => yield Annotated::from_data(BackendOutput {
+                            index: Some(*index),
+                            token_parser_output: Some(Box::new(TokenParserOutput { events: out.events, separate_reasoning: config.separate_reasoning, has_tool_calls: choice.parser.has_tool_calls() })),
+                            ..Default::default()
+                        }),
+                        Err(error) => yield Annotated::from_error(error.to_string()),
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocols::common::{OutputOptions, SamplingOptions};
+    use dynamo_parsers_v2::UnifiedParserEvent;
+    use dynamo_tokenizers::{Encoding, traits};
+    use serde_json::json;
+
+    // The production checkpoint's `boxes` is one ID. This small decoder lets
+    // stop/pipeline tests exercise that boundary without shipping vendor data.
+    struct TestTokenizer;
+    impl traits::Encoder for TestTokenizer {
+        fn encode(&self, text: &str) -> Result<Encoding> {
+            Ok(Encoding::Sp(ids(text)))
+        }
+        fn encode_batch(&self, texts: &[&str]) -> Result<Vec<Encoding>> {
+            texts.iter().map(|text| self.encode(text)).collect()
+        }
+    }
+    impl traits::Decoder for TestTokenizer {
+        fn decode(&self, ids: &[u32], _: bool) -> Result<traits::DecodeResult> {
+            Ok(traits::DecodeResult::Complete(
+                ids.iter()
+                    .filter_map(|id| match id {
+                        35791 => Some("boxes".to_owned()),
+                        1 | 7 | 8 | 9 | 10 | 11 | 248 => None,
+                        id => char::from_u32(id - 1000).map(|ch| ch.to_string()),
+                    })
+                    .collect(),
+            ))
+        }
+    }
+    impl traits::Tokenizer for TestTokenizer {
+        fn token_to_id(&self, piece: &str) -> Result<Option<u32>> {
+            Ok(match piece {
+                "<eos>" => Some(1),
+                "<ctrl0>" => Some(7),
+                "<ctrl1>" => Some(8),
+                "<ctrl2>" => Some(9),
+                "<ctrl3>" => Some(10),
+                "<ctrl4>" => Some(11),
+                "<ctrl100>" => Some(248),
+                _ => None,
+            })
+        }
+        fn special_token_ids(&self) -> Result<Vec<u32>> {
+            Ok(vec![1, 7, 8, 9, 10, 11, 248])
+        }
+    }
+    fn ids(text: &str) -> Vec<u32> {
+        text.chars().map(|ch| ch as u32 + 1000).collect()
+    }
+    fn setup(extra: serde_json::Value, stops: &[&str]) -> (ErgoStreamConfig, PreprocessedRequest) {
+        let mut request = json!({"model":"neutral-name", "messages":[{"role":"user", "content":"go"}], "tools":[{"type":"function", "function":{"name":"f", "parameters":{"type":"object"}}}], "chat_template_kwargs":{"thinking":false}});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(request).unwrap();
+        let mut common = PreprocessedRequest::builder()
+            .model("neutral-name".into())
+            .token_ids(vec![])
+            .stop_conditions(StopConditions {
+                stop: Some(stops.iter().map(|stop| (*stop).into()).collect()),
+                ..Default::default()
+            })
+            .sampling_options(SamplingOptions::default())
+            .output_options(OutputOptions::default())
+            .build()
+            .unwrap();
+        let config =
+            ErgoStreamConfig::prepare(Arc::new(TestTokenizer), &request, &mut common, None)
+                .unwrap();
+        (config, common)
+    }
+    fn process(
+        config: &ErgoStreamConfig,
+        tokens: &[u32],
+        chunk_size: usize,
+    ) -> (Vec<UnifiedParserEvent>, BackendOutput) {
+        let mut choice = config.choice().unwrap();
+        let mut events = Vec::new();
+        let mut last = BackendOutput::default();
+        for chunk in tokens.chunks(chunk_size) {
+            last = BackendOutput {
+                token_ids: chunk.to_vec(),
+                ..Default::default()
+            };
+            choice.process(&mut last, config).unwrap();
+            events.extend(last.token_parser_output.as_ref().unwrap().events.clone());
+            if choice.finished {
+                break;
+            }
+        }
+        if !choice.finished {
+            last = BackendOutput {
+                finish_reason: Some(FinishReason::Length),
+                ..Default::default()
+            };
+            choice.process(&mut last, config).unwrap();
+            events.extend(last.token_parser_output.as_ref().unwrap().events.clone());
+        }
+        (events, last)
+    }
+    fn text(events: &[UnifiedParserEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|event| {
+                if let UnifiedParserEvent::Text(text) = event {
+                    Some(text.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+    fn reasoning(events: &[UnifiedParserEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|event| {
+                if let UnifiedParserEvent::Reasoning(text) = event {
+                    Some(text.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stop_inside_one_token_never_redecodes_removed_bytes() {
+        let (config, worker) = setup(json!({}), &["ox"]);
+        assert!(worker.token_id_parsing);
+        assert!(worker.stop_conditions.stop.is_none());
+        assert!(worker.eos_token_ids.contains(&248));
+        let (events, terminal) = process(&config, &[35791, 248], 2);
+        assert_eq!(text(&events), "b");
+        assert_eq!(terminal.token_ids, [35791]);
+        assert_eq!(terminal.finish_reason, Some(FinishReason::Stop));
+        assert_eq!(
+            terminal.stop_reason,
+            Some(dynamo_protocols::types::StopReason::String("ox".into()))
+        );
+    }
+
+    #[test]
+    fn stops_across_chunks_and_incomplete_calls_use_only_admitted_bytes() {
+        let mut tokens = vec![10];
+        tokens.extend(ids("{\"name\":\"f\",\"arguments\":{\"x\":\"abSTOPtail\"}}"));
+        tokens.extend([11, 248]);
+        let (config, _) = setup(json!({}), &["STOP"]);
+        for chunk_size in 1..=tokens.len() {
+            let (events, terminal) = process(&config, &tokens, chunk_size);
+            assert_eq!(text(&events), "{\"name\":\"f\",\"arguments\":{\"x\":\"ab");
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, UnifiedParserEvent::ToolCall(_)))
+            );
+            assert_eq!(terminal.finish_reason, Some(FinishReason::Stop));
+        }
+    }
+
+    #[test]
+    fn withheld_stop_prefix_keeps_reasoning_boundaries_ordered() {
+        let (config, _) = setup(json!({"chat_template_kwargs":{"thinking":true}}), &["bc"]);
+        let tokens = [ids("ab"), vec![9], ids("cd"), vec![248]].concat();
+        for chunk_size in 1..=tokens.len() {
+            let (events, _) = process(&config, &tokens, chunk_size);
+            assert_eq!(reasoning(&events), "a");
+            assert_eq!(text(&events), "");
+        }
+        let (config, _) = setup(json!({"chat_template_kwargs":{"thinking":true}}), &["bY"]);
+        let (events, _) = process(&config, &tokens, 1);
+        assert_eq!(reasoning(&events), "ab");
+        assert_eq!(text(&events), "cd");
+    }
+
+    #[test]
+    fn literal_marker_and_replacement_character_are_content() {
+        let (config, _) = setup(json!({}), &[]);
+        let input = "<ctrl3>�<ctrl4>";
+        let tokens = [ids(input), vec![248]].concat();
+        let (events, _) = process(&config, &tokens, 1);
+        assert_eq!(text(&events), input);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, UnifiedParserEvent::ToolCall(_)))
+        );
+    }
+
+    #[test]
+    fn a_hidden_control_stop_retains_its_identity_without_restoring_text() {
+        let (mut config, _) = setup(json!({}), &[]);
+        config.stops.stop_token_ids = Some(vec![11]);
+        let tokens = [
+            vec![10],
+            ids("{\"name\":\"f\",\"arguments\":{}}"),
+            vec![11, 248],
+        ]
+        .concat();
+        let (events, terminal) = process(&config, &tokens, tokens.len());
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, UnifiedParserEvent::ToolCall(call) if call.complete))
+        );
+        assert_eq!(text(&events), "");
+        assert_eq!(
+            terminal.stop_reason,
+            Some(dynamo_protocols::types::StopReason::Int(11))
+        );
+    }
+
+    #[test]
+    fn ignore_eos_keeps_generation_accounting_until_worker_completion() {
+        let (mut config, _) = setup(json!({}), &[]);
+        config.stops.ignore_eos = Some(true);
+        config.stops.stop_token_ids_hidden = None;
+        let mut choice = config.choice().unwrap();
+        let tokens = [ids("answer"), vec![248], ids("ignored suffix")].concat();
+        let mut data = BackendOutput {
+            token_ids: tokens.clone(),
+            ..Default::default()
+        };
+        choice.process(&mut data, &config).unwrap();
+        assert!(!choice.finished);
+        assert!(data.finish_reason.is_none());
+        assert_eq!(data.token_ids, tokens);
+        assert_eq!(
+            text(&data.token_parser_output.as_ref().unwrap().events),
+            "answer"
+        );
+        data = BackendOutput {
+            finish_reason: Some(FinishReason::Length),
+            ..Default::default()
+        };
+        choice.process(&mut data, &config).unwrap();
+        assert!(choice.finished);
+        assert_eq!(data.finish_reason, Some(FinishReason::Length));
+    }
+
+    #[test]
+    fn native_continuation_worker_flag_and_parser_state_are_independent() {
+        for args in [
+            json!({}),
+            json!({"thinking":true}),
+            json!({"thinking":false}),
+        ] {
+            for continuation in [false, true] {
+                let thinking = args.get("thinking") != Some(&json!(false));
+                let (config, worker) = setup(
+                    json!({"messages":[{"role":"assistant", "content":"history"}], "chat_template_kwargs":args, "continue_final_message":continuation, "add_generation_prompt":!continuation}),
+                    &[],
+                );
+                assert_eq!(worker.require_reasoning, thinking);
+                let (events, _) = process(&config, &ids("prefix"), 1);
+                assert_eq!(
+                    reasoning(&events),
+                    if thinking && !continuation {
+                        "prefix"
+                    } else {
+                        ""
+                    }
+                );
+                assert_eq!(
+                    text(&events),
+                    if thinking && !continuation {
+                        ""
+                    } else {
+                        "prefix"
+                    }
+                );
+            }
+        }
+        let (config, worker) = setup(
+            json!({"continue_final_message":true, "add_generation_prompt":false, "chat_template_kwargs":{"thinking":true}}),
+            &[],
+        );
+        assert!(worker.require_reasoning);
+        let (events, _) = process(&config, &ids("new assistant"), 1);
+        assert_eq!(reasoning(&events), "new assistant");
+    }
+
+    #[tokio::test]
+    async fn stream_to_unary_api_preserves_calls_and_zero_call_literals() {
+        use crate::protocols::openai::{
+            DeltaGeneratorExt, ParsingOptions, chat_completions::aggregator::DeltaAggregator,
+        };
+        use dynamo_runtime::{engine::AsyncEngineContextProvider, pipeline::Context};
+        for (tokens, expected_text, expected_calls) in [
+            (
+                [ids("literal <ctrl3>�"), vec![248]].concat(),
+                "literal <ctrl3>�",
+                0,
+            ),
+            (
+                [
+                    vec![10],
+                    ids("{\"name\":\"f\",\"arguments\":{\"x\":1}}"),
+                    vec![11, 248],
+                ]
+                .concat(),
+                "",
+                1,
+            ),
+            (vec![35791, 248], "b", 0),
+        ] {
+            for chunk_size in [1, tokens.len()] {
+                let (config, _) = setup(json!({}), &["ox"]);
+                let request: NvCreateChatCompletionRequest = serde_json::from_value(
+                    json!({"model":"neutral", "messages":[{"role":"user","content":"go"}]}),
+                )
+                .unwrap();
+                let mut generator = request.response_generator("test".into());
+                let context = Context::new(()).context();
+                let source = futures::stream::iter(
+                    tokens
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            Annotated::from_data(BackendOutput {
+                                token_ids: chunk.to_vec(),
+                                ..Default::default()
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                let parsed: Vec<_> = parse_stream(source, config, context)
+                    .map(|item| {
+                        item.map_data(|data| {
+                            generator
+                                .choice_from_postprocessor(data)
+                                .map_err(|error| error.to_string())
+                        })
+                    })
+                    .collect()
+                    .await;
+                let response = DeltaAggregator::apply(
+                    futures::stream::iter(parsed),
+                    ParsingOptions::new(Some("ergo".into()), Some("ergo".into())),
+                )
+                .await
+                .unwrap();
+                let choice = &response.inner.choices[0];
+                assert_eq!(
+                    choice
+                        .message
+                        .content
+                        .as_ref()
+                        .and_then(|content| match content {
+                            dynamo_protocols::types::ChatCompletionMessageContent::Text(text) =>
+                                Some(text.as_str()),
+                            _ => None,
+                        })
+                        .unwrap_or(""),
+                    expected_text
+                );
+                assert_eq!(
+                    choice.message.tool_calls.as_ref().map_or(0, Vec::len),
+                    expected_calls
+                );
+            }
+        }
+    }
+}

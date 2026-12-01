@@ -498,8 +498,37 @@ pub struct GuidedDecodingOptions {
     pub whitespace_pattern: Option<String>,
 
     /// If specified, xgrammar structural tag constraint for guided decoding.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Backend workers accept an opaque JSON string as well as an object.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_structural_tag"
+    )]
     pub structural_tag: Option<serde_json::Value>,
+}
+
+/// Keep the grammar's JSON number semantics across non-JSON backend codecs.
+///
+/// With `serde_json/arbitrary_precision`, a JSON number emits a private Serde
+/// struct. MessagePack would encode that implementation detail as a map, so
+/// Python workers would receive objects instead of numeric token IDs/schema
+/// bounds. Structural tags are opaque backend JSON documents: encode this
+/// typed field once, retaining its internal Value and existing string inputs.
+/// No marker-shaped user maps are inspected or rewritten.
+fn serialize_structural_tag<S>(
+    value: &Option<serde_json::Value>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match value {
+        None => serializer.serialize_none(),
+        Some(serde_json::Value::String(text)) => serializer.serialize_some(text),
+        Some(value) => {
+            let text = serde_json::to_string(value).map_err(serde::ser::Error::custom)?;
+            serializer.serialize_some(&text)
+        }
+    }
 }
 
 impl GuidedDecodingOptions {
@@ -870,6 +899,92 @@ impl From<CompletionContext> for PromptType {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn structural_tag_wire_preserves_numeric_grammar_and_literal_objects() {
+        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
+
+        #[derive(Deserialize)]
+        struct BackendConstraint {
+            structural_tag: String,
+        }
+
+        let mut tag = serde_json::json!({
+            "type": "structural_tag",
+            "format": {
+                "type": "token_triggered_tags",
+                "trigger_tokens": [10],
+                "tags": [{"begin": {"type": "token", "token": 10},
+                    "end": {"type": "token", "token": 11}}],
+                "exclude_tokens": [7, 8, 9],
+                "at_least_one": true,
+                "max_whitespace_cnt": 4
+            },
+            "schema": {"minimum": -7, "maximum": 9007199254740993_u64,
+                "literal": {"const": {"$serde_json::private::Number": "10"}}}
+        });
+        tag["schema"]["large_integer"] =
+            serde_json::Value::Number("340282366920938463463374607431768211473".parse().unwrap());
+        let expected = serde_json::to_string(&tag).unwrap();
+        let opts = GuidedDecodingOptions {
+            structural_tag: Some(tag.clone()),
+            ..Default::default()
+        };
+        for codec in [
+            RequestPlanePayloadCodec::Json,
+            RequestPlanePayloadCodec::Msgpack,
+        ] {
+            let bytes = codec.encode(&opts).unwrap();
+            let decoded: BackendConstraint = codec.decode(&bytes).unwrap();
+            // This typed String receiver also rejects the old MessagePack map
+            // representation instead of silently reinterpreting Serde markers.
+            assert_eq!(decoded.structural_tag, expected);
+            assert!(decoded.structural_tag.contains("\"trigger_tokens\":[10]"));
+            assert!(decoded
+                .structural_tag
+                .contains("\"maximum\":9007199254740993"));
+            assert!(decoded
+                .structural_tag
+                .contains("340282366920938463463374607431768211473"));
+            assert!(decoded
+                .structural_tag
+                .contains("{\"$serde_json::private::Number\":\"10\"}"));
+            let mut into = Vec::new();
+            codec.encode_into(&opts, &mut into).unwrap();
+            assert_eq!(bytes, into);
+        }
+        assert_eq!(opts.structural_tag.as_ref(), Some(&tag));
+    }
+
+    #[test]
+    fn structural_tag_wire_keeps_existing_strings_and_omits_absence() {
+        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
+
+        #[derive(Deserialize)]
+        struct BackendConstraint {
+            #[serde(default)]
+            structural_tag: Option<String>,
+        }
+
+        let text = r#"{"type":"structural_tag","format":{"trigger_tokens":[10]}}"#;
+        for value in [None, Some(serde_json::Value::String(text.to_owned()))] {
+            let opts = GuidedDecodingOptions {
+                structural_tag: value.clone(),
+                ..Default::default()
+            };
+            for codec in [
+                RequestPlanePayloadCodec::Json,
+                RequestPlanePayloadCodec::Msgpack,
+            ] {
+                let decoded: BackendConstraint =
+                    codec.decode(&codec.encode(&opts).unwrap()).unwrap();
+                assert_eq!(
+                    decoded.structural_tag.as_deref(),
+                    value.as_ref().map(|_| text)
+                );
+            }
+        }
+    }
 
     fn all_finish_reasons() -> Vec<FinishReason> {
         vec![
