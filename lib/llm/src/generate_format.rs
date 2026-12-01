@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use dynamo_runtime::error::DynamoError;
 use serde_json::{Value, json};
 
-use crate::protocols::common::llm_backend::{LLMEngineOutput, PreprocessedRequest};
+use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
 
 mod error;
 pub use error::{ErrorPhase, WorkerError};
@@ -123,7 +123,7 @@ impl From<JsonRejection> for ClientError {
 pub struct Worker<'a> {
     pub model: &'a str,
     /// What it advertises under
-    /// [`crate::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY`];
+    /// [`dynamo_model_card::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY`];
     /// `Null` when nothing.
     pub engine_info: &'a Value,
     pub kv_cache_block_size: u32,
@@ -307,11 +307,11 @@ pub fn named(name: &str) -> anyhow::Result<SharedFormat> {
 #[cfg(test)]
 pub(crate) mod test_formats {
     use super::*;
-    use crate::local_model::runtime_config::{
+    use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_model_card::local_model::runtime_config::{
         SGLANG_GENERATE_CAPABILITY, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
     };
-    use crate::protocols::common::preprocessor::RoutingHints;
-    use crate::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
     /// SGLang-shaped: the body minus `input_ids` is the worker envelope, and
     /// each worker response is a client chunk.
     struct Passthrough;

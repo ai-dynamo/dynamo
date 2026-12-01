@@ -50,10 +50,10 @@ mod tests {
     use base64::Engine;
     use dynamo_kv_hashing::LocalBlockHash;
     use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
+    use dynamo_model_card::checked_file::CheckedFile;
+    use dynamo_model_card::model_card::{ModelDeploymentCard, ModelInfoType};
 
     use super::*;
-    use crate::common::checked_file::CheckedFile;
-    use crate::model_card::{ModelDeploymentCard, ModelInfoType};
     use crate::preprocessor::{NvCreateChatCompletionRequest, OpenAIPreprocessor, mm_routing};
 
     const BLOCK: usize = 16;
