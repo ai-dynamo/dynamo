@@ -17,14 +17,15 @@ For SGLang, vLLM, TensorRT-LLM, LPX and Triton, the code that translates is the 
 | Path | Contents |
 |------|----------|
 | `common/` | Code shared by all sidecars |
-| `vllm/`, `sglang/`, `trtllm/`, `lpx/` | One crate per engine |
+| `vllm/`, `sglang/`, `trtllm/`, `lpx/`, `triton/` | One crate per engine |
 | `../backends/vllm/`, `../backends/sglang/`, `../backends/trtllm/`, `../backends/lpx/`, `../backends/triton/` | The vLLM, SGLang, TensorRT-LLM, LPX and Triton engines that their sidecar crates host |
 | `testkit/` | Shared CPU integration tests: real sidecars against fake engines |
 | `SUPPORT_NOTES.md` | User-visible limits; update it when you add or remove one |
 
 Each engine crate uses the same folders: `src/` for code, `deploy/` for
-Kubernetes manifests, `launch/` for launch scripts, and `proto/` where the
-crate vendors protobuf files. Do not add new folders.
+Kubernetes manifests, and `launch/` for launch scripts. Do not add new folders.
+Vendored protobuf files go in the backend crate's `proto/` folder, as in
+`lib/backends/trtllm/proto/`.
 
 ## Writing sidecar code
 
