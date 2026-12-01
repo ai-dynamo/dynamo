@@ -10,6 +10,7 @@ use std::time::Instant;
 use dynamo_kv_events::event::{KvCacheEventData, RouterEvent};
 use dynamo_kv_events::residency::StorageTier;
 use dynamo_kv_hashing::LocalBlockHash;
+use dynamo_kv_hashing::routing::compute_seq_hash_for_block;
 use dynamo_kv_indexer::host::{
     Indexer, KvIndexerInterface, KvRouterError, LowerTierIndexers, LowerTierMatchDetails,
     LowerTierQueryOptions, ObservationError, SyncIndexer, ThreadPoolIndexer,
@@ -61,6 +62,8 @@ enum OperationKind {
 struct QuerySpec {
     start: u32,
     len: u32,
+    /// The worker the trace sent the request to.
+    worker: u32,
     valid: bool,
 }
 
@@ -263,6 +266,7 @@ pub(crate) fn prepare_mooncake_corpus(
                             QuerySpec {
                                 start,
                                 len,
+                                worker: u32::try_from(worker_id)?,
                                 valid: true,
                             },
                         )
@@ -423,6 +427,9 @@ pub struct RouterRun {
     /// Every worker is a hybrid worker: it declares its recurrent layout before the run and
     /// publishes checkpoint events during it (`--recurrent-checkpoints`).
     pub hybrid: bool,
+    /// The indexer has a predict-on-route side indexer, and every request is recorded on it
+    /// as a routing decision (`--router-predicted-ttl-secs`).
+    pub records_decisions: bool,
 }
 
 impl RouterRun {
@@ -448,6 +455,19 @@ impl RouterRun {
                 Some(hashes.len()),
             )
             .await
+    }
+
+    /// Record the request as a routing decision to the worker the trace sent it to, as the
+    /// router does once it has picked a worker.
+    async fn record_decision(&self, worker: u32, hashes: &[LocalBlockHash]) {
+        self.indexer
+            .record_hashed_routing_decision(
+                WorkerWithDpRank::new(u64::from(worker), 0),
+                hashes.to_vec(),
+                compute_seq_hash_for_block(hashes),
+            )
+            .await
+            .expect("the side indexer accepts routing decisions for the whole run");
     }
 }
 
@@ -590,6 +610,10 @@ async fn query_lane_worker<T: SyncIndexer>(
                     looked_up_ns.saturating_add(elapsed_ns(epoch).saturating_sub(read_ns));
                 *slot = completion;
                 consumed += 1;
+                // After the lookup's time: the router records a decision once it has one.
+                if router.records_decisions {
+                    router.record_decision(spec.worker, hashes).await;
+                }
                 continue;
             }
             let lower = lookup(&indexer, lower_tier.as_deref(), hashes, epoch);
@@ -1027,6 +1051,9 @@ pub struct RouterLookupResult {
     /// change, and the checkpoints live on device at its end.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoints: Option<HostTierTotals>,
+    /// Every request was recorded as a routing decision on a predict-on-route side indexer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub records_decisions: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1405,7 +1432,9 @@ pub async fn run_open_loop<T: SyncIndexer>(
         aggregate_issuer_outputs(issuer_outputs, operation_count, producer_stop_ns);
     let backend_timing_report = KvIndexerInterface::timing_report(indexer.as_ref());
     // The lower tier's footprint, measured with CRTC already dropped. The router shares both.
-    let routed = router.as_deref().map(|router| router.hybrid);
+    let routed = router
+        .as_deref()
+        .map(|router| (router.hybrid, router.records_decisions));
     drop(router);
     drop(indexer);
     let lower_tier = match lower_tier.map(Arc::into_inner) {
@@ -1472,7 +1501,8 @@ fn analyze_result(
     snapshot: dynamo_kv_indexer::host::ThreadPoolObservationSnapshot,
     backend_timing_report: String,
     lower_tier: Option<(Footprint, u64)>,
-    routed: Option<bool>,
+    // A routed run: whether it is hybrid, and whether it records routing decisions.
+    routed: Option<(bool, bool)>,
 ) -> OpenLoopResult {
     let IssuerAnalysisInput {
         records,
@@ -1672,12 +1702,13 @@ fn analyze_result(
         }
     });
 
-    let router_lookup = routed.map(|hybrid| {
+    let router_lookup = routed.map(|(hybrid, records_decisions)| {
         let completions = query_completions.iter().flatten();
         RouterLookupResult {
             device_hit_queries: completions.clone().filter(|c| c.device_blocks > 0).count(),
             device_blocks: completions.map(|c| c.device_blocks).sum(),
             checkpoints: hybrid.then_some(totals.checkpoints),
+            records_decisions,
         }
     });
 

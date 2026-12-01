@@ -38,7 +38,7 @@ use dynamo_kv_hashing::routing::TokensWithHashes;
 use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
 use dynamo_kv_indexer::host::{
     ConcurrentRadixTreeCompressed, Indexer, KvIndexerInterface, KvIndexerMetrics,
-    LowerTierIndexers, OverlapScores, PruneConfig, ThreadPoolIndexer,
+    LowerTierIndexers, OverlapScores, PruneConfig, SideIndexer, ThreadPoolIndexer,
 };
 use dynamo_mocker::common::protocols::{EngineType, MockerConfig};
 use dynamo_mocker::loadgen::{ReplayRequestHashes, SessionTrace, Trace, TurnTrace};
@@ -1343,8 +1343,12 @@ fn checkpoint_layer_follows_store_ends_and_removals() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The smoke replay through the router's lookup, with dense workers or hybrid ones.
-async fn routed_open_loop(policy: Option<CheckpointPolicy>) -> anyhow::Result<OpenLoopResult> {
+/// The smoke replay through the router's lookup, with dense workers or hybrid ones. With
+/// `predicted_ttl` the router has a predict-on-route side indexer and records every request.
+async fn routed_open_loop(
+    policy: Option<CheckpointPolicy>,
+    predicted_ttl: Option<Duration>,
+) -> anyhow::Result<OpenLoopResult> {
     let fixture = support::fixture_path("mooncake_trace_1000.jsonl")?;
     let traces = process_mooncake_trace(&fixture, TRACE_BLOCK_SIZE, 1, 1, 2, 42)?;
     let artifacts = generate_replay_artifacts(&traces, NUM_GPU_BLOCKS, BLOCK_SIZE, None).await?;
@@ -1360,11 +1364,21 @@ async fn routed_open_loop(policy: Option<CheckpointPolicy>) -> anyhow::Result<Op
         2,
         BLOCK_SIZE,
     ));
+    let side = predicted_ttl.map(|ttl| {
+        SideIndexer::new(
+            ttl,
+            BLOCK_SIZE,
+            2,
+            Arc::new(KvIndexerMetrics::new_unregistered()),
+            tokio_util::sync::CancellationToken::new(),
+        )
+    });
     let router = RouterRun {
+        records_decisions: side.is_some(),
         indexer: Indexer::Concurrent {
             primary: Arc::clone(&indexer),
             lower_tier: LowerTierIndexers::new(2, BLOCK_SIZE),
-            approx: None,
+            approx: side,
             primary_records_routing_decisions: false,
             session_updates: None,
         },
@@ -1401,7 +1415,7 @@ async fn mooncake_hybrid_open_loop_credits_only_checkpointed_prefixes() -> anyho
         (Some(CheckpointPolicy::StoreEnd), true),
         (Some(CheckpointPolicy::EveryBlock), true),
     ] {
-        let result = routed_open_loop(policy).await?;
+        let result = routed_open_loop(policy, None).await?;
         assert!(
             result.failure_reasons.is_empty(),
             "{policy:?}: {:?}",
@@ -1410,6 +1424,7 @@ async fn mooncake_hybrid_open_loop_credits_only_checkpointed_prefixes() -> anyho
         let router = result
             .router_lookup
             .expect("a routed run reports its lookups");
+        assert!(!router.records_decisions);
         assert_eq!(router.device_blocks > 0, credited, "{policy:?}");
         assert_eq!(router.device_hit_queries > 0, credited, "{policy:?}");
         let published = router
@@ -1424,6 +1439,27 @@ async fn mooncake_hybrid_open_loop_credits_only_checkpointed_prefixes() -> anyho
             "{policy:?}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mooncake_routed_open_loop_credits_predicted_checkpoints() -> anyhow::Result<()> {
+    // Hybrid workers that publish no checkpoint are credited nothing (the test above). With
+    // every request recorded as a routing decision, a later turn of a session is credited up to
+    // the checkpoint its earlier turn predicted.
+    let result =
+        routed_open_loop(Some(CheckpointPolicy::None), Some(Duration::from_secs(60))).await?;
+    assert!(
+        result.failure_reasons.is_empty(),
+        "{:?}",
+        result.failure_reasons
+    );
+    let router = result
+        .router_lookup
+        .expect("a routed run reports its lookups");
+    assert!(router.records_decisions);
+    assert!(router.device_blocks > 0);
+    assert!(router.device_hit_queries > 0);
     Ok(())
 }
 

@@ -260,7 +260,7 @@ placement, since sessions are partitioned across workers at random.
 ### Router lookup mode
 
 `--router-lookup` makes every lookup through the router's `Indexer::Concurrent`
-with `find_tiered_matches_ref_with_options`, the call the scheduler makes,
+with `find_tiered_matches_ref_with_limit`, the call the scheduler makes,
 instead of calling the backend. It needs `concurrent-radix-tree-compressed` and
 works with or without the lower-tier mode.
 
@@ -315,6 +315,25 @@ events and blocks, one event per checkpoint change, and the checkpoints live on 
 end. The `total_*` fields and throughputs stay attention-only. For the cost of
 the checkpoint logic, compare against a `--router-lookup` run of the same
 trace without the flag.
+
+### Predict-on-route mode
+
+`--router-predicted-ttl-secs SECS` gives the router a predict-on-route side
+indexer, built as the frontend builds it for the flag of the same name, and
+records every request on it as a routing decision to the worker the trace sent
+the request to. The flag implies `--router-lookup`.
+
+- The decision is recorded on the query lane after the lookup's service time
+  is taken, so it costs lane throughput and not `query_service`.
+- The lookup merges the side indexer's scores into the device match. With
+  `--recurrent-checkpoints` it then takes the general evaluator, with or
+  without host tiers, and credits a hybrid worker up to a predicted checkpoint.
+- `SECS` is wall-clock time and the replay compresses the trace, so a lifetime
+  longer than the replay keeps every prediction for the whole run.
+- `router_lookup.records_decisions` is `true` in the result. The blocks
+  credited differ from a run without the flag, so compare `query_service`
+  between two builds with the flag set, not between a run with it and one
+  without.
 
 ### Choosing a load for A/B comparisons
 

@@ -20,7 +20,7 @@ use dynamo_bench::kv_router_common::replay::{
 use dynamo_bench::kv_router_common::sweep::compute_sweep_durations;
 use dynamo_kv_indexer::host::{
     ConcurrentRadixTreeCompressed, Indexer, KvIndexerMetrics, LowerTierIndexers, PositionalIndexer,
-    ThreadPoolIndexer,
+    SideIndexer, ThreadPoolIndexer,
 };
 use mooncake_lower_tier::LowerTierRun;
 use mooncake_open_loop::{
@@ -35,6 +35,8 @@ use mooncake_shared::{
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 #[cfg(target_os = "linux")]
 const PRE_RUN_QUIESCENCE_MS: u64 = 5_000;
@@ -191,6 +193,12 @@ struct Args {
     #[clap(long, value_enum)]
     recurrent_checkpoints: Option<CheckpointPolicy>,
 
+    /// Give the router a predict-on-route side indexer that keeps a routing decision for this
+    /// many seconds, as the frontend's `--router-predicted-ttl-secs` does, and record every
+    /// request on it as a decision to the request's own worker. Implies `--router-lookup`.
+    #[clap(long)]
+    router_predicted_ttl_secs: Option<f64>,
+
     /// Indexer backend to benchmark. Defaults to concurrent-radix-tree-compressed
     /// with `--num-event-workers` event threads.
     #[clap(subcommand)]
@@ -268,11 +276,13 @@ fn validate_args(args: &Args) -> anyhow::Result<()> {
                 "the lower-tier mode needs concurrent-radix-tree-compressed for device matches; got {name}"
             );
         }
-        if (args.router_lookup || args.recurrent_checkpoints.is_some())
+        if (args.router_lookup
+            || args.recurrent_checkpoints.is_some()
+            || args.router_predicted_ttl_secs.is_some())
             && config.kind != MooncakeIndexerKind::ConcurrentRadixTreeCompressed
         {
             anyhow::bail!(
-                "--router-lookup and --recurrent-checkpoints need concurrent-radix-tree-compressed; got {name}"
+                "--router-lookup, --recurrent-checkpoints and --router-predicted-ttl-secs need concurrent-radix-tree-compressed; got {name}"
             );
         }
     }
@@ -386,7 +396,18 @@ async fn run_open_loop_for_config(
             // As the router assembles `Indexer::Concurrent`: the primary, and a lower tier that
             // stays empty unless the run has host tiers.
             let hybrid = args.recurrent_checkpoints.is_some();
-            let router = (args.router_lookup || hybrid).then(|| RouterRun {
+            // As the frontend builds it: the primary's event-thread count, its own metrics.
+            let side = args.router_predicted_ttl_secs.map(|ttl_secs| {
+                SideIndexer::new(
+                    Duration::from_secs_f64(ttl_secs),
+                    args.common.block_size,
+                    config.num_event_workers,
+                    Arc::new(KvIndexerMetrics::new_unregistered()),
+                    CancellationToken::new(),
+                )
+            });
+            let records_decisions = side.is_some();
+            let router = (args.router_lookup || hybrid || records_decisions).then(|| RouterRun {
                 indexer: Indexer::Concurrent {
                     primary: Arc::clone(&indexer),
                     lower_tier: match &lower_tier {
@@ -397,7 +418,7 @@ async fn run_open_loop_for_config(
                             Some(metrics),
                         ),
                     },
-                    approx: None,
+                    approx: side,
                     primary_records_routing_decisions: false,
                     session_updates: None,
                 },
@@ -405,6 +426,7 @@ async fn run_open_loop_for_config(
                     .as_ref()
                     .is_some_and(|lower| lower.options.retain_kv_transfer_chain),
                 hybrid,
+                records_decisions,
             });
             let counts = track_resident_blocks.then(|| indexer.bench_track_resident_blocks());
             let stop = Arc::new(AtomicBool::new(false));
@@ -546,6 +568,9 @@ fn print_open_loop_result(result: &OpenLoopResult) {
                 "Checkpoints: {} stored and {} removed events | {} live on device at the end",
                 checkpoints.stored_events, checkpoints.removed_events, checkpoints.live_memberships,
             );
+        }
+        if router.records_decisions {
+            println!("Routing decisions: every request recorded on the side indexer");
         }
     }
     if !result.backend_timing_report.is_empty() {
