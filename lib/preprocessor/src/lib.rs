@@ -9748,7 +9748,7 @@ mod token_data_tests {
                 (Some("0"), "2"),
             ] {
                 let mut command = crate::test_utils::isolated_command(
-                    "preprocessor::token_data_tests::request_control_tokens_as_text_follows_the_variable",
+                    "token_data_tests::request_control_tokens_as_text_follows_the_variable",
                 );
                 command.env(CHILD, user_marker);
                 if let Some(value) = value {
