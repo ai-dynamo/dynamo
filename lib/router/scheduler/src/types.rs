@@ -54,7 +54,7 @@ pub(crate) struct AvailableWorkerIds {
     provider: WorkerAvailabilityProvider,
     /// The last two source sets and their conversions. Holding a source keeps its address
     /// from being reused, so a pointer match means the same set. Two, because a provider
-    /// can give one request a wider set (a held worker, to the request that names it)
+    /// can give one request a wider set (an unready worker, to the request that names it)
     /// between requests that share the usual one.
     recent: [ArcSwapOption<ConvertedWorkerIds>; 2],
     /// Index into `recent` of the entry used last. A new set replaces the other entry.

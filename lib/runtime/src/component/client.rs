@@ -236,9 +236,9 @@ impl RoutingInstances {
         let next_request_overload_expiry = request_overload_deadlines.values().min().copied();
         let free_ids = Self::derive_free_ids(&routable_ids, &overloaded_ids);
         let routable_id_set: Arc<HashSet<u64>> = Arc::new(routable_ids.iter().copied().collect());
-        // With nothing held the two sets are equal, and sharing one allocation lets a reader
+        // With nothing unready the two sets are equal, and sharing one allocation lets a reader
         // that alternates between them keep telling snapshots apart by pointer.
-        let dispatchable_id_set = if held_ids.is_empty() {
+        let dispatchable_id_set = if unready_ids.is_empty() {
             Arc::clone(&routable_id_set)
         } else {
             Arc::new(dispatchable_ids.iter().copied().collect())
@@ -371,12 +371,12 @@ impl RoutingInstances {
         }
         if self.dispatchable_ids == previous.dispatchable_ids {
             self.dispatchable_id_set = Arc::clone(&previous.dispatchable_id_set);
-            // Releasing the last hold changes the routable IDs into the dispatchable ones,
+            // When the last unready instance turns ready, the routable IDs become the dispatchable ones,
             // which did not change: both views keep the set readers already hold.
-            if self.held_ids.is_empty() {
+            if self.unready_ids.is_empty() {
                 self.routable_id_set = Arc::clone(&self.dispatchable_id_set);
             }
-        } else if self.held_ids.is_empty() {
+        } else if self.unready_ids.is_empty() {
             self.dispatchable_id_set = Arc::clone(&self.routable_id_set);
         }
         self
@@ -845,10 +845,10 @@ impl Client {
         self.routing_instances.snapshot().is_unready(instance_id)
     }
 
-    /// The sorted IDs the latest discovery snapshot marks as held: one snapshot for a caller
-    /// that checks many instances, where [`Self::is_instance_held`] reads one per call.
-    pub fn held_instance_ids(&self) -> Arc<[u64]> {
-        Arc::clone(&self.routing_instances.snapshot().held_ids)
+    /// The sorted IDs the latest discovery snapshot marks as unready: one snapshot for a caller
+    /// that checks many instances, where [`Self::is_instance_unready`] reads one per call.
+    pub fn unready_instance_ids(&self) -> Arc<[u64]> {
+        Arc::clone(&self.routing_instances.snapshot().unready_ids)
     }
 
     /// Routable instance ids excluding those currently flagged overloaded — the set used
@@ -2548,46 +2548,49 @@ mod tests {
     /// A reader that alternates between the routable and the dispatchable set tells snapshots
     /// apart by pointer, so the two must be one allocation whenever they are equal.
     #[test]
-    fn routable_and_dispatchable_sets_are_shared_while_nothing_is_held() {
-        let unheld = RoutingInstances::new(vec![1, 2], vec![]);
+    fn routable_and_dispatchable_sets_are_shared_while_nothing_is_unready() {
+        let ready = RoutingInstances::new(vec![1, 2], vec![]);
         assert!(Arc::ptr_eq(
-            &unheld.available_ids().unwrap(),
-            &unheld.dispatchable_id_set().unwrap()
+            &ready.available_ids().unwrap(),
+            &ready.dispatchable_id_set().unwrap()
         ));
 
-        let held = unheld
+        let unready = ready
             .reconcile_discovered(vec![1, 2], vec![2])
-            .sharing_unchanged_sets(&unheld);
-        assert_eq!(*held.available_ids().unwrap(), HashSet::from([1]));
-        assert_eq!(*held.dispatchable_id_set().unwrap(), HashSet::from([1, 2]));
-        // Neither the hold nor the release changes the dispatchable IDs, so their set is
+            .sharing_unchanged_sets(&ready);
+        assert_eq!(*unready.available_ids().unwrap(), HashSet::from([1]));
+        assert_eq!(
+            *unready.dispatchable_id_set().unwrap(),
+            HashSet::from([1, 2])
+        );
+        // Turning unready or ready does not change the dispatchable IDs, so their set is
         // one allocation throughout.
         assert!(Arc::ptr_eq(
-            &held.dispatchable_id_set().unwrap(),
-            &unheld.dispatchable_id_set().unwrap()
+            &unready.dispatchable_id_set().unwrap(),
+            &ready.dispatchable_id_set().unwrap()
         ));
 
-        let released = held
+        let now_ready = unready
             .reconcile_discovered(vec![1, 2], vec![])
-            .sharing_unchanged_sets(&held);
+            .sharing_unchanged_sets(&unready);
         assert!(Arc::ptr_eq(
-            &released.available_ids().unwrap(),
-            &released.dispatchable_id_set().unwrap()
+            &now_ready.available_ids().unwrap(),
+            &now_ready.dispatchable_id_set().unwrap()
         ));
         assert!(Arc::ptr_eq(
-            &released.dispatchable_id_set().unwrap(),
-            &held.dispatchable_id_set().unwrap()
+            &now_ready.dispatchable_id_set().unwrap(),
+            &unready.dispatchable_id_set().unwrap()
         ));
-        let rebuilt = released
+        let rebuilt = now_ready
             .reconcile_discovered(vec![1, 2], vec![])
-            .sharing_unchanged_sets(&released);
+            .sharing_unchanged_sets(&now_ready);
         assert!(Arc::ptr_eq(
             &rebuilt.available_ids().unwrap(),
-            &released.available_ids().unwrap()
+            &now_ready.available_ids().unwrap()
         ));
         assert!(Arc::ptr_eq(
             &rebuilt.dispatchable_id_set().unwrap(),
-            &released.dispatchable_id_set().unwrap()
+            &now_ready.dispatchable_id_set().unwrap()
         ));
     }
 
@@ -2639,8 +2642,8 @@ mod tests {
         .expect("the unready instance was not published as dispatchable");
 
         assert!(client.is_instance_discovered(worker_id));
-        assert!(client.is_instance_held(worker_id));
-        assert_eq!(*client.held_instance_ids(), [worker_id]);
+        assert!(client.is_instance_unready(worker_id));
+        assert_eq!(*client.unready_instance_ids(), [worker_id]);
         assert_eq!(client.instance_ids_dispatchable(), vec![worker_id]);
         assert!(
             client
@@ -2721,8 +2724,8 @@ mod tests {
         );
         assert_eq!(client.instance_ids_avail(), vec![1, 2]);
         assert_eq!(client.instance_ids_free(), vec![1, 2]);
-        assert!(!client.is_instance_held(2));
-        assert!(client.held_instance_ids().is_empty());
+        assert!(!client.is_instance_unready(2));
+        assert!(client.unready_instance_ids().is_empty());
 
         rt.shutdown();
     }

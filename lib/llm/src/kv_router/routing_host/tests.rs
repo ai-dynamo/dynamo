@@ -2978,20 +2978,20 @@ async fn router_with_config_classifier_and_policy(
 
 #[tokio::test]
 #[serial_test::serial]
-async fn kv_reaches_a_held_worker_only_through_a_caller_pin() {
+async fn kv_reaches_an_unready_worker_only_through_a_caller_pin() {
     const READY: u64 = 7;
-    const HELD: u64 = 8;
+    const UNREADY: u64 = 8;
 
     let workers = HashMap::from([
         (READY, ModelRuntimeConfig::default()),
-        (HELD, ModelRuntimeConfig::default()),
+        (UNREADY, ModelRuntimeConfig::default()),
     ]);
     let (router, runtime) =
         router_with_worker_configs(Some(Duration::from_secs(10)), workers).await;
     router
         .inner
         .client
-        .override_discovered_instances_with_held(vec![READY, HELD], vec![HELD]);
+        .override_discovered_instances_with_unready(vec![READY, UNREADY], vec![UNREADY]);
     let budget = CleanupBudget::default();
 
     for (field, phase) in [
@@ -3008,23 +3008,23 @@ async fn kv_reaches_a_held_worker_only_through_a_caller_pin() {
         }
 
         let mut pinned = request();
-        pinned.routing = Some(serde_json::from_value(serde_json::json!({field: HELD})).unwrap());
+        pinned.routing = Some(serde_json::from_value(serde_json::json!({field: UNREADY})).unwrap());
         let (selection, _) = router
             .select_with_affinity(&Context::new(pinned), phase, true, &budget)
             .await
             .unwrap();
-        assert_eq!(selection.worker.worker_id, HELD, "{phase:?}");
+        assert_eq!(selection.worker.worker_id, UNREADY, "{phase:?}");
 
         // A session bound to it is automatic selection: the binding is dropped and the
         // request is placed on a routable worker, whether the binding names the worker
         // alone or an exact rank, and whether the request is a query or a dispatch.
         for (label, target) in [
-            ("worker", AffinityTarget::worker(HELD)),
-            ("rank", AffinityTarget::new(HELD, Some(0))),
+            ("worker", AffinityTarget::worker(UNREADY)),
+            ("rank", AffinityTarget::new(UNREADY, Some(0))),
         ] {
             for is_query_only in [true, false] {
                 let session =
-                    SessionAffinityId::new(format!("held-{field}-{label}-{is_query_only}"));
+                    SessionAffinityId::new(format!("unready-{field}-{label}-{is_query_only}"));
                 bind_affinity_target(&router, &session, target).await;
                 let mut bound = Context::new(request());
                 bound.insert(SESSION_AFFINITY_CONTEXT_KEY, session);
@@ -3045,7 +3045,7 @@ async fn kv_reaches_a_held_worker_only_through_a_caller_pin() {
                 bind_affinity_target(&router, &session, target).await;
                 let mut named = request();
                 named.routing =
-                    Some(serde_json::from_value(serde_json::json!({field: HELD})).unwrap());
+                    Some(serde_json::from_value(serde_json::json!({field: UNREADY})).unwrap());
                 let mut named = Context::new(named);
                 named.insert(SESSION_AFFINITY_CONTEXT_KEY, session);
                 let (selection, _hold) = router
@@ -3055,7 +3055,7 @@ async fn kv_reaches_a_held_worker_only_through_a_caller_pin() {
                         panic!("{phase:?} {label} query={is_query_only}: {error:#}")
                     });
                 assert_eq!(
-                    selection.worker.worker_id, HELD,
+                    selection.worker.worker_id, UNREADY,
                     "{phase:?} {label} query={is_query_only}"
                 );
             }
@@ -3065,7 +3065,7 @@ async fn kv_reaches_a_held_worker_only_through_a_caller_pin() {
     router
         .inner
         .client
-        .override_discovered_instances_with_held(vec![READY, HELD], vec![]);
+        .override_discovered_instances_with_unready(vec![READY, UNREADY], vec![]);
     let mut selected = HashSet::new();
     for _ in 0..64 {
         let (selection, _) = router
@@ -3080,8 +3080,8 @@ async fn kv_reaches_a_held_worker_only_through_a_caller_pin() {
         selected.insert(selection.worker.worker_id);
     }
     assert!(
-        selected.contains(&HELD),
-        "the released worker took no automatic request"
+        selected.contains(&UNREADY),
+        "the worker that turned ready took no automatic request"
     );
 
     drop(router);
@@ -3089,19 +3089,19 @@ async fn kv_reaches_a_held_worker_only_through_a_caller_pin() {
 }
 
 /// A route preview pins its worker for the booking that follows. That pin is the router's
-/// own choice, so a worker held after the preview takes the booking only when the caller
+/// own choice, so a worker unready after the preview takes the booking only when the caller
 /// named it.
 #[tokio::test]
 #[serial_test::serial]
-async fn kv_preview_reaches_a_worker_held_since_only_for_a_caller_that_names_it() {
+async fn kv_preview_reaches_a_worker_unready_since_only_for_a_caller_that_names_it() {
     let (router, dispatch, worker, runtime) =
-        router_with_recorded_dispatch("kv-preview-then-hold").await;
+        router_with_recorded_dispatch("kv-preview-then-unready").await;
 
     for is_named in [false, true] {
         router
             .inner
             .client
-            .override_discovered_instances_with_held(vec![worker], vec![]);
+            .override_discovered_instances_with_unready(vec![worker], vec![]);
         let mut input = request();
         if is_named {
             input.routing_mut().decode_worker_id = Some(worker);
@@ -3116,7 +3116,7 @@ async fn kv_preview_reaches_a_worker_held_since_only_for_a_caller_that_names_it(
         router
             .inner
             .client
-            .override_discovered_instances_with_held(vec![worker], vec![worker]);
+            .override_discovered_instances_with_unready(vec![worker], vec![worker]);
         let plan = router.plan_kv_route_from_preview(&input, preview).await;
         assert_eq!(plan.is_ok(), is_named, "named={is_named}");
         if let Ok(plan) = plan {
@@ -7296,12 +7296,12 @@ worker_selection:
     .unwrap();
 }
 
-/// A held worker is live for a runtime-LoRA check only when the caller names it. One that
+/// An unready worker is live for a runtime-LoRA check only when the caller names it. One that
 /// advertises another resolver would otherwise fail the resolver check for the workers in
 /// service, at placement and again at the recheck after selection.
 #[tokio::test]
 #[serial_test::serial]
-async fn runtime_lora_counts_a_held_worker_only_for_the_caller_that_names_it() {
+async fn runtime_lora_counts_an_unready_worker_only_for_the_caller_that_names_it() {
     let RuntimeLoraRouter {
         router,
         capable,
@@ -7310,12 +7310,12 @@ async fn runtime_lora_counts_a_held_worker_only_for_the_caller_that_names_it() {
         input,
         runtime,
         ..
-    } = runtime_lora_router("held-runtime-lora-resolver", false).await;
+    } = runtime_lora_router("unready-runtime-lora-resolver", false).await;
     gate.resume();
     router
         .inner
         .client
-        .override_discovered_instances_with_held(vec![101, 202], vec![202]);
+        .override_discovered_instances_with_unready(vec![101, 202], vec![202]);
     let preview = |pin: Option<u64>| {
         let mut input = input.clone();
         input.routing_mut().backend_instance_id = pin;
@@ -7350,11 +7350,11 @@ async fn runtime_lora_counts_a_held_worker_only_for_the_caller_that_names_it() {
     runtime.shutdown();
 }
 
-/// The recheck before the send applies the hold as well: a worker held after the booking
+/// The recheck before the send applies readiness as well: a worker that turns unready after the booking
 /// receives the request only when the caller named it.
 #[tokio::test]
 #[serial_test::serial]
-async fn runtime_lora_recheck_refuses_a_worker_held_after_booking() {
+async fn runtime_lora_recheck_refuses_a_worker_unready_after_booking() {
     let RuntimeLoraRouter {
         router,
         dispatch,
@@ -7363,7 +7363,7 @@ async fn runtime_lora_recheck_refuses_a_worker_held_after_booking() {
         input,
         runtime,
         ..
-    } = runtime_lora_router("held-runtime-lora-after-booking", true).await;
+    } = runtime_lora_router("unready-runtime-lora-after-booking", true).await;
     gate.resume();
     let worker = workers[0];
 
@@ -7371,7 +7371,7 @@ async fn runtime_lora_recheck_refuses_a_worker_held_after_booking() {
         router
             .inner
             .client
-            .override_discovered_instances_with_held(vec![worker], vec![]);
+            .override_discovered_instances_with_unready(vec![worker], vec![]);
         let mut input = input.clone();
         if is_named {
             input.routing_mut().backend_instance_id = Some(worker);
@@ -7391,7 +7391,7 @@ async fn runtime_lora_recheck_refuses_a_worker_held_after_booking() {
         router
             .inner
             .client
-            .override_discovered_instances_with_held(vec![worker], vec![worker]);
+            .override_discovered_instances_with_unready(vec![worker], vec![worker]);
         let response = router.dispatch_kv_plan(input, plan).await;
         assert_eq!(response.is_ok(), is_named, "named={is_named}");
         assert_eq!(
