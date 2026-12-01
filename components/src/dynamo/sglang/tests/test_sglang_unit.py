@@ -1505,6 +1505,21 @@ def test_request_media_scope_requires_complete_wire_contract(
     )
 
 
+@pytest.mark.parametrize("layout", ["current", "legacy"])
+def test_qwen_video_preprocessor_import_layout(monkeypatch, layout):
+    current_path = "sglang.srt.multimodal.qwen_vl_media_processing"
+    legacy_path = "sglang.srt.multimodal.processors.qwen_vl"
+    module_path = current_path if layout == "current" else legacy_path
+    preprocessor = ModuleType(module_path)
+    preprocessor.VIDEO_MIN_PIXELS = 100352
+    monkeypatch.setitem(sys.modules, current_path, None)
+    # Newer builds keep the old module but move its video constants.
+    monkeypatch.setitem(sys.modules, legacy_path, ModuleType(legacy_path))
+    monkeypatch.setitem(sys.modules, module_path, preprocessor)
+
+    assert sglang_compat.get_qwen_video_preprocessor() is preprocessor
+
+
 @pytest.mark.parametrize("wide_schema", [False, True])
 @pytest.mark.parametrize("module_name", ["req_types", "schedule_batch"])
 def test_mm_identity_and_pad_format_capabilities(monkeypatch, wide_schema, module_name):

@@ -74,6 +74,8 @@ mod metrics;
 mod mm_exclusion_tests;
 #[cfg(test)]
 mod mm_labels_tests;
+#[cfg(test)]
+mod mm_test_utils;
 mod native_block_ids;
 #[cfg(test)]
 mod native_block_ids_tests;

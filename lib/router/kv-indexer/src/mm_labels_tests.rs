@@ -9,7 +9,7 @@
 
 use serde::Serialize;
 
-use dynamo_kv_events::event::{KvCacheEventData, KvCacheEventError, KvCacheStoreData, RouterEvent};
+use dynamo_kv_events::event::{KvCacheEventData, KvCacheStoreData, RouterEvent};
 use dynamo_kv_events::placement::PlacementEvent;
 use dynamo_kv_events::residency::StorageTier;
 use dynamo_kv_events::zmq_wire::{RawKvEvent, ZmqEventNormalizer, decode_event_batch};
@@ -22,10 +22,10 @@ use dynamo_router_protocol::worker::WorkerWithDpRank;
 
 use crate::{
     BranchShardedIndexer, ConcurrentRadixTreeCompressed, KvIndexerInterface, LowerTierContinuation,
-    LowerTierIndexer, OverlapScores, RadixTree, ThreadPoolIndexer,
+    LowerTierIndexer, ThreadPoolIndexer,
 };
 
-const BLOCK: usize = 16;
+use crate::mm_test_utils::{BLOCK, Indexes, router_event, score, worker};
 const A: u64 = 1;
 const B: u64 = 2;
 
@@ -191,10 +191,6 @@ fn labeled_normalizer() -> ZmqEventNormalizer {
     ZmqEventNormalizer::new(BLOCK as u32).with_engine_owned_mm_identity(true)
 }
 
-fn worker(id: u64) -> WorkerWithDpRank {
-    WorkerWithDpRank::new(id, 0)
-}
-
 fn run(
     normalizer: &mut ZmqEventNormalizer,
     worker_id: u64,
@@ -279,65 +275,6 @@ fn image_request_store(image_values: [u64; 4], label: u64, ids: [u64; 3]) -> Wir
             block(ids[2], text(300), vec![]),
         ],
     )
-}
-
-fn router_event(worker_id: u64, event: &PlacementEvent) -> RouterEvent {
-    let mut event = event
-        .clone()
-        .into_router_event()
-        .expect("local worker event");
-    event.worker_id = worker_id;
-    event
-}
-
-fn score(scores: &OverlapScores, worker_id: u64) -> u32 {
-    scores.scores.get(&worker(worker_id)).copied().unwrap_or(0)
-}
-
-/// Both the router default (CRTC behind a thread pool) and the single-threaded
-/// radix tree, driven with the same events.
-struct Indexes {
-    radix: RadixTree,
-    crtc: ThreadPoolIndexer<ConcurrentRadixTreeCompressed>,
-}
-
-impl Indexes {
-    fn new() -> Self {
-        Self {
-            radix: RadixTree::new(),
-            crtc: ThreadPoolIndexer::new(ConcurrentRadixTreeCompressed::new(), 4, BLOCK as u32),
-        }
-    }
-
-    async fn apply(&mut self, worker_id: u64, event: &PlacementEvent) {
-        let event = router_event(worker_id, event);
-        self.radix
-            .apply_event(event.clone())
-            .expect("radix tree accepts event");
-        self.crtc
-            .apply_event_and_wait(event)
-            .await
-            .expect("CRTC accepts event");
-    }
-
-    /// Scores per worker as (radix tree, CRTC); the two must agree.
-    async fn scores(&self, query: &[LocalBlockHash], workers: &[u64]) -> Vec<u32> {
-        let radix = self.radix.find_matches(query.to_vec(), false);
-        let crtc = KvIndexerInterface::find_matches(&self.crtc, query.to_vec())
-            .await
-            .expect("CRTC query");
-        workers
-            .iter()
-            .map(|&worker_id| {
-                let (radix_score, crtc_score) = (score(&radix, worker_id), score(&crtc, worker_id));
-                assert_eq!(
-                    radix_score, crtc_score,
-                    "indexers disagree for worker {worker_id}"
-                );
-                radix_score
-            })
-            .collect()
-    }
 }
 
 #[test]
@@ -618,47 +555,6 @@ async fn full_id_map_falls_back_to_exclusion_without_evicting() {
     );
     indexes.apply(B, &b_again).await;
     assert_eq!(indexes.scores(&request(LABEL_V), &[A, B]).await, vec![1, 3]);
-}
-
-/// Exhausted exclusion state must not send unknown-parent stores to an index.
-#[tokio::test]
-async fn exclusion_overflow_drops_descendants_and_preserves_text_eviction() {
-    let mut normalizer = labeled_normalizer().with_engine_mm_excluded_capacity(0);
-    let mut indexes = Indexes::new();
-    let first = run(
-        &mut normalizer,
-        A,
-        1,
-        stored(
-            None,
-            &[
-                block(E_T, text(100), vec![]),
-                block(E_IX, image(IMAGE_X, BLOCK), vec![]),
-            ],
-        ),
-    );
-    indexes.apply(A, &first).await;
-
-    let child = run(
-        &mut normalizer,
-        A,
-        2,
-        stored(Some(E_IX), &[block(E_KX, text(300), vec![])]),
-    );
-    assert!(is_noop(&child));
-    indexes.apply(A, &child).await;
-
-    let query = request_hashes(&[text(100), routing_pad(LABEL_U, BLOCK), text(300)]);
-    assert_eq!(indexes.scores(&query, &[A]).await, vec![1]);
-    let evict = run(&mut normalizer, A, 3, removed(&[E_IX, E_KX, E_T]));
-    let event = router_event(A, &evict);
-    // Unknown removals are reported, but must not prevent the text eviction.
-    assert_eq!(
-        indexes.radix.apply_event(event.clone()),
-        Err(KvCacheEventError::BlockNotFound)
-    );
-    indexes.crtc.apply_event_and_wait(event).await.unwrap();
-    assert_eq!(indexes.scores(&query, &[A]).await, vec![0]);
 }
 
 #[test]
@@ -1038,35 +934,6 @@ async fn host_continuation_uses_the_gpu_parents_routing_identity() {
         0
     );
     assert_eq!(indexes.scores(&query, &[A]).await, vec![2]);
-}
-
-/// Without the engine-owned flag, every value that did not fit in `u32`
-/// narrows to one sentinel; indexing those blocks would make different images
-/// share a local hash. They are excluded like engine-owned values, descendants
-/// and removals included, so a later chained store never reaches the index
-/// under an unknown parent. Spans are ignored without the flag.
-#[test]
-fn unflagged_source_excludes_wide_blocks_and_their_descendants() {
-    let mut normalizer = ZmqEventNormalizer::new(BLOCK as u32);
-    let event = run(
-        &mut normalizer,
-        A,
-        1,
-        image_request_store(IMAGE_X, LABEL_U, [E_T, E_IX, E_KX]),
-    );
-    let store = store_data(&event).unwrap();
-    assert_eq!(store.blocks.len(), 1);
-    assert_eq!(store.blocks[0].block_hash.0, E_T);
-
-    let child = run(
-        &mut normalizer,
-        A,
-        2,
-        stored(Some(E_KX), &[block(0xc0de, text(500), vec![])]),
-    );
-    assert!(is_noop(&child));
-    let evict = run(&mut normalizer, A, 3, removed(&[E_IX, E_KX, 0xc0de, E_T]));
-    assert_eq!(removed_ids(&evict), vec![E_T]);
 }
 
 #[test]

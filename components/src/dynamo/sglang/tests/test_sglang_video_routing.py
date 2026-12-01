@@ -3,7 +3,7 @@
 
 import json
 import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 
@@ -49,24 +49,21 @@ def _engine(
     return SimpleNamespace(tokenizer_manager=SimpleNamespace(mm_processor=mm_processor))
 
 
-@pytest.fixture(params=["current", "legacy"])
-def qwen_preprocessor(monkeypatch, request):
-    current_path = "sglang.srt.multimodal.qwen_vl_media_processing"
-    legacy_path = "sglang.srt.multimodal.processors.qwen_vl"
-    module_path = current_path if request.param == "current" else legacy_path
-    preprocessor = ModuleType(module_path)
-    preprocessor.IMAGE_FACTOR = 28
-    preprocessor.VIDEO_MIN_PIXELS = 100352
-    preprocessor.VIDEO_MAX_PIXELS = 602112
-    preprocessor.VIDEO_TOTAL_PIXELS = 90316800
-    preprocessor.FRAME_FACTOR = 2
-    preprocessor.FPS = 2.0
-    preprocessor.FPS_MIN_FRAMES = 4
-    preprocessor.FPS_MAX_FRAMES = 768
-    monkeypatch.setitem(sys.modules, current_path, None)
-    # Newer builds still have qwen_vl, but no longer export its video constants.
-    monkeypatch.setitem(sys.modules, legacy_path, ModuleType(legacy_path))
-    monkeypatch.setitem(sys.modules, module_path, preprocessor)
+@pytest.fixture
+def qwen_preprocessor(monkeypatch):
+    preprocessor = SimpleNamespace(
+        IMAGE_FACTOR=28,
+        VIDEO_MIN_PIXELS=100352,
+        VIDEO_MAX_PIXELS=602112,
+        VIDEO_TOTAL_PIXELS=90316800,
+        FRAME_FACTOR=2,
+        FPS=2.0,
+        FPS_MIN_FRAMES=4,
+        FPS_MAX_FRAMES=768,
+    )
+    monkeypatch.setattr(
+        video_routing, "get_qwen_video_preprocessor", lambda: preprocessor
+    )
     monkeypatch.setattr(
         video_routing,
         "qwen3_smart_resize",
