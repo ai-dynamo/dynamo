@@ -31,21 +31,22 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use dynamo_kv_router::{
-    identity::{CacheOwnerId, CanonicalIdentityMaterial, ExplicitIdentityMap, StableDpSlotId},
-    indexer::{
-        KvIndexerMetrics, KvStateAgentIdentity, KvStateAgentStatus, KvStateAttachmentStatus,
-        KvStateProtocolVersion, LocalKvIndexer,
-    },
-    protocols::{
-        KvCacheEvent, KvCacheEventData, PlacementEvent, ResidencyDomain, ResidencyOwner,
-        RouterEvent, RouterHintSourceMetadata, StorageTier, WorkerWithDpRank,
-    },
-    zmq_wire::{KvEventOwnership, ZmqEventFilterReason, ZmqEventNormalizer},
+use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData, RouterEvent};
+use dynamo_kv_events::placement::PlacementEvent;
+use dynamo_kv_events::residency::{ResidencyDomain, ResidencyOwner, StorageTier};
+use dynamo_kv_events::zmq_wire::{
+    EventDedupFilter, EventDedupPolicy, KvEventOwnership, ZmqEventFilterReason, ZmqEventNormalizer,
 };
+use dynamo_kv_indexer::host::{
+    CanonicalIdentityMaterial, ExplicitIdentityMap, KvIndexerMetrics, KvStateAgentIdentity,
+    KvStateAgentStatus, KvStateAttachmentStatus, KvStateProtocolVersion, LocalKvIndexer,
+    RouterHintSourceMetadata,
+};
+use dynamo_router_protocol::identity::{CacheOwnerId, StableDpSlotId};
+use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_runtime::{
     component::{Component, Endpoint, StartedEndpoint},
-    discovery::{DiscoveryInstance, DiscoverySpec, EventScope},
+    discovery::{Discovery, DiscoveryInstance, DiscoverySpec, EventScope},
     protocols::EndpointId,
     traits::DistributedRuntimeProvider,
     transports::event_plane::{EventPublisher, SharedZmqPublisherSocket},
@@ -55,24 +56,22 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    kv_router::{WORKER_KV_INDEXER_BUFFER_SIZE, metrics::kv_publisher_metrics},
+    utils::zmq::{MultipartMessage, SubSocket, connect_sub_socket, multipart_message},
+};
+use dynamo_state_sync::{
     direct_zmq_sub_pool::{DirectZmqSubPool, DirectZmqSubRegistration, RawZmqFrames},
-    discovery::kv_state_agent::{
+    indexer::{KvStateAgentStatusCell, start_worker_kv_query_endpoint_with_status},
+    membership::kv_state_agent::{
         KV_STATE_ATTACHMENT_TOPIC_V2, KV_STATE_EVENT_TOPIC_V2, KV_STATE_SOURCE_TOPIC_V2,
         KvStateAttachmentAdvertisement, KvStateIngressProtocol, KvStateSourceAdvertisement,
         attachment_record_id,
     },
-    kv_router::{
-        WORKER_KV_INDEXER_BUFFER_SIZE,
-        indexer::{KvStateAgentStatusCell, start_worker_kv_query_endpoint_with_status},
-        metrics::kv_publisher_metrics,
-    },
-    utils::zmq::{MultipartMessage, SubSocket, connect_sub_socket, multipart_message},
 };
 
 use super::{
     DEFAULT_MAX_BATCH_BLOCKS,
     batching::PlacementEventCoalescer,
-    dedup::{EventDedupFilter, EventDedupPolicy},
     sinks::{EventPlanePublisher, RouterEventBatchSink, admit_local_event},
     zmq_listener::{DecodedZmqKvBatch, decode_zmq_kv_batch},
 };
@@ -108,7 +107,17 @@ pub struct KvStateAgentVllmSource {
     pub topic: String,
     pub image_token_id: Option<u32>,
     pub video_token_id: Option<u32>,
+    pub engine_owned_mm_identity: bool,
     pub ingress_protocol: KvStateIngressProtocol,
+}
+
+impl KvStateAgentVllmSource {
+    fn normalizer(&self, kv_block_size: u32) -> ZmqEventNormalizer {
+        ZmqEventNormalizer::new(kv_block_size)
+            .with_image_token_id(self.image_token_id)
+            .with_video_token_id(self.video_token_id)
+            .with_engine_owned_mm_identity(self.engine_owned_mm_identity)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +135,8 @@ pub struct KvStateAgentConfig {
     pub slot: KvStateAgentSlotConfig,
     pub kv_block_size: u32,
     pub ingress_protocol: KvStateIngressProtocol,
+    /// The cache owner's inventory dies with the attached engine.
+    pub process_local_inventory: bool,
     /// Sockets shared with sibling slots; `Default::default()` binds dedicated ones.
     pub sockets: KvStateAgentSockets,
 }
@@ -246,6 +257,8 @@ struct Coordinator<P> {
     local_indexer: Arc<LocalKvIndexer>,
     identity: KvStateAgentIdentity,
     slot_dp_rank: u32,
+    /// The cache owner's inventory dies with the attached engine.
+    process_local_inventory: bool,
     status: Arc<KvStateAgentStatusCell>,
     withdrawal_tx: mpsc::UnboundedSender<u64>,
     control_rx: mpsc::Receiver<ControlCommand>,
@@ -367,7 +380,7 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
         self.attachment = Some(attachment.clone());
         self.publish_status();
 
-        let barrier_cursor = match self
+        let mut barrier_cursor = match self
             .apply_and_publish_reset(attachment.worker, ResidencyDomain::Worker)
             .await
         {
@@ -379,6 +392,19 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
                     .context("failed to establish Worker reset barrier before attach");
             }
         };
+        if self.process_local_inventory {
+            barrier_cursor = match self
+                .apply_and_publish_reset(attachment.worker, ResidencyDomain::CacheOwner)
+                .await
+            {
+                Ok(cursor) => cursor,
+                Err(error) => {
+                    self.fail_cache_owner(attachment.generation, "KVCR attach reset failed");
+                    return Err(error).context("failed to reset process-local KVCR inventory");
+                }
+            };
+            self.cache_owner_domain_failed = false;
+        }
         attachment.ready_at_outbound_cursor = barrier_cursor;
         self.ingress_generation = Some(attachment.generation);
         attachment.ready = true;
@@ -400,6 +426,9 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
             anyhow::bail!("stale attachment generation {generation}");
         }
         attachment.ready = false;
+        if self.process_local_inventory {
+            self.cache_owner_domain_failed = true;
+        }
         self.publish_status();
         Ok(())
     }
@@ -420,7 +449,7 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
         // residency truth and must be drained or fail CacheOwner closed.
         self.drain_detaching_cache_owner(generation).await;
 
-        let cursor = match self
+        let mut cursor = match self
             .apply_and_publish_reset(attachment.worker, ResidencyDomain::Worker)
             .await
         {
@@ -431,6 +460,12 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
                 return Err(error).context("failed to publish final Worker detach barrier");
             }
         };
+        if self.process_local_inventory {
+            cursor = self
+                .apply_and_publish_reset(attachment.worker, ResidencyDomain::CacheOwner)
+                .await
+                .context("failed to clear process-local KVCR inventory on detach")?;
+        }
         self.attachment = None;
         self.source_cursor = SourceCursorState::default();
         self.publish_status();
@@ -446,7 +481,7 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
         }
         attachment.ready = false;
         self.ingress_generation = None;
-        tracing::warn!(generation, reason, "Quarantining vLLM KV ingress");
+        tracing::warn!(generation, reason, "Quarantining KV ingress");
         self.publish_status();
     }
 
@@ -468,7 +503,9 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
             anyhow::bail!("oversized ingress envelope");
         }
 
-        self.observe_source_cursor_lossy(&batch, "live ingress");
+        if !self.observe_source_cursor(&batch, "live ingress") {
+            anyhow::bail!("raw KV source retired after a sequence gap");
+        }
 
         if let Some(reason) = batch.source_fault {
             self.fail_source(batch.generation, reason);
@@ -500,7 +537,9 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
                 continue;
             }
 
-            self.observe_source_cursor_lossy(&batch, "detach drain");
+            if !self.observe_source_cursor(&batch, "detach drain") {
+                continue;
+            }
             if let Some(reason) = batch.source_fault {
                 self.fail_source(generation, reason);
                 continue;
@@ -522,10 +561,7 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
             }
         }
         if self.source_cursor.active.is_some() {
-            tracing::warn!(
-                generation,
-                "Detaching after an incomplete raw source batch; CacheOwner remains advisory"
-            );
+            tracing::warn!(generation, "Detaching after an incomplete raw source batch");
             if let Some(metrics) = kv_publisher_metrics() {
                 metrics.increment_engines_dropped_events(1);
             }
@@ -533,15 +569,34 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
         }
     }
 
-    fn observe_source_cursor_lossy(&mut self, batch: &IngressBatch, phase: &'static str) {
+    fn observe_source_cursor(&mut self, batch: &IngressBatch, phase: &'static str) -> bool {
         if self.source_cursor.observe(batch) {
-            return;
+            return true;
         }
         let previous_cursor = self.source_cursor.completed;
         let missing = previous_cursor
             .and_then(|previous| batch.source_cursor.checked_sub(previous.checked_add(1)?))
             .filter(|missing| *missing > 0)
             .unwrap_or(1);
+        if let Some(metrics) = kv_publisher_metrics() {
+            metrics.increment_engines_dropped_events(missing);
+        }
+        if self
+            .attachment
+            .as_ref()
+            .is_some_and(|attachment| attachment.ingress_protocol.retires_source_on_cursor_gap())
+        {
+            tracing::error!(
+                generation = batch.generation,
+                source_cursor = batch.source_cursor,
+                ?previous_cursor,
+                chunk_index = batch.chunk_index,
+                phase,
+                "Raw KV source cursor gap; process-local inventory retired until engine restart"
+            );
+            self.fail_source(batch.generation, "process-local inventory cursor gap");
+            return false;
+        }
         tracing::warn!(
             generation = batch.generation,
             source_cursor = batch.source_cursor,
@@ -550,10 +605,8 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
             phase,
             "Raw KV source cursor gap or regression; continuing with advisory residency"
         );
-        if let Some(metrics) = kv_publisher_metrics() {
-            metrics.increment_engines_dropped_events(missing);
-        }
         self.source_cursor.accept_after_loss(batch);
+        true
     }
 
     fn fail_source(&mut self, generation: u64, reason: &'static str) {
@@ -576,11 +629,16 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
         &mut self,
         placement_events: Vec<PlacementEvent>,
     ) -> Result<()> {
-        let attachment_worker = self
+        let attachment = self
             .attachment
             .as_ref()
-            .context("KV state agent has no framework attachment")?
-            .worker;
+            .context("KV state agent has no framework attachment")?;
+        let attachment_worker = attachment.worker;
+        let worker_dedup_policy = if attachment.ingress_protocol.has_idempotent_stores() {
+            EventDedupPolicy::SetLike
+        } else {
+            EventDedupPolicy::RefCounted
+        };
         let mut coalescer = PlacementEventCoalescer::new(DEFAULT_MAX_BATCH_BLOCKS);
         let mut coalesced = Vec::with_capacity(placement_events.len());
         for placement_event in placement_events {
@@ -606,7 +664,7 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
         for placement_event in coalesced {
             let domain = placement_event.placement.residency_domain;
             let dedup_policy = match domain {
-                ResidencyDomain::Worker => EventDedupPolicy::RefCounted,
+                ResidencyDomain::Worker => worker_dedup_policy,
                 // This state agent creates CacheOwner events only from KVCR ownership.
                 ResidencyDomain::CacheOwner => EventDedupPolicy::SetLike,
             };
@@ -754,8 +812,8 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
         worker: WorkerWithDpRank,
         domain: ResidencyDomain,
     ) -> Result<u64> {
-        let placement = dynamo_kv_router::protocols::Placement {
-            owner: dynamo_kv_router::protocols::PlacementOwner::LocalWorker(worker),
+        let placement = dynamo_kv_events::placement::Placement {
+            owner: dynamo_kv_events::placement::PlacementOwner::LocalWorker(worker),
             tier: StorageTier::Device,
             residency_domain: domain,
         };
@@ -796,7 +854,13 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
         self.status.store(KvStateAgentStatus {
             identity: self.identity.clone(),
             attachment: self.attachment.as_ref().map(Attachment::status),
-            cache_owner_ready: !self.cache_owner_domain_failed,
+            // Process-local inventory exists only while its engine is attached.
+            cache_owner_ready: !self.cache_owner_domain_failed
+                && (!self.process_local_inventory
+                    || self
+                        .attachment
+                        .as_ref()
+                        .is_some_and(|attachment| attachment.ready)),
             outbound_cursor: self.outbound_cursor(),
         });
     }
@@ -846,8 +910,8 @@ impl KvStateAgent {
             WORKER_KV_INDEXER_BUFFER_SIZE,
         ));
 
-        if config.ingress_protocol != KvStateIngressProtocol::VllmResidencyV1 {
-            anyhow::bail!("external state-agent slots require vllm_residency_v1 ingress");
+        if !config.ingress_protocol.supports_owned_residency() {
+            anyhow::bail!("external state-agent slots require an owned-residency ingress");
         }
         let event_publisher = match &config.sockets.event_socket {
             Some(socket) => {
@@ -877,7 +941,7 @@ impl KvStateAgent {
         let status = Arc::new(KvStateAgentStatusCell::new(KvStateAgentStatus {
             identity: identity.clone(),
             attachment: None,
-            cache_owner_ready: true,
+            cache_owner_ready: !config.process_local_inventory,
             outbound_cursor: 0,
         }));
 
@@ -949,6 +1013,7 @@ impl KvStateAgent {
                 local_indexer,
                 identity: identity.clone(),
                 slot_dp_rank: config.slot.global_dp_rank,
+                process_local_inventory: config.process_local_inventory,
                 status: status.clone(),
                 withdrawal_tx,
                 control_rx,
@@ -1015,7 +1080,7 @@ impl KvStateAgent {
             .await
             .context("state-agent quarantine acknowledgement was dropped")?;
         unregister_required(
-            &self.component,
+            &*self.component.drt().discovery(),
             &self.attachment_source,
             "attachment advertisement",
             &self.cancel,
@@ -1158,7 +1223,7 @@ impl KvStateAgent {
             .context("state-agent detach begin was dropped")??;
 
         unregister_required(
-            &self.component,
+            &*self.component.drt().discovery(),
             &self.attachment_source,
             "attachment advertisement",
             &self.cancel,
@@ -1207,9 +1272,21 @@ impl KvStateAgent {
                 let _ = received.await;
             }
         }
+        // This agent's own token is cancelled below, so a withdrawal that has to
+        // be retried runs on the runtime's.
+        let discovery = self.component.drt().discovery();
+        let runtime = self.component.drt().runtime().secondary();
+        let runtime_cancel = self.component.drt().primary_token();
         // Withdraw readiness before stopping ingress or the coordinator. The
         // persistent source is removed later, after coordination is quiescent.
-        unregister_if_present(&self.component, &self.attachment_source).await;
+        withdraw_on_shutdown(
+            discovery.clone(),
+            &runtime,
+            &self.attachment_source,
+            "attachment advertisement",
+            runtime_cancel.clone(),
+        )
+        .await;
         if let Some(listener) = self.vllm_listener.lock().await.take() {
             listener.stop().await;
         }
@@ -1234,7 +1311,14 @@ impl KvStateAgent {
         }
 
         *self.attachment.lock().await = None;
-        unregister_if_present(&self.component, &self.persistent_source).await;
+        withdraw_on_shutdown(
+            discovery,
+            &runtime,
+            &self.persistent_source,
+            "persistent source advertisement",
+            runtime_cancel,
+        )
+        .await;
         if let Some(endpoint) = self.recovery_endpoint.lock().await.take() {
             endpoint.shutdown().await?;
         }
@@ -1405,21 +1489,30 @@ async fn register_advertisement<T: serde::Serialize>(
         .await
 }
 
-async fn unregister_if_present(
-    component: &Component,
+/// Withdraws a record whose agent is stopping. A failed first attempt is retried
+/// in the background until `cancel`: a record that outlives its agent stays
+/// advertised beside a replacement slot's, and the router then accepts neither.
+async fn withdraw_on_shutdown(
+    discovery: Arc<dyn Discovery>,
+    runtime: &tokio::runtime::Handle,
     instance: &Arc<Mutex<Option<DiscoveryInstance>>>,
+    description: &'static str,
+    cancel: CancellationToken,
 ) {
     let current = instance.lock().await.clone();
     let Some(current) = current else {
         return;
     };
-    if let Err(error) = component
-        .drt()
-        .discovery()
-        .unregister(current.clone())
-        .await
-    {
-        tracing::warn!(%error, "Failed to unregister KV state-agent advertisement");
+    if let Err(error) = discovery.unregister(current.clone()).await {
+        tracing::warn!(%error, description, "Failed to withdraw on KV state-agent shutdown; retrying in the background");
+        let instance = instance.clone();
+        runtime.spawn(async move {
+            if let Err(error) =
+                unregister_required(&*discovery, &instance, description, &cancel).await
+            {
+                tracing::warn!(%error, description, "Abandoned KV state-agent discovery withdrawal");
+            }
+        });
         return;
     }
     let mut instance = instance.lock().await;
@@ -1464,7 +1557,7 @@ async fn unregister_attachment_generation(
 }
 
 async fn unregister_required(
-    component: &Component,
+    discovery: &dyn Discovery,
     instance: &Arc<Mutex<Option<DiscoveryInstance>>>,
     description: &str,
     cancel: &CancellationToken,
@@ -1475,12 +1568,7 @@ async fn unregister_required(
     };
     let mut delay = Duration::from_millis(100);
     loop {
-        match component
-            .drt()
-            .discovery()
-            .unregister(current.clone())
-            .await
-        {
+        match discovery.unregister(current.clone()).await {
             Ok(()) => break,
             Err(error) => {
                 tracing::warn!(%error, ?delay, description, "Retrying required discovery withdrawal");
@@ -1648,12 +1736,8 @@ async fn run_vllm_listener(task: VllmListenerTask<'_>) -> Result<()> {
         status,
         cancel,
     } = task;
-    let mut framework_normalizer = ZmqEventNormalizer::new(kv_block_size)
-        .with_image_token_id(source.image_token_id)
-        .with_video_token_id(source.video_token_id);
-    let mut cache_owner_normalizer = ZmqEventNormalizer::new(kv_block_size)
-        .with_image_token_id(source.image_token_id)
-        .with_video_token_id(source.video_token_id);
+    let mut framework_normalizer = source.normalizer(kv_block_size);
+    let mut cache_owner_normalizer = source.normalizer(kv_block_size);
     loop {
         if !status
             .load()
@@ -1741,7 +1825,7 @@ struct NormalizedRawBatch {
 }
 
 fn normalize_raw_batch(
-    raw_events: Vec<dynamo_kv_router::zmq_wire::RawKvEvent>,
+    raw_events: Vec<dynamo_kv_events::zmq_wire::RawKvEvent>,
     worker: WorkerWithDpRank,
     kv_block_size: u32,
     ingress_protocol: KvStateIngressProtocol,
@@ -1761,9 +1845,7 @@ fn normalize_raw_batch(
                 continue;
             }
         };
-        if ownership == KvEventOwnership::Kvcr
-            && ingress_protocol != KvStateIngressProtocol::VllmResidencyV1
-        {
+        if ownership == KvEventOwnership::Kvcr && !ingress_protocol.supports_owned_residency() {
             source_fault.get_or_insert("KVCR event on framework-only raw protocol");
             continue;
         }
@@ -1774,7 +1856,7 @@ fn normalize_raw_batch(
             )
             && !matches!(
                 raw_event,
-                dynamo_kv_router::zmq_wire::RawKvEvent::AllBlocksCleared { .. }
+                dynamo_kv_events::zmq_wire::RawKvEvent::AllBlocksCleared { .. }
             )
         {
             cache_owner_fault.get_or_insert("KVCR ownership has an unsupported storage medium");
@@ -1798,7 +1880,7 @@ fn normalize_raw_batch(
             Err(_) => continue,
         };
         if ownership == KvEventOwnership::Kvcr
-            && let dynamo_kv_router::zmq_wire::RawKvEvent::BlockStored {
+            && let dynamo_kv_events::zmq_wire::RawKvEvent::BlockStored {
                 block_size,
                 group_idx,
                 kv_cache_spec_kind,
@@ -1888,17 +1970,18 @@ mod tests {
         },
     };
 
-    use dynamo_kv_router::{
-        identity::{
-            CacheSemanticsId, DcId, IdentitySource, IndexerDomainId, PoolId, RoutingScopeId,
-            StableDpSlotId,
-        },
-        indexer::WorkerKvQueryResponse,
-        protocols::{
-            ExternalSequenceBlockHash, KvCacheStoreData, KvCacheStoredBlockData, LocalBlockHash,
-            Placement, PlacementOwner,
-        },
-        zmq_wire::{BlockHashValue, RawKvEvent},
+    use async_trait::async_trait;
+    use dynamo_kv_events::event::{KvCacheRemoveData, KvCacheStoreData, KvCacheStoredBlockData};
+    use dynamo_kv_events::placement::{Placement, PlacementOwner};
+    use dynamo_kv_events::zmq_wire::{BlockHashValue, RawKvEvent};
+    use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
+    use dynamo_kv_indexer::host::WorkerKvQueryResponse;
+    use dynamo_router_protocol::identity::{
+        CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, PoolId, RoutingScopeId,
+        StableDpSlotId,
+    };
+    use dynamo_runtime::discovery::{
+        DiscoveryQuery, DiscoveryStream, EventSourceQuery, MockDiscovery, SharedMockRegistry,
     };
 
     use super::*;
@@ -1942,7 +2025,7 @@ mod tests {
                     CacheSemanticsId::new([1; 16], IdentitySource::Explicit),
                     RoutingScopeId::new([2; 16], IdentitySource::Explicit),
                 ),
-                DcId::new(3),
+                ClusterId::new(3),
             ),
             StableDpSlotId::new([4; 16], IdentitySource::Explicit),
         )
@@ -2046,6 +2129,55 @@ mod tests {
             locality: None,
             ownership: ownership.map(str::to_owned),
             session_id: None,
+        }
+    }
+
+    #[test]
+    fn sglang_source_applies_mm_exclusion_to_framework_and_cache_owner() {
+        let worker = WorkerWithDpRank::new(17, 0);
+        for engine_owned_mm_identity in [false, true] {
+            let source = KvStateAgentVllmSource {
+                endpoint: String::new(),
+                topic: String::new(),
+                image_token_id: None,
+                video_token_id: None,
+                engine_owned_mm_identity,
+                ingress_protocol: KvStateIngressProtocol::SglangHiCacheV1,
+            };
+            let mut events = vec![
+                raw_store(None, None, 101),
+                raw_store(Some("CPU"), Some("kvcr"), 102),
+            ];
+            for event in &mut events {
+                let RawKvEvent::BlockStored { token_ids, .. } = event else {
+                    panic!("expected store");
+                };
+                token_ids.fill(dynamo_kv_hashing::multimodal::MM_PAD_SHIFT_VALUE as u32);
+            }
+            let normalized = normalize_raw_batch(
+                events,
+                worker,
+                4,
+                source.ingress_protocol,
+                &mut source.normalizer(4),
+                &mut source.normalizer(4),
+            );
+            assert_eq!(normalized.source_fault, None);
+            assert_eq!(normalized.cache_owner_fault, None);
+            assert_eq!(normalized.events.len(), 2);
+            for event in normalized.events {
+                if engine_owned_mm_identity {
+                    assert!(matches!(
+                        event.event.data,
+                        KvCacheEventData::Removed(data) if data.block_hashes.is_empty()
+                    ));
+                } else {
+                    assert!(matches!(
+                        event.event.data,
+                        KvCacheEventData::Stored(data) if data.blocks.len() == 1
+                    ));
+                }
+            }
         }
     }
 
@@ -2255,7 +2387,7 @@ mod tests {
             ZmqEventNormalizer::new(4)
                 .preprocess_with_reason(raw_store(Some("CPU"), Some("kvcr"), 107), worker)
                 .unwrap_err(),
-            dynamo_kv_router::zmq_wire::ZmqEventFilterReason::UnsupportedOwnership
+            dynamo_kv_events::zmq_wire::ZmqEventFilterReason::UnsupportedOwnership
         );
 
         let normalized = normalize_raw_batch(
@@ -2339,7 +2471,7 @@ mod tests {
             Some(3i32),
         );
         let payload = rmp_serde::to_vec_named(&wire).unwrap();
-        let batch = dynamo_kv_router::zmq_wire::decode_event_batch(&payload).unwrap();
+        let batch = dynamo_kv_events::zmq_wire::decode_event_batch(&payload).unwrap();
         let worker = WorkerWithDpRank::new(17, 3);
         let mut framework = ZmqEventNormalizer::new(4);
         let mut cache_owner = ZmqEventNormalizer::new(4);
@@ -2394,6 +2526,7 @@ mod tests {
             local_indexer: local_indexer.clone(),
             identity,
             slot_dp_rank: 3,
+            process_local_inventory: false,
             status,
             withdrawal_tx: mpsc::unbounded_channel().0,
             control_rx,
@@ -2460,7 +2593,7 @@ mod tests {
             Some(3i32),
         );
         let payload = rmp_serde::to_vec_named(&boundary_wire).unwrap();
-        let batch = dynamo_kv_router::zmq_wire::decode_event_batch(&payload).unwrap();
+        let batch = dynamo_kv_events::zmq_wire::decode_event_batch(&payload).unwrap();
         let normalized = normalize_raw_batch(
             batch.events,
             worker,
@@ -2599,6 +2732,7 @@ mod tests {
                 local_indexer: local_indexer.clone(),
                 identity: identity.clone(),
                 slot_dp_rank: 3,
+                process_local_inventory: false,
                 status: status.clone(),
                 withdrawal_tx: mpsc::unbounded_channel().0,
                 control_rx,
@@ -2722,8 +2856,118 @@ mod tests {
         task.await.unwrap();
     }
 
+    /// Whether a slot on `protocol` publishes the only remove of a Worker-domain block it saw
+    /// stored twice.
+    async fn repeated_store_publishes_its_remove(protocol: KvStateIngressProtocol) -> bool {
+        let worker = WorkerWithDpRank::new(17, 3);
+        let identity = KvStateAgentIdentity {
+            cache_owner_id: cache_owner_id(),
+            publisher_id: 41,
+            protocol_version: KvStateProtocolVersion::V2,
+        };
+        let status = Arc::new(KvStateAgentStatusCell::new(KvStateAgentStatus {
+            identity: identity.clone(),
+            attachment: None,
+            cache_owner_ready: true,
+            outbound_cursor: 0,
+        }));
+        let local_indexer = Arc::new(LocalKvIndexer::new(
+            CancellationToken::new(),
+            4,
+            Arc::new(KvIndexerMetrics::new_unregistered()),
+            32,
+        ));
+        let sink = RecordingSink::default();
+        let output = sink.events.clone();
+        let (_control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
+        let (_ingress_tx, ingress_rx) = mpsc::unbounded_channel();
+        let mut coordinator = Coordinator {
+            publisher: sink,
+            local_indexer,
+            identity,
+            slot_dp_rank: 3,
+            process_local_inventory: protocol.has_process_local_inventory(),
+            status,
+            withdrawal_tx: mpsc::unbounded_channel().0,
+            control_rx,
+            ingress_rx,
+            attachment: None,
+            ingress_generation: None,
+            next_outbound_id: 1,
+            next_attachment_generation: 1,
+            source_cursor: SourceCursorState::default(),
+            dedup: EventDedupFilter::new(),
+            worker_domain_failed: false,
+            cache_owner_domain_failed: false,
+            source_failed: false,
+        };
+        let mut attachment = test_attachment(worker, "tcp://framework");
+        attachment.ingress_protocol = protocol;
+        coordinator.attach(&mut attachment).await.unwrap();
+
+        let mut removal = store(worker, ResidencyDomain::Worker, None, 101, 11);
+        removal.event.data = KvCacheEventData::Removed(KvCacheRemoveData {
+            block_hashes: vec![ExternalSequenceBlockHash(101)],
+        });
+        let events = [
+            store(worker, ResidencyDomain::Worker, None, 101, 11),
+            store(worker, ResidencyDomain::Worker, None, 101, 11),
+            removal,
+        ];
+        for (source_cursor, event) in (1..).zip(events) {
+            coordinator
+                .handle_ingress(IngressBatch {
+                    generation: attachment.generation,
+                    source_cursor,
+                    chunk_index: 0,
+                    final_chunk: true,
+                    events: vec![event],
+                    source_fault: None,
+                    cache_owner_fault: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let published = output.lock().unwrap();
+        published
+            .iter()
+            .any(|event| matches!(event.event.data, KvCacheEventData::Removed(_)))
+    }
+
+    #[tokio::test]
+    async fn sglang_slot_publishes_the_only_remove_of_a_repeated_store() {
+        let protocol = KvStateIngressProtocol::SglangHiCacheV1;
+        assert!(repeated_store_publishes_its_remove(protocol).await);
+    }
+
+    #[tokio::test]
+    async fn vllm_slot_keeps_counting_repeated_stores() {
+        // vLLM emits a remove per store, so the first of two removes must not pass.
+        let protocol = KvStateIngressProtocol::VllmResidencyV1;
+        assert!(!repeated_store_publishes_its_remove(protocol).await);
+    }
+
     #[tokio::test]
     async fn detach_accepts_cache_owner_ingress_after_readiness_withdrawal() {
+        check_detach_lifetime(KvStateIngressProtocol::VllmResidencyV1, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn sglang_inventory_is_cleared_on_detach_and_retires_on_gaps() {
+        check_detach_lifetime(KvStateIngressProtocol::SglangHiCacheV1, true, true).await;
+    }
+
+    #[tokio::test]
+    async fn in_process_vllm_inventory_is_cleared_on_detach_and_tolerates_gaps() {
+        check_detach_lifetime(KvStateIngressProtocol::VllmResidencyV1, true, false).await;
+    }
+
+    async fn check_detach_lifetime(
+        protocol: KvStateIngressProtocol,
+        process_local: bool,
+        retires_on_gap: bool,
+    ) {
         let owner = cache_owner_id();
         let worker = WorkerWithDpRank::new(17, 3);
         let identity = KvStateAgentIdentity {
@@ -2753,6 +2997,7 @@ mod tests {
             local_indexer: local_indexer.clone(),
             identity,
             slot_dp_rank: 3,
+            process_local_inventory: process_local,
             status,
             withdrawal_tx: mpsc::unbounded_channel().0,
             control_rx,
@@ -2768,9 +3013,11 @@ mod tests {
             source_failed: false,
         };
         let mut attachment = test_attachment(worker, "tcp://framework");
+        attachment.ingress_protocol = protocol;
         coordinator.attach(&mut attachment).await.unwrap();
 
         coordinator.begin_detach(attachment.generation).unwrap();
+        assert_eq!(coordinator.status.load().cache_owner_ready, !process_local);
         coordinator
             .handle_ingress(IngressBatch {
                 generation: attachment.generation,
@@ -2791,7 +3038,7 @@ mod tests {
                 .complete_detach(attachment.generation)
                 .await
                 .unwrap(),
-            4
+            if process_local { 5 } else { 4 }
         );
 
         let events = output.lock().unwrap().clone();
@@ -2804,12 +3051,22 @@ mod tests {
                     matches!(event.event.data, KvCacheEventData::Cleared),
                 ))
                 .collect::<Vec<_>>(),
-            vec![
-                (1, ResidencyDomain::Worker, true),
-                (2, ResidencyDomain::Worker, false),
-                (3, ResidencyDomain::CacheOwner, false),
-                (4, ResidencyDomain::Worker, true),
-            ]
+            if process_local {
+                vec![
+                    (1, ResidencyDomain::Worker, true),
+                    (2, ResidencyDomain::CacheOwner, true),
+                    (3, ResidencyDomain::Worker, false),
+                    (4, ResidencyDomain::Worker, true),
+                    (5, ResidencyDomain::CacheOwner, true),
+                ]
+            } else {
+                vec![
+                    (1, ResidencyDomain::Worker, true),
+                    (2, ResidencyDomain::Worker, false),
+                    (3, ResidencyDomain::CacheOwner, false),
+                    (4, ResidencyDomain::Worker, true),
+                ]
+            }
         );
         let WorkerKvQueryResponse::TreeDump { events, .. } =
             local_indexer.get_events_in_id_range(None, None).await
@@ -2821,10 +3078,11 @@ mod tests {
                 .iter()
                 .filter(|event| event.state_source == Some(owner))
                 .count(),
-            1
+            usize::from(!process_local)
         );
 
         let mut replacement = test_attachment(worker, "tcp://framework-2");
+        replacement.ingress_protocol = protocol;
         coordinator.attach(&mut replacement).await.unwrap();
         coordinator
             .handle_ingress(IngressBatch {
@@ -2838,15 +3096,190 @@ mod tests {
             })
             .await
             .unwrap();
+        let cursor_before_gap = coordinator.outbound_cursor();
+        let result = coordinator
+            .handle_ingress(IngressBatch {
+                generation: replacement.generation,
+                source_cursor: 3,
+                chunk_index: 0,
+                final_chunk: true,
+                events: vec![
+                    store(worker, ResidencyDomain::Worker, None, 401, 41),
+                    store(worker, ResidencyDomain::CacheOwner, None, 402, 42),
+                ],
+                source_fault: None,
+                cache_owner_fault: None,
+            })
+            .await;
+        if retires_on_gap {
+            assert!(result.is_err());
+            assert_eq!(coordinator.outbound_cursor(), cursor_before_gap);
+            assert!(!coordinator.status.load().cache_owner_ready);
+            assert!(!coordinator.status.load().attachment.as_ref().unwrap().ready);
+        } else {
+            result.unwrap();
+            assert_eq!(coordinator.outbound_cursor(), cursor_before_gap + 2);
+            assert!(coordinator.status.load().cache_owner_ready);
+            assert!(coordinator.status.load().attachment.as_ref().unwrap().ready);
+        }
         coordinator.begin_detach(replacement.generation).unwrap();
         coordinator
             .complete_detach(replacement.generation)
             .await
             .unwrap();
-        assert!(
+        assert_eq!(
             coordinator.status.load().cache_owner_ready,
-            "live-stream continuity remains advisory until journal replay is implemented"
+            !process_local,
+            "only Guard-backed inventory may outlive a detached engine"
         );
+    }
+
+    #[tokio::test]
+    async fn aborted_attach_leaves_process_local_inventory_unready() {
+        for process_local in [true, false] {
+            let identity = KvStateAgentIdentity {
+                cache_owner_id: cache_owner_id(),
+                publisher_id: 41,
+                protocol_version: KvStateProtocolVersion::V2,
+            };
+            let status = Arc::new(KvStateAgentStatusCell::new(KvStateAgentStatus {
+                identity: identity.clone(),
+                attachment: None,
+                cache_owner_ready: !process_local,
+                outbound_cursor: 0,
+            }));
+            let (_control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
+            let (_ingress_tx, ingress_rx) = mpsc::unbounded_channel();
+            let mut coordinator = Coordinator {
+                publisher: RecordingSink::default(),
+                local_indexer: Arc::new(LocalKvIndexer::new(
+                    CancellationToken::new(),
+                    4,
+                    Arc::new(KvIndexerMetrics::new_unregistered()),
+                    32,
+                )),
+                identity,
+                slot_dp_rank: 3,
+                process_local_inventory: process_local,
+                status,
+                withdrawal_tx: mpsc::unbounded_channel().0,
+                control_rx,
+                ingress_rx,
+                attachment: None,
+                ingress_generation: None,
+                next_outbound_id: 1,
+                next_attachment_generation: 1,
+                source_cursor: SourceCursorState::default(),
+                dedup: EventDedupFilter::new(),
+                worker_domain_failed: false,
+                cache_owner_domain_failed: false,
+                source_failed: false,
+            };
+            let mut attachment = test_attachment(WorkerWithDpRank::new(17, 3), "tcp://framework");
+            coordinator.attach(&mut attachment).await.unwrap();
+            assert!(coordinator.status.load().cache_owner_ready);
+
+            // What `KvStateAgent::attach` sends when the raw listener fails to start.
+            let (response, aborted) = oneshot::channel();
+            coordinator
+                .handle_control(ControlCommand::AbortAttach {
+                    generation: attachment.generation,
+                    response,
+                })
+                .await;
+            aborted.await.unwrap();
+
+            let status = coordinator.status.load();
+            assert!(status.attachment.is_none());
+            assert_eq!(
+                status.cache_owner_ready, !process_local,
+                "process-local inventory needs an attached engine"
+            );
+        }
+    }
+
+    /// Fails the first `failures` withdrawals.
+    struct FlakyUnregisterDiscovery {
+        inner: MockDiscovery,
+        failures: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Discovery for FlakyUnregisterDiscovery {
+        fn instance_id(&self) -> u64 {
+            self.inner.instance_id()
+        }
+
+        async fn register_internal(&self, spec: DiscoverySpec) -> Result<DiscoveryInstance> {
+            self.inner.register_internal(spec).await
+        }
+
+        async fn unregister(&self, instance: DiscoveryInstance) -> Result<()> {
+            let failed = self
+                .failures
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                    left.checked_sub(1)
+                });
+            if failed.is_ok() {
+                anyhow::bail!("injected withdrawal failure");
+            }
+            self.inner.unregister(instance).await
+        }
+
+        async fn list(&self, query: DiscoveryQuery) -> Result<Vec<DiscoveryInstance>> {
+            self.inner.list(query).await
+        }
+
+        async fn list_and_watch(
+            &self,
+            query: DiscoveryQuery,
+            cancel_token: Option<CancellationToken>,
+        ) -> Result<DiscoveryStream> {
+            self.inner.list_and_watch(query, cancel_token).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_withdrawal_is_retried_in_the_background() {
+        // The inline attempt and the first retry fail; the retry after the
+        // first backoff succeeds.
+        let discovery = Arc::new(FlakyUnregisterDiscovery {
+            inner: MockDiscovery::new(Some(1), SharedMockRegistry::new()),
+            failures: AtomicUsize::new(2),
+        });
+        let endpoint = EndpointId::from("ns.backend.generate");
+        let source = discovery
+            .register(DiscoverySpec::EventSource {
+                scope: EventScope::Endpoint {
+                    endpoint: endpoint.clone(),
+                },
+                topic: KV_STATE_SOURCE_TOPIC_V2.to_string(),
+                publisher_id: 41,
+                metadata: serde_json::Value::Null,
+            })
+            .await
+            .unwrap();
+        let sources = DiscoveryQuery::EventSources(EventSourceQuery::endpoint_topic(
+            endpoint,
+            KV_STATE_SOURCE_TOPIC_V2,
+        ));
+        let record = Arc::new(Mutex::new(Some(source)));
+
+        withdraw_on_shutdown(
+            discovery.clone(),
+            &tokio::runtime::Handle::current(),
+            &record,
+            "persistent source advertisement",
+            CancellationToken::new(),
+        )
+        .await;
+        // Shutdown is not held up, and the record is kept for the retry.
+        assert!(record.lock().await.is_some());
+        assert_eq!(discovery.list(sources.clone()).await.unwrap().len(), 1);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(record.lock().await.is_none());
+        assert!(discovery.list(sources).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2878,6 +3311,7 @@ mod tests {
             local_indexer: local_indexer.clone(),
             identity,
             slot_dp_rank: 3,
+            process_local_inventory: false,
             status: status.clone(),
             withdrawal_tx: mpsc::unbounded_channel().0,
             control_rx,

@@ -14,12 +14,17 @@ use rand::Rng;
 use serde::Serialize;
 
 use super::ModelManagerError;
-use super::worker_monitor::LoadThresholdConfig;
 use super::worker_set::WorkerSet;
-use crate::local_model::runtime_config::VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY;
-use crate::protocols::openai::ParsingOptions;
+use crate::chat_input::ChatInputPolicy;
+use crate::preprocessor::OpenAIPreprocessor;
+use dynamo_frontend_protocols::openai::ParsingOptions;
+use dynamo_model_card::local_model::runtime_config::{
+    VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY, VLLM_GENERATE_CONTENT_PARTS_CAPABILITY,
+};
+use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_model_card::router_config::LoadThresholdConfig;
 
-use crate::types::{
+use dynamo_frontend_protocols::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
     openai::{
@@ -28,9 +33,12 @@ use crate::types::{
         classify::OpenAIClassifyStreamingEngine, completions::OpenAICompletionsStreamingEngine,
         embeddings::OpenAIEmbeddingsStreamingEngine, generate::GenerateStreamingEngine,
         images::OpenAIImagesStreamingEngine, pooling::OpenAIPoolingStreamingEngine,
-        rerank::OpenAIRerankStreamingEngine, videos::OpenAIVideosStreamingEngine,
+        rerank::OpenAIRerankStreamingEngine, transcriptions::OpenAITranscriptionsStreamingEngine,
+        videos::OpenAIVideosStreamingEngine,
     },
 };
+
+const SYSTEMONE_MAX_QUESTIONS: usize = 128;
 
 /// Emit a one-time deprecation warning when serving-readiness falls back to
 /// the legacy path because a namespace still contains a legacy card (a
@@ -86,6 +94,80 @@ pub(crate) struct GenerateEngineSelection {
     pub(crate) kv_cache_block_size: u32,
     pub(crate) lora_name: Option<String>,
     pub(crate) tower_connector_lora_enabled: bool,
+    pub(crate) supports_content_parts: bool,
+    /// What the worker set advertises to its `/generate` format.
+    pub(crate) engine_info: serde_json::Value,
+}
+
+/// A chat engine and the policies advertised by the same WorkerSet.
+pub(crate) struct ChatEngineSelection {
+    pub(crate) engine: OpenAIChatCompletionsStreamingEngine,
+    pub(crate) parsing_options: ParsingOptions,
+    pub(crate) input_policy: ChatInputPolicy,
+    pub(crate) omit_images: bool,
+}
+
+/// Scoring engine and model assets selected from one WorkerSet snapshot.
+#[derive(Clone)]
+pub(crate) struct SystemOneExecutionSelection {
+    pub(crate) backend: dynamo_model_card::model_card::ScoringBackend,
+    pub(crate) canonical_model: String,
+    pub(crate) engine: GenerateStreamingEngine,
+    pub(crate) card: ModelDeploymentCard,
+    pub(crate) preprocessor: Arc<OpenAIPreprocessor>,
+    pub(crate) admitted_ids: Option<tokio::sync::watch::Receiver<Vec<u64>>>,
+    pub(crate) lifecycle_cancellation: Option<tokio_util::sync::CancellationToken>,
+}
+
+impl SystemOneExecutionSelection {
+    pub(crate) fn validate_dispatch(
+        &self,
+        pinned_worker: Option<u64>,
+    ) -> Result<(), SystemOneSelectionError> {
+        if self
+            .lifecycle_cancellation
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            return Err(SystemOneSelectionError::Unavailable);
+        }
+        let Some(admitted) = &self.admitted_ids else {
+            // In-process engines have one trusted local worker and no discovery watcher.
+            return Ok(());
+        };
+        if admitted.has_changed().is_err() {
+            return Err(SystemOneSelectionError::Unavailable);
+        }
+        let workers = admitted.borrow();
+        if workers.is_empty() || pinned_worker.is_some_and(|worker| !workers.contains(&worker)) {
+            return Err(SystemOneSelectionError::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decision_capabilities(&self) -> dynamo_decisions::Capabilities {
+        // Both qualified profiles provide vocabulary logprobs and measured cache reads.
+        // Tokenizer-specific candidate limits are checked during preflight.
+        dynamo_decisions::Capabilities {
+            max_questions: SYSTEMONE_MAX_QUESTIONS,
+            max_candidates: self.backend.max_candidates(),
+            supports_predicate: true,
+            supports_choice: true,
+            supports_score: true,
+            measured_cache_reads: true,
+            prompt_format_version: 1,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub(crate) enum SystemOneSelectionError {
+    #[error("model is not registered")]
+    NotFound,
+    #[error("model does not support aggregate SGLang scoring")]
+    Unsupported,
+    #[error("SGLang scoring worker is unavailable")]
+    Unavailable,
 }
 
 /// Readiness facts for one namespace, from [`Model::evaluate_namespace`].
@@ -211,6 +293,21 @@ impl Model {
             .any(|worker_set| worker_set.has_decode_engine())
     }
 
+    /// Largest log-probability count a request to this model may ask for: the
+    /// smallest limit among the WorkerSets that receive the count (decode,
+    /// and prefill, which gets the same request), so admission does not
+    /// depend on where the request is routed. The OpenAI limit when the
+    /// model has no such WorkerSet.
+    pub fn max_logprobs(&self) -> u8 {
+        self.worker_sets
+            .load()
+            .values()
+            .filter(|worker_set| worker_set.has_decode_engine() || worker_set.is_prefill_set())
+            .map(|worker_set| worker_set.max_logprobs())
+            .min()
+            .unwrap_or(dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS)
+    }
+
     /// Check if this model tracks prefill (any WorkerSet is a prefill set).
     pub fn has_prefill(&self) -> bool {
         self.worker_sets
@@ -299,6 +396,14 @@ impl Model {
             .any(|worker_set| worker_set.has_audios_engine())
     }
 
+    /// Check if any WorkerSet has a transcriptions engine.
+    pub fn has_transcriptions_engine(&self) -> bool {
+        self.worker_sets
+            .load()
+            .values()
+            .any(|worker_set| worker_set.has_transcriptions_engine())
+    }
+
     /// Check if any WorkerSet has a realtime engine.
     pub fn has_realtime_engine(&self) -> bool {
         self.worker_sets
@@ -313,6 +418,13 @@ impl Model {
             .load()
             .values()
             .any(|worker_set| worker_set.has_generate_engine())
+    }
+
+    /// Check whether a chat worker also advertises `capability`.
+    pub fn has_chat_engine_for_capability(&self, capability: &str) -> bool {
+        self.worker_sets.load().values().any(|worker_set| {
+            worker_set.has_chat_engine() && worker_set.supports_runtime_capability(capability)
+        })
     }
 
     /// Check whether a Generate worker also advertises `capability`.
@@ -627,6 +739,35 @@ impl Model {
             .ok_or_else(|| self.engine_error(self.has_images_engine()))
     }
 
+    /// Choose a ready WorkerSet whose admitted members all accept the reference count.
+    /// Return `None` for an unsupported count, but retain errors for unavailable models.
+    pub(crate) fn select_image_edit_engine(
+        &self,
+        count: usize,
+    ) -> Result<Option<super::image_edits::ImageEngineSelection>, ModelManagerError> {
+        let selection = self.select_worker_set_with(|ws| {
+            let snapshot = ws
+                .image_edit_admission
+                .as_ref()
+                .map(|admission| admission.snapshot());
+            let limit = snapshot.as_ref().map_or_else(
+                || super::image_edits::advertised_limit(ws.card()),
+                |snapshot| snapshot.max_input_images,
+            );
+            if count > limit {
+                return None;
+            }
+            ws.images_engine
+                .clone()
+                .map(|engine| super::image_edits::ImageEngineSelection { engine, snapshot })
+        });
+        if selection.is_none() {
+            // Distinguish an unsupported count from an unavailable model.
+            self.get_images_engine()?;
+        }
+        Ok(selection)
+    }
+
     pub fn get_videos_engine(&self) -> Result<OpenAIVideosStreamingEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.videos_engine.clone())
             .ok_or_else(|| self.engine_error(self.has_videos_engine()))
@@ -635,6 +776,13 @@ impl Model {
     pub fn get_audios_engine(&self) -> Result<OpenAIAudiosStreamingEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.audios_engine.clone())
             .ok_or_else(|| self.engine_error(self.has_audios_engine()))
+    }
+
+    pub fn get_transcriptions_engine(
+        &self,
+    ) -> Result<OpenAITranscriptionsStreamingEngine, ModelManagerError> {
+        self.select_worker_set_with(|ws| ws.transcriptions_engine.clone())
+            .ok_or_else(|| self.engine_error(self.has_transcriptions_engine()))
     }
 
     pub fn get_tensor_engine(&self) -> Result<TensorStreamingEngine, ModelManagerError> {
@@ -684,9 +832,78 @@ impl Model {
                         .card()
                         .runtime_config
                         .runtime_flag_enabled(VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY),
+                    supports_content_parts: ws
+                        .supports_runtime_capability(VLLM_GENERATE_CONTENT_PARTS_CAPABILITY),
+                    engine_info: ws
+                        .card()
+                        .runtime_config
+                        .runtime_data
+                        .get(dynamo_model_card::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY)
+                        .cloned()
+                        .unwrap_or_default(),
                 })
         })
         .ok_or_else(|| self.engine_error(self.has_generate_engine_for_capability(capability)))
+    }
+
+    pub(crate) fn get_systemone_execution_selection(
+        &self,
+        required_candidates: usize,
+    ) -> Result<SystemOneExecutionSelection, SystemOneSelectionError> {
+        self.select_worker_set_with_worker_count(
+            |ws| {
+                let backend = ws.card().systemone_backend()?;
+                if required_candidates > backend.max_candidates() {
+                    return None;
+                }
+                self.systemone_execution_inputs(ws)
+            },
+            WorkerSet::decision_worker_count,
+        )
+        .or_else(|| {
+            let has_capable_profile = self.worker_sets.load().values().any(|ws| {
+                ws.card()
+                    .systemone_backend()
+                    .is_some_and(|backend| required_candidates <= backend.max_candidates())
+            });
+            if has_capable_profile {
+                return None;
+            }
+            // Preserve canonical validation errors when every advertised profile is too small.
+            self.select_worker_set_with_worker_count(
+                |ws| self.systemone_execution_inputs(ws),
+                WorkerSet::decision_worker_count,
+            )
+        })
+        .ok_or_else(|| {
+            if self
+                .worker_sets
+                .load()
+                .values()
+                .any(|worker_set| worker_set.card().is_systemone_serial_eligible())
+            {
+                SystemOneSelectionError::Unavailable
+            } else {
+                SystemOneSelectionError::Unsupported
+            }
+        })
+    }
+
+    fn systemone_execution_inputs(
+        &self,
+        worker_set: &WorkerSet,
+    ) -> Option<SystemOneExecutionSelection> {
+        let card = worker_set.card();
+        let backend = card.systemone_backend()?;
+        Some(SystemOneExecutionSelection {
+            backend,
+            canonical_model: self.name.clone(),
+            engine: worker_set.generate_engine.clone()?,
+            card: card.clone(),
+            preprocessor: worker_set.systemone_preprocessor.clone()?,
+            admitted_ids: worker_set.decision_admissions().cloned(),
+            lifecycle_cancellation: worker_set.lifecycle_cancellation(),
+        })
     }
 
     // -- Combined engine + parsing options (atomically from one WorkerSet) --
@@ -694,8 +911,82 @@ impl Model {
     pub fn get_chat_engine_with_parsing(
         &self,
     ) -> Result<(OpenAIChatCompletionsStreamingEngine, ParsingOptions), ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.chat_engine.clone().map(|e| (e, ws.parsing_options())))
+        self.get_chat_engine_with_input_policy()
+            .map(|(engine, parsing, _)| (engine, parsing))
+    }
+
+    pub(crate) fn get_chat_engine_with_input_policy(
+        &self,
+    ) -> Result<
+        (
+            OpenAIChatCompletionsStreamingEngine,
+            ParsingOptions,
+            ChatInputPolicy,
+        ),
+        ModelManagerError,
+    > {
+        self.select_worker_set_with(|ws| {
+            ws.chat_engine
+                .clone()
+                .map(|engine| (engine, ws.parsing_options(), ws.input_policy()))
+        })
+        .ok_or_else(|| self.engine_error(self.has_chat_engine()))
+    }
+
+    /// Keep omission aligned with the selected deployment, including its media-processing peers.
+    pub(crate) fn get_chat_engine_with_image_policy(
+        &self,
+    ) -> Result<ChatEngineSelection, ModelManagerError> {
+        self.get_chat_engine_with_image_policy_for_capability(None)?
             .ok_or_else(|| self.engine_error(self.has_chat_engine()))
+    }
+
+    pub(crate) fn get_chat_engine_with_image_policy_for_capability(
+        &self,
+        capability: Option<&str>,
+    ) -> Result<Option<ChatEngineSelection>, ModelManagerError> {
+        if let Some(capability) = capability
+            && !self.has_chat_engine_for_capability(capability)
+        {
+            return if self.has_chat_engine() {
+                Ok(None)
+            } else {
+                Err(self.engine_error(false))
+            };
+        }
+        self.select_worker_set_with_projection(
+            |ws| {
+                if capability.is_some_and(|capability| !ws.supports_runtime_capability(capability))
+                {
+                    return None;
+                }
+                ws.chat_engine
+                    .clone()
+                    .map(|engine| (engine, ws.parsing_options()))
+            },
+            WorkerSet::worker_count,
+            |(engine, parsing_options), selected| ChatEngineSelection {
+                engine,
+                parsing_options,
+                input_policy: selected.input_policy(),
+                omit_images: selected.allows_image_omission(),
+            },
+        )
+        .map(Some)
+        // A capable WorkerSet existed when the filter passed.
+        .ok_or_else(|| self.engine_error(capability.is_some() || self.has_chat_engine()))
+    }
+
+    /// Select a chat engine from a WorkerSet that advertises `capability`.
+    /// `Ok(None)` means chat WorkerSets exist but none advertises it.
+    pub fn get_chat_engine_with_parsing_for_capability(
+        &self,
+        capability: &str,
+    ) -> Result<Option<(OpenAIChatCompletionsStreamingEngine, ParsingOptions)>, ModelManagerError>
+    {
+        Ok(self
+            .get_chat_engine_with_image_policy_for_capability(Some(capability))?
+            .map(|selection| (selection.engine, selection.parsing_options)))
     }
 
     pub fn get_completions_engine_with_parsing(
@@ -722,24 +1013,36 @@ impl Model {
 
     // -- Worker monitoring (aggregated across WorkerSets) --
 
-    /// Get load threshold config from the first WorkerSet with a threshold handle.
-    /// When `config` is Some, updates every handle. WorkerSets may share a handle.
+    /// Get load threshold config from the first WorkerSet with a threshold handle,
+    /// preferring an enabled one. When `config` is Some, updates every handle.
+    /// WorkerSets may share a handle.
     pub fn load_threshold_config(
         &self,
         config: Option<&LoadThresholdConfig>,
     ) -> Option<LoadThresholdConfig> {
-        let mut result = None;
-        for worker_set in self.worker_sets.load().values() {
-            if let Some(ref thresholds) = worker_set.load_thresholds {
-                if let Some(cfg) = config {
-                    thresholds.update(cfg);
-                }
-                if result.is_none() {
-                    result = Some(thresholds.get());
-                }
-            }
+        let worker_sets = self.worker_sets.load();
+        let handles: Vec<_> = worker_sets
+            .values()
+            .filter_map(|worker_set| worker_set.load_thresholds.as_ref())
+            .collect();
+        if let Some(cfg) = config {
+            handles.iter().for_each(|handle| handle.update(cfg));
         }
-        result
+        handles
+            .iter()
+            .find(|handle| handle.is_enabled())
+            .or(handles.first())
+            .map(|handle| handle.get())
+    }
+
+    /// Whether any WorkerSet has an enabled threshold handle.
+    pub(crate) fn accepts_load_thresholds(&self) -> bool {
+        self.worker_sets.load().values().any(|worker_set| {
+            worker_set
+                .load_thresholds
+                .as_ref()
+                .is_some_and(|thresholds| thresholds.is_enabled())
+        })
     }
 
     /// Total worker count across all WorkerSets.
@@ -779,6 +1082,32 @@ impl Model {
     where
         F: Fn(&WorkerSet) -> Option<T>,
     {
+        self.select_worker_set_with_worker_count(extract, WorkerSet::worker_count)
+    }
+
+    fn select_worker_set_with_worker_count<T, F, C>(
+        &self,
+        extract: F,
+        count_workers: C,
+    ) -> Option<T>
+    where
+        F: Fn(&WorkerSet) -> Option<T>,
+        C: Fn(&WorkerSet) -> usize,
+    {
+        self.select_worker_set_with_projection(extract, count_workers, |value, _| value)
+    }
+
+    fn select_worker_set_with_projection<T, U, F, C, M>(
+        &self,
+        extract: F,
+        count_workers: C,
+        project: M,
+    ) -> Option<U>
+    where
+        F: Fn(&WorkerSet) -> Option<T>,
+        C: Fn(&WorkerSet) -> usize,
+        M: Fn(T, &WorkerSet) -> U,
+    {
         // One immutable membership map drives both the readiness filter and
         // candidate eligibility, so a concurrent add/remove can't make us treat a
         // namespace as complete while routing to a set that lost a peer.
@@ -804,24 +1133,24 @@ impl Model {
         // Fast path: single set (same zero-worker filtering as the multi-set path below)
         if snapshot.len() == 1 {
             let ws = snapshot[0];
-            if ws.worker_count() == 0 || !ready_namespaces.contains(ws.namespace()) {
+            if count_workers(ws) == 0 || !ready_namespaces.contains(ws.namespace()) {
                 return None;
             }
-            return extract(ws);
+            return extract(ws).map(|value| project(value, ws));
         }
 
         // Collect eligible sets with their worker counts, skipping sets with no workers or sets in
         // a namespace whose worker set is incomplete.
         // In-process models (no discovery watcher) return count=1, so they always participate.
         // Discovery models with count=0 have no available workers and are skipped.
-        let eligible: Vec<(T, usize)> = snapshot
+        let eligible: Vec<(T, usize, &WorkerSet)> = snapshot
             .iter()
             .filter_map(|&ws| {
-                let count = ws.worker_count();
+                let count = count_workers(ws);
                 if count == 0 || !ready_namespaces.contains(ws.namespace()) {
                     return None;
                 }
-                extract(ws).map(|val| (val, count))
+                extract(ws).map(|val| (val, count, ws))
             })
             .collect();
 
@@ -830,15 +1159,18 @@ impl Model {
         }
 
         if eligible.len() == 1 {
-            return eligible.into_iter().next().map(|(val, _)| val);
+            return eligible
+                .into_iter()
+                .next()
+                .map(|(val, _, ws)| project(val, ws));
         }
 
         // Weighted random selection proportional to worker count
-        let total_weight: usize = eligible.iter().map(|(_, w)| w).sum();
+        let total_weight: usize = eligible.iter().map(|(_, w, _)| w).sum();
         let mut pick = rand::rng().random_range(0..total_weight);
-        for (val, weight) in eligible {
+        for (val, weight, ws) in eligible {
             if pick < weight {
-                return Some(val);
+                return Some(project(val, ws));
             }
             pick -= weight;
         }
@@ -850,18 +1182,87 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_model::runtime_config::{
+    use async_trait::async_trait;
+    use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+    use dynamo_frontend_protocols::{Annotated, worker::llm_backend::LLMEngineOutput};
+    use dynamo_model_card::local_model::runtime_config::{
         VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
     };
-    use crate::model_card::{LoraInfo, ModelDeploymentCard};
-    use crate::protocols::common::preprocessor::PreprocessedRequest;
-    use crate::protocols::{Annotated, common::llm_backend::LLMEngineOutput};
-    use async_trait::async_trait;
+    use dynamo_model_card::model_card::{LoraInfo, ModelDeploymentCard};
     use dynamo_runtime::engine::AsyncEngine;
     use dynamo_runtime::pipeline::{Error, ManyOut, SingleIn};
     use tokio::sync::watch;
 
     struct StubGenerateEngine;
+
+    struct StubImageEngine;
+
+    #[async_trait]
+    impl
+        AsyncEngine<
+            SingleIn<dynamo_frontend_protocols::openai::images::NvCreateImageRequest>,
+            ManyOut<Annotated<dynamo_frontend_protocols::openai::images::NvImagesResponse>>,
+            Error,
+        > for StubImageEngine
+    {
+        async fn generate(
+            &self,
+            _: SingleIn<dynamo_frontend_protocols::openai::images::NvCreateImageRequest>,
+        ) -> Result<
+            ManyOut<Annotated<dynamo_frontend_protocols::openai::images::NvImagesResponse>>,
+            Error,
+        > {
+            unreachable!("selection must not generate images")
+        }
+    }
+
+    /// Selection must carry the chosen set's admission snapshot into dispatch.
+    #[test]
+    fn image_edits_select_only_compatible_ready_sets_and_snapshot_membership() {
+        use super::super::image_edits::ImageEditAdmission;
+        let model = Model::new("served-alias".into());
+        let legacy_engine: OpenAIImagesStreamingEngine = Arc::new(StubImageEngine);
+        let upgraded_engine: OpenAIImagesStreamingEngine = Arc::new(StubImageEngine);
+        let mut legacy = WorkerSet::new(
+            "legacy".into(),
+            "same".into(),
+            ModelDeploymentCard::default(),
+        );
+        legacy.images_engine = Some(legacy_engine);
+        model.add_worker_set("legacy".into(), Arc::new(legacy));
+        let (tx, rx) = watch::channel(vec![1, 2]);
+        let admission = Arc::new(ImageEditAdmission::new(rx.clone()));
+        admission.replace([(1, 4), (2, 4), (99, 0)].into_iter());
+        let mut upgraded = WorkerSet::new(
+            "upgraded".into(),
+            "same".into(),
+            ModelDeploymentCard::default(),
+        );
+        upgraded.images_engine = Some(upgraded_engine.clone());
+        upgraded.image_edit_admission = Some(admission.clone());
+        upgraded.set_instance_watcher(rx);
+        model.add_worker_set("upgraded".into(), Arc::new(upgraded));
+        for _ in 0..20 {
+            let selected = model.select_image_edit_engine(4).unwrap().unwrap();
+            assert!(Arc::ptr_eq(&selected.engine, &upgraded_engine));
+            assert_eq!(
+                selected.snapshot.unwrap().worker_ids,
+                [1, 2].into_iter().collect()
+            );
+        }
+        assert!(model.select_image_edit_engine(5).unwrap().is_none());
+        // A legacy join disables multi-image requests for this entire set, even
+        // though the upgraded members still advertise four images.
+        tx.send_replace(vec![1, 2, 3]);
+        assert!(model.select_image_edit_engine(2).unwrap().is_none());
+        assert!(model.select_image_edit_engine(1).unwrap().is_some());
+        tx.send_replace(vec![1]);
+        assert!(model.select_image_edit_engine(4).unwrap().is_some());
+        tx.send_replace(vec![]);
+        assert!(model.select_image_edit_engine(2).unwrap().is_none());
+        model.remove_worker_set("legacy");
+        assert!(model.select_image_edit_engine(1).is_err());
+    }
 
     #[async_trait]
     impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
@@ -1082,6 +1483,68 @@ mod tests {
         assert!(model.get_generate_engine().is_err());
     }
 
+    struct StubChatEngine;
+
+    #[async_trait]
+    impl AsyncEngine<SingleIn<dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest>,
+        ManyOut<Annotated<dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse>>, Error> for StubChatEngine {
+        async fn generate(&self, _: SingleIn<dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest>)
+            -> Result<ManyOut<Annotated<dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse>>, Error> {
+            unreachable!("selection must not generate")
+        }
+    }
+
+    #[test]
+    fn chat_selection_keeps_engine_parsing_and_input_policy_atomic() {
+        let model = Model::new("chat-policy".into());
+        let make_set = |namespace: &str, native: bool| {
+            let mut card = ModelDeploymentCard::default();
+            card.worker_type = Some(crate::worker_type::WorkerType::Aggregated);
+            card.runtime_config.tool_call_parser = native.then(|| "mistral".into());
+            let mut set = WorkerSet::new(namespace.into(), namespace.into(), card);
+            let engine: OpenAIChatCompletionsStreamingEngine = Arc::new(StubChatEngine);
+            set.chat_engine = Some(engine.clone());
+            let policy = if native {
+                ChatInputPolicy::Mistral
+            } else {
+                ChatInputPolicy::Standard
+            };
+            set.set_input_policy(policy.clone());
+            let (tx, rx) = watch::channel(vec![1]);
+            set.set_instance_watcher(rx);
+            (Arc::new(set), engine, policy, tx)
+        };
+        let (standard, standard_engine, standard_policy, standard_tx) = make_set("standard", false);
+        let (native, native_engine, native_policy, native_tx) = make_set("native", true);
+        model.add_worker_set("standard".into(), standard);
+        model.add_worker_set("native".into(), native);
+        for native_active in [false, true] {
+            standard_tx.send_replace(if native_active { vec![] } else { vec![1] });
+            native_tx.send_replace(if native_active { vec![2] } else { vec![] });
+            let (engine, parsing, policy) = model.get_chat_engine_with_input_policy().unwrap();
+            assert!(Arc::ptr_eq(
+                &engine,
+                if native_active {
+                    &native_engine
+                } else {
+                    &standard_engine
+                }
+            ));
+            assert_eq!(
+                policy,
+                if native_active {
+                    native_policy.clone()
+                } else {
+                    standard_policy.clone()
+                }
+            );
+            assert_eq!(
+                parsing.tool_call_parser.as_deref(),
+                native_active.then_some("mistral")
+            );
+        }
+    }
+
     #[test]
     fn test_generate_engine_selection_keeps_worker_set_metadata_atomic() {
         let model = Model::new("generate-model".to_string());
@@ -1111,6 +1574,430 @@ mod tests {
         assert_eq!(selection_b.kv_cache_block_size, 32);
         assert_eq!(selection_b.lora_name.as_deref(), Some("adapter-b"));
         assert!(selection_b.tower_connector_lora_enabled);
+    }
+
+    #[test]
+    fn chat_capability_selection_skips_worker_sets_without_the_flag() {
+        use dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY;
+        let chat_set = |namespace: &str, flagged: bool| {
+            let mut card = ModelDeploymentCard::default();
+            card.worker_type = Some(crate::worker_type::WorkerType::Aggregated);
+            card.runtime_config
+                .runtime_data
+                .insert(JSON_MULTIMODAL_CAPABILITY.to_string(), flagged.into());
+            let mut ws = WorkerSet::new(namespace.to_string(), format!("{namespace}-sum"), card);
+            ws.chat_engine = Some(make_test_chat_engine());
+            Arc::new(ws)
+        };
+        let model = Model::new("custom".to_string());
+        assert!(matches!(
+            model.get_chat_engine_with_parsing_for_capability(JSON_MULTIMODAL_CAPABILITY),
+            Err(ModelManagerError::ModelNotFound(_))
+        ));
+
+        assert!(matches!(
+            model
+                .get_chat_engine_with_image_policy_for_capability(Some(JSON_MULTIMODAL_CAPABILITY)),
+            Err(ModelManagerError::ModelNotFound(_))
+        ));
+        model.add_worker_set("text".to_string(), chat_set("text", false));
+        assert!(
+            model
+                .get_chat_engine_with_parsing_for_capability(JSON_MULTIMODAL_CAPABILITY)
+                .unwrap()
+                .is_none()
+        );
+
+        assert!(
+            model
+                .get_chat_engine_with_image_policy_for_capability(Some(JSON_MULTIMODAL_CAPABILITY))
+                .unwrap()
+                .is_none()
+        );
+        let mut idle = WorkerSet::new("idle".to_string(), "idle-sum".to_string(), {
+            let mut card = ModelDeploymentCard::default();
+            card.runtime_config
+                .runtime_data
+                .insert(JSON_MULTIMODAL_CAPABILITY.to_string(), true.into());
+            card
+        });
+        let (_idle_tx, idle_rx) = watch::channel::<Vec<u64>>(vec![]);
+        idle.set_instance_watcher(idle_rx);
+        idle.chat_engine = Some(make_test_chat_engine());
+        model.add_worker_set("idle".to_string(), Arc::new(idle));
+        assert!(matches!(
+            model.get_chat_engine_with_parsing_for_capability(JSON_MULTIMODAL_CAPABILITY),
+            Err(ModelManagerError::ModelUnavailable(_))
+        ));
+
+        assert!(matches!(
+            model
+                .get_chat_engine_with_image_policy_for_capability(Some(JSON_MULTIMODAL_CAPABILITY)),
+            Err(ModelManagerError::ModelUnavailable(_))
+        ));
+        let flagged = chat_set("vllm", true);
+        let flagged_engine = flagged.chat_engine.clone().unwrap();
+        model.add_worker_set("vllm".to_string(), flagged);
+        for _ in 0..32 {
+            let (engine, _) = model
+                .get_chat_engine_with_parsing_for_capability(JSON_MULTIMODAL_CAPABILITY)
+                .unwrap()
+                .unwrap();
+            assert!(Arc::ptr_eq(&engine, &flagged_engine));
+            let selected = model
+                .get_chat_engine_with_image_policy_for_capability(Some(JSON_MULTIMODAL_CAPABILITY))
+                .unwrap()
+                .unwrap();
+            assert!(Arc::ptr_eq(&selected.engine, &flagged_engine));
+            assert!(
+                !selected.omit_images,
+                "unknown modalities must preserve images"
+            );
+        }
+    }
+
+    #[test]
+    fn max_logprobs_is_the_smallest_limit_among_admitted_workers() {
+        use dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS;
+        use dynamo_model_card::local_model::runtime_config::MAX_LOGPROBS_RUNTIME_KEY;
+        let card = |published: Option<serde_json::Value>| {
+            let mut card = ModelDeploymentCard::default();
+            if let Some(published) = published {
+                card.runtime_config
+                    .runtime_data
+                    .insert(MAX_LOGPROBS_RUNTIME_KEY.to_string(), published);
+            }
+            card
+        };
+        let set = |namespace: &str, published: Option<serde_json::Value>, decode: bool| {
+            let mut ws = WorkerSet::new(
+                namespace.to_string(),
+                format!("{namespace}-sum"),
+                card(published),
+            );
+            if decode {
+                ws.chat_engine = Some(make_test_chat_engine());
+            }
+            Arc::new(ws)
+        };
+
+        // What one worker's card publishes. The request fields are u8, so a
+        // larger limit saturates. Anything but a non-negative integer counts
+        // as not published.
+        assert_eq!(set("a", None, true).max_logprobs(), MAX_TOP_LOGPROBS);
+        assert_eq!(set("a", Some(32.into()), true).max_logprobs(), 32);
+        assert_eq!(set("a", Some(151_936.into()), true).max_logprobs(), u8::MAX);
+        for malformed in [serde_json::json!("32"), serde_json::json!(-1)] {
+            assert_eq!(
+                set("a", Some(malformed), true).max_logprobs(),
+                MAX_TOP_LOGPROBS
+            );
+        }
+
+        // Within a set the smallest admitted worker wins, and a worker that
+        // publishes nothing counts as the default. A LoRA adapter served
+        // through the set follows it.
+        let raised = set("raised", Some(32.into()), true);
+        let mut adapter_card = ModelDeploymentCard::with_name_only("adapter");
+        adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
+            name: "adapter".to_string(),
+            max_gpu_lora_count: None,
+        });
+        let adapter = raised.adapter_view(adapter_card);
+        raised.update_max_logprobs([card(Some(32.into())), card(None)].iter());
+        assert_eq!(raised.max_logprobs(), MAX_TOP_LOGPROBS);
+        assert_eq!(adapter.max_logprobs(), MAX_TOP_LOGPROBS);
+        raised.update_max_logprobs([card(Some(32.into()))].iter());
+        assert_eq!(raised.max_logprobs(), 32);
+        assert_eq!(adapter.max_logprobs(), 32);
+
+        // Across a model's sets the smallest limit wins too. A prefill set
+        // counts: it receives the same request.
+        let model = Model::new("logprobs".to_string());
+        assert_eq!(model.max_logprobs(), MAX_TOP_LOGPROBS);
+        model.add_worker_set("raised".to_string(), raised);
+        assert_eq!(model.max_logprobs(), 32);
+        model.add_worker_set("higher".to_string(), set("higher", Some(64.into()), true));
+        assert_eq!(model.max_logprobs(), 32);
+        model.add_worker_set("prefill".to_string(), set("prefill", Some(5.into()), false));
+        assert_eq!(model.max_logprobs(), 5);
+    }
+
+    fn systemone_worker_set(
+        namespace: &str,
+        configure: impl FnOnce(&mut ModelDeploymentCard),
+    ) -> (Arc<WorkerSet>, watch::Sender<Vec<u64>>) {
+        let mut card = ModelDeploymentCard::load_from_disk(
+            "tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.worker_type = Some(crate::worker_type::WorkerType::Aggregated);
+        card.runtime_config.runtime_data.insert(
+            dynamo_model_card::local_model::runtime_config::SGLANG_GENERATE_CAPABILITY.to_string(),
+            true.into(),
+        );
+        card.runtime_config
+            .runtime_data
+            .insert("sglang_systemone_serial_v1".to_string(), true.into());
+        card.runtime_config.max_num_seqs = Some(1);
+        configure(&mut card);
+        let preprocessor = OpenAIPreprocessor::new(card.clone()).unwrap();
+        let mut worker_set = WorkerSet::new(namespace.to_string(), namespace.to_string(), card);
+        worker_set.generate_engine = Some(Arc::new(StubGenerateEngine));
+        worker_set.systemone_preprocessor = Some(preprocessor);
+        let (worker_tx, worker_rx) = watch::channel(vec![1]);
+        worker_set.set_instance_watcher(worker_rx);
+        (Arc::new(worker_set), worker_tx)
+    }
+
+    #[test]
+    fn systemone_selection_keeps_engine_card_and_assets_atomic() {
+        let model = Model::new("scoring-model".to_string());
+        let (worker_set_a, workers_a) = systemone_worker_set("ns-a", |card| {
+            card.kv_cache_block_size = 16;
+        });
+        let (worker_set_b, workers_b) = systemone_worker_set("ns-b", |card| {
+            card.kv_cache_block_size = 32;
+        });
+        workers_b.send(vec![]).unwrap();
+        model.add_worker_set("ns-a".to_string(), worker_set_a.clone());
+        model.add_worker_set("ns-b".to_string(), worker_set_b.clone());
+        let selection_a = model.get_systemone_execution_selection(2).unwrap();
+        assert!(Arc::ptr_eq(
+            &selection_a.engine,
+            worker_set_a.generate_engine.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &selection_a.preprocessor,
+            worker_set_a.systemone_preprocessor.as_ref().unwrap()
+        ));
+        assert_eq!(selection_a.card.kv_cache_block_size, 16);
+        assert_eq!(selection_a.canonical_model, "scoring-model");
+
+        workers_a.send(vec![]).unwrap();
+        workers_b.send(vec![2]).unwrap();
+        let selection_b = model.get_systemone_execution_selection(2).unwrap();
+        assert!(Arc::ptr_eq(
+            &selection_b.engine,
+            worker_set_b.generate_engine.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &selection_b.preprocessor,
+            worker_set_b.systemone_preprocessor.as_ref().unwrap()
+        ));
+        assert_eq!(selection_b.card.kv_cache_block_size, 32);
+        assert_eq!(selection_a.card.kv_cache_block_size, 16);
+    }
+
+    #[test]
+    fn incomplete_vllm_flag_cannot_change_a_selected_sglang_backend() {
+        let model = Model::new("scoring-model".into());
+        let (workers, _tx) = systemone_worker_set("ns", |card| {
+            card.runtime_config
+                .runtime_data
+                .insert("vllm_causal_decision_v1".into(), true.into());
+        });
+        model.add_worker_set("ns".into(), workers);
+        let selected = model.get_systemone_execution_selection(2).unwrap();
+        assert_eq!(
+            selected.backend,
+            dynamo_model_card::model_card::ScoringBackend::Sglang
+        );
+    }
+
+    #[test]
+    fn systemone_selection_distinguishes_unsupported_from_unavailable() {
+        let unsupported: [fn(&mut ModelDeploymentCard); 9] = [
+            |card| {
+                card.runtime_config
+                    .runtime_data
+                    .remove("sglang_systemone_serial_v1");
+            },
+            |card| {
+                card.runtime_config.max_num_seqs = None;
+            },
+            |card| {
+                card.runtime_config.max_num_seqs = Some(2);
+            },
+            |card| {
+                card.runtime_config.runtime_data.remove(
+                    dynamo_model_card::local_model::runtime_config::SGLANG_GENERATE_CAPABILITY,
+                );
+            },
+            |card| {
+                card.worker_type = None;
+            },
+            |card| {
+                card.worker_type = Some(crate::worker_type::WorkerType::Prefill);
+            },
+            |card| {
+                card.lora = Some(LoraInfo {
+                    name: "adapter".to_string(),
+                    max_gpu_lora_count: None,
+                });
+            },
+            |card| {
+                card.needs = vec![vec![crate::worker_type::WorkerType::Prefill]];
+            },
+            |card| {
+                card.runtime_config
+                    .runtime_data
+                    .insert("spec_decode".to_string(), serde_json::json!({}));
+            },
+        ];
+        for configure in unsupported {
+            let model = Model::new("scoring-model".to_string());
+            let (worker_set, _workers) = systemone_worker_set("ns", configure);
+            model.add_worker_set("ns".to_string(), worker_set);
+            assert!(matches!(
+                model.get_systemone_execution_selection(2),
+                Err(SystemOneSelectionError::Unsupported)
+            ));
+        }
+        let model = Model::new("scoring-model".to_string());
+        let (mut worker_set, _workers) = systemone_worker_set("ns", |_| {});
+        Arc::get_mut(&mut worker_set)
+            .unwrap()
+            .systemone_preprocessor = None;
+        model.add_worker_set("ns".to_string(), worker_set);
+        assert!(matches!(
+            model.get_systemone_execution_selection(2),
+            Err(SystemOneSelectionError::Unavailable)
+        ));
+        let model = Model::new("scoring-model".to_string());
+        let (mut worker_set, _workers) = systemone_worker_set("ns", |_| {});
+        Arc::get_mut(&mut worker_set).unwrap().generate_engine = None;
+        model.add_worker_set("ns".to_string(), worker_set);
+        assert!(matches!(
+            model.get_systemone_execution_selection(2),
+            Err(SystemOneSelectionError::Unavailable)
+        ));
+        let model = Model::new("scoring-model".to_string());
+        let (worker_set, workers) = systemone_worker_set("ns", |_| {});
+        workers.send(vec![]).unwrap();
+        model.add_worker_set("ns".to_string(), worker_set);
+        assert!(matches!(
+            model.get_systemone_execution_selection(2),
+            Err(SystemOneSelectionError::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn systemone_selection_ignores_unrelated_card_migration_limit() {
+        let model = Model::new("scoring-model".to_string());
+        let (worker_set, _workers) = systemone_worker_set("ns", |card| {
+            card.migration_limit = 1;
+        });
+        model.add_worker_set("ns".to_string(), worker_set);
+        assert!(model.get_systemone_execution_selection(2).is_ok());
+    }
+
+    #[test]
+    fn systemone_retained_selection_rejects_lifecycle_retirement() {
+        let model = Model::new("scoring-model".to_string());
+        let (mut workers, _tx) = systemone_worker_set("ns", |_| {});
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        Arc::get_mut(&mut workers)
+            .unwrap()
+            .set_lifecycle_cancellation(cancellation.clone());
+        model.add_worker_set("ns".to_string(), workers);
+        let selection = model.get_systemone_execution_selection(2).unwrap();
+        assert_eq!(selection.validate_dispatch(Some(1)), Ok(()));
+        cancellation.cancel();
+        assert_eq!(
+            selection.validate_dispatch(Some(1)),
+            Err(SystemOneSelectionError::Unavailable)
+        );
+        assert!(matches!(
+            model.get_systemone_execution_selection(2),
+            Err(SystemOneSelectionError::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn systemone_in_process_selection_does_not_require_discovery_admissions() {
+        let model = Model::new("scoring-model".to_string());
+        let (registered, _tx) = systemone_worker_set("ns", |_| {});
+        let mut local = WorkerSet::new(
+            "local".to_string(),
+            "local".to_string(),
+            registered.card().clone(),
+        );
+        local.generate_engine = registered.generate_engine.clone();
+        local.systemone_preprocessor = registered.systemone_preprocessor.clone();
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        local.set_lifecycle_cancellation(cancellation.clone());
+        assert_eq!(local.decision_worker_count(), 1);
+        model.add_worker_set("local".to_string(), Arc::new(local));
+        let selection = model.get_systemone_execution_selection(2).unwrap();
+        assert!(selection.admitted_ids.is_none());
+        assert_eq!(selection.validate_dispatch(None), Ok(()));
+        cancellation.cancel();
+        assert_eq!(
+            selection.validate_dispatch(None),
+            Err(SystemOneSelectionError::Unavailable)
+        );
+    }
+
+    #[tokio::test]
+    async fn systemone_selection_excludes_discovered_but_unadmitted_workers() {
+        use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+
+        let runtime = Runtime::from_current().unwrap();
+        let distributed =
+            DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+                .await
+                .unwrap();
+        let component = distributed
+            .namespace("decision-admission-test".to_string())
+            .unwrap()
+            .component("workers".to_string())
+            .unwrap();
+        let model = Model::new("scoring-model".to_string());
+        let (mut unadmitted, discovered) = systemone_worker_set("ns-a", |_| {});
+        let (admitted_tx, admitted_rx) = watch::channel(Vec::new());
+        let selected_card = Arc::new(unadmitted.card().clone());
+        Arc::get_mut(&mut unadmitted).unwrap().set_topology_target(
+            super::super::worker_set::CommittedWorkerSetTarget {
+                endpoint: component.endpoint("generate".to_string()),
+                group: "group-a".to_string(),
+                generation: 1,
+                card: selected_card,
+                admitted_ids: admitted_rx,
+                excludes_images: false,
+            },
+        );
+        model.add_worker_set("ns-a".to_string(), unadmitted);
+        assert!(matches!(
+            model.get_systemone_execution_selection(2),
+            Err(SystemOneSelectionError::Unavailable)
+        ));
+        let (available, _available_tx) = systemone_worker_set("ns-b", |_| {});
+        model.add_worker_set("ns-b".to_string(), available.clone());
+        let selection = model.get_systemone_execution_selection(2).unwrap();
+        assert!(Arc::ptr_eq(
+            &selection.engine,
+            available.generate_engine.as_ref().unwrap()
+        ));
+        admitted_tx.send(vec![1, 2]).unwrap();
+        let workers = model.get_worker_set("ns-a").unwrap();
+        assert_eq!(workers.worker_count(), 1);
+        assert_eq!(workers.decision_worker_count(), 1);
+        admitted_tx.send(vec![2]).unwrap();
+        assert_eq!(workers.decision_worker_count(), 0);
+        admitted_tx.send(vec![1]).unwrap();
+        assert_eq!(workers.decision_worker_count(), 1);
+        drop(discovered);
+        assert_eq!(workers.decision_worker_count(), 0);
+        drop(admitted_tx);
+        assert_eq!(workers.decision_worker_count(), 0);
+        let selection = model.get_systemone_execution_selection(2).unwrap();
+        assert!(Arc::ptr_eq(
+            &selection.engine,
+            available.generate_engine.as_ref().unwrap()
+        ));
+        runtime.shutdown();
     }
 
     fn make_realtime_worker_set(namespace: &str) -> Arc<WorkerSet> {
@@ -1240,7 +2127,7 @@ mod tests {
         let mut ws = WorkerSet::new(
             namespace.to_string(),
             "abc".to_string(),
-            crate::model_card::ModelDeploymentCard::default(),
+            dynamo_model_card::model_card::ModelDeploymentCard::default(),
         );
         let pr = PrefillRouter::disabled(
             std::sync::Arc::new(crate::discovery::ModelManager::new()),
@@ -1896,7 +2783,7 @@ mod tests {
         let mut ws = WorkerSet::new(
             "ns1".to_string(),
             "abc".to_string(),
-            crate::model_card::ModelDeploymentCard::default(),
+            dynamo_model_card::model_card::ModelDeploymentCard::default(),
         );
         // Keep the sender bound for the duration of the test so the watcher
         // doesn't close.
@@ -1919,7 +2806,7 @@ mod tests {
         let mut ws = WorkerSet::new(
             "ns1".to_string(),
             "abc".to_string(),
-            crate::model_card::ModelDeploymentCard::default(),
+            dynamo_model_card::model_card::ModelDeploymentCard::default(),
         );
         ws.chat_engine = Some(make_test_chat_engine());
         model.add_worker_set("ns1".to_string(), Arc::new(ws));
@@ -1929,7 +2816,7 @@ mod tests {
 
     /// Build a chat completions engine backed by the in-tree echo engine.
     fn make_test_chat_engine()
-    -> crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine {
+    -> dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine{
         Arc::new(crate::engines::StreamingEngineAdapter::new(
             crate::engines::make_echo_engine(),
         ))
@@ -2048,5 +2935,229 @@ mod tests {
             !model.is_ready_to_serve(),
             "only an incomplete namespace remains: not ready to serve"
         );
+    }
+
+    #[tokio::test]
+    async fn image_omission_follows_selected_deployment_and_pipeline_peers() {
+        use crate::discovery::{CommittedWorkerSetTarget, WorkerSetTarget};
+        use crate::kv_router::prefill_router::PrefillRouterLifecycle;
+        use crate::kv_router::{EncoderRouter, PrefillRouter};
+        use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
+        use dynamo_runtime::distributed::DistributedConfig;
+        use dynamo_runtime::pipeline::network::Ingress;
+        use dynamo_runtime::{DistributedRuntime, Runtime};
+
+        let model = Model::new("test".into());
+        let text_engine = make_test_chat_engine();
+        let vision_engine = make_test_chat_engine();
+        let runtime = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let component = runtime
+            .namespace("text".to_string())
+            .unwrap()
+            .component("workers".to_string())
+            .unwrap();
+        let (_activation_tx, activation_rx) = tokio::sync::oneshot::channel();
+        let prefill = PrefillRouter::new(
+            activation_rx,
+            Arc::new(crate::discovery::ModelManager::new()),
+            dynamo_runtime::pipeline::RouterMode::RoundRobin,
+            1,
+            None,
+            None,
+            None,
+            crate::session_affinity::SessionAffinityMode::Hard,
+            "test".to_string(),
+            "text".to_string(),
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let encoder = EncoderRouter::new("test".into(), "text".into());
+        let make_set = |namespace: &str, modalities: Option<Vec<&str>>, worker_type| {
+            let mut card = ModelDeploymentCard::with_name_only("test");
+            card.worker_type = Some(worker_type);
+            card.runtime_config.runtime_data.insert(
+                dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY.into(),
+                (namespace == "text").into(),
+            );
+            if let Some(modalities) = modalities {
+                card.runtime_config.runtime_data.insert(
+                    SUPPORTED_INPUT_MODALITIES.into(),
+                    serde_json::json!(modalities),
+                );
+            }
+            WorkerSet::new(namespace.into(), card.mdcsum().to_string(), card)
+        };
+        let mut text = make_set("text", Some(vec!["text"]), WorkerType::Aggregated);
+        let (text_workers, text_workers_rx) = watch::channel(vec![1]);
+        text.set_instance_watcher(text_workers_rx);
+        text.chat_engine = Some(text_engine.clone());
+        text.set_input_policy(ChatInputPolicy::Mistral);
+        text.prefill_router = Some(prefill.clone());
+        text.encoder_router = Some(encoder.clone());
+        model.add_worker_set("text".into(), Arc::new(text));
+        assert!(
+            model
+                .get_chat_engine_with_image_policy()
+                .unwrap()
+                .omit_images
+        );
+        let mut vision = make_set("vision", Some(vec!["image"]), WorkerType::Aggregated);
+        let (vision_workers, vision_workers_rx) = watch::channel(vec![2]);
+        vision.set_instance_watcher(vision_workers_rx);
+        vision.chat_engine = Some(vision_engine.clone());
+        model.add_worker_set("vision".into(), Arc::new(vision));
+        let selected = model
+            .get_chat_engine_with_image_policy_for_capability(Some(
+                dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&selected.engine, &text_engine));
+        assert!(selected.omit_images);
+        assert_eq!(selected.input_policy, ChatInputPolicy::Mistral);
+        for (text_ids, vision_ids, text_selected) in
+            [(vec![1], vec![], true), (vec![], vec![2], false)]
+        {
+            text_workers.send_replace(text_ids);
+            vision_workers.send_replace(vision_ids);
+            let selected = model.get_chat_engine_with_image_policy().unwrap();
+            let expected_engine = if text_selected {
+                &text_engine
+            } else {
+                &vision_engine
+            };
+            assert!(Arc::ptr_eq(&selected.engine, expected_engine));
+            assert_eq!(selected.omit_images, text_selected);
+            assert_eq!(
+                selected.input_policy == ChatInputPolicy::Mistral,
+                text_selected
+            );
+        }
+        text_workers.send_replace(vec![1]);
+        model.remove_worker_set("vision");
+
+        let mut inactive = make_set("text", Some(vec!["image"]), WorkerType::Aggregated);
+        inactive.chat_engine = Some(vision_engine.clone());
+        let (_workers_tx, workers_rx) = watch::channel(Vec::new());
+        inactive.set_instance_watcher(workers_rx);
+        model.add_worker_set("text:idle".into(), Arc::new(inactive));
+        assert!(
+            model
+                .get_chat_engine_with_image_policy()
+                .unwrap()
+                .omit_images
+        );
+
+        for (index, (role, modalities, omit_images)) in [
+            (WorkerType::Prefill, Some(vec!["text"]), true),
+            (WorkerType::Prefill, Some(vec!["image"]), false),
+            (WorkerType::Prefill, None, false),
+            (WorkerType::Encode, Some(vec!["text"]), true),
+            (WorkerType::Encode, Some(vec!["image"]), false),
+            (WorkerType::Encode, None, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let peer = make_set("text", modalities, role);
+            let endpoint = component.endpoint(format!("peer-{index}"));
+            let worker = endpoint
+                .endpoint_builder()
+                .handler(Ingress::for_engine(Arc::new(StubGenerateEngine)).unwrap())
+                .start_with_registration()
+                .await
+                .unwrap();
+            let worker_id = worker.instance().id();
+            let (_admitted_tx, admitted_ids) = watch::channel(vec![worker_id]);
+            let group = format!("peer-{index}");
+            let endpoint_id = endpoint.id();
+            let target = WorkerSetTarget::Committed(CommittedWorkerSetTarget {
+                endpoint,
+                group: group.clone(),
+                generation: 1,
+                card: Arc::new(peer.card().clone()),
+                admitted_ids,
+                excludes_images: omit_images,
+            });
+            model.add_worker_set("text:peer".into(), Arc::new(peer));
+            assert!(
+                model
+                    .get_chat_engine_with_image_policy()
+                    .unwrap()
+                    .omit_images
+            );
+            match role {
+                WorkerType::Prefill => prefill.set_target(Some(target)),
+                WorkerType::Encode => encoder.set_target(Some(target)),
+                _ => unreachable!(),
+            }
+            // The current-thread runtime has not run asynchronous activation yet.
+            assert!(
+                !model
+                    .get_chat_engine_with_image_policy()
+                    .unwrap()
+                    .omit_images,
+                "a pending {role:?} target must preserve images"
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let available = match role {
+                        WorkerType::Prefill => {
+                            prefill.available_worker_ids_for(&group, &endpoint_id)
+                        }
+                        WorkerType::Encode => {
+                            encoder.available_worker_ids_for(&group, &endpoint_id)
+                        }
+                        _ => unreachable!(),
+                    };
+                    if available.is_some_and(|ids| ids.contains(&worker_id)) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("committed peer target must become active");
+            assert_eq!(
+                model
+                    .get_chat_engine_with_image_policy()
+                    .unwrap()
+                    .omit_images,
+                omit_images,
+                "the selected active {role:?} target determines image omission"
+            );
+            model.remove_worker_set("text:peer");
+            prefill.set_target(None);
+            encoder.set_target(None);
+        }
+    }
+
+    #[test]
+    fn input_modality_support_preserves_unknown_or_malformed_metadata() {
+        use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
+        for (values, expected) in [
+            (None, false),
+            (Some(serde_json::json!([])), false),
+            (Some(serde_json::json!(["text"])), true),
+            (Some(serde_json::json!(["text", "audio"])), true),
+            (Some(serde_json::json!(["text", "image"])), false),
+            (Some(serde_json::json!(["text", "unknown"])), false),
+            (Some(serde_json::json!(["text", 7])), false),
+            (Some(serde_json::json!("text")), false),
+        ] {
+            let mut card = ModelDeploymentCard::with_name_only("test");
+            if let Some(value) = values {
+                card.runtime_config
+                    .runtime_data
+                    .insert(SUPPORTED_INPUT_MODALITIES.into(), value);
+            }
+            let set = WorkerSet::new("pipeline".into(), card.mdcsum().to_string(), card);
+            assert_eq!(set.allows_image_omission(), expected);
+        }
     }
 }

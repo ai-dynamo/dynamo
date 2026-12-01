@@ -25,9 +25,10 @@ pub mod kserve_test {
     pub mod inference {
         tonic::include_proto!("inference");
     }
-    use dynamo_llm::model_card::ModelDeploymentCard;
-    use dynamo_llm::model_type::{ModelInput, ModelType};
-    use dynamo_llm::protocols::tensor;
+    use dynamo_frontend_protocols::tensor;
+    use dynamo_model_card::model_card::ModelDeploymentCard;
+    use dynamo_model_card::model_type::{ModelInput, ModelType};
+    use dynamo_model_card::tensor_model;
     use inference::grpc_inference_service_client::GrpcInferenceServiceClient;
     use inference::{
         DataType, ModelConfigRequest, ModelInferRequest, ModelInferResponse, ModelMetadataRequest,
@@ -36,9 +37,7 @@ pub mod kserve_test {
 
     use anyhow::Error;
     use async_stream::stream;
-    use dynamo_llm::grpc::service::kserve::KserveService;
-    use dynamo_llm::grpc::service::kserve::inference as kserve_inference;
-    use dynamo_llm::protocols::{
+    use dynamo_frontend_protocols::{
         Annotated,
         openai::{
             chat_completions::{
@@ -48,6 +47,8 @@ pub mod kserve_test {
         },
         tensor::{NvCreateTensorRequest, NvCreateTensorResponse},
     };
+    use dynamo_llm::grpc::service::kserve::KserveService;
+    use dynamo_llm::grpc::service::kserve::inference as kserve_inference;
     use dynamo_runtime::{
         CancellationToken,
         pipeline::{
@@ -105,6 +106,8 @@ pub mod kserve_test {
         ) -> Result<ManyOut<Annotated<NvCreateCompletionResponse>>, Error> {
             let (request, context) = request.transfer(());
             let ctx = context.context();
+            assert!(uuid::Uuid::parse_str(ctx.id()).is_ok());
+            assert_ne!(Some(ctx.id()), request.inner.user.as_deref());
 
             // let generator = NvCreateChatCompletionStreamResponse::generator(request.model.clone());
             let generator = request.response_generator(ctx.id().to_string());
@@ -226,6 +229,8 @@ pub mod kserve_test {
             // name "repeat", if so, send the same response as many time as the value of the tensor
             let (request, context) = request.transfer(());
             let ctx = context.context();
+            assert!(uuid::Uuid::parse_str(ctx.id()).is_ok());
+            assert_ne!(Some(ctx.id()), request.id.as_deref());
 
             let repeat_count = request
                 .tensors
@@ -504,16 +509,31 @@ pub mod kserve_test {
         let mut client = get_ready_client(TestPort::InferSuccess as u16, 5).await;
 
         let model_name = "split";
+        let client_id = uuid::Uuid::new_v4().to_string();
         let request = tonic::Request::new(ModelInferRequest {
             model_name: model_name.into(),
             model_version: "1".into(),
-            id: "1234".into(),
+            id: client_id.clone(),
             inputs: vec![text_input.clone()],
             ..Default::default()
         });
 
-        let response = client.model_infer(request).await.unwrap();
-        validate_infer_response(response, model_name);
+        let request = request.into_inner();
+        let mut second_client = client.clone();
+        let (first, second) = timeout(
+            Duration::from_secs(5),
+            futures::future::join(
+                client.model_infer(request.clone()),
+                second_client.model_infer(request),
+            ),
+        )
+        .await
+        .expect("requests sharing a client id must not hang");
+        for response in [first, second] {
+            let response = response.unwrap();
+            assert_eq!(response.get_ref().id, client_id);
+            validate_infer_response(response, model_name);
+        }
 
         // Input data in raw_input_content
         let mut text_input = text_input.clone();
@@ -525,12 +545,13 @@ pub mod kserve_test {
         let request = tonic::Request::new(ModelInferRequest {
             model_name: model_name.into(),
             model_version: "1".into(),
-            id: "1234".into(),
+            id: client_id.clone(),
             inputs: vec![text_input],
             raw_input_contents: vec![serialized_input],
             ..Default::default()
         });
         let response = client.model_infer(request).await.unwrap();
+        assert_eq!(response.get_ref().id, client_id);
         validate_infer_response(response, model_name);
     }
 
@@ -1208,17 +1229,17 @@ pub mod kserve_test {
         let mut card = ModelDeploymentCard::with_name_only("tensor");
         card.model_type = ModelType::TensorBased;
         card.model_input = ModelInput::Tensor;
-        card.tensor_model_config = Some(tensor::TensorModelConfig {
+        card.tensor_model_config = Some(tensor_model::TensorModelConfig {
             name: "tensor".to_string(),
-            inputs: vec![tensor::TensorMetadata {
+            inputs: vec![tensor_model::TensorMetadata {
                 name: "input".to_string(),
-                data_type: tensor::DataType::Int32,
+                data_type: tensor_model::DataType::Int32,
                 shape: vec![3],
                 parameters: Default::default(),
             }],
-            outputs: vec![tensor::TensorMetadata {
+            outputs: vec![tensor_model::TensorMetadata {
                 name: "output".to_string(),
-                data_type: tensor::DataType::Bool,
+                data_type: tensor_model::DataType::Bool,
                 shape: vec![-1],
                 parameters: Default::default(),
             }],
@@ -1249,6 +1270,7 @@ pub mod kserve_test {
         validate_tensor_response(
             response,
             model_name,
+            "1234",
             inputs,
             std::collections::HashMap::new(),
         );
@@ -1307,7 +1329,7 @@ pub mod kserve_test {
         let mut card = ModelDeploymentCard::with_name_only(model_name);
         card.model_type = ModelType::TensorBased;
         card.model_input = ModelInput::Tensor;
-        card.tensor_model_config = Some(tensor::TensorModelConfig {
+        card.tensor_model_config = Some(tensor_model::TensorModelConfig {
             triton_model_config: Some(buf.clone()),
             ..Default::default()
         });
@@ -1354,17 +1376,17 @@ pub mod kserve_test {
         let mut card = ModelDeploymentCard::with_name_only("tensor");
         card.model_type = ModelType::TensorBased;
         card.model_input = ModelInput::Tensor;
-        card.tensor_model_config = Some(tensor::TensorModelConfig {
+        card.tensor_model_config = Some(tensor_model::TensorModelConfig {
             name: "tensor".to_string(),
-            inputs: vec![tensor::TensorMetadata {
+            inputs: vec![tensor_model::TensorMetadata {
                 name: "input".to_string(),
-                data_type: tensor::DataType::Int32,
+                data_type: tensor_model::DataType::Int32,
                 shape: vec![1],
                 parameters: Default::default(),
             }],
-            outputs: vec![tensor::TensorMetadata {
+            outputs: vec![tensor_model::TensorMetadata {
                 name: "output".to_string(),
-                data_type: tensor::DataType::Bool,
+                data_type: tensor_model::DataType::Bool,
                 shape: vec![-1],
                 parameters: Default::default(),
             }],
@@ -1401,7 +1423,7 @@ pub mod kserve_test {
         let mut card = ModelDeploymentCard::with_name_only(model_name);
         card.model_type = ModelType::TensorBased;
         card.model_input = ModelInput::Tensor;
-        card.tensor_model_config = Some(tensor::TensorModelConfig {
+        card.tensor_model_config = Some(tensor_model::TensorModelConfig {
             triton_model_config: Some(vec![1, 2, 3, 4, 5]),
             ..Default::default()
         });
@@ -1514,17 +1536,17 @@ pub mod kserve_test {
         let mut card = ModelDeploymentCard::with_name_only("tensor");
         card.model_type = ModelType::TensorBased;
         card.model_input = ModelInput::Tensor;
-        card.tensor_model_config = Some(tensor::TensorModelConfig {
+        card.tensor_model_config = Some(tensor_model::TensorModelConfig {
             name: "tensor".to_string(),
-            inputs: vec![tensor::TensorMetadata {
+            inputs: vec![tensor_model::TensorMetadata {
                 name: "input".to_string(),
-                data_type: tensor::DataType::Bytes,
+                data_type: tensor_model::DataType::Bytes,
                 shape: vec![1],
                 parameters: Default::default(),
             }],
-            outputs: vec![tensor::TensorMetadata {
+            outputs: vec![tensor_model::TensorMetadata {
                 name: "output".to_string(),
-                data_type: tensor::DataType::Bool,
+                data_type: tensor_model::DataType::Bool,
                 shape: vec![-1],
                 parameters: Default::default(),
             }],
@@ -1592,22 +1614,38 @@ pub mod kserve_test {
         }
 
         let model_name = "tensor";
+        let client_id = uuid::Uuid::new_v4().to_string();
         let inputs = vec![text_input.clone()];
         let request = tonic::Request::new(ModelInferRequest {
             model_name: model_name.into(),
             model_version: "1".into(),
-            id: "1234".into(),
+            id: client_id.clone(),
             inputs: inputs.clone(),
             ..Default::default()
         });
 
-        let response = client.model_infer(request).await.unwrap();
-        validate_tensor_response(
-            response,
-            model_name,
-            inputs,
-            std::collections::HashMap::new(),
-        );
+        let request = request.into_inner();
+        let mut second_client = client.clone();
+        let (first, second) = timeout(
+            Duration::from_secs(5),
+            futures::future::join(
+                client.model_infer(request.clone()),
+                second_client.model_infer(request),
+            ),
+        )
+        .await
+        .expect("requests sharing a client id must not hang");
+        for response in [first, second] {
+            let response = response.unwrap();
+            assert_eq!(response.get_ref().id, client_id);
+            validate_tensor_response(
+                response,
+                model_name,
+                &client_id,
+                inputs.clone(),
+                std::collections::HashMap::new(),
+            );
+        }
 
         // streaming response in model_infer(), expect failure
         let repeat = inference::model_infer_request::InferInputTensor {
@@ -1702,6 +1740,7 @@ pub mod kserve_test {
                     validate_tensor_response(
                         Response::new(response.clone()),
                         model_name,
+                        "1234",
                         inputs.clone(),
                         std::collections::HashMap::from([
                             ("text_input".into(), serialized_text_input.clone()),
@@ -1718,6 +1757,7 @@ pub mod kserve_test {
     fn validate_tensor_response(
         response: Response<ModelInferResponse>,
         model_name: &str,
+        request_id: &str,
         inputs: Vec<inference::model_infer_request::InferInputTensor>,
         expected_raw_outputs: std::collections::HashMap<String, Vec<u8>>,
     ) {
@@ -1733,7 +1773,7 @@ pub mod kserve_test {
         );
         assert_eq!(
             response.get_ref().id,
-            "1234",
+            request_id,
             "Expected response of the same request ID"
         );
         assert_eq!(
@@ -1916,17 +1956,17 @@ pub mod kserve_test {
         let mut tensor_card = ModelDeploymentCard::with_name_only("test_tensor_model");
         tensor_card.model_type = ModelType::TensorBased;
         tensor_card.model_input = ModelInput::Tensor;
-        tensor_card.tensor_model_config = Some(tensor::TensorModelConfig {
+        tensor_card.tensor_model_config = Some(tensor_model::TensorModelConfig {
             name: "test_tensor_model".to_string(),
-            inputs: vec![tensor::TensorMetadata {
+            inputs: vec![tensor_model::TensorMetadata {
                 name: "input".to_string(),
-                data_type: tensor::DataType::Int32,
+                data_type: tensor_model::DataType::Int32,
                 shape: vec![1],
                 parameters: Default::default(),
             }],
-            outputs: vec![tensor::TensorMetadata {
+            outputs: vec![tensor_model::TensorMetadata {
                 name: "output".to_string(),
-                data_type: tensor::DataType::Int32,
+                data_type: tensor_model::DataType::Int32,
                 shape: vec![1],
                 parameters: Default::default(),
             }],
@@ -2058,17 +2098,17 @@ pub mod kserve_test {
         let mut card = ModelDeploymentCard::with_name_only("tensor");
         card.model_type = ModelType::TensorBased;
         card.model_input = ModelInput::Tensor;
-        card.tensor_model_config = Some(tensor::TensorModelConfig {
+        card.tensor_model_config = Some(tensor_model::TensorModelConfig {
             name: "tensor".to_string(),
-            inputs: vec![tensor::TensorMetadata {
+            inputs: vec![tensor_model::TensorMetadata {
                 name: "input".to_string(),
-                data_type: tensor::DataType::Int32,
+                data_type: tensor_model::DataType::Int32,
                 shape: vec![1],
                 parameters: Default::default(),
             }],
-            outputs: vec![tensor::TensorMetadata {
+            outputs: vec![tensor_model::TensorMetadata {
                 name: "output".to_string(),
-                data_type: tensor::DataType::Bool,
+                data_type: tensor_model::DataType::Bool,
                 shape: vec![-1],
                 parameters: Default::default(),
             }],
