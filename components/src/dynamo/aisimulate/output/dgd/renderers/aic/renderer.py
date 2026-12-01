@@ -66,9 +66,8 @@ def _correct_worker_topology(request: Any, candidate: CandidateLike) -> Any:
         request.topology.workers[role] * sizing.extra["gpus_per_worker"]
         for role, sizing in roles.items()
     )
-    try:
-        candidate_used_gpus = candidate.used_gpus
-    except AttributeError:
+    candidate_used_gpus = getattr(candidate, "used_gpus", None)
+    if candidate_used_gpus is None:
         candidate_used_gpus = candidate.config.get("used_gpus")
     if candidate_used_gpus is not None and candidate_used_gpus != expected_gpus:
         raise CandidateMaterializationError(
