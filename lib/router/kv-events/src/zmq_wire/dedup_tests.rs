@@ -155,6 +155,22 @@ fn duplicate_removes_are_filtered() {
 }
 
 #[test]
+fn only_repeated_stores_keep_a_count() {
+    let mut filter = EventDedupFilter::new();
+
+    filter.track_store(0, StorageTier::Device, &store_data(&[1, 2, 3]));
+    assert_eq!(filter.repeated_hashes(), 0);
+
+    filter.track_store(0, StorageTier::Device, &store_data(&[2]));
+    assert_eq!(filter.repeated_hashes(), 1);
+
+    // The repeat's first remove is filtered out and drops its count.
+    let result = filter.filter_remove(0, StorageTier::Device, remove_data(&[2]));
+    assert!(result.is_none());
+    assert_eq!(filter.repeated_hashes(), 0);
+}
+
+#[test]
 fn store_remove_store_cycle() {
     let mut filter = EventDedupFilter::new();
 
