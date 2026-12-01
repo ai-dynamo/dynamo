@@ -11475,6 +11475,193 @@ pub(crate) mod tests {
              input"
         );
     }
+
+    /// Parses one GLM-4.7 `probe(value=<raw>)` call on the batch and streaming paths
+    /// and returns a line for every path whose arguments differ from `{"value": expected}`.
+    async fn glm47_value_mismatches(
+        cases: &[(&serde_json::Value, &str, serde_json::Value)],
+    ) -> Vec<String> {
+        let mut failures = Vec::new();
+        for (schema, raw, expected) in cases {
+            let tools = vec![ToolDefinition {
+                name: "probe".to_string(),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {"value": schema},
+                    "required": ["value"],
+                })),
+                strict: Some(false),
+            }];
+            let native = format!(
+                "<tool_call>probe<arg_key>value</arg_key><arg_value>{raw}</arg_value></tool_call>"
+            );
+            let expected = serde_json::json!({ "value": expected });
+            for (path, actual) in glm47_arguments(&native, tools).await {
+                if actual != expected {
+                    failures.push(format!(
+                        "{path}: schema={schema} raw={raw} expected={expected} actual={actual}"
+                    ));
+                }
+            }
+        }
+        failures
+    }
+
+    /// Returns the parsed arguments of the first GLM-4.7 tool call in `native` from the
+    /// batch path and from the streaming path.
+    async fn glm47_arguments(
+        native: &str,
+        tools: Vec<ToolDefinition>,
+    ) -> [(&'static str, serde_json::Value); 2] {
+        let batch = parse_complete(
+            GLM47_UNIFIED_FAMILY,
+            native,
+            &GuidedToolConstraint::None,
+            &tools,
+        )
+        .unwrap();
+        let responses = apply_stream(
+            stream::iter(vec![chunk(native, true)]),
+            Some(tools),
+            None,
+            false,
+            UnifiedParserStartingState::None,
+            GLM47_UNIFIED_FAMILY,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let streamed: String = collect_choices(&responses)
+            .into_iter()
+            .flat_map(|choice| choice.delta.tool_calls.iter().flatten())
+            .filter_map(|call| call.function.as_ref()?.arguments.clone())
+            .collect();
+        [
+            (
+                "batch",
+                serde_json::from_str(&batch.tool_calls[0].function.arguments).unwrap(),
+            ),
+            ("stream", serde_json::from_str(&streamed).unwrap()),
+        ]
+    }
+
+    // GLM's template writes non-strings with `tojson` and strings raw, so `-2500` stays an
+    // integer; quoted scalars coerce when the schema has no string branch.
+    #[tokio::test]
+    #[ignore = "DIS-3579: needs the glm47 argument-typing fix from a dynamo-parsers-v2 release after 0.10.12"]
+    async fn glm47_strict_false_arguments_keep_schema_types() {
+        let fuzz_amount = serde_json::json!({
+            "if": {"type": "integer"},
+            "then": {"minimum": -100000000, "type": "integer"},
+            "else": {"type": "string"}
+        });
+        let nullable_number = serde_json::json!({"anyOf": [{"type": "number"}, {"type": "null"}]});
+        let nullable_boolean =
+            serde_json::json!({"anyOf": [{"type": "boolean"}, {"type": "null"}]});
+        let failures = glm47_value_mismatches(&[
+            // Group 1: post_ledger_adjustment.amount.
+            (&fuzz_amount, "-2500", serde_json::json!(-2500)),
+            (&fuzz_amount, "-1800", serde_json::json!(-1800)),
+            // Group 2: bash.timeout, read.limit and create_ticket.blocking.
+            (&nullable_number, "\"30\"", serde_json::json!(30)),
+            (
+                &serde_json::json!({"type": ["number", "null"]}),
+                "\"50\"",
+                serde_json::json!(50),
+            ),
+            (
+                &serde_json::json!({"type": "boolean"}),
+                "\"true\"",
+                serde_json::json!(true),
+            ),
+            (&nullable_boolean, "\"true\"", serde_json::json!(true)),
+            (
+                &serde_json::json!({"type": ["boolean", "null"]}),
+                "\"true\"",
+                serde_json::json!(true),
+            ),
+        ])
+        .await;
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    // Values the schema already accepts, legitimate strings and nulls keep their type, and
+    // required nullable keys the model left out are never added.
+    #[tokio::test]
+    async fn glm47_strict_false_arguments_keep_legitimate_values() {
+        let fuzz_amount = serde_json::json!({
+            "if": {"type": "integer"},
+            "then": {"minimum": -100000000, "type": "integer"},
+            "else": {"type": "string"}
+        });
+        let nullable_number = serde_json::json!({"anyOf": [{"type": "number"}, {"type": "null"}]});
+        let nullable_boolean =
+            serde_json::json!({"anyOf": [{"type": "boolean"}, {"type": "null"}]});
+        let mut failures = glm47_value_mismatches(&[
+            (&fuzz_amount, "\"-2500\"", serde_json::json!("\"-2500\"")),
+            (&fuzz_amount, "12.50", serde_json::json!("12.50")),
+            (&nullable_number, "30", serde_json::json!(30)),
+            (&nullable_number, "null", serde_json::json!(null)),
+            (&nullable_number, "\"null\"", serde_json::json!("null")),
+            (&nullable_number, "\"thirty\"", serde_json::json!("thirty")),
+            (&nullable_boolean, "true", serde_json::json!(true)),
+            (
+                &serde_json::json!({"type": "string"}),
+                "\"30\"",
+                serde_json::json!("\"30\""),
+            ),
+            (
+                &serde_json::json!({"type": ["string", "integer"]}),
+                "007",
+                serde_json::json!("007"),
+            ),
+            (
+                &serde_json::json!({"anyOf": [{"const": "42"}, {"type": "integer"}]}),
+                "42",
+                serde_json::json!("42"),
+            ),
+        ])
+        .await;
+
+        let create_ticket = vec![ToolDefinition {
+            name: "create_ticket".to_string(),
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "assignee": {"type": ["string", "null"]},
+                    "blocking": {"type": ["boolean", "null"]},
+                    "priority": {"enum": ["low", "medium", "high", "urgent"], "type": "string"},
+                    "title": {"type": "string"}
+                },
+                "required": ["title", "priority", "blocking", "assignee"],
+            })),
+            strict: Some(false),
+        }];
+        let title_and_priority = concat!(
+            "<tool_call>create_ticket<arg_key>title</arg_key><arg_value>Update docs</arg_value>",
+            "<arg_key>priority</arg_key><arg_value>low</arg_value>"
+        );
+        for (suffix, expected) in [
+            (
+                "",
+                serde_json::json!({"title": "Update docs", "priority": "low"}),
+            ),
+            (
+                "<arg_key>blocking</arg_key><arg_value>null</arg_value><arg_key>assignee</arg_key><arg_value>null</arg_value>",
+                serde_json::json!({"title": "Update docs", "priority": "low", "blocking": null, "assignee": null}),
+            ),
+        ] {
+            let native = format!("{title_and_priority}{suffix}</tool_call>");
+            for (path, actual) in glm47_arguments(&native, create_ticket.clone()).await {
+                if actual != expected {
+                    failures.push(format!(
+                        "{path}: suffix={suffix} expected={expected} actual={actual}"
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     #[tokio::test]
     async fn qwen_reasoning_detours_preserve_native_grammar_at_every_utf8_split() {
         async fn observe(
