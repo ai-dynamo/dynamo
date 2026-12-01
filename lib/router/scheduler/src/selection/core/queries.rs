@@ -49,7 +49,8 @@ impl SelectionCore {
     /// the partition's expired-request count.
     ///
     /// The age scans the active requests of every worker that has one, under that worker's
-    /// lock. Call this to answer an inspection request, not from a periodic publisher.
+    /// lock. Call this to answer an inspection request, not from a periodic publisher, and
+    /// not on an async worker thread: an async handler runs it with `spawn_blocking`.
     pub fn inspect_loads(
         &self,
         model_name: Option<&str>,
