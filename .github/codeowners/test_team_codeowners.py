@@ -262,6 +262,16 @@ def test_owner_without_team_file_cannot_gain_paths(policy):
 
 
 @pytest.mark.unit
+def test_unrouted_team_file_does_not_count(policy):
+    after = proposal(
+        policy, "/Cargo.toml @org/ops", "/Cargo.toml @org/ops @org/unregistered"
+    )
+    after[team_path("@org/unregistered")] = "/Cargo.toml @org/unregistered\n"
+    with pytest.raises(ValueError, match="must update"):
+        validate(policy, after)
+
+
+@pytest.mark.unit
 def test_regenerated_policy_cannot_drop_a_team_file(policy):
     path = team_path("@org/docs")
     after = deepcopy(policy)
