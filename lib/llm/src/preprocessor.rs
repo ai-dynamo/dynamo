@@ -13278,6 +13278,62 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn inline_scores_wait_before_releasing_any_parser_child() {
+        use dynamo_frontend_protocols::openai::{
+            GuidedToolConstraint, chat_completions::unified_parser,
+        };
+
+        let (release, ready) = tokio::sync::oneshot::channel::<()>();
+        let join = InlineChatScoreJoin::new(move |source| {
+            stream::once(async move {
+                ready.await.unwrap();
+                source
+            })
+            .flatten()
+            .map(|mut frame| {
+                let ext = frame.data.as_mut().unwrap().nvext.as_mut().unwrap();
+                ext["activation_scores"] = serde_json::json!([{"cyber": [0.25]}, null]);
+                frame
+            })
+            .boxed()
+        });
+        let mut frame = chat_stream_chunk(0, None);
+        let choice = &mut frame.data.as_mut().unwrap().inner.choices[0];
+        choice.delta.content = Some(ChatCompletionMessageContent::Text(
+            "<think>reason</think>answer".into(),
+        ));
+        choice.finish_reason = Some(FinishReason::Stop);
+        frame.data.as_mut().unwrap().nvext =
+            Some(serde_json::json!({"completion_token_ids": [7, 8]}));
+        let native = InlineChatScoreJoin::apply(Some(&join), stream::iter([frame]));
+        let parsed = unified_parser::apply_stream_with_constraint(
+            native,
+            None,
+            GuidedToolConstraint::None,
+            dynamo_parsers_v2::UnifiedParserStartingState::None,
+            dynamo_model_card::parser_family::QWEN3_UNIFIED_FAMILY,
+            true,
+        );
+        let http = InlineChatScoreJoin::apply(Some(&join), parsed);
+        futures::pin_mut!(http);
+        assert!(futures::poll!(http.next()).is_pending());
+        release.send(()).unwrap();
+        let frames = http.collect::<Vec<_>>().await;
+        assert!(frames.len() >= 2);
+        let metadata: Vec<_> = frames
+            .iter()
+            .filter_map(|frame| frame.data.as_ref()?.nvext.as_ref())
+            .collect();
+        assert_eq!(
+            metadata,
+            [&serde_json::json!({
+                "completion_token_ids": [7, 8],
+                "activation_scores": [{"cyber": [0.25]}, null],
+            })]
+        );
+    }
+
     fn chat_stream_chunk(
         index: u32,
         role: Option<Role>,

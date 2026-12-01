@@ -7057,55 +7057,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inline_scores_wait_before_releasing_any_parser_child() {
-        use crate::preprocessor::InlineChatScoreJoin;
-
-        let (release, ready) = tokio::sync::oneshot::channel::<()>();
-        let join = InlineChatScoreJoin::new(move |source| {
-            stream::once(async move {
-                ready.await.unwrap();
-                source
-            })
-            .flatten()
-            .map(|mut frame| {
-                let ext = frame.data.as_mut().unwrap().nvext.as_mut().unwrap();
-                ext["activation_scores"] = serde_json::json!([{"cyber": [0.25]}, null]);
-                frame
-            })
-            .boxed()
-        });
-        let mut frame = chunk("<think>reason</think>answer", true);
-        frame.data.as_mut().unwrap().nvext =
-            Some(serde_json::json!({"completion_token_ids": [7, 8]}));
-        let native = InlineChatScoreJoin::apply(Some(&join), stream::iter([frame]));
-        let parsed = apply_stream(
-            native,
-            None,
-            None,
-            false,
-            UnifiedParserStartingState::None,
-            QWEN3_UNIFIED_FAMILY,
-        );
-        let http = InlineChatScoreJoin::apply(Some(&join), parsed);
-        futures::pin_mut!(http);
-        assert!(futures::poll!(http.next()).is_pending());
-        release.send(()).unwrap();
-        let frames = http.collect::<Vec<_>>().await;
-        assert!(frames.len() >= 2);
-        let metadata: Vec<_> = frames
-            .iter()
-            .filter_map(|frame| frame.data.as_ref()?.nvext.as_ref())
-            .collect();
-        assert_eq!(
-            metadata,
-            [&serde_json::json!({
-                "completion_token_ids": [7, 8],
-                "activation_scores": [{"cyber": [0.25]}, null],
-            })]
-        );
-    }
-
-    #[tokio::test]
     async fn qwen_fanout_keeps_source_metrics_on_reasoning() {
         let mut source = chunk("<think>reason</think>answer", false);
         source.data.as_mut().unwrap().llm_metrics = Some(crate::annotations::LLMMetricAnnotation {
