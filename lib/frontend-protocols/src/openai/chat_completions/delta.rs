@@ -815,14 +815,14 @@ mod tests {
         let mut output = final_backend_output();
         output.log_probs = Some(vec![-0.5]);
         output.top_logprobs = Some(vec![vec![
-            common::llm_backend::TopLogprob {
+            worker::llm_backend::TopLogprob {
                 rank: 1,
                 token_id: 2,
                 token: Some("hi".to_string()),
                 logprob: -0.25,
                 bytes: Some(b"hi".to_vec()),
             },
-            common::llm_backend::TopLogprob {
+            worker::llm_backend::TopLogprob {
                 rank: 2,
                 token_id: 7,
                 token: Some("hi".to_string()),
