@@ -530,6 +530,7 @@ impl PreprocessedRouting {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dynamo_frontend_protocols::worker::FinishReason;
 
     struct UnusedEngine;
 
@@ -577,8 +578,7 @@ mod tests {
                     ..Default::default()
                 })
                 .collect();
-            chunks.last_mut().unwrap().finish_reason =
-                Some(crate::protocols::common::llm_backend::FinishReason::Stop);
+            chunks.last_mut().unwrap().finish_reason = Some(FinishReason::Stop);
             Ok(ResponseStream::new(
                 Box::pin(futures::stream::iter(
                     chunks.into_iter().map(Annotated::from_data),
