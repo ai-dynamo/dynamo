@@ -942,9 +942,9 @@ pub fn chat_completion_to_anthropic_response(
             (text, refusal) => text.or(refusal),
         };
         if let Some(text) = text {
-            // Text goes after any thinking block and before the tool_use blocks, as
-            // when the same turn is streamed. A chat message does not record where
-            // text fell among its tool calls.
+            // Text goes after any thinking block and before the tool_use blocks. This
+            // is a fixed order, not the generated one: a chat message does not record
+            // where text fell among its tool calls, and streaming keeps arrival order.
             let index = content
                 .iter()
                 .position(|block| matches!(block, AnthropicResponseContentBlock::ToolUse { .. }))
@@ -2965,8 +2965,9 @@ mod tests {
 mod anthropic_types_tests {
     use super::*;
 
-    /// A chat message does not record where its text fell among its tool calls,
-    /// so the text goes first, as it does when the same turn is streamed.
+    /// A chat message does not record where its text fell among its tool calls, so
+    /// the text goes before them in a fixed order. Streaming keeps arrival order, so
+    /// the two paths agree only when all text precedes the first call.
     #[test]
     #[allow(deprecated)]
     fn non_streaming_response_orders_thinking_text_then_tool_use() {
