@@ -417,9 +417,9 @@ metadata:
   resourceVersion: "1"
   uid: 00000000-0000-0000-0000-000000000000
 spec:
-  clusterIP: 10.0.0.176
+  clusterIP: 10.96.117.33
   clusterIPs:
-    - 10.0.0.176
+    - 10.96.117.33
   internalTrafficPolicy: Cluster
   ipFamilies:
     - IPv4
@@ -460,9 +460,9 @@ metadata:
   resourceVersion: "1"
   uid: 00000000-0000-0000-0000-000000000000
 spec:
-  clusterIP: 10.0.0.106
+  clusterIP: 10.96.214.58
   clusterIPs:
-    - 10.0.0.106
+    - 10.96.214.58
   internalTrafficPolicy: Cluster
   ipFamilies:
     - IPv4
