@@ -55,7 +55,7 @@ pub trait RecoveryTarget: Send + Sync + 'static {
 }
 
 #[derive(Clone)]
-pub struct IndexerRecoveryTarget {
+pub(crate) struct IndexerRecoveryTarget {
     indexer: Indexer,
 }
 

@@ -19,7 +19,9 @@ use tokio::sync::{Mutex, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::recovery_lane::{RECOVERY_CONCURRENCY_LIMIT, RecoveryLane};
-use super::target::{IndexerRecoveryTarget, RecoveryResetReason, RecoveryTarget};
+#[cfg(test)]
+use super::target::IndexerRecoveryTarget;
+use super::target::{RecoveryResetReason, RecoveryTarget};
 use super::worker_query_state::{LiveEventAction, RankState, RecoveryKey};
 use super::worker_query_transport::{RuntimeWorkerQueryTransport, WorkerQueryTransport};
 use crate::membership::{
@@ -98,7 +100,7 @@ impl SourceSlot {
 /// The discovery advertisement is the sole authority for the relationship between a logical
 /// rank, its event publisher incarnation, and its optional callable recovery target. Runtime
 /// configs only constrain which logical ranks are currently expected by the serving endpoint.
-pub struct WorkerQueryClient<T = IndexerRecoveryTarget> {
+pub struct WorkerQueryClient<T> {
     transport: Arc<dyn WorkerQueryTransport>,
     target: T,
     membership_rx: watch::Receiver<KvSourceMembershipView>,
