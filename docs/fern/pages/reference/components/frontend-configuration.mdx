@@ -996,6 +996,10 @@ The frontend exposes the following HTTP endpoints.
 | `POST` | `/v1/videos/generations/stream` | Video generation (streaming) |
 | `GET` | `/v1/models` | List available models |
 
+`POST /v1/responses` rejects duplicate JSON object fields in the request body
+with HTTP 400 before dispatching generation. Send each field once, including
+fields inside nested objects.
+
 ### vLLM extra arguments
 
 Chat and completion requests accept `vllm_xargs` as a root-level JSON object. A root-level `vllm_xargs: null` is treated as omitted. Object values must be strings, numbers, booleans, or arrays of those scalar types. Null values, nested objects, and nested arrays are rejected. The keys `kv_transfer_params` and `ec_transfer_params` are reserved for connectors and return HTTP 400.
