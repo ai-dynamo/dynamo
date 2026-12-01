@@ -712,7 +712,6 @@ async fn runtime_endpoint_with_config(
     endpoint
 }
 
-/// Options for the vLLM gRPC server at `endpoint`, with default settings.
 fn options(endpoint: &str) -> VllmEngineOptions {
     VllmEngineOptions::new(
         GrpcEndpoint::parse(endpoint, "--grpc-endpoint").expect("valid test endpoint"),
