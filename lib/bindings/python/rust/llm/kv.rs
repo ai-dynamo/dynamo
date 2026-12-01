@@ -1093,6 +1093,10 @@ impl SelectionService {
     /// the service started. A worker row with an active request also has
     /// `oldest_request_age_secs`. Treat that key as optional: the age is read after the
     /// counts, so a request that finishes in between leaves it out.
+    ///
+    /// Each call reads every active request, so its cost grows with their number: poll it,
+    /// do not call it once per request. The call blocks its thread for that read; from an
+    /// event loop, run it with `asyncio.to_thread`.
     #[pyo3(signature = (*, model_name = None, routing_group = None))]
     fn loads(
         &self,
