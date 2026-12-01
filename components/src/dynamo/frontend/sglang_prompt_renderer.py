@@ -25,6 +25,7 @@ from .sglang_deepseek import (
 )
 from .sglang_tool_call_markers import (
     _marker_free_encoder,
+    _normalize_sglang_parser_name,
     tool_call_marker_strings,
     tool_call_marker_token_ids,
 )
@@ -89,6 +90,13 @@ class JinjaPromptRenderer:
             template_kwargs["reasoning_effort"] = reasoning_effort
 
         template_messages = _normalize_messages_for_template(messages, self._tokenizer)
+        if (
+            _normalize_sglang_parser_name(self._tool_call_parser_name) or ""
+        ).lower() == "mistral" and (
+            getattr(self._tokenizer, "chat_template", None) is not None
+            or resolved_responses_template is not None
+        ):
+            template_messages = _truncate_mistral_tool_call_ids(template_messages)
 
         try:
             if self._isolate_tool_call_markers:
@@ -638,6 +646,36 @@ def _normalize_messages_for_template(
         )
         for msg in messages
     ]
+
+
+def _truncate_mistral_tool_call_ids(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Shorten tool-call IDs > 9 chars to their last 9 chars for Mistral Jinja templates."""
+    normalized: list[dict[str, Any]] = []
+    for msg in messages:
+        updated = msg
+        if msg.get("role") == "tool":
+            tc_id = msg.get("tool_call_id")
+            if isinstance(tc_id, str) and len(tc_id) > 9:
+                updated = dict(updated)
+                updated["tool_call_id"] = tc_id[-9:]
+        tool_calls = msg.get("tool_calls")
+        if isinstance(tool_calls, list):
+            new_calls: list[Any] | None = None
+            for idx, tc in enumerate(tool_calls):
+                if isinstance(tc, dict):
+                    tc_id = tc.get("id")
+                    if isinstance(tc_id, str) and len(tc_id) > 9:
+                        if new_calls is None:
+                            new_calls = list(tool_calls)
+                        new_calls[idx] = {**tc, "id": tc_id[-9:]}
+            if new_calls is not None:
+                if updated is msg:
+                    updated = dict(updated)
+                updated["tool_calls"] = new_calls
+        normalized.append(updated)
+    return normalized
 
 
 # A content span is swapped for ``\ue100<index>\ue101`` while the template is
