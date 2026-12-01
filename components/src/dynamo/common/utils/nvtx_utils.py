@@ -258,8 +258,10 @@ def _request_api():
             rust_enabled = core.nvtx_enabled()
         except (ImportError, AttributeError) as exc:
             _logger.warning(
-                f"{ENV_VAR} is set but dynamo._core does not provide request-scoped "
-                f"NVTX ({exc}); request-scoped NVTX markers are disabled"
+                "%s is set but dynamo._core does not provide request-scoped "
+                "NVTX (%s); request-scoped NVTX markers are disabled",
+                ENV_VAR,
+                exc,
             )
             _core_api = False
             return None
@@ -269,9 +271,10 @@ def _request_api():
             if not _warned_rust_off:
                 _warned_rust_off = True
                 _logger.warning(
-                    f"{ENV_VAR} is set but the Rust runtime reports NVTX off (built "
-                    f"without the nvtx feature, or not initialized yet); "
-                    f"request-scoped NVTX markers are skipped"
+                    "%s is set but the Rust runtime reports NVTX off (built "
+                    "without the nvtx feature, or not initialized yet); "
+                    "request-scoped NVTX markers are skipped",
+                    ENV_VAR,
                 )
             return None
         _core_api = api
