@@ -111,6 +111,7 @@
       "/sampling_params/stop_regex": null,
       "/custom_logit_processor": null,
       "/session_params": null,
+      "/watermark": null,
       "/max_thinking_tokens": null,
       "/require_reasoning": false,
       "/return_flat_raw_output_top_logprobs": false,
