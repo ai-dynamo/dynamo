@@ -21,6 +21,8 @@ import pytest
 import torch
 from vllm.logprobs import Logprob
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.sampling_params import RequestOutputKind, SamplingParams
+from vllm.v1.metrics.stats import RequestSpecDecodeMetrics, RequestStateStats
 
 import dynamo.vllm.handlers as mod
 from dynamo.common.memory.multimodal_embedding_cache_manager import (
@@ -415,6 +417,68 @@ class TestReasoningParserForwarding:
             base64.b64decode(routed["data"]), dtype=np.dtype(routed["dtype"])
         )
         np.testing.assert_array_equal(decoded, routed_experts.reshape(-1))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "enabled,n,has_stats",
+        [(True, 1, True), (False, 1, True), (True, 2, True), (True, 1, False)],
+    )
+    async def test_generate_tokens_preserves_vllm_metrics(self, enabled, n, has_stats):
+        handler = _make_handler()
+        handler._extract_logprobs = MagicMock(return_value=(None, None))
+        stats = RequestStateStats(
+            queued_ts=1.0, scheduled_ts=1.5, first_token_ts=2.0, last_token_ts=3.0
+        )
+        spec = RequestSpecDecodeMetrics.new(2)
+        spec.observe(num_draft_tokens=2, num_accepted=1)
+
+        async def fake_generate(*args, **kwargs):
+            for final in (False, True):
+                yield RequestOutput(
+                    request_id="req-metrics",
+                    prompt=None,
+                    prompt_token_ids=[1, 2],
+                    prompt_logprobs=None,
+                    outputs=[
+                        CompletionOutput(
+                            index=0,
+                            text="",
+                            token_ids=[12] if final else [10, 11],
+                            cumulative_logprob=None,
+                            logprobs=None,
+                            finish_reason="stop" if final else None,
+                            spec_decode_metrics=spec if final and has_stats else None,
+                        )
+                    ],
+                    finished=final,
+                    metrics=stats if final and has_stats else None,
+                    kv_transfer_params={"connector": "nixl"} if final else None,
+                )
+
+        handler.engine_client = MagicMock()
+        handler.engine_client.generate = fake_generate
+        chunks = [
+            chunk
+            async for chunk in handler.generate_tokens(
+                PatchedTokensPrompt(prompt_token_ids=[1, 2]),
+                SamplingParams(n=n, max_tokens=3, output_kind=RequestOutputKind.DELTA),
+                "req-metrics",
+                want_engine_data=True,
+                report_per_request_metrics=enabled,
+            )
+        ]
+        assert "engine_data" not in chunks[0]
+        engine_data = chunks[-1]["engine_data"]
+        assert engine_data["kv_transfer_params"] == {"connector": "nixl"}
+        if enabled and n == 1 and has_stats:
+            metrics = engine_data["vllm"]["metrics"]
+            assert metrics["time_to_first_token_ms"] == pytest.approx(500)
+            assert metrics["mean_itl_ms"] == pytest.approx(500)
+            assert metrics["tokens_per_second"] == pytest.approx(2)
+            assert metrics["speculative_decoding"]["num_spec_steps"] == 1
+            assert "time_to_first_content_token_ms" not in metrics
+        else:
+            assert "vllm" not in engine_data
 
     @pytest.mark.asyncio
     async def test_generate_tokens_emits_sampling_mask_only_on_final_chunk(self):

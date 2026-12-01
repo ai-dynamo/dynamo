@@ -304,9 +304,37 @@ For example, a streaming reasoning response's terminal chunk may include:
 ```
 
 The field is omitted for non-streaming requests, multiple choices, and requests
-that produce no text content. It does not identify the final answer across a
+with multiple prompts or no text content. It does not identify the final answer across a
 multi-request tool workflow. Responses API streams and Python chat processors
 are not covered by this field.
+
+### vLLM Engine Metrics
+
+**Experimental.** For single-choice requests handled by the Python vLLM worker,
+request `"nvext": {"extra_fields": ["engine_data"]}` to include available
+vLLM statistics in `nvext.engine_data.vllm.metrics` on the terminal chunk or
+aggregated response. Existing engine metadata is preserved.
+
+The timing fields reuse vLLM's per-request calculations:
+`time_to_first_token_ms`, `generation_time_ms`, `queue_time_ms`, `mean_itl_ms`,
+and `tokens_per_second`. Their origin is engine scheduling, not Dynamo ingress;
+queue time is the engine's queue wait. In disaggregated serving, these describe
+the worker returning the terminal output, not the complete prefill/decode path.
+Frontend TTFC remains separate under `nvext.timing`.
+
+When enabled on the worker with `--per-request-spec-decode-metrics summary`
+or `detailed`, `speculative_decoding` contains vLLM's acceptance rates,
+histogram, and counters; `detailed` also includes per-step arrays. Unavailable
+fields are omitted. Engine timing requires vLLM statistics collection, which
+`--disable-log-stats` disables. The response opt-in does not enable collection.
+Local stop detection can cancel generation before terminal statistics arrive;
+Dynamo does not wait for those statistics before returning the stopped response.
+
+Supported paths are Chat Completions through native Rust or vLLM Python chat
+processing, single-prompt native Completions, and native non-streaming Responses. Responses
+streams and the native gRPC vLLM sidecar do not expose these statistics yet.
+The existing `engine_data` opt-in also collects generated token IDs and
+available log probabilities; it is not a timing-only switch.
 
 ### Detailed Finish Reason
 

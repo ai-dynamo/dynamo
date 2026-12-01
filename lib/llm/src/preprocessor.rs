@@ -17412,7 +17412,12 @@ mod tests {
                 disaggregated_params: None,
                 encoder_result: None,
                 worker_trace_link: None,
-                engine_data: None,
+                engine_data: Some(Box::new(serde_json::json!({
+                    "vllm": {"metrics": {
+                        "time_to_first_token_ms": 500.0,
+                        "speculative_decoding": {"num_spec_steps": 2}
+                    }}
+                }))),
                 routing_data: None,
                 jailed_text: None,
             };
@@ -17638,7 +17643,7 @@ mod tests {
             .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
             .json(&serde_json::json!({
                 "model": "test-model", "messages": [{"role":"user","content":"hi"}],
-                "stream": true, "nvext": {"extra_fields": ["timing"]},
+                "stream": true, "nvext": {"extra_fields": ["timing", "engine_data"]},
             }))
             .send()
             .await
@@ -17664,10 +17669,16 @@ mod tests {
                 .iter()
                 .any(|chunk| chunk["choices"][0]["delta"]["content"] == "answer")
         );
+        assert!(chunks.iter().any(|chunk| {
+            chunk["nvext"]["engine_data"]["vllm"]["metrics"]
+                ["time_to_first_token_ms"] == 500.0
+                && chunk["nvext"]["engine_data"]["vllm"]["metrics"]
+                    ["speculative_decoding"]["num_spec_steps"] == 2
+        }));
         let response: serde_json::Value = client
             .post(format!("http://127.0.0.1:{port}/v1/responses"))
             .json(&serde_json::json!({"model":"test-model", "input":"hi",
-                "nvext":{"extra_fields":["timing"]}}))
+                "nvext":{"extra_fields":["timing", "engine_data"]}}))
             .send()
             .await
             .unwrap()
@@ -17678,6 +17689,10 @@ mod tests {
             .unwrap();
         assert!(response["nvext"]["timing"].is_object());
         assert!(response["nvext"]["timing"]["time_to_first_content_token_ms"].is_null());
+        assert_eq!(
+            response["nvext"]["engine_data"]["vllm"]["metrics"]["speculative_decoding"]["num_spec_steps"],
+            2
+        );
         cancel.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(5), join)
             .await

@@ -1712,6 +1712,18 @@ fn aggregate_batch_completion_usage(
         let mut final_usage_chunk = None;
 
         while let Some(mut response) = stream.next().await {
+            // Per-prompt measurements cannot describe the whole prompt batch.
+            if let Some(nvext) = response.data.as_mut().and_then(|data| data.nvext.as_mut()) {
+                if let Some(timing) = nvext.get_mut("timing").and_then(serde_json::Value::as_object_mut) {
+                    timing.remove("time_to_first_content_token_ms");
+                }
+                if let Some(vllm) = nvext.get_mut("engine_data")
+                    .and_then(|data| data.get_mut("vllm"))
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    vllm.remove("metrics");
+                }
+            }
             let terminal_usage = response.data.as_mut().and_then(|data| {
                 data.inner
                     .choices
@@ -13334,10 +13346,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_completion_without_usage_is_unchanged() {
-        let chunks = vec![Annotated::from_data(make_completion_chunk(
-            "content", None, None,
-        ))];
+    async fn batch_completion_omits_single_prompt_metrics() {
+        let mut chunk = make_completion_chunk("content", None, None);
+        chunk.nvext = Some(serde_json::json!({
+            "timing": {"ttft_ms": 1.0, "time_to_first_content_token_ms": 2.0},
+            "engine_data": {"finished": true, "vllm": {"metrics": {"queue_time_ms": 1.0}}}
+        }));
+        let chunks = vec![Annotated::from_data(chunk)];
 
         let output: Vec<_> =
             aggregate_batch_completion_usage(futures::stream::iter(chunks), "request".to_string())
@@ -13349,5 +13364,12 @@ mod tests {
         assert_eq!(response.inner.id, "test");
         assert_eq!(response.inner.choices[0].text, "content");
         assert!(response.inner.usage.is_none());
+        assert_eq!(
+            response.nvext,
+            Some(serde_json::json!({
+                "timing": {"ttft_ms": 1.0},
+                "engine_data": {"finished": true, "vllm": {}}
+            }))
+        );
     }
 }
