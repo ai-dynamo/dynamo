@@ -26,12 +26,13 @@ pub(super) enum ActivationSnapshot {
     Untargeted,
 }
 use crate::{
-    discovery::{LoadThresholdHandle, ModelManager, WorkerSetTarget},
+    discovery::{ModelManager, WorkerSetTarget},
     kv_router::{
-        RouterLoadSource, RoutingHost, RoutingLoadContext, SelectionPolicySource,
+        RoutingHost, SelectionPolicySource,
         role_routing::{self, DecodeRouting},
     },
     session_affinity::{SessionAffinityMode, create_affinity_coordinator},
+    sync::load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext},
 };
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL;
 use dynamo_model_card::{model_card::ModelDeploymentCard, router_config::RouterConfig};

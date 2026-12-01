@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::discovery::KvSourceMembershipWatch;
+use crate::sync::membership::KvSourceMembershipWatch;
 
 mod broker_zmq;
 mod direct_zmq;
