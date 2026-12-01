@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Builds the indexer's counters from a runtime `Component`. Lives in the frontend host, not
-//! in the stage or the composition crate: neither may depend on `dynamo-runtime`.
+//! Builds the indexer's counters from a runtime `Component`. Lives in this crate, not in the
+//! stage or the composition crate: neither may depend on `dynamo-runtime`.
 
 use std::sync::Arc;
 use std::sync::OnceLock;

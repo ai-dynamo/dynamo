@@ -49,8 +49,8 @@ depend on is in [`../AGENTS.md`](../AGENTS.md).
 - `lora_routing.rs`, `routing_policy.rs`: the hosted candidate policy and the KV admission
   policy hooks, and their LoRA implementations.
 
-Two neighbours live elsewhere: the worker-side KV event publisher stays in `dynamo-llm`
-(`lib/llm/src/kv_router/publisher/`), and `lib/discovery/src/shared_cache.rs` in
+Two neighbours live elsewhere: the worker-side KV event publisher lives in `dynamo-backend-common`
+(`lib/backend-common/src/kv_publisher/`), and `lib/discovery/src/shared_cache.rs` in
 `dynamo-discovery` is the HiCache shared KV cache client (SGLang + Mooncake), which the model
 manager builds and hands `KvRouter` as a `SharedKvCache`.
 
@@ -105,6 +105,13 @@ The state these stages read is kept up to date by the crate `dynamo-state-sync`
 The selection path's rules are in `lib/router/scheduler/AGENTS.md`, the index's in
 `lib/router/kv-indexer/AGENTS.md`, and the ingest and sync path's in
 [`lib/state-sync/AGENTS.md`](../../state-sync/AGENTS.md#performance).
+
+The ingest and sync rules also cover:
+
+- `lib/backend-common/src/kv_publisher/` and `lib/kv-state-agent/src/`: adding a stage to KV event
+  ingest, and reacting to a discovery change.
+- `embedded.rs` (`CatalogReconciler`): reacting to a discovery change.
+- `session_affinity/replica_sync.rs`: publishing per-request events to peer routers.
 
 ## Testing
 
