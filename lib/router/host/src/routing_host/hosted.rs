@@ -238,6 +238,12 @@ impl RoutingHost {
             )
         } else {
             self.validate_explicit_worker(request.content(), phase)?;
+            // Direct sends to the worker the caller names and to no other. A worker that local
+            // fault detection has inhibited is refused like one that has left. A session's
+            // hard binding is not the caller's choice of a worker, and it keeps its worker.
+            if is_direct && let Some(pin) = explicit {
+                self.inner.ensure_dispatchable(pin.worker_id)?;
+            }
             self.select_with_session_affinity(&request, phase, is_query_only, &budget, |target| {
                 let pinned_target = explicit.or(match self.session_affinity_mode {
                     SessionAffinityMode::Hard => target,

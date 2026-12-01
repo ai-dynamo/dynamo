@@ -89,7 +89,7 @@ pub async fn completion_response_stream(
     let (engine, parsing_options) = state
         .manager()
         // A KServe request cannot name a worker, because its conversion sets no `nvext`.
-        .get_completions_engine_with_parsing(model, crate::discovery::NamedWorkers::default())
+        .get_completions_engine_with_parsing(model)
         .map_err(|e| match e {
             dynamo_discovery::ModelManagerError::ModelUnavailable(_) => {
                 Status::unavailable("model temporarily unavailable")

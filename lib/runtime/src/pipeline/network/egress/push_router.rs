@@ -1097,6 +1097,9 @@ where
     ///
     /// An unready instance passes: automatic routing never selects one, so an exact target that
     /// names it came from the caller.
+    ///
+    /// The error is `CannotConnect`, the same one a target gets when it leaves discovery
+    /// before its transport is resolved: in both cases the worker cannot be reached now.
     pub fn ensure_dispatchable(&self, instance_id: u64) -> anyhow::Result<()> {
         if self
             .client
@@ -1107,10 +1110,14 @@ where
         {
             return Ok(());
         }
-        anyhow::bail!(
-            "instance_id={instance_id} not found for endpoint {}",
-            self.client.endpoint.id()
-        )
+        Err(DynamoError::builder()
+            .error_type(ErrorType::CannotConnect)
+            .message(format!(
+                "instance_id={instance_id} not found for endpoint {}",
+                self.client.endpoint.id()
+            ))
+            .build()
+            .into())
     }
 
     fn ensure_discovered_for_dispatch(&self, instance_id: u64) -> anyhow::Result<()> {
@@ -1704,17 +1711,7 @@ where
         pinned_worker: Option<u64>,
     ) -> anyhow::Result<(u64, Option<OccupancyPermit>)> {
         if let Some(instance_id) = pinned_worker {
-            let routing_instances = self.client.routing_instances();
-            if routing_instances
-                .dispatchable_ids()
-                .binary_search(&instance_id)
-                .is_err()
-            {
-                return Err(anyhow::anyhow!(
-                    "instance_id={instance_id} not found for endpoint {}",
-                    self.client.endpoint.id()
-                ));
-            }
+            self.ensure_dispatchable(instance_id)?;
             let permit = self
                 .occupancy_state
                 .clone()

@@ -649,6 +649,11 @@ async fn anthropic_messages(
             ErrorType::Unavailable,
         )
         .into_marked_response(&mut inflight_guard),
+        // The request names a worker that the model does not have.
+        error @ crate::discovery::ModelManagerError::UnknownWorker { .. } => {
+            AnthropicHandlerError::validation(error.to_string())
+                .into_marked_response(&mut inflight_guard)
+        }
         _ => AnthropicHandlerError::new(
             ErrorClass::NotFound,
             StatusCode::NOT_FOUND,

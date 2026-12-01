@@ -125,6 +125,11 @@ pub enum ModelManagerError {
 
     #[error("Model already exists: {0}")]
     ModelAlreadyExists(String),
+
+    /// The request names a worker that the model does not have, and nothing downstream
+    /// would check the name.
+    #[error("worker {worker} is not a known worker of model {model}")]
+    UnknownWorker { model: String, worker: u64 },
 }
 
 /// Sentinel label value used in frontend Prometheus metrics for requests
@@ -1627,6 +1632,20 @@ impl ModelManager {
     pub fn get_chat_completions_engine_with_parsing(
         &self,
         model: &str,
+    ) -> Result<
+        (
+            OpenAIChatCompletionsStreamingEngine,
+            dynamo_frontend_protocols::openai::ParsingOptions,
+        ),
+        ModelManagerError,
+    > {
+        self.get_named_chat_completions_engine_with_parsing(model, NamedWorkers::default())
+    }
+
+    /// [`Self::get_chat_completions_engine_with_parsing`] for a request that may name its worker.
+    pub fn get_named_chat_completions_engine_with_parsing(
+        &self,
+        model: &str,
         named: NamedWorkers,
     ) -> Result<
         (
@@ -1640,10 +1659,29 @@ impl ModelManager {
             .models
             .get(model)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_chat_engine_with_parsing(named)
+            .get_named_chat_engine_with_parsing(named)
     }
 
     pub fn get_chat_completions_engine_with_parsing_for_capability(
+        &self,
+        model: &str,
+        capability: &str,
+    ) -> Result<
+        Option<(
+            OpenAIChatCompletionsStreamingEngine,
+            dynamo_frontend_protocols::openai::ParsingOptions,
+        )>,
+        ModelManagerError,
+    > {
+        self.get_named_chat_completions_engine_with_parsing_for_capability(
+            model,
+            capability,
+            NamedWorkers::default(),
+        )
+    }
+
+    /// [`Self::get_chat_completions_engine_with_parsing_for_capability`] for a request that may name its worker.
+    pub fn get_named_chat_completions_engine_with_parsing_for_capability(
         &self,
         model: &str,
         capability: &str,
@@ -1660,7 +1698,7 @@ impl ModelManager {
             .models
             .get(model)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_chat_engine_with_parsing_for_capability(capability, named)
+            .get_named_chat_engine_with_parsing_for_capability(capability, named)
     }
 
     pub fn get_chat_completions_selection(
@@ -1705,6 +1743,20 @@ impl ModelManager {
     pub fn get_completions_engine_with_parsing(
         &self,
         model: &str,
+    ) -> Result<
+        (
+            OpenAICompletionsStreamingEngine,
+            dynamo_frontend_protocols::openai::ParsingOptions,
+        ),
+        ModelManagerError,
+    > {
+        self.get_named_completions_engine_with_parsing(model, NamedWorkers::default())
+    }
+
+    /// [`Self::get_completions_engine_with_parsing`] for a request that may name its worker.
+    pub fn get_named_completions_engine_with_parsing(
+        &self,
+        model: &str,
         named: NamedWorkers,
     ) -> Result<
         (
@@ -1718,7 +1770,7 @@ impl ModelManager {
             .models
             .get(model)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_completions_engine_with_parsing(named)
+            .get_named_completions_engine_with_parsing(named)
     }
 
     pub fn get_generate_engine_with_parsing(
