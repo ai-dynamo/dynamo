@@ -409,7 +409,7 @@ def bind_latest_variables(value):
 def write_golden(path, objects, latest=False):
     import yaml
 
-    # Go's YAML parser also recognizes exponent-only numbers such as worker hashes.
+    # Go also recognizes exponent-only and leading-zero decimal worker hashes as numbers.
     # Quote those strings so generated goldens retain their Kubernetes string type.
     class GoldenDumper(yaml.SafeDumper):
         pass
@@ -418,6 +418,11 @@ def write_golden(path, objects, latest=False):
         "tag:yaml.org,2002:float",
         re.compile(r"^[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[eE][-+]?[0-9]+$"),
         list("-+0123456789."),
+    )
+    GoldenDumper.add_implicit_resolver(
+        "tag:yaml.org,2002:int",
+        re.compile(r"^[-+]?[0-9]+$"),
+        list("-+0123456789"),
     )
     header = "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n# SPDX-License-Identifier: Apache-2.0\n"
     path.write_text(
@@ -464,7 +469,7 @@ def regenerate(release_tag=None, candidate_sha=None, candidate_output=None):
                 "^TestClusterOperatorUpgrade$",
                 "-count=1",
                 "-v",
-                "-timeout=15m",
+                "-timeout=40m",
             ],
             cwd=OPERATOR,
             env=env,
