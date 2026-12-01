@@ -80,7 +80,6 @@ pub use active_load::ActiveLoad;
 pub use encoder_router::EncoderRouter;
 pub use indexer::Indexer;
 pub use prefill_router::PrefillRouter;
-pub(crate) use request_lease::RequestAttemptRelease;
 pub(crate) use routing_host::{EVERY_ROLE, check_hint_policies_route_on_kv_path};
 pub use routing_host::{
     KvPushRouter, LlmDispatch, MultimodalCache, RoutingHost, RoutingHostBuilder,
@@ -92,9 +91,9 @@ pub use routing_load::{
 use crate::{
     discovery::{KvSourceMembershipWatch, RuntimeConfigWatch},
     kv_router::sequence::{SequenceError, SequenceRequest},
-    local_model::runtime_config::ModelRuntimeConfig,
     worker_type::WorkerType,
 };
+use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 
 /// Where a `KvRouter` gets the worker-selection policy its partition runs.
 #[derive(Clone, Default)]
@@ -411,9 +410,9 @@ fn start_approximate_lru_metrics(
 }
 
 pub(crate) fn to_worker_selection_session_context(
-    context: &crate::protocols::common::extensions::AgentContext,
+    context: &dynamo_frontend_protocols::worker::preprocessor::AgentContext,
 ) -> dynamo_router_protocol::session::SessionContext {
-    use crate::protocols::common::extensions::{AgentContext, InputTrigger};
+    use dynamo_frontend_protocols::worker::preprocessor::{AgentContext, InputTrigger};
     use dynamo_router_protocol::session::{SessionContext, WorkerSelectionInputTrigger};
 
     // Keep this exhaustive so a new wire-level field must be handled here.
@@ -2063,7 +2062,7 @@ mod tests {
     use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
     use tokio::sync::watch;
 
-    use crate::local_model::runtime_config::ModelRuntimeConfig;
+    use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 
     #[test]
     fn all_filtered_workers_map_to_unavailable() {
@@ -2115,7 +2114,7 @@ mod tests {
 
     #[test]
     fn worker_selection_receives_complete_session_context() {
-        use crate::protocols::common::extensions::{AgentContext, InputTrigger};
+        use dynamo_frontend_protocols::worker::preprocessor::{AgentContext, InputTrigger};
         use dynamo_router_protocol::session::WorkerSelectionInputTrigger;
 
         let context = AgentContext {
@@ -3446,7 +3445,7 @@ mod tests {
     async fn queued_lora_requests_refresh_registration_without_widening_constraints() {
         use crate::lora::state_tracker::LoraWorkerProjection;
         use crate::lora::{LoraFilter, LoraReplicaConfig, LoraRoutingTable, LoraStateTracker};
-        use crate::model_card::LoraInfo;
+        use dynamo_model_card::model_card::LoraInfo;
 
         let tracker = LoraStateTracker::new();
         let publish = |loaded: &[u64]| {
