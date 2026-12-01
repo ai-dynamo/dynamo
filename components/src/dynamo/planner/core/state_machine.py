@@ -165,7 +165,11 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
         self._clock_start_s: Optional[float] = None
         self._request_flow = RequestFlowTracker()
         self._request_flow_warned: bool = False
-        self._load_cooldown_until_s: float = float("-inf")
+        # Planner time until which the cooldown holds each pool.
+        self._load_cooldown_until_s: dict[str, float] = {
+            "prefill": float("-inf"),
+            "decode": float("-inf"),
+        }
         self._load_down_streak: dict[str, int] = {"prefill": 0, "decode": 0}
         # Pools the gates evaluated on the current load tick; the others
         # lose their scale-down streak (``_after_load_decision``).
@@ -271,7 +275,10 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
         """Forget the state of the load gates, for a planner whose load
         scaling turns on at runtime: it describes the load ticks before it
         went off. The grace of the "no request flow" warning counts from here."""
-        self._load_cooldown_until_s = float("-inf")
+        self._load_cooldown_until_s = {
+            "prefill": float("-inf"),
+            "decode": float("-inf"),
+        }
         self._load_down_streak = {"prefill": 0, "decode": 0}
         self._load_emitted_from = None
         self._last_scale_down_s = {"prefill": float("-inf"), "decode": float("-inf")}
@@ -365,11 +372,12 @@ class PlannerScalingState(LoadScalingMixin, ThroughputScalingMixin):
         return decision
 
     def _reconcile_dropped_load_change(self) -> None:
-        """Give the cooldown back when the host applied none of the last
-        change (e.g. a scale-up deferred for draining replicas); a partly
-        applied change keeps it. Under Global Planner managed allocation the
-        gate state of before a reduction comes back too, so a held tick does
-        not withdraw a reduction that is not granted yet."""
+        """Give the cooldown back to the pools of the last change when the
+        host applied none of it (e.g. a scale-up deferred for draining
+        replicas); a partly applied change keeps it. Under Global Planner
+        managed allocation the gate state of before a reduction comes back
+        too, so a held tick does not withdraw a reduction that is not
+        granted yet."""
         emitted_from = self._load_emitted_from
         self._load_emitted_from = None
         if emitted_from is None:

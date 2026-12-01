@@ -175,7 +175,7 @@ The cooldown and the hold act under every `optimization_target`. In a live Plann
 
 ### Load-based scaling changes direction too often
 
-Three fields slow load-based scaling down. The cooldown acts on every change; the hold and the spacing act on scale-downs only. Giving up a replica that is still starting counts as a scale-down for all three. Under `optimization_target: sla`, the hold and the spacing exempt a pool whose engines are all idle; the cooldown does not.
+Three fields slow load-based scaling down. The cooldown acts on every change; the hold and the spacing act on scale-downs only. Each pool has its own cooldown: in a disaggregated deployment a change of the prefill pool does not hold the decode pool. Giving up a replica that is still starting counts as a scale-down for all three. Under `optimization_target: sla`, the hold and the spacing exempt a pool whose engines are all idle; the cooldown does not.
 
 A tick that one of these fields holds reports that field's reason and changes nothing. When the Global Planner runs managed allocation, the Planner publishes such a tick as a hold at the current replica count, the same as `no_change`, unless a replica of the deployment is still starting.
 

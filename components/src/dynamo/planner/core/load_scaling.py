@@ -102,7 +102,7 @@ class EmittedLoadChange:
 
     ready_prefill: int
     ready_decode: int
-    cooldown_until_s: float
+    cooldown_until_s: dict[str, float]
     # Gate state, kept for a reduction under Global Planner managed
     # allocation only.
     down_streak: Optional[dict[str, int]] = None
@@ -124,7 +124,7 @@ class LoadScalingMixin:
     _clock_start_s: Optional[float]
     _request_flow: RequestFlowTracker
     _request_flow_warned: bool
-    _load_cooldown_until_s: float
+    _load_cooldown_until_s: dict[str, float]
     _load_down_streak: dict[str, int]
     _load_gate_pools: set[str]
     _load_emitted_from: Optional[EmittedLoadChange]
@@ -1584,7 +1584,7 @@ class LoadScalingMixin:
         Returns ``(desired, reason)`` per pool: ``desired`` is None when the
         pool holds, ``reason`` names the gate that held it. Order on a
         reduction: in-flight veto, spacing, fleet-share hold (an idle pool
-        skips all three); then the cooldown on any change that is left.
+        skips all three); then the pool's cooldown on any change that is left.
         """
         cfg = self._config
         self._load_gate_pools.update(wishes)
@@ -1665,11 +1665,15 @@ class LoadScalingMixin:
             if self._load_down_streak[pool] < hold_ticks:
                 out[pool] = (None, "scale_down_pending_consecutive")
 
-        if now_s is not None and now_s < self._load_cooldown_until_s - 1e-9:
-            for pool, wish in wishes.items():
-                desired = out[pool][0]
-                if desired is not None and (desired > wish.num_workers or wish.reduces):
-                    out[pool] = (None, "scale_cooldown")
+        for pool, wish in wishes.items():
+            desired = out[pool][0]
+            if (
+                now_s is not None
+                and now_s < self._load_cooldown_until_s[pool] - 1e-9
+                and desired is not None
+                and (desired > wish.num_workers or wish.reduces)
+            ):
+                out[pool] = (None, "scale_cooldown")
 
         for pool, (_, reason) in out.items():
             if reason is not None:
@@ -1719,9 +1723,12 @@ class LoadScalingMixin:
         )
 
     def _after_load_decision(self, decision: Optional[ScalingDecision]) -> None:
-        """Start the cooldown and the spacing clock, and reset the scale-down
-        streaks, on an emitted change. A change is measured against the
-        ready replicas plus the ones still starting."""
+        """Start the clocks of the pools an emitted change moves.
+
+        That is the cooldown of each pool it changes and the spacing clock
+        of each pool it shrinks; the scale-down streaks start over. A change
+        is measured against the ready replicas plus the ones still starting.
+        """
         starting = self._pending_num_p + self._pending_num_d
         moved = (
             {
@@ -1776,14 +1783,15 @@ class LoadScalingMixin:
             self._load_emitted_from = EmittedLoadChange(
                 ready_prefill=self._num_p_workers,
                 ready_decode=self._num_d_workers,
-                cooldown_until_s=self._load_cooldown_until_s,
+                cooldown_until_s=dict(self._load_cooldown_until_s),
                 down_streak=streak_before,
                 last_scale_down_s=spacing_before,
             )
         if starts_cooldown:
-            self._load_cooldown_until_s = (
-                self._clock_now_s + self._config.load_scale_cooldown_seconds
-            )
+            # Per pool: a change of one pool does not hold the other.
+            until_s = self._clock_now_s + self._config.load_scale_cooldown_seconds
+            for pool in moved:
+                self._load_cooldown_until_s[pool] = until_s
 
     # ------------------------------------------------------------------
     # Throughput next to the load loop: lower bound and feedforward

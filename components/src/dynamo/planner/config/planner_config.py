@@ -2134,10 +2134,11 @@ class PlannerConfig(BaseModel):
         default=SLAPlannerDefaults.load_scale_cooldown_seconds,
         ge=0,
         description=(
-            "After a load-scaling change, hold further load-scaling changes "
-            "(scale-ups included) for this many seconds. A raise to the "
-            "throughput lower bound is not held by the cooldown and restarts "
-            "it. 0 disables."
+            "After a load-scaling change of a pool, hold further "
+            "load-scaling changes of that pool (scale-ups included) for this "
+            "many seconds. Each pool of a disaggregated deployment has its "
+            "own cooldown. A raise to the throughput lower bound is not held "
+            "by the cooldown and restarts it. 0 disables."
         ),
     )
     load_scale_down_min_completion_ratio: Optional[float] = Field(

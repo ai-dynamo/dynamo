@@ -161,7 +161,7 @@ spec:
 | `load_scale_down_min_completion_ratio` | float 或 `null` | `null` | In-flight veto：在 request-flow 窗口内，如果完成的请求数低于到达请求数的这一比例（到达数至少为 20），则不做基于负载的缩容。需要 request flow，线上 Planner 只在 throughput tick 上收到它。取值范围 `(0, 1]`；`null` 表示关闭。 |
 | `load_scale_down_spacing_request_factor` | float | `0.0` | 同一个池两次基于负载的缩容之间的最小间隔，以平均请求时长的倍数表示（最多 600 秒）。需要 request flow 及其平均请求时长。`0` 表示关闭。 |
 | `load_scale_down_hold_share_ticks` | float | `0.0` | 一个池的缩容需要连续 `floor(value × G / g)` 个 load tick 都提出缩容，其中 `G` 是就绪 fleet 的 GPU 数，`g` 是该池一个副本的 GPU 数。取值范围 `[0, 100]`；`0` 表示关闭。 |
-| `load_scale_cooldown_seconds` | float | `0.0` | 一次基于负载的扩缩容变更之后，在这么多秒内不再做基于负载的变更（包括扩容）。`0` 表示关闭。 |
+| `load_scale_cooldown_seconds` | float | `0.0` | 一个池发生一次基于负载的扩缩容变更之后，在这么多秒内不再对该池做基于负载的变更（包括扩容）。每个池有自己的 cooldown。`0` 表示关闭。 |
 | `load_agg_itl_estimate` | string | `worst_case` | SLA 模式下 aggregated 的 ITL 估算：`worst_case`（带有典型 prefill 工作量的 forward pass）或 `expected`（对含 prefill 与不含 prefill 的 decode pass 平均值的估算）。仅在 `mode` 为 `agg` 时生效。 |
 
 其中八个字段默认关闭，不设置它们时，扩缩容行为与没有这些字段的 Planner 完全相同：从 `throughput_target_utilization` 到 `throughput_mode` 的三行，以及从 `load_scale_down_min_completion_ratio` 到 `load_agg_itl_estimate` 的五行。Planner 在启动时读取它们；runtime configuration API 会拒绝这些字段，retune 也不搜索它们。每个字段针对的现象和起始值见 [When to tune the scaling knobs](../../../../../../../pages/kubernetes/auto-deployment/dynamo-planner.mdx#when-to-tune-the-scaling-knobs)。具体规则见 [Scale-Down Gates and Cooldown](planner-design.md#scale-down-gates-and-cooldown) 和 [Feedforward Mode](planner-design.md#feedforward-mode)。

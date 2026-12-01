@@ -114,7 +114,7 @@ def test_default_config_emits_the_raw_wish_on_every_tick(mode, prefill, decode):
         assert tick.decision == (None if wish is None else target)
         assert tick.gate == {}
 
-    assert fleet.st._load_cooldown_until_s == -math.inf
+    assert set(fleet.st._load_cooldown_until_s.values()) == {-math.inf}
     assert fleet.st._load_emitted_from is None
     assert fleet.st._load_down_streak == {"prefill": 0, "decode": 0}
 
@@ -203,7 +203,7 @@ def test_gate_holds_a_wish_that_gives_up_pending_startups(path, gate, managed):
     mode, size, pool = path
     fleet = _armed(gate, mode, size, pool, managed)
     index = ALL.index(pool)
-    cooldown_until = fleet.st._load_cooldown_until_s
+    cooldown_until = dict(fleet.st._load_cooldown_until_s)
     ready = (fleet.prefill, fleet.decode)
     pending = (int(pool == "prefill"), int(pool == "decode"))
     expected = (ready[0] + pending[0], ready[1] + pending[1])
@@ -246,7 +246,7 @@ def test_cooldown_of_an_emitted_reduction_of_pending_startups_is_kept(managed):
     assert cancelled.changed
     # The ready counts are the same afterwards, yet the cooldown stays.
     assert held.reason == COOLDOWN
-    assert fleet.st._load_cooldown_until_s == 35.0
+    assert fleet.st._load_cooldown_until_s == {"prefill": 35.0, "decode": 35.0}
 
 
 def test_raise_that_is_still_starting_is_no_decision():
@@ -287,7 +287,7 @@ def test_cooldown_give_back_is_judged_on_the_next_load_tick_only():
     held = fleet.tick(d=UP)
 
     assert (held.decision, held.reason) == (None, COOLDOWN)
-    assert fleet.st._load_cooldown_until_s == 605.0
+    assert fleet.st._load_cooldown_until_s["decode"] == 605.0
 
 
 @pytest.mark.parametrize(
@@ -307,7 +307,45 @@ def test_cooldown_is_kept_when_the_host_started_the_change(ready, progress, reas
 
     assert emitted.decision == (None, 4)
     assert [(tick.changed, tick.reason) for tick in ticks] == [(False, reason)] * 5
-    assert fleet.st._load_cooldown_until_s == 35.0
+    assert fleet.st._load_cooldown_until_s["decode"] == 35.0
+
+
+def test_cooldown_of_one_pool_does_not_hold_the_other():
+    fleet = _fleet(COOLDOWN)  # 4 + 4 replicas, cooldown 30 s
+    assert fleet.tick(p=UP).decision == (5, 4)  # t = 5: prefill until 35
+
+    decode_up = fleet.tick(p=UP, d=UP)  # t = 10: decode until 40
+    held = fleet.run(20, p=UP, d=UP)  # 15 .. 30
+    prefill_up = fleet.tick(p=UP, d=UP)  # t = 35: prefill until 65
+    decode_again = fleet.tick(p=UP, d=UP)  # t = 40: decode until 70
+
+    # Decode scales up inside prefill's cooldown; each pool then waits out
+    # its own.
+    assert decode_up.decision == (5, 5)
+    assert decode_up.gate == {"prefill": (None, COOLDOWN), "decode": (5, None)}
+    assert (decode_up.reason_prefill, decode_up.reason_decode) == (COOLDOWN, "scale_up")
+    assert [tick.gate for tick in held] == [
+        {"prefill": (None, COOLDOWN), "decode": (None, COOLDOWN)}
+    ] * 4
+    assert prefill_up.decision == (6, 5)
+    assert decode_again.decision == (6, 6)
+    assert fleet.st._load_cooldown_until_s == {"prefill": 65.0, "decode": 70.0}
+
+
+def test_dropped_change_gives_back_the_cooldown_of_its_own_pools_only():
+    fleet = _fleet(COOLDOWN)
+    assert fleet.tick(d=UP).changed  # t = 5: decode until 35
+    dropped = fleet.tick(p=UP, apply=False)  # t = 10: prefill until 40
+    assert fleet.st._load_cooldown_until_s == {"prefill": 40.0, "decode": 35.0}
+
+    again = fleet.tick(p=UP, d=UP)  # t = 15
+
+    # The host applied nothing of the prefill change: prefill may change
+    # again, decode still waits out the change of t = 5.
+    assert dropped.decision == (5, 5)
+    assert again.gate == {"prefill": (5, None), "decode": (None, COOLDOWN)}
+    assert again.decision == (5, 5)
+    assert fleet.st._load_cooldown_until_s == {"prefill": 45.0, "decode": 35.0}
 
 
 # 64 GPUs in replicas of 8: hold 4 ticks, spacing 20 s. Gate reason of each

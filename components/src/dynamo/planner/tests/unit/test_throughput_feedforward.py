@@ -327,7 +327,7 @@ def test_step_skips_the_cooldown():
     # and the step starts no cooldown.
     assert tick.gate_reason() == "scale_cooldown"
     assert (tick.decision, tick.reason) == ((None, 5), STEP)
-    assert fleet.st._load_cooldown_until_s == start.t + 600
+    assert fleet.st._load_cooldown_until_s["decode"] == start.t + 600
 
 
 @pytest.mark.parametrize(
