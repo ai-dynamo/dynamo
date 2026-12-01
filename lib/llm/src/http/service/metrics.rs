@@ -911,7 +911,9 @@ mod tests {
             model_eos: Vec::new(),
         };
         let event = process_chat_response_using_event_converter_and_observe_metrics(
-            EventConverter::from(dynamo_runtime::protocols::annotated::Annotated::from_data(stream_data)),
+            EventConverter::from(dynamo_runtime::protocols::annotated::Annotated::from_data(
+                stream_data,
+            )),
             &mut stream_collector,
             &mut stream_queue_guard,
             ReasoningField::ReasoningContent,
