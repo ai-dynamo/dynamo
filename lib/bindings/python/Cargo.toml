@@ -71,7 +71,7 @@ dynamo-runtime = { path = "../../runtime" }
 dynamo-error = { path = "../../error", features = ["http"] }
 dynamo-mocker = { path = "../../mocker" }
 # This separate workspace must use the same parser revision as the root.
-dynamo-parsers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "c4e3b675f59f2a36c019d6860f4dead78d389a16", version = "=11.0.15" }
+dynamo-parsers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "43bd3933844b7fc30e838d9932ddb05adcb49078", version = "=11.0.15" }
 dynamo-backend-common = { path = "../../backend-common" }
 dynamo-sidecar-common = { path = "../../sidecar/common" }
 # default-features = false: sidecar defaults (mm-routing, jemalloc) must not reach the wheel.
