@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::protocols::common::preprocessor::{
+use dynamo_frontend_protocols::worker::preprocessor::{
     ENCODER_RESULT_RELEASE_SUPPORTED, MultimodalData, RELEASE_ENCODER_RESULT,
 };
 use dynamo_runtime::{
@@ -1015,6 +1015,7 @@ impl Fixture {
             generation,
             card: self.card.clone(),
             admitted_ids,
+            excludes_images: false,
         })
     }
 

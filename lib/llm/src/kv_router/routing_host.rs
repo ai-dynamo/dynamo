@@ -34,19 +34,20 @@ use crate::{
         KvRouter, metrics::RouterRequestMetrics, request_lease::RequestAttemptRelease,
         to_worker_selection_session_context,
     },
-    preprocessor::PreprocessedRequest,
-    protocols::common::{
-        FinishReason,
-        extensions::SessionAffinityId,
-        llm_backend::LLMEngineOutput,
-        preprocessor::owned_abort_error,
-        timing::{RequestPhase, RoutingData, WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL},
-    },
     routing_policy::{HostedCandidatePolicy, check_candidate_policy},
     session_affinity::{
         AffinityCoordinator, AffinityTarget, Hold, SessionAffinityMode, affinity_id,
         explicit_target, from_table, invalid_argument, subagent_group_affinity_id,
     },
+};
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_frontend_protocols::{
+    nvext::SessionAffinityId,
+    request_state::{
+        migration::owned_abort_error,
+        tracker::{RequestPhase, WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL},
+    },
+    worker::{FinishReason, llm_backend::LLMEngineOutput, timing::RoutingData},
 };
 
 mod builder;

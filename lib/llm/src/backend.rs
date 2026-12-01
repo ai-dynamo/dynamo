@@ -26,8 +26,8 @@ use std::{
 use anyhow::Result;
 use futures::stream::{Stream, StreamExt};
 
-use crate::model_card::ModelDeploymentCard;
-use dynamo_runtime::dynamo_nvtx_range;
+use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_runtime::dynamo_nvtx_keyed_range;
 use dynamo_runtime::{
     error::{DynamoError, ErrorClass},
     pipeline::{
@@ -37,19 +37,19 @@ use dynamo_runtime::{
     protocols::{annotated::Annotated, maybe_error::MaybeError},
 };
 
-use crate::protocols::{
+use crate::tokenizers::{DecodeStream, Tokenizer};
+use dynamo_frontend_protocols::{
     TokenIdType,
-    common::{
+    request_state::tracker::RequestTracker,
+    worker::{
         StopConditions,
         llm_backend::{
             BackendOutput, DecoderCheckpoint, EmbeddingsEngineOutput, FinishReason,
             LLMEngineOutput, PreprocessedRequest, TopLogprobs,
         },
         preprocessor::PreprocessedEmbeddingRequest,
-        timing::RequestTracker,
     },
 };
-use crate::tokenizers::{DecodeStream, Tokenizer};
 use dynamo_protocols::types::StopReason;
 
 /// Represents the output stream from the execution engine
@@ -65,6 +65,29 @@ pub struct Backend {
     validate_engine_decode: bool,     // Enable validation of engine decoding
 }
 
+/// Whether the engine still needs telling to stop: every requested choice has
+/// ended, and at least one ended here, which the engine cannot know about. Only
+/// indices below `choices` count, so a finish for a choice the request never
+/// asked for cannot end the stream.
+fn needs_engine_stop(
+    locally_finished: &HashSet<u32>,
+    engine_finished: &HashSet<u32>,
+    choices: usize,
+) -> bool {
+    let mut ended_here = false;
+    for idx in (0u32..).take(choices) {
+        match (
+            locally_finished.contains(&idx),
+            engine_finished.contains(&idx),
+        ) {
+            (false, false) => return false,
+            (true, false) => ended_here = true,
+            _ => {}
+        }
+    }
+    ended_here
+}
+
 /// Internal state for managing token decoding and stream processing
 /// Supports n>1 (multiple choices) by maintaining per-choice decoders.
 #[allow(dead_code)]
@@ -72,10 +95,14 @@ struct DecoderState<S> {
     stream: S,
     decoders: HashMap<u32, Decoder>,
     finished_choices: HashSet<u32>,
+    /// Choices the engine finished itself. `finished_choices` also drops a choice's
+    /// later chunks, so of these it holds only the ones finished with decoded text.
+    engine_finished_choices: HashSet<u32>,
     validate_engine_decode: bool,
     no_stop_trim: bool,
     retain_model_stop_token_text: bool,
-    /// Set to true when all expected choices are finished locally, causing the stream to end
+    /// Set to true when every expected choice has ended and at least one ended locally,
+    /// causing the stream to end
     finished: bool,
     /// Tokenizer used to decode top-logprob token_ids when the backend omits text
     /// (e.g. SGLang with --skip-tokenizer-init forcibly drops it).
@@ -151,6 +178,9 @@ struct DecoderParams {
     // this Backend emits can ever be reseeded into a retry, so there is no point snapshotting
     // the decoder's withheld state onto every chunk via `jailed_text`.
     migration_possible: bool,
+    // Request key for the per-token `detokenize` NVTX range; set by the caller, which
+    // holds the request context.
+    nvtx_key: Option<u64>,
 }
 
 impl DecoderParams {
@@ -177,6 +207,7 @@ impl DecoderParams {
             n: request.sampling_options.n.unwrap_or(1) as u32,
             jail_seed: request.jail_seed.clone(),
             migration_possible: request.migration_state.is_some(),
+            nvtx_key: None,
         }
     }
 }
@@ -212,7 +243,8 @@ impl Backend {
         let n = params.n.max(1);
         let mut decoders = HashMap::with_capacity(n as usize);
         for idx in 0..n {
-            let decoder = Decoder::new_with_checkpoint(tokenizer.clone(), &params)?;
+            let mut decoder = Decoder::new_with_checkpoint(tokenizer.clone(), &params)?;
+            decoder.nvtx_key = params.nvtx_key;
             decoders.insert(idx, decoder);
         }
 
@@ -220,6 +252,7 @@ impl Backend {
             stream,
             decoders,
             finished_choices: HashSet::new(),
+            engine_finished_choices: HashSet::new(),
             validate_engine_decode: self.validate_engine_decode,
             no_stop_trim: params.no_stop_trim,
             retain_model_stop_token_text: params.retain_model_stop_token_text,
@@ -247,7 +280,8 @@ impl
         request: SingleIn<PreprocessedRequest>,
         next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
     ) -> Result<ManyOut<Annotated<BackendOutput>>> {
-        let decoder_params = DecoderParams::from_request(&request);
+        let mut decoder_params = DecoderParams::from_request(&request);
+        decoder_params.nvtx_key = dynamo_runtime::nvtx::request_key(request.id());
 
         let next_stream = next.generate(request).await?;
 
@@ -423,6 +457,15 @@ where
                     let has_finish = data.finish_reason.is_some();
                     if has_finish {
                         self.finished_choices.insert(choice_idx);
+                        self.engine_finished_choices.insert(choice_idx);
+                        if needs_engine_stop(
+                            &self.finished_choices,
+                            &self.engine_finished_choices,
+                            self.decoders.len(),
+                        ) {
+                            self.stream.context().stop_generating();
+                            self.finished = true;
+                        }
                     }
                     // This path bypasses the decoder entirely (the engine pre-decoded
                     // its own text for this chunk), but the decoder for this choice is
@@ -513,7 +556,11 @@ where
                     Err(e) => {
                         tracing::error!("Failed to process token_ids for choice {choice_idx}: {e}");
                         self.finished_choices.insert(choice_idx);
-                        if self.finished_choices.len() >= decoders_count {
+                        if needs_engine_stop(
+                            &self.finished_choices,
+                            &self.engine_finished_choices,
+                            decoders_count,
+                        ) {
                             self.stream.context().stop_generating();
                             self.finished = true;
                         }
@@ -548,11 +595,17 @@ where
                     })
                     .unwrap_or((None, None));
 
-                // If we detected a local stop condition, mark this choice as finished.
-                // Once all expected choices are finished, stop the upstream generator.
-                if finish_reason.is_some() && data.finish_reason.is_none() {
-                    self.finished_choices.insert(choice_idx);
-                    if self.finished_choices.len() >= decoders_count {
+                if finish_reason.is_some() || data.finish_reason.is_some() {
+                    if data.finish_reason.is_some() {
+                        self.engine_finished_choices.insert(choice_idx);
+                    } else {
+                        self.finished_choices.insert(choice_idx);
+                    }
+                    if needs_engine_stop(
+                        &self.finished_choices,
+                        &self.engine_finished_choices,
+                        decoders_count,
+                    ) {
                         self.stream.context().stop_generating();
                         self.finished = true;
                     }
@@ -752,6 +805,8 @@ pub struct Decoder {
     // would make a fresh incremental decoder treat them as already-consumed context.
     pending_token_ids: Vec<TokenIdType>,
     tracker: Option<Arc<RequestTracker>>,
+    // Request key for the `detokenize` NVTX range; `None` leaves it unkeyed.
+    nvtx_key: Option<u64>,
 
     // do not trigger stop conditions until at least this many tokens have been generated
     min_tokens: u32,
@@ -1011,6 +1066,7 @@ impl Decoder {
             skip_special_tokens,
             pending_token_ids,
             tracker,
+            nvtx_key: None,
             hidden_stop_ids,
             visible_stop_ids,
             user_stop_ids,
@@ -1077,7 +1133,7 @@ impl Decoder {
         let detokenize_start = self.tracker.as_ref().map(|_| Instant::now());
         self.pending_token_ids.push(token_id);
         let mut decoded_text = {
-            let _nvtx = dynamo_nvtx_range!("detokenize");
+            let _nvtx = dynamo_nvtx_keyed_range!("detokenize", self.nvtx_key);
             self.decode_stream.step(token_id)?
         };
         if decoded_text.is_some() {
@@ -1393,12 +1449,12 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocols::common::llm_backend::TopLogprob;
-    use crate::protocols::common::{OutputOptions, SamplingOptions};
-    use crate::protocols::openai::{
+    use crate::tokenizers::traits;
+    use dynamo_frontend_protocols::openai::{
         DeltaGeneratorExt, chat_completions::DeltaGenerator, delta_common::DeltaGeneratorOptions,
     };
-    use crate::tokenizers::traits;
+    use dynamo_frontend_protocols::worker::llm_backend::TopLogprob;
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions};
     use dynamo_runtime::pipeline::{AsyncEngine, Error, ResponseStream};
     use futures::StreamExt;
     use std::sync::Arc;
@@ -1948,7 +2004,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sglang_local_stop_discards_all_suffix_tokens() {
-        use crate::protocols::common::extensions::NvExt;
+        use dynamo_frontend_protocols::nvext::NvExt;
 
         let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
         let backend = Backend::from_tokenizer(Tokenizer::from(tokenizer));
@@ -2025,10 +2081,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_no_stop_trim_raw_completion_output() {
-        use crate::protocols::common::{
+        use dynamo_frontend_protocols::openai::completions::NvCreateCompletionRequest;
+        use dynamo_frontend_protocols::worker::{
             OutputOptionsProvider, SamplingOptionsProvider, StopConditionsProvider,
         };
-        use crate::protocols::openai::completions::NvCreateCompletionRequest;
 
         for no_stop_trim in [Some(false), Some(true)] {
             for user_stop in [false, true] {
@@ -2530,6 +2586,125 @@ mod tests {
             .expect("valid preprocessed request")
     }
 
+    struct ScriptedChoicesEngine {
+        chunks: std::sync::Mutex<Vec<Annotated<LLMEngineOutput>>>,
+        yielded: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
+        for ScriptedChoicesEngine
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+            let chunks = std::mem::take(&mut *self.chunks.lock().unwrap());
+            let yielded = self.yielded.clone();
+            let chunks = futures::stream::iter(chunks).inspect(move |_| {
+                yielded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+            Ok(ResponseStream::new(Box::pin(chunks), request.context()))
+        }
+    }
+
+    /// Runs `n=2` with a stop string. Token 2 matches it.
+    /// Returns (engine told to stop, chunks read from the engine, chunks sent on).
+    async fn run_scripted(chunks: Vec<Annotated<LLMEngineOutput>>) -> (bool, usize, usize) {
+        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(JailingTokenizer);
+        let backend = Backend::from_tokenizer(Tokenizer::from(tokenizer));
+        let mut request = jailing_request(2);
+        request.stop_conditions.stop = Some(vec!["STOP".to_string()]);
+        let yielded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+            Arc::new(ScriptedChoicesEngine {
+                chunks: std::sync::Mutex::new(chunks),
+                yielded: yielded.clone(),
+            });
+        let stream = Operator::generate(backend.as_ref(), SingleIn::new(request), engine)
+            .await
+            .expect("backend generation succeeds");
+        let context = stream.context();
+        let outputs: Vec<_> = stream.collect().await;
+        (
+            context.is_stopped(),
+            yielded.load(std::sync::atomic::Ordering::SeqCst),
+            outputs.len(),
+        )
+    }
+
+    fn scripted(
+        token: u32,
+        index: u32,
+        finish: Option<FinishReason>,
+    ) -> Annotated<LLMEngineOutput> {
+        Annotated::from_data(LLMEngineOutput {
+            token_ids: vec![token],
+            finish_reason: finish,
+            index: Some(index),
+            ..Default::default()
+        })
+    }
+
+    fn decoded_text_finish(index: u32) -> Annotated<LLMEngineOutput> {
+        Annotated::from_data(LLMEngineOutput {
+            text: Some("done".into()),
+            finish_reason: Some(FinishReason::Stop),
+            index: Some(index),
+            ..Default::default()
+        })
+    }
+
+    #[rstest::rstest]
+    #[case::engine_finish_then_local_stop(vec![
+        scripted(1, 0, Some(FinishReason::Stop)),
+        scripted(2, 1, None),
+    ])]
+    #[case::local_stop_then_engine_finish(vec![
+        scripted(2, 1, None),
+        scripted(1, 0, Some(FinishReason::Stop)),
+    ])]
+    #[case::every_choice_stops_locally(vec![scripted(2, 0, None), scripted(2, 1, None)])]
+    #[case::local_stop_then_decoded_text_finish(vec![
+        scripted(2, 1, None),
+        decoded_text_finish(0),
+    ])]
+    #[tokio::test]
+    async fn backend_stops_engine_once_every_choice_has_finished(
+        #[case] finishes: Vec<Annotated<LLMEngineOutput>>,
+    ) {
+        let mut chunks = finishes;
+        chunks.extend((0..50).map(|_| scripted(1, 1, None)));
+        assert_eq!(run_scripted(chunks).await, (true, 2, 2));
+    }
+
+    #[rstest::rstest]
+    #[case::token_ids(scripted(1, 0, Some(FinishReason::Stop)))]
+    #[case::decoded_text(decoded_text_finish(0))]
+    #[tokio::test]
+    async fn backend_leaves_engine_alone_when_it_finishes_every_choice(
+        #[case] first_finish: Annotated<LLMEngineOutput>,
+    ) {
+        let chunks = vec![first_finish, scripted(1, 1, Some(FinishReason::Stop))];
+        assert_eq!(run_scripted(chunks).await, (false, 2, 2));
+    }
+
+    /// A finish for choice 2, which `n=2` never requested, is not counted, so
+    /// choice 1 keeps streaming until it stops too.
+    #[rstest::rstest]
+    #[case::after_a_local_stop(vec![scripted(2, 0, None), decoded_text_finish(2)])]
+    #[case::before_a_local_stop(vec![decoded_text_finish(2), scripted(2, 0, None)])]
+    #[tokio::test]
+    async fn backend_ignores_finish_for_unrequested_choice(
+        #[case] first: Vec<Annotated<LLMEngineOutput>>,
+    ) {
+        let mut chunks = first;
+        chunks.extend((0..3).map(|_| scripted(1, 1, None)));
+        chunks.push(scripted(2, 1, None));
+        chunks.extend((0..50).map(|_| scripted(1, 1, None)));
+        assert_eq!(run_scripted(chunks).await, (true, 6, 6));
+    }
+
     /// Wraps an inner stream and flips a shared flag if it is ever polled again after
     /// already returning `None` once -- used to verify the backend's `stream_ended` guard
     /// actually prevents re-polling `stream`, which most `Stream` impls do not guarantee
@@ -2963,7 +3138,7 @@ mod tests {
             // `jailed_text` is only populated when migration is possible (see
             // `DecoderParams::migration_possible`); this test asserts on it.
             .migration_state(Some(
-                crate::protocols::common::preprocessor::MigrationState::default(),
+                dynamo_frontend_protocols::request_state::migration::MigrationState::default(),
             ))
             .build()
             .expect("valid preprocessed request");

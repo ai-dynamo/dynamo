@@ -76,10 +76,10 @@ export const CURRENT_WHEEL = "1.7.0";
 export const MAIN_TOT: BackendPins = {
   sglang: "0.5.23",
   trtllm: "1.4.0rc4",
-  vllm: "0.33.0",
+  vllm: "0.34.0",
   nixlSglang: "1.5.2",
   nixlTrtllm: "1.5.2",
-  nixlVllm: "1.5.0",
+  nixlVllm: "1.5.2",
 };
 
 const GH = "https://github.com/ai-dynamo/dynamo/releases/tag/";
@@ -87,6 +87,7 @@ const GH = "https://github.com/ai-dynamo/dynamo/releases/tag/";
 export const RELEASES: Release[] = [
   {
     version: "v1.7.0",
+    notesHref: "/dynamo/dev/reference/releases/v1-7-0",
     date: "Nov 23, 2026",
     kind: "stable",
     github: `${GH}v1.7.0`,
@@ -1744,6 +1745,7 @@ export interface ReleaseStats {
    published 930/603/896, missing in both directions, so it cannot be trusted
    to fill the rest. Leave them absent unless a method reproduces all three. */
 export const RELEASE_STATS: Record<string, ReleaseStats> = {
+  "v1.7.0": { prs: 763, contributors: 150, firstTimers: 38, breaking: 40, knownIssues: 25 },
   "v1.6.2": { breaking: 0, knownIssues: 0 },
   "v1.6.1": { breaking: 1, knownIssues: 0 },
   "v1.6.0": { prs: 654, contributors: 148, firstTimers: 45, breaking: 41, knownIssues: 15 },

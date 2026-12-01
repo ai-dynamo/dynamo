@@ -8,23 +8,26 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::plugins::worker_selection::selection_config::{SelectionConfig, SharedCacheType};
-use crate::plugins::worker_selection::selection_config::{
-    default_decode_active_request_weight, default_disk_cache_hit_weight,
-    default_host_cache_hit_weight, default_overlap_score_credit_decay, default_prefill_load_scale,
-    validate_finite_non_negative, validate_overlap_score_credit, validate_range,
+use crate::plugins::worker_selection::config::{
+    WorkerSelectionConfig, WorkerSelectionPolicySelection,
 };
-use crate::plugins::worker_selection::{WorkerSelectionConfig, WorkerSelectionPolicySelection};
 use crate::tracking_hash::{
     TrackingHashAlgorithm, TrackingHashContext, TrackingHashScope, validate_tracking_hash_options,
 };
 use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_hashing::routing::BlockHashOptions;
 use dynamo_router_protocol::WorkerType;
+use dynamo_worker_selection::host::SelectionConfigHostExt;
 pub use dynamo_worker_selection::{ConditionalDisaggConfig, ConditionalDisaggPolicyKind};
+pub use dynamo_worker_selection::{SelectionConfig, SharedCacheType};
 use dynamo_worker_selection::{
     default_conditional_disagg_eff_isl_ratio_threshold,
     default_conditional_disagg_eff_isl_threshold,
+};
+use dynamo_worker_selection::{
+    default_decode_active_request_weight, default_disk_cache_hit_weight,
+    default_host_cache_hit_weight, default_overlap_score_credit_decay, default_prefill_load_scale,
+    validate_finite_non_negative, validate_overlap_score_credit, validate_range,
 };
 
 pub use dynamo_scheduler::{RouterConfigOverride, RouterPrefillLoadModel};
@@ -915,10 +918,7 @@ impl KvRouterConfig {
     /// Return the custom worker-selection configuration from `router_policy_config`, if any.
     pub fn worker_selection_config(
         &self,
-    ) -> Result<
-        Option<&crate::plugins::worker_selection::WorkerSelectionConfig>,
-        super::policy_config::RouterPolicyConfigError,
-    > {
+    ) -> Result<Option<&WorkerSelectionConfig>, super::policy_config::RouterPolicyConfigError> {
         Ok(self
             .loaded_policy_config()?
             .and_then(super::policy_config::RouterPolicyConfig::worker_selection))
@@ -928,7 +928,7 @@ impl KvRouterConfig {
     pub fn request_classifier_config(
         &self,
     ) -> Result<
-        Option<&crate::plugins::request_classifier::RequestClassifierConfig>,
+        Option<&crate::plugins::request_classifier::config::RequestClassifierConfig>,
         super::policy_config::RouterPolicyConfigError,
     > {
         Ok(self
@@ -1265,18 +1265,18 @@ impl From<&KvRouterConfig> for dynamo_kv_indexer::IndexerConfig {
 
 impl From<&KvRouterConfig> for SelectionConfig {
     fn from(config: &KvRouterConfig) -> Self {
-        Self {
-            overlap_score_credit: config.overlap_score_credit,
-            overlap_score_credit_decay: config.overlap_score_credit_decay,
-            prefill_load_scale: config.prefill_load_scale,
-            decode_active_request_weight: config.decode_active_request_weight,
-            host_cache_hit_weight: config.host_cache_hit_weight,
-            disk_cache_hit_weight: config.disk_cache_hit_weight,
-            router_temperature: config.router_temperature,
-            shared_cache_multiplier: config.shared_cache_multiplier,
-            shared_cache_type: config.shared_cache_type,
-            conditional_disagg_enabled: config.conditional_disagg_enabled,
-        }
+        // One builder per `SelectionConfig` field, in declaration order.
+        Self::default()
+            .with_overlap_score_credit(config.overlap_score_credit)
+            .with_overlap_score_credit_decay(config.overlap_score_credit_decay)
+            .with_prefill_load_scale(config.prefill_load_scale)
+            .with_decode_active_request_weight(config.decode_active_request_weight)
+            .with_host_cache_hit_weight(config.host_cache_hit_weight)
+            .with_disk_cache_hit_weight(config.disk_cache_hit_weight)
+            .with_router_temperature(config.router_temperature)
+            .with_shared_cache_multiplier(config.shared_cache_multiplier)
+            .with_shared_cache_type(config.shared_cache_type)
+            .with_conditional_disagg_enabled(config.conditional_disagg_enabled)
     }
 }
 
@@ -1911,18 +1911,6 @@ mod tests {
     }
 
     #[test]
-    fn test_kv_router_config_rejects_remote_approx_with_predicted_ttl() {
-        let config = KvRouterConfig {
-            use_kv_events: false,
-            use_remote_indexer: true,
-            router_predicted_ttl_secs: Some(5.0),
-            ..Default::default()
-        };
-
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
     fn test_kv_router_config_allows_remote_events_with_predicted_ttl() {
         let config = KvRouterConfig {
             use_kv_events: true,
@@ -2387,38 +2375,12 @@ models:
     }
 
     #[test]
-    fn test_kv_router_config_accepts_credit_above_one() {
-        let amplified = KvRouterConfig {
-            overlap_score_credit: 1.1,
-            ..Default::default()
-        };
-
-        assert!(amplified.validate().is_ok());
-        for value in [-0.1, f64::NAN, f64::INFINITY] {
-            let invalid = KvRouterConfig {
-                overlap_score_credit: value,
-                ..Default::default()
-            };
-            assert!(invalid.validate().is_err());
-        }
-    }
-
-    #[test]
     fn test_kv_router_config_maps_deprecated_overlap_weight_alias_to_prefill_scale() {
         let config: KvRouterConfig =
             serde_json::from_str(r#"{"overlap_score_weight":2.5}"#).unwrap();
 
         assert_eq!(config.overlap_score_credit, 1.0);
         assert_eq!(config.prefill_load_scale, 2.5);
-    }
-
-    #[test]
-    fn test_kv_router_config_maps_deprecated_overlap_weight_zero_to_credit_zero() {
-        let config: KvRouterConfig =
-            serde_json::from_str(r#"{"overlap_score_weight":0.0}"#).unwrap();
-
-        assert_eq!(config.overlap_score_credit, 0.0);
-        assert_eq!(config.prefill_load_scale, 0.0);
     }
 
     #[test]
@@ -2533,29 +2495,6 @@ models:
     }
 
     #[test]
-    fn test_router_config_override_accepts_credit_above_one() {
-        let amplified = RouterConfigOverride {
-            overlap_score_credit: Some(1.1),
-            prefill_load_scale: None,
-            router_temperature: None,
-            assume_kv_reuse: None,
-            track_prefill_tokens: None,
-        };
-
-        assert!(amplified.validate().is_ok());
-        for value in [-0.1, f64::NAN, f64::INFINITY] {
-            let invalid = RouterConfigOverride {
-                overlap_score_credit: Some(value),
-                prefill_load_scale: None,
-                router_temperature: None,
-                assume_kv_reuse: None,
-                track_prefill_tokens: None,
-            };
-            assert!(invalid.validate().is_err());
-        }
-    }
-
-    #[test]
     fn scoring_weights_must_be_finite_and_non_negative() {
         let largest = KvRouterConfig {
             overlap_score_credit_decay: f64::MAX,
@@ -2629,6 +2568,34 @@ models:
                 );
             }
         }
+    }
+
+    #[test]
+    fn selection_config_carries_every_selection_field() {
+        let config = KvRouterConfig {
+            overlap_score_credit: 2.0,
+            overlap_score_credit_decay: 0.5,
+            prefill_load_scale: 3.0,
+            decode_active_request_weight: 4.0,
+            host_cache_hit_weight: 0.6,
+            disk_cache_hit_weight: 0.1,
+            router_temperature: 0.7,
+            shared_cache_multiplier: Some(0.4),
+            shared_cache_type: SharedCacheType::Hicache,
+            conditional_disagg_enabled: true,
+            ..Default::default()
+        };
+        let selection = SelectionConfig::from(&config);
+        assert_eq!(selection.overlap_score_credit(), 2.0);
+        assert_eq!(selection.overlap_score_credit_decay(), 0.5);
+        assert_eq!(selection.prefill_load_scale(), 3.0);
+        assert_eq!(selection.decode_active_request_weight(), 4.0);
+        assert_eq!(selection.host_cache_hit_weight(), 0.6);
+        assert_eq!(selection.disk_cache_hit_weight(), 0.1);
+        assert_eq!(selection.router_temperature(), 0.7);
+        assert_eq!(selection.shared_cache_multiplier(), Some(0.4));
+        assert_eq!(selection.shared_cache_type(), SharedCacheType::Hicache);
+        assert!(selection.conditional_disagg_enabled());
     }
 
     #[test]

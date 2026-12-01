@@ -161,7 +161,7 @@ impl TrtllmSidecarEngine {
                 } else {
                     let mut output = LLMEngineOutput::encode_terminal(result);
                     output.extra_args = Some(Box::new(serde_json::json!({
-                        dynamo_llm::protocols::common::preprocessor::ENCODER_RESULT_RELEASE_SUPPORTED: true
+                        dynamo_frontend_protocols::worker::preprocessor::ENCODER_RESULT_RELEASE_SUPPORTED: true
                     })));
                     output
                 };

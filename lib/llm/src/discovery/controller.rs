@@ -20,10 +20,9 @@ use futures::{FutureExt, StreamExt};
 use tokio::{sync::watch, task::JoinSet, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    model_card::ModelDeploymentCard, namespace::NamespaceFilter,
-    protocols::common::preprocessor::REQUIRES_ENCODER_RESULT,
-};
+use crate::namespace::NamespaceFilter;
+use dynamo_frontend_protocols::worker::preprocessor::REQUIRES_ENCODER_RESULT;
+use dynamo_model_card::model_card::ModelDeploymentCard;
 
 use super::worker_inventory::{WorkerGroupObservation, WorkerGroupState};
 
@@ -54,6 +53,8 @@ pub(crate) struct DesiredInstance {
     pub(crate) projection_fingerprint: String,
     /// Digest of this worker's Qwen video prompt-expansion contract.
     pub(crate) video_contract: Option<String>,
+    /// The worker advertised a complete input-modality list without images.
+    pub(crate) excludes_images: bool,
 }
 
 impl DesiredInstance {
@@ -114,27 +115,43 @@ fn cohort_encoder_policy(members: &[DesiredInstance]) -> EncoderPolicy {
         .unwrap_or_default()
 }
 
-/// Identifies the cohort's serving contract without changing its MDC checksum.
+/// Images are omitted only when every member excludes them; other modalities
+/// need not agree.
+fn cohort_excludes_images(members: &[DesiredInstance]) -> bool {
+    !members.is_empty() && members.iter().all(|member| member.excludes_images)
+}
+
+/// Active cohort contracts change materialization, not worker compatibility.
 fn cohort_fingerprint(
     mdc_checksum: &str,
     video_contract: Option<&str>,
     policy: EncoderPolicy,
+    excludes_images: bool,
 ) -> String {
-    let mdc_checksum = match policy {
-        EncoderPolicy::InlineAllowed => mdc_checksum.to_string(),
-        EncoderPolicy::EncoderRequired => format!("{mdc_checksum}\0encoder_required"),
-    };
-    match video_contract {
-        Some(contract) => format!("{mdc_checksum}\0video_contract\0{contract}"),
-        None => mdc_checksum,
+    let mut fingerprint = mdc_checksum.to_string();
+    if policy == EncoderPolicy::EncoderRequired {
+        fingerprint.push_str("\0encoder_required");
     }
+    if let Some(contract) = video_contract {
+        fingerprint.push_str("\0video_contract\0");
+        fingerprint.push_str(contract);
+    }
+    if excludes_images {
+        fingerprint.push_str(EXCLUDES_IMAGES_FINGERPRINT);
+    }
+    fingerprint
 }
 
-/// Recovers the canonical checksum and generation's serving contract.
-fn fingerprint_parts(fingerprint: &str) -> (&str, Option<&str>, EncoderPolicy) {
-    let (checksum_policy, video_contract) = match fingerprint.split_once("\0video_contract\0") {
-        Some((mdc_checksum, contract)) => (mdc_checksum, Some(contract)),
-        None => (fingerprint, None),
+const EXCLUDES_IMAGES_FINGERPRINT: &str = "\0excludes_images";
+
+fn fingerprint_parts(fingerprint: &str) -> (&str, Option<&str>, EncoderPolicy, bool) {
+    let (base, excludes_images) = match fingerprint.strip_suffix(EXCLUDES_IMAGES_FINGERPRINT) {
+        Some(base) => (base, true),
+        None => (fingerprint, false),
+    };
+    let (checksum_policy, video_contract) = match base.split_once("\0video_contract\0") {
+        Some((checksum, contract)) => (checksum, Some(contract)),
+        None => (base, None),
     };
     let (checksum, policy) =
         if let Some(checksum) = checksum_policy.strip_suffix("\0encoder_required") {
@@ -142,7 +159,7 @@ fn fingerprint_parts(fingerprint: &str) -> (&str, Option<&str>, EncoderPolicy) {
         } else {
             (checksum_policy, EncoderPolicy::InlineAllowed)
         };
-    (checksum, video_contract, policy)
+    (checksum, video_contract, policy, excludes_images)
 }
 
 #[derive(Clone, Debug)]
@@ -155,6 +172,8 @@ pub(crate) struct GroupSpec {
     /// Contract shared by the cohort, if any.
     pub(crate) video_contract: Option<String>,
     pub(crate) encoder_policy: EncoderPolicy,
+    /// Every cohort member excludes images.
+    pub(crate) excludes_images: bool,
 }
 
 #[async_trait]
@@ -258,6 +277,8 @@ struct RetainedPipeline {
     /// `None` means it was built without exact video routing.
     contract: Option<String>,
     encoder_policy: EncoderPolicy,
+    /// Whether the retained pipeline was built to omit images.
+    excludes_images: bool,
 }
 
 struct DesiredGroup {
@@ -494,6 +515,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 && existing.video_contract == instance.video_contract
                 && EncoderPolicy::from_card(&existing.card)
                     == EncoderPolicy::from_card(&instance.card)
+                && existing.excludes_images == instance.excludes_images
                 && super::image_edits::advertised_limit(&existing.card)
                     == super::image_edits::advertised_limit(&instance.card)
             {
@@ -673,6 +695,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             &mdc_checksum,
             cohort_video_contract(&members).as_deref(),
             cohort_encoder_policy(&members),
+            cohort_excludes_images(&members),
         );
         let fingerprint_changed =
             status_checksum(&old_status).is_some_and(|previous| previous != fingerprint);
@@ -690,9 +713,13 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             Some(retained) => retained.encoder_policy,
             None => fingerprint_parts(status_checksum(&old_status).unwrap_or_default()).2,
         };
+        let committed_excludes_images = match &group.retained {
+            Some(retained) => retained.excludes_images,
+            None => fingerprint_parts(status_checksum(&old_status).unwrap_or_default()).3,
+        };
         if fingerprint_changed {
             retained_commit = retained_commit.and_then(|committed_members| {
-                let (previous_checksum, _, _) = fingerprint_parts(status_checksum(&old_status)?);
+                let (previous_checksum, _, _, _) = fingerprint_parts(status_checksum(&old_status)?);
                 if previous_checksum != mdc_checksum {
                     return None;
                 }
@@ -701,6 +728,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                     &committed_members,
                     committed_contract.as_deref(),
                     committed_policy,
+                    committed_excludes_images,
                 )
             });
             cancel_build(&old_status);
@@ -715,6 +743,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                     admission_tx: previous_tx,
                     contract: committed_contract,
                     encoder_policy: committed_policy,
+                    excludes_images: committed_excludes_images,
                 });
             } else {
                 group.admission_tx.send_replace(Vec::new());
@@ -742,6 +771,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                     &committed_members,
                     committed_contract.as_deref(),
                     committed_policy,
+                    committed_excludes_images,
                 )
             });
             if had_commit && retained_commit.is_none() {
@@ -987,8 +1017,13 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             };
             let video_contract = cohort_video_contract(&members);
             let encoder_policy = cohort_encoder_policy(&members);
-            let fingerprint =
-                cohort_fingerprint(&mdc_checksum, video_contract.as_deref(), encoder_policy);
+            let excludes_images = cohort_excludes_images(&members);
+            let fingerprint = cohort_fingerprint(
+                &mdc_checksum,
+                video_contract.as_deref(),
+                encoder_policy,
+                excludes_images,
+            );
 
             let cancellation = CancellationToken::new();
             let generation = self.next_build_generation;
@@ -1001,6 +1036,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 representative,
                 video_contract,
                 encoder_policy,
+                excludes_images,
             };
             group.status = GroupStatus::Building {
                 mdc_checksum: fingerprint,
@@ -1071,10 +1107,12 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 .cohorts
                 .get(&result.spec.mdc_checksum)
                 .is_some_and(|member_keys| {
+                    let members = self.members(member_keys);
                     cohort_fingerprint(
                         &result.spec.mdc_checksum,
-                        cohort_video_contract(&self.members(member_keys)).as_deref(),
-                        cohort_encoder_policy(&self.members(member_keys)),
+                        cohort_video_contract(&members).as_deref(),
+                        cohort_encoder_policy(&members),
+                        cohort_excludes_images(&members),
                     ) == result.spec.fingerprint
                 });
         let committed_members = match &group.status {
@@ -1332,19 +1370,19 @@ fn cancel_build(status: &GroupStatus) {
     }
 }
 
-/// The committed workers that may keep serving: those still present, provided they
-/// all still publish `contract` and require no stricter encoder policy.
+/// The committed workers that may keep serving under the pipeline's contracts.
 /// `None` withdraws the commit.
 fn surviving_commit(
     members: &[DesiredInstance],
     committed_members: &BTreeSet<String>,
     contract: Option<&str>,
     encoder_policy: EncoderPolicy,
+    excludes_images: bool,
 ) -> Option<BTreeSet<String>> {
     // Keep serving the committed workers that are still here rather than demanding
     // the whole membership, so dropping the last worker of a rolling upgrade does
     // not withdraw a healthy group.
-    let surviving = members
+    let mut surviving = members
         .iter()
         .filter(|member| committed_members.contains(&member.key))
         .filter(|member| EncoderPolicy::from_card(&member.card) <= encoder_policy)
@@ -1361,6 +1399,12 @@ fn surviving_commit(
             .iter()
             .all(|member| member.video_contract.as_deref() == Some(contract))
     {
+        return None;
+    }
+    if excludes_images {
+        surviving.retain(|member| member.excludes_images);
+    }
+    if surviving.is_empty() {
         return None;
     }
     Some(
@@ -1439,7 +1483,7 @@ mod tests {
     };
     use tokio::sync::{Semaphore, mpsc};
 
-    use crate::local_model::runtime_config::VLLM_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY;
+    use dynamo_model_card::local_model::runtime_config::VLLM_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY;
 
     struct Prepared(u64);
 
@@ -1573,6 +1617,7 @@ mod tests {
                 mdc_checksum: mdc_checksum.clone(),
                 projection_fingerprint: mdc_checksum,
                 video_contract: crate::discovery::watcher::qwen_video_contract_digest(&card),
+                excludes_images: crate::discovery::worker_set::card_excludes_images(&card),
                 card,
             }))
         }
@@ -1742,6 +1787,7 @@ mod tests {
             mdc_checksum: mdc_checksum.to_string(),
             projection_fingerprint: mdc_checksum.to_string(),
             video_contract: crate::discovery::watcher::qwen_video_contract_digest(&card),
+            excludes_images: crate::discovery::worker_set::card_excludes_images(&card),
             card,
         }
     }
@@ -1765,6 +1811,25 @@ mod tests {
             self::instance(id, mdc_checksum).mdc_checksum
         );
         instance
+    }
+
+    fn instance_with_modalities(
+        id: u64,
+        kv_cache_block_size: u32,
+        modalities: Option<serde_json::Value>,
+    ) -> DesiredInstance {
+        let mut desired = instance(id, "model");
+        let card = &mut desired.card;
+        card.kv_cache_block_size = kv_cache_block_size;
+        if let Some(value) = modalities {
+            card.runtime_config.runtime_data.insert(
+                dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES.into(),
+                value,
+            );
+        }
+        desired.excludes_images = crate::discovery::worker_set::card_excludes_images(card);
+        desired.mdc_checksum = card.mdcsum().to_string();
+        desired
     }
 
     fn contract_digest(resize_mode: &str) -> String {
@@ -1927,6 +1992,276 @@ mod tests {
         assert_eq!(host.prepared_replacements.load(Ordering::SeqCst), 1);
     }
 
+    /// Starts and commits the next queued build, returning its spec.
+    async fn commit_next_build(
+        controller: &mut ModelDiscoveryController<FakeHost>,
+        host: &FakeHost,
+        starts: &mut mpsc::UnboundedReceiver<GroupSpec>,
+    ) -> GroupSpec {
+        controller.start_queued_builds();
+        let spec = starts.recv().await.unwrap();
+        host.release.add_permits(1);
+        finish_build(controller).await;
+        spec
+    }
+
+    /// A committed cohort whose only member, ID 1, is text-only.
+    async fn text_only_cohort() -> (
+        Arc<FakeHost>,
+        mpsc::UnboundedReceiver<GroupSpec>,
+        ModelDiscoveryController<FakeHost>,
+    ) {
+        let (host, mut starts) = FakeHost::new();
+        let mut controller = ModelDiscoveryController::new(host.clone());
+        controller.apply_added(instance_with_modalities(
+            1,
+            16,
+            Some(serde_json::json!(["text"])),
+        ));
+        assert!(
+            commit_next_build(&mut controller, &host, &mut starts)
+                .await
+                .excludes_images
+        );
+        (host, starts, controller)
+    }
+
+    #[test]
+    fn excludes_images_fingerprint_is_independent_of_checksum_and_video() {
+        for video in [None, Some("video-digest")] {
+            for policy in [EncoderPolicy::InlineAllowed, EncoderPolicy::EncoderRequired] {
+                for excludes_images in [false, true] {
+                    let fingerprint =
+                        cohort_fingerprint("checksum", video, policy, excludes_images);
+                    assert_eq!(
+                        fingerprint_parts(&fingerprint),
+                        ("checksum", video, policy, excludes_images)
+                    );
+                    if video.is_none() && policy == EncoderPolicy::InlineAllowed && !excludes_images
+                    {
+                        assert_eq!(fingerprint, "checksum");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_admission_enforces_encoder_and_image_contracts_together() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (host, mut starts) = FakeHost::new();
+            let mut controller = ModelDiscoveryController::new(host.clone());
+            for id in 1..=3 {
+                controller.apply_added(instance_with_modalities(
+                    id,
+                    16,
+                    Some(serde_json::json!(["text"])),
+                ));
+            }
+            let initial = commit_next_build(&mut controller, &host, &mut starts).await;
+            assert_eq!(initial.encoder_policy, EncoderPolicy::InlineAllowed);
+            assert!(initial.excludes_images);
+            let retained = host.admissions.lock().unwrap()[0].clone();
+
+            let mut strict = instance_with_modalities(1, 16, Some(serde_json::json!(["text"])));
+            EncoderPolicy::EncoderRequired.project(&mut strict.card);
+            controller.apply_added(strict);
+            assert_eq!(*retained.borrow(), vec![2, 3]);
+            controller.apply_added(instance_with_modalities(2, 16, None));
+            assert_eq!(*retained.borrow(), vec![3]);
+            assert_eq!(
+                host.inventory.snapshot().pop().unwrap().1.committed,
+                HashSet::from([3])
+            );
+
+            let successor = commit_next_build(&mut controller, &host, &mut starts).await;
+            assert_eq!(successor.encoder_policy, EncoderPolicy::EncoderRequired);
+            assert!(!successor.excludes_images);
+            assert_ne!(successor.generation, initial.generation);
+            assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+            assert_eq!(*retained.borrow(), vec![3]);
+            assert!(retained.has_changed().is_err());
+            assert_eq!(*host.admissions.lock().unwrap()[1].borrow(), vec![1, 2, 3]);
+        })
+        .await
+        .expect("combined cohort contract update timed out");
+    }
+
+    #[tokio::test]
+    async fn legacy_member_keeps_images_until_it_leaves() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (host, mut starts) = FakeHost::new();
+            let mut controller = ModelDiscoveryController::new(host.clone());
+            let text = instance_with_modalities(1, 16, Some(serde_json::json!(["text"])));
+            let legacy = instance_with_modalities(2, 16, None);
+            assert_eq!(text.mdc_checksum, legacy.mdc_checksum);
+            controller.apply_added(text);
+            controller.apply_added(legacy.clone());
+            let mixed = commit_next_build(&mut controller, &host, &mut starts).await;
+            assert!(!mixed.excludes_images);
+            assert_eq!(host.members(&group_key()).len(), 2);
+
+            // A different cohort does not displace the selected one.
+            let competing = instance_with_modalities(9, 32, Some(serde_json::json!(["image"])));
+            assert_ne!(competing.mdc_checksum, mixed.mdc_checksum);
+            controller.apply_added(competing);
+            assert_eq!(host.starts.load(Ordering::SeqCst), 1);
+
+            controller.apply_removed(&legacy.key);
+            assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+            let known = commit_next_build(&mut controller, &host, &mut starts).await;
+            assert!(known.excludes_images);
+        })
+        .await
+        .expect("legacy modality cohort timed out");
+    }
+
+    #[tokio::test]
+    async fn image_capable_member_rebuilds_without_dropping_text_only_admissions() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (host, mut starts, mut controller) = text_only_cohort().await;
+            let vision =
+                instance_with_modalities(3, 16, Some(serde_json::json!(["text", "image"])));
+            controller.apply_added(vision.clone());
+            controller.start_queued_builds();
+            assert!(!starts.recv().await.unwrap().excludes_images);
+            assert_eq!(*host.admissions.lock().unwrap()[0].borrow(), vec![1]);
+            host.release.add_permits(1);
+            finish_build(&mut controller).await;
+            assert_eq!(host.members(&group_key()).len(), 2);
+
+            // Republishing with another non-image modality keeps the same policy.
+            let admissions = host.admissions.lock().unwrap().last().unwrap().clone();
+            controller.apply_added(instance_with_modalities(
+                3,
+                16,
+                Some(serde_json::json!(["text", "image", "audio"])),
+            ));
+            assert_eq!(*admissions.borrow(), vec![1, 3]);
+            controller.start_queued_builds();
+            assert!(starts.try_recv().is_err());
+
+            controller.apply_removed(&vision.key);
+            let text_only = commit_next_build(&mut controller, &host, &mut starts).await;
+            assert!(text_only.excludes_images);
+        })
+        .await
+        .expect("image-capable member lifecycle timed out");
+    }
+
+    #[tokio::test]
+    async fn non_image_modalities_do_not_rebuild_a_text_only_cohort() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (host, mut starts, mut controller) = text_only_cohort().await;
+            controller.apply_added(instance_with_modalities(
+                4,
+                16,
+                Some(serde_json::json!(["text", "audio"])),
+            ));
+            assert_eq!(host.members(&group_key()).len(), 2);
+            controller.apply_added(instance_with_modalities(
+                1,
+                16,
+                Some(serde_json::json!(["text", "video"])),
+            ));
+            controller.start_queued_builds();
+            assert!(starts.try_recv().is_err());
+            assert_eq!(host.members(&group_key()).len(), 2);
+            assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+        })
+        .await
+        .expect("non-image modality update timed out");
+    }
+
+    #[tokio::test]
+    async fn republishing_without_a_contract_withdraws_a_text_only_commit() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (host, mut starts, mut controller) = text_only_cohort().await;
+            // The pipeline omits images, so it must not keep serving this worker.
+            controller.apply_added(instance_with_modalities(1, 16, None));
+            assert!(host.members(&group_key()).is_empty());
+            let unknown = commit_next_build(&mut controller, &host, &mut starts).await;
+            assert!(!unknown.excludes_images);
+
+            controller.apply_added(instance_with_modalities(
+                1,
+                16,
+                Some(serde_json::json!(["text"])),
+            ));
+            let text_only = commit_next_build(&mut controller, &host, &mut starts).await;
+            assert!(text_only.excludes_images);
+        })
+        .await
+        .expect("contract withdrawal timed out");
+    }
+
+    #[tokio::test]
+    async fn republished_modality_keeps_safe_members_during_rebuilds() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for (start_rebuild, fail_rebuild, modalities) in [
+                (false, false, None),
+                (true, false, Some(serde_json::json!(["image"]))),
+                (true, true, Some(serde_json::json!(["text", 1]))),
+            ] {
+                let (host, mut starts) = FakeHost::new();
+                let mut controller = ModelDiscoveryController::new(host.clone());
+                for id in [1, 2] {
+                    controller.apply_added(instance_with_modalities(
+                        id,
+                        16,
+                        Some(serde_json::json!(["text"])),
+                    ));
+                }
+                controller.start_queued_builds();
+                starts.recv().await.unwrap();
+                host.release.add_permits(1);
+                finish_build(&mut controller).await;
+                let admissions = host.admissions.lock().unwrap()[0].clone();
+                controller.apply_added(instance_with_modalities(
+                    1,
+                    16,
+                    Some(serde_json::json!(["text", "audio"])),
+                ));
+                assert_eq!(*admissions.borrow(), vec![1, 2]);
+                controller.start_queued_builds();
+                assert!(starts.try_recv().is_err());
+                if start_rebuild {
+                    host.failures
+                        .store(usize::from(fail_rebuild), Ordering::SeqCst);
+                    controller.apply_added(instance_with_modalities(3, 16, None));
+                    controller.start_queued_builds();
+                    assert!(!starts.recv().await.unwrap().excludes_images);
+                    if fail_rebuild {
+                        host.release.add_permits(1);
+                        finish_build(&mut controller).await;
+                    }
+                }
+                controller.apply_added(instance_with_modalities(1, 16, modalities));
+                assert_eq!(host.members(&group_key()).len(), 2);
+                assert_eq!(*admissions.borrow(), vec![2]);
+                assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+                let observation = host.inventory.snapshot().pop().unwrap().1;
+                assert_eq!(observation.committed, HashSet::from([2]));
+                if !start_rebuild || fail_rebuild {
+                    controller.start_queued_builds();
+                    assert!(!starts.recv().await.unwrap().excludes_images);
+                }
+                host.release.add_permits(1);
+                finish_build(&mut controller).await;
+                assert_eq!(
+                    host.members(&group_key()).len(),
+                    if start_rebuild { 3 } else { 2 }
+                );
+                assert!(admissions.has_changed().is_err());
+                let observation = host.inventory.snapshot().pop().unwrap().1;
+                assert!(observation.committed.contains(&1));
+                assert!(observation.committed.contains(&2));
+            }
+        })
+        .await
+        .expect("modality cohort lifecycle timed out");
+    }
+
     #[tokio::test]
     async fn contract_agreement_drives_the_fingerprint_and_survives_a_rolling_upgrade() {
         let (host, mut starts) = FakeHost::new();
@@ -1982,7 +2317,8 @@ mod tests {
             cohort_fingerprint(
                 &upgraded_spec.mdc_checksum,
                 Some(&contract_digest("round_ties_even")),
-                EncoderPolicy::InlineAllowed
+                EncoderPolicy::InlineAllowed,
+                false,
             )
         );
         host.release.add_permits(1);
@@ -2265,7 +2601,7 @@ mod tests {
 
     #[tokio::test]
     async fn systemone_serial_cohort_excludes_unsafe_workers_at_same_endpoint() {
-        use crate::local_model::runtime_config::{
+        use dynamo_model_card::local_model::runtime_config::{
             SGLANG_GENERATE_CAPABILITY, SGLANG_SYSTEMONE_SERIAL_V1,
         };
 
@@ -2852,7 +3188,8 @@ mod tests {
 
     #[tokio::test]
     async fn inventory_preserves_encode_topology_and_generation_timing_attribution() {
-        use crate::{model_type::ModelType, worker_type::WorkerType};
+        use crate::worker_type::WorkerType;
+        use dynamo_model_card::model_type::ModelType;
 
         for (capabilities, timing_type) in [
             (ModelType::Chat, "decode"),

@@ -13,7 +13,7 @@ use dynamo_backend_common::{
     GenerateContext, KvEventSource, LLMEngine, LLMEngineOutput, MetricsBindings, MetricsCtx,
     PreprocessedRequest, RuntimeConfig, WorkerConfig,
 };
-use dynamo_llm::protocols::common::preprocessor::REQUIRES_ENCODER_RESULT;
+use dynamo_frontend_protocols::worker::preprocessor::REQUIRES_ENCODER_RESULT;
 use dynamo_sidecar_common::{
     EngineBootstrapResult, GrpcEndpoint, GrpcTransportConfig, SidecarStartupError,
     connection_timeout, startup_deadline,
@@ -257,37 +257,17 @@ impl TrtllmSidecarEngine {
         engine.route_to_encoder = args.sidecar.common.route_to_encoder;
         // Off by default: TensorRT-LLM's xgrammar rejects several tag formats (NVIDIA/TensorRT-LLM#19913).
         let structural_tag = args.sidecar.common.structural_tag(false);
+        let base = args.sidecar.common.worker_config();
         let config = WorkerConfig {
-            runtime: args.sidecar.common.runtime,
-            namespace: args.sidecar.common.namespace,
-            // Every disaggregated role registers under its own component so
-            // the frontend can target each separately; only an aggregated
-            // worker uses the operator-configured one.
-            component: if mode == DisaggregationMode::Aggregated {
-                args.sidecar.common.component
-            } else {
-                mode.discovery_component().to_string()
-            },
-            endpoint: args.sidecar.common.endpoint,
-            endpoint_types: args.sidecar.common.endpoint_types,
-            custom_jinja_template: args.sidecar.common.custom_jinja_template,
+            component: mode.registration_component(&base.component).to_string(),
             model_name: model.source.clone(),
             served_model_name: None,
-            tool_call_parser: args.sidecar.common.dyn_tool_call_parser,
-            reasoning_parser: args.sidecar.common.dyn_reasoning_parser,
             structural_tag,
-            exclude_tools_when_tool_choice_none: args
-                .sidecar
-                .common
-                .exclude_tools_when_tool_choice_none,
             // Framework wiring is available; discovered source declarations
             // independently decide whether any event or metrics work starts.
             enable_kv_routing: !mode.is_encode(),
-            disaggregation_mode: mode,
-            route_to_encoder: args.sidecar.common.route_to_encoder,
-            enable_rl: args.sidecar.common.enable_rl,
             default_thinking_mode: args.default_thinking_mode,
-            ..Default::default()
+            ..base
         };
         Ok((engine, config))
     }
@@ -527,6 +507,25 @@ impl LLMEngine for TrtllmSidecarEngine {
                 serde_json::json!("openengine.v1.Encoder"),
             );
         }
+        if info.has_complete_media_capability
+            && let Some(media) = limits.supported_media
+        {
+            let mut modalities = vec!["text"];
+            for (name, supported) in [
+                ("image", media.image),
+                ("video", media.video),
+                ("audio", media.audio),
+            ] {
+                if supported {
+                    modalities.push(name);
+                }
+            }
+            config.runtime_data.insert(
+                dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES.into(),
+                serde_json::json!(modalities),
+            );
+        }
+
         config.served_model_name = Some(info.served_model_name.clone());
         if self.route_to_encoder {
             config.runtime_data.insert(

@@ -196,43 +196,30 @@ impl DiscoveredEngine {
     /// The model path stays the tokenizer source; the served name is left to
     /// `EngineConfig`, which carries the engine's, and labels the metrics.
     pub(crate) fn worker_config(&self, args: Args) -> WorkerConfig {
-        let common = args.sidecar.common;
-        let mode = common.disaggregation_mode;
+        let base = args.sidecar.common.worker_config();
+        let mode = base.disaggregation_mode;
         WorkerConfig {
-            runtime: common.runtime,
-            namespace: common.namespace,
-            // A decode worker registers under the decode role's component so
-            // the frontend's prefill router finds it; an aggregated worker
-            // keeps the operator-configured one.
-            component: if mode.is_decode() {
-                mode.discovery_component().to_string()
-            } else {
-                common.component
-            },
-            endpoint: common.endpoint,
-            endpoint_types: common.endpoint_types,
-            custom_jinja_template: common.custom_jinja_template,
+            // LPX serves aggregated and decode only (prefill and encode are
+            // rejected at startup).
+            component: mode.registration_component(&base.component).to_string(),
             model_name: args.model_path,
             served_model_name: None,
             // An explicit Dynamo parser wins over the one the engine advertises.
-            tool_call_parser: common
-                .dyn_tool_call_parser
+            tool_call_parser: base
+                .tool_call_parser
                 .or_else(|| self.tool_call_parser.clone()),
-            reasoning_parser: common
-                .dyn_reasoning_parser
+            reasoning_parser: base
+                .reasoning_parser
                 .or_else(|| self.reasoning_parser.clone()),
-            exclude_tools_when_tool_choice_none: common.exclude_tools_when_tool_choice_none,
             // An LPX engine publishes no KV events and hosts no KV indexer, so
             // this starts only the router's load and first-token publishers.
             enable_kv_routing: self.load.is_some(),
             enable_local_indexer: false,
-            disaggregation_mode: mode,
             route_to_encoder: false,
-            enable_rl: common.enable_rl,
             metrics_labels: [labels::MODEL, labels::MODEL_NAME]
                 .map(|label| (label.to_string(), self.served_model_name.clone()))
                 .into(),
-            ..Default::default()
+            ..base
         }
     }
 }

@@ -10,16 +10,14 @@ use tracing::Instrument;
 use dynamo_runtime::{
     error::{ErrorClass, match_error_chain},
     pipeline::{CleanupRoute, SingleIn},
-    protocols::maybe_error::MaybeError,
+    protocols::{annotated::Annotated, maybe_error::MaybeError},
 };
 
-use crate::protocols::common::{
+use dynamo_frontend_protocols::worker::{
     FinishReason,
     llm_backend::{LLMEngineOutput, PreprocessedRequest},
     preprocessor::{ENCODER_RESULT_RELEASE_SUPPORTED, RELEASE_ENCODER_RESULT},
 };
-
-use crate::types::Annotated;
 
 /// Owns the producer allocation until downstream consumption finishes. The
 /// payload remains engine-opaque; cleanup is an idempotent producer operation.

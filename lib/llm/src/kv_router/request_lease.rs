@@ -19,6 +19,7 @@ use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::indexer::ApproximateRequestLease;
+use dynamo_frontend_protocols::request_state::migration::PrefillBookingRelease;
 
 const LEASE_QUIET: u8 = 0;
 const LEASE_TOUCHED: u8 = 1;
@@ -253,6 +254,41 @@ impl RequestLeaseManager {
         debug_assert!(installed, "request lease manager scheduler set twice");
     }
 
+    /// Offer every lease to `keepalive` twice per scan interval until `cancellation`.
+    pub(crate) fn start_keepalives(
+        &self,
+        keepalive: impl Fn(&SchedulerBookingDescriptor) + Send + 'static,
+        cancellation: CancellationToken,
+    ) {
+        let manager = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            // Half the scan interval, so a peer's mirrored lease is touched inside each
+            // of its own scan windows whatever the phase between the two routers' timers.
+            let mut interval = tokio::time::interval(active_request_expiry_duration() / 2);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = cancellation.cancelled() => break,
+                    _ = interval.tick() => {
+                        let Some(manager) = manager.upgrade() else {
+                            break;
+                        };
+                        let records = manager
+                            .active
+                            .lock()
+                            .by_attempt
+                            .values()
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        for record in records {
+                            keepalive(&record.booking);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     pub(crate) fn replica_observer(&self) -> Arc<dyn ReplicaRequestLeaseObserver> {
         // The scheduler actor owns slots and their observer. A strong manager reference
         // here would keep the actor's own command sender alive through booking cleanup.
@@ -467,11 +503,13 @@ pub(crate) struct RequestAttemptRelease {
     record: Arc<RequestLeaseRecord>,
 }
 
-impl RequestAttemptRelease {
-    pub(crate) async fn release(&self) {
-        if !self.manager.finish(&self.record).await {
-            self.manager.release_booking(&self.record.booking).await;
-        }
+impl PrefillBookingRelease for RequestAttemptRelease {
+    fn release(&self) -> futures::future::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if !self.manager.finish(&self.record).await {
+                self.manager.release_booking(&self.record.booking).await;
+            }
+        })
     }
 }
 
@@ -671,6 +709,49 @@ mod tests {
 
         scheduler.free(&request_id).await.unwrap();
         router.cancellation_token.cancel();
+    }
+
+    /// The owner's keepalive timer holds a peer's mirrored lease past two scan
+    /// periods; once the owner's lease is gone, the peer's reaper reclaims it.
+    #[tokio::test(start_paused = true)]
+    async fn keepalives_hold_a_peer_lease_until_the_owner_stops() {
+        use dynamo_router_protocol::{attempt::AttemptIdMinter, worker::WorkerWithDpRank};
+
+        let period = active_request_expiry_duration();
+        let cancel = CancellationToken::new();
+        let manager = || RequestLeaseManager {
+            inner: Arc::new(RequestLeaseManagerInner {
+                active: Mutex::new(ActiveRequestLeases::default()),
+                scheduler: OnceLock::new(),
+            }),
+        };
+        let (owner, peer) = (manager(), manager());
+        // A replicated keepalive reaches the peer's lease as `progressed`, which
+        // is `touch_booking`.
+        let touch_peer = {
+            let peer = peer.clone();
+            move |booking: &SchedulerBookingDescriptor| peer.touch_booking(booking)
+        };
+        owner.start_keepalives(touch_peer, cancel.clone());
+        start_reaper(Arc::downgrade(&peer.inner), period, cancel.clone());
+        // Both timers tick once immediately; register after that.
+        tokio::task::yield_now().await;
+        let booking = SchedulerBookingDescriptor {
+            request_id: "streaming".to_string(),
+            worker: WorkerWithDpRank::new(0, 0),
+            attempt_id: AttemptIdMinter::new().mint(),
+        };
+        let lease = owner.register_local(booking.clone(), None);
+        peer.register_remote(booking.clone());
+
+        // Without keepalives the peer reclaims the lease at its second scan.
+        tokio::time::sleep(period * 11 / 4).await;
+        assert!(peer.inner.matching_record(&booking).is_some());
+
+        drop(lease);
+        tokio::time::sleep(period * 2).await;
+        assert!(peer.inner.matching_record(&booking).is_none());
+        cancel.cancel();
     }
 
     #[test]
