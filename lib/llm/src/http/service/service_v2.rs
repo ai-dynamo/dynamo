@@ -24,17 +24,17 @@ use super::metrics::{
 };
 use super::worker_metrics::register_worker_metrics;
 use crate::discovery::ModelManager;
-use crate::endpoint_type::EndpointType;
 use crate::kv_router::metrics::{RoutingOverheadMetrics, register_router_queue_metrics};
-use crate::reasoning_field::ReasoningField;
-use crate::request_template::RequestTemplate;
 use anyhow::Result;
 use derive_builder::Builder;
 use dynamo_http_server::lifecycle::{
     InflightPermit, ServiceObserver, ServiceStage, echo_request_id_header, track_inflight_response,
 };
-use dynamo_http_server::metrics::Metrics;
 use dynamo_http_server::server::{HttpServer, HttpServerConfig, listen_socket_addr};
+use dynamo_metrics::request::Metrics;
+use dynamo_model_card::endpoint_type::EndpointType;
+use dynamo_model_card::reasoning_field::ReasoningField;
+use dynamo_model_card::request_template::RequestTemplate;
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::config::env_is_truthy;
 use dynamo_runtime::config::environment_names::llm as env_llm;
@@ -52,9 +52,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 
-use crate::frontend_config::{
-    ChatTemplateDefaults, DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, FrontendApiConfig,
-    MediaRejectionConfig, MetricsConfig,
+use dynamo_frontend_protocols::openai::validate::DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION;
+use dynamo_model_card::frontend_config::{
+    ChatTemplateDefaults, FrontendApiConfig, MediaRejectionConfig, MetricsConfig,
 };
 
 /// State used to select the error format for unmatched routes.
@@ -767,6 +767,10 @@ pub struct HttpService {
     /// Admin routes, served on their own listener when enabled.
     admin: Option<AdminListener>,
     frontend_load_target: Option<FrontendLoadTarget>,
+    /// The registry the HTTP service's own metrics are registered into.
+    prometheus_registry: prometheus::Registry,
+    /// Keeps `prometheus_registry` attached to the DRT's metrics tree while any clone of this service lives.
+    _drt_metrics_attachment: Option<Arc<dynamo_runtime::metrics::AttachedPrometheusRegistry>>,
 }
 
 /// Admin routes and the address they are served on.
@@ -941,6 +945,14 @@ fn default_admin_port() -> u16 {
 impl HttpService {
     pub fn builder() -> HttpServiceConfigBuilder {
         HttpServiceConfigBuilder::default()
+    }
+
+    /// The registry this service's own metrics (`dynamo_frontend_*` and the
+    /// rest) are registered into. Public only for the integration tests in
+    /// `tests/http_metrics.rs`.
+    #[doc(hidden)]
+    pub fn prometheus_registry(&self) -> &prometheus::Registry {
+        &self.prometheus_registry
     }
 
     pub fn state_clone(&self) -> Arc<State> {
@@ -1360,7 +1372,7 @@ impl HttpServiceConfigBuilder {
         state.flags.set(&EndpointType::SystemOne, systemone_enabled);
 
         // enable prometheus metrics
-        let registry = dynamo_http_server::metrics::Registry::new();
+        let registry = dynamo_metrics::request::Registry::new();
         register_frontend_metrics_start_time_metric(&registry)?;
         metrics::register_with_model_manager(
             &state.metrics_clone(),
@@ -1419,9 +1431,9 @@ impl HttpServiceConfigBuilder {
         // System routes (health, metrics, models) — debug-level spans
         let mut system_routes = vec![
             metrics::router(
-                registry,
+                registry.clone(),
                 var(HTTP_SVC_METRICS_PATH_ENV).ok(),
-                config.drt_metrics,
+                config.drt_metrics.clone(),
             ),
             if anthropic_endpoints_enabled {
                 super::anthropic::anthropic_models_router(
@@ -1592,6 +1604,13 @@ impl HttpServiceConfigBuilder {
             None
         };
 
+        // Attach only once nothing above can fail, so a failed build leaves no
+        // registry behind on the DRT.
+        let drt_metrics_attachment = config
+            .drt_metrics
+            .as_ref()
+            .map(|drt_metrics| Arc::new(drt_metrics.add_prometheus_registry(registry.clone())));
+
         Ok(HttpService {
             state,
             router,
@@ -1610,6 +1629,8 @@ impl HttpServiceConfigBuilder {
                 runtime,
                 namespace: crate::frontend_load::frontend_load_namespace(config.namespace),
             }),
+            prometheus_registry: registry,
+            _drt_metrics_attachment: drt_metrics_attachment,
         })
     }
 
@@ -1802,7 +1823,7 @@ impl HttpServiceConfigBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_model::runtime_config::{
+    use dynamo_model_card::local_model::runtime_config::{
         SGLANG_GENERATE_CAPABILITY, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
     };
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -2109,7 +2130,7 @@ mod tests {
             reqwest::StatusCode::NOT_FOUND
         );
 
-        let mut card = crate::model_card::ModelDeploymentCard::default();
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::default();
         card.worker_type = Some(crate::worker_type::WorkerType::Aggregated);
         card.needs = Vec::new();
         let mut workers =
@@ -2542,7 +2563,7 @@ mod tests {
                 .port(port)
                 .enable_streaming_tool_dispatch(enabled)
                 .enable_streaming_reasoning_dispatch(enabled)
-                .reasoning_field(crate::reasoning_field::ReasoningField::Reasoning)
+                .reasoning_field(dynamo_model_card::reasoning_field::ReasoningField::Reasoning)
                 .build()
                 .unwrap();
             let cancel = CancellationToken::new();
@@ -3442,7 +3463,7 @@ mod tests {
     }
 
     fn make_chat_engine()
-    -> crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine {
+    -> dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine{
         Arc::new(crate::engines::StreamingEngineAdapter::new(
             crate::engines::make_echo_engine(),
         ))
@@ -3562,7 +3583,7 @@ mod tests {
             reqwest::StatusCode::SERVICE_UNAVAILABLE
         );
 
-        let mut card = crate::model_card::ModelDeploymentCard::default();
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::default();
         card.display_name = "pending-llama".to_string();
         service
             .model_manager()
