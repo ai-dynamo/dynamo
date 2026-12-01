@@ -249,18 +249,18 @@ impl DiscoveryMetadata {
         }
     }
 
-    /// A copy of this metadata with every endpoint marked held out of automatic routing.
+    /// A copy of this metadata with every endpoint marked not ready.
     ///
-    /// Kubernetes discovery uses it for a Pod that waits on its readiness gate: the hold comes
-    /// from the Pod's conditions, not from anything the worker wrote.
-    pub(crate) fn held(&self) -> Self {
-        let mut held = self.clone();
-        for instance in held.endpoints.values_mut() {
+    /// Kubernetes discovery publishes it for a worker whose Pod is not ready: there the
+    /// cluster decides readiness, not the record the worker wrote.
+    pub(crate) fn unready(&self) -> Self {
+        let mut unready = self.clone();
+        for instance in unready.endpoints.values_mut() {
             if let DiscoveryInstance::Endpoint(endpoint) = instance {
-                endpoint.held = true;
+                endpoint.ready = false;
             }
         }
-        held
+        unready
     }
 
     /// Get all registered endpoints
