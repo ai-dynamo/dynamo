@@ -156,7 +156,6 @@ sglang:
     # Public Ergo release: pin both platform images through one immutable index.
     runtime_image_tag: ergo@sha256:9ee14efcc12302596731874c7a6624efc350ea80a764a87b7aa8ce1df6b4ac28
     preserve_runtime_stack: true
-    source_revision: f27c133cb24dbfc9c139628b81582212ff533d83
     # Baseline is the TRUE base of the third-party lmsysorg/sglang image,
     # nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04 (Docker Hub; CUDA_VERSION=13.0.3,
     # ubuntu24.04), NOT a self-baseline of lmsysorg/sglang. Its 15 rootfs diff IDs

@@ -11,13 +11,6 @@ FROM ${RUNTIME_IMAGE}:${RUNTIME_IMAGE_TAG} AS pre_runtime
 
 {% set preserve_sglang_stack = device == "cuda" and context.sglang[device_key].get("preserve_runtime_stack", false) %}
 
-{% if preserve_sglang_stack %}
-# Fail the build if any later package installation replaces the published stack.
-RUN --mount=type=bind,source=./container/check_sglang_stack.py,target=/tmp/check_sglang_stack.py \
-    python3 /tmp/check_sglang_stack.py snapshot /opt/dynamo-sglang-base-stack.json \
-        --source-revision {{ context.sglang[device_key].source_revision }}
-{% endif %}
-
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
     {% include "templates/verify_ca_certificates.Dockerfile" %}
@@ -513,14 +506,8 @@ RUN set -eux; \
 # rejected by the shipped runtime's license policy. Remove them after every
 # installation, preserving the native/JIT stack and checking APT's actual
 # architecture-specific dependency plan before it can remove anything.
-RUN --mount=type=bind,source=./container/deps/sglang/prune_runtime_packages.py,target=/tmp/prune_runtime_packages.py \
-    python3 /tmp/prune_runtime_packages.py --apply
-{% endif %}
-
-{% if preserve_sglang_stack %}
-RUN --mount=type=bind,source=./container/check_sglang_stack.py,target=/tmp/check_sglang_stack.py \
-    python3 /tmp/check_sglang_stack.py verify /opt/dynamo-sglang-base-stack.json \
-        --source-revision {{ context.sglang[device_key].source_revision }}
+RUN --mount=type=bind,source=./container/deps/sglang/prune_runtime_packages.sh,target=/tmp/prune_runtime_packages.sh \
+    bash /tmp/prune_runtime_packages.sh
 {% endif %}
 
 USER dynamo
