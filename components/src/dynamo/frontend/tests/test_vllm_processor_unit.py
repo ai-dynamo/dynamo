@@ -1491,6 +1491,95 @@ async def test_generator_preserves_cache_salt(cache_salt_processor, fields, expe
 
 
 @pytest.mark.asyncio
+@pytest.mark.router
+@pytest.mark.parametrize(
+    "field",
+    [
+        "backend_instance_id",
+        "decode_worker_id",
+        "prefill_worker_id",
+        "dp_rank",
+        "prefill_dp_rank",
+    ],
+)
+async def test_generator_projects_nvext_worker_routing_hints(
+    cache_salt_processor, field
+):
+    """Project explicit worker IDs and DP ranks from nvext into routing."""
+    processor, routed_engine = cache_salt_processor()
+    request = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "max_completion_tokens": 1,
+        "nvext": {field: 7},
+    }
+    assert [chunk async for chunk in processor._generator_inner(request)] == []
+    assert len(routed_engine.requests) == 1
+    assert routed_engine.requests[0]["routing"] == {field: 7}
+
+
+@pytest.mark.asyncio
+@pytest.mark.router
+async def test_generator_nvext_worker_routing_preserves_rank_zero_and_omits_null(
+    cache_salt_processor,
+):
+    """Keep explicit rank 0 while omitting null nvext routing fields."""
+    processor, routed_engine = cache_salt_processor()
+    rank_zero_req = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "max_completion_tokens": 1,
+        "nvext": {"dp_rank": 0},
+    }
+    assert [chunk async for chunk in processor._generator_inner(rank_zero_req)] == []
+    assert routed_engine.requests[-1]["routing"] == {"dp_rank": 0}
+
+    null_req = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "max_completion_tokens": 1,
+        "nvext": {"backend_instance_id": None},
+    }
+    assert [chunk async for chunk in processor._generator_inner(null_req)] == []
+    assert routed_engine.requests[-1]["routing"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.router
+async def test_generator_nvext_worker_routing_allows_top_level_routing_override(
+    cache_salt_processor,
+):
+    """Explicit top-level routing values override nvext worker targets."""
+    processor, routed_engine = cache_salt_processor()
+    request = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "max_completion_tokens": 1,
+        "nvext": {
+            "backend_instance_id": 2**64 - 1,
+            "decode_worker_id": 7,
+            "prefill_worker_id": 8,
+            "dp_rank": 0,
+            "prefill_dp_rank": 1,
+            "cache_salt": "control",
+        },
+        "routing": {"decode_worker_id": 9, "priority": 3},
+    }
+    original = deepcopy(request)
+    assert [chunk async for chunk in processor._generator_inner(request)] == []
+    assert request == original
+    assert routed_engine.requests[0]["routing"] == {
+        "backend_instance_id": 2**64 - 1,
+        "decode_worker_id": 9,
+        "prefill_worker_id": 8,
+        "dp_rank": 0,
+        "prefill_dp_rank": 1,
+        "priority": 3,
+        "cache_salt": "control",
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.multimodal
 async def test_generator_cache_salt_survives_multimodal_metadata(
     cache_salt_processor, vllm_processor_module, monkeypatch
