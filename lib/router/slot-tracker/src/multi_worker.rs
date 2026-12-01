@@ -2970,7 +2970,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn oldest_request_age_is_that_of_the_oldest_request_left() {
-        let sequences = make_multi_sequences();
+        // No expiry: the requests below stay for 250 s whatever the environment sets.
+        let sequences = ActiveSequencesMultiWorker::new_without_expiry(
+            NoopSequencePublisher,
+            4,
+            HashMap::from([(1_u64, (0_u32, 1_u32))]),
+            false,
+            0,
+            "test",
+        );
         let worker = WorkerWithDpRank::new(1, 0);
         assert_eq!(sequences.oldest_request_age(worker, Instant::now()), None);
 
@@ -3023,7 +3031,8 @@ mod tests {
                     Instant::now(),
                 )
                 .unwrap();
-            tokio::time::advance(Duration::from_secs(331)).await;
+            // Past the expiry the tracker was built with, and past its 30 s check interval.
+            tokio::time::advance(active_request_expiry_duration() + Duration::from_secs(31)).await;
 
             expire(&sequences, worker);
 
