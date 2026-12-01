@@ -6,12 +6,12 @@ use axum::{
     http::{HeaderMap, Request, StatusCode},
     response::Response,
 };
+use dynamo_frontend_protocols::{
+    Annotated,
+    worker::llm_backend::{LLMEngineOutput, PreprocessedRequest},
+};
 use dynamo_llm::generate_format::{ClientRequest, SharedFormat};
 use dynamo_llm::http::service::{format_generate, service_v2};
-use dynamo_llm::protocols::{
-    Annotated,
-    common::llm_backend::{LLMEngineOutput, PreprocessedRequest},
-};
 use dynamo_runtime::engine::{AsyncEngine, ResponseStream};
 use dynamo_runtime::error::DynamoError;
 use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Error, ManyOut, SingleIn};
@@ -43,7 +43,7 @@ impl AsyncEngine<Input, Output, Error> for FailingEngine {
     }
 }
 
-use dynamo_llm::http::service::metrics::{Endpoint, ErrorType, RequestType, Status};
+use dynamo_metrics::request::{Endpoint, ErrorType, RequestType, Status};
 use dynamo_runtime::protocols::maybe_error::MaybeError;
 
 fn sglang() -> SharedFormat {
@@ -53,11 +53,11 @@ fn sglang() -> SharedFormat {
 async fn respond(
     state: Arc<service_v2::State>,
     format: SharedFormat,
-    engine: dynamo_llm::types::openai::generate::GenerateStreamingEngine,
+    engine: dynamo_frontend_protocols::types::openai::generate::GenerateStreamingEngine,
     body: Value,
     mut headers: HeaderMap,
 ) -> Response {
-    let mut card = dynamo_llm::model_card::ModelDeploymentCard::with_name_only("test-model");
+    let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("test-model");
     card.runtime_config
         .runtime_data
         .insert(format.capability().into(), Value::Bool(true));
@@ -196,7 +196,7 @@ async fn native_responses_record_cached_token_metrics() {
 
 #[tokio::test]
 async fn vllm_format_preserves_binding_terminal_status_and_wire_shape() {
-    use dynamo_llm::protocols::common::FinishReason;
+    use dynamo_frontend_protocols::worker::FinishReason;
     for (finish, missing_logprobs, status) in [
         (FinishReason::Length, false, StatusCode::OK),
         (FinishReason::Cancelled, false, CANCELLED),
@@ -388,7 +388,7 @@ async fn overlapping_public_ids_have_independent_cancellation_contexts() {
     let state = state();
     let format = sglang();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut card = dynamo_llm::model_card::ModelDeploymentCard::with_name_only("test-model");
+    let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("test-model");
     card.runtime_config
         .runtime_data
         .insert(format.capability().into(), Value::Bool(true));
@@ -438,7 +438,7 @@ async fn format_request_id_is_correlation_only() {
             assert_eq!(envelope_id, Some("client-id"));
             let output = LLMEngineOutput {
                 token_ids: vec![7],
-                finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Length),
+                finish_reason: Some(dynamo_frontend_protocols::worker::FinishReason::Length),
                 engine_data: Some(Box::new(serde_json::json!({"sglang_response": {
                     "output_ids": [7], "meta_info": {"id": "engine-private"}
                 }}))),
@@ -495,7 +495,7 @@ impl AsyncEngine<Input, Output, Error> for ConcurrentEchoEngine {
         let token_ids = request.content().token_ids.to_vec();
         let output = LLMEngineOutput {
             token_ids: token_ids.clone(),
-            finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Stop),
+            finish_reason: Some(dynamo_frontend_protocols::worker::FinishReason::Stop),
             engine_data: Some(Box::new(
                 serde_json::json!({"sglang_response": {"output_ids": token_ids}}),
             )),
@@ -536,7 +536,8 @@ async fn concurrent_requests_sharing_a_client_id_get_their_own_output() {
             .link_terminal(frontend)
             .unwrap();
         let state = state();
-        let mut card = dynamo_llm::model_card::ModelDeploymentCard::with_name_only("test-model");
+        let mut card =
+            dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("test-model");
         card.runtime_config
             .runtime_data
             .insert(format.capability().into(), Value::Bool(true));

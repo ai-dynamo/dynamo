@@ -16,7 +16,6 @@
 //! - **ETCD**: ETCD client connection and authentication
 //! - **TCP Request Callback**: bidirectional request callback listener port and host
 //! - **Event Plane**: Event transport selection (NATS)
-//! - **KVBM**: Key-Value Block Manager configuration
 //! - **LLM**: Language model inference configuration
 //! - **Model**: Model loading and caching
 //! - **Worker**: Worker lifecycle and shutdown
@@ -48,8 +47,17 @@ pub mod logging {
 
     /// OTLP (OpenTelemetry Protocol) tracing and logging configuration
     pub mod otlp {
-        /// Enable OTLP export for traces and logs (set to "1" to enable)
+        /// Enable OTLP export for traces and logs (set to "1" to enable). Fallback for
+        /// each signal whose OTEL_TRACES_EXPORTER / OTEL_LOGS_EXPORTER is unset or blank.
         pub const OTEL_EXPORT_ENABLED: &str = "OTEL_EXPORT_ENABLED";
+
+        /// Set to "otlp" to export traces over OTLP. Any other non-blank value
+        /// (e.g. "none") disables it. Unset or blank defers to OTEL_EXPORT_ENABLED.
+        pub const OTEL_TRACES_EXPORTER: &str = "OTEL_TRACES_EXPORTER";
+
+        /// Set to "otlp" to export logs over OTLP. Any other non-blank value
+        /// (e.g. "none") disables it. Unset or blank defers to OTEL_EXPORT_ENABLED.
+        pub const OTEL_LOGS_EXPORTER: &str = "OTEL_LOGS_EXPORTER";
 
         /// OTLP exporter transport protocol. Supported values: "grpc", "http/protobuf".
         pub const OTEL_EXPORTER_OTLP_PROTOCOL: &str = "OTEL_EXPORTER_OTLP_PROTOCOL";
@@ -279,96 +287,6 @@ pub mod etcd {
     }
 }
 
-/// Key-Value Block Manager (KVBM) environment variables
-pub mod kvbm {
-    /// Enable KVBM metrics endpoint
-    pub const DYN_KVBM_METRICS: &str = "DYN_KVBM_METRICS";
-
-    /// KVBM metrics endpoint port
-    pub const DYN_KVBM_METRICS_PORT: &str = "DYN_KVBM_METRICS_PORT";
-
-    /// Enable KVBM recording for debugging.
-    pub const DYN_KVBM_ENABLE_RECORD: &str = "DYN_KVBM_ENABLE_RECORD";
-
-    /// Disable disk offload filter
-    pub const DYN_KVBM_DISABLE_DISK_OFFLOAD_FILTER: &str = "DYN_KVBM_DISABLE_DISK_OFFLOAD_FILTER";
-
-    /// CPU cache configuration
-    pub mod cpu_cache {
-        /// CPU cache size in GB
-        pub const DYN_KVBM_CPU_CACHE_GB: &str = "DYN_KVBM_CPU_CACHE_GB";
-
-        /// CPU cache size in number of blocks (override)
-        pub const DYN_KVBM_CPU_CACHE_OVERRIDE_NUM_BLOCKS: &str =
-            "DYN_KVBM_CPU_CACHE_OVERRIDE_NUM_BLOCKS";
-    }
-
-    /// Disk cache configuration
-    pub mod disk_cache {
-        /// Disk cache size in GB
-        pub const DYN_KVBM_DISK_CACHE_GB: &str = "DYN_KVBM_DISK_CACHE_GB";
-
-        /// Disk cache size in number of blocks (override)
-        pub const DYN_KVBM_DISK_CACHE_OVERRIDE_NUM_BLOCKS: &str =
-            "DYN_KVBM_DISK_CACHE_OVERRIDE_NUM_BLOCKS";
-    }
-
-    /// Object storage configuration
-    pub mod object_storage {
-        /// Enable object storage. Set to "1" to enable.
-        pub const DYN_KVBM_OBJECT_ENABLED: &str = "DYN_KVBM_OBJECT_ENABLED";
-
-        /// Bucket name for object storage cache
-        /// Supports `{worker_id}` template for per-worker buckets
-        /// Example: "kv-cache-{worker_id}"
-        pub const DYN_KVBM_OBJECT_BUCKET: &str = "DYN_KVBM_OBJECT_BUCKET";
-
-        /// Endpoint for object storage
-        pub const DYN_KVBM_OBJECT_ENDPOINT: &str = "DYN_KVBM_OBJECT_ENDPOINT";
-
-        /// Region for object storage
-        pub const DYN_KVBM_OBJECT_REGION: &str = "DYN_KVBM_OBJECT_REGION";
-
-        /// Access key for authentication
-        pub const DYN_KVBM_OBJECT_ACCESS_KEY: &str = "DYN_KVBM_OBJECT_ACCESS_KEY";
-
-        /// Secret key for authentication
-        pub const DYN_KVBM_OBJECT_SECRET_KEY: &str = "DYN_KVBM_OBJECT_SECRET_KEY";
-
-        /// Number of blocks to store in object storage
-        pub const DYN_KVBM_OBJECT_NUM_BLOCKS: &str = "DYN_KVBM_OBJECT_NUM_BLOCKS";
-    }
-    /// Transfer configuration
-    pub mod transfer {
-        /// Maximum number of blocks per transfer batch
-        pub const DYN_KVBM_TRANSFER_BATCH_SIZE: &str = "DYN_KVBM_TRANSFER_BATCH_SIZE";
-    }
-
-    /// KVBM leader (distributed mode) configuration
-    pub mod leader {
-        /// Timeout in seconds for KVBM leader and worker initialization
-        pub const DYN_KVBM_LEADER_WORKER_INIT_TIMEOUT_SECS: &str =
-            "DYN_KVBM_LEADER_WORKER_INIT_TIMEOUT_SECS";
-
-        /// ZMQ host for KVBM leader
-        pub const DYN_KVBM_LEADER_ZMQ_HOST: &str = "DYN_KVBM_LEADER_ZMQ_HOST";
-
-        /// ZMQ publish port for KVBM leader
-        pub const DYN_KVBM_LEADER_ZMQ_PUB_PORT: &str = "DYN_KVBM_LEADER_ZMQ_PUB_PORT";
-
-        /// ZMQ acknowledgment port for KVBM leader
-        pub const DYN_KVBM_LEADER_ZMQ_ACK_PORT: &str = "DYN_KVBM_LEADER_ZMQ_ACK_PORT";
-    }
-
-    /// NIXL backend configuration
-    pub mod nixl {
-        /// Prefix for NIXL backend environment variables
-        /// Pattern: `DYN_KVBM_NIXL_BACKEND_<backend>`=true/false
-        /// Example: DYN_KVBM_NIXL_BACKEND_UCX=true
-        pub const PREFIX: &str = "DYN_KVBM_NIXL_BACKEND_";
-    }
-}
-
 /// LLM (Language Model) inference environment variables
 pub mod llm {
     /// Delay between tokens emitted by the token echo engine, in milliseconds.
@@ -401,7 +319,7 @@ pub mod llm {
     /// through 999 are accepted; an informational value from 100 through 199,
     /// an unparseable value, or an out-of-range value falls back to 529. The
     /// value is read and cached on first use.
-    pub const DYN_HTTP_OVERLOAD_STATUS_CODE: &str = "DYN_HTTP_OVERLOAD_STATUS_CODE";
+    pub const DYN_HTTP_OVERLOAD_STATUS_CODE: &str = dynamo_error::DYN_HTTP_OVERLOAD_STATUS_CODE;
 
     /// Emit an SSE comment at this interval while a streaming response has no
     /// data. Unset, `0`, invalid, or unrepresentable values keep SSE comments
@@ -488,6 +406,11 @@ pub mod llm {
     /// downstream processor/backend constraints remain active.
     pub const DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION: &str =
         "DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION";
+
+    /// Render recognized control-token spellings in Jinja chat request text as
+    /// ordinary text by default. Set `0`, `false`, `off`, or `no` to opt out for
+    /// non-Harmony templates.
+    pub const DYN_REQUEST_CONTROL_TOKENS_AS_TEXT: &str = "DYN_REQUEST_CONTROL_TOKENS_AS_TEXT";
 
     /// Master switch for the frontend's HTTP admin API surface.
     /// The admin API is **disabled by default**. Truthy values (`1` / `true` / `yes` /
@@ -644,25 +567,30 @@ pub mod llm {
     /// Metrics configuration
     pub mod metrics {
         /// Custom metrics prefix (overrides default "dynamo_frontend")
-        pub const DYN_METRICS_PREFIX: &str = "DYN_METRICS_PREFIX";
+        pub const DYN_METRICS_PREFIX: &str = dynamo_metrics::environment_names::DYN_METRICS_PREFIX;
 
         /// Histogram bucket configuration prefixes. Each is suffixed with `_MIN`,
         /// `_MAX`, or `_COUNT` to form the variable that tunes one frontend
         /// histogram's log-spaced buckets, for example `DYN_METRICS_ITL_MAX`.
         /// Values are read once, when the frontend builds its metrics.
-        pub const DYN_METRICS_REQUEST_DURATION: &str = "DYN_METRICS_REQUEST_DURATION";
+        pub const DYN_METRICS_REQUEST_DURATION: &str =
+            dynamo_metrics::environment_names::DYN_METRICS_REQUEST_DURATION;
         /// See [`DYN_METRICS_REQUEST_DURATION`].
-        pub const DYN_METRICS_INPUT_SEQUENCE: &str = "DYN_METRICS_INPUT_SEQUENCE";
+        pub const DYN_METRICS_INPUT_SEQUENCE: &str =
+            dynamo_metrics::environment_names::DYN_METRICS_INPUT_SEQUENCE;
         /// See [`DYN_METRICS_REQUEST_DURATION`].
-        pub const DYN_METRICS_OUTPUT_SEQUENCE: &str = "DYN_METRICS_OUTPUT_SEQUENCE";
+        pub const DYN_METRICS_OUTPUT_SEQUENCE: &str =
+            dynamo_metrics::environment_names::DYN_METRICS_OUTPUT_SEQUENCE;
         /// See [`DYN_METRICS_REQUEST_DURATION`].
-        pub const DYN_METRICS_TTFT: &str = "DYN_METRICS_TTFT";
+        pub const DYN_METRICS_TTFT: &str = dynamo_metrics::environment_names::DYN_METRICS_TTFT;
         /// See [`DYN_METRICS_REQUEST_DURATION`].
-        pub const DYN_METRICS_ITL: &str = "DYN_METRICS_ITL";
+        pub const DYN_METRICS_ITL: &str = dynamo_metrics::environment_names::DYN_METRICS_ITL;
         /// Comma-separated inter-token latency histogram bucket boundaries.
-        pub const DYN_METRICS_ITL_BUCKETS: &str = "DYN_METRICS_ITL_BUCKETS";
+        pub const DYN_METRICS_ITL_BUCKETS: &str =
+            dynamo_metrics::environment_names::DYN_METRICS_ITL_BUCKETS;
         /// See [`DYN_METRICS_REQUEST_DURATION`].
-        pub const DYN_METRICS_EMBEDDING_LATENCY: &str = "DYN_METRICS_EMBEDDING_LATENCY";
+        pub const DYN_METRICS_EMBEDDING_LATENCY: &str =
+            dynamo_metrics::environment_names::DYN_METRICS_EMBEDDING_LATENCY;
 
         /// Deprecated prefix for the histogram bucket variables above.
         ///
@@ -670,7 +598,8 @@ pub mod llm {
         /// `DYN_METRICS_`, so the variables were read under doubled names such as
         /// `DYN_HISTOGRAM_DYN_METRICS_ITL_MAX`. The doubled form is still accepted
         /// as a fallback, with a warning, and will be removed in a future release.
-        pub const DEPRECATED_HISTOGRAM_PREFIX: &str = "DYN_HISTOGRAM_";
+        pub const DEPRECATED_HISTOGRAM_PREFIX: &str =
+            dynamo_metrics::environment_names::DEPRECATED_HISTOGRAM_PREFIX;
 
         /// Former name of [`DEPRECATED_HISTOGRAM_PREFIX`], kept so that code outside
         /// this workspace importing it keeps compiling. Remove together with the
@@ -956,8 +885,9 @@ pub mod response_plane {
     /// Response transport used by every runtime in this process: "tcp", "quic"
     /// or "velo". Defaults to "tcp".
     ///
-    /// Velo has no TLS, so a velo runtime refuses to start while any
-    /// `DYN_TCP_TLS_*` path is set or `DYN_TCP_TLS_INSECURE` is truthy.
+    /// Velo has no TLS, so a process that selects velo uses tcp instead
+    /// while any `DYN_TCP_TLS_*` path is set or `DYN_TCP_TLS_INSECURE` is
+    /// truthy.
     ///
     /// On a graceful Stop, velo still delivers what the worker's engine
     /// yields, final chunk included; tcp and quic end the stream at the worker.
@@ -1200,6 +1130,8 @@ mod tests {
             logging::DYN_LOG_USE_LOCAL_TZ,
             logging::DYN_LOGGING_SPAN_EVENTS,
             logging::otlp::OTEL_EXPORT_ENABLED,
+            logging::otlp::OTEL_TRACES_EXPORTER,
+            logging::otlp::OTEL_LOGS_EXPORTER,
             logging::otlp::OTEL_EXPORTER_OTLP_PROTOCOL,
             logging::otlp::OTEL_EXPORTER_OTLP_TRACES_PROTOCOL,
             logging::otlp::OTEL_EXPORTER_OTLP_LOGS_PROTOCOL,
@@ -1248,19 +1180,6 @@ mod tests {
             etcd::auth::ETCD_AUTH_CA,
             etcd::auth::ETCD_AUTH_CLIENT_CERT,
             etcd::auth::ETCD_AUTH_CLIENT_KEY,
-            // KVBM
-            kvbm::DYN_KVBM_METRICS,
-            kvbm::DYN_KVBM_METRICS_PORT,
-            kvbm::DYN_KVBM_ENABLE_RECORD,
-            kvbm::DYN_KVBM_DISABLE_DISK_OFFLOAD_FILTER,
-            kvbm::cpu_cache::DYN_KVBM_CPU_CACHE_GB,
-            kvbm::cpu_cache::DYN_KVBM_CPU_CACHE_OVERRIDE_NUM_BLOCKS,
-            kvbm::disk_cache::DYN_KVBM_DISK_CACHE_GB,
-            kvbm::disk_cache::DYN_KVBM_DISK_CACHE_OVERRIDE_NUM_BLOCKS,
-            kvbm::leader::DYN_KVBM_LEADER_WORKER_INIT_TIMEOUT_SECS,
-            kvbm::leader::DYN_KVBM_LEADER_ZMQ_HOST,
-            kvbm::leader::DYN_KVBM_LEADER_ZMQ_PUB_PORT,
-            kvbm::leader::DYN_KVBM_LEADER_ZMQ_ACK_PORT,
             // LLM
             llm::DYN_HTTP_BODY_LIMIT_MB,
             llm::DYN_BATCH_UPLOAD_BODY_LIMIT_MB,
@@ -1295,6 +1214,7 @@ mod tests {
             llm::DYN_DISABLE_FRONTEND_NVEXT,
             llm::DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS,
             llm::DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION,
+            llm::DYN_REQUEST_CONTROL_TOKENS_AS_TEXT,
             llm::DYN_ENABLE_FRONTEND_ADMIN_API,
             llm::DYN_FRONTEND_ADMIN_HOST,
             llm::DYN_FRONTEND_ADMIN_PORT,
@@ -1443,7 +1363,6 @@ mod tests {
         assert!(runtime::DYN_RUNTIME_NUM_WORKER_THREADS.starts_with("DYN_"));
         assert!(runtime::DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS.starts_with("DYN_"));
         assert!(runtime::system::DYN_SYSTEM_ENABLED.starts_with("DYN_"));
-        assert!(kvbm::DYN_KVBM_METRICS.starts_with("DYN_"));
         assert!(worker::DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT.starts_with("DYN_"));
 
         // NATS vars should start with NATS_
@@ -1457,6 +1376,8 @@ mod tests {
 
         // OpenTelemetry vars should start with OTEL_
         assert!(logging::otlp::OTEL_EXPORT_ENABLED.starts_with("OTEL_"));
+        assert!(logging::otlp::OTEL_TRACES_EXPORTER.starts_with("OTEL_"));
+        assert!(logging::otlp::OTEL_LOGS_EXPORTER.starts_with("OTEL_"));
         assert!(logging::otlp::OTEL_EXPORTER_OTLP_ENDPOINT.starts_with("OTEL_"));
         assert!(logging::otlp::OTEL_SERVICE_NAME.starts_with("OTEL_"));
     }

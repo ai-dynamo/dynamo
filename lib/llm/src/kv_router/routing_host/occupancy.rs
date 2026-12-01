@@ -9,7 +9,8 @@ use dynamo_runtime::protocols::annotated::Annotated;
 use dynamo_scheduler::host::KvSchedulerError;
 use dynamo_worker_selection::host::{HostedSelectionRequest, HostedWorkerPicker};
 
-use crate::{preprocessor::PreprocessedRequest, protocols::common::llm_backend::LLMEngineOutput};
+use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 
 pub(crate) struct HostedOccupancy {
     state: Arc<RoutingOccupancyState>,
