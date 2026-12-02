@@ -323,7 +323,7 @@ visible (or relevant) outside the backend. Top-level `ErrorType::X`
 variants are reserved for non-backend code paths (pipeline transport,
 frontend parsing, router scheduling).
 
-Two constructors in `transport/status.rs` are exceptions, unchanged from `dynamo-sidecar-common`: `transport::cancelled()` builds `ErrorType::Cancelled`, and a gRPC `UNIMPLEMENTED` status maps to `ErrorType::NotImplemented`. A gRPC `CANCELLED` status still maps to `BackendError::Cancelled`.
+Two constructors in `transport/status.rs` are exceptions: `transport::cancelled()` builds `ErrorType::Cancelled`, and a gRPC `UNIMPLEMENTED` status maps to `ErrorType::NotImplemented`. A gRPC `CANCELLED` status still maps to `BackendError::Cancelled`.
 
 Common nested categories: `BackendError::InvalidArgument` (engine or
 setup rejected the input), `BackendError::CannotConnect` (can't reach
