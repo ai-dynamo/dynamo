@@ -7,7 +7,9 @@ Tests for the tool-stripping behaviour of _prepare_request when
 tool_choice='none' and the exclude_tools_when_tool_choice_none flag.
 """
 
+import inspect
 import json
+import types
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -7144,3 +7146,20 @@ class TestBufferedToolPathReasoningSplit:
 
         assert content == '{"city":"Paris"}'
         assert reasoning == "Reasoning here."
+
+
+def test_create_installed_output_processor(
+    real_vllm_processor_module: types.ModuleType,
+) -> None:
+    """Construct the installed output processor with statistics disabled.
+
+    Args:
+        real_vllm_processor_module: The real frontend module without engine mocks.
+    """
+    module = real_vllm_processor_module
+    processor = module._create_output_processor(None, 3)
+    assert processor.stream_interval == 3
+    if "collect_stats" in inspect.signature(module.OutputProcessor).parameters:
+        assert processor.collect_stats is False
+    else:
+        assert processor.log_stats is False
