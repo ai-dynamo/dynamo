@@ -426,8 +426,19 @@ ends between two checkpoints is worth only the blocks up to the earlier one.
 checkpoint: a store when its state arrives in a storage tier, a removal when it
 leaves. `KvCacheGroupResidency` keeps one record per checkpoint hash: the
 workers that hold it on Device, and, only while there are any, the owners that
-hold it on each lower tier. Tagged events never enter the attention indexes. A worker is hybrid from its first tagged event or from the layout its
-runtime configuration declares, and stays hybrid when it holds no checkpoint.
+hold it on each lower tier. Tagged events never enter the attention indexes. A
+worker is hybrid from its first tagged event or from the layout its runtime
+configuration declares, and stays hybrid when it holds no checkpoint.
+
+**Device filter.** A table of 16-byte slots in front of the records tells a
+lookup, from one slot, whether any worker it still has to settle can hold a
+checkpoint at a hash; only a "maybe" reads the record. The table is allocated
+at the first Device checkpoint with 2^18 slots (4 MiB). When more than an
+eighth of its slots hold two or more checkpoints, it is rebuilt at twice the
+live Device checkpoints: at least double, at most 2^26 slots (1 GiB). The
+rebuild walks every record on a thread named `kv-ckpt-filter`. Lookups keep
+reading the old table meanwhile; a worker's checkpoint events wait for the
+swap, and a cache owner's do not.
 
 **Evaluators.** A lookup first walks the attention tree as for a dense worker,
 then cuts each hybrid worker's match at its deepest checkpoint on the matched

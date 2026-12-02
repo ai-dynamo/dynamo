@@ -6,7 +6,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::time::Instant;
 
-use super::forward_prefix::{ForwardDeviceEvaluator, Pending};
+use super::forward_prefix::{ForwardDeviceEvaluator, MatchedChain, Pending};
 use super::kv_cache_groups::tier_index;
 use super::{
     CheckpointLayout, CheckpointReadView, KvCacheGroupResidency, LowerTierContinuation,
@@ -36,6 +36,10 @@ struct DeviceWorkerState {
     captured: Option<CheckpointLayout>,
     checkpoint: Checkpoint,
     resume_cap: Option<usize>,
+    /// The worker's shallowest predicted position, as `prepare_device` read
+    /// it with the rest of the worker's summary. `None` for a worker first
+    /// seen later: the view is asked then.
+    predicted_from: Option<usize>,
 }
 
 impl DeviceWorkerState {
@@ -44,6 +48,7 @@ impl DeviceWorkerState {
             captured,
             checkpoint: Checkpoint::ZERO,
             resume_cap: None,
+            predicted_from: None,
         }
     }
 
@@ -56,6 +61,27 @@ impl DeviceWorkerState {
                 Checkpoint::ZERO
             },
         )
+    }
+}
+
+/// The Device walk's blocks, read where the walk left them: entry `i` is
+/// position `i + 1`. Every entry is present; `prepare_device` checks.
+struct WalkedChain<'a>(&'a [Option<ExternalSequenceBlockHash>]);
+
+impl MatchedChain for WalkedChain<'_> {
+    fn entries(&self) -> usize {
+        self.0.len()
+    }
+
+    fn upper_bound(&self, within: usize, position: usize) -> usize {
+        position.min(within)
+    }
+
+    fn at(&self, index: usize) -> (usize, ExternalSequenceBlockHash) {
+        match self.0[index] {
+            Some(hash) => (index + 1, hash),
+            None => unreachable!("the walked chain has no gap"),
+        }
     }
 }
 
@@ -383,14 +409,23 @@ impl HybridPrefixEvaluator {
         // workers, and this runs after the walk has released every tree guard.
         self.workers.reserve(raw.overlap_scores.scores.len());
         let mut pending = Vec::with_capacity(raw.overlap_scores.scores.len());
+        let view = &self.view;
         for (&worker, &blocks) in &raw.overlap_scores.scores {
             let bound = (blocks as usize).min(self.max_blocks);
-            // A worker the registry does not summarize is searched in full.
-            let (count, bit) = self
-                .view
-                .device_summary(worker)
-                .unwrap_or((usize::MAX, u64::MAX));
-            let state = self.worker_state(worker);
+            // One probe of the registry per candidate. A worker it does not
+            // summarize is not one of its owners either: it is hybrid only if
+            // the view tracked it as one, and is then searched in full.
+            let read = view.worker_read(worker);
+            let (count, bit) = read.map_or((usize::MAX, u64::MAX), |read| {
+                (read.device_checkpoints, read.filter_bit)
+            });
+            let state = self.workers.entry(worker).or_insert_with(|| match read {
+                Some(read) => DeviceWorkerState {
+                    predicted_from: Some(read.predicted_from),
+                    ..DeviceWorkerState::new(read.layout)
+                },
+                None => DeviceWorkerState::new(view.layout(ResidencyOwner::worker(worker))),
+            });
             if state.captured.is_none() {
                 continue;
             }
@@ -409,19 +444,37 @@ impl HybridPrefixEvaluator {
         if pending.is_empty() {
             return;
         }
-        let chain: Vec<_> = self.visited[tier_index(StorageTier::Device)]
-            .first
-            .iter()
-            .enumerate()
-            .filter_map(|(position, hash)| hash.map(|hash| (position, hash)))
-            .collect();
-        ForwardDeviceEvaluator::resolve(&self.view.device_records(), &chain, &mut pending);
+        let first = &self.visited[tier_index(StorageTier::Device)].first;
+        let walked = first.get(1..).unwrap_or(&[]);
+        if walked.iter().all(Option::is_some) {
+            // The walk records positions 1, 2, ... in order, so a block's
+            // index is its position and the chain is read where it lies.
+            Self::settle_device(view, &mut self.workers, &WalkedChain(walked), pending);
+        } else {
+            // No walk leaves a gap. Blocks recorded out of order are copied
+            // out as pairs.
+            let chain: Vec<_> = first
+                .iter()
+                .enumerate()
+                .filter_map(|(position, hash)| hash.map(|hash| (position, hash)))
+                .collect();
+            Self::settle_device(view, &mut self.workers, chain.as_slice(), pending);
+        }
+    }
+
+    fn settle_device<C: MatchedChain + ?Sized>(
+        view: &CheckpointReadView,
+        workers: &mut FxHashMap<WorkerWithDpRank, DeviceWorkerState>,
+        chain: &C,
+        mut pending: Vec<Pending>,
+    ) {
+        ForwardDeviceEvaluator::resolve(&view.device_records(), chain, &mut pending);
         for entry in pending {
             let Some(index) = entry.resolved else {
                 continue;
             };
-            let (position, hash) = chain[index as usize];
-            if let Some(state) = self.workers.get_mut(&entry.worker) {
+            let (position, hash) = chain.at(index as usize);
+            if let Some(state) = workers.get_mut(&entry.worker) {
                 state.checkpoint = Checkpoint { position, hash };
                 state.resume_cap = Some(position);
             }
@@ -535,11 +588,15 @@ impl HybridPrefixEvaluator {
             }
             state.resume_cap.get_or_insert(0);
             let mut point = state.checkpoint;
+            let predicted_from = state.predicted_from;
             let mut predicted_point = false;
             let reach = (*blocks as usize).min(self.max_blocks);
             if reach > point.position
                 && let Some(request) = request
-                && self.view.may_predict_within(*worker, reach)
+                && predicted_from.map_or_else(
+                    || self.view.may_predict_within(*worker, reach),
+                    |from| from != 0 && from <= reach,
+                )
             {
                 predictions.clear();
                 self.view.live_predictions(
@@ -677,13 +734,10 @@ impl HybridPrefixEvaluator {
     }
 }
 impl MatchObserver for HybridPrefixEvaluator {
-    /// The concurrent tree's walk: note the edge's blocks in one pass.
+    /// The concurrent tree's Device walk, the only walk that reports edges:
+    /// note the edge's blocks in one pass. `prepare_device` registers its
+    /// candidates after the walk.
     fn observe_edge(&mut self, edge: MatchEdge<'_>) {
-        if edge.first_node && self.tier != StorageTier::Device {
-            for &worker in edge.full_workers.iter().chain(edge.worker_cutoffs.keys()) {
-                self.worker_state(worker);
-            }
-        }
         let visited = &mut self.visited[tier_index(self.tier)];
         for (offset, &(_, hash)) in edge.blocks.iter().enumerate() {
             let position = edge.first_position + offset;
@@ -926,8 +980,34 @@ mod tests {
         assert!(host.capacity() > 1_000);
     }
 
+    /// The chain read where the walk left it answers as the copied pairs do.
     #[test]
-    fn device_only_side_predictions_keep_zero_caps_and_trim_hints() {
+    fn a_walked_chain_reads_like_its_position_and_hash_pairs() {
+        let first: Vec<_> = (1..=5u64)
+            .map(|position| Some(ExternalSequenceBlockHash(position * 10)))
+            .collect();
+        let pairs: Vec<_> = (1..=5usize)
+            .map(|position| (position, ExternalSequenceBlockHash(position as u64 * 10)))
+            .collect();
+        let pairs = pairs.as_slice();
+        let walked = WalkedChain(&first);
+        assert_eq!(walked.entries(), pairs.entries());
+        for index in 0..5 {
+            assert_eq!(walked.at(index), pairs.at(index));
+        }
+        for within in 0..=5 {
+            for position in 0..=7 {
+                assert_eq!(
+                    walked.upper_bound(within, position),
+                    pairs.upper_bound(within, position),
+                    "within {within}, position {position}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn device_only_side_predictions_score_nothing_and_trim_hints() {
         let hybrid = WorkerWithDpRank::new(7, 0);
         let dense = WorkerWithDpRank::new(8, 0);
         let residency = KvCacheGroupResidency::new();

@@ -18,6 +18,30 @@ pub(crate) struct Pending {
     pub(crate) resolved: Option<u32>,
 }
 
+/// A matched chain in ascending one-based positions, as
+/// [`ForwardDeviceEvaluator::resolve`] searches it.
+pub(crate) trait MatchedChain {
+    fn entries(&self) -> usize;
+    /// How many of the first `within` entries lie at or below `position`.
+    fn upper_bound(&self, within: usize, position: usize) -> usize;
+    /// The position and hash of entry `index`.
+    fn at(&self, index: usize) -> (usize, ExternalSequenceBlockHash);
+}
+
+impl MatchedChain for [(usize, ExternalSequenceBlockHash)] {
+    fn entries(&self) -> usize {
+        self.len()
+    }
+
+    fn upper_bound(&self, within: usize, position: usize) -> usize {
+        self[..within].partition_point(|&(at, _)| at <= position)
+    }
+
+    fn at(&self, index: usize) -> (usize, ExternalSequenceBlockHash) {
+        self[index]
+    }
+}
+
 /// One bit per candidate slot. Up to 256 slots stay on the stack, and a larger
 /// set is sized up front, so marking a slot never allocates.
 struct SlotBitmap {
@@ -139,11 +163,10 @@ impl<'a> ForwardDeviceEvaluator<'a> {
     /// Settle candidates against current checkpoint records, deepest bound
     /// first. A worker's resume point is its deepest position in `chain`
     /// within its bound whose record holds the worker; unsettled workers get
-    /// none. `chain` holds the matched `(position, hash)` pairs by ascending
-    /// position.
-    pub(crate) fn resolve(
+    /// none. `chain` holds the matched blocks by ascending position.
+    pub(crate) fn resolve<C: MatchedChain + ?Sized>(
         records: &DeviceRecords<'_>,
-        chain: &[(usize, ExternalSequenceBlockHash)],
+        chain: &C,
         pending: &mut [Pending],
     ) {
         let Some(first) = pending.first() else {
@@ -170,9 +193,9 @@ impl<'a> ForwardDeviceEvaluator<'a> {
         // Members of the last populated record that every open slot was
         // checked against. An equal set cannot hold any of them.
         let mut checked = None;
-        let mut index = chain.partition_point(|&(position, _)| position <= deepest);
+        let mut index = chain.upper_bound(chain.entries(), deepest);
         while index > 0 {
-            let (position, hash) = chain[index - 1];
+            let (position, hash) = chain.at(index - 1);
             while let Some(entry) = pending.get(next)
                 && entry.bound as usize >= position
             {
@@ -188,7 +211,7 @@ impl<'a> ForwardDeviceEvaluator<'a> {
                 };
                 // Nobody can use the positions above the next candidate's bound.
                 let bound = entry.bound as usize;
-                index = chain[..index - 1].partition_point(|&(position, _)| position <= bound);
+                index = chain.upper_bound(index - 1, bound);
                 open.clear();
                 open_bits = 0;
                 continue;
@@ -366,7 +389,7 @@ impl<'a> ForwardDeviceEvaluator<'a> {
             entry.bound > 0
         });
 
-        Self::resolve(&records, &self.chain, &mut pending);
+        Self::resolve(&records, self.chain.as_slice(), &mut pending);
 
         let top_cap = top.map_or(0, |index| self.chain[index].0 as u32);
         if settled_at_top > 0
@@ -428,10 +451,6 @@ impl MatchObserver for ForwardDeviceEvaluator<'_> {
         for (offset, &(_, hash)) in edge.blocks.iter().enumerate() {
             self.record_block(edge.first_position + offset, hash);
         }
-    }
-
-    fn reserve_workers(&mut self, _count: usize) {
-        self.start();
     }
 
     fn observe_worker(&mut self, _worker: WorkerWithDpRank) {}
