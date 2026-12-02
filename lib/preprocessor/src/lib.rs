@@ -2125,11 +2125,10 @@ pub struct OpenAIPreprocessor {
     #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
     video_routing_processor: Option<mm_routing::VideoRoutingProcessor>,
     /// Image-placeholder token id the routing-side sequence fills per image.
-    /// Resolved from `config.json`'s `image_token_id` field when present,
-    /// otherwise falls back to the `ModelProcessorSpec` registry value. This
-    /// is the id the backend's HF processor emits in the expanded sequence
-    /// (per-patch token for Qwen-VL families, the single placeholder for
-    /// LLaVA), so block hashes align bit-for-bit with the worker.
+    /// Resolved from the image counter's planner, else from Nemotron's
+    /// `img_context_token_id` in `config.json`. This is the id the backend's
+    /// HF processor emits in the expanded sequence (the per-patch token for
+    /// Qwen-VL families), so block hashes align bit-for-bit with the worker.
     ///
     /// `None` disables MM-aware routing for this model and the router falls
     /// back to text-prefix routing.
@@ -2147,7 +2146,7 @@ pub struct OpenAIPreprocessor {
     routing_image_dimension_policy: RoutingImageDimensionPolicy,
     /// BOS token id to prepend to the routing-side sequence so per-block
     /// hashes match the backend's HF processor output on models with
-    /// `add_bos_token: true` (LLaVA-1.5 and other `LlamaTokenizer`
+    /// `add_bos_token: true` (for example `LlamaTokenizer`
     /// families). Applied only to requests containing images; video-only
     /// routing starts from the frontend-tokenized prompt. `None` when the
     /// model doesn't need it or `bos_token` doesn't round-trip to one id.
@@ -3142,9 +3141,7 @@ impl OpenAIPreprocessor {
         let context_length = mdc.effective_context_length();
 
         // Capture MM-routing inputs before mdc is partially moved into MediaLoader.
-        // model_type comes from config.json (e.g. "qwen3_vl") and lets the
-        // image-processor registry resolve fine-tunes loaded from
-        // custom-named directories where the family substring isn't in the path.
+        // model_type from config.json (e.g. "qwen3_vl") selects the image planner.
         #[cfg(feature = "mm-routing")]
         let model_dir_for_routing: Option<std::path::PathBuf> = mdc_model_dir(&mdc);
         #[cfg(feature = "mm-routing")]
@@ -3152,14 +3149,14 @@ impl OpenAIPreprocessor {
         // TODO(mm-routing): fastokens lacks a special-token mutator, so it
         // can't merge tokenizer_config.json specials and would BPE-shatter
         // placeholders (e.g. Qwen2-VL `<|image_pad|>`). Disable MM-routing
-        // token resolution here, but keep SMG image-token counting enabled.
+        // token resolution here, but keep image-token counting enabled.
         // Remove this split once fastokens upstream exposes the mutator.
         #[cfg(feature = "mm-routing")]
         if fastokens_active && model_dir_for_routing.is_some() {
             tracing::warn!(
                 target: "mm_routing",
                 "fastokens tokenizer backend is active; MM-aware KV routing disabled. \
-                 Image-token metrics remain enabled when SMG supports the model."
+                 Image-token metrics remain enabled when the model has an image planner."
             );
         }
         #[cfg(feature = "mm-routing")]
@@ -3224,7 +3221,7 @@ impl OpenAIPreprocessor {
                                 match resolve_routing_image_prompt_layout(
                                     tokenizer.as_ref(),
                                     kind,
-                                    routing_tokens.chat_placeholder_token_id,
+                                    routing_tokens.image_token_id,
                                 ) {
                                     Ok(layout) => Some(layout),
                                     Err(e) => {
@@ -3269,9 +3266,8 @@ impl OpenAIPreprocessor {
                         if !img_ok {
                             reasons.push(
                                 "image-placeholder token or model-specific prompt layout \
-                                     unresolvable from \
-                                     config.json / processor_config.json / \
-                                     tokenizer_config.json / vocab probe"
+                                     unresolvable from config.json, \
+                                     preprocessor_config.json or processor_config.json"
                                     .to_string(),
                             );
                         }
@@ -4557,10 +4553,11 @@ impl OpenAIPreprocessor {
                                 (Self::hash_image_url(source_url), "url_fallback")
                             }
                         };
+                        // `image_tokens` is `None` for request-budgeted counters and after a failed count.
                         if let Some(counter) = self
                             .image_token_counter
                             .as_ref()
-                            .filter(|counter| !counter.uses_request_context_budget())
+                            .filter(|_| image_tokens.is_some())
                         {
                             match counter.count_tokens(w, h) {
                                 Ok(n) => {
@@ -4577,7 +4574,7 @@ impl OpenAIPreprocessor {
                                     image_tokens = checked_add_image_tokens(image_tokens, n);
                                 }
                                 Err(error) => {
-                                    tracing::warn!(
+                                    tracing::debug!(
                                         target: "mm_routing",
                                         model = counter.model_id(),
                                         %error,
@@ -4676,10 +4673,11 @@ impl OpenAIPreprocessor {
             for ((mm_hash, url), dim_res) in url_passthrough_images.into_iter().zip(dim_results) {
                 match dim_res {
                     Ok((w, h)) => {
+                        // `image_tokens` is `None` for request-budgeted counters and after a failed count.
                         if let Some(counter) = self
                             .image_token_counter
                             .as_ref()
-                            .filter(|counter| !counter.uses_request_context_budget())
+                            .filter(|_| image_tokens.is_some())
                         {
                             match counter.count_tokens(w, h) {
                                 Ok(n) => {
@@ -4696,7 +4694,7 @@ impl OpenAIPreprocessor {
                                     image_tokens = checked_add_image_tokens(image_tokens, n);
                                 }
                                 Err(error) => {
-                                    tracing::warn!(
+                                    tracing::debug!(
                                         target: "mm_routing",
                                         model = counter.model_id(),
                                         %error,
@@ -4897,7 +4895,9 @@ impl OpenAIPreprocessor {
                     target: "mm_routing",
                     "mm-routing: exact MM routing disabled because mm_processor_kwargs is non-empty"
                 );
-            } else if !mm_routing_entries.is_empty() {
+            } else if !mm_routing_entries.is_empty()
+                && (self.routing_image_token_id.is_some() || total_image_count == 0)
+            {
                 tracing::warn!(
                     target: "mm_routing",
                     resolved = mm_routing_entries.len(),
@@ -5075,7 +5075,7 @@ impl OpenAIPreprocessor {
                     return None;
                 }
             };
-            if let Err(error) = counter.validate_image_prompt(token_ids, &dimensions) {
+            if let Err(error) = counter.validate_image_prompt(token_ids) {
                 tracing::warn!(
                     target: "mm_routing",
                     model = counter.model_id(),
@@ -14216,71 +14216,6 @@ mod tests {
     impl Tokenizer for RoutingTestTokenizer {}
 
     #[cfg(feature = "mm-routing")]
-    struct ReferenceK3Tokenizer;
-
-    #[cfg(feature = "mm-routing")]
-    impl llm_tokenizer::traits::Encoder for ReferenceK3Tokenizer {
-        fn encode(
-            &self,
-            input: &str,
-            _add_special_tokens: bool,
-        ) -> anyhow::Result<llm_tokenizer::Encoding> {
-            Ok(llm_tokenizer::Encoding::Plain(
-                input.bytes().map(|byte| 1000 + u32::from(byte)).collect(),
-            ))
-        }
-
-        fn encode_batch(
-            &self,
-            inputs: &[&str],
-            add_special_tokens: bool,
-        ) -> anyhow::Result<Vec<llm_tokenizer::Encoding>> {
-            inputs
-                .iter()
-                .map(|input| self.encode(input, add_special_tokens))
-                .collect()
-        }
-    }
-
-    #[cfg(feature = "mm-routing")]
-    impl llm_tokenizer::traits::Decoder for ReferenceK3Tokenizer {
-        fn decode(&self, _token_ids: &[u32], _skip_special_tokens: bool) -> anyhow::Result<String> {
-            Ok(String::new())
-        }
-    }
-
-    #[cfg(feature = "mm-routing")]
-    impl llm_tokenizer::traits::Tokenizer for ReferenceK3Tokenizer {
-        fn vocab_size(&self) -> usize {
-            0
-        }
-
-        fn get_special_tokens(&self) -> &llm_tokenizer::SpecialTokens {
-            static EMPTY: std::sync::LazyLock<llm_tokenizer::SpecialTokens> =
-                std::sync::LazyLock::new(llm_tokenizer::SpecialTokens::default);
-            &EMPTY
-        }
-
-        fn token_to_id(&self, token: &str) -> Option<u32> {
-            match token {
-                "<|media_begin|>" => Some(163602),
-                "<|media_content|>" => Some(163603),
-                "<|media_end|>" => Some(163604),
-                "<|media_pad|>" => Some(163605),
-                _ => None,
-            }
-        }
-
-        fn id_to_token(&self, _id: u32) -> Option<String> {
-            None
-        }
-
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-    }
-
-    #[cfg(feature = "mm-routing")]
     #[test]
     fn kimi_k3_routing_replacement_includes_dimensions_and_structural_tokens() {
         let tokenizer = RoutingTestTokenizer {
@@ -14406,102 +14341,153 @@ mod tests {
         assert!(error.to_string().contains("expected exactly one"));
     }
 
+    /// Splits the Kimi size text as the checkpoint's tokenizer does: "image",
+    /// " ", "x" and each group of up to three digits are one token.
     #[cfg(feature = "mm-routing")]
-    #[test]
-    fn kimi_k3_expansion_reports_reference_exact_prompt_length() {
-        let tokenizer = RoutingTestTokenizer {
-            atomic_controls: true,
-            fail_plain_text: false,
-        };
-        let layout = resolve_routing_image_prompt_layout(
-            &tokenizer,
-            mm_routing::image::ImagePromptKind::KimiK3,
-            None,
-        )
-        .unwrap();
-        let image = MmImageEntry {
-            mm_hash: 0x1234,
-            width: 320,
-            height: 240,
-        };
-        let dimension_token_count = "image 320x240".len();
-        let image_token_count = 3;
+    struct KimiSizeTextTokenizer;
 
-        let (expanded, expanded_prompt_len) = expand_mm_routing_tokens(
-            &tokenizer,
-            layout,
-            None,
-            163605,
-            &[image],
-            &[image_token_count],
-            &[7, 163605, 8],
-        )
-        .unwrap();
-
-        // vLLM's K3 prompt update replaces one placeholder with:
-        // begin + dimension text + content + image tokens + end.
-        let reference_len = 2 + 3 + dimension_token_count + image_token_count;
-        assert_eq!(expanded_prompt_len, reference_len);
-        assert_eq!(expanded.len(), reference_len);
+    #[cfg(feature = "mm-routing")]
+    fn kimi_size_text_ids(text: &str) -> Vec<TokenIdType> {
+        let mut ids = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            if let Some(tail) = rest.strip_prefix("image") {
+                ids.push(2001);
+                rest = tail;
+            } else if let Some(tail) = rest.strip_prefix(' ') {
+                ids.push(2002);
+                rest = tail;
+            } else if let Some(tail) = rest.strip_prefix('x') {
+                ids.push(2003);
+                rest = tail;
+            } else {
+                let digits =
+                    rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                assert!(digits > 0, "unexpected size text {text:?}");
+                for group in rest.as_bytes()[..digits].chunks(3) {
+                    let value = group
+                        .iter()
+                        .fold(0, |value, digit| value * 10 + u32::from(digit - b'0'));
+                    ids.push(3000 + [0, 10, 110][group.len() - 1] + value);
+                }
+                rest = &rest[digits..];
+            }
+        }
+        ids
     }
 
     #[cfg(feature = "mm-routing")]
+    impl dynamo_tokenizers::traits::Encoder for KimiSizeTextTokenizer {
+        fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
+            Ok(Encoding::Sp(kimi_size_text_ids(input)))
+        }
+
+        fn encode_batch(&self, inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
+            inputs.iter().map(|input| self.encode(input)).collect()
+        }
+
+        fn encode_segments(
+            &self,
+            segments: &[dynamo_tokenizers::EncodeSegment<'_>],
+        ) -> anyhow::Result<Encoding> {
+            let mut ids = Vec::new();
+            for segment in segments {
+                if segment.allow_special {
+                    ids.push(match segment.text {
+                        "<|media_begin|>" => 163602,
+                        "<|media_content|>" => 163603,
+                        "<|media_end|>" => 163604,
+                        other => anyhow::bail!("unexpected control segment {other:?}"),
+                    });
+                } else {
+                    ids.extend(kimi_size_text_ids(segment.text));
+                }
+            }
+            Ok(Encoding::Sp(ids))
+        }
+    }
+
+    #[cfg(feature = "mm-routing")]
+    impl dynamo_tokenizers::traits::Decoder for KimiSizeTextTokenizer {
+        fn decode(
+            &self,
+            _token_ids: &[TokenIdType],
+            _skip_special_tokens: bool,
+        ) -> anyhow::Result<dynamo_tokenizers::traits::DecodeResult> {
+            Ok(dynamo_tokenizers::traits::DecodeResult::Complete(
+                String::new(),
+            ))
+        }
+    }
+
+    #[cfg(feature = "mm-routing")]
+    impl Tokenizer for KimiSizeTextTokenizer {}
+
+    #[cfg(feature = "mm-routing")]
     #[test]
-    fn kimi_k3_exact_prompt_length_matches_upstream_processor_replacement() {
-        use llm_multimodal::vision::{PreProcessorConfig, VisionProcessorRegistry};
+    fn kimi_k3_routing_span_matches_the_planner_prompt_span() {
+        use dynamo_multimodal::models::kimi_k3::KimiK3Processor;
+        use dynamo_multimodal::processor::{MediaMetadata, MmFamilyProcessor};
+        use dynamo_multimodal::registry::{ProcessorSpec, spec_from_model_dir};
 
-        let config = serde_json::json!({
-            "model_type": "kimi_k3",
-            "media_placeholder_token_id": 163605
-        });
-        let reference_tokenizer = ReferenceK3Tokenizer;
-        let metadata = llm_multimodal::ModelMetadata {
-            model_id: "moonshotai/Kimi-K3",
-            tokenizer: &reference_tokenizer,
-            config: &config,
+        let model_dir = mm_routing::dmm::tests::kimi_k3_model_dir("kimi_k3");
+        let ProcessorSpec::KimiK3(mut spec) = spec_from_model_dir(model_dir.path()).unwrap() else {
+            panic!("kimi_k3 resolves to another family");
         };
-        let registry = llm_multimodal::ModelRegistry::new();
-        let spec = registry.lookup(&metadata).unwrap();
-        let vision_registry = VisionProcessorRegistry::with_defaults();
-        let processor = vision_registry
-            .find("moonshotai/Kimi-K3", Some("kimi_k3"))
-            .unwrap();
-        let image = image::DynamicImage::new_rgb8(320, 240);
-        let processed = processor
-            .preprocess(&[image], &PreProcessorConfig::default())
-            .unwrap();
-        let reference_replacements = spec.prompt_replacements(&metadata, &processed).unwrap();
-        let reference_replacement = &reference_replacements[0];
-
-        let tokenizer = RoutingTestTokenizer {
-            atomic_controls: true,
-            fail_plain_text: false,
-        };
-        let layout = resolve_routing_image_prompt_layout(
-            &tokenizer,
-            mm_routing::image::ImagePromptKind::KimiK3,
-            None,
+        // The same token ids as KimiSizeTextTokenizer, as the crate's size table.
+        spec.size_tokens = Some(
+            serde_json::from_value(serde_json::json!({
+                "begin": [163602, 2001, 2002],
+                "by": [2003],
+                "content": [163603],
+                "end": [163604],
+                "digits": (3000..4110).collect::<Vec<i32>>()
+            }))
+            .unwrap(),
+        );
+        let planner = KimiK3Processor::new(spec).unwrap();
+        let counter = mm_routing::image::ImageRoutingProcessor::try_new(
+            "/models/internal-checkpoint",
+            Some("kimi_k3"),
+            model_dir.path(),
         )
         .unwrap();
-        let image_entry = MmImageEntry {
-            mm_hash: 0x1234,
-            width: 320,
-            height: 240,
-        };
-        let (expanded, expanded_prompt_len) = expand_mm_routing_tokens(
-            &tokenizer,
-            layout,
-            None,
-            163605,
-            &[image_entry],
-            &processed.feature_token_counts,
-            &[7, 163605, 8],
-        )
-        .unwrap();
-
-        let reference_prompt_len = 2 + reference_replacement.tokens.len();
-        assert_eq!(expanded_prompt_len, reference_prompt_len);
-        assert_eq!(expanded.len(), reference_prompt_len);
+        let tokenizer = KimiSizeTextTokenizer;
+        for (width, height) in [
+            (1, 1),
+            (13, 15),
+            (320, 240),
+            (1000, 7),
+            (1920, 1080),
+            (4097, 8193),
+        ] {
+            let layout = resolve_routing_image_prompt_layout(
+                &tokenizer,
+                mm_routing::image::ImagePromptKind::KimiK3,
+                None,
+            )
+            .unwrap();
+            let image = MmImageEntry {
+                mm_hash: 0x1234,
+                width,
+                height,
+            };
+            let (expanded, expanded_prompt_len) = expand_mm_routing_tokens(
+                &tokenizer,
+                layout,
+                None,
+                163605,
+                &[image],
+                &[counter.count_tokens(width, height).unwrap()],
+                &[7, 163605, 8],
+            )
+            .unwrap();
+            let span = planner
+                .num_media_tokens(&MediaMetadata::Image { width, height })
+                .unwrap();
+            assert_eq!(expanded_prompt_len, 2 + span, "{width}x{height}");
+            assert_eq!(expanded.len(), 2 + span, "{width}x{height}");
+        }
     }
 
     #[cfg(feature = "mm-routing")]
@@ -14590,8 +14576,7 @@ mod tests {
     #[cfg(feature = "mm-routing")]
     #[test]
     fn exact_routing_rejects_image_placeholder_count_mismatch() {
-        let model_dir = tempfile::tempdir().unwrap();
-        std::fs::write(model_dir.path().join("preprocessor_config.json"), "{}").unwrap();
+        let model_dir = mm_routing::dmm::tests::qwen3_vl_model_dir();
         let counter = mm_routing::image::ImageRoutingProcessor::try_new(
             "Qwen/Qwen3-VL-2B-Instruct",
             Some("qwen3_vl"),
