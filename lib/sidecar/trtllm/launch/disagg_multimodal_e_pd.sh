@@ -87,7 +87,7 @@ if [[ "$EPD_MODE" == e_p_d ]]; then
     DECODE_SYSTEM_PORT=$(dyn_port DYN_SYSTEM_PORT 3 8083)
 fi
 TRTLLM_PYTHON="${TRTLLM_PYTHON:-python3}"
-TRTLLM_EPD_SCHEMA_RELEASE_FILE="$SCRIPT_DIR/../proto/SCHEMA_RELEASE" "$TRTLLM_PYTHON" -c '
+TRTLLM_EPD_SCHEMA_RELEASE_FILE="$SCRIPT_DIR/../../../backends/trtllm/proto/SCHEMA_RELEASE" "$TRTLLM_PYTHON" -c '
 from pathlib import Path
 import os
 from tensorrt_llm.grpc.openengine.bindings import (

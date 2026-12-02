@@ -17,8 +17,8 @@
 # `--grpc-protocol openengine` needs the OpenEngine bindings, which resolve only
 # from a custom index. Both packages are pinned to BSR module commit
 # 768a93c7b44e for the baseline aggregate/disaggregate launchers. These packages
-# predate the encoder-handoff proposal vendored in `proto/` (see
-# `proto/README.md`). The EPD launchers require a matching encoder-handoff engine
+# predate the encoder-handoff proposal vendored in `lib/backends/trtllm/proto/` (see
+# `lib/backends/trtllm/proto/README.md`). The EPD launchers require a matching encoder-handoff engine
 # build and check its bundled bindings; these baseline pins do not provide EPD.
 #
 # The protobuf package is pinned by *gencode* version as well: buf publishes one

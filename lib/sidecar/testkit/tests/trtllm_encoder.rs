@@ -15,8 +15,8 @@ use dynamo_backend_common::{
 use dynamo_sidecar_testkit::bounded;
 use dynamo_sidecar_testkit::control::{Controller, Event, OpenAction, RequestPlan};
 use dynamo_sidecar_testkit::fixtures::{collect, request};
-use dynamo_trtllm_sidecar::TrtllmSidecarEngine;
-use dynamo_trtllm_sidecar::proto as pb;
+use dynamo_trtllm::TrtllmEngine;
+use dynamo_trtllm::proto as pb;
 use futures::StreamExt;
 use serde_json::json;
 
@@ -97,7 +97,9 @@ fn server_info(encoder: bool) -> pb::ServerInfo {
             max_batched_tokens: Some(4096),
             ..Default::default()
         }),
-        schema_release: include_str!("../../trtllm/proto/SCHEMA_RELEASE").trim().into(),
+        schema_release: include_str!("../../../backends/trtllm/proto/SCHEMA_RELEASE")
+            .trim()
+            .into(),
         ..Default::default()
     }
 }
@@ -168,7 +170,9 @@ async fn encode_uses_unary_rpc_and_consumer_forwards_opaque_reference() {
     assert_eq!(generate.received_count(), 0);
     let (mut consumer_fixture, generate) = fixture(DisaggregationMode::Aggregated).await;
     *consumer_fixture.discovery.server_info.lock().unwrap() = Some(server_info(false));
-    let consumer = consumer_fixture.engine_with_args(&["--route-to-encoder"]);
+    let consumer = consumer_fixture
+        .engine_with_args(&["--route-to-encoder"])
+        .await;
     let config = consumer.start(0).await.unwrap();
     assert_eq!(
         config.runtime_data.get("requires_encoder_result"),
@@ -217,7 +221,7 @@ async fn encoder_rejects_wrong_schema_or_role_before_dispatch() {
         ),
         (
             false,
-            include_str!("../../trtllm/proto/SCHEMA_RELEASE").trim(),
+            include_str!("../../../backends/trtllm/proto/SCHEMA_RELEASE").trim(),
             "sidecar role",
         ),
     ] {
@@ -225,7 +229,10 @@ async fn encoder_rejects_wrong_schema_or_role_before_dispatch() {
         let mut info = server_info(role);
         info.schema_release = release.into();
         *fixture.discovery.server_info.lock().unwrap() = Some(info);
-        let error = fixture.engine().await.start(0).await.unwrap_err();
+        let error = TrtllmEngine::connect(fixture.engine_options(None, &[]))
+            .await
+            .err()
+            .expect("incompatible encoder must not connect");
         assert!(error.to_string().contains(expected), "{error}");
         assert_eq!(fixture.encoder.encode.received_count(), 0);
         fixture.shutdown().await;
@@ -281,22 +288,21 @@ async fn encoder_routing_rejects_missing_native_instance_identity() {
         let mut info = server_info(mode.is_encode());
         info.instance_id.clear();
         *fixture.discovery.server_info.lock().unwrap() = Some(info);
-        let encoder = if mode.is_encode() {
-            fixture.engine().await
+        let extra = if mode.is_encode() {
+            &[][..]
         } else {
-            fixture.engine_with_args(&["--route-to-encoder"])
+            &["--route-to-encoder"][..]
         };
-        let error = encoder
-            .start(0)
+        let error = TrtllmEngine::connect(fixture.engine_options(None, extra))
             .await
-            .expect_err("missing identity must not register");
+            .err()
+            .expect("missing identity must not connect");
         assert!(
             error
                 .to_string()
                 .contains("nonempty OpenEngine instance_id"),
             "{error}"
         );
-        encoder.cleanup().await.unwrap();
         fixture.shutdown().await;
     }
 }
@@ -308,25 +314,14 @@ async fn encoder_identity_discovery_uses_remaining_startup_budget() {
         .discovery
         .server_info_hold
         .store(true, Ordering::SeqCst);
-    let encoder = TrtllmSidecarEngine::from_args(vec![
-        "dynamo-trtllm-sidecar".into(),
-        "--grpc-endpoint".into(),
-        fixture.endpoint(),
-        "--model-path".into(),
-        "mocker-model".into(),
-        "--disaggregation-mode".into(),
-        "encode".into(),
-        "--grpc-startup-deadline-secs".into(),
-        "1".into(),
-    ])
-    .unwrap()
-    .0;
-    let error = tokio::time::timeout(Duration::from_secs(2), encoder.start(0))
+    let mut options = fixture.engine_options(None, &[]);
+    options.transport.startup_deadline = Duration::from_secs(1);
+    let error = tokio::time::timeout(Duration::from_secs(2), TrtllmEngine::connect(options))
         .await
         .expect("identity RPC exceeded startup budget")
-        .expect_err("stalled identity must not register");
+        .err()
+        .expect("stalled identity must not connect");
     assert!(error.to_string().contains("startup deadline"), "{error}");
-    encoder.cleanup().await.unwrap();
     fixture.shutdown().await;
 }
 
@@ -710,7 +705,7 @@ async fn consumer_cancellation_does_not_submit_or_wait_for_generate() {
         for before_dispatch in [true, false] {
             let (mut fixture, generate) = fixture(DisaggregationMode::Aggregated).await;
             *fixture.discovery.server_info.lock().unwrap() = Some(server_info(false));
-            let engine = fixture.engine_with_args(&["--route-to-encoder"]);
+            let engine = fixture.engine_with_args(&["--route-to-encoder"]).await;
             engine.start(0).await.unwrap();
             let context = mock_context();
             let mut input = image_request(); input.encoder_result = Some(json!({"opaque_state": "AQID"}));

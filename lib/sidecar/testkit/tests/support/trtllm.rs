@@ -12,14 +12,14 @@ use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_sidecar_testkit::control::{Controller, Protocol, RequestHandle};
 use dynamo_sidecar_testkit::fixtures::Outputs;
 use dynamo_sidecar_testkit::server::TestServer;
-use dynamo_trtllm_mocker::{MockerServerConfig, ServerMode, TrtllmMockerService};
-use dynamo_trtllm_sidecar::TrtllmSidecarEngine;
-use dynamo_trtllm_sidecar::proto::{
+use dynamo_trtllm::proto::{
     self as pb,
     control_server::{Control, ControlServer},
     encoder_server::{Encoder, EncoderServer},
     inference_server::{Inference, InferenceServer},
 };
+use dynamo_trtllm::{TrtllmEngine, TrtllmEngineOptions};
+use dynamo_trtllm_mocker::{MockerServerConfig, ServerMode, TrtllmMockerService};
 use futures::stream::BoxStream;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
@@ -137,15 +137,25 @@ impl Fixture {
         self.discovery.release.notify_waiters();
     }
 
-    pub fn engine_with_context_length(&self, context_length: u32) -> TrtllmSidecarEngine {
-        self.make_engine(Some(context_length), &[])
+    pub async fn engine_with_context_length(&self, context_length: u32) -> TrtllmEngine {
+        TrtllmEngine::connect(self.engine_options(Some(context_length), &[]))
+            .await
+            .unwrap()
+            .0
     }
 
-    pub fn engine_with_args(&self, extra: &[&str]) -> TrtllmSidecarEngine {
-        self.make_engine(None, extra)
+    pub async fn engine_with_args(&self, extra: &[&str]) -> TrtllmEngine {
+        TrtllmEngine::connect(self.engine_options(None, extra))
+            .await
+            .unwrap()
+            .0
     }
 
-    fn make_engine(&self, context_length: Option<u32>, extra: &[&str]) -> TrtllmSidecarEngine {
+    pub fn engine_options(
+        &self,
+        context_length: Option<u32>,
+        extra: &[&str],
+    ) -> TrtllmEngineOptions {
         let mut args = vec![
             "dynamo-trtllm-sidecar".into(),
             "--grpc-endpoint".into(),
@@ -165,7 +175,8 @@ impl Fixture {
             args.extend(["--context-length".into(), context_length.to_string()]);
         }
         args.extend(extra.iter().map(|arg| (*arg).to_owned()));
-        TrtllmSidecarEngine::from_args(args).unwrap().0
+        let args = <dynamo_trtllm_sidecar::args::Args as clap::Parser>::try_parse_from(args);
+        args.unwrap().engine_options().unwrap()
     }
 
     pub fn respond(&self, request_id: &str, responses: Vec<pb::GenerateResponse>) {
@@ -180,7 +191,7 @@ impl Fixture {
 }
 
 impl SidecarFixture for Fixture {
-    type Engine = TrtllmSidecarEngine;
+    type Engine = TrtllmEngine;
     type Protocol = Adapter;
     const GENERATE_OPENING: GenerateOpening = GenerateOpening::WaitsForHeaders;
 
@@ -248,7 +259,7 @@ impl SidecarFixture for Fixture {
     }
 
     async fn engine(&self) -> Self::Engine {
-        self.make_engine(None, &[])
+        self.engine_with_args(&[]).await
     }
 
     fn eof_error() -> BackendError {
@@ -352,7 +363,9 @@ impl Control for ControlledControl {
         if self.is_encoder {
             response.get_mut().engine_role = pb::EngineRole::Encoder as i32;
             response.get_mut().schema_release =
-                include_str!("../../../trtllm/proto/SCHEMA_RELEASE").trim().into();
+                include_str!("../../../../backends/trtllm/proto/SCHEMA_RELEASE")
+                    .trim()
+                    .into();
         }
         Ok(response)
     }
