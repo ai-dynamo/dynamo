@@ -10,6 +10,7 @@ use dynamo_backend_common::{
     PrefillResult, PreprocessedRequest, SamplingOptions, StopConditions,
 };
 use dynamo_mocker::common::protocols::{EngineType, MockerConfig};
+use dynamo_sidecar_common::TEST_STARTUP_TIMEOUT;
 use dynamo_trtllm::proto::control_server::ControlServer;
 use dynamo_trtllm::proto::inference_server::InferenceServer;
 use dynamo_trtllm::{GrpcEndpoint, GrpcTransportConfig, TrtllmEngine, TrtllmEngineOptions};
@@ -108,7 +109,7 @@ async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> TrtllmEngine {
     );
     options.transport = GrpcTransportConfig {
         connections: std::num::NonZeroUsize::new(1).unwrap(),
-        startup_deadline: std::time::Duration::from_secs(5),
+        startup_deadline: TEST_STARTUP_TIMEOUT,
         connect_attempt_timeout: std::time::Duration::from_secs(1),
         ..Default::default()
     };

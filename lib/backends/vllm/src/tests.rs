@@ -20,6 +20,7 @@ use dynamo_runtime::discovery::{DiscoveryInstance, DiscoveryQuery, DiscoverySpec
 use dynamo_runtime::distributed::DistributedConfig;
 use dynamo_runtime::traits::DistributedRuntimeProvider;
 use dynamo_runtime::{DistributedRuntime, Runtime};
+use dynamo_sidecar_common::TEST_STARTUP_TIMEOUT;
 use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use futures::{Stream, StreamExt};
 use serde_json::json;
@@ -745,7 +746,7 @@ async fn try_engine_from_options_with_world_size(
     options.worker.enable_rl = true;
     options.transport = GrpcTransportConfig {
         connections: NonZeroUsize::new(2).unwrap(),
-        startup_deadline: std::time::Duration::from_secs(5),
+        startup_deadline: TEST_STARTUP_TIMEOUT,
         connect_attempt_timeout: std::time::Duration::from_secs(1),
         ..Default::default()
     };
@@ -1153,7 +1154,7 @@ async fn excludes_reasoning_policy_follows_engine_gating() {
         *service.server_info_override.lock().await = Some(server);
         let fake = FakeServer::start(service).await;
         let mut options = options(&fake.endpoint);
-        options.transport.startup_deadline = std::time::Duration::from_secs(5);
+        options.transport.startup_deadline = TEST_STARTUP_TIMEOUT;
         let (engine, _) = VllmEngine::connect(options)
             .await
             .expect("bootstrap discovery");

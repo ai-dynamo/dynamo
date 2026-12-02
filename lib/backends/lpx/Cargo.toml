@@ -36,6 +36,7 @@ tonic = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+dynamo-sidecar-common = { workspace = true, features = ["testing"] }
 dynamo-backend-common = { workspace = true, features = ["testing"] }
 prost-types = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

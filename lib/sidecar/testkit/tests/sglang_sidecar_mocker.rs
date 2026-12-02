@@ -15,6 +15,7 @@ use dynamo_sglang::{
     proto::sglang_service_server::SglangServiceServer,
 };
 use dynamo_sglang_mocker::{MockerServerConfig, ServerMode, SglangMockerService};
+use dynamo_sidecar_common::TEST_STARTUP_TIMEOUT;
 use futures::StreamExt;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -87,7 +88,7 @@ async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> SglangEngine {
         connections: std::num::NonZeroUsize::new(1).unwrap(),
         connect_attempt_timeout: std::time::Duration::from_secs(1),
         retry_interval: std::time::Duration::from_secs(1),
-        startup_deadline: std::time::Duration::from_secs(5),
+        startup_deadline: TEST_STARTUP_TIMEOUT,
     };
     if mode.is_prefill() {
         options.bootstrap_host = Some("127.0.0.1".to_string());

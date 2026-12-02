@@ -5,10 +5,12 @@ use std::collections::HashMap;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
 use dynamo_mocker::common::protocols::EngineType;
 use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_sidecar_common::TEST_STARTUP_TIMEOUT;
 use dynamo_sidecar_testkit::control::{Controller, Protocol, RequestHandle};
 use dynamo_sidecar_testkit::fixtures::Outputs;
 use dynamo_sidecar_testkit::server::TestServer;
@@ -80,17 +82,24 @@ impl Fixture {
             "--grpc-connections".into(),
             self.config.connections.to_string(),
             "--grpc-startup-deadline-secs".into(),
-            "5".into(),
+            TEST_STARTUP_TIMEOUT.as_secs().to_string(),
             "--grpc-connect-attempt-timeout-secs".into(),
             "1".into(),
         ];
         if let Some(context_length) = context_length {
             args.extend(["--context-length".into(), context_length.to_string()]);
         }
+        let started = Instant::now();
         let args = <dynamo_trtllm_sidecar::args::Args as clap::Parser>::try_parse_from(args);
         TrtllmEngine::connect(args.unwrap().engine_options().unwrap())
             .await
-            .unwrap()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "TensorRT-LLM fixture startup failed after {:?} with a {:?} budget: {error:?}",
+                    started.elapsed(),
+                    TEST_STARTUP_TIMEOUT
+                )
+            })
             .0
     }
 

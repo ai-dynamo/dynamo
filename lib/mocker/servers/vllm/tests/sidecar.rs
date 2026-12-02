@@ -10,6 +10,7 @@ use dynamo_backend_common::{
 };
 use dynamo_mocker::common::protocols::MockerConfig;
 use dynamo_sidecar_common::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
+use dynamo_sidecar_common::TEST_STARTUP_TIMEOUT;
 use dynamo_vllm::proto::control_server::ControlServer;
 use dynamo_vllm::proto::inference_server::InferenceServer;
 use dynamo_vllm::{GrpcEndpoint, GrpcTransportConfig, VllmEngine, VllmEngineOptions};
@@ -109,7 +110,7 @@ async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> VllmEngine {
         VllmEngineOptions::new(GrpcEndpoint::parse(endpoint, "--grpc-endpoint").unwrap());
     options.transport = GrpcTransportConfig {
         connections: std::num::NonZeroUsize::new(1).unwrap(),
-        startup_deadline: std::time::Duration::from_secs(5),
+        startup_deadline: TEST_STARTUP_TIMEOUT,
         connect_attempt_timeout: std::time::Duration::from_secs(1),
         ..Default::default()
     };
