@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use dynamo_backend_common::{BackendError, DisaggregationMode, FinishReason, LLMEngine};
 use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
-use dynamo_llm::discovery::{LoadThresholdHandle, ModelManager};
+use dynamo_llm::discovery::ModelManager;
 use dynamo_llm::kv_router::PrefillRouter;
 use dynamo_llm::session_affinity::SessionAffinityMode;
 use dynamo_llm::worker_type::WorkerType;
@@ -20,6 +20,7 @@ use dynamo_sidecar_testkit::{
         StreamPoint,
     },
 };
+use dynamo_state_sync::load::LoadThresholdHandle;
 use futures::StreamExt;
 use serde_json::{Value, json};
 
