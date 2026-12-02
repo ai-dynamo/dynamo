@@ -240,6 +240,13 @@ repos:
       language: python
       pass_filenames: false
       files: ^(\.github/actions/compliance-extract/|\.pre-commit-config\.yaml$)
+    - id: compliance-license-selection-tests
+      name: Test preferred SPDX selection and addition gates
+      entry: python3 -m pytest -q -c container/compliance/pytest.ini --confcutdir=container/compliance/tests container/compliance/tests/test_license_selection.py container/compliance/tests/test_diff_osrb_csv.py container/compliance/tests/test_license_text.py
+      language: python
+      additional_dependencies: [pytest, pyyaml, pytest-timeout]
+      pass_filenames: false
+      files: ^(container/compliance/|\.github/actions/(compliance-extract|build-deploy-component|compliance-scan)/|\.pre-commit-config\.yaml$)
     - id: check-action-pins-selftest
       name: Self-test the action-pin matcher
       entry: python3 scripts/check_action_pins.py --test
