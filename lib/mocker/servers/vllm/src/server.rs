@@ -16,7 +16,7 @@ use dynamo_mocker::live::{
 };
 use dynamo_mocker::scheduler::MockerMetrics;
 use dynamo_mocker::services::zmq_events::ZmqKvEventSink;
-use dynamo_vllm_sidecar::proto as pb;
+use dynamo_vllm::proto as pb;
 use futures::Stream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Request, Response, Status};
