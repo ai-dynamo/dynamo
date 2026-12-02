@@ -355,11 +355,32 @@ pub fn public_message_for(error: &DynamoError, protocol: Protocol) -> Option<Str
 }
 
 /// Render the client-visible message for a context-length rejection.
+///
+/// The preprocessor producers capture [`PublicDetails::ContextLength`] instead
+/// of a public message, so the protocol boundary owns the wording. The sentence
+/// must contain `maximum context length is` so clients that classify overflows by
+/// substring (LiteLLM's `is_error_str_context_window_exceeded`) recognize the
+/// rejection; the class-level fallback ("Invalid request") does not.
+///
+/// Do not move this wording into the producers with
+/// [`DynamoError::public_message`]: that setter and `.public_details(...)` assign
+/// the same `public` field (last writer wins), so the structured `limit`/`actual`
+/// would be erased and this helper would no longer see them.
+///
+/// Returns `None` when the error is not a context-length rejection or the
+/// producer did not record the actual count, in which case the caller keeps its
+/// class-level fallback.
 fn context_length_public_message(error: &DynamoError) -> Option<String> {
     openai_context_length_message(context_length_details(error)?)
 }
 
 /// Render the OpenAI context-length sentence from structured bounds.
+///
+/// The prompt and the requested output are named separately when both are
+/// known: `actual` includes the requested output, so calling it the size of the
+/// messages would blame the prompt for a budget the caller can still lower. A
+/// prompt that fills the limit is reported as leaving no room for output rather
+/// than as an excess, because lowering the output budget cannot help.
 fn openai_context_length_message(details: ContextLengthDetails) -> Option<String> {
     let actual = details.actual.filter(|actual| *actual >= details.limit)?;
     let limit = details.limit;
@@ -397,6 +418,7 @@ fn openai_context_length_message(details: ContextLengthDetails) -> Option<String
         });
     }
 
+    // Without a prompt count, the total is all that can be reported.
     Some(if actual == limit {
         format!(
             "This model's maximum context length is {limit} tokens. However, your request \
@@ -413,11 +435,28 @@ fn openai_context_length_message(details: ContextLengthDetails) -> Option<String
 }
 
 /// Anthropic's wording for a context-length rejection.
+///
+/// Anthropic clients classify prompt overflows by `prompt is too long`, while
+/// LiteLLM's generic classifier looks for `this model's maximum context length
+/// is`. Prompt-only messages carry both. A prompt exactly at the limit is
+/// reported as leaving no room for output rather than as an excess. A request
+/// rejected only because prompt tokens plus the requested output exceed the
+/// limit is described as a request total, without `prompt is too long`, so
+/// clients do not compact history when lowering `max_tokens` is sufficient.
+///
+/// Returns `None` when the error is not a context-length rejection, the
+/// producer did not record the actual count, or the recorded count is below the
+/// limit (which neither producer should produce), in which case the caller
+/// keeps its class-level fallback.
 fn anthropic_context_length_public_message(error: &DynamoError) -> Option<String> {
     anthropic_context_length_message(context_length_details(error)?)
 }
 
 /// Render Anthropic's context-length sentence from structured bounds.
+///
+/// Returns `None` for a count below the limit or a missing actual count, which
+/// neither producer should emit; callers keep their class-level fallback instead
+/// of claiming an overflow that did not happen.
 pub fn anthropic_context_length_message(details: ContextLengthDetails) -> Option<String> {
     let actual = details.actual?;
     if actual < details.limit {
@@ -460,6 +499,11 @@ pub fn anthropic_context_length_message(details: ContextLengthDetails) -> Option
     ))
 }
 
+/// Name the output part of a combined budget.
+///
+/// A single token is what the preprocessor assumes when `max_tokens` is omitted,
+/// so it must not read as a value the client asked for. The wording is still
+/// accurate when the client explicitly requested one token.
 fn requested_output_phrase(output_tokens: u64) -> String {
     if output_tokens == 1 {
         "at least one output token".to_string()
