@@ -405,7 +405,7 @@ lib/backend-common/
         first_token.rs   # FirstTokenSource / FirstTokenNotifier
         kv_publisher/    # KvEventPublisher, WorkerMetricsPublisher, ZMQ listener
                          #   and recovery (see its AGENTS.md); the KV state agent
-                         #   is lib/kv-state-agent
+                         #   is lib/router/kv-state-agent
         args.rs          # CommonArgs — shared CLI flags every engine flattens
         disagg.rs        # DisaggregationMode enum + clap value-parser
         error.rs         # Re-exports DynamoError / ErrorType / BackendError

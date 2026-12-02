@@ -46,10 +46,10 @@ router:
       - any-glob-to-any-file:
           - components/src/dynamo/router/**
           - lib/frontend/discovery/src/shared_cache.rs
-          - lib/router-host/**
+          - lib/router/host/**
           - lib/backend-common/src/kv_publisher/**
-          - lib/kv-state-agent/**
-          - lib/state-sync/**
+          - lib/router/kv-state-agent/**
+          - lib/router/state-sync/**
 
 frontend:
   - changed-files:

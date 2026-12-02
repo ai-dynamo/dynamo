@@ -69,10 +69,10 @@ aisim-core = { version = "=0.15.0-dev.202611230000000114", optional = true, feat
 dynamo-runtime = { path = "../../runtime" }
 dynamo-pool-relay = { path = "../../global/pool-relay" }
 dynamo-discovery = { path = "../../frontend/discovery" }
-dynamo-router-host = { path = "../../router-host" }
+dynamo-router-host = { path = "../../router/host" }
 dynamo-lora = { path = "../../lora" }
 dynamo-preprocessor = { path = "../../frontend/preprocessor" }
-dynamo-state-sync = { path = "../../state-sync" }
+dynamo-state-sync = { path = "../../router/state-sync" }
 dynamo-frontend-protocols = { path = "../../frontend/protocols" }
 dynamo-model-card = { path = "../../model-card" }
 dynamo-error = { path = "../../error", features = ["http"] }
@@ -81,7 +81,7 @@ dynamo-mocker-engine = { path = "../../mocker/engine" }
 dynamo-parsers = { version = "=11.0.15" }
 dynamo-backend-common = { path = "../../backend-common" }
 dynamo-fpm = { path = "../../fpm" }
-dynamo-kv-state-agent = { path = "../../kv-state-agent" }
+dynamo-kv-state-agent = { path = "../../router/kv-state-agent" }
 dynamo-sidecar-common = { path = "../../sidecar/common" }
 # default-features = false: sidecar defaults (mm-routing, jemalloc) must not reach the wheel.
 dynamo-sglang-sidecar = { path = "../../sidecar/sglang", default-features = false }
@@ -117,14 +117,14 @@ uuid = { version = "1.18.1" }
 # kv-indexer / slot-tracker / shared kv-router types
 dynamo-kv-router = { path = "../../router/kv-router" }
 dynamo-admission = { path = "../../router/admission" }
-dynamo-kv-events = { path = "../../kv-events" }
-dynamo-kv-hashing = { path = "../../kv-hashing" }
+dynamo-kv-events = { path = "../../router/kv-events" }
+dynamo-kv-hashing = { path = "../../router/kv-hashing" }
 dynamo-kv-indexer = { path = "../../router/kv-indexer" }
 dynamo-router-protocol = { path = "../../router/protocol" }
 dynamo-scheduler = { path = "../../router/scheduler" }
 dynamo-worker-selection = { path = "../../router/worker-selection" }
-dynamo-router-policies = { path = "../../router-plugins/builtin" }
-dynamo-worker-selection-policy-catalog = { path = "../../router-plugins/catalog", optional = true }
+dynamo-router-policies = { path = "../../router/plugins/builtin" }
+dynamo-worker-selection-policy-catalog = { path = "../../router/plugins/catalog", optional = true }
 # The replaceable /generate format catalog; custom images point this name at their own.
 dynamo-generate-format = { path = "../../frontend/generate-format" }
 dynamo-generate-format-catalog = { path = "../../frontend/generate-format-catalog" }

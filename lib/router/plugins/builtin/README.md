@@ -18,4 +18,4 @@ SPDX-License-Identifier: Apache-2.0
 
 Hosts link the crate directly. `default_registry` gives the default policy and the routing modes; `register` adds the named policies to a catalog.
 
-To write your own policy, see [Custom worker selection](../../../docs/fern/pages/developer-guide/knowledge-base/modular-components/router/custom-worker-selection.mdx). The router's design is in [`lib/router/README.md`](../../router/README.md).
+To write your own policy, see [Custom worker selection](../../../../docs/fern/pages/developer-guide/knowledge-base/modular-components/router/custom-worker-selection.mdx). The router's design is in [`lib/router/README.md`](../../README.md).

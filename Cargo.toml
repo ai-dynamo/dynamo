@@ -8,8 +8,8 @@ members = [
     "lib/model-card",
     "lib/telemetry",
     "lib/frontend/preprocessor",
-    "lib/state-sync",
-    "lib/router-host",
+    "lib/router/state-sync",
+    "lib/router/host",
     "lib/frontend/discovery",
     "lib/global/pool-relay",
     "lib/lora",
@@ -20,10 +20,10 @@ members = [
     "lib/error",
     "lib/metrics",
     "lib/data-gen",
-    "lib/kv-hashing",
+    "lib/router/kv-hashing",
     "lib/mocker",
     "lib/mocker/engine",
-    "lib/kv-events",
+    "lib/router/kv-events",
     "lib/router/admission",
     "lib/router/kv-hints",
     "lib/router/kv-indexer",
@@ -42,8 +42,8 @@ members = [
     "lib/global/router-store-dynamodb",
     "lib/global/view-broadcaster",
     "lib/global/view-receiver",
-    "lib/router-plugins/catalog",
-    "lib/router-plugins/builtin",
+    "lib/router/plugins/catalog",
+    "lib/router/plugins/builtin",
     "lib/frontend/generate-format",
     "lib/frontend/generate-format-catalog",
     "lib/backends/sglang",
@@ -63,7 +63,7 @@ members = [
     "lib/backend-common",
     "lib/fpm",
     "lib/backend-common/examples/mocker",
-    "lib/kv-state-agent",
+    "lib/router/kv-state-agent",
     "lib/sidecar/common",
     "lib/sidecar/testkit",
     "lib/sidecar/vllm",
@@ -93,7 +93,7 @@ repository = "https://github.com/ai-dynamo/dynamo.git"
 keywords = ["llm", "genai", "inference", "nvidia", "distributed"]
 
 [workspace.dependencies]
-dynamo-router-policies = { path = "lib/router-plugins/builtin", version = "1.8.0" }
+dynamo-router-policies = { path = "lib/router/plugins/builtin", version = "1.8.0" }
 dynamo-generate-format = { path = "lib/frontend/generate-format", version = "1.8.0" }
 dynamo-generate-format-catalog = { path = "lib/frontend/generate-format-catalog", version = "1.8.0" }
 # Published separately by https://github.com/ai-dynamo/aisimulate.
@@ -119,15 +119,15 @@ dynamo-frontend-protocols = { path = "lib/frontend/protocols", version = "1.8.0"
 dynamo-model-card = { path = "lib/model-card", version = "1.8.0" }
 dynamo-telemetry = { path = "lib/telemetry", version = "1.8.0" }
 dynamo-preprocessor = { path = "lib/frontend/preprocessor", version = "1.8.0" }
-dynamo-state-sync = { path = "lib/state-sync", version = "1.8.0" }
-dynamo-router-host = { path = "lib/router-host", version = "1.8.0" }
+dynamo-state-sync = { path = "lib/router/state-sync", version = "1.8.0" }
+dynamo-router-host = { path = "lib/router/host", version = "1.8.0" }
 dynamo-discovery = { path = "lib/frontend/discovery", version = "1.8.0" }
 dynamo-pool-relay = { path = "lib/global/pool-relay", version = "1.8.0" }
 dynamo-metrics = { path = "lib/metrics", version = "1.8.0" }
 dynamo-data-gen = { path = "lib/data-gen", version = "1.8.0" }
 dynamo-admission = { path = "lib/router/admission", version = "1.8.0" }
-dynamo-kv-events = { path = "lib/kv-events", version = "1.8.0" }
-dynamo-kv-hashing = { path = "lib/kv-hashing", version = "1.8.0" }
+dynamo-kv-events = { path = "lib/router/kv-events", version = "1.8.0" }
+dynamo-kv-hashing = { path = "lib/router/kv-hashing", version = "1.8.0" }
 dynamo-kv-hints = { path = "lib/router/kv-hints", version = "1.8.0" }
 dynamo-kv-indexer = { path = "lib/router/kv-indexer", version = "1.8.0" }
 dynamo-global-common = { path = "lib/global/common", version = "1.8.0" }
@@ -153,7 +153,7 @@ dynamo-parsers = { version = "=11.0.15" }
 dynamo-parsers-v2 = { version = "=0.10.12" }
 dynamo-backend-common = { path = "lib/backend-common", version = "1.8.0" }
 dynamo-fpm = { path = "lib/fpm", version = "1.8.0" }
-dynamo-kv-state-agent = { path = "lib/kv-state-agent", version = "1.8.0" }
+dynamo-kv-state-agent = { path = "lib/router/kv-state-agent", version = "1.8.0" }
 dynamo-sidecar-common = { path = "lib/sidecar/common", version = "1.8.0" }
 
 

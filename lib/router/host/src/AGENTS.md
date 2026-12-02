@@ -1,4 +1,4 @@
-# lib/router-host/src
+# lib/router/host/src
 
 This crate (`dynamo-router-host`) is the router's host layer around the `lib/router/kv-router`
 selection core. Read [`README.md`](README.md) before changing selection inputs, booking
@@ -56,7 +56,7 @@ Two neighbours live elsewhere: the worker-side KV event publisher lives in `dyna
 manager builds and hands `KvRouter` as a `SharedKvCache`.
 
 The state these stages read is kept up to date by the crate `dynamo-state-sync`
-([`lib/state-sync`](../../state-sync/AGENTS.md)), not by this crate:
+([`lib/router/state-sync`](../../state-sync/AGENTS.md)), not by this crate:
 
 - `indexer/`: tracks which KV-cache blocks each worker holds; lookups run in
   `lib/router/kv-router`.
@@ -69,7 +69,7 @@ The state these stages read is kept up to date by the crate `dynamo-state-sync`
   runtime configs.
 - `metrics.rs`: Prometheus metrics of the above.
 
-`lib/router-host/src/scheduler_load.rs` publishes the router's scheduler load for the Pool Relay.
+`lib/router/host/src/scheduler_load.rs` publishes the router's scheduler load for the Pool Relay.
 
 ## Guardrails
 
@@ -105,11 +105,11 @@ The state these stages read is kept up to date by the crate `dynamo-state-sync`
 
 The selection path's rules are in `lib/router/scheduler/AGENTS.md`, the index's in
 `lib/router/kv-indexer/AGENTS.md`, and the ingest and sync path's in
-[`lib/state-sync/AGENTS.md`](../../state-sync/AGENTS.md#performance).
+[`lib/router/state-sync/AGENTS.md`](../../state-sync/AGENTS.md#performance).
 
 The ingest and sync rules also cover:
 
-- `lib/backend-common/src/kv_publisher/` and `lib/kv-state-agent/src/`: adding a stage to KV event
+- `lib/backend-common/src/kv_publisher/` and `lib/router/kv-state-agent/src/`: adding a stage to KV event
   ingest, and reacting to a discovery change.
 - `embedded.rs` (`CatalogReconciler`): reacting to a discovery change.
 - `session_affinity/replica_sync.rs`: publishing per-request events to peer routers.
@@ -121,4 +121,4 @@ The ingest and sync rules also cover:
 - Some ZMQ, event-plane, and replica-sync tests bind local ports and can fail inside a sandbox
   or in a full parallel run. Rerun a failing one alone before treating it as a regression.
 - End-to-end router tests are described in the
-  [router testing guide](../../../docs/fern/pages/developer-guide/knowledge-base/modular-components/router/router-testing.md).
+  [router testing guide](../../../../docs/fern/pages/developer-guide/knowledge-base/modular-components/router/router-testing.md).

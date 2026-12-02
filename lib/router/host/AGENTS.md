@@ -1,4 +1,4 @@
-# lib/router-host
+# lib/router/host
 
 `dynamo-router-host` owns the router request path around `dynamo-kv-router`: `KvRouter`, `RoutingHost`, prefill and encode hops, per-role routing resolution, session affinity, request migration, and LoRA routing policies. Read [`src/README.md`](src/README.md) for the layer map and booking lifecycle, and [`src/AGENTS.md`](src/AGENTS.md) for per-stage invariants.
 

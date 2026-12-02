@@ -1,4 +1,4 @@
-# lib/kv-events
+# lib/router/kv-events
 
 `dynamo-kv-events` is the KV cache event wire between engines and the router: the event types and the `RouterEvent` envelope, the engine ZMQ msgpack codec (`zmq_wire`), the replay cursor, and the residency vocabulary. Workers and sidecars publish; the router's indexer ingests. Every KV event passes through this crate.
 

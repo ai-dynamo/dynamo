@@ -4,7 +4,7 @@ This crate (`dynamo-router-host`) is the router's host layer. It embeds the sele
 (scoring, queues, load tracking) and adds what a running request needs around it: session
 affinity, booking ownership, dispatch, cancellation, and the optional encode and prefill hops.
 For which processes embed it and where their boundaries are, see
-[`components/src/dynamo/router/AGENTS.md`](../../../components/src/dynamo/router/AGENTS.md).
+[`components/src/dynamo/router/AGENTS.md`](../../../../components/src/dynamo/router/AGENTS.md).
 The module map and the rules for changing this code are in [`AGENTS.md`](AGENTS.md).
 
 ## Layer map
@@ -51,7 +51,7 @@ RoutingHost
 
 The state a `RoutingHost` reads (the index, the slot-tracker replicas, worker load, KV
 event-source membership, per-worker runtime configs) is kept up to date by the crate
-`dynamo-state-sync` ([`lib/state-sync`](../../state-sync/AGENTS.md)), which is below this one and imports
+`dynamo-state-sync` ([`lib/router/state-sync`](../../state-sync/AGENTS.md)), which is below this one and imports
 neither this crate nor `discovery`.
 
 An optional hosted candidate policy selects a worker before dispatch. The legacy LoRA policy intersects eligible workers with currently available capacity and keeps its attempt lease in the request guard; transport fallback stays within those candidates. Hosted requests without a policy selection continue through the usual affinity and occupancy paths. KV routing uses a separate admission policy in its availability callback; the KV routing host holds no hosted candidate policy.
@@ -242,5 +242,5 @@ constraints, and for the `KvRouter` of the prefill worker set. It holds no `Mode
 exactly one prefill worker set and one decode worker set. The encoder target follows the
 `encoder_result_handoff` rules there. In Direct mode the prefill hop requires
 `routing.prefill_worker_id`. See
-[`lib/frontend/discovery/src/AGENTS.md`](../../frontend/discovery/src/AGENTS.md) for worker-set admission
+[`lib/frontend/discovery/src/AGENTS.md`](../../../frontend/discovery/src/AGENTS.md) for worker-set admission
 and succession.

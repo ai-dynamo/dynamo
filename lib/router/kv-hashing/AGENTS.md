@@ -1,4 +1,4 @@
-# lib/kv-hashing
+# lib/router/kv-hashing
 
 `dynamo-kv-hashing` is the block-hash contract engines and the router share (`Request`, `LocalBlockHash`, `ExternalSequenceBlockHash`, `routing::compute_block_hash_for_seq`). It is pure computation. The KV-memory area in `.github/codeowners/areas.yaml` owns it.
 

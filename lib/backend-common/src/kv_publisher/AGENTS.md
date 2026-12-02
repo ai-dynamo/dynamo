@@ -2,7 +2,7 @@
 
 The publisher is worker side and lives in `dynamo-backend-common` so that workers can stop linking the frontend. Must not import `dynamo-llm`. See [`../../AGENTS.md`](../../AGENTS.md#worker-side-services) for this crate's worker-side services and the N-2 wire compatibility rules.
 
-The KV state agent lives in `dynamo-kv-state-agent` ([`lib/kv-state-agent`](../../../kv-state-agent/AGENTS.md)) above this crate and reuses the public stages under `kv_publisher::{batching, metrics, sinks, zmq_listener}`. The rules below hold for both publishers.
+The KV state agent lives in `dynamo-kv-state-agent` ([`lib/router/kv-state-agent`](../../../router/kv-state-agent/AGENTS.md)) above this crate and reuses the public stages under `kv_publisher::{batching, metrics, sinks, zmq_listener}`. The rules below hold for both publishers.
 
 ## Shared processing
 

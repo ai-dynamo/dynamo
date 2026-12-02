@@ -31,8 +31,8 @@ cbindgen = "0.27"
 
 [dependencies]
 dynamo-backend-common = { path = "../../backend-common" }
-dynamo-kv-events = { path = "../../kv-events" }
-dynamo-kv-hashing = { path = "../../kv-hashing" }
+dynamo-kv-events = { path = "../../router/kv-events" }
+dynamo-kv-hashing = { path = "../../router/kv-hashing" }
 dynamo-runtime = { path = "../../runtime" }
 
 anyhow = { workspace = true }

@@ -30,7 +30,7 @@ areas:
   - lib/frontend/discovery/src/lora.rs
   - lib/frontend/discovery/src/lora/
   - lib/frontend/discovery/src/pipeline.rs
-  - lib/router-host/src/lora_routing.rs
+  - lib/router/host/src/lora_routing.rs
   - lib/lora/
   - lib/frontend/preprocessor/src/lib.rs
   - lib/frontend/preprocessor/src/
@@ -62,8 +62,8 @@ areas:
   - components/src/dynamo/global_router/tests/
   - components/src/dynamo/router/
   - components/src/dynamo/thunderagent_router/
-  - lib/kv-events/
-  - lib/kv-events/src/zmq_wire/
+  - lib/router/kv-events/
+  - lib/router/kv-events/src/zmq_wire/
   - lib/router/
   - lib/router/admission/
   - lib/router/kv-hints/
@@ -76,22 +76,22 @@ areas:
   - lib/router/session-affinity/
   - lib/router/slot-tracker/
   - lib/router/worker-selection/
-  - lib/router-host/
+  - lib/router/host/
   - lib/frontend/discovery/src/shared_cache.rs
-  - lib/state-sync/src/indexer/
-  - lib/state-sync/src/sequence.rs
-  - lib/state-sync/src/sequence/
-  - lib/state-sync/src/load/active_load.rs
-  - lib/state-sync/src/load/metrics_subscriber.rs
-  - lib/state-sync/src/load/routing_load.rs
-  - lib/state-sync/src/load/serving_load.rs
-  - lib/state-sync/src/metrics.rs
-  - lib/state-sync/src/metrics/
+  - lib/router/state-sync/src/indexer/
+  - lib/router/state-sync/src/sequence.rs
+  - lib/router/state-sync/src/sequence/
+  - lib/router/state-sync/src/load/active_load.rs
+  - lib/router/state-sync/src/load/metrics_subscriber.rs
+  - lib/router/state-sync/src/load/routing_load.rs
+  - lib/router/state-sync/src/load/serving_load.rs
+  - lib/router/state-sync/src/metrics.rs
+  - lib/router/state-sync/src/metrics/
   - lib/backend-common/src/kv_publisher/
-  - lib/kv-state-agent/
+  - lib/router/kv-state-agent/
   - tests/router/
   - tests/router/configs/
-  - lib/router-plugins/
+  - lib/router/plugins/
   - examples/router/policy-class-queues.yaml
   - examples/router/custom-policy-example/
 - label: global-router
@@ -164,7 +164,7 @@ areas:
   path_globs:
   - deploy/pre-deployment/nixl/
   - lib/bindings/python/src/dynamo/nixl_connect/
-  - lib/kv-hashing/
+  - lib/router/kv-hashing/
   - lib/memory/
   - lib/memory/src/nixl.rs
   - lib/memory/src/nixl/
@@ -241,12 +241,12 @@ areas:
   - lib/bindings/python/
   - lib/error/
   - lib/frontend/llm/
-  - lib/router-host/src/migration.rs
-  - lib/router-host/src/migration/
-  - lib/router-host/src/session_affinity/
+  - lib/router/host/src/migration.rs
+  - lib/router/host/src/migration/
+  - lib/router/host/src/session_affinity/
   - lib/frontend/preprocessor/
   - lib/frontend/preprocessor/src/backend.rs
-  - lib/state-sync/
+  - lib/router/state-sync/
   - lib/frontend/llm/benches/
   - lib/frontend/llm/src/bin/
   - lib/frontend/discovery/
@@ -258,7 +258,7 @@ areas:
   - lib/telemetry/
   - lib/telemetry/src/perf/
   - lib/frontend/llm/tests/
-  - lib/router-host/tests/
+  - lib/router/host/tests/
   - lib/runtime/
   - lib/runtime/benches/
   - lib/runtime/docs/
@@ -1094,20 +1094,20 @@ shared:
   owners:
   - router
   - epp
-- glob: lib/kv-events/src/zmq_wire/extra_keys.rs
+- glob: lib/router/kv-events/src/zmq_wire/extra_keys.rs
   owners:
   - router
   - multimodal
-- glob: lib/kv-hashing/src/multimodal/
+- glob: lib/router/kv-hashing/src/multimodal/
   owners:
   - router
   - multimodal
   - kv-memory
-- glob: lib/state-sync/src/load/worker_monitor.rs
+- glob: lib/router/state-sync/src/load/worker_monitor.rs
   owners:
   - runtime
   - epp
-- glob: lib/state-sync/AGENTS.md
+- glob: lib/router/state-sync/AGENTS.md
   owners:
   - runtime
   - router
@@ -1148,19 +1148,19 @@ shared:
   owners:
   - frontend
   - observability
-- glob: lib/router-host/src/README.md
+- glob: lib/router/host/src/README.md
   owners:
   - router
   - epp
-- glob: lib/router-host/src/prefill_router/query.rs
+- glob: lib/router/host/src/prefill_router/query.rs
   owners:
   - router
   - epp
-- glob: lib/state-sync/src/load/routing_load.rs
+- glob: lib/router/state-sync/src/load/routing_load.rs
   owners:
   - router
   - epp
-- glob: lib/state-sync/src/load/serving_load.rs
+- glob: lib/router/state-sync/src/load/serving_load.rs
   owners:
   - router
   - global-router
@@ -1168,7 +1168,7 @@ shared:
   owners:
   - router
   - kv-memory
-- glob: lib/router-host/src/lora_routing.rs
+- glob: lib/router/host/src/lora_routing.rs
   owners:
   - frontend
   - router
@@ -1204,7 +1204,7 @@ shared:
   - performance
   - backend-trtllm
   - sidecar
-- glob: lib/router-plugins/builtin/src/lib.rs
+- glob: lib/router/plugins/builtin/src/lib.rs
   owners:
   - router
   - epp
