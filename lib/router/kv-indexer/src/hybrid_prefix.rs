@@ -9,8 +9,8 @@ use std::time::Instant;
 use super::forward_prefix::{ForwardDeviceEvaluator, Pending};
 use super::kv_cache_groups::tier_index;
 use super::{
-    CheckpointLayout, CheckpointReadView, KvCacheGroupResidency, LowerTierMatchDetails,
-    MatchDetails, MatchEdge, MatchObserver,
+    CheckpointLayout, CheckpointReadView, KvCacheGroupResidency, LowerTierContinuation,
+    LowerTierMatchDetails, MatchDetails, MatchEdge, MatchObserver,
 };
 use crate::kv_hints::{KvTransferCandidateSource, KvTransferCandidates};
 use crate::prelude::{
@@ -153,10 +153,13 @@ impl HybridPrefixEvaluator {
         self.size_tier(StorageTier::Device);
     }
 
+    /// Reserve the tier's block index for the whole query without filling
+    /// it. A walk extends it to the depth it reaches, with no allocation
+    /// under a tree guard.
     fn size_tier(&mut self, tier: StorageTier) {
         let first = &mut self.visited[tier_index(tier)].first;
-        if self.blocks > 0 && first.len() <= self.blocks {
-            first.resize(self.blocks + 1, None);
+        if self.blocks > 0 {
+            first.reserve((self.blocks + 1).saturating_sub(first.len()));
         }
     }
 
@@ -420,13 +423,16 @@ impl HybridPrefixEvaluator {
         }
     }
 
-    /// A feasible GPU anchor seeds offloaded suffixes without mutating raw facts.
-    pub(crate) fn query_anchor(&mut self, raw: &MatchDetails) -> MatchDetails {
+    /// Where each worker's lower-tier walk starts: at its Device resume
+    /// point if it is hybrid, at the end of its Device match otherwise. The
+    /// raw match is not changed.
+    pub(crate) fn device_continuations(
+        &mut self,
+        raw: &MatchDetails,
+    ) -> FxHashMap<WorkerWithDpRank, LowerTierContinuation> {
         self.prepare_device(raw);
-        let mut anchor = MatchDetails {
-            kv_transfer_candidates: raw.kv_transfer_candidates.clone(),
-            ..Default::default()
-        };
+        let mut continuations = FxHashMap::default();
+        continuations.reserve(raw.overlap_scores.scores.len());
         for (&worker, &blocks) in &raw.overlap_scores.scores {
             let state = self.workers.get(&worker);
             let blocks = state
@@ -436,16 +442,22 @@ impl HybridPrefixEvaluator {
             if blocks == 0 {
                 continue;
             }
-            anchor.overlap_scores.scores.insert(worker, blocks as u32);
-            if let Some(state) = state.filter(|state| state.checkpoint.position > 0) {
-                anchor
-                    .last_matched_hashes
-                    .insert(worker, state.checkpoint.hash);
-            } else if let Some(hash) = raw.last_matched_hashes.get(&worker) {
-                anchor.last_matched_hashes.insert(worker, *hash);
-            }
+            let hash = match state.filter(|state| state.checkpoint.position > 0) {
+                Some(state) => state.checkpoint.hash,
+                None => {
+                    let Some(&hash) = raw.last_matched_hashes.get(&worker) else {
+                        debug_assert!(
+                            false,
+                            "device match result missing last matched hash for worker {worker:?}"
+                        );
+                        continue;
+                    };
+                    hash
+                }
+            };
+            continuations.insert(worker, LowerTierContinuation::new(blocks, hash));
         }
-        anchor
+        continuations
     }
 
     /// [`Self::finish_with_request`] without predicted checkpoints.
@@ -889,6 +901,24 @@ mod tests {
                 .iter()
                 .all(|tier| tier.first.capacity() == 0)
         );
+    }
+
+    #[test]
+    fn a_tier_s_block_index_is_filled_only_to_the_depth_its_walk_reaches() {
+        let residency = KvCacheGroupResidency::new();
+        let mut evaluator = HybridPrefixEvaluator::new(&residency, None);
+        evaluator.reserve_blocks(1_000);
+        for position in 1..=3 {
+            evaluator.observe_block(position, ExternalSequenceBlockHash(position as u64));
+        }
+        let device = &evaluator.visited[tier_index(StorageTier::Device)].first;
+        assert_eq!(device.len(), 4);
+        assert!(device.capacity() > 1_000);
+
+        evaluator.on_tier(StorageTier::HostPinned);
+        let host = &evaluator.visited[tier_index(StorageTier::HostPinned)].first;
+        assert!(host.is_empty());
+        assert!(host.capacity() > 1_000);
     }
 
     #[test]

@@ -215,7 +215,7 @@ impl Indexer {
         max_blocks: Option<usize>,
     ) -> Result<MatchDetails, KvRouterError> {
         self.lookup_pipeline()
-            .primary_device(&HashInput::Owned(sequence), false, max_blocks, false)
+            .primary_device(HashInput::Owned(sequence), false, max_blocks, false)
             .await
     }
     pub async fn find_primary_matches_by_tier_with_limit(
@@ -287,33 +287,42 @@ impl<'a> LookupPipeline<'a> {
         if self.side.is_none() && self.group_residency().is_none() {
             return self.primary.find_match_details_owned(sequence).await;
         }
-        self.primary_device(&sequence, false, None, true).await
+        self.primary_device(sequence, false, None, true).await
     }
 
     async fn primary_device(
         &self,
-        sequence: &HashInput<'_>,
+        sequence: HashInput<'_>,
         retain: bool,
         max_blocks: Option<usize>,
         with_side: bool,
     ) -> Result<MatchDetails, KvRouterError> {
+        let merges_side = with_side && self.side.is_some();
         let residency = self.group_residency().filter(|_| self.lower_tier.is_some());
-        let mut details = if let Some(residency) = residency {
-            if (!with_side || self.side.is_none())
-                && let Some(details) = self
-                    .primary
-                    .find_forward_device(sequence, retain, max_blocks, residency)
-            {
-                return Ok(details);
-            }
-            let mut evaluator = HybridPrefixEvaluator::new(residency, max_blocks);
-            evaluator.reserve_blocks(sequence.as_slice().len());
-            let (mut raw, mut evaluator) = self
+        if !merges_side
+            && let Some(residency) = residency
+            && let Some(details) = self
                 .primary
-                .find_observed(sequence, retain, evaluator)
-                .await?;
+                .find_forward_device(&sequence, retain, max_blocks, residency)
+        {
+            return Ok(details);
+        }
+        let blocks = sequence.as_slice().len();
+        // Only the side merge reads the hashes after the primary's walk.
+        // Without one the primary takes the caller's vector: a primary on
+        // another thread or host would copy a borrowed one.
+        let (walk, kept) = if merges_side {
+            (HashInput::Borrowed(sequence.as_slice()), Some(&sequence))
+        } else {
+            (sequence, None)
+        };
+        let mut details = if let Some(residency) = residency {
+            let mut evaluator = HybridPrefixEvaluator::new(residency, max_blocks);
+            evaluator.reserve_blocks(blocks);
+            let (mut raw, mut evaluator) =
+                self.primary.find_observed(walk, retain, evaluator).await?;
             evaluator.prepare_device(&raw);
-            if with_side {
+            if let Some(sequence) = kept {
                 raw = merge_side_or_warn(self.side, raw, HashInput::Borrowed(sequence.as_slice()))
                     .await;
             }
@@ -321,19 +330,20 @@ impl<'a> LookupPipeline<'a> {
                 &mut raw,
                 &mut Default::default(),
                 &Default::default(),
-                self.predicted_request(sequence, with_side),
+                kept.map(HashInput::as_slice),
             );
             raw
         } else {
             let raw = self
                 .primary
-                .find_match_details_retained_with_options(sequence, retain, max_blocks)
+                .find_match_details_retained_with_options(walk, retain, max_blocks)
                 .await?;
-            if with_side {
-                self.merge_side(raw, HashInput::Borrowed(sequence.as_slice()))
-                    .await
-            } else {
-                raw
+            match kept {
+                Some(sequence) => {
+                    self.merge_side(raw, HashInput::Borrowed(sequence.as_slice()))
+                        .await
+                }
+                None => raw,
             }
         };
         if !retain {
@@ -349,7 +359,7 @@ impl<'a> LookupPipeline<'a> {
         if self.group_residency().is_none() {
             return self.primary.find_match_details_owned(sequence).await;
         }
-        self.primary_device(&sequence, false, None, false).await
+        self.primary_device(sequence, false, None, false).await
     }
 
     async fn local_tiered(
@@ -384,18 +394,23 @@ impl<'a> LookupPipeline<'a> {
             evaluator.reserve_blocks(sequence.as_slice().len());
             let (mut raw, mut evaluator) = self
                 .primary
-                .find_observed(sequence, options.retain_kv_transfer_chain, evaluator)
+                .find_observed(
+                    HashInput::Borrowed(sequence.as_slice()),
+                    options.retain_kv_transfer_chain,
+                    evaluator,
+                )
                 .await?;
             let (mut lower, snapshot) = if no_lower_tier {
                 evaluator.prepare_device(&raw);
                 (Default::default(), None)
             } else {
-                let anchor = evaluator.query_anchor(&raw);
+                let continuations = evaluator.device_continuations(&raw);
                 let snapshot = lower_tier.routing_snapshot();
                 let lower = query_lower_tiers_with_hybrid(
                     lower_tier,
                     sequence.as_slice(),
-                    &anchor,
+                    continuations,
+                    raw.kv_transfer_candidates.as_ref(),
                     options,
                     snapshot.clone(),
                     &mut evaluator,
@@ -417,7 +432,7 @@ impl<'a> LookupPipeline<'a> {
             let mut raw = self
                 .primary
                 .find_match_details_retained_with_options(
-                    sequence,
+                    HashInput::Borrowed(sequence.as_slice()),
                     options.retain_kv_transfer_chain,
                     max_blocks,
                 )
@@ -446,23 +461,32 @@ impl<'a> LookupPipeline<'a> {
         options: LowerTierQueryOptions,
         max_blocks: Option<usize>,
     ) -> Result<TieredMatchDetails, KvRouterError> {
-        let mut tiered = match self.primary {
+        match self.primary {
             PrimaryLookup::KvIndexer(_) | PrimaryLookup::Concurrent(_) => {
-                return self
-                    .local_tiered(&sequence, options, max_blocks, true)
-                    .await;
+                self.local_tiered(&sequence, options, max_blocks, true)
+                    .await
             }
-            PrimaryLookup::Remote(primary) => primary
-                .find_matches_by_tier_with_limit(sequence.clone_for_boundary(), false, max_blocks)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%error, "Remote indexer tiered query failed");
-                    KvRouterError::IndexerOffline
-                })?,
-            PrimaryLookup::None => return Ok(TieredMatchDetails::default()),
-        };
-        tiered.device = self.merge_side(tiered.device, sequence).await;
-        Ok(tiered)
+            PrimaryLookup::Remote(primary) => {
+                // Only the side merge reads the hashes after the query.
+                let (query, kept) = if self.side.is_some() {
+                    (sequence.clone_for_boundary(), Some(sequence))
+                } else {
+                    (sequence.into_owned_at_boundary(), None)
+                };
+                let mut tiered = primary
+                    .find_matches_by_tier_with_limit(query, false, max_blocks)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(%error, "Remote indexer tiered query failed");
+                        KvRouterError::IndexerOffline
+                    })?;
+                if let Some(sequence) = kept {
+                    tiered.device = self.merge_side(tiered.device, sequence).await;
+                }
+                Ok(tiered)
+            }
+            PrimaryLookup::None => Ok(TieredMatchDetails::default()),
+        }
     }
 
     async fn find_primary_matches_by_tier(
@@ -519,9 +543,11 @@ impl<'a> PrimaryLookup<'a> {
         Some(details)
     }
 
+    /// A single-thread primary sends the hashes to its thread, so it takes
+    /// them by value: an owned vector moves and a borrowed one is copied.
     async fn find_observed(
         &self,
-        sequence: &HashInput<'_>,
+        sequence: HashInput<'_>,
         retain: bool,
         mut evaluator: HybridPrefixEvaluator,
     ) -> Result<(MatchDetails, HybridPrefixEvaluator), KvRouterError> {
@@ -529,7 +555,7 @@ impl<'a> PrimaryLookup<'a> {
             Self::KvIndexer(primary) => {
                 primary
                     .find_match_details_with_observer(
-                        sequence.clone_for_boundary(),
+                        sequence.into_owned_at_boundary(),
                         retain,
                         evaluator,
                     )
@@ -577,9 +603,11 @@ impl<'a> PrimaryLookup<'a> {
         }
     }
 
+    /// A single-thread or remote primary takes the hashes by value: an owned
+    /// vector moves and a borrowed one is copied.
     async fn find_match_details_retained_with_options(
         &self,
-        sequence: &HashInput<'_>,
+        sequence: HashInput<'_>,
         retain_kv_transfer_chain: bool,
         max_blocks: Option<usize>,
     ) -> Result<MatchDetails, KvRouterError> {
@@ -587,7 +615,7 @@ impl<'a> PrimaryLookup<'a> {
             Self::KvIndexer(primary) => {
                 primary
                     .find_match_details_with_options(
-                        sequence.clone_for_boundary(),
+                        sequence.into_owned_at_boundary(),
                         retain_kv_transfer_chain,
                     )
                     .await?
@@ -600,7 +628,7 @@ impl<'a> PrimaryLookup<'a> {
             Self::Remote(primary) => {
                 let tiered = primary
                     .find_matches_by_tier_with_limit(
-                        sequence.clone_for_boundary(),
+                        sequence.into_owned_at_boundary(),
                         true,
                         max_blocks,
                     )
@@ -2216,6 +2244,69 @@ mod tests {
                 (false, Some(3))
             ]
         );
+    }
+
+    /// Without a side indexer nothing reads the hashes after the primary's
+    /// query, so a remote primary gets the caller's vector, not a copy of it.
+    #[tokio::test]
+    async fn a_remote_primary_takes_the_caller_s_hashes_when_no_side_indexer_reads_them() {
+        use super::super::backend::RemotePrimary;
+        use crate::prelude::ResidencyOwner;
+        use crate::{KvCacheGroupResidency, TieredMatchDetails};
+
+        #[derive(Default)]
+        struct Received(std::sync::Mutex<Vec<usize>>);
+
+        #[async_trait::async_trait]
+        impl RemotePrimary for Received {
+            async fn find_matches_by_tier(
+                &self,
+                hashes: Vec<LocalBlockHash>,
+                _device_only: bool,
+            ) -> anyhow::Result<TieredMatchDetails> {
+                self.0.lock().unwrap().push(hashes.as_ptr() as usize);
+                Ok(TieredMatchDetails::default())
+            }
+
+            async fn record_routing_decision(
+                &self,
+                _worker: WorkerWithDpRank,
+                _hashes: RoutingDecisionHashes,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn use_kv_events(&self) -> bool {
+                true
+            }
+        }
+
+        // A declared layout puts the device-only lookups on the path that
+        // caps hybrid workers.
+        let layouts = Arc::new(KvCacheGroupResidency::new());
+        layouts.declare_layout(ResidencyOwner::worker(WorkerWithDpRank::new(7, 0)));
+        let remote = Arc::new(Received::default());
+        let indexer = Indexer::Remote {
+            primary: remote.clone(),
+            approx: None,
+            primary_records_routing_decisions: false,
+            recurrent_layouts: layouts,
+        };
+
+        let mut sent = Vec::new();
+        let mut hashes = || {
+            let hashes = vec![LocalBlockHash(11), LocalBlockHash(12), LocalBlockHash(13)];
+            sent.push(hashes.as_ptr() as usize);
+            hashes
+        };
+        indexer.find_matches_by_tier(hashes()).await.unwrap();
+        indexer.find_match_details(hashes()).await.unwrap();
+        indexer.find_primary_match_details(hashes()).await.unwrap();
+        indexer
+            .find_primary_match_details_with_limit(hashes(), Some(2))
+            .await
+            .unwrap();
+        assert_eq!(*remote.0.lock().unwrap(), sent);
     }
 
     /// A worker whose layout the frontend has not reconciled yet is not

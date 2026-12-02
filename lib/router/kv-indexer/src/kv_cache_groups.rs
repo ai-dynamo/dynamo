@@ -871,6 +871,9 @@ struct OwnerRegistry {
     workers: FxHashMap<WorkerWithDpRank, WorkerSummary>,
     /// Workers registered so far; the next one takes filter bit `n % 64`.
     filter_bits_assigned: u32,
+    /// The table's checkpoint directory, so a query that holds this snapshot
+    /// reaches the records without a reference count of its own.
+    checkpoints: Arc<CheckpointDirectory>,
 }
 
 #[derive(Debug, Clone)]
@@ -918,11 +921,15 @@ impl KnownWorkerRead {
 
 /// Owner classification is captured once; checkpoint lookups read current
 /// records. A previously unknown owner remains unknown for this query.
+///
+/// The view holds a guard on the registry snapshot and reaches the checkpoint
+/// directory through it, so creating and dropping one writes no reference
+/// count that other lookups share. A view that outlives arc-swap's per-thread
+/// fast guards, as one held across an await can, costs one count.
 #[derive(Debug)]
 pub struct CheckpointReadView {
-    registry: Arc<OwnerRegistry>,
+    registry: Guard<Arc<OwnerRegistry>>,
     layouts: FxHashMap<ResidencyOwner, Option<CheckpointLayout>>,
-    checkpoints: Arc<CheckpointDirectory>,
 }
 
 impl CheckpointReadView {
@@ -974,13 +981,13 @@ impl CheckpointReadView {
         tier: StorageTier,
         visit: impl FnOnce(&FxHashSet<ResidencyOwner>),
     ) {
-        self.checkpoints.visit_owners(hash, tier, visit);
+        self.registry.checkpoints.visit_owners(hash, tier, visit);
     }
 
     /// Whether any owner holds a checkpoint on a lower `tier`. `false` is
     /// exact; Device always reports `true`.
     pub(crate) fn tier_has_checkpoints(&self, tier: StorageTier) -> bool {
-        self.checkpoints.tier_has_checkpoints(tier)
+        self.registry.checkpoints.tier_has_checkpoints(tier)
     }
 
     /// How many checkpoint records credit this worker on Device and the
@@ -996,13 +1003,13 @@ impl CheckpointReadView {
     }
 
     pub(crate) fn device_records(&self) -> DeviceRecords<'_> {
-        DeviceRecords::new(&self.checkpoints)
+        DeviceRecords::new(&self.registry.checkpoints)
     }
 
     /// Whether any routing decision has predicted a checkpoint. A lookup
     /// asks once, before it reads the clock for [`Self::live_predictions`].
     pub(crate) fn predicts(&self) -> bool {
-        self.checkpoints.predicts.load(Ordering::Relaxed)
+        self.registry.checkpoints.predicts.load(Ordering::Relaxed)
     }
 
     /// Whether `worker` may hold a predicted checkpoint at or below `end`.
@@ -1025,17 +1032,34 @@ impl CheckpointReadView {
         now: Instant,
         out: &mut Vec<(usize, ExternalSequenceBlockHash)>,
     ) {
-        self.checkpoints
+        self.registry
+            .checkpoints
             .live_predictions(worker, above, end, now, out);
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct KvCacheGroupResidency {
     registry: ArcSwap<OwnerRegistry>,
     registry_writer: Mutex<()>,
     active: AtomicBool,
     checkpoints: Arc<CheckpointDirectory>,
+}
+
+impl Default for KvCacheGroupResidency {
+    fn default() -> Self {
+        // Every registry snapshot names the one directory.
+        let checkpoints = Arc::new(CheckpointDirectory::default());
+        Self {
+            registry: ArcSwap::from_pointee(OwnerRegistry {
+                checkpoints: checkpoints.clone(),
+                ..Default::default()
+            }),
+            registry_writer: Mutex::new(()),
+            active: AtomicBool::new(false),
+            checkpoints,
+        }
+    }
 }
 
 impl KvCacheGroupResidency {
@@ -1094,9 +1118,8 @@ impl KvCacheGroupResidency {
 
     pub fn read_view(&self) -> CheckpointReadView {
         CheckpointReadView {
-            registry: self.registry.load_full(),
+            registry: self.registry.load(),
             layouts: FxHashMap::default(),
-            checkpoints: self.checkpoints.clone(),
         }
     }
 
@@ -1289,6 +1312,15 @@ impl KvCacheGroupResidency {
     fn retire_workers(&self, matches: impl Fn(WorkerWithDpRank) -> bool) {
         let _writer = self.registry_writer.lock();
         let current = self.registry.load_full();
+        // Most removals name a worker this table never registered: a dense
+        // fleet registers none. Nothing to copy or publish then.
+        let registered = current
+            .owners
+            .keys()
+            .any(|owner| matches!(owner, ResidencyOwner::Worker(worker) if matches(*worker)));
+        if !registered {
+            return;
+        }
         let mut next = (*current).clone();
         next.owners.retain(|owner, entry| {
             if matches!(owner, ResidencyOwner::Worker(worker) if matches(*worker)) {

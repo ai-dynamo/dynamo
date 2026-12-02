@@ -20,6 +20,7 @@ use std::sync::{Arc, RwLock};
 use crate::kv_hints::{KvTransferCandidateSource, KvTransferCandidates};
 use crate::prelude::{
     LocalBlockHash, ResidencyProjection, ResidencyRoutingSnapshot, RouterEvent, StorageTier,
+    WorkerWithDpRank,
 };
 use crate::{
     CacheOwnerBlockCounts, KvCacheGroupResidency, KvIndexerMetrics, KvRouterError,
@@ -384,40 +385,8 @@ pub fn query_lower_tiers_with_options_and_snapshot(
     options: LowerTierQueryOptions,
     snapshot: Arc<ResidencyRoutingSnapshot>,
 ) -> HashMap<StorageTier, LowerTierMatchDetails> {
-    query_lower_tiers_inner(indexers, sequence, device_matches, options, snapshot, None)
-}
-
-pub(crate) fn query_lower_tiers_with_hybrid(
-    indexers: &LowerTierIndexers,
-    sequence: &[LocalBlockHash],
-    device_matches: &MatchDetails,
-    options: LowerTierQueryOptions,
-    snapshot: Arc<ResidencyRoutingSnapshot>,
-    evaluator: &mut super::hybrid_prefix::HybridPrefixEvaluator,
-) -> HashMap<StorageTier, LowerTierMatchDetails> {
-    if indexers.is_empty() {
-        return HashMap::new();
-    }
-    query_lower_tiers_inner(
-        indexers,
-        sequence,
-        device_matches,
-        options,
-        snapshot,
-        Some(evaluator),
-    )
-}
-
-fn query_lower_tiers_inner(
-    indexers: &LowerTierIndexers,
-    sequence: &[LocalBlockHash],
-    device_matches: &MatchDetails,
-    options: LowerTierQueryOptions,
-    snapshot: Arc<ResidencyRoutingSnapshot>,
-    mut evaluator: Option<&mut super::hybrid_prefix::HybridPrefixEvaluator>,
-) -> HashMap<StorageTier, LowerTierMatchDetails> {
-    let projection = snapshot.projection();
-    let mut continuations = LowerTierMatchDetails::default().next_continuations;
+    let mut continuations = FxHashMap::default();
+    continuations.reserve(device_matches.overlap_scores.scores.len());
     for (worker, matched_blocks) in &device_matches.overlap_scores.scores {
         let Some(last_hash) = device_matches.last_matched_hashes.get(worker).copied() else {
             debug_assert!(
@@ -432,7 +401,53 @@ fn query_lower_tiers_inner(
             LowerTierContinuation::new(*matched_blocks as usize, last_hash),
         );
     }
+    query_lower_tiers_inner(
+        indexers,
+        sequence,
+        continuations,
+        device_matches.kv_transfer_candidates.as_ref(),
+        options,
+        snapshot,
+        None,
+    )
+}
 
+/// The lower-tier walk for a lookup with hybrid workers. `continuations` is
+/// where each worker's walk starts, from the evaluator's Device resume
+/// points; `device_candidates` are the Device hint candidates, borrowed.
+pub(crate) fn query_lower_tiers_with_hybrid(
+    indexers: &LowerTierIndexers,
+    sequence: &[LocalBlockHash],
+    continuations: FxHashMap<WorkerWithDpRank, LowerTierContinuation>,
+    device_candidates: Option<&KvTransferCandidates>,
+    options: LowerTierQueryOptions,
+    snapshot: Arc<ResidencyRoutingSnapshot>,
+    evaluator: &mut super::hybrid_prefix::HybridPrefixEvaluator,
+) -> HashMap<StorageTier, LowerTierMatchDetails> {
+    if indexers.is_empty() {
+        return HashMap::new();
+    }
+    query_lower_tiers_inner(
+        indexers,
+        sequence,
+        continuations,
+        device_candidates,
+        options,
+        snapshot,
+        Some(evaluator),
+    )
+}
+
+fn query_lower_tiers_inner(
+    indexers: &LowerTierIndexers,
+    sequence: &[LocalBlockHash],
+    mut continuations: FxHashMap<WorkerWithDpRank, LowerTierContinuation>,
+    device_candidates: Option<&KvTransferCandidates>,
+    options: LowerTierQueryOptions,
+    snapshot: Arc<ResidencyRoutingSnapshot>,
+    mut evaluator: Option<&mut super::hybrid_prefix::HybridPrefixEvaluator>,
+) -> HashMap<StorageTier, LowerTierMatchDetails> {
+    let projection = snapshot.projection();
     let mut lower_tier_matches = HashMap::new();
 
     for storage_tier in lower_tier_query_order() {
@@ -465,7 +480,7 @@ fn query_lower_tiers_inner(
         );
         if merge_hint_chain {
             tier_matches.kv_transfer_candidates = merge_kv_transfer_tier_candidates(
-                device_matches.kv_transfer_candidates.as_ref(),
+                device_candidates,
                 &mut tier_matches,
                 snapshot.clone(),
             );
