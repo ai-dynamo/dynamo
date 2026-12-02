@@ -8,11 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use dynamo_backend_common::DynamoError;
-use dynamo_llm::protocols::openai::classify::{
+use dynamo_backend_common::error::invalid_argument;
+use dynamo_frontend_protocols::openai::classify::{
     ClassificationData, ClassificationInput, ClassificationUsage, NvCreateClassifyRequest,
     NvCreateClassifyResponse,
 };
-use dynamo_sidecar_common::invalid_argument;
 use serde_json::Value;
 use tokio::sync::Mutex;
 

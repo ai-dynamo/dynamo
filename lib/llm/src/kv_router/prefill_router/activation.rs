@@ -26,16 +26,16 @@ pub(super) enum ActivationSnapshot {
     Untargeted,
 }
 use crate::{
-    discovery::{LoadThresholdHandle, ModelManager, WorkerSetTarget},
-    entrypoint::RouterConfig,
+    discovery::{ModelManager, WorkerSetTarget},
     kv_router::{
-        RouterLoadSource, RoutingHost, RoutingLoadContext, SelectionPolicySource,
+        RoutingHost, SelectionPolicySource,
         role_routing::{self, DecodeRouting},
     },
-    model_card::ModelDeploymentCard,
-    protocols::common::timing::WORKER_TYPE_PREFILL,
     session_affinity::{SessionAffinityMode, create_affinity_coordinator},
 };
+use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL;
+use dynamo_model_card::{model_card::ModelDeploymentCard, router_config::RouterConfig};
+use dynamo_state_sync::load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext};
 
 /// What the prefill worker set's cards say about how to route to it.
 #[derive(Debug)]
@@ -668,8 +668,9 @@ mod tests {
     use super::*;
     use crate::discovery::CommittedWorkerSetTarget;
     use crate::kv_router::prefill_router::PrefillRouterLifecycle;
-    use crate::protocols::common::llm_backend::{LLMEngineOutput, PreprocessedRequest};
+    use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
     use dynamo_kv_router::config::KvRouterConfig;
+    use dynamo_model_card::router_config::RouterConfig;
     use dynamo_runtime::protocols::annotated::Annotated;
     use dynamo_runtime::{
         DistributedRuntime, Runtime,
@@ -921,6 +922,7 @@ mod tests {
                 generation,
                 card: Arc::new(selected),
                 admitted_ids,
+                excludes_images: false,
             })
         };
         let router = PrefillRouter::new_with_selection_policy(
@@ -1266,6 +1268,7 @@ mod tests {
             generation: 1,
             card: Arc::new(silent),
             admitted_ids,
+            excludes_images: false,
         })));
         tokio::time::timeout(Duration::from_secs(5), async {
             while router.lifecycle_state() != PrefillLifecycleState::Active {
@@ -1456,7 +1459,7 @@ mod tests {
             1,
             None,
             "test-model".into(),
-            Arc::new(dynamo_http_server::metrics::Metrics::new()),
+            Arc::new(dynamo_metrics::request::Metrics::new()),
         );
         let next: dynamo_runtime::pipeline::ServerStreamingEngine<
             PreprocessedRequest,
@@ -1594,6 +1597,7 @@ mod tests {
             generation: 1,
             card: Arc::new(advertised),
             admitted_ids,
+            excludes_images: false,
         })));
         tokio::time::timeout(Duration::from_secs(5), async {
             while router.lifecycle_state() != PrefillLifecycleState::Active {
@@ -1770,6 +1774,7 @@ mod tests {
                 generation,
                 card: Arc::new(selected),
                 admitted_ids,
+                excludes_images: false,
             });
             let target_id = target.id();
             let router = PrefillRouter::new_with_selection_policy(
