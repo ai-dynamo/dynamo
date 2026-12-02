@@ -1,50 +1,121 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::entrypoint::EngineConfig;
-use crate::entrypoint::input::common;
+use std::io::{ErrorKind, Write};
+use std::time::Duration;
+
+use async_trait::async_trait;
 use dynamo_frontend_protocols::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
 };
+use dynamo_kv_router::plugins::host::RouterPlugins;
+use dynamo_model_card::local_model::LocalModel;
 use dynamo_model_card::request_template::RequestTemplate;
 use dynamo_protocols::types::ChatCompletionMessageContent;
-use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::pipeline::Context;
+use dynamo_runtime::{CancellationToken, DistributedRuntime};
 use futures::StreamExt;
-use std::io::{ErrorKind, Write};
+
+use crate::entrypoint::EngineConfig;
+use crate::frontend_input::{
+    FrontendInput, InProcessModelName, InputHost, InputSetup, ModelReadyQuery, run_frontend_input,
+};
 
 /// Max response tokens for each single query. Must be less than model context size.
 /// TODO: Cmd line flag to overwrite this
 const MAX_TOKENS: u32 = 8192;
+
+/// How long to wait for a discovered chat model to become servable.
+const ENGINE_READY_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub async fn run(
     distributed_runtime: DistributedRuntime,
     single_prompt: Option<String>,
     engine_config: EngineConfig,
 ) -> anyhow::Result<()> {
-    let prepared_engine =
-        common::prepare_engine(distributed_runtime.clone(), engine_config).await?;
-    // TODO: Pass prepared_engine directly
-    main_loop(
+    run_with_plugins(
         distributed_runtime,
-        &prepared_engine.service_name,
-        prepared_engine.engine,
         single_prompt,
-        prepared_engine.inspect_template,
-        prepared_engine.request_template,
+        engine_config,
+        RouterPlugins::default(),
     )
     .await
 }
 
-async fn main_loop(
+pub(crate) async fn run_with_plugins(
     distributed_runtime: DistributedRuntime,
+    single_prompt: Option<String>,
+    engine_config: EngineConfig,
+    plugins: RouterPlugins,
+) -> anyhow::Result<()> {
+    run_frontend_input(
+        TextInput { single_prompt },
+        distributed_runtime,
+        engine_config,
+        plugins,
+        Vec::new(),
+    )
+    .await
+}
+
+/// Interactive chat on the terminal, or one prompt from stdin, as a frontend input.
+struct TextInput {
+    single_prompt: Option<String>,
+}
+
+#[async_trait]
+impl FrontendInput for TextInput {
+    fn name(&self) -> &'static str {
+        "text"
+    }
+
+    fn configure(&self, _config: &LocalModel, setup: &mut InputSetup) -> anyhow::Result<()> {
+        setup
+            .in_process_model_name(InProcessModelName::Service)
+            .disable_graceful_shutdown()
+            .disable_frontend_load_publishing()
+            .disable_rl_worker_discovery();
+        Ok(())
+    }
+
+    async fn run(self: Box<Self>, host: InputHost) -> anyhow::Result<()> {
+        let (service_name, engine) = chat_engine(&host).await?;
+        main_loop(
+            host.lifecycle().shutdown_token(),
+            &service_name,
+            engine,
+            self.single_prompt,
+            host.config().request_template(),
+        )
+        .await
+    }
+}
+
+async fn chat_engine(
+    host: &InputHost,
+) -> anyhow::Result<(String, OpenAIChatCompletionsStreamingEngine)> {
+    if !host.models_are_discovered() {
+        let service_name = host.config().service_name().to_string();
+        let engine = host.catalog().get_chat_completions_engine(&service_name)?;
+        return Ok((service_name, engine));
+    }
+
+    tracing::info!("Waiting for remote model..");
+    let service_name = host
+        .wait_for_ready_model(ModelReadyQuery::AnyChat, ENGINE_READY_TIMEOUT)
+        .await?;
+    tracing::info!("Connected to {service_name}");
+    let engine = host.catalog().get_chat_completions_engine(&service_name)?;
+    Ok((service_name, engine))
+}
+
+async fn main_loop(
+    cancel_token: CancellationToken,
     service_name: &str,
     engine: OpenAIChatCompletionsStreamingEngine,
     mut initial_prompt: Option<String>,
-    _inspect_template: bool,
     template: Option<RequestTemplate>,
 ) -> anyhow::Result<()> {
-    let cancel_token = distributed_runtime.primary_token();
     if initial_prompt.is_none() {
         tracing::info!("Ctrl-c to exit");
     }
@@ -208,9 +279,70 @@ async fn main_loop(
     }
     println!();
 
-    // Stop the runtime and wait for it to stop
-    distributed_runtime.shutdown();
-    cancel_token.cancelled().await;
-
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dynamo_discovery::engines::make_echo_engine;
+    use dynamo_model_card::local_model::LocalModelBuilder;
+    use dynamo_runtime::{Runtime, distributed::DistributedConfig};
+
+    struct FindChatEngine {
+        found: tokio::sync::oneshot::Sender<String>,
+    }
+
+    #[async_trait]
+    impl FrontendInput for FindChatEngine {
+        fn name(&self) -> &'static str {
+            "find-chat-engine"
+        }
+
+        fn configure(&self, config: &LocalModel, setup: &mut InputSetup) -> anyhow::Result<()> {
+            TextInput {
+                single_prompt: None,
+            }
+            .configure(config, setup)
+        }
+
+        async fn run(self: Box<Self>, host: InputHost) -> anyhow::Result<()> {
+            let (service_name, _engine) = chat_engine(&host).await?;
+            let _ = self.found.send(service_name);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(request_trace_lifecycle)]
+    async fn the_text_input_finds_an_in_process_engine_under_its_service_name() {
+        let model = LocalModelBuilder::default()
+            .model_name(Some("Text Model".to_string()))
+            .build()
+            .await
+            .unwrap();
+        let service_name = model.service_name().to_string();
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let (found, name) = tokio::sync::oneshot::channel();
+
+        run_frontend_input(
+            FindChatEngine { found },
+            drt,
+            EngineConfig::InProcessText {
+                engine: make_echo_engine(),
+                model: Box::new(model),
+            },
+            RouterPlugins::default(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(name.await.unwrap(), service_name);
+    }
 }

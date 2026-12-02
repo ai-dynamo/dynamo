@@ -13,12 +13,13 @@ use std::{
     str::FromStr,
 };
 
-mod common;
+pub(crate) mod common;
 pub mod endpoint;
 pub mod grpc;
 pub mod http;
 pub mod text;
 
+use dynamo_kv_router::plugins::host::RouterPlugins;
 use dynamo_runtime::protocols::ENDPOINT_SCHEME;
 
 use crate::http::service::FrontendRouteExtension;
@@ -103,38 +104,68 @@ pub async fn run_input(
 }
 
 /// Run the given engine (EngineConfig) connected to an input, with optional
-/// frontend route extensions for the HTTP frontend.
+/// frontend route extensions.
 pub async fn run_input_with_frontend_route_extensions(
     drt: dynamo_runtime::DistributedRuntime,
     in_opt: Input,
     engine_config: super::EngineConfig,
     frontend_route_extensions: Vec<FrontendRouteExtension>,
 ) -> anyhow::Result<()> {
-    // Frontend route extensions only apply to the HTTP frontend; reject them
-    // once here rather than repeating the guard in every non-HTTP arm.
-    if !matches!(&in_opt, Input::Http) && !frontend_route_extensions.is_empty() {
-        anyhow::bail!("frontend route extensions are only supported by HTTP input");
+    run_input_with_plugins_and_extensions(
+        drt,
+        in_opt,
+        engine_config,
+        RouterPlugins::default(),
+        frontend_route_extensions,
+    )
+    .await
+}
+
+/// Run the given engine (EngineConfig) connected to an input, installing
+/// statically linked router plugins and optional system route extensions.
+pub async fn run_input_with_plugins_and_extensions(
+    drt: dynamo_runtime::DistributedRuntime,
+    in_opt: Input,
+    engine_config: super::EngineConfig,
+    plugins: RouterPlugins,
+    frontend_route_extensions: Vec<FrontendRouteExtension>,
+) -> anyhow::Result<()> {
+    if !matches!(&in_opt, Input::Http | Input::Grpc) && !frontend_route_extensions.is_empty() {
+        anyhow::bail!(
+            "frontend route extensions are only supported by inputs with an HTTP system listener"
+        );
     }
+    if matches!(&in_opt, Input::Endpoint(_)) && plugins.has_custom_plugins() {
+        anyhow::bail!("linked router plugins require a frontend input");
+    }
+
     // Registered before initialization, not after: `spawn_workers` reads the
     // registration count to decide whether the process-wide sinks follow the
     // caller's token, and this input owns their teardown.
     let active_input = dynamo_telemetry::request_trace::ActiveInput::register();
 
-    if !matches!(&in_opt, Input::Http) {
+    // HTTP, gRPC, and text run through the frontend host, which initializes the
+    // trace sinks itself.
+    if matches!(&in_opt, Input::Endpoint(_)) {
         initialize_input(&drt, &engine_config).await;
     }
 
     let result = match in_opt {
         Input::Http => {
-            http::run_with_frontend_route_extensions(drt, engine_config, frontend_route_extensions)
+            http::HttpFrontend::default()
+                .frontend_route_extensions(frontend_route_extensions)
+                .plugins(plugins)
+                .run(drt, engine_config)
                 .await
         }
-        Input::Grpc => grpc::run(drt, engine_config).await,
-        Input::Text => text::run(drt, None, engine_config).await,
+        Input::Grpc => {
+            grpc::run_with_options(drt, engine_config, plugins, frontend_route_extensions).await
+        }
+        Input::Text => text::run_with_plugins(drt, None, engine_config, plugins).await,
         Input::Stdin => {
             let mut prompt = String::new();
             std::io::stdin().read_to_string(&mut prompt).unwrap();
-            text::run(drt, Some(prompt), engine_config).await
+            text::run_with_plugins(drt, Some(prompt), engine_config, plugins).await
         }
         Input::Endpoint(path) => endpoint::run(drt, path, engine_config).await,
     };
