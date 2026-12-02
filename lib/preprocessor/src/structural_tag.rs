@@ -1483,7 +1483,7 @@ mod tests {
     #[test]
     fn muse_spark_forced_choices_are_rejected_when_the_backend_ignores_structural_tags() {
         let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/data/sample-models/mock-llama-3.1-8b-instruct");
+            .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
         let mut mdc = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
         mdc.runtime_config.tool_call_parser = Some("muse_spark_open".into());
         mdc.runtime_config
