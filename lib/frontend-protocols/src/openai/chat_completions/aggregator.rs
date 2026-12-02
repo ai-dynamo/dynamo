@@ -4392,6 +4392,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_glm47_quoted_marker_prose_is_preserved_on_length_finish() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::test_glm47_quoted_marker_prose_is_preserved_on_length_finish"
+            ),
+            &[("DYNAMO_PARSERS_DISABLE_QUOTE_AWARE_PARSING", "0")],
+        ) {
+            return;
+        }
         let text = r#"The literal "<tool_call>" marker is part of the explanation."#;
         let delta = create_test_delta(
             0,
