@@ -22,9 +22,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     chat_input::ChatInputPolicy,
-    discovery::{LoadThresholdHandle, allocator::AllocatorTrimOnDrop},
+    discovery::allocator::AllocatorTrimOnDrop,
     entrypoint::input::CompletionRouteProbe,
-    kv_router::{EncoderRouter, RoutingLoadContext, prefill_router::PrefillRouterLifecycle},
+    kv_router::{EncoderRouter, prefill_router::PrefillRouterLifecycle},
     preprocessor::OpenAIPreprocessor,
 };
 use dynamo_frontend_protocols::types::{

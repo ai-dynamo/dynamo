@@ -8246,16 +8246,14 @@ mod tests {
         use dynamo_metrics::request::{RequestType, Status};
 
         use crate::{
-            discovery::{LoadThresholdHandle, WorkerSet},
-            entrypoint::input::CompletionRouteProbe,
-            kv_router::{RouterLoadSource, RoutingHost, RoutingLoadContext},
-            preprocessor::OpenAIPreprocessor,
-            worker_type::WorkerType,
+            discovery::WorkerSet, entrypoint::input::CompletionRouteProbe, kv_router::RoutingHost,
+            preprocessor::OpenAIPreprocessor, worker_type::WorkerType,
         };
         use dynamo_model_card::{model_card::ModelDeploymentCard, model_type::ModelType};
         use dynamo_runtime::{
             DistributedRuntime, Runtime, distributed::DistributedConfig, pipeline::RouterMode,
         };
+        use dynamo_state_sync::load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext};
         use tower::ServiceExt;
 
         let runtime = Runtime::from_current().unwrap();
