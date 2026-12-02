@@ -12,6 +12,21 @@ use super::{
     Discovery, DiscoveryInstance, DiscoveryInstanceId, DiscoveryQuery, DiscoverySpec,
     EndpointInstanceId,
 };
+use crate::start_unready::StartUnready;
+
+/// Whether two records are the same endpoint registration. `ready` is left out: a worker
+/// that started unready registers with `ready: false` whatever the specification says, and
+/// sets it on the record once it is marked ready.
+fn same_registration(a: &DiscoveryInstance, b: &DiscoveryInstance) -> bool {
+    match (a, b) {
+        (DiscoveryInstance::Endpoint(a), DiscoveryInstance::Endpoint(b)) => {
+            let mut b = b.clone();
+            b.ready = a.ready;
+            *a == b
+        }
+        _ => a == b,
+    }
+}
 
 struct RegistrationEntry {
     instance: DiscoveryInstance,
@@ -24,6 +39,7 @@ type RegistrationSlot = Arc<Mutex<Option<RegistrationEntry>>>;
 /// Coordinates endpoint registration ownership across all users of one distributed runtime.
 pub(crate) struct EndpointRegistrationManager {
     discovery: Arc<dyn Discovery>,
+    start_unready: Arc<StartUnready>,
     slots: DashMap<EndpointInstanceId, RegistrationSlot>,
     runtime: tokio::runtime::Handle,
     cancellation: CancellationToken,
@@ -32,11 +48,13 @@ pub(crate) struct EndpointRegistrationManager {
 impl EndpointRegistrationManager {
     pub(crate) fn new(
         discovery: Arc<dyn Discovery>,
+        start_unready: Arc<StartUnready>,
         runtime: tokio::runtime::Handle,
         cancellation: CancellationToken,
     ) -> Arc<Self> {
         Arc::new(Self {
             discovery,
+            start_unready,
             slots: DashMap::new(),
             runtime,
             cancellation,
@@ -71,7 +89,7 @@ impl EndpointRegistrationManager {
         let mut entry = slot.lock().await;
         if let Some(entry) = entry.as_mut() {
             anyhow::ensure!(
-                entry.instance == candidate,
+                same_registration(&entry.instance, &candidate),
                 "endpoint registration lease conflicts with the existing specification"
             );
             entry.leases += 1;
@@ -92,12 +110,18 @@ impl EndpointRegistrationManager {
             match existing {
                 Some(existing) => {
                     anyhow::ensure!(
-                        existing == candidate,
+                        same_registration(&existing, &candidate),
                         "endpoint registration lease conflicts with a pre-existing specification"
                     );
                     Ok((existing, false))
                 }
-                None => Ok((self.discovery.register(spec).await?, true)),
+                // Unready while the worker waits to be marked ready, whatever `spec` says.
+                None => Ok((
+                    self.start_unready
+                        .register_endpoint(self.discovery.as_ref(), spec)
+                        .await?,
+                    true,
+                )),
             }
         }
         .await;
@@ -286,6 +310,7 @@ mod tests {
         });
         let manager = EndpointRegistrationManager::new(
             discovery.clone(),
+            Arc::new(StartUnready::new(false)),
             tokio::runtime::Handle::current(),
             CancellationToken::new(),
         );
@@ -302,12 +327,57 @@ mod tests {
         wait_for_endpoint_count(discovery.as_ref(), 0).await;
     }
 
+    async fn endpoint_readiness(discovery: &dyn Discovery) -> Vec<bool> {
+        discovery
+            .list(DiscoveryQuery::AllEndpoints)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|instance| match instance {
+                DiscoveryInstance::Endpoint(endpoint) => endpoint.ready,
+                other => panic!("{other:?} is not an endpoint"),
+            })
+            .collect()
+    }
+
+    /// A worker that waits to be marked ready registers a leased endpoint unready, although
+    /// the specification asks for `ready: true`. Once the worker is marked ready, another
+    /// lease for the endpoint shares the registration and does not conflict with it.
+    #[tokio::test]
+    async fn a_leased_endpoint_registers_unready_while_the_worker_waits_to_be_marked_ready() {
+        let discovery: Arc<dyn Discovery> =
+            Arc::new(MockDiscovery::new(Some(7), SharedMockRegistry::new()));
+        let start_unready = Arc::new(StartUnready::new(true));
+        let manager = EndpointRegistrationManager::new(
+            discovery.clone(),
+            start_unready.clone(),
+            tokio::runtime::Handle::current(),
+            CancellationToken::new(),
+        );
+
+        let first = manager.register(endpoint_spec()).await.unwrap();
+        assert_eq!(endpoint_readiness(discovery.as_ref()).await, [false]);
+
+        start_unready
+            .mark_ready(|| false, discovery.set_endpoint_ready(true))
+            .await
+            .unwrap();
+        assert_eq!(endpoint_readiness(discovery.as_ref()).await, [true]);
+        let second = manager.register(endpoint_spec()).await.unwrap();
+        assert_eq!(endpoint_readiness(discovery.as_ref()).await, [true]);
+
+        drop(first);
+        drop(second);
+        wait_for_endpoint_count(discovery.as_ref(), 0).await;
+    }
+
     #[tokio::test]
     async fn endpoint_remains_registered_until_last_lease_drops() {
         let discovery: Arc<dyn Discovery> =
             Arc::new(MockDiscovery::new(Some(7), SharedMockRegistry::new()));
         let manager = EndpointRegistrationManager::new(
             discovery.clone(),
+            Arc::new(StartUnready::new(false)),
             tokio::runtime::Handle::current(),
             CancellationToken::new(),
         );

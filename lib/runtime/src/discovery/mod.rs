@@ -1683,8 +1683,9 @@ pub trait Discovery: Send + Sync {
     }
 
     /// Set `ready` on every endpoint instance this discovery client registered, and return
-    /// how many records changed. Each record keeps its lease and its other fields, and
-    /// watchers see the change as an in-place update.
+    /// how many endpoint records it has. They change as one step: if the call fails, every
+    /// record keeps the readiness it had. Each record keeps its lease and its other fields,
+    /// and watchers see the change as an in-place update.
     async fn set_endpoint_ready(&self, ready: bool) -> Result<usize> {
         let _ = ready;
         anyhow::bail!("marking a worker ready is not supported by this discovery backend")

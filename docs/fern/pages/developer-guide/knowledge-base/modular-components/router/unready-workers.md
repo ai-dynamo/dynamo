@@ -25,12 +25,14 @@ curl "http://<frontend-address>/health?instances=true"
 
 ## Start a Worker Unready
 
-To start a worker unready, set `DYN_START_UNREADY=true` in its environment. Set it on workers only. The setting is off by default, and it has two requirements:
+To start a worker unready, set `DYN_START_UNREADY=true` in its environment. Set it on workers only. The setting is off by default. A value that is not a boolean, such as a misspelled `tru`, stops the worker at startup. The setting has two requirements:
 
 - **A key-value discovery backend**, such as etcd. With Kubernetes discovery the worker fails at startup, because there the readiness of the worker's Pod decides whether the worker is ready.
 - **The system status server**, which `DYN_SYSTEM_PORT` enables. The worker fails at startup without it, or when the server cannot start, because nothing could mark the worker ready.
 
 While the worker is unready, its `/health` route returns `503` and gives `start_unready` as the reason. Its `/live` route is unaffected. A Kubernetes-hosted worker that uses etcd therefore stays NotReady until it is marked ready, and is not restarted.
+
+If you override the worker probes, use `/live` for startup and liveness and `/health` for readiness when enabling `DYN_START_UNREADY`.
 
 ```json
 {
@@ -55,16 +57,23 @@ curl -X POST http://<worker-system-address>/engine/ready \
 {"worker_id": "7587889441921245527", "ready": true}
 ```
 
-Every response carries the `worker_id` of the worker that answered and whether that worker is `ready`. A controller can therefore tell the worker from an older one at the same address.
+Every response carries the `worker_id` of the worker that answered. A controller can therefore tell the worker from an older one at the same address.
+
+`ready` in the response is the routing readiness that the worker publishes in discovery: whether automatic routing may select the worker. It is not the worker's health, which `/health` reports. A worker can be `ready` and still fail `/health`, for example while an endpoint health check fails.
 
 | Status | Meaning |
 |---|---|
 | `200` | The worker is ready. Repeating the request is safe. |
 | `400` | The request body names no worker. |
-| `409` | The request names another worker, for example the worker that this process replaced at the same address. The worker stays unready. |
-| `500` | The worker could not update all of its discovery records. The worker is still unready. Send the request again to complete it. |
+| `409` | The request cannot apply, and repeating it does not help. Either the request names another worker (for example the worker that this process replaced at the same address), or the worker is shutting down, or the worker uses Kubernetes discovery. The worker's readiness does not change. |
+| `500` | The worker could not update its discovery records. No record changed, and the worker is still unready. Send the request again. |
+| `503` | The worker has not registered an endpoint yet, so no frontend lists it. The worker stays unready. Send the request again once a frontend lists the worker. |
 
-The worker sets `ready` on its own discovery records. Frontends see the change through their discovery watch and keep the pipeline they built for the worker.
+The worker sets `ready` on all of its own discovery records in one transaction. A frontend therefore never sees the worker ready on one endpoint and unready on another, and a request that fails leaves every endpoint unready. Frontends see the change through their discovery watch and keep the pipeline they built for the worker.
+
+With Kubernetes discovery the route answers `409`, and its response has no `ready` field: the readiness of the worker's Pod decides, and the worker does not publish it.
+
+The route name is reserved. A worker that registers its own engine route named `ready` gets an error.
 
 No request makes a worker unready again. A worker that was marked ready stays ready for the life of its process, and a new worker process starts unready again.
 

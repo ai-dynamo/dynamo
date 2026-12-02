@@ -242,20 +242,21 @@ impl EndpointConfigBuilder {
         // consistent registration/discovery across the system.
         let discovery = endpoint.drt().discovery();
 
-        let registered = {
-            // Kept until the record is written, so marking the worker ready cannot miss it.
-            let registration = endpoint.drt().start_unready().registration().await;
-            let discovery_spec = crate::discovery::DiscoverySpec::Endpoint {
-                namespace: endpoint_id.namespace.clone(),
-                component: endpoint_id.component.clone(),
-                endpoint: endpoint_id.name.clone(),
-                transport,
-                device_type: endpoint_device_type(),
-                request_plane_codec: Some(RequestPlanePayloadCodec::configured()),
-                ready: !registration.unready(),
-            };
-            discovery.register(discovery_spec).await
+        // Registers unready while the worker waits to be marked ready.
+        let discovery_spec = crate::discovery::DiscoverySpec::Endpoint {
+            namespace: endpoint_id.namespace.clone(),
+            component: endpoint_id.component.clone(),
+            endpoint: endpoint_id.name.clone(),
+            transport,
+            device_type: endpoint_device_type(),
+            request_plane_codec: Some(RequestPlanePayloadCodec::configured()),
+            ready: true,
         };
+        let registered = endpoint
+            .drt()
+            .start_unready()
+            .register_endpoint(discovery.as_ref(), discovery_spec)
+            .await;
 
         let discovery_instance = match registered {
             Ok(instance) => instance,
@@ -454,20 +455,20 @@ impl Endpoint {
         let transport = build_transport_type(self, &endpoint_id, instance_id).await?;
 
         let discovery = drt.discovery();
-        let registered = {
-            // Kept until the record is written, so marking the worker ready cannot miss it.
-            let registration = drt.start_unready().registration().await;
-            let spec = crate::discovery::DiscoverySpec::Endpoint {
-                namespace: endpoint_id.namespace,
-                component: endpoint_id.component,
-                endpoint: endpoint_id.name,
-                transport,
-                device_type: endpoint_device_type(),
-                request_plane_codec: Some(RequestPlanePayloadCodec::configured()),
-                ready: !registration.unready(),
-            };
-            discovery.register(spec).await
+        // Registers unready while the worker waits to be marked ready.
+        let spec = crate::discovery::DiscoverySpec::Endpoint {
+            namespace: endpoint_id.namespace,
+            component: endpoint_id.component,
+            endpoint: endpoint_id.name,
+            transport,
+            device_type: endpoint_device_type(),
+            request_plane_codec: Some(RequestPlanePayloadCodec::configured()),
+            ready: true,
         };
+        let registered = drt
+            .start_unready()
+            .register_endpoint(discovery.as_ref(), spec)
+            .await;
         if let Err(e) = registered {
             let endpoint_id = self.id();
             tracing::error!(

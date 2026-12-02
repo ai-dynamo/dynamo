@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
@@ -62,52 +62,57 @@ async fn update_model_taints_in_bucket(
     Err(kv::StoreError::Retry.into())
 }
 
-/// Set `ready` on one endpoint record, leaving every other field as stored. Returns whether
-/// the record changed.
-async fn set_endpoint_ready_in_bucket(
-    bucket: &dyn kv::Bucket,
+/// The stored endpoint record `existing` with `ready` set, or `None` when it already has that
+/// value. Only that field is written, so a field or variant this version does not know
+/// survives. A record that is not an endpoint of worker `instance_id` is an error.
+fn endpoint_record_with_ready(
     key: &kv::Key,
+    existing: &[u8],
     instance_id: u64,
     ready: bool,
-) -> Result<bool> {
-    for _ in 0..UPDATE_MODEL_TAINTS_MAX_ATTEMPTS {
-        // The endpoint was unregistered since it was listed: nothing to update.
-        let Some(existing_json) = bucket.get(key).await? else {
-            return Ok(false);
-        };
-        let mut candidate: DiscoveryInstance = serde_json::from_slice(&existing_json)?;
-        let DiscoveryInstance::Endpoint(endpoint) = &mut candidate else {
-            anyhow::bail!("discovery record {key} is not an endpoint")
-        };
-        if endpoint.instance_id != instance_id {
+) -> Result<Option<bytes::Bytes>> {
+    let mut record: serde_json::Value = serde_json::from_slice(existing)
+        .with_context(|| format!("endpoint discovery record {key} is not valid JSON"))?;
+    let Some(fields) = record.as_object_mut() else {
+        anyhow::bail!("endpoint discovery record {key} is not a JSON object")
+    };
+    if fields.get("type").and_then(serde_json::Value::as_str) != Some("Endpoint") {
+        anyhow::bail!("discovery record {key} is not an endpoint")
+    }
+    match fields
+        .get("instance_id")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(owner) if owner == instance_id => {}
+        Some(owner) => anyhow::bail!(
+            "endpoint discovery record {key} belongs to instance {owner}, not {instance_id}"
+        ),
+        None => anyhow::bail!("endpoint discovery record {key} names no instance"),
+    }
+    // A record without the field is ready.
+    let current = match fields.get("ready") {
+        None => true,
+        Some(serde_json::Value::Bool(current)) => *current,
+        Some(other) => {
             anyhow::bail!(
-                "endpoint discovery record {key} belongs to instance {}, not {instance_id}",
-                endpoint.instance_id
+                "endpoint discovery record {key} has a `ready` that is not a boolean: {other}"
             )
         }
-        if endpoint.ready == ready {
-            return Ok(false);
-        }
-        endpoint.ready = ready;
-
-        let candidate_json = serde_json::to_vec(&candidate)?.into();
-        match bucket
-            .compare_and_replace(key, existing_json, candidate_json)
-            .await
-        {
-            Ok(_) => return Ok(true),
-            Err(kv::StoreError::Retry) => continue,
-            Err(error) => return Err(error.into()),
-        }
+    };
+    if current == ready {
+        return Ok(None);
     }
-
-    Err(kv::StoreError::Retry.into())
+    fields.insert("ready".to_string(), serde_json::Value::Bool(ready));
+    Ok(Some(serde_json::to_vec(&record)?.into()))
 }
 
 /// Discovery implementation backed by a kv::Store
 pub struct KVStoreDiscovery {
     store: Arc<kv::Manager>,
     cancel_token: CancellationToken,
+    /// The keys, in [`INSTANCES_BUCKET`], of the endpoints registered under this client's
+    /// instance id. Marking the worker ready reads these, not the fleet's endpoint records.
+    owned_endpoints: parking_lot::Mutex<BTreeSet<String>>,
 }
 
 impl KVStoreDiscovery {
@@ -115,6 +120,7 @@ impl KVStoreDiscovery {
         Self {
             store: Arc::new(store),
             cancel_token,
+            owned_endpoints: parking_lot::Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -596,6 +602,12 @@ impl Discovery for KVStoreDiscovery {
             outcome
         );
 
+        if let DiscoveryInstance::Endpoint(endpoint) = &instance
+            && endpoint.instance_id == self.instance_id()
+        {
+            self.owned_endpoints.lock().insert(key_path);
+        }
+
         if is_model && matches!(outcome, kv::StoreOutcome::Exists(_)) {
             let existing = bucket.get(&key).await?.ok_or_else(|| {
                 anyhow::anyhow!(
@@ -627,24 +639,53 @@ impl Discovery for KVStoreDiscovery {
     }
 
     async fn set_endpoint_ready(&self, ready: bool) -> Result<usize> {
-        let Some(bucket) = self.store.get_bucket(INSTANCES_BUCKET).await? else {
-            return Ok(0);
-        };
         let instance_id = self.instance_id();
-        let mut changed = 0;
-        for instance in self.list(DiscoveryQuery::AllEndpoints).await? {
-            let DiscoveryInstance::Endpoint(endpoint) = &instance else {
-                continue;
-            };
-            if endpoint.instance_id != instance_id {
-                continue;
+        for _ in 0..UPDATE_MODEL_TAINTS_MAX_ATTEMPTS {
+            let owned: Vec<String> = self.owned_endpoints.lock().iter().cloned().collect();
+            if owned.is_empty() {
+                return Ok(0);
             }
-            let key = kv::Key::new(Self::endpoint_key(endpoint));
-            if set_endpoint_ready_in_bucket(bucket.as_ref(), &key, instance_id, ready).await? {
-                changed += 1;
+            let bucket = self
+                .store
+                .get_bucket(INSTANCES_BUCKET)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("endpoint discovery bucket is not registered"))?;
+
+            // Read and check every record before the first write. A record that cannot be
+            // read as this worker's endpoint fails the call with nothing changed.
+            let mut endpoints = 0;
+            let mut replacements = Vec::with_capacity(owned.len());
+            for key_path in owned {
+                let key = kv::Key::new(key_path);
+                let Some(existing) = bucket.get(&key).await? else {
+                    // Unregistered while this call ran: nothing to update.
+                    if !self.owned_endpoints.lock().contains(key.as_ref()) {
+                        continue;
+                    }
+                    anyhow::bail!("endpoint discovery record {key} is missing")
+                };
+                endpoints += 1;
+                if let Some(value) =
+                    endpoint_record_with_ready(&key, &existing, instance_id, ready)?
+                {
+                    replacements.push(kv::Replacement {
+                        key,
+                        expected: existing,
+                        value,
+                    });
+                }
+            }
+
+            // One transaction: every record changes or none does.
+            match bucket.compare_and_replace_all(replacements).await {
+                Ok(()) => return Ok(endpoints),
+                // A record changed or was unregistered after it was read. Read them again.
+                Err(kv::StoreError::Retry | kv::StoreError::MissingKey(_)) => continue,
+                Err(error) => return Err(error.into()),
             }
         }
-        Ok(changed)
+
+        Err(kv::StoreError::Retry.into())
     }
 
     async fn unregister(&self, instance: DiscoveryInstance) -> Result<()> {
@@ -733,6 +774,12 @@ impl Discovery for KVStoreDiscovery {
                 (EVENT_SOURCES_BUCKET, key)
             }
         };
+
+        // Stop tracking the endpoint before its record is deleted, so marking the worker ready
+        // never expects a record that is being withdrawn.
+        if bucket_name == INSTANCES_BUCKET {
+            self.owned_endpoints.lock().remove(&key_path);
+        }
 
         // Get the bucket - if it doesn't exist, the instance is already removed from the KV store
         let Some(bucket) = self.store.get_bucket(bucket_name).await? else {
@@ -1442,6 +1489,168 @@ mod tests {
             assert!(listed.contains(&expected), "{expected:?} not in {listed:?}");
         }
 
+        // A repeat reports the same two endpoints and leaves them as they are.
+        assert_eq!(client.set_endpoint_ready(true).await.unwrap(), 2);
+    }
+
+    fn unready_endpoint(instance_id: u64, endpoint: &str) -> DiscoveryInstance {
+        DiscoveryInstance::Endpoint(crate::component::Instance {
+            namespace: "ns".to_string(),
+            component: "component".to_string(),
+            endpoint: endpoint.to_string(),
+            instance_id,
+            transport: TransportType::Nats(format!("nats://127.0.0.1:4222/{endpoint}")),
+            device_type: None,
+            request_plane_codec: None,
+            ready: false,
+        })
+    }
+
+    fn endpoint_record_key(instance: &DiscoveryInstance) -> kv::Key {
+        let DiscoveryInstance::Endpoint(endpoint) = instance else {
+            panic!("{instance:?} is not an endpoint");
+        };
+        kv::Key::new(KVStoreDiscovery::endpoint_key(endpoint))
+    }
+
+    /// The stored record of `instance`, and a way to overwrite it as another writer would.
+    async fn stored_record(
+        client: &KVStoreDiscovery,
+        instance: &DiscoveryInstance,
+    ) -> bytes::Bytes {
+        let bucket = client.store.get_bucket(INSTANCES_BUCKET).await.unwrap();
+        bucket
+            .unwrap()
+            .get(&endpoint_record_key(instance))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn overwrite_record(
+        client: &KVStoreDiscovery,
+        instance: &DiscoveryInstance,
+        value: serde_json::Value,
+    ) {
+        let bucket = client.store.get_bucket(INSTANCES_BUCKET).await.unwrap();
+        bucket
+            .unwrap()
+            .compare_and_replace(
+                &endpoint_record_key(instance),
+                stored_record(client, instance).await,
+                serde_json::to_vec(&value).unwrap().into(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The worker's records change as one step. With one owned record that is not this
+    /// worker's endpoint the call fails, and the worker's other endpoint stays unready, so
+    /// no router routes to a worker whose call failed.
+    #[tokio::test]
+    async fn marking_ready_changes_every_endpoint_or_none() {
+        let client = KVStoreDiscovery::new(kv::Manager::memory(), CancellationToken::new());
+        let own = client.instance_id();
+        let (aux, generate) = (
+            unready_endpoint(own, "aux"),
+            unready_endpoint(own, "generate"),
+        );
+        for instance in [&aux, &generate] {
+            client.register_instance(instance.clone()).await.unwrap();
+        }
+        let intact: serde_json::Value =
+            serde_json::from_slice(&stored_record(&client, &generate).await).unwrap();
+
+        for broken in [
+            serde_json::json!({"type": "Model", "instance_id": own}),
+            serde_json::json!({"type": "Endpoint", "instance_id": own.wrapping_add(1)}),
+            serde_json::json!({"type": "Endpoint", "instance_id": own, "ready": "no"}),
+            serde_json::json!("not a record"),
+        ] {
+            overwrite_record(&client, &generate, broken.clone()).await;
+            let error = client.set_endpoint_ready(true).await.unwrap_err();
+            assert!(
+                error.to_string().contains("ns/component/generate"),
+                "{broken}: {error}"
+            );
+            assert_eq!(
+                stored_record(&client, &aux).await,
+                serde_json::to_vec(&aux).unwrap(),
+                "{broken}: the other endpoint changed although the call failed"
+            );
+        }
+
+        overwrite_record(&client, &generate, intact).await;
+        assert_eq!(client.set_endpoint_ready(true).await.unwrap(), 2);
+        let listed = client.list(DiscoveryQuery::AllEndpoints).await.unwrap();
+        assert_eq!(listed.len(), 2);
+        for instance in listed {
+            let DiscoveryInstance::Endpoint(endpoint) = instance else {
+                panic!("expected an endpoint");
+            };
+            assert!(endpoint.ready);
+        }
+    }
+
+    /// Only `ready` is written. A field and a transport that this version cannot decode are
+    /// stored as they were, although `list` skips such a record.
+    #[tokio::test]
+    async fn marking_ready_writes_only_the_ready_field() {
+        let client = KVStoreDiscovery::new(kv::Manager::memory(), CancellationToken::new());
+        let generate = unready_endpoint(client.instance_id(), "generate");
+        client.register_instance(generate.clone()).await.unwrap();
+
+        let mut newer: serde_json::Value =
+            serde_json::from_slice(&stored_record(&client, &generate).await).unwrap();
+        newer["future_field"] = serde_json::json!({"kept": true});
+        newer["transport"] = serde_json::json!({"future_transport": "future://127.0.0.1:1"});
+        overwrite_record(&client, &generate, newer.clone()).await;
+        assert!(
+            client
+                .list(DiscoveryQuery::AllEndpoints)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        assert_eq!(client.set_endpoint_ready(true).await.unwrap(), 1);
+        newer["ready"] = serde_json::json!(true);
+        let stored: serde_json::Value =
+            serde_json::from_slice(&stored_record(&client, &generate).await).unwrap();
+        assert_eq!(stored, newer);
+    }
+
+    /// The call reads the endpoints this client registered and still has, not the fleet's:
+    /// another worker's record and a record nothing can decode are never touched.
+    #[tokio::test]
+    async fn marking_ready_reads_only_the_endpoints_this_client_registered() {
+        let client = KVStoreDiscovery::new(kv::Manager::memory(), CancellationToken::new());
+        let own = client.instance_id();
+        let generate = unready_endpoint(own, "generate");
+        let other = unready_endpoint(own.wrapping_add(1), "generate");
+        assert_eq!(client.set_endpoint_ready(true).await.unwrap(), 0);
+        for instance in [&generate, &other] {
+            client.register_instance(instance.clone()).await.unwrap();
+        }
+        let bucket = client.store.get_bucket(INSTANCES_BUCKET).await.unwrap();
+        bucket
+            .unwrap()
+            .insert(
+                &kv::Key::new("ns/component/undecodable/1".to_string()),
+                "not json".into(),
+                0,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(client.set_endpoint_ready(true).await.unwrap(), 1);
+        assert_eq!(
+            stored_record(&client, &other).await,
+            serde_json::to_vec(&other).unwrap()
+        );
+
+        // An endpoint that was unregistered is no longer expected.
+        client.unregister(generate).await.unwrap();
         assert_eq!(client.set_endpoint_ready(true).await.unwrap(), 0);
     }
 

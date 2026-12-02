@@ -14,11 +14,15 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::config::environment_names::discovery::DYN_START_UNREADY;
+use crate::discovery::{Discovery, DiscoveryInstance, DiscoverySpec};
 
 /// Whether one worker process still waits to be marked ready.
 #[derive(Debug)]
 pub struct StartUnready {
     unready: AtomicBool,
+    /// Under Kubernetes discovery the readiness of the worker's Pod decides whether routers
+    /// select it. No worker starts unready there and none is marked ready.
+    kubernetes_discovery: bool,
     /// Orders the writers of this worker's endpoint records. An endpoint registers under a
     /// read guard and marking the worker ready rewrites the records under the write guard, so
     /// it never misses a record that is being written unready, and two calls never overlap.
@@ -26,14 +30,14 @@ pub struct StartUnready {
 }
 
 /// Kept by an endpoint from reading the state until its discovery record is written.
-pub(crate) struct UnreadyRegistration<'a> {
+struct UnreadyRegistration<'a> {
     state: &'a StartUnready,
     _records: tokio::sync::RwLockReadGuard<'a, ()>,
 }
 
 impl UnreadyRegistration<'_> {
     /// Whether the endpoint registers unready.
-    pub(crate) fn unready(&self) -> bool {
+    fn unready(&self) -> bool {
         self.state.is_unready()
     }
 }
@@ -42,26 +46,35 @@ impl StartUnready {
     pub(crate) fn new(unready: bool) -> Self {
         Self {
             unready: AtomicBool::new(unready),
+            kubernetes_discovery: false,
             records: tokio::sync::RwLock::new(()),
         }
     }
 
-    /// The state this worker starts with, from [`DYN_START_UNREADY`].
+    /// The state this worker starts with, from [`DYN_START_UNREADY`]. A value that is not a
+    /// boolean is an error: a typo must not start the worker ready.
     pub(crate) fn from_env(
         kubernetes_discovery: bool,
         system_server_enabled: bool,
     ) -> anyhow::Result<Self> {
-        Self::starting(
-            crate::config::env_is_truthy(DYN_START_UNREADY),
-            kubernetes_discovery,
-            system_server_enabled,
-        )
+        let unready = match std::env::var(DYN_START_UNREADY) {
+            Ok(value) => Self::parse_setting(&value)?,
+            Err(std::env::VarError::NotPresent) => false,
+            Err(error) => anyhow::bail!("{DYN_START_UNREADY}: {error}"),
+        };
+        Self::starting(unready, kubernetes_discovery, system_server_enabled)
+    }
+
+    fn parse_setting(value: &str) -> anyhow::Result<bool> {
+        crate::config::parse_bool(value).map_err(|error| {
+            anyhow::anyhow!("{DYN_START_UNREADY}={value:?} is not a valid boolean: {error}")
+        })
     }
 
     /// A worker that starts unready needs a way to become ready, so it must run where one
     /// exists. Under Kubernetes discovery the readiness of the worker's Pod decides, and
     /// without the system status server no controller could mark the worker ready.
-    fn starting(
+    pub(crate) fn starting(
         unready: bool,
         kubernetes_discovery: bool,
         system_server_enabled: bool,
@@ -81,11 +94,19 @@ impl StartUnready {
                 "this worker starts unready and takes no automatic routing until it is marked ready"
             );
         }
-        Ok(Self::new(unready))
+        Ok(Self {
+            kubernetes_discovery,
+            ..Self::new(unready)
+        })
     }
 
     pub fn is_unready(&self) -> bool {
         self.unready.load(Ordering::Acquire)
+    }
+
+    /// Whether the readiness of the worker's Pod decides, not this process.
+    pub(crate) fn kubernetes_discovery(&self) -> bool {
+        self.kubernetes_discovery
     }
 
     pub(crate) fn set(&self, unready: bool) {
@@ -93,28 +114,65 @@ impl StartUnready {
     }
 
     /// Start registering an endpoint. Keep the guard until the discovery record is written.
-    pub(crate) async fn registration(&self) -> UnreadyRegistration<'_> {
+    async fn registration(&self) -> UnreadyRegistration<'_> {
         UnreadyRegistration {
             state: self,
             _records: self.records.read().await,
         }
     }
 
+    /// The guard an endpoint holds while it registers, for a test that needs a call to wait.
+    #[cfg(test)]
+    pub(crate) async fn registering(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.records.read().await
+    }
+
+    /// Register an endpoint of this worker: with `ready: false` while the worker waits to be
+    /// marked ready, and as `spec` says otherwise. Every writer of this worker's endpoint
+    /// records registers through here, so the state is read and the record written under
+    /// one guard and marking the worker ready cannot miss the record.
+    pub(crate) async fn register_endpoint(
+        &self,
+        discovery: &dyn Discovery,
+        mut spec: DiscoverySpec,
+    ) -> anyhow::Result<DiscoveryInstance> {
+        let registration = self.registration().await;
+        if registration.unready()
+            && let DiscoverySpec::Endpoint { ready, .. } = &mut spec
+        {
+            *ready = false;
+        }
+        discovery.register(spec).await
+    }
+
     /// Mark the worker ready. `update_records` sets `ready` on this worker's discovery
-    /// records and returns how many changed.
+    /// records as one step and returns how many endpoint records the worker has.
     ///
-    /// The state is cleared only once the records are written. A call that fails or is
-    /// dropped part-way therefore leaves the worker unready, and repeating it completes it:
-    /// the records it already updated are left as they are.
+    /// Nothing is written for a worker that `shutting_down` reports as withdrawing, or one
+    /// with no endpoint record yet. The state is cleared only once the records are written,
+    /// so a call that fails or is dropped part-way leaves the worker unready and can be
+    /// repeated.
     pub(crate) async fn mark_ready(
         &self,
+        shutting_down: impl FnOnce() -> bool,
         update_records: impl Future<Output = anyhow::Result<usize>>,
     ) -> Result<MarkReady, MarkReadyError> {
+        if self.kubernetes_discovery {
+            return Err(MarkReadyError::KubernetesDiscovery);
+        }
         let _records = self.records.write().await;
+        // Read under the guard: a call that waited for it must not publish a worker that
+        // started shutting down meanwhile.
+        if shutting_down() {
+            return Err(MarkReadyError::ShuttingDown);
+        }
         if !self.is_unready() {
             return Ok(MarkReady::AlreadyReady);
         }
         let endpoints = update_records.await.map_err(MarkReadyError::Discovery)?;
+        if endpoints == 0 {
+            return Err(MarkReadyError::NoEndpoint);
+        }
         self.set(false);
         tracing::info!(endpoints, "marked the worker ready");
         Ok(MarkReady::Marked)
@@ -136,8 +194,20 @@ pub enum MarkReadyError {
     /// the same address. This worker stays unready.
     #[error("worker {requested} is not this worker, which is worker {current}")]
     OtherWorker { requested: u64, current: u64 },
-    /// The discovery records could not all be updated. The worker is still unready, and
-    /// repeating the call completes it.
+    /// The worker uses Kubernetes discovery, where the readiness of its Pod decides whether
+    /// routers select it. No call changes that.
+    #[error("this worker uses Kubernetes discovery, where the readiness of its Pod decides")]
+    KubernetesDiscovery,
+    /// The worker has started shutting down and is withdrawing from discovery. Nothing was
+    /// written.
+    #[error("this worker is shutting down")]
+    ShuttingDown,
+    /// The worker has registered no endpoint yet, so no router lists it and nothing could
+    /// have checked it. It stays unready. Repeat the call once the worker is listed.
+    #[error("this worker has registered no endpoint yet")]
+    NoEndpoint,
+    /// The discovery records could not be updated. No record changed, the worker is still
+    /// unready, and the call can be repeated.
     #[error("failed to update the worker's discovery records: {0}")]
     Discovery(#[source] anyhow::Error),
 }
@@ -171,25 +241,79 @@ mod tests {
         );
     }
 
+    /// `DYN_START_UNREADY=tru` must not start the worker ready.
+    #[test]
+    fn a_setting_that_is_not_a_boolean_is_refused_by_name() {
+        for (value, unready) in [("true", true), ("1", true), ("false", false), ("", false)] {
+            assert_eq!(
+                StartUnready::parse_setting(value).unwrap(),
+                unready,
+                "{value:?}"
+            );
+        }
+        let error = StartUnready::parse_setting("tru").unwrap_err().to_string();
+        assert!(
+            error.starts_with(&format!(
+                "{DYN_START_UNREADY}=\"tru\" is not a valid boolean"
+            )),
+            "{error}"
+        );
+    }
+
+    /// A worker that is shutting down, has no endpoint record, or leaves readiness to its
+    /// Pod is not marked ready, and stays as it was.
+    #[tokio::test]
+    async fn a_call_that_cannot_apply_writes_nothing_and_leaves_the_worker_unready() {
+        let state = StartUnready::new(true);
+
+        let shutting_down = state
+            .mark_ready(|| true, async {
+                panic!("a worker that is shutting down rewrote its records")
+            })
+            .await;
+        assert!(matches!(shutting_down, Err(MarkReadyError::ShuttingDown)));
+        assert!(state.is_unready());
+
+        let no_endpoint = state.mark_ready(|| false, async { Ok(0) }).await;
+        assert!(matches!(no_endpoint, Err(MarkReadyError::NoEndpoint)));
+        assert!(state.is_unready());
+
+        let pod_decides = StartUnready::starting(false, true, true).unwrap();
+        assert!(pod_decides.kubernetes_discovery());
+        let kubernetes = pod_decides
+            .mark_ready(|| false, async {
+                panic!("a worker under Kubernetes discovery rewrote its records")
+            })
+            .await;
+        assert!(matches!(
+            kubernetes,
+            Err(MarkReadyError::KubernetesDiscovery)
+        ));
+    }
+
     #[tokio::test]
     async fn a_failed_call_leaves_the_worker_unready_and_a_retry_completes_it() {
         let state = StartUnready::new(true);
 
         let failed = state
-            .mark_ready(async { Err(anyhow::anyhow!("discovery is down")) })
+            .mark_ready(|| false, async {
+                Err(anyhow::anyhow!("discovery is down"))
+            })
             .await;
         assert!(matches!(failed, Err(MarkReadyError::Discovery(_))));
         assert!(state.is_unready());
 
         assert_eq!(
-            state.mark_ready(async { Ok(1) }).await.unwrap(),
+            state.mark_ready(|| false, async { Ok(1) }).await.unwrap(),
             MarkReady::Marked
         );
         assert!(!state.is_unready());
 
         // A repeat does not touch the records again.
         let repeat = state
-            .mark_ready(async { panic!("a ready worker rewrote its records") })
+            .mark_ready(|| false, async {
+                panic!("a ready worker rewrote its records")
+            })
             .await;
         assert_eq!(repeat.unwrap(), MarkReady::AlreadyReady);
     }
@@ -199,13 +323,13 @@ mod tests {
     async fn an_interrupted_call_leaves_the_worker_unready() {
         let state = StartUnready::new(true);
 
-        let mut interrupted = Box::pin(state.mark_ready(std::future::pending()));
+        let mut interrupted = Box::pin(state.mark_ready(|| false, std::future::pending()));
         assert!(futures::poll!(&mut interrupted).is_pending());
         drop(interrupted);
         assert!(state.is_unready());
 
         assert_eq!(
-            state.mark_ready(async { Ok(1) }).await.unwrap(),
+            state.mark_ready(|| false, async { Ok(1) }).await.unwrap(),
             MarkReady::Marked
         );
     }
@@ -220,7 +344,7 @@ mod tests {
 
         let registration = state.registration().await;
         assert!(registration.unready());
-        let mut mark_ready = Box::pin(state.mark_ready(async {
+        let mut mark_ready = Box::pin(state.mark_ready(|| false, async {
             updated.store(true, Ordering::Release);
             Ok(1)
         }));

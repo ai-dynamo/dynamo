@@ -175,10 +175,12 @@ mod tests {
     #[test]
     fn rl_dispatch_only_describes_the_worker_engine_surface() {
         let routes = EngineRouteRegistry::new();
-        routes.register(
-            "control/pause_generation",
-            Arc::new(|_| Box::pin(async { Ok(json!({"status": "ok"})) })),
-        );
+        routes
+            .register(
+                "control/pause_generation",
+                Arc::new(|_| Box::pin(async { Ok(json!({"status": "ok"})) })),
+            )
+            .unwrap();
         let handler = RlRouteHandler {
             routes,
             system_url: "http://worker:8080".to_string(),

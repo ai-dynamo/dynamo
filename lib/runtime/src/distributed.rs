@@ -368,6 +368,7 @@ impl DistributedRuntime {
 
         let endpoint_registrations = EndpointRegistrationManager::new(
             discovery_client.clone(),
+            start_unready.clone(),
             runtime.secondary(),
             runtime.primary_token(),
         );
@@ -622,16 +623,20 @@ impl DistributedRuntime {
 
     /// Mark this worker ready, on behalf of a controller that checked worker `worker_id`.
     ///
-    /// The worker sets `ready` on its own discovery records, so they keep their lease and
-    /// their other fields. A request for another worker changes nothing: it was meant for the
-    /// worker this process replaced. Marking a worker that is ready is a no-op, and a call
-    /// that failed part-way is completed by repeating it.
+    /// The worker sets `ready` on its own discovery records in one step, so they keep their
+    /// lease and their other fields, and a call that fails changes none of them. Marking a
+    /// worker that is ready is a no-op. Nothing changes for a request that names another
+    /// worker (it was meant for the worker this process replaced), for a worker that is
+    /// shutting down or has registered no endpoint yet, or under Kubernetes discovery.
     pub async fn mark_ready(
         &self,
         worker_id: u64,
     ) -> Result<crate::start_unready::MarkReady, crate::start_unready::MarkReadyError> {
         use crate::start_unready::MarkReadyError;
 
+        if self.start_unready.kubernetes_discovery() {
+            return Err(MarkReadyError::KubernetesDiscovery);
+        }
         let current = self.connection_id();
         if worker_id != current {
             return Err(MarkReadyError::OtherWorker {
@@ -640,12 +645,15 @@ impl DistributedRuntime {
             });
         }
         self.start_unready
-            .mark_ready(self.discovery_client.set_endpoint_ready(true))
+            .mark_ready(
+                || self.runtime.is_shutting_down(),
+                self.discovery_client.set_endpoint_ready(true),
+            )
             .await
     }
 
-    /// Whether this worker still waits to be marked ready. An endpoint registers under
-    /// [`crate::start_unready::StartUnready::registration`].
+    /// Whether this worker still waits to be marked ready. An endpoint registers through
+    /// [`crate::start_unready::StartUnready::register_endpoint`].
     pub(crate) fn start_unready(&self) -> &crate::start_unready::StartUnready {
         &self.start_unready
     }

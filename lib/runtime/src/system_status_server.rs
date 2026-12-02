@@ -564,7 +564,8 @@ async fn runtime_health_handler(state: Arc<SystemStatusState>) -> impl IntoRespo
     (code, Json(response))
 }
 
-/// Marks this worker ready. See [`mark_ready_handler`].
+/// Marks this worker ready. See [`mark_ready_handler`]. No engine route can take the name:
+/// [`crate::engine_routes::READY_ROUTE`].
 const READY_PATH: &str = "/engine/ready";
 
 /// The `reason` a health response gives while a worker that started unready waits to be
@@ -585,13 +586,25 @@ struct MarkReadyRequest {
     worker_id: WorkerIdField,
 }
 
-/// The worker that runs in this process, and whether automatic routing may select it. The ID
-/// is a decimal string, so no client rounds it.
+/// The worker that runs in this process, and `ready`: the routing readiness it publishes in
+/// discovery, which is whether automatic routing may select it. `ready` is not the worker's
+/// health, which `/health` reports. The ID is a decimal string, so no client rounds it.
+///
+/// Under Kubernetes discovery the readiness of the worker's Pod decides and this process
+/// does not publish it, so `ready` is left out.
 fn worker_readiness(drt: &crate::DistributedRuntime) -> serde_json::Value {
-    json!({
-        "worker_id": drt.connection_id().to_string(),
-        "ready": !drt.is_start_unready(),
-    })
+    readiness_body(drt.connection_id(), drt.start_unready())
+}
+
+fn readiness_body(
+    worker_id: u64,
+    start_unready: &crate::start_unready::StartUnready,
+) -> serde_json::Value {
+    let mut worker = json!({ "worker_id": worker_id.to_string() });
+    if !start_unready.kubernetes_discovery() {
+        worker["ready"] = json!(!start_unready.is_unready());
+    }
+    worker
 }
 
 /// `POST /engine/ready` with `{"worker_id": "<id>"}`: mark that worker ready, so automatic
@@ -602,9 +615,13 @@ fn worker_readiness(drt: &crate::DistributedRuntime) -> serde_json::Value {
 ///
 /// - `200`: the worker is ready. Repeating the call is safe.
 /// - `400`: the body names no worker.
-/// - `409`: the body names another worker. This worker stays unready.
-/// - `500`: the discovery records could not all be updated. The worker is still unready, and
-///   repeating the call completes it.
+/// - `409`: the call cannot apply, and repeating it does not help: the body names another
+///   worker, the worker is shutting down, or the worker uses Kubernetes discovery, where
+///   the readiness of its Pod decides.
+/// - `500`: the discovery records could not be updated. No record changed, the worker is
+///   still unready, and the call can be repeated.
+/// - `503`: the worker has registered no endpoint yet. It stays unready. Repeat the call
+///   once the worker is listed.
 async fn mark_ready_handler(state: Arc<SystemStatusState>, body: Bytes) -> Response {
     use crate::start_unready::MarkReadyError;
 
@@ -650,8 +667,13 @@ async fn mark_ready_handler(state: Arc<SystemStatusState>, body: Bytes) -> Respo
     };
     match outcome {
         Ok(_) => Json(worker_readiness(drt)).into_response(),
-        Err(error @ MarkReadyError::OtherWorker { .. }) => {
-            rejected(StatusCode::CONFLICT, error.to_string())
+        Err(
+            error @ (MarkReadyError::OtherWorker { .. }
+            | MarkReadyError::ShuttingDown
+            | MarkReadyError::KubernetesDiscovery),
+        ) => rejected(StatusCode::CONFLICT, error.to_string()),
+        Err(error @ MarkReadyError::NoEndpoint) => {
+            rejected(StatusCode::SERVICE_UNAVAILABLE, error.to_string())
         }
         Err(error @ MarkReadyError::Discovery(_)) => {
             tracing::error!(%error, "failed to mark the worker ready");
@@ -1283,6 +1305,135 @@ mod tests {
         runtime.shutdown();
     }
 
+    /// `ready` is the readiness this process publishes in discovery. Under Kubernetes
+    /// discovery the worker's Pod decides, so the response leaves it out.
+    #[test]
+    fn the_response_reports_ready_only_where_this_process_publishes_it() {
+        use crate::start_unready::StartUnready;
+
+        assert_eq!(
+            readiness_body(7, &StartUnready::starting(true, false, true).unwrap()),
+            json!({"worker_id": "7", "ready": false})
+        );
+        assert_eq!(
+            readiness_body(7, &StartUnready::starting(false, false, true).unwrap()),
+            json!({"worker_id": "7", "ready": true})
+        );
+        assert_eq!(
+            readiness_body(7, &StartUnready::starting(false, true, true).unwrap()),
+            json!({"worker_id": "7"})
+        );
+    }
+
+    async fn unready_worker() -> (
+        crate::Runtime,
+        Arc<crate::DistributedRuntime>,
+        Arc<SystemStatusState>,
+    ) {
+        let runtime = crate::Runtime::from_current().unwrap();
+        let drt = Arc::new(
+            crate::DistributedRuntime::new(
+                runtime.clone(),
+                crate::distributed::DistributedConfig::process_local(),
+            )
+            .await
+            .unwrap(),
+        );
+        let state = Arc::new(SystemStatusState::new(drt.clone(), None).unwrap());
+        drt.start_unready_for_test();
+        (runtime, drt, state)
+    }
+
+    async fn post_ready(
+        state: &Arc<SystemStatusState>,
+        worker_id: u64,
+    ) -> (StatusCode, serde_json::Value) {
+        let body = serde_json::to_vec(&json!({"worker_id": worker_id.to_string()})).unwrap();
+        status_and_body(mark_ready_handler(state.clone(), Bytes::from(body)).await).await
+    }
+
+    async fn endpoint_readiness(drt: &crate::DistributedRuntime) -> Vec<bool> {
+        drt.discovery()
+            .list(crate::discovery::DiscoveryQuery::AllEndpoints)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|instance| match instance {
+                crate::discovery::DiscoveryInstance::Endpoint(endpoint)
+                    if endpoint.instance_id == drt.connection_id() =>
+                {
+                    Some(endpoint.ready)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A worker with no registered endpoint is not marked ready: no router lists it yet, so
+    /// nothing could have checked it. An endpoint that then registers through a lease that
+    /// asks for `ready: true` is still unready, until the call is repeated.
+    #[tokio::test]
+    async fn a_worker_with_no_registered_endpoint_is_not_marked_ready() {
+        let (runtime, drt, state) = unready_worker().await;
+        let worker_id = drt.connection_id();
+
+        let (code, body) = post_ready(&state, worker_id).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["worker_id"], worker_id.to_string());
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["error"], "this worker has registered no endpoint yet");
+        assert!(drt.is_start_unready());
+
+        let lease = drt
+            .register_endpoint_lease(crate::discovery::DiscoverySpec::Endpoint {
+                namespace: "unready-worker-lease".to_string(),
+                component: "worker".to_string(),
+                endpoint: "generate".to_string(),
+                transport: crate::component::TransportType::Tcp(
+                    "127.0.0.1:1/7/generate".to_string(),
+                ),
+                device_type: None,
+                request_plane_codec: None,
+                ready: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(endpoint_readiness(&drt).await, [false]);
+
+        let (code, body) = post_ready(&state, worker_id).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["ready"], true);
+        assert_eq!(endpoint_readiness(&drt).await, [true]);
+
+        drop(lease);
+        runtime.shutdown();
+    }
+
+    /// A worker that has started shutting down is withdrawing from discovery. A call that
+    /// arrives then is refused and its records stay unready.
+    #[tokio::test]
+    async fn a_worker_that_is_shutting_down_is_not_marked_ready() {
+        let (runtime, drt, state) = unready_worker().await;
+        let endpoint = drt
+            .namespace("unready-worker-shutting-down".to_string())
+            .unwrap()
+            .component("worker".to_string())
+            .unwrap()
+            .endpoint("generate".to_string());
+        endpoint.register_endpoint_instance().await.unwrap();
+        assert_eq!(endpoint_readiness(&drt).await, [false]);
+
+        drt.runtime().mark_shutting_down();
+        let (code, body) = post_ready(&state, drt.connection_id()).await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["error"], "this worker is shutting down");
+        assert!(drt.is_start_unready());
+        assert_eq!(endpoint_readiness(&drt).await, [false]);
+
+        runtime.shutdown();
+    }
+
     /// The route answers only `POST`, on the path the other worker lifecycle routes use.
     #[tokio::test]
     async fn the_ready_route_is_post_engine_ready() {
@@ -1349,7 +1500,7 @@ mod tests {
         assert!(!client.wait_for_instances().await.unwrap()[0].ready);
 
         // An endpoint that is registering makes the call wait, so the caller leaves first.
-        let registration = drt.start_unready().registration().await;
+        let registration = drt.start_unready().registering().await;
         let body = serde_json::to_vec(&json!({"worker_id": drt.connection_id()})).unwrap();
         let mut call = Box::pin(mark_ready_handler(state.clone(), Bytes::from(body)));
         assert!(futures::poll!(&mut call).is_pending());
@@ -2303,7 +2454,9 @@ mod integration_tests {
                 })
             });
             // Unified Worker registers LoRA ops under the `update/` namespace.
-            drt.engine_routes().register("update/load_lora", callback);
+            drt.engine_routes()
+                .register("update/load_lora", callback)
+                .unwrap();
 
             // Local registry is empty, so resolution must fall through to
             // engine_routes.
@@ -2362,7 +2515,9 @@ mod integration_tests {
                 })
             });
             // Unified Worker registers LoRA ops under the `update/` namespace.
-            drt.engine_routes().register("update/unload_lora", callback);
+            drt.engine_routes()
+                .register("update/unload_lora", callback)
+                .unwrap();
 
             let response = call_lora_endpoint(&drt, "unload_lora", serde_json::json!({}))
                 .await

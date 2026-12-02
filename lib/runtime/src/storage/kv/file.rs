@@ -23,7 +23,7 @@ use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watche
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::{Bucket, Key, KeyValue, Store, StoreError, StoreOutcome, WatchEvent};
+use super::{Bucket, Key, KeyValue, Replacement, Store, StoreError, StoreOutcome, WatchEvent};
 
 /// How long until a key expires. We keep the keys alive by touching the files.
 /// 10s is the same as our etcd lease expiry.
@@ -473,6 +473,59 @@ impl Bucket for Directory {
         Ok(StoreOutcome::Created(1))
     }
 
+    async fn compare_and_replace_all(&self, items: Vec<Replacement>) -> Result<(), StoreError> {
+        let _mutation_lock = self.lock_mutations().await?;
+
+        let mut paths = Vec::with_capacity(items.len());
+        for item in &items {
+            let full_path = self.p.join(item.key.url_safe().as_ref());
+            match fs::read(&full_path) {
+                Ok(current) if current.as_slice() == item.expected.as_ref() => {
+                    paths.push(full_path)
+                }
+                Ok(_) => return Err(StoreError::Retry),
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err(StoreError::MissingKey(item.key.to_string()));
+                }
+                Err(error) => return Err(to_fs_err(error)),
+            }
+        }
+
+        // Write every new value before the first rename, so a write that fails (a full disk)
+        // leaves every item as it was.
+        let mut temp_paths = Vec::with_capacity(items.len());
+        for item in &items {
+            match self.write_temp_file(&item.value) {
+                Ok(temp_path) => temp_paths.push(temp_path),
+                Err(error) => {
+                    remove_temp_files(&temp_paths);
+                    return Err(error);
+                }
+            }
+        }
+
+        for (index, (temp_path, full_path)) in temp_paths.iter().zip(&paths).enumerate() {
+            let Err(error) = fs::rename(temp_path, full_path) else {
+                continue;
+            };
+            // Renames are not one step. Put back the items already replaced.
+            for (item, replaced_path) in items.iter().zip(&paths).take(index) {
+                if let Err(restore_error) = fs::write(replaced_path, &item.expected) {
+                    tracing::warn!(path = %replaced_path.display(), %restore_error, "Failed to restore FileStore item after replace error");
+                }
+            }
+            remove_temp_files(&temp_paths[index..]);
+            return Err(a_to_fs_err(anyhow::Error::new(error).context(format!(
+                "renaming {} to {}",
+                temp_path.display(),
+                full_path.display()
+            ))));
+        }
+
+        self.owned_files.lock().extend(paths);
+        Ok(())
+    }
+
     /// Read a file from the directory
     async fn get(&self, key: &Key) -> Result<Option<bytes::Bytes>, StoreError> {
         let safe_key = key.url_safe();
@@ -667,6 +720,14 @@ impl Bucket for Directory {
     }
 }
 
+fn remove_temp_files(temp_paths: &[PathBuf]) {
+    for temp_path in temp_paths {
+        if let Err(remove_error) = fs::remove_file(temp_path) {
+            tracing::warn!(path = %temp_path.display(), %remove_error, "Failed to remove FileStore temp file after replace error");
+        }
+    }
+}
+
 fn write_temp_file_at(temp_path: &Path, value: &[u8]) -> Result<bool, StoreError> {
     let mut file = match OpenOptions::new()
         .write(true)
@@ -769,6 +830,16 @@ mod tests {
         }
 
         release_thread.join().unwrap();
+        cancel_token.cancel();
+    }
+
+    #[tokio::test]
+    async fn replacing_several_keys_writes_all_of_them_or_none() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cancel_token = CancellationToken::new();
+        let store = FileStore::new(cancel_token.clone(), temp_dir.path());
+        let bucket = store.get_or_create_bucket("v1/tests", None).await.unwrap();
+        crate::storage::kv::check_compare_and_replace_all(&bucket).await;
         cancel_token.cancel();
     }
 

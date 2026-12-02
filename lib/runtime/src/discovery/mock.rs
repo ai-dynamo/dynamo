@@ -271,20 +271,21 @@ impl Discovery for MockDiscovery {
     async fn set_endpoint_ready(&self, ready: bool) -> Result<usize> {
         let instance_id = self.instance_id();
         let mut state = self.registry.state.lock().unwrap();
-        let mut changed = 0;
+        let mut endpoints = 0;
+        let mut changed = false;
         for instance in state.instances.iter_mut() {
             if let DiscoveryInstance::Endpoint(endpoint) = instance
                 && endpoint.instance_id == instance_id
-                && endpoint.ready != ready
             {
+                endpoints += 1;
+                changed |= endpoint.ready != ready;
                 endpoint.ready = ready;
-                changed += 1;
             }
         }
-        if changed > 0 {
+        if changed {
             state.publish();
         }
-        Ok(changed)
+        Ok(endpoints)
     }
 
     async fn unregister(&self, instance: DiscoveryInstance) -> Result<()> {
