@@ -166,6 +166,13 @@ def _decode_fpm(
     )
 
 
+def _observe_live(
+    model: PlannerEnginePerfModel, fpms: list[ForwardPassMetrics]
+) -> None:
+    for fpm in fpms:
+        model.add_observations({(fpm.worker_id, fpm.dp_rank): fpm})
+
+
 def test_benchmark_tunes_ais_without_seeding_next_prefill(fake_engine_factory):
     fake = _FakeEngineModel(
         diagnostics={"source": "aic", "readiness": "ready"},
@@ -535,13 +542,13 @@ def test_agg_avg_isl_ignores_decode_only_iterations(fake_engine_factory):
         capabilities=_caps(),
     )
 
-    model.load_benchmark_fpms(
-        [_prefill_fpm(scheduled_tokens=2000)] + [_decode_fpm(requests=8)] * 4
+    _observe_live(
+        model, [_prefill_fpm(scheduled_tokens=2000)] + [_decode_fpm(requests=8)] * 4
     )
     assert model.avg_isl == 2000
 
     idle = _decode_fpm(requests=0, kv_tokens=0)
-    model.load_benchmark_fpms([idle] * 16)
+    _observe_live(model, [idle] * 16)
     assert model.avg_isl == 0
 
 
@@ -561,18 +568,18 @@ def test_avg_isl_ignores_passes_with_only_queued_work(fake_engine_factory):
         config=_config(min_observations=1),
         capabilities=_caps(),
     )
-    model.load_benchmark_fpms([_prefill_fpm(scheduled_tokens=2000)])
+    _observe_live(model, [_prefill_fpm(scheduled_tokens=2000)])
 
     # Decode requests waiting on KV onboarding: nothing scheduled, work queued.
     onboarding = ForwardPassMetrics(
         worker_id="w0",
         queued_requests=QueuedRequestMetrics(num_decode_requests=8),
     )
-    model.load_benchmark_fpms([onboarding] * 16)
+    _observe_live(model, [onboarding] * 16)
     assert model.avg_isl == 2000
 
     idle = _decode_fpm(requests=0, kv_tokens=0)
-    model.load_benchmark_fpms([idle] * 16)
+    _observe_live(model, [idle] * 16)
     assert model.avg_isl == 0
 
 
