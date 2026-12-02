@@ -22,13 +22,7 @@ the raw path alongside the LLM `chat`/`completions`/`embedding`/etc.
 
 ## Worker-Side Services
 
-Besides the engine contract and `Worker`, this crate owns the worker-side services moved out of `dynamo-llm` and `dynamo-state-sync` (`admission_gate`, `first_token`, `kv_publisher` including `worker_query_endpoint`) so workers do not link the frontend.
-
-- **Layering.** Must not depend on `dynamo-llm`, `dynamo-kv-state-agent`, `dynamo-mocker-engine`, `dynamo-mocker`, `dynamo-telemetry`, `dynamo-fpm`, or any crate above it, even in `[dev-dependencies]`; `dynamo-llm` (the worker entrypoint), `dynamo-mocker-engine` (the mocker's KV publisher), and `dynamo-kv-state-agent` depend on this crate. Verify with `cargo tree -p dynamo-backend-common | grep dynamo-llm` (must print nothing).
-- **No re-exports in `dynamo-llm`.** Callers import `dynamo_backend_common::{admission_gate, first_token, kv_publisher}` directly; `dynamo-backend-common` keeps its own engine-facing re-exports (`FirstTokenNotifier`, `KvEventPublisher`).
-- **Wire compatibility.** Workers serialize and publish KV events, worker load, and forward-pass metrics from here (`kv_publisher/`, `first_token.rs`). Treat cross-process wire formats, subjects, metrics, and env vars as contracts under the [N-2 worker/frontend compatibility rules](../llm/AGENTS.md#n-2-worker--frontend-compatibility). Read [`src/kv_publisher/AGENTS.md`](src/kv_publisher/AGENTS.md) before changing `kv_publisher/`; the KV state agent lives in [`lib/kv-state-agent`](../kv-state-agent/AGENTS.md) above this crate.
-- **Log targets.** Module-path logs report `dynamo_backend_common::...` (for example `DYN_LOG=dynamo_backend_common::kv_publisher=debug`; the state agent logs under `dynamo_kv_state_agent::...`).
-- **Features.** `testing` exports the conformance kit and test-only handles for cross-crate tests; enable it only from `[dev-dependencies]`. `integration` enables NATS-backed tests.
+Besides the engine contract and `Worker`, this crate owns `admission_gate`, `first_token`, and `kv_publisher` (including `worker_query_endpoint`). Read [`src/kv_publisher/AGENTS.md`](src/kv_publisher/AGENTS.md) before changing `kv_publisher/`; cross-process wire formats, subjects, and metrics follow the [N-2 rules](../llm/AGENTS.md#n-2-worker--frontend-compatibility).
 
 ## Engine Lifecycle
 

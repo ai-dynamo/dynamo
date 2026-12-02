@@ -30,3 +30,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 mime = "0.3"
+
+[dev-dependencies]
+dynamo-model-card = { workspace = true }
