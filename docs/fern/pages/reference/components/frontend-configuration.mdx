@@ -1159,6 +1159,7 @@ For `system`, `metadata`, `tool_choice`, `thinking`, and `thread`, `null` is tre
 |--------|------|-------------|
 | `GET` | `/health` | Health check |
 | `GET` | `/live` | Liveness check |
+| `GET` | `/v1/workers/<instance_id>/admitted` | **Experimental.** Reports whether this frontend replica has completed admission of one worker instance; see [Worker Admission](../observability/health-checks.mdx#worker-admission) |
 | `GET` | `/metrics` | Prometheus metrics |
 | `GET` | `/openapi.json` | OpenAPI specification |
 | `GET` | `/docs` | Swagger UI |
