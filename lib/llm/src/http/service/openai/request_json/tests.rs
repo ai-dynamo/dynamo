@@ -94,8 +94,8 @@ fn http_sampling_numbers_reject_non_numeric_original_json() {
 }
 
 #[test]
-fn http_sampling_numbers_preserve_precise_nested_schema_json() {
-    let schema = r#"{"type":"object","properties":{"count":{"maximum":9007199254740993},"huge":{"minimum":340282366920938463463374607431768211473},"fraction":{"multipleOf":0.123456789012345678901234567890123456789},"exp":{"maximum":1e400},"temperature":{"const":{"min_p":"opaque"}}}}"#;
+fn http_sampling_numbers_preserve_nested_schema_json() {
+    let schema = r#"{"type":"object","properties":{"count":{"maximum":9007199254740993},"limit":{"maximum":18446744073709551615},"fraction":{"multipleOf":0.125},"exp":{"maximum":1e20},"temperature":{"const":{"min_p":"opaque"}},"literal":{"const":{"$serde_json::private::Number":"10"}}}}"#;
     let expected: Value = serde_json::from_str(schema).unwrap();
     for endpoint in ["chat completions", "responses"] {
         let tool = if endpoint == "responses" {
@@ -181,7 +181,7 @@ fn http_sampling_numbers_cover_existing_recovery_paths() {
 
 #[test]
 fn http_sampling_numbers_recovery_preserves_schema_and_rejects_original_objects() {
-    let schema = r#"{"maximum":340282366920938463463374607431768211473,"multipleOf":0.123456789012345678901234567890123456789,"minimum":1e400}"#;
+    let schema = r#"{"maximum":18446744073709551615,"multipleOf":0.125,"minimum":-1e20,"literal":{"$serde_json::private::Number":"10"}}"#;
     let body = format!(
         r#"{{"model":"test","messages":[{{"role":"assistant","content":"x","reasoning":"alias","reasoning_content":"main"}}],"temperature":1e0,"tools":[{{"type":"function","function":{{"name":"probe","parameters":{schema}}}}}]}}"#
     );

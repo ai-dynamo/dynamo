@@ -474,10 +474,7 @@ pub struct SamplingOptions {
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct GuidedDecodingOptions {
     /// If specified, the output will follow the JSON schema. Can be a string, an object, or null.
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_guided_json"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub json: Option<serde_json::Value>,
 
     /// If specified, the output will follow the regex pattern. Can be a string or null.
@@ -502,120 +499,8 @@ pub struct GuidedDecodingOptions {
 
     /// If specified, xgrammar structural tag constraint for guided decoding.
     /// Backend workers accept an opaque JSON string as well as an object.
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_structural_tag"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub structural_tag: Option<serde_json::Value>,
-}
-
-fn serialize_guided_json<S>(
-    value: &Option<serde_json::Value>,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    if serializer.is_human_readable() {
-        value.serialize(serializer)
-    } else {
-        value.as_ref().map(NativeGuidedJson).serialize(serializer)
-    }
-}
-
-/// Preserve the schema object expected by N-2 Python workers, whose JSON
-/// consumers do not all accept an opaque string. Serialize actual Number
-/// variants as native scalars rather than arbitrary_precision's private
-/// structs; ordinary user maps, including marker-shaped maps, stay maps.
-struct NativeGuidedJson<'a>(&'a serde_json::Value);
-
-impl Serialize for NativeGuidedJson<'_> {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::{Error, SerializeMap, SerializeSeq};
-
-        match self.0 {
-            serde_json::Value::Number(number) => {
-                if let Some(value) = number.as_i64() {
-                    serializer.serialize_i64(value)
-                } else if let Some(value) = number.as_u64() {
-                    serializer.serialize_u64(value)
-                } else if let Some(value) = number.as_f64().filter(|value| value.is_finite())
-                    && normalized_json_decimal(&number.to_string())
-                        == normalized_json_decimal(&value.to_string())
-                {
-                    serializer.serialize_f64(value)
-                } else {
-                    Err(S::Error::custom(format!(
-                        "guided_decoding.json number {number} cannot be represented exactly by the binary request codec"
-                    )))
-                }
-            }
-            serde_json::Value::Array(values) => {
-                let mut seq = serializer.serialize_seq(Some(values.len()))?;
-                for value in values {
-                    seq.serialize_element(&NativeGuidedJson(value))?;
-                }
-                seq.end()
-            }
-            serde_json::Value::Object(values) => {
-                let mut map = serializer.serialize_map(Some(values.len()))?;
-                for (key, value) in values {
-                    map.serialize_entry(key, &NativeGuidedJson(value))?;
-                }
-                map.end()
-            }
-            value => value.serialize(serializer),
-        }
-    }
-}
-
-/// Compare decimal values without rounding either side through f64. Equivalent
-/// spellings such as 1.00 and 1e0 must remain usable with older workers.
-fn normalized_json_decimal(text: &str) -> Option<(bool, String, i64)> {
-    let negative = text.starts_with('-');
-    let text = text.strip_prefix('-').unwrap_or(text);
-    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
-    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let digits = format!("{integer}{fraction}");
-    let digits = digits.trim_start_matches('0');
-    if digits.is_empty() {
-        return Some((false, String::new(), 0));
-    }
-    let significant = digits.trim_end_matches('0');
-    let exponent = exponent
-        .parse::<i64>()
-        .ok()?
-        .checked_sub(fraction.len().try_into().ok()?)?
-        .checked_add((digits.len() - significant.len()).try_into().ok()?)?;
-    Some((negative, significant.to_owned(), exponent))
-}
-
-/// Keep the grammar's JSON number semantics across non-JSON backend codecs.
-///
-/// With `serde_json/arbitrary_precision`, a JSON number emits a private Serde
-/// struct. MessagePack would encode that implementation detail as a map, so
-/// Python workers would receive objects instead of numeric token IDs/schema
-/// bounds. Structural tags are opaque backend JSON documents: encode this
-/// typed field once, retaining its internal Value and existing string inputs.
-/// No marker-shaped user maps are inspected or rewritten.
-fn serialize_structural_tag<S>(
-    value: &Option<serde_json::Value>,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    match value {
-        None => serializer.serialize_none(),
-        Some(serde_json::Value::String(text)) => serializer.serialize_some(text),
-        Some(value) => {
-            let text = serde_json::to_string(value).map_err(serde::ser::Error::custom)?;
-            serializer.serialize_some(&text)
-        }
-    }
 }
 
 impl GuidedDecodingOptions {
@@ -988,6 +873,102 @@ mod tests {
     use super::*;
 
     #[test]
+    fn generic_json_request_plane_integers_are_native() {
+        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
+
+        #[derive(Deserialize)]
+        struct NativePrefill {
+            disaggregated_params: NativeParams,
+        }
+        #[derive(Deserialize)]
+        struct NativeParams {
+            disagg_request_id: u64,
+            kv_transfer_params: NativeTransfer,
+            literal: std::collections::HashMap<String, String>,
+        }
+        #[derive(Deserialize)]
+        struct NativeTransfer {
+            generation: u64,
+        }
+
+        let payload = preprocessor::PrefillResult {
+            disaggregated_params: serde_json::json!({
+                "disagg_request_id": 1715914865444864_u64,
+                "kv_transfer_params": {"generation": 3},
+                "literal": {"$serde_json::private::Number": "3"}
+            }),
+            prompt_tokens_details: None,
+        };
+        let codec = RequestPlanePayloadCodec::Msgpack;
+        let mut bytes = Vec::new();
+        codec.encode_into(&payload, &mut bytes).unwrap();
+        // A Value receiver repairs Serde's private marker and hides the broken
+        // wire shape. Native workers require actual MessagePack integers.
+        let decoded: NativePrefill = codec.decode(&bytes).unwrap();
+        assert_eq!(
+            decoded.disaggregated_params.disagg_request_id,
+            1715914865444864
+        );
+        assert_eq!(
+            decoded.disaggregated_params.kv_transfer_params.generation,
+            3
+        );
+        assert_eq!(
+            decoded.disaggregated_params.literal["$serde_json::private::Number"],
+            "3"
+        );
+    }
+
+    #[test]
+    fn generic_json_request_plane_decimals_are_native() {
+        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
+
+        #[derive(Deserialize)]
+        struct NativePrefill {
+            disaggregated_params: NativeParams,
+        }
+        #[derive(Deserialize)]
+        struct NativeParams {
+            rate: f64,
+            weights: Vec<f64>,
+        }
+
+        let payload = preprocessor::PrefillResult {
+            disaggregated_params: serde_json::from_str(r#"{"rate":0.5,"weights":[0.1,1.25]}"#)
+                .unwrap(),
+            prompt_tokens_details: None,
+        };
+        let codec = RequestPlanePayloadCodec::Msgpack;
+        let decoded: NativePrefill = codec.decode(&codec.encode(&payload).unwrap()).unwrap();
+        assert_eq!(decoded.disaggregated_params.rate, 0.5);
+        assert_eq!(decoded.disaggregated_params.weights, [0.1, 1.25]);
+    }
+
+    #[test]
+    fn generic_json_internally_tagged_float_is_native() {
+        #[derive(Deserialize)]
+        #[serde(tag = "type")]
+        enum WekaEntry {
+            #[serde(rename = "n")]
+            Normal(WekaRequest),
+        }
+        #[derive(Deserialize)]
+        struct WekaRequest {
+            t: f64,
+            #[serde(rename = "in")]
+            input_length: usize,
+        }
+
+        let plain: WekaRequest = serde_json::from_str(r#"{"t":0.5,"in":4}"#).unwrap();
+        assert_eq!(plain.t, 0.5);
+        assert_eq!(plain.input_length, 4);
+        let tagged: WekaEntry = serde_json::from_str(r#"{"type":"n","t":0.5,"in":4}"#).unwrap();
+        let WekaEntry::Normal(request) = tagged;
+        assert_eq!(request.t, 0.5);
+        assert_eq!(request.input_length, 4);
+    }
+
+    #[test]
     fn guided_json_wire_preserves_native_numbers_for_legacy_workers() {
         use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
 
@@ -1038,8 +1019,8 @@ mod tests {
         codec.encode_into(&opts, &mut into).unwrap();
         assert_eq!(bytes, into);
 
-        // JSON already understands arbitrary_precision and keeps the same
-        // public object representation, including ordinary marker-shaped maps.
+        // JSON keeps the same object representation, including ordinary
+        // marker-shaped maps.
         assert_eq!(
             RequestPlanePayloadCodec::Json.encode(&opts).unwrap(),
             format!(r#"{{"json":{}}}"#, serde_json::to_string(&schema).unwrap()).as_bytes()
@@ -1093,47 +1074,34 @@ mod tests {
     }
 
     #[test]
-    fn guided_json_wire_rejects_unrepresentable_numbers_without_rounding() {
-        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
-
-        for number in [
-            "340282366920938463463374607431768211473",
-            "18446744073709551616",
-            "0.123456789123456789",
-            "9007199254740993.0",
-            "1e-400",
-            "1e400",
-        ] {
-            let schema: serde_json::Value =
-                serde_json::from_str(&format!(r#"{{"minimum":{number}}}"#)).unwrap();
-            let opts = GuidedDecodingOptions {
-                json: Some(schema),
-                ..Default::default()
-            };
-            let error = RequestPlanePayloadCodec::Msgpack.encode(&opts).unwrap_err();
-            assert!(error.to_string().contains("guided_decoding.json number"));
-            assert!(error.to_string().contains("cannot be represented exactly"));
-            // The same arbitrary-precision document is intact on JSON transport.
-            assert_eq!(
-                String::from_utf8(RequestPlanePayloadCodec::Json.encode(&opts).unwrap()).unwrap(),
-                format!(
-                    r#"{{"json":{}}}"#,
-                    serde_json::to_string(opts.json.as_ref().unwrap()).unwrap()
-                )
-            );
-        }
-    }
-
-    #[test]
-    fn structural_tag_wire_preserves_numeric_grammar_and_literal_objects() {
+    fn structural_tag_wire_preserves_native_numbers_and_literal_objects() {
         use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
 
         #[derive(Deserialize)]
         struct BackendConstraint {
-            structural_tag: String,
+            structural_tag: NativeTag,
+        }
+        #[derive(Deserialize)]
+        struct NativeTag {
+            format: NativeFormat,
+            schema: NativeSchema,
+        }
+        #[derive(Deserialize)]
+        struct NativeFormat {
+            trigger_tokens: Vec<u32>,
+        }
+        #[derive(Deserialize)]
+        struct NativeSchema {
+            minimum: i64,
+            maximum: u64,
+            literal: NativeLiteral,
+        }
+        #[derive(Deserialize)]
+        struct NativeLiteral {
+            r#const: std::collections::HashMap<String, String>,
         }
 
-        let mut tag = serde_json::json!({
+        let tag = serde_json::json!({
             "type": "structural_tag",
             "format": {
                 "type": "token_triggered_tags",
@@ -1147,9 +1115,6 @@ mod tests {
             "schema": {"minimum": -7, "maximum": 9007199254740993_u64,
                 "literal": {"const": {"$serde_json::private::Number": "10"}}}
         });
-        tag["schema"]["large_integer"] =
-            serde_json::Value::Number("340282366920938463463374607431768211473".parse().unwrap());
-        let expected = serde_json::to_string(&tag).unwrap();
         let opts = GuidedDecodingOptions {
             structural_tag: Some(tag.clone()),
             ..Default::default()
@@ -1160,24 +1125,12 @@ mod tests {
         ] {
             let bytes = codec.encode(&opts).unwrap();
             let decoded: BackendConstraint = codec.decode(&bytes).unwrap();
-            // This typed String receiver also rejects the old MessagePack map
-            // representation instead of silently reinterpreting Serde markers.
-            assert_eq!(decoded.structural_tag, expected);
-            assert!(decoded.structural_tag.contains("\"trigger_tokens\":[10]"));
-            assert!(
-                decoded
-                    .structural_tag
-                    .contains("\"maximum\":9007199254740993")
-            );
-            assert!(
-                decoded
-                    .structural_tag
-                    .contains("340282366920938463463374607431768211473")
-            );
-            assert!(
-                decoded
-                    .structural_tag
-                    .contains("{\"$serde_json::private::Number\":\"10\"}")
+            assert_eq!(decoded.structural_tag.format.trigger_tokens, [10]);
+            assert_eq!(decoded.structural_tag.schema.minimum, -7);
+            assert_eq!(decoded.structural_tag.schema.maximum, 9007199254740993);
+            assert_eq!(
+                decoded.structural_tag.schema.literal.r#const["$serde_json::private::Number"],
+                "10"
             );
             let mut into = Vec::new();
             codec.encode_into(&opts, &mut into).unwrap();

@@ -259,40 +259,16 @@ async def test_python_chat_boundary_preserves_numeric_and_opaque_json(
     assert captured["tools"][0]["function"]["parameters"] == schema
 
 
-class _KnownReservedMarkerCollapse(AssertionError):
-    """Only the observed pre-existing HTTP reserved-key collapse is expected."""
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=_KnownReservedMarkerCollapse,
-    reason=(
-        "Pre-existing HTTP serde_json/arbitrary_precision Value deserialization "
-        "treats a reserved first $serde_json::private::Number key as a number"
-    ),
-)
 async def test_python_chat_boundary_preserves_single_reserved_marker_object(
     python_chat_capture,
 ):
-    """Keep the desired object contract visible independently of numeric gates.
-
-    The actual new-core HTTP capture returns integer10 for this singleton map.
-    Before the fix, pythonize could re-emit that Number as the same-looking map;
-    the old Python capture therefore did not prove input-object preservation.
-    Do not normalize marker maps: a future HTTP fix should turn this into XPASS.
-    """
+    """Preserve a marker-shaped schema object across the HTTP/Python boundary."""
     schema = _numeric_schema()
     expected = {"$serde_json::private::Number": "10"}
     schema["properties"]["literal"]["const"] = expected
     captured = await _capture_request(python_chat_capture, False, False, schema)
-    # HTTP/API failures and ordinary numeric regressions are real failures,
-    # never hidden by the narrowly typed expected-failure marker below.
     _assert_numeric_fields(captured)
     actual = captured["tools"][0]["function"]["parameters"]["properties"]["literal"][
         "const"
     ]
-    if type(actual) is int and actual == 10:
-        raise _KnownReservedMarkerCollapse(
-            f"HTTP Value input collapsed desired object {expected!r} to {actual!r}"
-        )
     assert actual == expected

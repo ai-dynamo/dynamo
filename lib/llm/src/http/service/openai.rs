@@ -60,6 +60,7 @@ use crate::preprocessor::{
     PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
     decode_base64_to_floats,
 };
+#[cfg(test)]
 mod request_json;
 
 use crate::protocols::common::extensions::{
@@ -2934,16 +2935,14 @@ fn from_slice_dedup_reasoning<T>(
 where
     T: DeserializeOwned,
 {
-    match request_json::from_slice(endpoint, body) {
+    match serde_json::from_slice(body) {
         Ok(request) => Ok(request),
         Err(error)
             if error
                 .to_string()
                 .contains("duplicate field `reasoning_content`") =>
         {
-            match drop_duplicate_reasoning(endpoint, body)
-                .map(|deduped| request_json::from_slice(endpoint, &deduped))
-            {
+            match drop_duplicate_reasoning(body).map(|deduped| serde_json::from_slice(&deduped)) {
                 Some(Ok(request)) => {
                     tracing::warn!(
                         endpoint,
@@ -2962,12 +2961,10 @@ where
 ///
 /// `reasoning_content` is authoritative. It is dropped only when it is null and `reasoning`
 /// carries a value, so a null on one side never erases the real reasoning on the other.
-fn drop_duplicate_reasoning(endpoint: &str, body: &[u8]) -> Option<Vec<u8>> {
+fn drop_duplicate_reasoning(body: &[u8]) -> Option<Vec<u8>> {
     // A plain `Value` keeps the last copy of a repeated key, so it would accept a second
     // `model` or `messages` that the typed parse rejects.
-    // Use the strict tree only for duplicate/original sampling-type validation:
-    // its generic visitor cannot retain arbitrary-precision numeric values.
-    let _: UniqueJsonValue = request_json::from_slice(endpoint, body).ok()?;
+    let _: UniqueJsonValue = serde_json::from_slice(body).ok()?;
     let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let messages = value.get_mut("messages")?.as_array_mut()?;
     for message in messages.iter_mut() {

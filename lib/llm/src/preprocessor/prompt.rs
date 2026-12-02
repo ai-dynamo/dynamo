@@ -171,9 +171,6 @@ fn token_end(s: &str) -> Option<usize> {
 /// `.items()` on arguments and require a dict; the OpenAI wire format carries
 /// arguments as a JSON string. This matches TRT-LLM's chat_utils.py behaviour.
 ///
-/// Large integer values in arguments are preserved exactly because `dynamo-llm`
-/// enables the `serde_json/arbitrary_precision` feature.
-///
 /// Returns an error if any tool_call's arguments string contains invalid JSON,
 /// so callers can surface a 400-style error instead of fabricating empty args.
 pub(crate) fn normalize_tool_call_arguments(

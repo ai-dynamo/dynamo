@@ -71,7 +71,7 @@ dynamo-runtime = { path = "../../runtime" }
 dynamo-error = { path = "../../error", features = ["http"] }
 dynamo-mocker = { path = "../../mocker" }
 # This separate workspace must use the same parser revision as the root.
-dynamo-parsers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "b188ed9ef50174ad6029cdcd38402d10e85504eb", version = "=11.0.15" }
+dynamo-parsers = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "2c9045bff8d01e23801a9a70cfae0b31dce6fdc0", version = "=11.0.15" }
 dynamo-backend-common = { path = "../../backend-common" }
 dynamo-sidecar-common = { path = "../../sidecar/common" }
 # default-features = false: sidecar defaults (mm-routing, jemalloc) must not reach the wheel.
@@ -139,7 +139,7 @@ pyo3-async-runtimes = { version = "0.30.0", default-features = false, features =
   "unstable-streams",
 ] }
 
-pythonize = { version = "0.30", features = ["arbitrary_precision"] }
+pythonize = "0.30"
 
 
 [target.'cfg(target_os = "linux")'.dependencies]
