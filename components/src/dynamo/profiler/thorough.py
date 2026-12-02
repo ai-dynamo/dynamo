@@ -21,11 +21,11 @@ from itertools import chain
 
 import pandas as pd
 import yaml
-from aisim.generator.enumerate import enumerate_profiling_configs
-from aisim.sdk.picking import pick_autoscale, pick_default, pick_load_match
-from aisim.sdk.task_v2 import Task
 
 from deploy.utils.dynamo_deployment import DeploymentFailedError, DynamoDeploymentClient
+from dynamo.profiler.aic.enumerate import enumerate_profiling_configs
+from dynamo.profiler.aic.picking import pick_autoscale, pick_default, pick_load_match
+from dynamo.profiler.aic.task_v2 import Task
 from dynamo.profiler.rapid import _generate_dgd_from_pick
 from dynamo.profiler.utils.aic_dataframe import (
     build_decode_row,
