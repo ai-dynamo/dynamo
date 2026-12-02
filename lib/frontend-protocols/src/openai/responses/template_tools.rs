@@ -43,6 +43,22 @@ fn bare_tool_item_id(call_id: &str) -> Option<&str> {
     .then_some(item_id)
 }
 
+/// The `fc_` item ID of a backend tool call, derived from the chat completion
+/// ID, the backend ID and `occurrence`, the number of earlier tool calls in the
+/// response with that backend ID. The streaming and unary conversions and the
+/// request trace all derive it, so a `call_id` built from it agrees without
+/// shared state. It keeps the compact UUIDv4 form that [`bare_tool_item_id`]
+/// reserves. A missing ID gets a random item ID.
+pub(super) fn tool_call_item_id(chat_id: &str, backend_id: &str, occurrence: u32) -> String {
+    if chat_id.is_empty() || backend_id.is_empty() {
+        return format!("fc_{}", Uuid::new_v4().simple());
+    }
+    let key = format!("{chat_id}\n{backend_id}\n{occurrence}");
+    let hash = xxhash_rust::xxh3::xxh3_128(key.as_bytes());
+    let uuid = uuid::Builder::from_random_bytes(hash.to_le_bytes()).into_uuid();
+    format!("fc_{}", uuid.simple())
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct HistoricalToolCall {
     name: String,
@@ -647,6 +663,53 @@ impl ResponseParams {
         })
     }
 
+    /// The `call_id` a client receives for a non-search tool call whose
+    /// resolved identity is `name` (inside a namespace when `namespaced`).
+    fn public_call_id(
+        &self,
+        item_id: &str,
+        call_id: String,
+        emitted: &str,
+        name: &str,
+        namespaced: bool,
+    ) -> String {
+        match namespaced {
+            // Positional tool replay needs the exact spelling emitted by the model.
+            // Only synthesize IDs for deployments that opt into spelling preservation.
+            true if self.preserve_tool_spelling && emitted == name => {
+                format!("{BARE_TOOL_CALL_ID_PREFIX}{item_id}")
+            }
+            // Derive the replacement from the item so all SSE snapshots agree.
+            true if bare_tool_item_id(&call_id).is_some() => format!("call_{item_id}"),
+            _ => call_id,
+        }
+    }
+
+    /// The `call_id` a Responses client receives for the backend tool call
+    /// `backend_id` named `emitted`, the `occurrence`th earlier call in the
+    /// response with that backend ID, so request traces record the same ID.
+    /// Both conversions derive the item ID with [`tool_call_item_id`].
+    pub fn public_tool_call_id(
+        &self,
+        chat_id: &str,
+        backend_id: &str,
+        occurrence: u32,
+        emitted: &str,
+    ) -> String {
+        if self.is_client_search(emitted) {
+            return backend_id.to_owned();
+        }
+        let (name, namespace, _) = self.tool_identity(emitted);
+        let item_id = tool_call_item_id(chat_id, backend_id, occurrence);
+        self.public_call_id(
+            &item_id,
+            backend_id.to_owned(),
+            emitted,
+            &name,
+            namespace.is_some(),
+        )
+    }
+
     pub(super) fn tool_output(
         &self,
         item_id: String,
@@ -672,16 +735,7 @@ impl ResponseParams {
             )?);
         }
         let (name, namespace, custom) = self.tool_identity(emitted);
-        let call_id = match namespace {
-            // Positional tool replay needs the exact spelling emitted by the model.
-            // Only synthesize IDs for deployments that opt into spelling preservation.
-            Some(_) if self.preserve_tool_spelling && emitted == name => {
-                format!("{BARE_TOOL_CALL_ID_PREFIX}{item_id}")
-            }
-            // Derive the replacement from the item so all SSE snapshots agree.
-            Some(_) if bare_tool_item_id(&call_id).is_some() => format!("call_{item_id}"),
-            _ => call_id,
-        };
+        let call_id = self.public_call_id(&item_id, call_id, emitted, &name, namespace.is_some());
         if custom {
             let input = if (arguments.is_empty() && status == OutputStatus::InProgress)
                 || (status == OutputStatus::Incomplete
