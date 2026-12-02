@@ -281,6 +281,8 @@ def test_runtime_config_publishes_supported_disagg_capabilities(
         max_prefill_tokens=None,
         page_size=16,
         reasoning_parser="kimi_k3",
+        enable_mixed_chunk=False,
+        chunked_prefill_size=256,
         skip_tokenizer_init=False,
         speculative_algorithm="NONE",
         speculative_num_steps=None,
@@ -335,6 +337,7 @@ def test_runtime_config_publishes_supported_disagg_capabilities(
         TOKEN_BUDGET_RUNTIME_KEY in runtime_config.runtime_data
     ) is runtime_supported
     capability = register.DISAGG_PREFILL_CANCEL_ANYTIME_V1
+    assert json.loads(runtime_config.runtime_data["enable_mixed_chunk"]) is False
     assert (capability in runtime_config.runtime_data) is capability_expected
     if capability_expected:
         assert json.loads(runtime_config.runtime_data[capability]) is True
@@ -408,8 +411,12 @@ def test_hicache_write_through_ignores_fully_overlapped_host_pool():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("multimodal", "transformers", "chunking_enabled"),
+    [(False, True, True), (True, False, True), (True, True, False)],
+)
 async def test_hicache_publish_failure_preserves_core_capacity(
-    register, monkeypatch, caplog
+    register, monkeypatch, caplog, multimodal, transformers, chunking_enabled
 ):
     server_args = SimpleNamespace(
         allow_auto_truncate=False,
@@ -419,6 +426,8 @@ async def test_hicache_publish_failure_preserves_core_capacity(
         max_prefill_tokens=None,
         page_size=16,
         speculative_algorithm="NONE",
+        enable_mixed_chunk=True,
+        chunked_prefill_size=256,
         speculative_num_steps=None,
     )
     dynamo_args = register.DynamoConfig()
@@ -430,6 +439,7 @@ async def test_hicache_publish_failure_preserves_core_capacity(
     engine = SimpleNamespace(
         _scheduler_init_result=SimpleNamespace(scheduler_infos=[scheduler_info]),
         tokenizer_manager=SimpleNamespace(
+            model_config=SimpleNamespace(is_multimodal=multimodal),
             context_len=4096,
             validate_total_tokens=True,
             num_reserved_tokens=4,
@@ -449,6 +459,11 @@ async def test_hicache_publish_failure_preserves_core_capacity(
     monkeypatch.setattr(register, "_get_mooncake_runtime_data", lambda _: None)
     monkeypatch.setattr(register, "runtime_capacity", lambda *_: capacity)
 
+    monkeypatch.setattr(
+        register,
+        "_uses_transformers_model",
+        lambda _: transformers,
+    )
     original_set = register.ModelRuntimeConfig.set_engine_specific
 
     def fail_hicache_publish(self, key, value):
@@ -464,6 +479,15 @@ async def test_hicache_publish_failure_preserves_core_capacity(
 
     assert runtime_config.total_kv_blocks == 64
     assert runtime_config.max_num_batched_tokens == 1024
+    assert (
+        json.loads(runtime_config.runtime_data["enable_mixed_chunk"])
+        is chunking_enabled
+    )
+    if chunking_enabled:
+        assert json.loads(runtime_config.runtime_data["prefill_chunk_size"]) == 256
+    else:
+        assert json.loads(runtime_config.runtime_data["prefill_chunk_size"]) == 0
+    assert json.loads(runtime_config.runtime_data["prefill_page_size"]) == 16
     assert json.loads(runtime_config.runtime_data[TOKEN_BUDGET_RUNTIME_KEY]) == {
         "combined_limit": 4092,
         "reject_prompt_overflow": True,

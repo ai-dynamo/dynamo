@@ -622,6 +622,13 @@ def _get_token_budget(engine: sgl.Engine, server_args: ServerArgs) -> TokenBudge
     )
 
 
+def _uses_transformers_model(model_config) -> bool:
+    from sglang.srt.configs.model_config import ModelImpl
+    from sglang.srt.model_loader.utils import get_resolved_model_impl
+
+    return get_resolved_model_impl(model_config) == ModelImpl.TRANSFORMERS
+
+
 async def get_runtime_config(
     engine: Optional[sgl.Engine],
     server_args: ServerArgs,
@@ -761,6 +768,33 @@ async def get_runtime_config(
 
     if _eagle_enabled_for(server_args.speculative_algorithm):
         runtime_config.enable_eagle = True
+
+    chunk_size = server_args.chunked_prefill_size or 0
+    model_config = getattr(
+        getattr(engine, "tokenizer_manager", None), "model_config", None
+    )
+    if (
+        chunk_size > 0
+        and model_config is not None
+        and getattr(model_config, "is_multimodal", False)
+        and _uses_transformers_model(model_config)
+    ):
+        # SGLang disables chunking for multimodal Transformers workers.
+        chunk_size = 0
+    mixed_chunk = server_args.enable_mixed_chunk and chunk_size > 0
+    runtime_config.set_engine_specific("enable_mixed_chunk", json.dumps(mixed_chunk))
+    runtime_config.set_engine_specific(
+        "prefill_chunk_size", json.dumps(max(0, chunk_size))
+    )
+    page_size = getattr(server_args, "page_size", None)
+    if type(page_size) is int and page_size > 0:
+        from sglang.srt.utils import is_hip
+
+        # Keep existing pricing on ROCm, whose scheduler can use exact chunk fill.
+        if not is_hip():
+            runtime_config.set_engine_specific(
+                "prefill_page_size", json.dumps(page_size)
+            )
 
     spec_decode_runtime_data = get_spec_decode_runtime_data(server_args)
     if spec_decode_runtime_data is not None:
