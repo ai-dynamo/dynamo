@@ -48,11 +48,18 @@ func newGroveMultinodePod(name, component, replicaIdx string, mainRestarts, side
 	}
 }
 
-func newCascadeTestDGD(components ...nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) *nvidiacomv1beta1.DynamoGraphDeployment {
+func newCascadeTestDGD(optIn bool, components ...nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) *nvidiacomv1beta1.DynamoGraphDeployment {
+	var annotations map[string]string
+	if optIn {
+		annotations = map[string]string{
+			commonconsts.KubeAnnotationGroveRecreateGroupOnPodRestart: commonconsts.KubeLabelValueTrue,
+		}
+	}
 	return &nvidiacomv1beta1.DynamoGraphDeployment{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      cascadeTestDGDName,
-			Namespace: cascadeTestNamespace,
+			Name:        cascadeTestDGDName,
+			Namespace:   cascadeTestNamespace,
+			Annotations: annotations,
 		},
 		Spec: nvidiacomv1beta1.DynamoGraphDeploymentSpec{
 			Components: components,
@@ -79,8 +86,8 @@ func newGroveMultinodeRestartTestReconciler(now time.Time, objs ...client.Object
 }
 
 func TestGroveMultinodeRestart_DeletesOnlyAffectedGroup(t *testing.T) {
-	t.Log("Build a 3-node DGD worker component with two replicas and a standalone Frontend")
-	dgd := newCascadeTestDGD(nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+	t.Log("Build an opted-in 3-node DGD worker component with two replicas and a standalone Frontend")
+	dgd := newCascadeTestDGD(true, nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
 		ComponentName: "worker",
 		Multinode:     &nvidiacomv1beta1.MultinodeSpec{NodeCount: 3},
 	})
@@ -116,9 +123,42 @@ func TestGroveMultinodeRestart_DeletesOnlyAffectedGroup(t *testing.T) {
 	assert.ElementsMatch(t, []string{"wkr-1-ldr", "frontend-0"}, names)
 }
 
+func TestGroveMultinodeRestart_DisabledByDefaultUnlessOptedIn(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+	}{
+		{name: "no annotation"},
+		{name: "explicit false", annotations: map[string]string{commonconsts.KubeAnnotationGroveRecreateGroupOnPodRestart: "false"}},
+		{name: "unrecognized value", annotations: map[string]string{commonconsts.KubeAnnotationGroveRecreateGroupOnPodRestart: "yes"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Build a 2-node DGD without a valid opt-in annotation")
+			dgd := newCascadeTestDGD(false, nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+				ComponentName: "worker",
+				Multinode:     &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2},
+			})
+			dgd.Annotations = tc.annotations
+			leader := newGroveMultinodePod("wkr-0-ldr", "worker", "0", 1, 0)
+			worker := newGroveMultinodePod("wkr-0-wkr", "worker", "0", 0, 0)
+
+			t.Log("Reconcile the restarted leader and verify both pods remain untouched")
+			r, c, _ := newGroveMultinodeRestartTestReconciler(time.Unix(1000, 0), dgd, leader, worker)
+			res, err := r.Reconcile(context.Background(), ctrl.Request{Name: leader.Name, Namespace: cascadeTestNamespace})
+			require.NoError(t, err)
+			assert.Equal(t, ctrl.Result{}, res)
+
+			var remaining corev1.PodList
+			require.NoError(t, c.List(context.Background(), &remaining, client.InNamespace(cascadeTestNamespace)))
+			assert.Len(t, remaining.Items, 2)
+		})
+	}
+}
+
 func TestGroveMultinodeRestart_SkipsStandaloneGMSFailoverAndLPX(t *testing.T) {
-	t.Log("Build non-eligible PCSG components: standalone inter-pod GMS, failover GMS, and LPX")
+	t.Log("Build opted-in DGD with non-eligible PCSG components: standalone inter-pod GMS, failover GMS, and LPX")
 	dgd := newCascadeTestDGD(
+		true,
 		nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
 			ComponentName: "gms-standalone",
 			Experimental: &nvidiacomv1beta1.ExperimentalSpec{
@@ -160,8 +200,8 @@ func TestGroveMultinodeRestart_SkipsStandaloneGMSFailoverAndLPX(t *testing.T) {
 }
 
 func TestGroveMultinodeRestart_CooldownThrottlesRepeatedCascades(t *testing.T) {
-	t.Log("Cascade a 2-node group on its first restart")
-	dgd := newCascadeTestDGD(nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+	t.Log("Cascade an opted-in 2-node group on its first restart")
+	dgd := newCascadeTestDGD(true, nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
 		ComponentName: "worker",
 		Multinode:     &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2},
 	})

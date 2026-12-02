@@ -53,7 +53,8 @@ const (
 	// KubeAnnotationGroveUpdateStrategy temporarily exposes the Grove
 	// PodCliqueSet update strategy while the long-term DGD API is settled.
 	// Accepted values are defined by dynamo.ParseGroveUpdateStrategy.
-	KubeAnnotationGroveUpdateStrategy = "nvidia.com/grove-update-strategy"
+	KubeAnnotationGroveUpdateStrategy            = "nvidia.com/grove-update-strategy"
+	KubeAnnotationGroveRecreateGroupOnPodRestart = "nvidia.com/grove-recreate-group-on-pod-restart"
 
 	// KubeAnnotationIstioSidecarInject is the standard Istio annotation that
 	// controls whether the mutating webhook injects an istio-proxy sidecar into

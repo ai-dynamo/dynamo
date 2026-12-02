@@ -127,6 +127,16 @@ func (r *groveMultinodeRestartReconciler) isMultinodeCascadeComponent(ctx contex
 		return false, nil
 	}
 
+	optIn, hasOptIn := dgd.Annotations[commonconsts.KubeAnnotationGroveRecreateGroupOnPodRestart]
+	if !hasOptIn || optIn == "false" {
+		return false, nil
+	}
+	if optIn != commonconsts.KubeLabelValueTrue {
+		log.FromContext(ctx).Info("ignoring unrecognized Grove multinode restart cascade annotation value",
+			"dgd", dgdName, "annotation", commonconsts.KubeAnnotationGroveRecreateGroupOnPodRestart, "value", optIn)
+		return false, nil
+	}
+
 	for i := range dgd.Spec.Components {
 		comp := &dgd.Spec.Components[i]
 		if comp.ComponentName != componentName {
