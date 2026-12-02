@@ -18,7 +18,6 @@ dynamo-fpm = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }
 dynamo-kv-events = { workspace = true }
 dynamo-mocker = { workspace = true, features = ["zmq-events"] }
-dynamo-preprocessor = { workspace = true }
 dynamo-runtime = { workspace = true }
 
 # published

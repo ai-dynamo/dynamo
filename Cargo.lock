@@ -3411,7 +3411,6 @@ dependencies = [
  "dynamo-kv-events",
  "dynamo-kv-hashing",
  "dynamo-mocker",
- "dynamo-preprocessor",
  "dynamo-protocols 10.0.1",
  "dynamo-router-host",
  "dynamo-runtime",

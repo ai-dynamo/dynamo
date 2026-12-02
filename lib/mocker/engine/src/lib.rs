@@ -1,10 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Mocker module - runtime integration for the mock scheduler.
-//!
-//! The core mocker logic lives in the `dynamo-mocker` crate.
-//! This module provides the runtime-dependent engine wrapper.
+//! Runtime integration for the mock scheduler: the token engine that serves `dynamo-mocker`'s
+//! scheduler on a Dynamo endpoint. The core mocker logic lives in the `dynamo-mocker` crate.
 
 mod handoff;
 mod metrics;
@@ -39,7 +37,6 @@ use dynamo_mocker::services::bootstrap::{
     ParticipantRegistration, connect_to_prefill,
 };
 use dynamo_mocker::services::zmq_events::ZmqKvEventSink;
-use dynamo_preprocessor::backend::ExecutionContext;
 use dynamo_protocols::types::{CompletionUsage, PromptTokensDetails};
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::error::{DynamoError, ErrorType};
@@ -49,7 +46,9 @@ use dynamo_runtime::protocols::maybe_error::MaybeError;
 use dynamo_runtime::{
     component::Endpoint,
     engine::{AsyncEngineContext, AsyncEngineContextProvider},
-    pipeline::{AsyncEngine, Error, ManyOut, ResponseStream, SingleIn, async_trait},
+    pipeline::{
+        AsyncEngine, Error, ManyOut, ResponseStream, ServerStreamingEngine, SingleIn, async_trait,
+    },
     traits::DistributedRuntimeProvider,
 };
 use futures::StreamExt;
@@ -68,6 +67,9 @@ use self::handoff::{
 use self::metrics::{DynamoLabelValues, NativeMockerMetrics};
 
 pub const MOCKER_COMPONENT: &str = "mocker";
+
+/// The engine the mocker serves: preprocessed requests in, a stream of annotated engine output out.
+pub type ExecutionContext = ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>;
 
 #[derive(Debug, Clone, Deserialize)]
 struct ResponseReplayTraceRow {
