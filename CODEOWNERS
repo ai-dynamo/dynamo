@@ -73,6 +73,7 @@
 /examples/chat_templates/                                                                               @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend-protocols/src/                                                                            @ai-dynamo/dynamo-frontend-codeowners
 /lib/generate-format-catalog/                                                                           @ai-dynamo/dynamo-frontend-codeowners
+/benchmarks/tool_schema_replay/                                                                         @ai-dynamo/dynamo-frontend-codeowners
 /components/src/dynamo/frontend/                                                                        @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend-protocols/src/lib.rs                                                                      @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend-protocols/src/openai/                                                                     @ai-dynamo/dynamo-frontend-codeowners
