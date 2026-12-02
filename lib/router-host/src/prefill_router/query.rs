@@ -159,7 +159,7 @@ mod tests {
     use super::*;
     use crate::{
         KvRouter, RoutingHost,
-        prefill_router::{PrefillBinding, endpoints::TestEndpointProvider},
+        prefill_router::{PrefillBinding, provider::TestEndpointProvider},
     };
     use dynamo_frontend_protocols::worker::{
         FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest,

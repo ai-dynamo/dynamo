@@ -29,9 +29,25 @@ pub struct PrefillWorkerInfo {
     /// room.
     pub data_parallel_size: Option<u32>,
     /// Whether this worker advertises `DISAGG_PREFILL_CANCEL_ANYTIME_V1`.
-    pub cancel_anytime: bool,
+    pub supports_cancel_anytime: bool,
     /// The topology constraints decode must satisfy to receive this prefill worker's KV.
     pub kv_transfer_constraints: Option<RoutingConstraints>,
+}
+
+/// What [`PrefillEndpointProvider::kv_chooser_for_with_policy_and_client`] needs to build the
+/// `KvRouter` of one prefill worker set.
+pub struct PrefillKvRouterArgs {
+    pub client: Client,
+    pub kv_cache_block_size: u32,
+    pub policy: SelectionPolicySource,
+    pub kv_router_config: Option<KvRouterConfig>,
+    pub prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+    pub worker_role: Option<WorkerType>,
+    pub metric_worker_type: &'static str,
+    pub model_name: Option<String>,
+    pub is_eagle: bool,
+    pub scheduler_load: SchedulerLoadSender,
+    pub cancellation_token: CancellationToken,
 }
 
 /// The per-endpoint state a prefill worker set shares with every other router of its endpoint,
@@ -59,21 +75,10 @@ pub trait PrefillEndpointProvider: Send + Sync {
         worker_id: WorkerId,
     ) -> anyhow::Result<PrefillWorkerInfo>;
 
-    /// Build the `KvRouter` of the worker set behind `client`.
-    #[allow(clippy::too_many_arguments)]
+    /// Build the `KvRouter` of the worker set behind `args.client`.
     async fn kv_chooser_for_with_policy_and_client(
         &self,
-        client: Client,
-        kv_cache_block_size: u32,
-        policy: SelectionPolicySource,
-        kv_router_config: Option<KvRouterConfig>,
-        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-        worker_role: Option<WorkerType>,
-        metric_worker_type: &'static str,
-        model_name: Option<String>,
-        is_eagle: bool,
-        scheduler_load: SchedulerLoadSender,
-        cancellation_token: CancellationToken,
+        args: PrefillKvRouterArgs,
     ) -> anyhow::Result<Arc<KvRouter>>;
 }
 
@@ -108,18 +113,21 @@ impl PrefillEndpointProvider for TestEndpointProvider {
 
     async fn kv_chooser_for_with_policy_and_client(
         &self,
-        client: Client,
-        kv_cache_block_size: u32,
-        policy: SelectionPolicySource,
-        kv_router_config: Option<KvRouterConfig>,
-        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-        worker_role: Option<WorkerType>,
-        metric_worker_type: &'static str,
-        model_name: Option<String>,
-        is_eagle: bool,
-        scheduler_load: SchedulerLoadSender,
-        cancellation_token: CancellationToken,
+        args: PrefillKvRouterArgs,
     ) -> anyhow::Result<Arc<KvRouter>> {
+        let PrefillKvRouterArgs {
+            client,
+            kv_cache_block_size,
+            policy,
+            kv_router_config,
+            prefill_load_estimator,
+            worker_role,
+            metric_worker_type,
+            model_name,
+            is_eagle,
+            scheduler_load,
+            cancellation_token,
+        } = args;
         use dynamo_runtime::traits::DistributedRuntimeProvider;
         let endpoint = client.endpoint.clone();
         let runtime_configs = self.get_or_create_runtime_config_watcher(&endpoint).await?;

@@ -68,7 +68,7 @@ use dynamo_model_card::{
 };
 use dynamo_router_host::{
     KvRouter, SelectionPolicySource,
-    prefill_router::{PrefillEndpointProvider, PrefillWorkerInfo},
+    prefill_router::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo},
     worker_set_target::WorkerSetTarget,
 };
 use dynamo_router_protocol::worker_type::WorkerType;
@@ -2974,7 +2974,8 @@ impl ModelManager {
         Ok(PrefillWorkerInfo {
             disaggregated_endpoint: config.disaggregated_endpoint.clone(),
             data_parallel_size: Some(config.data_parallel_size),
-            cancel_anytime: config.supports_runtime_capability(DISAGG_PREFILL_CANCEL_ANYTIME_V1),
+            supports_cancel_anytime: config
+                .supports_runtime_capability(DISAGG_PREFILL_CANCEL_ANYTIME_V1),
             kv_transfer_constraints,
         })
     }
@@ -3072,18 +3073,21 @@ impl PrefillEndpointProvider for ModelManager {
 
     async fn kv_chooser_for_with_policy_and_client(
         &self,
-        client: Client,
-        kv_cache_block_size: u32,
-        policy: SelectionPolicySource,
-        kv_router_config: Option<KvRouterConfig>,
-        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
-        worker_role: Option<WorkerType>,
-        metric_worker_type: &'static str,
-        model_name: Option<String>,
-        is_eagle: bool,
-        scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
-        cancellation_token: CancellationToken,
+        args: PrefillKvRouterArgs,
     ) -> anyhow::Result<Arc<KvRouter>> {
+        let PrefillKvRouterArgs {
+            client,
+            kv_cache_block_size,
+            policy,
+            kv_router_config,
+            prefill_load_estimator,
+            worker_role,
+            metric_worker_type,
+            model_name,
+            is_eagle,
+            scheduler_load,
+            cancellation_token,
+        } = args;
         ModelManager::kv_chooser_for_with_policy_and_client(
             self,
             client,
@@ -3542,7 +3546,7 @@ mod tests {
                 bootstrap_port: Some(9001),
             })
         );
-        assert!(!info.cancel_anytime);
+        assert!(!info.supports_cancel_anytime);
         assert!(info.kv_transfer_constraints.is_none());
 
         let unknown = manager.prefill_worker_info(&endpoint_id, 8).unwrap();
@@ -3575,7 +3579,7 @@ mod tests {
             manager
                 .prefill_worker_info(&endpoint_id, 7)
                 .unwrap()
-                .cancel_anytime
+                .supports_cancel_anytime
         );
         for (endpoint, worker_id) in [(&endpoint_id, 8), (&endpoint_id, 9), (&missing_endpoint, 7)]
         {
@@ -3583,7 +3587,7 @@ mod tests {
                 !manager
                     .prefill_worker_info(endpoint, worker_id)
                     .unwrap()
-                    .cancel_anytime
+                    .supports_cancel_anytime
             );
         }
     }
