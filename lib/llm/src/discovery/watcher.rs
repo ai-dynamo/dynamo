@@ -24,10 +24,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     backend::Backend,
-    discovery::{LoadThresholdHandle, NamedWorkers, RuntimeConfigWatch, WorkerSet},
+    discovery::{NamedWorkers, WorkerSet},
     entrypoint::{self, ChatEngineFactoryCallback},
-    kv_router::plugins::RouterPluginBuilder,
-    kv_router::{EncoderRouter, PrefillRouter, RouterLoadSource, RoutingLoadContext, role_routing},
+    kv_router::{EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, role_routing},
     preprocessor::OpenAIPreprocessor,
     worker_type::WorkerType,
 };
