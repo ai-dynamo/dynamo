@@ -283,7 +283,8 @@ impl Choice {
             if stop.is_none() {
                 stop = flush_stop;
             }
-            if let Some(stop) = stop {
+            // A local stop must not hide the worker's failure or cancellation.
+            if let Some(stop) = stop.filter(|_| successful) {
                 let (reason, detail) = stop.reasons();
                 data.finish_reason = Some(reason);
                 data.stop_reason = detail;
@@ -505,6 +506,62 @@ mod tests {
             terminal.stop_reason,
             Some(dynamo_protocols::types::StopReason::String("ox".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn worker_failures_survive_local_stops_in_stream_and_unary() {
+        use crate::protocols::openai::{
+            DeltaGeneratorExt, ParsingOptions, chat_completions::aggregator::DeltaAggregator,
+        };
+        use dynamo_runtime::{engine::AsyncEngineContextProvider, pipeline::Context};
+
+        for reason in [
+            FinishReason::Error("worker failed".into()),
+            FinishReason::Cancelled,
+        ] {
+            // Model EOS, interaction close, and a stop string inside one token.
+            for tokens in [vec![1], vec![248], vec![35791]] {
+                let (config, _) = setup(json!({}), &["ox"]);
+                let source = futures::stream::iter([Annotated::from_data(BackendOutput {
+                    token_ids: tokens.clone(),
+                    finish_reason: Some(reason.clone()),
+                    ..Default::default()
+                })]);
+                let outputs: Vec<_> = parse_stream(source, config, Context::new(()).context())
+                    .collect()
+                    .await;
+                assert_eq!(outputs.len(), 1);
+                let terminal = outputs[0].data.as_ref().unwrap();
+                assert_eq!(terminal.finish_reason.as_ref(), Some(&reason), "{tokens:?}");
+                assert!(terminal.stop_reason.is_none(), "{tokens:?}");
+
+                if matches!(reason, FinishReason::Error(_)) {
+                    let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+                        "model":"neutral", "messages":[{"role":"user", "content":"go"}]
+                    }))
+                    .unwrap();
+                    let mut generator = request.response_generator("test".into());
+                    let parsed: Vec<_> = outputs
+                        .into_iter()
+                        .map(|item| {
+                            item.map_data(|data| {
+                                generator
+                                    .choice_from_postprocessor(data)
+                                    .map_err(|error| error.to_string())
+                            })
+                        })
+                        .collect();
+                    assert!(parsed.iter().any(|item| item.error.is_some()));
+                    let error = DeltaAggregator::apply(
+                        futures::stream::iter(parsed),
+                        ParsingOptions::new(Some("ergo".into()), Some("ergo".into())),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(error.to_string().contains("worker failed"), "{error}");
+                }
+            }
+        }
     }
 
     #[test]

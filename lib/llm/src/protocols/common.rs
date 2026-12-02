@@ -474,7 +474,10 @@ pub struct SamplingOptions {
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct GuidedDecodingOptions {
     /// If specified, the output will follow the JSON schema. Can be a string, an object, or null.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_guided_json"
+    )]
     pub json: Option<serde_json::Value>,
 
     /// If specified, the output will follow the regex pattern. Can be a string or null.
@@ -504,6 +507,90 @@ pub struct GuidedDecodingOptions {
         serialize_with = "serialize_structural_tag"
     )]
     pub structural_tag: Option<serde_json::Value>,
+}
+
+fn serialize_guided_json<S>(
+    value: &Option<serde_json::Value>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if serializer.is_human_readable() {
+        value.serialize(serializer)
+    } else {
+        value.as_ref().map(NativeGuidedJson).serialize(serializer)
+    }
+}
+
+/// Preserve the schema object expected by N-2 Python workers, whose JSON
+/// consumers do not all accept an opaque string. Serialize actual Number
+/// variants as native scalars rather than arbitrary_precision's private
+/// structs; ordinary user maps, including marker-shaped maps, stay maps.
+struct NativeGuidedJson<'a>(&'a serde_json::Value);
+
+impl Serialize for NativeGuidedJson<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::{Error, SerializeMap, SerializeSeq};
+
+        match self.0 {
+            serde_json::Value::Number(number) => {
+                if let Some(value) = number.as_i64() {
+                    serializer.serialize_i64(value)
+                } else if let Some(value) = number.as_u64() {
+                    serializer.serialize_u64(value)
+                } else if let Some(value) = number.as_f64().filter(|value| value.is_finite())
+                    && normalized_json_decimal(&number.to_string())
+                        == normalized_json_decimal(&value.to_string())
+                {
+                    serializer.serialize_f64(value)
+                } else {
+                    Err(S::Error::custom(format!(
+                        "guided_decoding.json number {number} cannot be represented exactly by the binary request codec"
+                    )))
+                }
+            }
+            serde_json::Value::Array(values) => {
+                let mut seq = serializer.serialize_seq(Some(values.len()))?;
+                for value in values {
+                    seq.serialize_element(&NativeGuidedJson(value))?;
+                }
+                seq.end()
+            }
+            serde_json::Value::Object(values) => {
+                let mut map = serializer.serialize_map(Some(values.len()))?;
+                for (key, value) in values {
+                    map.serialize_entry(key, &NativeGuidedJson(value))?;
+                }
+                map.end()
+            }
+            value => value.serialize(serializer),
+        }
+    }
+}
+
+/// Compare decimal values without rounding either side through f64. Equivalent
+/// spellings such as 1.00 and 1e0 must remain usable with older workers.
+fn normalized_json_decimal(text: &str) -> Option<(bool, String, i64)> {
+    let negative = text.starts_with('-');
+    let text = text.strip_prefix('-').unwrap_or(text);
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{integer}{fraction}");
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    let significant = digits.trim_end_matches('0');
+    let exponent = exponent
+        .parse::<i64>()
+        .ok()?
+        .checked_sub(fraction.len().try_into().ok()?)?
+        .checked_add((digits.len() - significant.len()).try_into().ok()?)?;
+    Some((negative, significant.to_owned(), exponent))
 }
 
 /// Keep the grammar's JSON number semantics across non-JSON backend codecs.
@@ -899,6 +986,143 @@ impl From<CompletionContext> for PromptType {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn guided_json_wire_preserves_native_numbers_for_legacy_workers() {
+        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
+
+        // Typed numeric receivers expose the private-map bug; a Rust Value
+        // receiver would recognize Serde's marker and hide the wire corruption.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct BackendSchema {
+            minimum: i64,
+            maximum: u64,
+            multiple_of: f64,
+            items: BackendItems,
+            literal: std::collections::HashMap<String, String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct BackendItems {
+            min_items: u64,
+            #[serde(rename = "enum")]
+            values: Vec<u64>,
+        }
+        #[derive(Deserialize)]
+        struct BackendConstraint {
+            json: BackendSchema,
+        }
+
+        let schema = serde_json::json!({
+            "minimum": -7,
+            "maximum": 9007199254740993_u64,
+            "multipleOf": 0.1,
+            "items": {"minItems": 1, "enum": [1, 2]},
+            "literal": {"$serde_json::private::Number": "10"}
+        });
+        let opts = GuidedDecodingOptions {
+            json: Some(schema.clone()),
+            ..Default::default()
+        };
+        let codec = RequestPlanePayloadCodec::Msgpack;
+        let bytes = codec.encode(&opts).unwrap();
+        let decoded: BackendConstraint = codec.decode(&bytes).unwrap();
+        assert_eq!(decoded.json.minimum, -7);
+        assert_eq!(decoded.json.maximum, 9007199254740993);
+        assert_eq!(decoded.json.multiple_of, 0.1);
+        assert_eq!(decoded.json.items.min_items, 1);
+        assert_eq!(decoded.json.items.values, vec![1, 2]);
+        assert_eq!(decoded.json.literal["$serde_json::private::Number"], "10");
+        let mut into = Vec::new();
+        codec.encode_into(&opts, &mut into).unwrap();
+        assert_eq!(bytes, into);
+
+        // JSON already understands arbitrary_precision and keeps the same
+        // public object representation, including ordinary marker-shaped maps.
+        assert_eq!(
+            RequestPlanePayloadCodec::Json.encode(&opts).unwrap(),
+            format!(r#"{{"json":{}}}"#, serde_json::to_string(&schema).unwrap()).as_bytes()
+        );
+        assert_eq!(opts.json.as_ref(), Some(&schema));
+    }
+
+    #[test]
+    fn guided_json_wire_keeps_existing_strings_and_omits_absence() {
+        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
+
+        #[derive(Deserialize)]
+        struct BackendConstraint {
+            #[serde(default)]
+            json: Option<String>,
+        }
+
+        let text = r#"{"type":"integer","minimum":1}"#;
+        for value in [None, Some(serde_json::Value::String(text.to_owned()))] {
+            let opts = GuidedDecodingOptions {
+                json: value.clone(),
+                ..Default::default()
+            };
+            for codec in [
+                RequestPlanePayloadCodec::Json,
+                RequestPlanePayloadCodec::Msgpack,
+            ] {
+                let decoded: BackendConstraint =
+                    codec.decode(&codec.encode(&opts).unwrap()).unwrap();
+                assert_eq!(decoded.json.as_deref(), value.as_ref().map(|_| text));
+            }
+        }
+    }
+
+    #[test]
+    fn guided_json_wire_accepts_equivalent_float_spellings() {
+        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
+
+        #[derive(Deserialize)]
+        struct BackendConstraint {
+            json: Vec<f64>,
+        }
+
+        let opts = GuidedDecodingOptions {
+            json: Some(serde_json::from_str("[1.00,1e0,0.10,-0.0,1e20,1e-20]").unwrap()),
+            ..Default::default()
+        };
+        let codec = RequestPlanePayloadCodec::Msgpack;
+        let decoded: BackendConstraint = codec.decode(&codec.encode(&opts).unwrap()).unwrap();
+        assert_eq!(decoded.json, vec![1.0, 1.0, 0.1, -0.0, 1e20, 1e-20]);
+    }
+
+    #[test]
+    fn guided_json_wire_rejects_unrepresentable_numbers_without_rounding() {
+        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
+
+        for number in [
+            "340282366920938463463374607431768211473",
+            "18446744073709551616",
+            "0.123456789123456789",
+            "9007199254740993.0",
+            "1e-400",
+            "1e400",
+        ] {
+            let schema: serde_json::Value =
+                serde_json::from_str(&format!(r#"{{"minimum":{number}}}"#)).unwrap();
+            let opts = GuidedDecodingOptions {
+                json: Some(schema),
+                ..Default::default()
+            };
+            let error = RequestPlanePayloadCodec::Msgpack.encode(&opts).unwrap_err();
+            assert!(error.to_string().contains("guided_decoding.json number"));
+            assert!(error.to_string().contains("cannot be represented exactly"));
+            // The same arbitrary-precision document is intact on JSON transport.
+            assert_eq!(
+                String::from_utf8(RequestPlanePayloadCodec::Json.encode(&opts).unwrap()).unwrap(),
+                format!(
+                    r#"{{"json":{}}}"#,
+                    serde_json::to_string(opts.json.as_ref().unwrap()).unwrap()
+                )
+            );
+        }
+    }
 
     #[test]
     fn structural_tag_wire_preserves_numeric_grammar_and_literal_objects() {

@@ -202,8 +202,8 @@ class SGLangProcess(ManagedEngineProcessMixin):
             # consume ~7 GB during capture — must also be disabled for
             # multi-worker same-GPU tests to avoid OOM.
             if disable_cuda_graph:
-                command.append("--disable-cuda-graph")
-                command.append("--disable-piecewise-cuda-graph")
+                command.append("--disable-decode-cuda-graph")
+                command.append("--disable-prefill-cuda-graph")
 
             # Limit VRAM allocation (required for multi-worker on same GPU).
             # Prefer the token-cap form; see the SGLANG_ARGS comment.

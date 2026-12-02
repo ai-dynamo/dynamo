@@ -55,10 +55,16 @@ pub(crate) fn request(
     else {
         return Ok(None);
     };
-    let mut body = payload
-        .as_object()
-        .cloned()
-        .ok_or_else(|| client::invalid_arg("extra_args.sglang_tito must be a JSON object"))?;
+    let invalid_payload = || client::invalid_arg("extra_args.sglang_tito must be a JSON object");
+    let mut body = match payload {
+        // Native chat conversion protects sampling/grammar numbers by keeping
+        // its JSON opaque until it reaches the worker.
+        Value::String(encoded) => {
+            serde_json::from_str::<Map<String, Value>>(encoded).map_err(|_| invalid_payload())?
+        }
+        Value::Object(body) => body.clone(),
+        _ => return Err(invalid_payload()),
+    };
     if request.token_ids.is_empty() || request.prompt_embeds.is_some() {
         return Err(client::invalid_arg(
             "native SGLang Generate requires token input",
@@ -592,8 +598,8 @@ mod tests {
 
     use dynamo_backend_common::engine::RoutingHints;
     use dynamo_backend_common::{
-        BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext, OutputOptions,
-        PreprocessedRequest, SamplingOptions, StopConditions,
+        BackendError, BootstrapInfo, DisaggregationMode, ErrorType, FinishReason, GenerateContext,
+        OutputOptions, PreprocessedRequest, SamplingOptions, StopConditions,
     };
     use dynamo_sidecar_common::{GrpcEndpoint, HttpEndpoint};
     use futures::StreamExt;
@@ -832,6 +838,60 @@ mod tests {
     }
 
     #[test]
+    fn json_string_native_envelope_matches_object_for_text_and_disaggregation() {
+        let payload = json!({
+            "input_ids": [99], "rid": "stale", "stream": false,
+            "priority": 99, "routed_dp_rank": 99, "disagg_prefill_dp_rank": 99,
+            "bootstrap_host": "stale", "bootstrap_port": 1, "bootstrap_room": 2,
+            "sampling_params": {
+                "temperature": 0.001, "top_p": 1.0,
+                "max_new_tokens": 9, "min_new_tokens": 2,
+                "structural_tag": {"format": {"const": 9007199254740993_u64}}
+            },
+            "require_reasoning": true
+        });
+        let mut canonical = canonical_request();
+        canonical.routing = Some(RoutingHints {
+            priority: Some(-5),
+            prefill_dp_rank: Some(0),
+            lora_name: Some("selected-adapter".to_string()),
+            ..Default::default()
+        });
+        canonical.bootstrap_info = Some(BootstrapInfo {
+            bootstrap_host: "prefill".to_string(),
+            bootstrap_port: 5000,
+            bootstrap_room: 7,
+            ..Default::default()
+        });
+        for mode in [
+            DisaggregationMode::Aggregated,
+            DisaggregationMode::Prefill,
+            DisaggregationMode::Decode,
+        ] {
+            canonical.extra_args = Some(json!({"sglang_tito": payload}));
+            let object = request(&canonical, "actual-rid", mode, target(None, None))
+                .unwrap()
+                .unwrap();
+            canonical.extra_args = Some(json!({"sglang_tito": payload.to_string()}));
+            let encoded = request(&canonical, "actual-rid", mode, target(None, None))
+                .unwrap()
+                .unwrap();
+            assert_eq!(encoded.body, object.body, "{mode:?}");
+            assert_eq!(encoded.prefill_handoff, object.prefill_handoff, "{mode:?}");
+            assert_eq!(encoded.body["input_ids"], json!([1, 2, 3]));
+            assert_eq!(encoded.body["rid"], "actual-rid");
+            assert_eq!(encoded.body["stream"], true);
+            assert_eq!(encoded.body["priority"], -5);
+            assert_eq!(encoded.body["sampling_params"]["temperature"], 0.001);
+            assert_eq!(
+                encoded.body["sampling_params"]["structural_tag"],
+                payload["sampling_params"]["structural_tag"]
+            );
+            assert_eq!(encoded.body["require_reasoning"], true);
+        }
+    }
+
+    #[test]
     fn native_envelope_is_optional_and_requires_an_object_with_token_input() {
         let mut canonical = canonical_request();
         assert!(
@@ -844,7 +904,19 @@ mod tests {
             .unwrap()
             .is_none()
         );
-        for payload in [json!(null), json!([]), json!("invalid")] {
+        for payload in [
+            json!(null),
+            json!([]),
+            json!(true),
+            json!(7),
+            json!("invalid"),
+            json!("{"),
+            json!("[1]"),
+            json!("7"),
+            json!("true"),
+            json!("null"),
+            json!("\"{}\""),
+        ] {
             canonical.extra_args = Some(json!({"sglang_tito": payload}));
             let error = request(
                 &canonical,

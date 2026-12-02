@@ -244,42 +244,6 @@ pub(crate) struct PythonChatEngine {
     runtime_config: Arc<dynamo_llm::local_model::runtime_config::ModelRuntimeConfig>,
 }
 
-/// Deliver the frontend's JSON request without exposing Serde's number codec.
-///
-/// `pythonize` serializes nested `serde_json::Value` numbers as private marker
-/// maps when arbitrary precision is enabled. JSON preserves schema numbers,
-/// template arguments, and genuine marker-shaped user objects distinctly.
-/// This boundary belongs to in-process Python chat processors; worker request
-/// and response codecs retain their existing serialization contracts.
-fn python_chat_request(
-    py: Python<'_>,
-    request: &NvCreateChatCompletionRequest,
-    runtime_config: &dynamo_llm::local_model::runtime_config::ModelRuntimeConfig,
-) -> PyResult<Py<PyAny>> {
-    let to_py_error =
-        |error: serde_json::Error| pyo3::exceptions::PyValueError::new_err(error.to_string());
-    let mut value = request
-        .python_chat_processor_request_json(runtime_config)
-        .map_err(to_py_error)?;
-    if request.responses_tools.is_none() {
-        let object = value.as_object_mut().ok_or_else(|| {
-            pyo3::exceptions::PyTypeError::new_err("chat processor request must be an object")
-        })?;
-        if let Some(tools) = &request.chat_template_tools {
-            object.insert(
-                "chat_template_tools".to_owned(),
-                serde_json::to_value(tools.as_ref()).map_err(to_py_error)?,
-            );
-        }
-        // Named passthrough fields are deliberately omitted by Serialize.
-        for (key, value) in request.passthrough_extra_fields() {
-            object.insert(key.to_owned(), value.clone());
-        }
-    }
-    let json = serde_json::to_string(&value).map_err(to_py_error)?;
-    Ok(py.import("json")?.call_method1("loads", (json,))?.unbind())
-}
-
 #[async_trait::async_trait]
 impl
     AsyncEngine<
@@ -296,7 +260,27 @@ impl
         generate_python_stream(
             &self.engine,
             request,
-            move |py, request| python_chat_request(py, &request, &runtime_config),
+            move |py, request| {
+                // Ordinary Chat Completions retain direct typed serialization.
+                if request.responses_tools.is_none() {
+                    let object = pythonize(py, &request)?;
+                    // Named passthrough fields (`stop_token_ids`, ...) are not
+                    // serialized with the request; add them at the top level, as
+                    // the client sent them.
+                    let dict = object.cast::<PyDict>()?;
+                    if let Some(tools) = &request.chat_template_tools {
+                        dict.set_item("chat_template_tools", pythonize(py, tools.as_ref())?)?;
+                    }
+                    for (key, value) in request.passthrough_extra_fields() {
+                        dict.set_item(key, pythonize(py, value)?)?;
+                    }
+                    return Ok(object.unbind());
+                }
+                let value = request
+                    .python_chat_processor_request_json(&runtime_config)
+                    .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+                Ok(pythonize(py, &value)?.unbind())
+            },
             buffered_typed_response_stream::<NvCreateChatCompletionStreamResponse>,
         )
         .await
