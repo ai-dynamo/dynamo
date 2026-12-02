@@ -33,8 +33,8 @@ Vendored protobuf files go in the backend crate's `proto/` folder, as in
   as block size, context limit, parsers and model aliases. Do not add new
   calculations in the sidecar, where the copy goes stale when the engine
   changes. If the engine does not expose a value, add it to the engine's API.
-- **Shared behavior goes in `common/`; engine behavior stays in its crate.**
-  For SGLang, vLLM, TensorRT-LLM, LPX and Triton that crate is `lib/backends/<engine>`, not the sidecar crate.
+- **Shared sidecar behavior goes in `common/`; engine behavior stays in its crate.**
+  For SGLang, vLLM, TensorRT-LLM, LPX and Triton that crate is `lib/backends/<engine>`, not the sidecar crate. Code that several engines share goes in `dynamo-backend-common` (the engine connection is `dynamo_backend_common::transport`), not in `common/`: a backend crate cannot depend on `dynamo-sidecar-common`.
 
 ## Testing
 
