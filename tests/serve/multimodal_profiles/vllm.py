@@ -349,9 +349,10 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
     # Rust-frontend VLM coverage on `agg_router` (
     # MM-aware routing path). Each profile below adds the same smoke test
     # as Qwen3-VL-2B's agg_router (pre_merge), but on post_merge with the
-    # corresponding family (Qwen2.5-VL, Qwen2-VL). SINGLE_GPU=true packs both workers onto GPU 0 to match
-    # the gpu_1 single-GPU box. Initial VRAM profiles are estimates; the
-    # first post_merge run will surface real peaks and we'll tighten.
+    # corresponding family (Qwen2.5-VL, Qwen2-VL). SINGLE_GPU=true packs
+    # both workers onto GPU 0 to match the gpu_1 single-GPU box. Initial
+    # VRAM profiles are estimates; the first post_merge run will surface
+    # real peaks and we'll tighten.
     MultimodalModelProfile(
         name="Qwen/Qwen2.5-VL-3B-Instruct",
         short_name="qwen2.5-vl-3b",

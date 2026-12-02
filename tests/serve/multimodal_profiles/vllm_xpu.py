@@ -191,7 +191,7 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
         },
         extra_vllm_args=["--block-size", "16"],
     ),
-    # Rust-frontend VLM coverage on `agg_router` (Rust-frontend
+    # VLM coverage on `agg_router` (Rust-frontend
     # MM-aware routing path). Each profile below adds the same smoke test
     # as Qwen3-VL-2B's agg_router (pre_merge), but on post_merge with the
     # corresponding family (Qwen2.5-VL, Qwen2-VL) — Qwen-family coverage,

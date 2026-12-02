@@ -103,28 +103,16 @@ impl ImageRoutingBackend for DmmImageRoutingBackend {
         })
     }
 
-    fn validate_image_prompt(
-        &self,
-        token_ids: &[TokenIdType],
-        dimensions: &[(u32, u32)],
-    ) -> Result<()> {
+    fn validate_image_prompt(&self, token_ids: &[TokenIdType]) -> Result<()> {
         let Planner::Glm5Next(_) = &self.planner else {
             return Ok(());
         };
-        let mut placeholders = 0;
-        for &id in token_ids {
-            // GLM expands video frames with the image token, which this
-            // adapter cannot model.
-            anyhow::ensure!(
-                Some(id) != self.video_token_id,
-                "mm-routing: the prompt carries the GLM video placeholder"
-            );
-            placeholders += usize::from(id == self.image_token_id);
-        }
+        // GLM expands video frames with the image token, which this adapter
+        // cannot model.
         anyhow::ensure!(
-            placeholders == dimensions.len(),
-            "mm-routing: {placeholders} GLM image placeholders for {} images",
-            dimensions.len()
+            self.video_token_id
+                .is_none_or(|video_id| !token_ids.contains(&video_id)),
+            "mm-routing: the prompt carries the GLM video placeholder"
         );
         Ok(())
     }
@@ -426,23 +414,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn glm_layout_rejects_video_and_placeholder_count_mismatches() {
+    fn glm_layout_rejects_the_video_placeholder() {
         let dir = glm5_next_model_dir();
         let processor = counter("glm5_next", dir.path());
-        let dimensions = [(448, 448), (13, 15)];
         processor
-            .validate_image_prompt(
-                &[7, 154830, 154854, 154831, 8, 154830, 154854, 154831, 9],
-                &dimensions,
-            )
+            .validate_image_prompt(&[7, 154830, 154854, 154831, 8, 154830, 154854, 154831, 9])
             .unwrap();
-        for ids in [
-            vec![154854],
-            vec![154854, 154854, 154854],
-            vec![154854, 154855, 154854],
-        ] {
-            assert!(processor.validate_image_prompt(&ids, &dimensions).is_err());
-        }
+        assert!(
+            processor
+                .validate_image_prompt(&[154854, 154855, 154854])
+                .is_err()
+        );
     }
 
     #[test]

@@ -67,11 +67,7 @@ pub(super) trait ImageRoutingBackend: Send + Sync {
 
     /// Check model-specific layout constraints before expanding placeholders.
     /// The default applies no constraints.
-    fn validate_image_prompt(
-        &self,
-        _token_ids: &[TokenIdType],
-        _dimensions: &[(u32, u32)],
-    ) -> Result<()> {
+    fn validate_image_prompt(&self, _token_ids: &[TokenIdType]) -> Result<()> {
         Ok(())
     }
 
@@ -154,12 +150,8 @@ impl ImageRoutingProcessor {
         self.processor.count_tokens(width, height)
     }
 
-    pub(crate) fn validate_image_prompt(
-        &self,
-        token_ids: &[TokenIdType],
-        dimensions: &[(u32, u32)],
-    ) -> Result<()> {
-        self.processor.validate_image_prompt(token_ids, dimensions)
+    pub(crate) fn validate_image_prompt(&self, token_ids: &[TokenIdType]) -> Result<()> {
+        self.processor.validate_image_prompt(token_ids)
     }
 
     /// Return backend-exact image counts for one request. Nemotron shares the
@@ -313,7 +305,7 @@ impl RoutingTokens {
 }
 
 /// Resolve all routing-side token info from a model directory in a single
-/// pass. Reads `config.json` once for the image placeholder id, and
+/// pass. Reads `config.json` only for the Nemotron placeholder fallback, and
 /// `tokenizer_config.json` once for BOS. Replaces the
 /// in-`preprocessor.rs` `read_image_token_id_from_config` /
 /// `read_bos_token_from_config` helpers so config parsing lives next to
@@ -325,15 +317,13 @@ pub fn resolve_routing_tokens(
     model_dir: &Path,
     counter: Option<&ImageRoutingProcessor>,
 ) -> RoutingTokens {
-    let config = read_json(model_dir, "config.json");
     let tokenizer_config = read_json(model_dir, "tokenizer_config.json");
 
     let image_token_id = counter
         .and_then(ImageRoutingProcessor::placeholder_token_id)
         .or_else(|| {
-            config
-                .as_ref()
-                .and_then(|c| resolve_model_token_with_config(model_id, c))
+            let config = read_json(model_dir, "config.json")?;
+            resolve_model_token_with_config(model_id, &config)
         });
     let image_prompt_kind =
         image_token_id.and(counter.and_then(ImageRoutingProcessor::routing_prompt_kind));

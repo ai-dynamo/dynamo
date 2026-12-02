@@ -2125,11 +2125,10 @@ pub struct OpenAIPreprocessor {
     #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
     video_routing_processor: Option<mm_routing::VideoRoutingProcessor>,
     /// Image-placeholder token id the routing-side sequence fills per image.
-    /// Resolved from `config.json`'s `image_token_id` field when present,
-    /// otherwise falls back to the image processor's placeholder. This is the
-    /// id the backend's HF processor emits in the expanded sequence (the
-    /// per-patch token for Qwen-VL families), so block hashes align
-    /// bit-for-bit with the worker.
+    /// Resolved from the image counter's planner, else from Nemotron's
+    /// `img_context_token_id` in `config.json`. This is the id the backend's
+    /// HF processor emits in the expanded sequence (the per-patch token for
+    /// Qwen-VL families), so block hashes align bit-for-bit with the worker.
     ///
     /// `None` disables MM-aware routing for this model and the router falls
     /// back to text-prefix routing.
@@ -4896,7 +4895,9 @@ impl OpenAIPreprocessor {
                     target: "mm_routing",
                     "mm-routing: exact MM routing disabled because mm_processor_kwargs is non-empty"
                 );
-            } else if !mm_routing_entries.is_empty() && self.image_token_counter.is_some() {
+            } else if !mm_routing_entries.is_empty()
+                && (self.routing_image_token_id.is_some() || total_image_count == 0)
+            {
                 tracing::warn!(
                     target: "mm_routing",
                     resolved = mm_routing_entries.len(),
@@ -5074,7 +5075,7 @@ impl OpenAIPreprocessor {
                     return None;
                 }
             };
-            if let Err(error) = counter.validate_image_prompt(token_ids, &dimensions) {
+            if let Err(error) = counter.validate_image_prompt(token_ids) {
                 tracing::warn!(
                     target: "mm_routing",
                     model = counter.model_id(),
