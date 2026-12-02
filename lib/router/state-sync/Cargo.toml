@@ -54,6 +54,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 bytes = { workspace = true }
+dynamo-runtime = { workspace = true, features = ["testing"] }
 serial_test = "3"
 temp-env = { version = "0.3.6", features = ["async_closure"] }
 tempfile = { workspace = true }
