@@ -9,6 +9,7 @@ from contextlib import AsyncExitStack
 
 import pytest
 
+from dynamo.common.forward_pass_metrics import decode as decode_fpm
 from dynamo.llm import (
     FpmDirectPublisher,
     ModelInput,
@@ -212,6 +213,7 @@ async def _endpoint_fpm_reaches_planner_and_drives_scale_up():
         observations = tick_input.fpm_observations
         assert observations.decode is not None
         assert (worker_id, 0) in observations.decode
+        assert observations.decode[(worker_id, 0)].iteration_id is None
 
         scaling = PlannerScalingState(
             config,
@@ -282,6 +284,30 @@ async def _endpoint_fpm_reaches_planner_and_drives_scale_up():
                 break
         assert stale.decode is None
         assert stale.unavailable_reasons == {"decode": "stale_fpm"}
+
+        # An engine that reports its own idle state stops the publisher's idle
+        # heartbeat: past the 1 s heartbeat interval, the rank's latest frame
+        # is still the forward pass, not an idle frame.
+        complete.disable_idle_heartbeat()
+        complete.publish(
+            dp_rank=0,
+            scheduled_num_prefill_requests=0,
+            scheduled_sum_prefill_tokens=0,
+            scheduled_sum_prefill_kv_tokens=0,
+            scheduled_num_decode_requests=1,
+            scheduled_sum_decode_kv_tokens=200,
+            queued_num_prefill_requests=0,
+            queued_sum_prefill_tokens=0,
+            queued_num_decode_requests=0,
+            queued_sum_decode_kv_tokens=0,
+            wall_time_secs=0.01,
+            iteration_id=7,
+        )
+        await asyncio.sleep(1.2)
+        snapshot = provider._decode_fpm_sub.get_recent_stats_with_health().snapshot
+        latest = decode_fpm(snapshot[(missing_worker_id, 0)])
+        assert latest.iteration_id == 7
+        assert not latest.is_idle()
 
 
 def _publish_idle_fpm(publisher, rank):
