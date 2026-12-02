@@ -1007,8 +1007,8 @@ also works — pick whichever fits your shutdown semantics.
 
 ### Rust Step 3: Wire up CLI arguments
 
-Every backend's CLI shares a common base (`--namespace`, `--component`,
-`--endpoint`, etc.) provided by `dynamo_sidecar_common::CommonArgs`. Flatten that into your
+The shared worker flags (`--namespace`, `--component`, `--endpoint`, etc.)
+are in `dynamo_sidecar_common::CommonArgs`. Flatten that into your
 engine's `Args` struct and add your engine-specific flags.
 
 ```rust
