@@ -5,7 +5,7 @@ title: Planner
 subtitle: Match serving capacity to changing demand and use GPUs efficiently.
 ---
 
-NVIDIA Dynamo Planner adjusts the number of inference workers as demand changes.
+Planner adjusts the number of inference workers as demand changes.
 It adds capacity when workers are overloaded and removes capacity when demand
 falls. This helps you balance GPU use against response latency without manually
 resizing the deployment for every traffic change.
