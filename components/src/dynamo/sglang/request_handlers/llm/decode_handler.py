@@ -846,7 +846,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     ),
                     batched=_native_payload_is_batched(native_payload),
                 )
-                nvtx_stages.engine_start(sglang_request_id)
                 stream = self._native_generate_stream(
                     request,
                     native_payload,
@@ -855,6 +854,10 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     sglang_request_id,
                     priority,
                 )
+                # After validation: the returned generator dispatches to the
+                # engine on first iteration, so a rejected request opens no
+                # engine range.
+                nvtx_stages.engine_start(sglang_request_id)
                 if self.serving_mode == DisaggregationMode.DECODE:
                     request.pop("token_ids", None)
                     input_param.clear()

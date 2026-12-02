@@ -167,13 +167,26 @@ async def test_decode_handler_ranges_wrap_engine_call(
 
 
 @pytest.mark.asyncio
-async def test_decode_handler_closes_prepare_when_setup_fails(nvtx_log, monkeypatch):
+@pytest.mark.parametrize(
+    "request_body",
+    [
+        pytest.param({}, id="sglang"),
+        # The native /generate path validates inside _native_generate_stream, so
+        # first_output must open only after that call returns.
+        pytest.param(
+            {"extra_args": {"sglang_tito": {"sampling_params": {}}}}, id="native"
+        ),
+    ],
+)
+async def test_decode_handler_closes_prepare_when_setup_fails(
+    nvtx_log, monkeypatch, request_body
+):
     engine = _Engine(nvtx_log, [])
     handler = _decode_handler(engine, DisaggregationMode.DECODE, monkeypatch)
 
     # Disaggregated decode without bootstrap_info raises before the engine call.
     with pytest.raises(RuntimeError, match="bootstrap_info"):
-        async for _ in handler.generate({}, _context()):
+        async for _ in handler.generate(request_body, _context()):
             pass
 
     assert engine.log_at_call is None
