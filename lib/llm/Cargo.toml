@@ -14,7 +14,6 @@ description = "Dynamo LLM Library"
 [features]
 default = []
 
-testing-nixl = ["dynamo-preprocessor/testing-nixl"]
 # Forward the NVTX feature to dynamo-runtime (build with --features nvtx or dynamo-llm/nvtx)
 nvtx = ["dynamo-runtime/nvtx"]
 integration = ["dynamo-runtime/integration"]
@@ -71,10 +70,8 @@ dynamo-renderer = { workspace = true }
 anyhow = { workspace = true }
 dynamo-protocols = { workspace = true, features = ["protocol-schema"] }
 dynamo-decisions = { workspace = true }
-dynamo-parsers = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
-async-nats = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 derive_builder = { workspace = true }
@@ -96,11 +93,9 @@ tracing = { workspace = true }
 validator = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
-zmq = { workspace = true }
 
 
-blake3 = { version = "1.8", features = ["mmap", "rayon"] }
-rayon = "1"
+blake3 = { workspace = true }
 
 
 # input/text
@@ -144,21 +139,22 @@ reqwest = { workspace = true }
 base64 = { version = "0.22" }
 image = { version = "0.25", features = ["serde"] }
 
-# Publishers
-rmp-serde = "1.3"
-
 [dev-dependencies]
 dynamo-backend-common = { workspace = true, features = ["testing"] }
 dynamo-generate-format = { workspace = true, features = ["testing"] }
+dynamo-discovery = { workspace = true, features = ["testing"] }
 dynamo-frontend-protocols = { workspace = true, features = ["testing"] }
 dynamo-preprocessor = { workspace = true, features = ["testing"] }
-dynamo-state-sync = { workspace = true, features = ["testing"] }
-dynamo-router-host = { workspace = true, features = ["testing"] }
 dynamo-lora = { workspace = true, features = ["testing"] }
 dynamo-kv-router = { workspace = true, features = ["testing"] }
 dynamo-runtime = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 criterion = { version = "0.5", features = ["html_reports"] }
+dynamo-parsers = { workspace = true }
+async-nats = { workspace = true }
+rayon = "1"
+rmp-serde = { workspace = true }
+zmq = { workspace = true }
 hf-hub = { workspace = true, features = ["tokio", "rustls-tls", "ureq"] }
 reqwest = { workspace = true, features = ["http2"] }
 rcgen = { workspace = true }

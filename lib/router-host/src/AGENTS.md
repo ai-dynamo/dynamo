@@ -35,8 +35,9 @@ depend on is in [`../AGENTS.md`](../AGENTS.md).
   - `handoff.rs`: keeps prefill running while decode runs and reports prefill failures.
   - `conditional_bypass.rs`: conditional disaggregation's decision to skip remote prefill.
   - `query.rs`: `reserve_prefill_worker`, the prefill-only booking used by the Runtime EPP.
-  - `endpoints.rs`: `PrefillEndpointProvider`, the only way the prefill hop reaches the model
-    manager: per-worker runtime-config lookups and the `KvRouter` of the prefill worker set.
+  - `provider.rs`: `PrefillEndpointProvider`, the only way the prefill hop reaches the model
+    manager: one per-worker runtime-config lookup per request (`prefill_worker_info`) and the
+    `KvRouter` of the prefill worker set.
 - `encoder_router.rs`: `EncoderRouter`, the optional encode hop for multimodal inputs.
 - `worker_set_target.rs`: the worker set an encode or prefill hop targets, and the id its
   binding is keyed on. Discovery chooses the target.
@@ -68,7 +69,7 @@ The state these stages read is kept up to date by the crate `dynamo-state-sync`
   runtime configs.
 - `metrics.rs`: Prometheus metrics of the above.
 
-`lib/discovery/src/scheduler_load.rs` publishes the router's scheduler load for the Pool Relay.
+`lib/router-host/src/scheduler_load.rs` publishes the router's scheduler load for the Pool Relay.
 
 ## Guardrails
 
@@ -97,8 +98,8 @@ The state these stages read is kept up to date by the crate `dynamo-state-sync`
   does with the router-mode selectors of the remote indexer.
 - This crate does not depend on `dynamo-discovery` or `dynamo-llm`: not on the model catalog,
   `entrypoint`, `http` or the publisher, and not on `dynamo-pool-relay`. The catalog builds the routers and passes
-  in what they need from above: the model manager as `PrefillEndpointProvider`, and its
-  scheduler-load publisher as `SchedulerLoadPublisher`.
+  in what they need from above: the model manager as `PrefillEndpointProvider`. The router starts
+  its own scheduler-load publisher (`scheduler_load`).
 
 ## Performance
 

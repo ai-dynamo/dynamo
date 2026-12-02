@@ -78,7 +78,6 @@ areas:
   - lib/router/worker-selection/
   - lib/router-host/
   - lib/discovery/src/shared_cache.rs
-  - lib/discovery/src/scheduler_load.rs
   - lib/state-sync/src/indexer/
   - lib/state-sync/src/sequence.rs
   - lib/state-sync/src/sequence/
@@ -134,6 +133,7 @@ areas:
   - examples/backends/trtllm/
   - lib/mocker/servers/trtllm/
   - lib/sidecar/trtllm/
+  - lib/backends/trtllm/
 - label: backend-sglang
   github_team: '@ai-dynamo/dynamo-backend-sglang-codeowners'
   path_globs:
@@ -150,6 +150,7 @@ areas:
   - components/src/dynamo/triton/**
   - docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/triton/
   - lib/sidecar/triton/
+  - lib/backends/triton/
 - label: sidecar
   github_team: '@ai-dynamo/dynamo-sidecar-codeowners'
   path_globs:
@@ -164,11 +165,8 @@ areas:
   - lib/bindings/python/src/dynamo/nixl_connect/
   - lib/kv-hashing/
   - lib/memory/
-  - lib/memory/bin/
   - lib/memory/src/nixl.rs
   - lib/memory/src/nixl/
-  - lib/memory/src/numa/
-  - lib/memory/src/pool/
   - lib/tokens/
   - lib/tokens/docs/
   - tests/lmcache/
@@ -441,6 +439,7 @@ areas:
   - deploy/operator/internal/controller/lpx/
   - deploy/operator/internal/dynamo/lpx/
   - lib/sidecar/lpx/
+  - lib/backends/lpx/
 - label: gms
   github_team: '@ai-dynamo/dynamo-gms-codeowners'
   path_globs:
@@ -494,6 +493,8 @@ areas:
   - benchmarks/request_trace/README.md
   - benchmarks/request_trace/__init__.py
   - benchmarks/request_trace/convert_to_perfetto.py
+  - benchmarks/request_trace/nsys_request_timeline.py
+  - benchmarks/request_trace/tests/
   - benchmarks/request_trace/validate_convert_to_perfetto.py
   - benchmarks/router/
   - benchmarks/sin_load_generator/
@@ -1298,6 +1299,18 @@ shared:
 - glob: lib/backends/vllm/
   owners:
   - backend-vllm
+  - sidecar
+- glob: lib/backends/trtllm/
+  owners:
+  - backend-trtllm
+  - sidecar
+- glob: lib/backends/lpx/
+  owners:
+  - lpx
+  - sidecar
+- glob: lib/backends/triton/
+  owners:
+  - backend-triton
   - sidecar
 - glob: tests/serve/test_sidecar.py
   owners:

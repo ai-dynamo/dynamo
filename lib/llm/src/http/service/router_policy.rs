@@ -256,7 +256,7 @@ mod tests {
             let thresholds = LoadThresholdHandle::new(LoadThresholdConfig::default());
             let mut workers =
                 WorkerSet::new(namespace.into(), "checksum".into(), Default::default());
-            workers.load_thresholds = Some(thresholds.clone());
+            workers.set_load_thresholds(thresholds.clone());
             manager
                 .get_or_create_model(model)
                 .add_worker_set(namespace.into(), Arc::new(workers));
@@ -364,7 +364,7 @@ mod tests {
         let add = |model: &str, namespace: &str, thresholds: LoadThresholdHandle| {
             let mut workers =
                 WorkerSet::new(namespace.into(), "checksum".into(), Default::default());
-            workers.load_thresholds = Some(thresholds.clone());
+            workers.set_load_thresholds(thresholds.clone());
             manager
                 .get_or_create_model(model)
                 .add_worker_set(namespace.into(), Arc::new(workers));

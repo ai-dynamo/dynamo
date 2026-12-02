@@ -290,8 +290,8 @@ impl RequestLeaseManager {
     }
 
     pub(crate) fn replica_observer(&self) -> Arc<dyn ReplicaRequestLeaseObserver> {
-        // The scheduler actor owns slots and their observer. A strong manager reference
-        // here would keep the actor's own command sender alive through booking cleanup.
+        // The slot tracker owns its observer, and the manager's booking cleanup holds the
+        // tracker. A strong manager reference here would close that cycle.
         Arc::new(WeakRequestLeaseObserver {
             manager: Arc::downgrade(&self.inner),
         })

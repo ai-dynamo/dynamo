@@ -423,10 +423,12 @@ fn parse_file_format(value: &str) -> RequestTraceFileFormat {
     }
 }
 
+#[inline]
 pub fn policy() -> &'static RequestTracePolicy {
     POLICY.get_or_init(load_from_env)
 }
 
+#[inline]
 pub fn is_enabled() -> bool {
     policy().enabled
 }
@@ -439,6 +441,7 @@ pub(crate) fn mark_capture_inactive() {
     CAPTURE_STATE.store(CAPTURE_INACTIVE, Ordering::Release);
 }
 
+#[inline]
 pub(crate) fn capture_enabled() -> bool {
     let policy = policy();
     policy.enabled && CAPTURE_STATE.load(Ordering::Acquire) == CAPTURE_ACTIVE

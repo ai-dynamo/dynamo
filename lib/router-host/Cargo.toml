@@ -12,7 +12,7 @@ homepage.workspace = true
 repository.workspace = true
 
 [features]
-# Exports the test fixtures and test-only handles that dynamo-llm's tests reuse.
+# Exports the test-only handles that dynamo-discovery's tests use.
 testing = []
 
 [dependencies]

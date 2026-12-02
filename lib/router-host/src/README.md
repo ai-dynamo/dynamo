@@ -97,7 +97,7 @@ sequenceDiagram
     G->>L: output progress keeps the lease alive
     G->>L: stream end or error calls finish()
     L->>K: release the scheduler booking
-    K-->>L: acknowledgement (finish waits, drop does not)
+    K-->>L: release result (logged if it fails)
 ```
 
 Discovery builds the pipeline once per Decode or Aggregated worker set
@@ -197,8 +197,9 @@ releasing it.
    on. A `RoutePlan` (preview or plan path) holds this cleanup until dispatch.
 3. **Track.** At dispatch, `RequestGuard` takes ownership. The first output tokens mark prefill
    complete on the booking, and output progress keeps the lease alive.
-4. **Release.** Stream end, error, or drop releases the lease, which enqueues the scheduler
-   release. `finish()` waits for the scheduler to acknowledge it.
+4. **Release.** Stream end, error, or drop releases the lease, which frees the scheduler
+   booking on the releasing task before it returns (logging if it fails). `finish()` also
+   waits for the approximate-LRU lease release when the approximate indexer is on.
 5. **Expire.** The reaper scans once per active-request expiry interval with a second-chance
    clock: one scan marks an idle lease quiet and the next reclaims it. A lease is reclaimed one
    to two intervals after its last progress. With replica sync on, a second timer runs every

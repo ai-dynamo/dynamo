@@ -70,8 +70,8 @@ dynamo-runtime = { path = "../../runtime" }
 dynamo-pool-relay = { path = "../../pool-relay" }
 dynamo-discovery = { path = "../../discovery" }
 dynamo-router-host = { path = "../../router-host" }
-dynamo-preprocessor = { path = "../../preprocessor" }
 dynamo-lora = { path = "../../lora" }
+dynamo-preprocessor = { path = "../../preprocessor" }
 dynamo-state-sync = { path = "../../state-sync" }
 dynamo-frontend-protocols = { path = "../../frontend-protocols" }
 dynamo-model-card = { path = "../../model-card" }

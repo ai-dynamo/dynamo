@@ -52,7 +52,7 @@ async fn start_unified_replay(
     // card, just as discovery does for a deployed model.
     let mut workers =
         dynamo_discovery::WorkerSet::new("replay-workers".into(), "replay-checksum".into(), card);
-    workers.chat_engine = Some(Arc::new(UnifiedReplayEngine {
+    workers.set_chat_engine(Arc::new(UnifiedReplayEngine {
         preprocessor,
         native,
         arguments,

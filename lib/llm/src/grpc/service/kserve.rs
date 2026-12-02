@@ -978,7 +978,7 @@ mod readiness_gate_tests {
         let (_tx, rx) = tokio::sync::watch::channel(vec![1u64]);
         let mut ws = WorkerSet::new(namespace.to_string(), mdcsum.to_string(), card);
         ws.set_instance_watcher(rx);
-        ws.chat_engine = Some(Arc::new(
+        ws.set_chat_engine(Arc::new(
             dynamo_discovery::engines::StreamingEngineAdapter::new(
                 dynamo_discovery::engines::make_echo_engine(),
             ),

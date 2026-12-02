@@ -32,7 +32,7 @@ impl PrefillReservation {
         self.dp_rank
     }
 
-    /// Release this booking and wait for the scheduler to acknowledge it.
+    /// Release this booking and return the release's result.
     pub async fn release(mut self) -> Result<()> {
         if let Some(booking) = self.booking.take() {
             booking.release().await?;
@@ -46,10 +46,9 @@ impl PrefillRouter {
     ///
     /// If this future is dropped while queued, the scheduler retracts its
     /// pending admission. After success, the returned reservation owns the
-    /// exact scheduler booking and enqueues cleanup when dropped; explicit
-    /// release waits for that cleanup to be acknowledged. Built-in modes retain
-    /// their existing advisory selection semantics and return an untracked
-    /// reservation.
+    /// exact scheduler booking and frees it when dropped; explicit release
+    /// returns the release's result. Built-in modes retain their existing
+    /// advisory selection semantics and return an untracked reservation.
     #[expect(clippy::too_many_arguments)]
     pub async fn reserve_prefill_worker(
         &self,
@@ -160,7 +159,7 @@ mod tests {
     use super::*;
     use crate::{
         KvRouter, RoutingHost,
-        prefill_router::{PrefillBinding, endpoints::TestEndpointProvider},
+        prefill_router::{PrefillBinding, provider::TestEndpointProvider},
     };
     use dynamo_frontend_protocols::worker::{
         FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest,

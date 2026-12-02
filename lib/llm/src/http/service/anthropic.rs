@@ -760,9 +760,13 @@ async fn anthropic_messages(
     // Clients get `tool_use_id`s, not backend IDs; request traces record them.
     request.insert(
         dynamo_telemetry::request_trace::CLIENT_TOOL_CALL_IDS_CONTEXT_KEY,
-        dynamo_telemetry::request_trace::ClientToolCallIds(
-            dynamo_frontend_protocols::anthropic::types::tool_use_id,
-        ),
+        dynamo_telemetry::request_trace::ClientToolCallIds(std::sync::Arc::new(
+            |chat_id: &str, backend_id: &str, occurrence: u32, _name: Option<&str>| {
+                dynamo_frontend_protocols::anthropic::types::tool_use_id(
+                    chat_id, backend_id, occurrence,
+                )
+            },
+        )),
     );
 
     // Computed before `request` moves into `generate`. Only a stream that can

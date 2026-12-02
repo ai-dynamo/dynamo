@@ -40,18 +40,17 @@ use dynamo_frontend_protocols::{
         preprocessor::{BootstrapInfo, PrefillResult, TraceLink},
     },
 };
-use dynamo_model_card::local_model::runtime_config::DISAGG_PREFILL_CANCEL_ANYTIME_V1;
 
 mod activation;
 mod admission;
 mod cancellation;
 mod conditional_bypass;
-mod endpoints;
 mod handoff;
+mod provider;
 mod query;
 use activation::ActivationSnapshot;
-pub use endpoints::PrefillEndpointProvider;
 use handoff::PrefillTask;
+pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo};
 pub use query::PrefillReservation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,6 +218,8 @@ struct PreparedPrefill {
     prefill_dp_rank: Option<u32>,
     bootstrap_info: Option<BootstrapInfo>,
     topology_constraints: Option<RoutingConstraints>,
+    /// Whether the selected worker advertises `DISAGG_PREFILL_CANCEL_ANYTIME_V1`.
+    supports_cancel_anytime: bool,
 }
 
 enum PrefillCompletion {
@@ -275,7 +276,7 @@ pub struct PrefillRouter {
     decode_routing_host: OnceLock<Arc<RoutingHost>>,
     selection_policy: Option<SelectionPolicySource>,
     /// Owner of the prefill endpoint's shared state: the model manager, in production.
-    endpoints: Arc<dyn PrefillEndpointProvider>,
+    provider: Arc<dyn PrefillEndpointProvider>,
     cancel_token: CancellationToken,
     /// Mode of the decode set that owns this router. Governs decode-side
     /// decisions, and is the fallback for the prefill hop -- not its mode. That
@@ -314,7 +315,7 @@ struct PrefillBinding {
 }
 
 struct PrefillBuildContext {
-    endpoints: Arc<dyn PrefillEndpointProvider>,
+    provider: Arc<dyn PrefillEndpointProvider>,
     /// Fallback mode for the prefill hop when the prefill card advertises none.
     decode_router_mode: RouterMode,
     selection_policy: SelectionPolicySource,
@@ -641,14 +642,8 @@ impl
             } = router
                 .select_and_dispatch_prefill(prefill_context, |request, target| {
                     let prepared = self.prepare_prefill_dispatch(request, target, endpoint_id)?;
-                    let prefill_supports_cancellation =
-                        self.endpoints.worker_supports_runtime_capability(
-                            endpoint_id,
-                            prepared.worker_id,
-                            DISAGG_PREFILL_CANCEL_ANYTIME_V1,
-                        );
                     if let Some(guard) = cancellation::arm_for(
-                        prefill_supports_cancellation,
+                        prepared.supports_cancel_anytime,
                         self.decode_supports_prefill_cancellation,
                         engine_ctx.clone(),
                         Arc::downgrade(&prefill_ctx),
@@ -839,28 +834,25 @@ impl PrefillRouter {
         endpoint_id: &EndpointId,
     ) -> anyhow::Result<PreparedPrefill> {
         let AffinityTarget { worker_id, dp_rank } = target;
-        let topology_constraints =
-            self.preflight_kv_transfer_constraints(Some(endpoint_id), worker_id)?;
+        let PrefillWorkerInfo {
+            disaggregated_endpoint,
+            data_parallel_size,
+            supports_cancel_anytime,
+            kv_transfer_constraints,
+        } = self.provider.prefill_worker_info(endpoint_id, worker_id)?;
 
-        let bootstrap_info = self
-            .endpoints
-            .get_disaggregated_endpoint(endpoint_id, worker_id)
-            .map(|endpoint| (endpoint_id, endpoint))
-            .and_then(|(endpoint_id, endpoint)| {
-                let host = endpoint.bootstrap_host?;
-                let port = endpoint.bootstrap_port?;
-                let dp_size = self
-                    .endpoints
-                    .get_data_parallel_size(endpoint_id, worker_id);
-                let random_room = rand::random_range(0..=i64::MAX.cast_unsigned());
-                let bootstrap_room = compute_bootstrap_room(dp_rank, dp_size, random_room);
-                Some(BootstrapInfo {
-                    bootstrap_host: host,
-                    bootstrap_port: port,
-                    bootstrap_room,
-                    handoff_id: Some(Uuid::new_v4()),
-                })
-            });
+        let bootstrap_info = disaggregated_endpoint.and_then(|endpoint| {
+            let host = endpoint.bootstrap_host?;
+            let port = endpoint.bootstrap_port?;
+            let random_room = rand::random_range(0..=i64::MAX.cast_unsigned());
+            let bootstrap_room = compute_bootstrap_room(dp_rank, data_parallel_size, random_room);
+            Some(BootstrapInfo {
+                bootstrap_host: host,
+                bootstrap_port: port,
+                bootstrap_room,
+                handoff_id: Some(Uuid::new_v4()),
+            })
+        });
         let routing = request.routing_mut();
         routing.prefill_worker_id = Some(worker_id);
         routing.prefill_dp_rank = dp_rank;
@@ -870,21 +862,9 @@ impl PrefillRouter {
             worker_id,
             prefill_dp_rank: dp_rank,
             bootstrap_info,
-            topology_constraints,
+            topology_constraints: kv_transfer_constraints,
+            supports_cancel_anytime,
         })
-    }
-
-    fn preflight_kv_transfer_constraints(
-        &self,
-        endpoint_id: Option<&EndpointId>,
-        worker_id: u64,
-    ) -> anyhow::Result<Option<RoutingConstraints>> {
-        let Some(endpoint_id) = endpoint_id else {
-            return Ok(None);
-        };
-
-        self.endpoints
-            .get_kv_transfer_routing_constraints(endpoint_id, worker_id)
     }
 }
 
@@ -1006,7 +986,7 @@ mod tests {
         let (_activation_tx, activation_rx) = oneshot::channel();
         let router = PrefillRouter::new(
             activation_rx,
-            Arc::new(endpoints::TestEndpointProvider),
+            Arc::new(provider::TestEndpointProvider),
             RouterMode::KV,
             16,
             Some(config),
@@ -1076,7 +1056,7 @@ mod tests {
         let (_activation_tx, activation_rx) = oneshot::channel();
         PrefillRouter::new(
             activation_rx,
-            Arc::new(endpoints::TestEndpointProvider),
+            Arc::new(provider::TestEndpointProvider),
             RouterMode::RoundRobin,
             16,
             None,
@@ -1807,7 +1787,7 @@ mod tests {
         let (_activation_tx, activation_rx) = tokio::sync::oneshot::channel();
         let router = PrefillRouter::new(
             activation_rx,
-            Arc::new(endpoints::TestEndpointProvider),
+            Arc::new(provider::TestEndpointProvider),
             RouterMode::RoundRobin,
             16,
             None,

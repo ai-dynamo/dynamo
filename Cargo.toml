@@ -48,6 +48,9 @@ members = [
     "lib/generate-format-catalog",
     "lib/backends/sglang",
     "lib/backends/vllm",
+    "lib/backends/trtllm",
+    "lib/backends/lpx",
+    "lib/backends/triton",
     "examples/router/custom-policy-example/soft-pin-repin",
     "examples/router/custom-policy-example/simple-filter-score-pick",
     "examples/router/custom-policy-example/catalog",
@@ -102,6 +105,9 @@ dynamo-llm = { path = "lib/llm", version = "1.8.0", default-features = false }
 dynamo-lora = { path = "lib/lora", version = "1.8.0" }
 dynamo-sglang = { path = "lib/backends/sglang", version = "1.8.0" }
 dynamo-vllm = { path = "lib/backends/vllm", version = "1.8.0" }
+dynamo-trtllm = { path = "lib/backends/trtllm", version = "1.8.0" }
+dynamo-lpx = { path = "lib/backends/lpx", version = "1.8.0" }
+dynamo-triton = { path = "lib/backends/triton", version = "1.8.0" }
 dynamo-rl = { path = "lib/rl", version = "1.8.0" }
 dynamo-tokenizers = { version = "=4.3.1" }
 dynamo-renderer = { version = "=10.4.3" }
@@ -176,7 +182,6 @@ chrono = { version = "0.4", default-features = false, features = [
     "now",
     "serde",
 ] }
-cudarc = { version = "=0.19.10", features = ["cuda-version-from-build-system", "fallback-latest"] }
 dashmap = { version = "6.1" }
 moka = { version = "0.12", features = ["future"] }
 derive_builder = { version = "0.20" }

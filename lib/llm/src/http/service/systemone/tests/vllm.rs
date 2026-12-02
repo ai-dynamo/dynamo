@@ -103,8 +103,8 @@ async fn mixed_profiles_route_the_whole_request_before_admission() {
         assert_eq!(selected.card.systemone_backend(), Some(backend));
         let mut workers =
             dynamo_discovery::WorkerSet::new(namespace.into(), namespace.into(), selected.card);
-        workers.generate_engine = Some(selected.engine);
-        workers.systemone_preprocessor = Some(selected.preprocessor);
+        workers.set_generate_engine(selected.engine);
+        workers.set_systemone_preprocessor(selected.preprocessor);
         let (members, receiver) = tokio::sync::watch::channel(vec![41]);
         workers.set_instance_watcher(receiver);
         assert!(
@@ -201,8 +201,8 @@ async fn candidate_limit_is_reported_and_rejected_before_admission() {
     configure_selection(&mut selected);
     let mut workers =
         dynamo_discovery::WorkerSet::new("worker".into(), "worker".into(), selected.card);
-    workers.generate_engine = Some(selected.engine);
-    workers.systemone_preprocessor = Some(selected.preprocessor);
+    workers.set_generate_engine(selected.engine);
+    workers.set_systemone_preprocessor(selected.preprocessor);
     let (_members, receiver) = tokio::sync::watch::channel(vec![41]);
     workers.set_instance_watcher(receiver);
     assert!(

@@ -33,8 +33,8 @@
 //!
 //! The metrics of the code that keeps the router's view of workers up to date (worker load,
 //! worker status, direct-ZMQ KV and active-sequence ingress, the remote indexer) are in
-//! [`dynamo_state_sync::metrics`]. The worker-side KV event publisher keeps its own metrics next to
-//! it (`publisher/metrics.rs`).
+//! [`dynamo_state_sync::metrics`]. The worker-side KV event publisher keeps its own metrics in
+//! `dynamo-backend-common` (`kv_publisher/metrics.rs`).
 //!
 //! See also: `docs/fern/pages/reference/observability/metrics-catalog.mdx` (Router metrics section).
 
@@ -1178,8 +1178,8 @@ dynamo_frontend_router_queue_pending_requests{model=\"model\",policy_class=\"def
     }
 }
 
-#[cfg(any(test, feature = "testing"))]
-pub mod test_fixtures {
+#[cfg(test)]
+mod test_fixtures {
     //! A metrics hierarchy for tests that register component metrics without a runtime.
 
     use dynamo_runtime::MetricsRegistry;
@@ -1187,16 +1187,16 @@ pub mod test_fixtures {
 
     /// Stand-in for the DRT → Namespace → Component chain, without a live runtime.
     /// `connection_id` is what drives the auto-injected `worker_id` const label.
-    pub struct FakeHierarchy {
+    pub(super) struct FakeHierarchy {
         basename: String,
         parents: Vec<FakeHierarchy>,
-        pub(crate) registry: MetricsRegistry,
-        pub(crate) connection_id: Option<u64>,
+        pub(super) registry: MetricsRegistry,
+        pub(super) connection_id: Option<u64>,
     }
 
     impl FakeHierarchy {
         /// Mirror a component-level hierarchy: `["" (drt), namespace, component]`.
-        pub fn component(namespace: &str, component: &str, connection_id: u64) -> Self {
+        pub(super) fn component(namespace: &str, component: &str, connection_id: u64) -> Self {
             Self {
                 basename: component.to_string(),
                 parents: vec![Self::bare(""), Self::bare(namespace)],
@@ -1212,11 +1212,6 @@ pub mod test_fixtures {
                 registry: MetricsRegistry::new(),
                 connection_id: None,
             }
-        }
-
-        /// Render what a `/metrics` scrape of this hierarchy would return.
-        pub fn expfmt(&self) -> String {
-            self.registry.prometheus_expfmt_combined().unwrap()
         }
     }
 

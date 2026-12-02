@@ -68,7 +68,6 @@ pub use dynamo_scheduler::host::OverlapScoresResponse;
 pub use dynamo_kv_router::protocols;
 
 pub(crate) mod embedded;
-pub use embedded::SchedulerLoadPublisher;
 pub mod encoder_router;
 mod managed;
 pub mod metrics;
@@ -84,6 +83,7 @@ pub mod worker_set_target;
 pub mod lora_routing;
 pub mod migration;
 mod routing_policy;
+mod scheduler_load;
 pub mod session_affinity;
 
 // Only the tracing guard of the shared test helpers is used here.
@@ -763,8 +763,6 @@ impl KvRouter {
             shared_cache,
             lora_filter.map(crate::lora_routing::LoraKvPolicy::kv),
             scheduler_load,
-            // The Pool Relay's scheduler-load publisher is passed in by the model manager.
-            None,
             parent_token,
             false,
         )
@@ -788,7 +786,6 @@ impl KvRouter {
         shared_cache: Option<Arc<dyn SharedKvCache>>,
         admission_policy: Option<Arc<dyn crate::routing_policy::KvAdmissionPolicy>>,
         scheduler_load: SchedulerLoadSender,
-        scheduler_load_publisher: Option<SchedulerLoadPublisher>,
         parent_token: CancellationToken,
         has_direct_kv_events: bool,
     ) -> Result<Self> {
@@ -981,7 +978,6 @@ impl KvRouter {
                 router_id: rand::random(),
                 policy_factory,
                 hint_policies,
-                scheduler_load_publisher,
             },
             workers_with_configs.clone(),
             Some(request_leases.replica_observer()),
@@ -2740,7 +2736,6 @@ mod tests {
             None,
             None,
             SchedulerLoadSender::disabled(parent_token.child_token()),
-            None,
             parent_token,
             true,
         )
@@ -2786,7 +2781,6 @@ mod tests {
             None,
             None,
             SchedulerLoadSender::disabled(parent_token.child_token()),
-            None,
             parent_token,
             true,
         )
@@ -2835,7 +2829,6 @@ mod tests {
             None,
             None,
             SchedulerLoadSender::disabled(parent_token.child_token()),
-            None,
             parent_token,
             true,
         )

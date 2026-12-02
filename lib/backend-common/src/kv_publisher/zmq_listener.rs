@@ -30,7 +30,7 @@ pub struct DecodedZmqKvBatch {
 ///
 /// Callers retain their own malformed-input and protocol-version policies.
 pub fn decode_zmq_kv_batch(
-    frames: dynamo_runtime::transports::zmq::sockets::MultipartMessage,
+    frames: dynamo_runtime::transports::zmq::MultipartMessage,
 ) -> Result<DecodedZmqKvBatch> {
     let (source_cursor, payload) = split_zmq_kv_batch(frames)?;
     let batch = decode_event_batch(&payload).context("failed to decode KV event batch")?;
@@ -42,7 +42,7 @@ pub fn decode_zmq_kv_batch(
 
 /// Split the envelope into its sequence and still-encoded payload.
 pub(super) fn split_zmq_kv_batch(
-    mut frames: dynamo_runtime::transports::zmq::sockets::MultipartMessage,
+    mut frames: dynamo_runtime::transports::zmq::MultipartMessage,
 ) -> Result<(u64, Vec<u8>)> {
     if frames.len() != 3 {
         anyhow::bail!("expected three ZMQ frames, received {}", frames.len());

@@ -16,8 +16,8 @@ use dynamo_runtime::{
 };
 
 use super::{
-    PrefillBinding, PrefillBuildContext, PrefillEndpointProvider, PrefillLifecycleState,
-    PrefillRouter,
+    PrefillBinding, PrefillBuildContext, PrefillEndpointProvider, PrefillKvRouterArgs,
+    PrefillLifecycleState, PrefillRouter,
 };
 
 /// Routing state of a prefill hop, resolved atomically by [`PrefillRouter::activation_snapshot`].
@@ -98,12 +98,12 @@ fn resolve_advertisement_from_cards(
 impl PrefillRouter {
     /// Create a disabled prefill router that will never activate (passthrough only)
     pub fn disabled(
-        endpoints: Arc<dyn PrefillEndpointProvider>,
+        provider: Arc<dyn PrefillEndpointProvider>,
         decode_router_mode: RouterMode,
         session_affinity_ttl_secs: Option<u64>,
     ) -> Arc<Self> {
         Self::disabled_with_session_affinity_mode(
-            endpoints,
+            provider,
             decode_router_mode,
             session_affinity_ttl_secs,
             SessionAffinityMode::Hard,
@@ -116,7 +116,7 @@ impl PrefillRouter {
     #[expect(clippy::too_many_arguments)]
     pub fn new(
         activation_rx: oneshot::Receiver<Endpoint>,
-        endpoints: Arc<dyn PrefillEndpointProvider>,
+        provider: Arc<dyn PrefillEndpointProvider>,
         decode_router_mode: RouterMode,
         kv_cache_block_size: u32,
         kv_router_config: Option<KvRouterConfig>,
@@ -130,7 +130,7 @@ impl PrefillRouter {
     ) -> Arc<Self> {
         Self::new_with_selection_policy(
             Some(activation_rx),
-            endpoints,
+            provider,
             decode_router_mode,
             false,
             kv_cache_block_size,
@@ -150,7 +150,7 @@ impl PrefillRouter {
 
 impl PrefillRouter {
     pub fn disabled_with_session_affinity_mode(
-        endpoints: Arc<dyn PrefillEndpointProvider>,
+        provider: Arc<dyn PrefillEndpointProvider>,
         decode_router_mode: RouterMode,
         session_affinity_ttl_secs: Option<u64>,
         session_affinity_mode: SessionAffinityMode,
@@ -161,7 +161,7 @@ impl PrefillRouter {
             target_tx: None,
             decode_routing_host: std::sync::OnceLock::new(),
             selection_policy: None,
-            endpoints,
+            provider,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             decode_router_mode,
             decode_supports_prefill_cancellation: false,
@@ -183,7 +183,7 @@ impl PrefillRouter {
     #[expect(clippy::too_many_arguments)]
     pub fn new_with_selection_policy(
         activation_rx: Option<oneshot::Receiver<Endpoint>>,
-        endpoints: Arc<dyn PrefillEndpointProvider>,
+        provider: Arc<dyn PrefillEndpointProvider>,
         decode_router_mode: RouterMode,
         decode_supports_prefill_cancellation: bool,
         kv_cache_block_size: u32,
@@ -220,7 +220,7 @@ impl PrefillRouter {
             target_tx: Some(target_tx),
             decode_routing_host: std::sync::OnceLock::new(),
             selection_policy: Some(selection_policy),
-            endpoints: endpoints.clone(),
+            provider: provider.clone(),
             cancel_token: cancel_token.clone(),
             decode_router_mode,
             decode_supports_prefill_cancellation,
@@ -295,10 +295,10 @@ impl PrefillRouter {
         let endpoint_id = endpoint.id();
         let client = target.client(context.parent_token.clone()).await?;
 
-        // Start runtime config watcher for this endpoint (needed for get_disaggregated_endpoint)
+        // Start runtime config watcher for this endpoint (needed for prefill_worker_info)
         // This must be done before creating the router so bootstrap info is available
         context
-            .endpoints
+            .provider
             .get_or_create_runtime_config_watcher(endpoint)
             .await?;
 
@@ -360,20 +360,20 @@ impl PrefillRouter {
         let router = if prefill_router_mode.is_kv_routing() {
             // Create KV chooser using the endpoint (this is a prefill router)
             let kv_chooser = context
-                .endpoints
-                .kv_chooser_for_with_policy_and_client(
-                    client.clone(),
-                    prefill_block_size,
-                    context.selection_policy.clone(),
-                    routing.kv_router_config,
-                    context.prefill_load_estimator.clone(),
-                    Some(dynamo_router_protocol::worker_type::WorkerType::Prefill),
-                    WORKER_TYPE_PREFILL,
-                    Some(context.model_name.clone()),
-                    advertisement.is_eagle,
-                    load_context.scheduler_load_sender(),
-                    load_context.cancellation_token(),
-                )
+                .provider
+                .kv_chooser_for_with_policy_and_client(PrefillKvRouterArgs {
+                    client: client.clone(),
+                    kv_cache_block_size: prefill_block_size,
+                    policy: context.selection_policy.clone(),
+                    kv_router_config: routing.kv_router_config,
+                    prefill_load_estimator: context.prefill_load_estimator.clone(),
+                    worker_role: Some(dynamo_router_protocol::worker_type::WorkerType::Prefill),
+                    metric_worker_type: WORKER_TYPE_PREFILL,
+                    model_name: Some(context.model_name.clone()),
+                    is_eagle: advertisement.is_eagle,
+                    scheduler_load: load_context.scheduler_load_sender(),
+                    cancellation_token: load_context.cancellation_token(),
+                })
                 .await?;
 
             let affinity = create_affinity_coordinator(
@@ -512,7 +512,7 @@ impl PrefillRouter {
                 continue;
             }
             let build_context = PrefillBuildContext {
-                endpoints: router_ref.endpoints.clone(),
+                provider: router_ref.provider.clone(),
                 decode_router_mode: router_ref.decode_router_mode,
                 selection_policy: router_ref
                     .selection_policy
@@ -663,7 +663,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::prefill_router::{PrefillRouterLifecycle, endpoints::TestEndpointProvider};
+    use crate::prefill_router::{PrefillRouterLifecycle, provider::TestEndpointProvider};
     use crate::worker_set_target::CommittedWorkerSetTarget;
     use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
     use dynamo_kv_router::config::KvRouterConfig;
