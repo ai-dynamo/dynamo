@@ -9,7 +9,8 @@
  * section, so readers see both paths but follow one. The choice comes from the
  * URL (/kubernetes/ or /cli/); on pages shared by both paths (Compatibility,
  * Agent Skills) it is the last path the reader visited, defaulting to
- * Kubernetes. Clicking the other option opens the matching page in that path
+ * Kubernetes. Those shared pages sit in Kubernetes' Getting Started (their
+ * frontmatter slugs keep their URLs) and Local's Getting Started links to them. Clicking the other option opens the matching page in that path
  * when one exists, otherwise its Getting Started page. If the sidebar markup
  * ever changes and the toggle cannot attach, both sections simply show.
  *
@@ -60,6 +61,9 @@ const MIRRORED = new Set([
   "kv-cache-offloading",
   "kv-cache-offloading/other-integrations",
 ]);
+
+// Pages shared by both paths, linked from Local's Getting Started.
+const SHARED = ["reference/compatibility", "agent-skills/overview"];
 
 const STORE_KEY = "dynamo-deployment-path";
 const STYLE_ID = "dyn-path-toggle-css";
@@ -193,8 +197,9 @@ function renderSidebar(root: Element, items: Record<string, HTMLElement>) {
       toggle.append(a);
     }
     toggleItem.append(toggle);
-    root.prepend(toggleItem);
   }
+  // Keep the toggle directly above the two path sections.
+  if (toggleItem.nextElementSibling !== items.kubernetes) items.kubernetes.before(toggleItem);
   for (const a of Array.from(toggleItem.querySelectorAll<HTMLAnchorElement>("a"))) {
     const on = a.dataset.path === active;
     const href = `${base}${a.dataset.path}/${page}`;
@@ -206,6 +211,31 @@ function renderSidebar(root: Element, items: Record<string, HTMLElement>) {
   for (const o of OPTIONS) {
     items[o.slug].classList.add("dyn-path-section");
     items[o.slug].classList.toggle("dyn-path-hidden", o.slug !== active);
+  }
+  // Local's Getting Started lists Compatibility and Agent Skills as plain
+  // links (the pages live under Kubernetes). index.yml can only give them a
+  // fixed /dynamo/dev/ href, so point them at this version and language.
+  for (const a of Array.from(items.cli.querySelectorAll<HTMLAnchorElement>("a[href]"))) {
+    const href = a.getAttribute("href") ?? "";
+    const shared = SHARED.find((p) => href.endsWith(`/${p}`));
+    if (shared == null) continue;
+    if (href !== `${base}${shared}`) a.setAttribute("href", `${base}${shared}`);
+    // Fern only marks real pages active; mark the link for its page (any
+    // Agent Skills page for the Agent Skills link).
+    const here = window.location.pathname.replace(/\/$/, "");
+    const section = shared.split("/")[0] === "agent-skills" ? `${base}agent-skills/` : null;
+    const state = here === `${base}${shared}` || (section != null && `${here}/`.startsWith(section)) ? "active" : "inactive";
+    if (a.dataset.state !== state) a.dataset.state = state;
+  }
+  // On a shared page Fern's breadcrumb names the section the page lives in
+  // (Kubernetes); follow the reader's path instead.
+  if (m == null && active === "cli") {
+    for (const a of Array.from(document.querySelectorAll<HTMLAnchorElement>("a.fern-breadcrumb-item"))) {
+      const href = a.getAttribute("href") ?? "";
+      if (!href.includes("/kubernetes/")) continue;
+      a.setAttribute("href", href.replace("/kubernetes/", "/cli/"));
+      if (a.textContent === "Kubernetes") a.textContent = "Local";
+    }
   }
 }
 

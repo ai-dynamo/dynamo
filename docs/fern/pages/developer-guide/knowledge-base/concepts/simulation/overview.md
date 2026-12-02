@@ -35,15 +35,17 @@ For how simulation fits with the other components, see [How Components Connect](
 | **Mocker** | Can I run Dynamo's real frontend, router, and Planner against simulated engines, without GPUs? | Shipped |
 | **AISim search and Sweeper** (`aisimulate predict`, `aisimulate recommend`) | Which configuration is best across a large search space, for any serving stack? | **Experimental.** |
 
-## DynoSim Pages
+## In This Section
 
+- [DynoSim Overview](../../../../cli/operations/simulation-with-dynosim/overview.md): simulate Dynamo deployment choices before spending GPU time.
 - [Run a DynoSim Simulation](../../../../cli/operations/simulation-with-dynosim/dynosim-replay.mdx): replay a trace against a simulated deployment.
+- [DynoSim Architecture](dynosim-architecture.md): how the replay harness composes simulated engines, routing, and Planner behavior.
 - [Simulation Model](../../../../cli/operations/simulation-with-dynosim/simulation-model.md): what DynoSim models and how.
 - [Sweep DynoSim Configurations](../../../../cli/operations/simulation-with-dynosim/dynosim-sweeps.mdx): compare many configurations in one run.
 - [Simulate a Local Deployment](../../../../cli/operations/simulation-with-dynosim/mocker-live-simulation.mdx) and [Simulate a Kubernetes Deployment](../../../../kubernetes/operations/simulation-with-dynosim/mocker-live-simulation.mdx): run Dynamo's real components against Mocker engines.
+- [AISim](../../modular-components/ai-simulate-experimental/overview.md): backend-neutral simulation and configuration search.
 
 ## Related Topics
 
-- [DynoSim Architecture](dynosim-architecture.md)
 - [Sizing with AIConfigurator](../../../../kubernetes/disaggregated-serving/sizing-with-aiconfigurator.mdx)
 - [Simulate Planner Decisions with AISim](../../modular-components/planner/aisimulate-planner-replay.mdx)

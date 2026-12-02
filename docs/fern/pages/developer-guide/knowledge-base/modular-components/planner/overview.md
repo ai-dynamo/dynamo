@@ -186,15 +186,15 @@ is set. The decision logs identify the missing capacity metadata.
 | Document | Description |
 |----------|-------------|
 | [Choose a Planner Mode](choose-planner-mode.md) | Topology, target, scaling method, environment, and dependency decisions |
-| [Planner Guide](planner-guide.md) | Deployment, configuration, integration |
 | [Planner Design](planner-design.md) | Architecture and algorithm internals |
-| [Planner Examples](planner-examples.md) | Planner-specific configuration examples |
+| [Planner Guide](planner-guide.md) | Deployment, configuration, integration |
 | [Verify and Monitor the Planner](verify-and-monitor-the-planner.mdx) | Check that the Planner sees your workers and scales them; metrics and decision reasons |
 | [Troubleshoot the Planner](troubleshoot-the-planner.mdx) | Symptoms and fixes when the Planner does not scale, or scales at the wrong load |
-| [Write a Planner Plugin](write-a-planner-plugin.mdx) | Add your own forecast, proposal or limit as a gRPC plugin |
-| [Simulate Planner Decisions with AISimulate](aisimulate-planner-replay.mdx) | Replay a trace through the Planner offline, including the experimental retune |
-| [DGDR Templates](../../../../recipes/kubernetes-templates/dgdr.mdx) | DGDR YAML examples, sample configurations, advanced patterns |
+| [Planner Examples](planner-examples.md) | Planner-specific configuration examples |
 | [Global Planner Guide](global-planner-guide.md) | Multi-DGD coordination, shared GPU budgets, single-endpoint multi-pool deployments |
+| [Simulate Planner Decisions with AISimulate](aisimulate-planner-replay.mdx) | Replay a trace through the Planner offline, including the experimental retune |
+| [Write a Planner Plugin](write-a-planner-plugin.mdx) | Add your own forecast, proposal or limit as a gRPC plugin |
+| [DGDR Templates](../../../../recipes/kubernetes-templates/dgdr.mdx) | DGDR YAML examples, sample configurations, advanced patterns |
 | [Tune the Planner](../../../../kubernetes/auto-deployment/dynamo-planner.mdx) (Deployment tab) | Pick the optimization target and scaling knobs for a Kubernetes deployment, and validate the choice |
 | [Planner Live Retune](../../../../kubernetes/auto-deployment/planner-live-retune.md) (Deployment tab) | Let the Planner tune the KV router and its own scaling parameters on a running deployment |
 | [Example: Planner Goodput-per-GPU Sweep](../ai-simulate-experimental/sweeper-experimental/planner-goodput-per-gpu-sweep.md) (Simulation) | A simulated search over Planner policies |

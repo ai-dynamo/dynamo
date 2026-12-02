@@ -77,6 +77,28 @@ navigation:
             icon: rocket
             collapsed: open-by-default
             contents:
+              - page: Compatibility
+                icon: shield-halved
+                path: pages/reference/general/compatibility.mdx
+              - section: Agent Skills
+                icon: robot
+                collapsed: true
+                contents:
+                  - page: Overview
+                    path: pages/agent-skills/overview.mdx
+                    icon: robot
+                  - page: Deployment and Operations
+                    path: pages/agent-skills/deployment.mdx
+                    slug: deployment
+                    icon: screwdriver-wrench
+                  - page: Performance Optimization
+                    path: pages/agent-skills/optimization.mdx
+                    slug: optimization
+                    icon: gauge-high
+                  - page: Development and Documentation
+                    path: pages/agent-skills/development.mdx
+                    slug: development
+                    icon: code
               - page: Quickstart
                 path: pages/kubernetes/getting-started/quickstart.mdx
           - section: Installation
@@ -255,6 +277,15 @@ navigation:
             icon: rocket
             collapsed: open-by-default
             contents:
+              # Compatibility and Agent Skills live under Kubernetes; these links show
+              # them under Local too. DeploymentPathSwitch.tsx rewrites the hrefs for
+              # the current version and language.
+              - link: Compatibility
+                href: /dynamo/dev/reference/compatibility
+                icon: shield-halved
+              - link: Agent Skills
+                href: /dynamo/dev/agent-skills/overview
+                icon: robot
               - page: Quickstart
                 path: pages/cli/getting-started/quickstart.mdx
           - section: Installation
@@ -309,31 +340,6 @@ navigation:
                   - page: LMCache, HiCache, or FlexKV
                     path: pages/cli/kv-cache-offloading/other-integrations.mdx
                     slug: other-integrations
-
-      - page: Compatibility
-        icon: shield-halved
-        path: pages/reference/general/compatibility.mdx
-        slug: reference/compatibility
-      - section: Agent Skills
-        slug: agent-skills
-        icon: robot
-        collapsed: true
-        contents:
-          - page: Overview
-            path: pages/agent-skills/overview.mdx
-            icon: robot
-          - page: Deployment and Operations
-            path: pages/agent-skills/deployment.mdx
-            slug: deployment
-            icon: screwdriver-wrench
-          - page: Performance Optimization
-            path: pages/agent-skills/optimization.mdx
-            slug: optimization
-            icon: gauge-high
-          - page: Development and Documentation
-            path: pages/agent-skills/development.mdx
-            slug: development
-            icon: code
 
   - tab: recipes
     layout:
@@ -1431,21 +1437,21 @@ navigation:
           - page: Fault Tolerance Testing
             path: pages/developer-guide/knowledge-base/concepts/fault-tolerance/fault-tolerance-testing.md
             slug: fault-tolerance-testing
-          - page: Request Migration Architecture
-            path: pages/developer-guide/knowledge-base/concepts/fault-tolerance/request-migration-architecture.md
-            slug: request-migration-architecture
           - page: Request Cancellation Architecture
             path: pages/developer-guide/knowledge-base/concepts/fault-tolerance/request-cancellation-architecture.md
             slug: request-cancellation-architecture
-          - page: Graceful Shutdown Architecture
-            path: pages/developer-guide/knowledge-base/concepts/fault-tolerance/graceful-shutdown-architecture.md
-            slug: graceful-shutdown-architecture
           - page: Request Rejection Architecture
             path: pages/developer-guide/knowledge-base/concepts/fault-tolerance/request-rejection-architecture.md
             slug: request-rejection-architecture
+          - page: Request Migration Architecture
+            path: pages/developer-guide/knowledge-base/concepts/fault-tolerance/request-migration-architecture.md
+            slug: request-migration-architecture
           - page: Admission Control Architecture
             path: pages/developer-guide/knowledge-base/concepts/fault-tolerance/admission-control-architecture.md
             slug: admission-control-architecture
+          - page: Graceful Shutdown Architecture
+            path: pages/developer-guide/knowledge-base/concepts/fault-tolerance/graceful-shutdown-architecture.md
+            slug: graceful-shutdown-architecture
       - section: Observability
         slug: knowledge-base/concepts/observability
         path: pages/developer-guide/knowledge-base/concepts/observability/overview.mdx
@@ -1538,10 +1544,10 @@ navigation:
         icon: shield-halved
         collapsed: true
         contents:
-          - page: Request Migration
-            path: pages/kubernetes/fault-tolerance/request-migration.md
           - page: Request Rejection
             path: pages/kubernetes/fault-tolerance/request-rejection.md
+          - page: Request Migration
+            path: pages/kubernetes/fault-tolerance/request-migration.md
           - page: Admission Control
             path: pages/kubernetes/fault-tolerance/admission-control.md
           - page: Graceful Shutdown
@@ -1595,9 +1601,11 @@ navigation:
         skip-slug: true
         collapsed: open-by-default
         contents:
-          - section: Release Notes
-            slug: releases
+          - page: Release Notes
             path: pages/reference/general/releases/release-history.mdx
+            slug: releases
+          - section: All Versions
+            slug: releases
             collapsed: true
             contents:
               - page: Dynamo v1.7.0
@@ -1624,10 +1632,12 @@ navigation:
               - page: Dynamo v1.0.0
                 path: pages/reference/general/releases/dynamo-v1-0-0.mdx
                 slug: v1-0-0
-              - page: Known Issues
-                path: pages/reference/general/releases/known-issues.mdx
-              - page: Deprecations
-                path: pages/reference/general/releases/deprecations.mdx
+          - page: Known Issues
+            path: pages/reference/general/releases/known-issues.mdx
+            slug: releases/known-issues
+          - page: Deprecations
+            path: pages/reference/general/releases/deprecations.mdx
+            slug: releases/deprecations
           - page: Release Artifacts
             path: pages/reference/general/release-artifacts.mdx
             slug: release-artifacts

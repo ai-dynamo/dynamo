@@ -130,10 +130,6 @@ Workers fetch media URLs under a default-deny policy:
 URLs. Enable it only when requests come from trusted clients.
 </Warning>
 
-## Next Steps
-
-- [Custom Vision Encoders](custom-vision-encoders.md): run your own vision tower in a vLLM worker.
-
 ## Performance Optimizations
 
 Once requests work, you can cut latency and raise throughput for image
@@ -145,3 +141,8 @@ where a request spends its time and when each feature helps:
 - [Shared image cache](vlm-performance-optimization/shared-image-cache.md): reuse downloaded image bytes across workers.
 - [Embedding cache](vlm-performance-optimization/embedding-cache.md): skip the vision encoder for images it has seen.
 - [Encoder disaggregation](vlm-performance-optimization/encoder-disaggregation.md): scale vision encoders separately from LLM workers.
+
+## Next Steps
+
+- [Custom Vision Encoders](custom-vision-encoders.md): run your own vision tower in a vLLM worker.
+- [Additional Media Decoders](additional-media-decoders.md): install software decoders for input formats the image cannot decode.

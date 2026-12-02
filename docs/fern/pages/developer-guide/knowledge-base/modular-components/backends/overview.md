@@ -36,11 +36,20 @@ To run a sidecar, see [Deploy with a Sidecar Engine](../../../../kubernetes/mode
 | Move a deployment to another engine, keeping the frontend and routing | [Switch Engines](switch-engines.mdx) |
 | Replace an in-process worker with a sidecar | [Move an Engine to a Sidecar](move-to-a-sidecar.mdx) |
 
+## Engine Guides
+
+| Task | Page |
+| --- | --- |
+| Install vLLM, run a quick start, and check its feature support | [vLLM](vllm/overview.md) |
+| Install SGLang, run a quick start, and check its feature support | [SGLang](sglang/overview.md) |
+| Install TensorRT-LLM, run a quick start, and check its feature support | [TensorRT-LLM](tensorrt-llm/overview.md) |
+
 ## Features
 
 | Feature | What it gives you | Page |
 | --- | --- | --- |
 | Disaggregation | Prefill and decode on separate workers, with the KV cache moved between them | [Disaggregation](disaggregation.mdx) |
+| Conditional disaggregation | Selected requests run local prefill and decode on decode workers | [Conditional Disaggregation](../../../advanced-customizations/conditional-disaggregation.md) |
 | Multimodal | Image, video, and audio inputs, encoder workers, and multimodal KV routing | [Multimodal](multimodal.mdx) |
 | Speculative decoding | Draft models such as EAGLE3, through the engine's own support | [Speculative Decoding](../../../additional-resources/speculative-decoding/overview.mdx) |
 | KV cache offloading | Each engine's own offloading (vLLM connectors, SGLang HiCache) and how the KV router works with it | [Engine KV Cache Offloading](kv-cache-offloading.mdx) |

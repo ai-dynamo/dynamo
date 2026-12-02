@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Operations
-subtitle: Observe, harden, tune, and secure a Dynamo deployment that is already running
+subtitle: Observe, harden, tune, secure, and build a Dynamo deployment
 ---
 
-This tab is for a deployment that already serves traffic: watch it, keep it serving through failures, tune it, and lock it down. To install Dynamo or turn on a feature, use the Deployment tab. To learn how a part works, use the Architecture tab.
+This tab is for a deployment that already serves traffic: watch it, keep it serving through failures, tune it, and lock it down. Build and Test covers building Dynamo from source and testing your changes. To install Dynamo or turn on a feature, use the Deployment tab. To learn how a part works, use the Architecture tab.
 
 ## Observability
 
@@ -40,3 +40,12 @@ To install the Kubernetes monitoring stack, see [Install the Observability Stack
 ## Security
 
 [Secure Deployment Guidelines](../developer-guide/security/secure-deployment-guidelines.md) gives the trust model and the hardening steps for a production deployment.
+
+## Build and Test
+
+| Page | Use it to |
+| --- | --- |
+| [Building from Source](../developer-guide/advanced-customizations/building-from-source.md) | Build Dynamo from source for development and contributions. |
+| [Developing with Tilt](../developer-guide/advanced-customizations/developing-with-tilt.md) | Run a live-reload development loop for the Kubernetes operator. |
+| [Metrics Developer Guide](../developer-guide/advanced-customizations/metrics-developer-guide.md) | Add counters, gauges, and histograms with Dynamo's metrics API. |
+| [Router Testing](../developer-guide/knowledge-base/modular-components/router/router-testing.md) | Pick the test layers to run for a router change. |

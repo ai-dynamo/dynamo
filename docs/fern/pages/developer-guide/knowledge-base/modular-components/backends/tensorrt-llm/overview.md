@@ -29,9 +29,10 @@ Guides that apply only to TensorRT-LLM:
 
 | Feature | What it gives you | Page |
 | --- | --- | --- |
+| Custom container | Build the Dynamo TensorRT-LLM image yourself | [Building a Custom Container](../../../../additional-resources/tensorrt-llm-details/building-a-custom-container.md) |
 | Logits processing | Modify next-token logits at every decoding step with your own processors | [Logits Processing](../../../../additional-resources/tensorrt-llm-details/logits-processing.md) |
 | DP rank routing | Route requests to attention data-parallel ranks by KV cache state | [DP Rank Routing](../../../../additional-resources/tensorrt-llm-details/dp-rank-routing.md) |
-| Custom container | Build the Dynamo TensorRT-LLM image yourself | [Building a Custom Container](../../../../additional-resources/tensorrt-llm-details/building-a-custom-container.md) |
+| Known issues | Disaggregated KV cache exhaustion, driver mismatch errors, and their mitigations | [Known Issues](known-issues.md) |
 
 Worked examples for specific models and topologies are under **Examples**: [Multinode Examples](../../../../additional-resources/tensorrt-llm-details/multinode-examples.md), [Llama 4 with Eagle](../../../../additional-resources/tensorrt-llm-details/llama4-plus-eagle.md), [Gemma 3 Sliding Window](../../../../additional-resources/tensorrt-llm-details/gemma3-sliding-window.md), and [GPT-OSS](../../../../additional-resources/tensorrt-llm-details/gpt-oss.md). Pre-tuned per-model deployments are in Recipes.
 

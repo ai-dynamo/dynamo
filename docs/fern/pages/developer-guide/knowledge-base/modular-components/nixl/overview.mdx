@@ -39,14 +39,14 @@ NIXL logs no error when it falls back to a slower transport. [Check Which Transp
 ## In This Section
 
 <CardGroup cols={2}>
+  <Card title="Configure NIXL for Your Engine" href="configure-nixl.mdx">
+    Select the NIXL backend, the network devices, and the side channel for vLLM, SGLang, and TensorRT-LLM.
+  </Card>
   <Card title="How NIXL Works in Dynamo" href="how-nixl-works.md">
     Agents, memory registration, metadata exchange, and which worker starts each transfer.
   </Card>
   <Card title="Transports and Backends" href="transports-and-backends.md">
     How NIXL and UCX choose between NVLink, RDMA, and TCP, and when to use LIBFABRIC or a storage plugin.
-  </Card>
-  <Card title="Configure NIXL for Your Engine" href="configure-nixl.mdx">
-    Select the NIXL backend, the network devices, and the side channel for vLLM, SGLang, and TensorRT-LLM.
   </Card>
   <Card title="Check Which Transport NIXL Uses" href="check-the-transport.mdx">
     Confirm the backend, the UCX transport, and that bytes actually move.

@@ -108,19 +108,19 @@ See the [KServe gRPC Frontend](frontend-guide.md) page for KServe configuration 
 
 | Document | Description |
 |----------|-------------|
+| [Tokenizer](tokenizer.md) | Select the Hugging Face, fastokens, or Baseten tokenizer backend for BPE models |
+| [Protocol Field Handling](protocol-field-handling.md) | Ownership, transport, and end-to-end review contract for request and response fields |
+| [OpenAPI Request-Contract Comparison](openapi-request-contract-comparison.md) | Compare declared request and response schemas without treating agreement as support |
 | [Configure the Frontend](configure-the-frontend.mdx) | Listen address, TLS, opt-in APIs, request limits, and discovery scope |
 | [Serve Several Models from One Frontend](serve-several-models.mdx) | One namespace per model, `/v1/models`, and choosing a model per request |
 | [Change the Chat Template](change-the-chat-template.mdx) | Custom templates, template defaults, and checking the rendered prompt |
+| [KServe gRPC Frontend](frontend-guide.md) | KServe endpoints, backend registration, and flow-control tuning |
 | [Verify and Monitor the Frontend](verify-and-monitor-the-frontend.mdx) | Health and readiness checks, metrics, and queries |
 | [Troubleshoot the Frontend](troubleshoot-the-frontend.mdx) | Request errors and models missing from `/v1/models` |
 | [Configuration Reference](../../../../reference/components/frontend-configuration.mdx) | All CLI arguments, env vars, and HTTP endpoints |
-| [Protocol Field Handling](protocol-field-handling.md) | Ownership, transport, and end-to-end review contract for request and response fields |
-| [KServe gRPC Frontend](frontend-guide.md) | KServe endpoints, backend registration, and flow-control tuning |
-| [Python Route Extensions](python-route-extensions.md) | Add trusted HTTP routes from a Python package or importable module |
-| [NVIDIA Request Extensions (nvext)](../../../additional-resources/nvidia-request-extensions-nvext.md) | Custom request fields for routing hints and cache control |
-| [Router Documentation](../router/overview.md) | KV-aware routing configuration |
-| [Tokenizer](tokenizer.md) | Select the Hugging Face, fastokens, or Baseten tokenizer backend for BPE models |
-| [OpenAPI Request-Contract Comparison](openapi-request-contract-comparison.md) | Compare declared request and response schemas without treating agreement as support |
 | [Tool Calling and Reasoning](../../../../use-cases/tool-calling-and-reasoning/overview.mdx) | Tool-call and reasoning parsers, chat processors, and structural tags |
+| [Python Route Extensions](python-route-extensions.md) | Add trusted HTTP routes from a Python package or importable module |
 | [Generate Format Plugins](generate-format-plugins.md) | Serve engine-native token-in/token-out routes through format plugins |
 | [Custom Chat Processors](custom-chat-processors.md) | Serve chat requests with your own Python chat engine inside the frontend |
+| [NVIDIA Request Extensions (nvext)](../../../additional-resources/nvidia-request-extensions-nvext.md) | Custom request fields for routing hints and cache control |
+| [Router Documentation](../router/overview.md) | KV-aware routing configuration |
