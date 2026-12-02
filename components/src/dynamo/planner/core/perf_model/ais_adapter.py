@@ -101,6 +101,10 @@ class _MovingAverage:
             self._sum -= self._values.pop(0)
 
     @property
+    def has_samples(self) -> bool:
+        return bool(self._values)
+
+    @property
     def value(self) -> float:
         if not self._values:
             return 0.0
@@ -415,8 +419,9 @@ class PlannerEnginePerfModel:
         valid = [fpm for fpm in fpms if self._is_supported_fpm(fpm)]
         if not valid:
             return
+        # Benchmark prefill sizes calibrate engine cost, not the live workload.
         for fpm in valid:
-            self._observe_for_next_request(fpm)
+            self._observe_decode_length(fpm.scheduled_requests)
         self._tune(self._iteration_groups_from_list(valid))
 
     def _observe_for_next_request(self, fpm: ForwardPassMetrics) -> None:
@@ -427,6 +432,9 @@ class PlannerEnginePerfModel:
             )
         else:
             self._avg_isl.add_after_first_nonzero(0.0)
+        self._observe_decode_length(scheduled)
+
+    def _observe_decode_length(self, scheduled: ScheduledRequestMetrics) -> None:
         if scheduled.num_decode_requests > 0:
             self._avg_decode_length.add_after_first_nonzero(
                 scheduled.sum_decode_kv_tokens / scheduled.num_decode_requests
@@ -572,6 +580,8 @@ class PlannerEnginePerfModel:
         """
         if self._engine_model is None:
             return None
+        if add_next_request and not self.has_live_prefill:
+            return None
 
         scale = 1.0 - _clamp_kv_hit_rate(kv_hit_rate)
         fpms = [
@@ -708,6 +718,11 @@ class PlannerEnginePerfModel:
     @property
     def min_observations(self) -> int:
         return self._config.load_min_observations
+
+    @property
+    def has_live_prefill(self) -> bool:
+        """Whether live FPMs have supplied a next-request prefill estimate."""
+        return self._avg_isl.has_samples
 
     @property
     def avg_isl(self) -> float:
