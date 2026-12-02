@@ -80,22 +80,6 @@ class _FakeCapacity:
         self.eligible = eligible
 
 
-@pytest.fixture
-def fake_engine_factory(monkeypatch):
-    class FakeEngineFactory:
-        next_model = None
-        last_kwargs = None
-
-        @classmethod
-        def best_available(cls, **kwargs):
-            assert cls.next_model is not None
-            cls.last_kwargs = kwargs
-            return cls.next_model
-
-    monkeypatch.setattr(ais_adapter, "AISCoreEnginePerfModel", FakeEngineFactory)
-    return FakeEngineFactory
-
-
 def _install_fake_engine(fake_engine_factory, fake_model: _FakeEngineModel) -> None:
     fake_engine_factory.next_model = fake_model
     fake_engine_factory.last_kwargs = None
@@ -591,3 +575,44 @@ def test_adapter_does_not_expose_legacy_prediction_passthroughs():
         "find_best_engine_agg_rps",
     ):
         assert not hasattr(PlannerEnginePerfModel, name)
+
+
+def test_two_rank_regression_model_answers_decode_capacity():
+    """AISimulate rejects a rank that holds KV tokens without a decode request."""
+    config = PlannerConfig(
+        mode="disagg",
+        optimization_target="sla",
+        ais_perf_model=[
+            {
+                "worker_type": worker_type,
+                "model": "example/model",
+                "system": "unprofiled",
+                "backend": "vllm",
+                "estimation_mode": "fpm_regression",
+                "attention_dp": 2,
+            }
+            for worker_type in ("prefill", "decode")
+        ],
+    )
+    model = PlannerEnginePerfModel(
+        worker_type="decode", config=config, capabilities=_caps()
+    )
+    for batch in range(1, 17):
+        model.add_observations(
+            {
+                ("w0", rank): ForwardPassMetrics(
+                    worker_id="w0",
+                    dp_rank=rank,
+                    wall_time=0.004 + 0.0001 * batch,
+                    scheduled_requests=ScheduledRequestMetrics(
+                        num_decode_requests=batch, sum_decode_kv_tokens=batch * 250
+                    ),
+                )
+                for rank in range(2)
+            }
+        )
+
+    capacity = model.find_engine_capacity_rps(isl=200, osl=100, itl_sla_ms=50.0)
+
+    assert capacity is not None
+    assert capacity.rps > 0

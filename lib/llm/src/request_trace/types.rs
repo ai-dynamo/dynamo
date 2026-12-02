@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::protocols::common::extensions::AgentContext;
-use crate::protocols::openai::chat_completions::{
+use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
 };
+use dynamo_frontend_protocols::worker::preprocessor::AgentContext;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestTraceRecord {
@@ -245,6 +245,10 @@ pub struct ToolCallMetadata {
     pub id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Set only when the endpoint returns the tool's namespace separately from
+    /// `name`, as `/v1/responses` does for namespaced tools.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

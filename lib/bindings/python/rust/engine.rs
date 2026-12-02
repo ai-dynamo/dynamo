@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use dynamo_frontend_protocols::openai::chat_completions::{
+    NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
+};
+
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
@@ -16,10 +20,8 @@ use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
 
-use dynamo_llm::admission_gate::{
-    AdmissionRequest, AdmissionResponse, BackendAdmissionGate, WorkerAdmissionGate,
-};
-use dynamo_runtime::component::Component;
+use dynamo_llm::admission_gate::{AdmissionRequest, AdmissionResponse, WorkerAdmissionGate};
+use dynamo_runtime::dynamo_nvtx_keyed_range;
 use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
 use dynamo_runtime::logging::get_distributed_tracing_context;
 use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
@@ -37,7 +39,8 @@ use dynamo_runtime::pipeline::ManyIn;
 
 use super::context::{Context, callable_accepts_kwarg};
 use super::errors::{
-    http_like_error_to_dynamo, py_exception_to_backend_error, worker_unavailable_to_dynamo,
+    http_like_error_to_dynamo, py_exception_to_backend_error, routed_engine_error_to_dynamo,
+    worker_unavailable_to_dynamo,
 };
 use crate::python_payload::{
     EncodedPythonResponse, PythonPayload, PythonResponseItem, WaitClassification,
@@ -57,19 +60,19 @@ pub fn add_to_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// Detect whether the Python `generate` callable accepts a `context`
 /// keyword argument for backwards compatibility with the legacy positional-only call.
-fn detect_has_context(generator: &PyObject) -> bool {
-    Python::with_gil(|py| {
+fn detect_has_context(generator: &Py<PyAny>) -> bool {
+    Python::attach(|py| {
         let callable = generator.bind(py);
         callable_accepts_kwarg(py, callable, "context").unwrap_or(false)
     })
 }
 
 /// Boxed Rust stream of items yielded by a Python async generator. Each
-/// item is either a `PyObject` frame or the `PyErr` the generator raised.
+/// item is either a `Py<PyAny>` frame or the `PyErr` the generator raised.
 pub(crate) type PyItemStream = Pin<Box<dyn Stream<Item = PyResult<Py<PyAny>>> + Send>>;
 
 /// Invoke the Python `generate` callable and convert the async generator it
-/// returns into a Rust [`Stream`] of `PyObject` items.
+/// returns into a Rust [`Stream`] of `Py<PyAny>` items.
 ///
 /// `to_python_input` converts this engine's `generate` input into the Python
 /// object passed as the generator's positional argument.
@@ -83,17 +86,22 @@ pub(crate) type PyItemStream = Pin<Box<dyn Stream<Item = PyResult<Py<PyAny>>> + 
 /// The returned stream polls `__anext__` only when its consumer requests an
 /// item, preventing Python from mutating a reused object before it is consumed.
 pub(crate) async fn invoke_generator<F, G>(
-    generator: Arc<PyObject>,
-    event_loop: Arc<PyObject>,
+    generator: Arc<Py<PyAny>>,
+    event_loop: Arc<Py<PyAny>>,
     to_python_input: F,
     to_python_kwargs: Option<G>,
+    nvtx_key: Option<u64>,
 ) -> Result<PyItemStream>
 where
     F: FnOnce(Python) -> PyResult<Py<PyAny>> + Send + 'static,
     G: FnOnce(Python) -> PyResult<Vec<(&'static str, Py<PyAny>)>> + Send + 'static,
 {
     let stream = tokio::task::spawn_blocking(move || {
-        Python::with_gil(|py| {
+        // Covers GIL acquisition plus the Rust->Python crossing that builds the
+        // request object and calls the handler's `generate`. Not token
+        // generation: the generator has not been advanced when this range ends.
+        let _nvtx = dynamo_nvtx_keyed_range!("pybridge.invoke_generator", nvtx_key);
+        Python::attach(|py| {
             let python_input = to_python_input(py)?;
 
             // The closure returns the FULL kwarg list rather than just the
@@ -114,7 +122,7 @@ where
             }?;
 
             let locals = TaskLocals::new(event_loop.bind(py).clone());
-            demand_driven_python_stream(locals, gen_result.into_bound(py))
+            demand_driven_python_stream(locals, gen_result.into_bound(py), nvtx_key)
         })
     })
     .await
@@ -126,20 +134,24 @@ where
 fn demand_driven_python_stream(
     locals: TaskLocals,
     generator: Bound<'_, PyAny>,
+    nvtx_key: Option<u64>,
 ) -> PyResult<PyItemStream> {
     let anext = generator.getattr("__anext__")?.unbind();
-    let stream = futures::stream::unfold((anext, locals), |(anext, locals)| async move {
-        let next = Python::with_gil(|py| {
+    let stream = futures::stream::unfold((anext, locals), move |(anext, locals)| async move {
+        // Only the GIL-bound `__anext__` call is annotated. The `.await` below is
+        // the Python generator (and, for a worker, the engine) producing the item,
+        // so leaving it outside the range keeps engine time out of the bridge cost.
+        let nvtx_anext = dynamo_nvtx_keyed_range!("pybridge.anext_call", nvtx_key);
+        let next = Python::attach(|py| {
             pyo3_async_runtimes::into_future_with_locals(&locals, anext.bind(py).call0()?)
         });
+        drop(nvtx_anext);
         let item = match next {
             Ok(next) => next.await,
             Err(error) => Err(error),
         };
         if item.as_ref().is_err_and(|error| {
-            Python::with_gil(|py| {
-                error.is_instance_of::<pyo3::exceptions::PyStopAsyncIteration>(py)
-            })
+            Python::attach(|py| error.is_instance_of::<pyo3::exceptions::PyStopAsyncIteration>(py))
         }) {
             None
         } else {
@@ -176,7 +188,7 @@ fn demand_driven_python_stream(
 ///     service.add_engine("model_name", engine)
 ///     loop.run_until_complete(service.run())
 /// ```
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 pub struct PythonAsyncEngine(PythonServerStreamingEngine);
 
@@ -193,7 +205,7 @@ impl PythonAsyncEngine {
     /// could accept a different type of request or return a different type of response
     /// and we would not know until runtime.
     #[new]
-    pub fn new(generator: PyObject, event_loop: PyObject) -> PyResult<Self> {
+    pub fn new(generator: Py<PyAny>, event_loop: Py<PyAny>) -> PyResult<Self> {
         let cancel_token = CancellationToken::new();
         Ok(PythonAsyncEngine(PythonServerStreamingEngine::new(
             cancel_token,
@@ -204,16 +216,84 @@ impl PythonAsyncEngine {
 }
 
 impl PythonAsyncEngine {
+    pub(crate) fn chat_engine(
+        &self,
+        runtime_config: dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
+    ) -> PythonChatEngine {
+        PythonChatEngine {
+            engine: self.0.clone(),
+            runtime_config: Arc::new(runtime_config),
+        }
+    }
+
     pub(crate) fn network_engine(
         &self,
         backend_role: BackendRole,
-        admission: EndpointAdmission,
+        admission: WorkerAdmissionGate,
     ) -> PythonNetworkEngine {
         PythonNetworkEngine {
             engine: self.0.clone(),
             backend_role,
             admission,
         }
+    }
+}
+
+/// In-process frontend adapter. The generic/network Python engines retain
+/// their normal serialization contract, including the N-2 worker wire.
+pub(crate) struct PythonChatEngine {
+    engine: PythonServerStreamingEngine,
+    runtime_config: Arc<dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig>,
+}
+
+#[async_trait::async_trait]
+impl
+    AsyncEngine<
+        SingleIn<NvCreateChatCompletionRequest>,
+        ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>,
+        Error,
+    > for PythonChatEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateChatCompletionRequest>,
+    ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
+        let runtime_config = self.runtime_config.clone();
+        generate_python_stream(
+            &self.engine,
+            request,
+            move |py, request| {
+                // Ordinary Chat Completions retain direct typed serialization.
+                if request.responses_tools.is_none() {
+                    let object = pythonize(py, &request)?;
+                    // Named passthrough fields (`stop_token_ids`, ...) are not
+                    // serialized with the request; add them at the top level, as
+                    // the client sent them.
+                    let dict = object.cast::<PyDict>()?;
+                    if let Some(tools) = &request.chat_template_tools {
+                        dict.set_item("chat_template_tools", pythonize(py, tools.as_ref())?)?;
+                    }
+                    let positional_history = request
+                        .python_positional_tool_history(&runtime_config)
+                        .map_err(|error| {
+                            pyo3::exceptions::PyValueError::new_err(error.to_string())
+                        })?;
+                    if let Some(history) = positional_history {
+                        dict.set_item("positional_tool_history", pythonize(py, &history)?)?;
+                    }
+                    for (key, value) in request.passthrough_extra_fields() {
+                        dict.set_item(key, pythonize(py, value)?)?;
+                    }
+                    return Ok(object.unbind());
+                }
+                let value = request
+                    .python_chat_processor_request_json(&runtime_config)
+                    .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+                Ok(pythonize(py, &value)?.unbind())
+            },
+            buffered_typed_response_stream::<NvCreateChatCompletionStreamResponse>,
+        )
+        .await
     }
 }
 
@@ -252,28 +332,6 @@ impl BackendRole {
     }
 }
 
-/// How a Python endpoint's network engines reach the admission gate of the
-/// worker the endpoint serves for: that worker's own handle, cloned from its
-/// runtime, and the component the endpoint serves.
-#[derive(Clone)]
-pub(crate) struct EndpointAdmission {
-    gate: WorkerAdmissionGate,
-    component: Component,
-}
-
-impl EndpointAdmission {
-    pub(crate) fn new(gate: WorkerAdmissionGate, component: Component) -> Self {
-        Self { gate, component }
-    }
-
-    /// The worker's gate. `register_model` creates it, for this endpoint's
-    /// component, before it records the role that lets a request use it, so a
-    /// request always receives the gate already created.
-    pub(crate) fn gate(&self) -> Arc<BackendAdmissionGate> {
-        self.gate.get_or_create(&self.component)
-    }
-}
-
 /// Network-only Python engine. Requests stay Python-owned objects, transcoded
 /// directly from the request-plane codec, and each response is encoded
 /// straight into the request's own codec as it leaves the handler.
@@ -281,7 +339,7 @@ impl EndpointAdmission {
 pub(crate) struct PythonNetworkEngine {
     engine: PythonServerStreamingEngine,
     backend_role: BackendRole,
-    admission: EndpointAdmission,
+    admission: WorkerAdmissionGate,
 }
 
 #[async_trait::async_trait]
@@ -315,7 +373,7 @@ impl AsyncEngine<SingleIn<PythonPayload>, ManyOut<EncodedPythonResponse>, Error>
         );
         if uses_admission {
             self.admission
-                .gate()
+                .get()?
                 .admit(&context, dp_rank, generate)
                 .await
         } else {
@@ -338,16 +396,16 @@ where
 #[derive(Clone)]
 pub struct PythonServerStreamingEngine {
     _cancel_token: CancellationToken,
-    generator: Arc<PyObject>,
-    event_loop: Arc<PyObject>,
+    generator: Arc<Py<PyAny>>,
+    event_loop: Arc<Py<PyAny>>,
     has_context: bool,
 }
 
 impl PythonServerStreamingEngine {
     pub fn new(
         cancel_token: CancellationToken,
-        generator: Arc<PyObject>,
-        event_loop: Arc<PyObject>,
+        generator: Arc<Py<PyAny>>,
+        event_loop: Arc<Py<PyAny>>,
     ) -> Self {
         let has_context = detect_has_context(&generator);
 
@@ -410,17 +468,28 @@ where
 
     let current_trace_context = get_distributed_tracing_context();
     let metadata = context.metadata().clone();
+    let py_context = if engine.has_context {
+        Some(
+            Context::new(ctx.clone(), current_trace_context, None, metadata)
+                .with_session_affinity_from(&context)
+                .map_err(anyhow::Error::msg)?
+                .with_agent_context_from(&context)
+                .map_err(anyhow::Error::msg)?
+                .with_response_headers_from(&context),
+        )
+    } else {
+        None
+    };
     let stream = invoke_generator(
         engine.generator.clone(),
         engine.event_loop.clone(),
         move |py| to_python_input(py, request),
-        engine.has_context.then_some({
-            let ctx = ctx.clone();
+        py_context.map(|py_context| {
             move |py: Python<'_>| {
-                Py::new(py, Context::new(ctx, current_trace_context, None, metadata))
-                    .map(|context| vec![("context", context.into_any())])
+                Py::new(py, py_context).map(|context| vec![("context", context.into_any())])
             }
         }),
+        dynamo_runtime::nvtx::request_key(&id),
     )
     .await?;
 
@@ -446,7 +515,7 @@ where
     Resp: for<'de> Deserialize<'de>,
 {
     let is_envelope = bound
-        .downcast::<PyDict>()
+        .cast::<PyDict>()
         .ok()
         .and_then(|d| {
             d.get_item(pyo3::intern!(bound.py(), "_dynamo_annotated"))
@@ -465,13 +534,17 @@ where
 
 async fn process_item<Resp>(
     item: Result<Py<PyAny>, PyErr>,
+    nvtx_key: Option<u64>,
 ) -> Result<Annotated<Resp>, ResponseProcessingError>
 where
     Resp: Data + for<'de> Deserialize<'de>,
 {
     let item = item.map_err(|e| ResponseProcessingError::Dynamo(map_python_exception(e)))?;
     let response = tokio::task::spawn_blocking(move || {
-        Python::with_gil(|py| depythonize_annotated::<Resp>(&item.into_bound(py)))
+        // Per-response Python->Rust deserialization: pure Dynamo overhead paid
+        // once per streamed chunk.
+        let _nvtx = dynamo_nvtx_keyed_range!("pybridge.decode_response", nvtx_key);
+        Python::attach(|py| depythonize_annotated::<Resp>(&item.into_bound(py)))
     })
     .await
     .map_err(|e| ResponseProcessingError::Offload(e.to_string()))?
@@ -481,12 +554,17 @@ where
 }
 
 pub(crate) fn map_python_exception(error: PyErr) -> DynamoError {
-    Python::with_gil(|py| {
+    Python::attach(|py| {
         error.display(py);
 
         // Checked before the backend mapping, whose `DynamoException` fallback
         // would otherwise classify it as `Unknown`.
         if let Some(error) = worker_unavailable_to_dynamo(py, &error) {
+            return error;
+        }
+        // A `RoutedEngineError` a chat engine let escape keeps its backend's
+        // class and status. No worker endpoint can hold one.
+        if let Some(error) = routed_engine_error_to_dynamo(py, &error) {
             return error;
         }
 
@@ -551,7 +629,7 @@ pub(crate) const RESPONSE_CHANNEL_DEPTH: usize = 128;
 /// an error to the client rather than a silently truncated stream.
 /// On a deserialize mismatch the request context is told to stop generating.
 /// The generator is not polled again until [`process_item`] has converted the
-/// current `PyObject` into an owned Rust value, so this channel never buffers
+/// current `Py<PyAny>` into an owned Rust value, so this channel never buffers
 /// mutable Python objects that a generator could reuse for a later yield.
 fn spawn_response_forwarder<Resp>(
     stream: PyItemStream,
@@ -573,6 +651,7 @@ where
 
         let mut stream = stream;
         let mut count = 0;
+        let nvtx_key = dynamo_runtime::nvtx::request_key(&request_id);
 
         while let Some(item) = stream.next().await {
             count += 1;
@@ -584,7 +663,7 @@ where
 
             let mut done = false;
 
-            let response = match process_item::<Resp>(item).await {
+            let response = match process_item::<Resp>(item, nvtx_key).await {
                 Ok(response) => response,
                 Err(e) => {
                     done = true;
@@ -666,13 +745,15 @@ fn encoded_python_response_stream(
     payload_codec: RequestPlanePayloadCodec,
     classification: WaitClassification,
 ) -> DataStream<EncodedPythonResponse> {
+    let nvtx_key = dynamo_runtime::nvtx::request_key(&request_id);
     let items = unbuffered_python_response_stream(stream, ctx, request_id);
     Box::pin(futures::stream::unfold(
         (items, classification),
         move |(mut items, classification)| async move {
             let item = items.next().await?;
             let response =
-                encode_python_item(payload_codec, item, classification.classifies()).await;
+                encode_python_item(payload_codec, item, classification.classifies(), nvtx_key)
+                    .await;
             classification.accepted(response.admission_output());
             Some((response, (items, classification)))
         },
@@ -686,7 +767,7 @@ fn unbuffered_python_response_stream(
 ) -> DataStream<PythonResponseItem> {
     // Do not poll the generator again until ingress has encoded the current
     // Python object. A generator may reuse and mutate the same dict/list for
-    // later yields; buffering raw PyObject handles would make earlier frames
+    // later yields; buffering raw Py<PyAny> handles would make earlier frames
     // observe those later mutations.
     Box::pin(DirectPythonResponseStream {
         stream: Some(stream),
@@ -779,12 +860,12 @@ const BIDIRECTIONAL_INPUT_CHANNEL_DEPTH: usize = 8;
 ///    cancellation observation is the Python engine's responsibility via the
 ///    `context` argument. Input stream can end early if no more inputs are expected.
 /// 2. Invokes the Python generator with `(request_stream, context)`, then
-///    wraps the returned async generator into a Rust `Stream<Item = PyResult<PyObject>>`.
+///    wraps the returned async generator into a Rust `Stream<Item = PyResult<Py<PyAny>>>`.
 /// 3. Forwards each raw Python response to the ingress payload adapter, which
 ///    performs annotation handling and wire serialization in one blocking step.
 pub struct PythonBidirectionalEngine {
-    generator: Arc<PyObject>,
-    event_loop: Arc<PyObject>,
+    generator: Arc<Py<PyAny>>,
+    event_loop: Arc<Py<PyAny>>,
     has_context: bool,
 }
 
@@ -793,7 +874,7 @@ impl PythonBidirectionalEngine {
     /// callable should be an `async def generate(request_stream)` or
     /// `async def generate(request_stream, context)` returning an async
     /// generator of JSON-shaped response frames.
-    pub fn new(generator: PyObject, event_loop: PyObject) -> PyResult<Self> {
+    pub fn new(generator: Py<PyAny>, event_loop: Py<PyAny>) -> PyResult<Self> {
         let has_context = detect_has_context(&generator);
         Ok(Self {
             generator: Arc::new(generator),
@@ -827,7 +908,7 @@ impl AsyncEngine<ManyIn<PythonPayload>, ManyOut<PythonResponseItem>, Error>
         // iterator. The `frame_tx.closed()` arm cancels the forwarder as soon
         // as the Python iterator drops the receiver, so it shuts down promptly
         // instead of blocking on the next inbound frame.
-        let (frame_tx, frame_rx) = mpsc::channel::<PyObject>(BIDIRECTIONAL_INPUT_CHANNEL_DEPTH);
+        let (frame_tx, frame_rx) = mpsc::channel::<Py<PyAny>>(BIDIRECTIONAL_INPUT_CHANNEL_DEPTH);
         let forwarder_request_id = request_id.clone();
         tokio::spawn(async move {
             loop {
@@ -863,6 +944,7 @@ impl AsyncEngine<ManyIn<PythonPayload>, ManyOut<PythonResponseItem>, Error>
                         .map(|c| vec![("context", c.into_any())])
                 }
             }),
+            dynamo_runtime::nvtx::request_key(&request_id),
         )
         .await?;
 

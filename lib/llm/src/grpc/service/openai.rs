@@ -12,20 +12,19 @@ use crate::grpc::service::dispatch_error_status;
 // Re-exported so the old per-module path keeps resolving for outside users.
 pub use crate::grpc::service::grpc_monitor_for_disconnects;
 use crate::http::service::metadata::extract_metadata_from_grpc;
-use crate::protocols::openai::ParsingOptions;
-use crate::protocols::openai::completions::{
+use dynamo_frontend_protocols::openai::ParsingOptions;
+use dynamo_frontend_protocols::openai::completions::{
     NvCreateCompletionRequest, NvCreateCompletionResponse,
 };
-use crate::types::Annotated;
+use dynamo_frontend_protocols::types::Annotated;
 
 use super::kserve;
 use super::kserve::inference;
 
 // [gluo NOTE] These are common utilities that should be shared between frontends
-use crate::http::service::{
-    disconnect::create_connection_monitor,
-    metrics::{CancellationLabels, Endpoint, process_response_and_observe_metrics},
-};
+use crate::http::service::metrics::process_response_and_observe_metrics;
+use dynamo_http_server::disconnect::create_connection_monitor;
+use dynamo_metrics::request::{CancellationLabels, Endpoint};
 use dynamo_protocols::types::{CompletionFinishReason, CreateCompletionRequest, Prompt};
 
 use tonic::{Status, metadata::MetadataMap};
@@ -55,9 +54,8 @@ pub async fn completion_response_stream(
     ),
     Status,
 > {
-    // create the context for the request
-    // [WIP] from request id.
-    let request_id = get_or_create_request_id(request.inner.user.as_deref());
+    // Client ids remain in the payload; only a server-minted id may key in-flight state.
+    let request_id = uuid::Uuid::new_v4().to_string();
     let streaming = request.inner.stream.unwrap_or(false);
     let model_name = request.inner.model.clone();
     let cancellation_labels = CancellationLabels {
@@ -108,7 +106,7 @@ pub async fn completion_response_stream(
     );
 
     let mut response_collector = inflight_guard.response_collector();
-    inflight_guard.request_metrics().attach_to(&mut request);
+    crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     // prepare to process any annotations
     let annotations = request.annotations();
@@ -119,16 +117,15 @@ pub async fn completion_response_stream(
         // keeps the deadline outcome. RESOURCE_EXHAUSTED mirrors the HTTP
         // surfaces' 429: the deadline elapsed waiting for capacity, so it is
         // backpressure rather than a gateway timeout. No rejection accounting.
-        if crate::http::service::metrics::request_deadline_exceeded(e.as_ref()) {
+        if dynamo_metrics::request::request_deadline_exceeded(e.as_ref()) {
             return Status::resource_exhausted(
-                crate::http::service::metrics::REQUEST_DEADLINE_EXCEEDED_MESSAGE,
+                dynamo_metrics::request::REQUEST_DEADLINE_EXCEEDED_MESSAGE,
             );
         }
-        if crate::http::service::metrics::request_was_rejected(e.as_ref()) {
-            state.metrics_clone().inc_rejection(
-                &model_name,
-                crate::http::service::metrics::Endpoint::Completions,
-            );
+        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+            state
+                .metrics_clone()
+                .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Completions);
             return Status::resource_exhausted(e.to_string());
         }
         dispatch_error_status(e.as_ref(), "Failed to generate completions")
@@ -176,21 +173,6 @@ pub async fn completion_response_stream(
     connection_handle.disarm();
 
     Ok((stream, parsing_options))
-}
-
-/// Get the request ID from a primary source, or lastly create a new one if not present
-// TODO: Similar function exists in lib/llm/src/http/service/openai.rs but with different signature and more complex logic (distributed tracing, headers)
-fn get_or_create_request_id(primary: Option<&str>) -> String {
-    // Try to get the request ID from the primary source
-    if let Some(primary) = primary
-        && let Ok(uuid) = uuid::Uuid::parse_str(primary)
-    {
-        return uuid.to_string();
-    }
-
-    // Try to parse the request ID as a UUID, or generate a new one if missing/invalid
-    let uuid = uuid::Uuid::new_v4();
-    uuid.to_string()
 }
 
 impl TryFrom<inference::ModelInferRequest> for NvCreateCompletionRequest {
