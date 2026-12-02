@@ -219,11 +219,24 @@ async fn list_loads(
     State(state): State<Arc<AppState>>,
     Query(params): Query<FilterQuery>,
 ) -> Response {
-    Json(state.registry.list_loads(
-        params.model_name.as_deref(),
-        params.routing_group.as_deref(),
-    ))
-    .into_response()
+    // The age scan walks every active request and the body grows with the rank count: build
+    // the response off the async workers, so a poll at fleet scale does not occupy one.
+    let response = tokio::task::spawn_blocking(move || {
+        Json(state.registry.list_loads(
+            params.model_name.as_deref(),
+            params.routing_group.as_deref(),
+        ))
+        .into_response()
+    })
+    .await;
+    match response {
+        Ok(response) => response,
+        // The scan panicked, or the runtime is shutting down.
+        Err(error) => {
+            tracing::error!(error = %error, "load inspection task failed");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "load inspection failed")
+        }
+    }
 }
 
 async fn potential_loads(
@@ -429,5 +442,66 @@ mod tests {
         assert_eq!(loads_response.status(), StatusCode::OK);
         let loads = response_json(loads_response).await;
         assert_eq!(loads[0]["potential_decode_blocks"], 1);
+    }
+
+    #[tokio::test]
+    async fn loads_reports_request_age_only_while_a_request_is_active() {
+        let app = app();
+        let post = |uri: &str, body: &'static str| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let loads = |app: Router| async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/loads")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            response_json(response).await[0].clone()
+        };
+
+        let response = app
+            .clone()
+            .oneshot(post(
+                "/register",
+                r#"{"worker_id":1,"model_name":"model","block_size":16,"dp_start":0,"dp_size":1}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let idle = loads(app.clone()).await;
+        assert!(idle.get("oldest_request_age_secs").is_none());
+        assert_eq!(idle["expired_requests"], 0);
+
+        let response = app
+            .clone()
+            .oneshot(post(
+                "/add",
+                r#"{"model_name":"model","request_id":"req","worker_id":1,"dp_rank":0,"sequence_hashes":[1],"new_isl_tokens":4}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert!(loads(app.clone()).await["oldest_request_age_secs"].is_u64());
+
+        let response = app
+            .clone()
+            .oneshot(post(
+                "/free",
+                r#"{"model_name":"model","request_id":"req"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(loads(app).await.get("oldest_request_age_secs").is_none());
     }
 }
