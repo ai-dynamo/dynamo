@@ -364,6 +364,18 @@ def test_conversation_affinity_defaults_false(monkeypatch):
     assert config.conversation_affinity is False
 
 
+def test_gen_first_disagg_cli_flag_and_env(monkeypatch):
+    """--gen-first-disagg and DYN_TRTLLM_GEN_FIRST enable it; default is off."""
+    monkeypatch.delenv("DYN_TRTLLM_GEN_FIRST", raising=False)
+    assert parse_args(["--model", "fake-model"]).gen_first_disagg is False
+    assert (
+        parse_args(["--model", "fake-model", "--gen-first-disagg"]).gen_first_disagg
+        is True
+    )
+    monkeypatch.setenv("DYN_TRTLLM_GEN_FIRST", "true")
+    assert parse_args(["--model", "fake-model"]).gen_first_disagg is True
+
+
 def test_conversation_affinity_dp_rank_source_cli_flag(monkeypatch):
     """The initial affinity placement owner can be selected on the CLI."""
     monkeypatch.delenv(

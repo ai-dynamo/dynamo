@@ -105,6 +105,16 @@ class DynamoTrtllmArgGroup(ArgGroup):
             "Dynamo router's selected rank and requires a TensorRT-LLM build containing "
             "NVIDIA/TensorRT-LLM#16815 or equivalent.",
         )
+        add_negatable_bool_argument(
+            g,
+            flag_name="--gen-first-disagg",
+            env_var="DYN_TRTLLM_GEN_FIRST",
+            default=False,
+            help="Generation-first disaggregated handoff: the prefill worker yields a bootstrap "
+            "output (host, port, room) as soon as it submits the context-only request, so the "
+            "decode leg is dispatched while the context step runs. Set on both prefill and "
+            "decode workers; requires a TensorRT-LLM build with generation-first scheduling.",
+        )
         add_argument(
             g,
             flag_name="--kv-block-size",
@@ -515,6 +525,7 @@ class DynamoTrtllmConfig(ConfigBase):
     enable_attention_dp: bool
     conversation_affinity: bool
     conversation_affinity_dp_rank_source: str
+    gen_first_disagg: bool
     kv_block_size: int
     gpus_per_node: Optional[int] = None
     max_batch_size: int

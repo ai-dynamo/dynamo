@@ -12,6 +12,7 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
 from dynamo.common.multimodal.cache_uuid import reject_unsupported_multimodal_uuids
 from dynamo.common.utils.token_ids import normalize_request_token_ids
 from dynamo.runtime.logging import configure_dynamo_logging
+from dynamo.trtllm import gen_first
 from dynamo.trtllm.encode_helper import EncodeHelper
 from dynamo.trtllm.multimodal.embedding_fetcher import fetch_embeddings_from_encoder
 from dynamo.trtllm.request_handlers.aggregated_handler import AggregatedHandler
@@ -213,7 +214,8 @@ class PrefillHandler(HandlerBase):
             if (
                 not bootstrap_sent
                 and response_count == 0
-                and self._is_gen_first_bootstrap_output(res)
+                and self._gen_first_bootstrap is not None
+                and gen_first.is_bootstrap_output(res)
             ):
                 bootstrap_sent = True
             else:
