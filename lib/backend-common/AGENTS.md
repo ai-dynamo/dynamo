@@ -280,7 +280,7 @@ can't introspect leave the default `Ok(None)` (wait the budget);
 aggregated/decode engines are never polled (drain is prefill-only).
 
 `PrefillResult` and `BootstrapInfo` are re-exported from
-`dynamo-backend-common` so engines don't need a separate `dynamo-llm`
+`dynamo-backend-common` so engines don't need a separate `dynamo-frontend-protocols`
 dep just to read these fields off `PreprocessedRequest`.
 
 ## Adding a New Engine

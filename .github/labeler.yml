@@ -60,7 +60,6 @@ frontend:
           - lib/preprocessor/src/**
           - lib/frontend-protocols/src/**
           - lib/generate-format/**
-          - lib/preprocessor/src/lib.rs
 
 planner:
   - changed-files:
