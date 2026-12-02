@@ -1,0 +1,144 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version: "0.1"
+name: aws-live-classifier-1r-2az-4p
+description: >
+  Single-region (us-east-2), two-AZ (us-east-2a, us-east-2b), four-pool live AWS
+  mocker scenario for a stateless classifier workload (~300 token ISL with variance,
+  consistently 2 output tokens). Each AZ runs one L40 pool and one RTX 6000 pool
+  (4 pools total) behind the actual Dynamo Global Router, designed for comparing
+  round-robin vs load-aware (least-in-flight / headroom) routing policies.
+duration_ms: 25000
+
+topology:
+  regions: [us-east-2]
+  zones:
+    us-east-2: [us-east-2a, us-east-2b]
+  network:
+    defaults:
+      same_zone: { rtt_ms: 0.5, bandwidth_gbps: 100.0 }
+      same_region_cross_zone: { rtt_ms: 2.0, bandwidth_gbps: 25.0 }
+
+fleet:
+  pools:
+    - id: sachal-global-router-ohio/gr-pools/clf-2a-l40
+      region: us-east-2
+      zone: us-east-2a
+      model: classifier
+      frontends: 1
+      engine:
+        mode: aggregated
+        hardware: l40
+        replicas: 2
+        speedup_ratio: 0.25
+        max_sequences: 8
+        max_batched_tokens: 1024
+        kv_cache: { num_gpu_blocks: 1024 }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 1000 }
+    - id: sachal-global-router-ohio/gr-pools/clf-2b-l40
+      region: us-east-2
+      zone: us-east-2b
+      model: classifier
+      frontends: 1
+      engine:
+        mode: aggregated
+        hardware: l40
+        replicas: 2
+        speedup_ratio: 0.25
+        max_sequences: 8
+        max_batched_tokens: 1024
+        kv_cache: { num_gpu_blocks: 1024 }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 1000 }
+    - id: sachal-global-router-ohio/gr-pools/clf-2a-rtx6000
+      region: us-east-2
+      zone: us-east-2a
+      model: classifier
+      frontends: 1
+      engine:
+        mode: aggregated
+        hardware: rtx6000
+        replicas: 2
+        speedup_ratio: 1.0
+        max_sequences: 32
+        max_batched_tokens: 4096
+        kv_cache: { num_gpu_blocks: 4096 }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 1000 }
+    - id: sachal-global-router-ohio/gr-pools/clf-2b-rtx6000
+      region: us-east-2
+      zone: us-east-2b
+      model: classifier
+      frontends: 1
+      engine:
+        mode: aggregated
+        hardware: rtx6000
+        replicas: 2
+        speedup_ratio: 1.0
+        max_sequences: 32
+        max_batched_tokens: 4096
+        kv_cache: { num_gpu_blocks: 4096 }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 1000 }
+
+global_router:
+  policy:
+    type: affinity
+    headroom_factor: 2.0
+    session_idle_secs: 1800
+    affinity_store:
+      type: dynamodb
+      scope: sachal-gr-ddb
+      read_latency_ms: 3.0
+      write_latency_ms: 6.0
+      timeout_ms: 1000
+      cache_ttl_ms: 1000
+  ingresses:
+    - id: gr-ohio
+      region: us-east-2
+      replicas: 2
+      replica_lb: round_robin
+  endpoints:
+    main:
+      routing:
+        fixed: gr-ohio
+
+tenants:
+  - id: classifier-svc
+    tier: enterprise
+    credential_id: tok_classifier_svc
+
+traffic:
+  streams:
+    - id: classifier-requests
+      tenant: classifier-svc
+      endpoint: main
+      client_regions: { us-east-2: 1.0 }
+      model: { fixed: classifier }
+      session_header: none
+      source:
+        kind: aiperf_synthetic
+        generator: classifier
+        prompt_tokens_mean: 300
+        prompt_tokens_stddev: 80
+        output_tokens_mean: 2
+        output_tokens_stddev: 0
+        shared_prefix_ratio: 0.0
+        turns_per_session: 1
+        tool_wait_ms_mean: 0
+        num_sessions: 3000
+        seed: 42
+      execution:
+        mode: closed_loop_sessions
+        session_arrival: { type: poisson, rate_per_sec: 120.0, seed: 42 }
+
+objectives:
+  global:
+    ttft_p95_ms: 300
+    error_rate_max: 0.005
+  per_tenant:
+    classifier-svc:
+      ttft_p95_ms: 300
+      local_region_share_min: 0.99
