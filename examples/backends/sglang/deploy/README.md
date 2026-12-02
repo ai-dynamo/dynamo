@@ -67,7 +67,7 @@ python3 "$DEPLOY/render_scorer_pool.py" --model "$MODEL" "$DEPLOY/scorers.yaml" 
     --activation-monitor-sidecar-owners "$SGLANG_SCORER_OWNERS"
 ```
 
-For Kubernetes, set the generated `DYN_SGLANG_SCORER_POOLS` and `DYN_MONITOR_SCORES_ENDPOINTS` on every frontend. Pass the generated owner map as one JSON argument to `--activation-monitor-sidecar-owners` on every participating worker, including both roles in disaggregated serving. The renderer runs offline once the scorer addresses are assigned. Rerender and roll out the settings whenever they change.
+For Kubernetes, set the generated `DYN_SGLANG_SCORER_POOLS` and `DYN_MONITOR_SCORES_ENDPOINTS` on every frontend. Pass `SGLANG_SCORER_OWNERS` as one JSON argument to `--activation-monitor-sidecar-owners` on every participating worker, including both roles in disaggregated serving. Each key is a scorer's advertised HTTP address and each value is its feature socket, for example `{"10.0.0.7:8001":"tcp://10.0.0.7:5557"}`. The renderer runs offline once the scorer addresses are assigned. Rerender and roll out the settings whenever they change.
 
 ## CRD Structure
 

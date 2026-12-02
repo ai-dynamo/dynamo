@@ -27,8 +27,8 @@ def score_route(address: str) -> tuple[str, str]:
     owner = hashlib.blake2s(
         ip.packed + port.to_bytes(2, "big"), digest_size=16
     ).hexdigest()
-    origin = f"http://[{ip}]:{port}" if ipv6 else f"http://{ip}:{port}"
-    return owner, origin
+    advertised_address = f"[{ip}]:{port}" if ipv6 else f"{ip}:{port}"
+    return owner, advertised_address
 
 
 def pool_settings(config, model):
@@ -43,9 +43,8 @@ def pool_settings(config, model):
             "feature_endpoint",
         }:
             raise ValueError(f"scorers[{index}] needs score_http and feature_endpoint")
-        address = scorer["score_http"]
         endpoint = scorer["feature_endpoint"]
-        owner, origin = score_route(address)
+        owner, address = score_route(scorer["score_http"])
         if not isinstance(endpoint, str) or not re.fullmatch(
             r"(?:tcp|ipc)://.+", endpoint
         ):
@@ -56,8 +55,8 @@ def pool_settings(config, model):
             raise ValueError(
                 f"Duplicate score_http or feature_endpoint in scorers[{index}]"
             )
-        origins[owner] = origin
-        features[owner] = endpoint
+        origins[owner] = f"http://{address}"
+        features[address] = endpoint
 
     return {
         "DYN_MONITOR_SCORES_ENDPOINTS": origins,

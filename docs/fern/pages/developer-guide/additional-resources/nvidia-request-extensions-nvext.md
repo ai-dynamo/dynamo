@@ -303,7 +303,7 @@ scorers:
     feature_endpoint: tcp://10.0.0.8:5557
 ```
 
-From the Dynamo repository root, render the settings once for the worker's `--served-model-name`. The HTTP address determines the owner ID. The feature endpoint tells workers where to send that owner's features.
+From the Dynamo repository root, render the settings once for the worker's `--served-model-name`. The worker setting maps each advertised HTTP address to its feature endpoint. SGLang derives the same owner ID from that address that Dynamo uses for request routing and score lookups.
 
 ```bash
 python3 examples/backends/sglang/deploy/render_scorer_pool.py --model my-model scorers.yaml > scorer-pool.env

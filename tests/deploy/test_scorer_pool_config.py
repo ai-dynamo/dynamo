@@ -40,7 +40,10 @@ def test_worker_and_frontend_get_matching_owners(tmp_path):
     model = "team's/model-$(printf expanded)"
     entries = [
         {"score_http": "10.0.0.7:8001", "feature_endpoint": "tcp://10.0.0.7:5557"},
-        {"score_http": "[fd00::9]:8001", "feature_endpoint": "tcp://10.0.0.9:6000"},
+        {
+            "score_http": "[fd00:0:0:0:0:0:0:9]:8001",
+            "feature_endpoint": "tcp://10.0.0.9:6000",
+        },
     ]
     result = render(tmp_path, entries, model)
     assert result.returncode == 0, result.stderr
@@ -67,8 +70,8 @@ def test_worker_and_frontend_get_matching_owners(tmp_path):
         IPV6_OWNER: "http://[fd00::9]:8001",
     }
     assert features == {
-        IPV4_OWNER: "tcp://10.0.0.7:5557",
-        IPV6_OWNER: "tcp://10.0.0.9:6000",
+        "10.0.0.7:8001": "tcp://10.0.0.7:5557",
+        "[fd00::9]:8001": "tcp://10.0.0.9:6000",
     }
 
 
