@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version: "0.1"
+mode: deployed_mocker
+unsupported_events: fail
+
+live:
+  infrastructure:
+    provider: aws_cdk
+    aws_cdk:
+      stack_prefix: sachal-gr
+      regions: [us-east-2]
+      reuse_existing: true
+      cdk_dir: examples/global-router/cdk
+      bastion_prefix: sachal
+  aiperf:
+    coordinator: aws_ssm
+    start_barrier_sec: 3.0
+    timeout_sec: 90.0
+    use_builtin_http_fallback: true
+  scrape_metrics_interval_sec: 5.0

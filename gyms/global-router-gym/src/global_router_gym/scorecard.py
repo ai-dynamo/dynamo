@@ -95,10 +95,12 @@ def _slice_from_records(
     else:
         local_share = fallback_local_share
 
-    session_pools: dict[str, list[str]] = defaultdict(list)
+    # Dynamo Global Router pins affinity per (tenant, model, session), so switching
+    # models within a multi-model coding session is not a stickiness break.
+    session_pools: dict[tuple[str, str], list[str]] = defaultdict(list)
     for r in records:
         if r.ok and r.session_id and r.pool_id:
-            session_pools[r.session_id].append(r.pool_id)
+            session_pools[(r.session_id, r.model)].append(r.pool_id)
 
     stickiness: float | None
     transitions = 0
