@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Standalone harness for the MM-routing per-image token-count path: load a
-// HF model dir, decode an image header to get (w, h), call the image
-// processor's `calculate_num_tokens`, and print the count. Useful for
+// HF model dir, decode an image header to get (w, h), count its image tokens
+// with the model family's planner, and print the count. Useful for
 // cross-checking against the same model's vLLM output when investigating
 // routing-cache mismatches.
 //
@@ -29,7 +29,7 @@ fn main() -> anyhow::Result<()> {
         .next()
         .unwrap_or_else(|| "Qwen/Qwen2.5-VL-3B-Instruct".to_string());
 
-    // model_type from config.json so the registry lookup is robust.
+    // config.json's model_type selects the image planner; model_id is a label.
     let cfg_path = model_dir.join("config.json");
     let cfg_json: serde_json::Value = serde_json::from_reader(
         std::fs::File::open(&cfg_path)

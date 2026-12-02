@@ -2467,8 +2467,22 @@ async fn multimodal_kv_sources_carry_the_resolved_image_token() {
         .to_string(),
     )
     .expect("write model config");
-    std::fs::write(model_dir.path().join("preprocessor_config.json"), "{}")
-        .expect("write processor config");
+    std::fs::write(
+        model_dir.path().join("preprocessor_config.json"),
+        json!({
+            "min_pixels": 3136,
+            "max_pixels": 12845056,
+            "patch_size": 14,
+            "temporal_patch_size": 2,
+            "merge_size": 2,
+            "image_mean": [0.48145466, 0.4578275, 0.40821073],
+            "image_std": [0.26862954, 0.26130258, 0.27577711],
+            "image_processor_type": "Qwen2VLImageProcessor",
+            "processor_class": "Qwen2_5_VLProcessor"
+        })
+        .to_string(),
+    )
+    .expect("write processor config");
 
     let service = FakeVllm::default();
     let mut discovered = model_info();

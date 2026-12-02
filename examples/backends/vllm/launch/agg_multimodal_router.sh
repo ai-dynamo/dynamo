@@ -7,10 +7,9 @@
 # Architecture:
 #   HTTP client
 #     -> Rust frontend
-#          - resolves the image-placeholder token id from the per-model
-#            ModelProcessorSpec registry (Qwen3-VL, Qwen2.5-VL, Qwen2-VL,
-#            LLaVA-NeXT, LLaVA-1.5, Llama-4, Kimi-K2.5);
-#            each spec reads the appropriate config.json field
+#          - resolves the image-placeholder token id from the model's
+#            dynamo-multimodal planner (Qwen-VL, Qwen3-Omni, Kimi-K2.5,
+#            Kimi-K3, GLM-5.3-Flash) or the Nemotron adapter
 #          - per-image token-count math (header-only fetch for W,H)
 #          - expands placeholder -> N copies in routing_token_ids
 #          - hashes URL (xxh3) -> u64 -> 64-char hex -> extra_args["mm_hashes"]
