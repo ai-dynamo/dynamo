@@ -42,7 +42,7 @@ from tests.utils.payloads import (
 # word. Keeping them different subjects is what let expectations drift from the
 # footage they were written against.
 LOCAL_VIDEO_TEST_PATH = Path(
-    WORKSPACE_DIR, "lib/llm/tests/data/media/triangle_240p_10.mp4"
+    WORKSPACE_DIR, "lib/frontend/llm/tests/data/media/triangle_240p_10.mp4"
 ).resolve()
 LOCAL_VIDEO_TEST_URI = LOCAL_VIDEO_TEST_PATH.as_uri()
 

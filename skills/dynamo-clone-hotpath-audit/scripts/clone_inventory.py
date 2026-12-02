@@ -26,11 +26,11 @@ TEST_PATH_MARKERS = (
 )
 
 HOT_PATH_RULES = (
-    ("lib/preprocessor/src/backend.rs", 10, "llm request backend"),
-    ("lib/preprocessor/src", 9, "llm request preprocessing"),
-    ("lib/llm/src/http", 8, "http request path"),
-    ("lib/llm/src/grpc", 8, "grpc request path"),
-    ("lib/frontend-protocols/src", 7, "protocol conversion"),
+    ("lib/frontend/preprocessor/src/backend.rs", 10, "llm request backend"),
+    ("lib/frontend/preprocessor/src", 9, "llm request preprocessing"),
+    ("lib/frontend/llm/src/http", 8, "http request path"),
+    ("lib/frontend/llm/src/grpc", 8, "grpc request path"),
+    ("lib/frontend/protocols/src", 7, "protocol conversion"),
     ("lib/router-host/src/migration.rs", 7, "request retry/migration"),
     ("lib/router-host/src", 8, "llm kv routing"),
     ("lib/state-sync/src", 8, "router state sync"),

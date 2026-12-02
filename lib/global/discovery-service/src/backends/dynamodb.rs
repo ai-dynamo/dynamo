@@ -3,7 +3,7 @@
 
 //! The DynamoDB backend: registrations in one table that every replica
 //! shares, in one region or, through a Global Table, in several. Design:
-//! `lib/global-discovery-service/docs/dynamodb-store.md`.
+//! `lib/global/discovery-service/docs/dynamodb-store.md`.
 //!
 //! Each pool is one item ([`keys`]) holding its registration, when it was
 //! last renewed, and the lease its writer granted ([`codec`]). A reader

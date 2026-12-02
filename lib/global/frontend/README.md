@@ -295,7 +295,7 @@ says whether the pool is in `--region` (`unknown` without it), which gives the
 share of requests kept in the region. Nothing is labelled from the request
 body. Inter-token latency and token counts need the stream parsed, so they come
 from the pool frontends' own metrics. See the
-[Metrics Catalog](../../docs/fern/pages/reference/observability/metrics-catalog.mdx#global-frontend-metrics)
+[Metrics Catalog](../../../docs/fern/pages/reference/observability/metrics-catalog.mdx#global-frontend-metrics)
 for each family.
 
 ## Deployment notes

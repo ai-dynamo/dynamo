@@ -56,7 +56,7 @@ pub use crate::types::{
     KvRouterError, MatchDetails, RoutingDecisionHashes, WireTieredMatchDetails,
 };
 
-// What the frontend host (lib/llm, lib/state-sync), worker-side publisher
+// What the frontend host (lib/frontend/llm, lib/state-sync), worker-side publisher
 // (lib/backend-common), and KV state agent (lib/kv-state-agent) name beyond the lists above.
 pub use crate::api::{
     IndexerQueryRequest, IndexerQueryResponse, IndexerRecordRoutingDecisionRequest,

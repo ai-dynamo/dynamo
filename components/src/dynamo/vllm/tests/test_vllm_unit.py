@@ -667,7 +667,7 @@ def test_vllm_publishes_llguidance_lark_grammar(backend: str, expected: bool) ->
 
 _MOCK_TEKKEN_DIR = (
     Path(__file__).resolve().parents[5]
-    / "lib/llm/tests/data/sample-models/mock-mistral-tekken"
+    / "lib/frontend/llm/tests/data/sample-models/mock-mistral-tekken"
 )
 
 

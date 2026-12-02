@@ -68,12 +68,12 @@ request-trace-s3 = ["dynamo-llm/request-trace-s3"]
 aisim-core = { version = "=0.15.0-dev.202611230000000114", optional = true, features = ["python"] }
 dynamo-runtime = { path = "../../runtime" }
 dynamo-pool-relay = { path = "../../global/pool-relay" }
-dynamo-discovery = { path = "../../discovery" }
+dynamo-discovery = { path = "../../frontend/discovery" }
 dynamo-router-host = { path = "../../router-host" }
 dynamo-lora = { path = "../../lora" }
-dynamo-preprocessor = { path = "../../preprocessor" }
+dynamo-preprocessor = { path = "../../frontend/preprocessor" }
 dynamo-state-sync = { path = "../../state-sync" }
-dynamo-frontend-protocols = { path = "../../frontend-protocols" }
+dynamo-frontend-protocols = { path = "../../frontend/protocols" }
 dynamo-model-card = { path = "../../model-card" }
 dynamo-error = { path = "../../error", features = ["http"] }
 dynamo-mocker = { path = "../../mocker" }
@@ -126,8 +126,8 @@ dynamo-worker-selection = { path = "../../router/worker-selection" }
 dynamo-router-policies = { path = "../../router-plugins/builtin" }
 dynamo-worker-selection-policy-catalog = { path = "../../router-plugins/catalog", optional = true }
 # The replaceable /generate format catalog; custom images point this name at their own.
-dynamo-generate-format = { path = "../../generate-format" }
-dynamo-generate-format-catalog = { path = "../../generate-format-catalog" }
+dynamo-generate-format = { path = "../../frontend/generate-format" }
+dynamo-generate-format-catalog = { path = "../../frontend/generate-format-catalog" }
 clap = { version = "4.5", features = ["derive"], optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 
@@ -153,10 +153,10 @@ pythonize = "0.30"
 
 
 [target.'cfg(target_os = "linux")'.dependencies]
-dynamo-llm = { path = "../../llm" }
+dynamo-llm = { path = "../../frontend/llm" }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-dynamo-llm = { path = "../../llm", default-features = false }
+dynamo-llm = { path = "../../frontend/llm", default-features = false }
 
 # Python loads this extension with dlopen, so jemalloc must not use initial-exec TLS.
 [target.'cfg(all(not(target_env = "msvc"), not(target_env = "musl")))'.dependencies]

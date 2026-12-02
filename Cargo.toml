@@ -3,14 +3,14 @@
 
 [workspace]
 members = [
-    "lib/llm",
-    "lib/frontend-protocols",
+    "lib/frontend/llm",
+    "lib/frontend/protocols",
     "lib/model-card",
     "lib/telemetry",
-    "lib/preprocessor",
+    "lib/frontend/preprocessor",
     "lib/state-sync",
     "lib/router-host",
-    "lib/discovery",
+    "lib/frontend/discovery",
     "lib/global/pool-relay",
     "lib/lora",
     "lib/rl",
@@ -44,8 +44,8 @@ members = [
     "lib/global/view-receiver",
     "lib/router-plugins/catalog",
     "lib/router-plugins/builtin",
-    "lib/generate-format",
-    "lib/generate-format-catalog",
+    "lib/frontend/generate-format",
+    "lib/frontend/generate-format-catalog",
     "lib/backends/sglang",
     "lib/backends/vllm",
     "lib/backends/trtllm",
@@ -94,15 +94,15 @@ keywords = ["llm", "genai", "inference", "nvidia", "distributed"]
 
 [workspace.dependencies]
 dynamo-router-policies = { path = "lib/router-plugins/builtin", version = "1.8.0" }
-dynamo-generate-format = { path = "lib/generate-format", version = "1.8.0" }
-dynamo-generate-format-catalog = { path = "lib/generate-format-catalog", version = "1.8.0" }
+dynamo-generate-format = { path = "lib/frontend/generate-format", version = "1.8.0" }
+dynamo-generate-format-catalog = { path = "lib/frontend/generate-format-catalog", version = "1.8.0" }
 # Published separately by https://github.com/ai-dynamo/aisimulate.
 aisim-core = { version = "=0.15.0-dev.202611230000000114" }
 
 # Local crates
 dynamo-runtime = { path = "lib/runtime", version = "1.8.0" }
 dynamo-global-discovery-client = { path = "lib/global/discovery-client", version = "1.8.0" }
-dynamo-llm = { path = "lib/llm", version = "1.8.0", default-features = false }
+dynamo-llm = { path = "lib/frontend/llm", version = "1.8.0", default-features = false }
 dynamo-lora = { path = "lib/lora", version = "1.8.0" }
 dynamo-sglang = { path = "lib/backends/sglang", version = "1.8.0" }
 dynamo-vllm = { path = "lib/backends/vllm", version = "1.8.0" }
@@ -115,13 +115,13 @@ dynamo-renderer = { version = "=10.4.3" }
 dynamo-tokens = { path = "lib/tokens", version = "1.8.0" }
 dynamo-truthy = { path = "lib/truthy", version = "1.8.0" }
 dynamo-error = { path = "lib/error", version = "1.8.0" }
-dynamo-frontend-protocols = { path = "lib/frontend-protocols", version = "1.8.0" }
+dynamo-frontend-protocols = { path = "lib/frontend/protocols", version = "1.8.0" }
 dynamo-model-card = { path = "lib/model-card", version = "1.8.0" }
 dynamo-telemetry = { path = "lib/telemetry", version = "1.8.0" }
-dynamo-preprocessor = { path = "lib/preprocessor", version = "1.8.0" }
+dynamo-preprocessor = { path = "lib/frontend/preprocessor", version = "1.8.0" }
 dynamo-state-sync = { path = "lib/state-sync", version = "1.8.0" }
 dynamo-router-host = { path = "lib/router-host", version = "1.8.0" }
-dynamo-discovery = { path = "lib/discovery", version = "1.8.0" }
+dynamo-discovery = { path = "lib/frontend/discovery", version = "1.8.0" }
 dynamo-pool-relay = { path = "lib/global/pool-relay", version = "1.8.0" }
 dynamo-metrics = { path = "lib/metrics", version = "1.8.0" }
 dynamo-data-gen = { path = "lib/data-gen", version = "1.8.0" }

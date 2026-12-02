@@ -22,7 +22,7 @@ the raw path alongside the LLM `chat`/`completions`/`embedding`/etc.
 
 ## Worker-Side Services
 
-Besides the engine contract and `Worker`, this crate owns `admission_gate`, `first_token`, and `kv_publisher` (including `worker_query_endpoint`). Read [`src/kv_publisher/AGENTS.md`](src/kv_publisher/AGENTS.md) before changing `kv_publisher/`; cross-process wire formats, subjects, and metrics follow the [N-2 rules](../llm/AGENTS.md#n-2-worker--frontend-compatibility).
+Besides the engine contract and `Worker`, this crate owns `admission_gate`, `first_token`, and `kv_publisher` (including `worker_query_endpoint`). Read [`src/kv_publisher/AGENTS.md`](src/kv_publisher/AGENTS.md) before changing `kv_publisher/`; cross-process wire formats, subjects, and metrics follow the [N-2 rules](../frontend/llm/AGENTS.md#n-2-worker--frontend-compatibility).
 
 ## Engine Lifecycle
 

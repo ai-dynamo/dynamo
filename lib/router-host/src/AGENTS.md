@@ -51,7 +51,7 @@ depend on is in [`../AGENTS.md`](../AGENTS.md).
   policy hooks, and their LoRA implementations.
 
 Two neighbours live elsewhere: the worker-side KV event publisher lives in `dynamo-backend-common`
-(`lib/backend-common/src/kv_publisher/`), and `lib/discovery/src/shared_cache.rs` in
+(`lib/backend-common/src/kv_publisher/`), and `lib/frontend/discovery/src/shared_cache.rs` in
 `dynamo-discovery` is the HiCache shared KV cache client (SGLang + Mooncake), which the model
 manager builds and hands `KvRouter` as a `SharedKvCache`.
 

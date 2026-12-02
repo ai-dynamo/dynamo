@@ -91,12 +91,12 @@ const testCases = [
     desc: 'artifact documentation alone avoids runtime builds'
   },
   {
-    file: 'lib/llm/tests/fixtures/openapi/requests.json',
+    file: 'lib/frontend/llm/tests/fixtures/openapi/requests.json',
     expect: { rust: true },
     desc: 'native request schema fixtures trigger Rust checks'
   },
   {
-    file: 'lib/llm/tests/fixtures/openapi/responses.json',
+    file: 'lib/frontend/llm/tests/fixtures/openapi/responses.json',
     expect: { rust: true },
     desc: 'native response schema fixtures trigger Rust checks'
   },

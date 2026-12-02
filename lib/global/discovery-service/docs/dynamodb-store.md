@@ -268,11 +268,11 @@ dynamodb-local, its `--endpoint-url`.
 ## Code layout
 
 ```text
-lib/global-discovery-service/src/backends/dynamodb.rs        pub struct DynamoDbPoolStore, impl PoolRegistrar + Directory<PoolListing, PoolKey>
-lib/global-discovery-service/src/backends/dynamodb/keys.rs   sort key encoding and decoding (escaping), item attribute names
-lib/global-discovery-service/src/backends/dynamodb/codec.rs  PoolRegistration <-> item, hash, liveness check
-lib/global-discovery-service/src/backends/dynamodb/table.rs  ensure_table, DescribeTable readiness
-lib/global-discovery-service/src/backends/clock.rs           pub trait Clock: Send + Sync { fn now_ms(&self) -> u64 }, pub struct SystemClock, pub struct ManualClock (set/advance, public so integration tests can use it)
+lib/global/discovery-service/src/backends/dynamodb.rs        pub struct DynamoDbPoolStore, impl PoolRegistrar + Directory<PoolListing, PoolKey>
+lib/global/discovery-service/src/backends/dynamodb/keys.rs   sort key encoding and decoding (escaping), item attribute names
+lib/global/discovery-service/src/backends/dynamodb/codec.rs  PoolRegistration <-> item, hash, liveness check
+lib/global/discovery-service/src/backends/dynamodb/table.rs  ensure_table, DescribeTable readiness
+lib/global/discovery-service/src/backends/clock.rs           pub trait Clock: Send + Sync { fn now_ms(&self) -> u64 }, pub struct SystemClock, pub struct ManualClock (set/advance, public so integration tests can use it)
 ```
 
 `keys`, `codec` and `table` are public modules. `ManualClock` is

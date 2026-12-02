@@ -32,10 +32,10 @@ Trace each changed function's callers and work out how often it runs across the 
 
 | Rate | Where it usually lives (starting points, not a boundary) |
 |---|---|
-| Per output token or stream chunk: millions/s per frontend | `lib/llm/src/http/service`, `lib/frontend-protocols/src/openai`, `lib/preprocessor/src/backend.rs`, `components/src/dynamo/{vllm,sglang,trtllm}`, the response transport |
+| Per output token or stream chunk: millions/s per frontend | `lib/frontend/llm/src/http/service`, `lib/frontend/protocols/src/openai`, `lib/frontend/preprocessor/src/backend.rs`, `components/src/dynamo/{vllm,sglang,trtllm}`, the response transport |
 | Per KV block: blocks per request × workers; millions of entries held | `lib/router/kv-indexer/src`, `lib/router/slot-tracker/src`, `lib/mocker` |
 | Per KV event: every engine step on every worker | event ingest (`lib/state-sync/src`, `lib/backend-common/src/kv_publisher`), `lib/runtime/src/transports` |
-| Per request: thousands/s | `lib/preprocessor/src`, `lib/router-host/src`, `lib/state-sync/src`, `lib/router/scheduler/src`, `lib/router/worker-selection/src`, request parsing, `lib/bindings/python/rust` |
+| Per request: thousands/s | `lib/frontend/preprocessor/src`, `lib/router-host/src`, `lib/state-sync/src`, `lib/router/scheduler/src`, `lib/router/worker-selection/src`, request parsing, `lib/bindings/python/rust` |
 | Per connection: thousands open | HTTP accept and serve, transport clients |
 | Per worker or publisher: N in the thousands, at startup and on every discovery change | discovery, subscriptions, sockets, threads |
 
@@ -79,7 +79,7 @@ When the PR description or commit messages claim a speedup, a memory saving, or 
 ## Performance check: <branch, PR or patch> vs <base sha>
 
 ### Must fix
-- `lib/llm/src/path/file.rs:123` — per output token — <mechanism> — <fix>
+- `lib/frontend/llm/src/path/file.rs:123` — per output token — <mechanism> — <fix>
 
 ### Consider
 - `lib/router/kv-router/src/path/file.rs:45` — per request — <mechanism> — <fix>

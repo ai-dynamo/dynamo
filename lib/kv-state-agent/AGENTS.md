@@ -4,7 +4,7 @@
 
 ## Rules
 
-- Attachment intents, source/host advertisements, recovery queries, and published KV events are cross-process wire contracts under the [N-2 worker/frontend compatibility rules](../llm/AGENTS.md#n-2-worker--frontend-compatibility).
+- Attachment intents, source/host advertisements, recovery queries, and published KV events are cross-process wire contracts under the [N-2 worker/frontend compatibility rules](../frontend/llm/AGENTS.md#n-2-worker--frontend-compatibility).
 
 ## Test
 

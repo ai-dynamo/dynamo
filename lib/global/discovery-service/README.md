@@ -38,7 +38,7 @@ global-discovery-service --pool-discovery registrations --router-discovery regis
   --dynamodb-region us-east-2
 ```
 
-Use the [Global Frontend registration flags](../global-frontend/README.md#router-self-registration)
+Use the [Global Frontend registration flags](../frontend/README.md#router-self-registration)
 on each router. Advertise its individually reachable state listener, not a shared load balancer or
 wildcard bind address. A cluster name plus Pod UID gives an incarnation ID that can survive a
 container restart at the same endpoint. A replacement Pod or changed endpoint needs a new ID.
@@ -102,5 +102,5 @@ cargo run -p dynamo-global-discovery-service -- \
   choose a store, create the table, grant access, run and verify.
 - [Configuration reference](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/reference/components/global-discovery-service-configuration.md):
   every flag, the HTTP endpoints, and the DynamoDB item layout.
-- Example manifest: [`container/global-discovery-service.yaml`](../../container/global-discovery-service.yaml)
+- Example manifest: [`container/global-discovery-service.yaml`](../../../container/global-discovery-service.yaml)
   (pools from Karmada).

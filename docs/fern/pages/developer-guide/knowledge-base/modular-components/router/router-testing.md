@@ -11,7 +11,7 @@ The router has three useful test layers. When you add a non-trivial or potential
 
 ## 1. Rust Unit and Integration Tests
 
-Use Rust tests in `lib/router`, `lib/state-sync`, `lib/router-host`, `lib/discovery`, and `lib/backend-common` for local correctness:
+Use Rust tests in `lib/router`, `lib/state-sync`, `lib/router-host`, `lib/frontend/discovery`, and `lib/backend-common` for local correctness:
 
 - cost-model math
 - indexer behavior
