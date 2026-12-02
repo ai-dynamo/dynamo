@@ -113,3 +113,20 @@ tool-call metadata recording across increasing numbers of calls.
 ```bash
 cargo bench --bench request_trace_finish_metadata -p dynamo-llm --features request-trace-bench
 ```
+
+## anthropic_stream_deltas
+
+Measures how fast `AnthropicStreamConverter` turns 256 text chunks into
+`content_block_delta` events. Each delta carries the `usage` triple.
+
+```bash
+cargo bench --bench anthropic_stream_deltas -p dynamo-llm
+```
+
+To compare 2 commits, save a baseline on the first commit, then compare on the
+second commit:
+
+```bash
+cargo bench --bench anthropic_stream_deltas -p dynamo-llm -- --save-baseline before
+cargo bench --bench anthropic_stream_deltas -p dynamo-llm -- --baseline before
+```

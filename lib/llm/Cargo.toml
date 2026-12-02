@@ -48,6 +48,10 @@ harness = false
 required-features = ["request-trace-bench"]
 
 [[bench]]
+name = "anthropic_stream_deltas"
+harness = false
+
+[[bench]]
 name = "image_decode"
 harness = false
 
