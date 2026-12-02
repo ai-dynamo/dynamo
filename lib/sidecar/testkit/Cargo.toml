@@ -44,6 +44,7 @@ tonic-health-v14 = { workspace = true }
 serde_json = { workspace = true }
 dynamo-runtime = { workspace = true }
 dynamo-llm = { workspace = true }
+dynamo-state-sync = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }
 dynamo-model-card = { workspace = true }
 # The SGLang KV-event test shares `lib/mocker/servers/tests/common/mod.rs` with the vLLM Mocker.

@@ -58,6 +58,7 @@ use super::chat_completions::{NvCreateChatCompletionRequest, NvCreateChatComplet
 #[cfg(test)]
 use super::tools::custom_input;
 use super::{OpenAISamplingOptionsProvider, OpenAIStopConditionsProvider};
+use crate::anthropic::types::backend_id_occurrence;
 use crate::nvext::{NvExt, NvExtProvider};
 use crate::openai::validate::DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION;
 
@@ -1703,9 +1704,16 @@ pub fn chat_completion_to_response(
                     disallowed.function.name
                 );
             }
-            for tc in &tool_calls {
+            for (index, tc) in tool_calls.iter().enumerate() {
                 output.push(params.tool_output(
-                    format!("fc_{}", Uuid::new_v4().simple()),
+                    tool_call_item_id(
+                        &chat_resp.id,
+                        &tc.id,
+                        backend_id_occurrence(
+                            tool_calls[..index].iter().map(|call| call.id.as_str()),
+                            &tc.id,
+                        ),
+                    ),
                     tc.id.clone(),
                     &tc.function.name,
                     &tc.function.arguments,
@@ -1761,6 +1769,8 @@ pub fn chat_completion_to_response(
             let mut phase = None;
             let mut text = String::new();
             let mut open = false;
+            // A backend ID can repeat; each event takes the next unused call with it.
+            let mut consumed = vec![false; replay_calls.len()];
             // Scores are consumed from the aggregated record in event order, so each
             // message carries the scores generated while it was open; scores from
             // reasoning or tool calls between messages ride on the next message.
@@ -1862,9 +1872,22 @@ pub fn chat_completion_to_response(
                             &mut open,
                             &mut pending_scores,
                         );
-                        if let Some(call) = replay_calls.iter().find(|call| call.id == id) {
+                        if let Some(index) = replay_calls
+                            .iter()
+                            .zip(&consumed)
+                            .position(|(call, consumed)| !consumed && call.id == id)
+                        {
+                            consumed[index] = true;
+                            let call = &replay_calls[index];
                             output.push(params.tool_output(
-                                format!("fc_{}", Uuid::new_v4().simple()),
+                                tool_call_item_id(
+                                    &chat_resp.id,
+                                    &call.id,
+                                    backend_id_occurrence(
+                                        replay_calls[..index].iter().map(|c| c.id.as_str()),
+                                        &call.id,
+                                    ),
+                                ),
                                 call.id.clone(),
                                 &call.function.name,
                                 &call.function.arguments,
