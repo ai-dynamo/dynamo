@@ -152,7 +152,9 @@ pub struct DeltaAggregator {
     unclassified_scores: usize,
     /// Whether the last content chunk was reasoning or a tool call.
     last_scores_hidden: bool,
-    recorded_calls: std::collections::HashSet<String>,
+    /// `(choice, tool-call index)` of each call with a `ToolCall` event. Keyed by
+    /// index, not backend ID, so calls that share a backend ID each get one.
+    recorded_calls: std::collections::HashSet<(u32, u32)>,
     id: String,
     /// Model name used for the chat completion.
     model: String,
@@ -537,7 +539,7 @@ impl DeltaAggregator {
                             }
                         }
                         for call in choice.delta.tool_calls.iter().flatten() {
-                            if let Some(id) = &call.id && aggregator.recorded_calls.insert(id.clone()) {
+                            if let Some(id) = &call.id && aggregator.recorded_calls.insert((choice.index, call.index)) {
                                 aggregator.response_events.push(ResponseOutputEvent::ToolCall(id.clone()));
                             }
                         }

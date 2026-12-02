@@ -54,20 +54,16 @@ async fn configured_prefill_sidecar_requires_capability_and_sends_parent_hint() 
     let service = FakeTrtllm::default();
     service.kv_routing.store(true, Ordering::SeqCst);
     let server = FakeServer::start(service.clone()).await;
-    let args = || {
-        vec![
-            "dynamo-trtllm-sidecar".to_string(),
-            "--grpc-endpoint".to_string(),
-            server.endpoint.clone(),
-            "--model-path".to_string(),
+    let options = || {
+        let mut options = TrtllmEngineOptions::new(
+            GrpcEndpoint::parse(&server.endpoint, "--grpc-endpoint").unwrap(),
             "model-source".to_string(),
-            "--disaggregation-mode".to_string(),
-            "prefill".to_string(),
-            "--subagent-affinity-auth-key".to_string(),
-            "shared-secret".to_string(),
-        ]
+        );
+        options.worker.disaggregation_mode = PREFILL;
+        options.subagent_affinity_auth_key = Some("shared-secret".to_string());
+        options
     };
-    let (unsupported, _) = TrtllmSidecarEngine::from_args(args()).expect("valid sidecar args");
+    let (unsupported, _) = TrtllmEngine::from_options(options()).expect("valid engine options");
     let error = unsupported
         .start(0)
         .await
@@ -79,7 +75,7 @@ async fn configured_prefill_sidecar_requires_capability_and_sends_parent_hint() 
     );
 
     service.subagent_affinity.store(true, Ordering::SeqCst);
-    let (engine, _) = TrtllmSidecarEngine::from_args(args()).expect("valid sidecar args");
+    let (engine, _) = TrtllmEngine::from_options(options()).expect("valid engine options");
     engine
         .start(0)
         .await
@@ -420,7 +416,6 @@ async fn leader_monitor_rejects_restarted_native_engine() {
 
 #[tokio::test]
 async fn follower_shutdown_cancels_initial_reconnect() {
-    use clap::Parser;
     use dynamo_runtime::distributed::DistributedConfig;
     use dynamo_runtime::{DistributedRuntime, Runtime};
     use tokio_util::sync::CancellationToken;
@@ -428,14 +423,10 @@ async fn follower_shutdown_cancels_initial_reconnect() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
-    let args = crate::args::Args::try_parse_from([
-        "sidecar",
-        "--grpc-endpoint",
-        &format!("http://{address}"),
-        "--model-path",
-        "model-source",
-    ])
-    .unwrap();
+    let options = TrtllmEngineOptions::new(
+        GrpcEndpoint::parse(&format!("http://{address}"), "--grpc-endpoint").unwrap(),
+        "model-source".to_string(),
+    );
     let drt = DistributedRuntime::new(
         Runtime::from_current().unwrap(),
         DistributedConfig::process_local(),
@@ -454,7 +445,7 @@ async fn follower_shutdown_cancels_initial_reconnect() {
     };
     let cancel = CancellationToken::new();
     let shutdown = cancel.clone();
-    let relay = crate::headless::relay(drt, args, node, cancel);
+    let relay = crate::headless::relay(drt, options, node, cancel);
     let signal = async move {
         tokio::time::sleep(Duration::from_millis(25)).await;
         shutdown.cancel();

@@ -5,12 +5,59 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use dynamo_backend_common::DynamoError;
+use dynamo_backend_common::{DynamoError, WorkerConfig};
+use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
 use serde::{Deserialize, Serialize};
 
+use crate::engine::{TrtllmEngine, TrtllmEngineOptions};
+use crate::headless::TrtllmFollower;
 use crate::{client, proto as pb};
 
 pub(crate) const NODE_METADATA_KEY: &str = "trtllm_node";
+
+/// The part this process plays for the TensorRT-LLM engine it sits beside.
+// Built once per process, so boxing the leader would save nothing.
+#[allow(clippy::large_enum_variant)]
+pub enum TrtllmNode {
+    /// A single-node engine, or a multi-node engine's leader: serve inference
+    /// with this engine and worker configuration.
+    Leader(TrtllmEngine, WorkerConfig),
+    /// A follower node of a multi-node engine: relay its node-local telemetry.
+    Follower(TrtllmFollower),
+}
+
+impl TrtllmNode {
+    /// Ask TensorRT-LLM which node `options.endpoint` is, within
+    /// `transport.startup_deadline`. A leader's engine is then connected as
+    /// [`TrtllmEngine::connect`] does.
+    pub async fn connect(options: TrtllmEngineOptions) -> Result<Self, DynamoError> {
+        options.validate()?;
+        let metadata = discover_node(&options.endpoint, options.transport).await?;
+        match metadata.filter(|node| !node.leader) {
+            Some(node) => Ok(Self::Follower(TrtllmFollower { options, node })),
+            None => {
+                let (engine, config) = TrtllmEngine::connect(options).await?;
+                Ok(Self::Leader(engine, config))
+            }
+        }
+    }
+}
+
+async fn discover_node(
+    endpoint: &GrpcEndpoint,
+    transport: GrpcTransportConfig,
+) -> Result<Option<NodeMetadata>, DynamoError> {
+    tokio::time::timeout(transport.startup_deadline, async {
+        let client = client::TrtllmClient::connect(endpoint, transport).await?;
+        NodeMetadata::from_info(client.server_info().await?.as_ref())
+    })
+    .await
+    .map_err(|_| {
+        dynamo_backend_common::error::connection_timeout(
+            "OpenEngine node discovery exceeded the gRPC startup deadline",
+        )
+    })?
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct NodeMetadata {
