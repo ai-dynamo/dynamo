@@ -3726,11 +3726,22 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             encode_worker_client=encode_worker_client,
         )
         self._first_token_source = first_token_source
+        self._decision_worker = None
         self._external_encoder_handoff_consumer: Optional[
             ExternalEncoderHandoffConsumer
         ] = None
 
     async def generate(self, request, context):
+        # Canonical decision requests have their own schema and preparation;
+        # delegate them before ordinary generation-request processing.
+        if self._decision_worker is not None:
+            async for chunk in _translate_vllm_client_errors(
+                self._decision_worker.handle(request, context, self.shutdown_event),
+                request,
+                context.id(),
+            ):
+                yield chunk
+            return
         normalize_request_token_ids(request)
         settings = _backend_metadata_upload_settings(request)
         if settings is not None and "kind" in settings and self.use_vllm_tokenizer:

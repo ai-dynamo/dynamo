@@ -19,9 +19,12 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import numpy as np
 import pytest
 import torch
+from vllm.exceptions import VLLMUnprocessableEntityError
 from vllm.logprobs import Logprob
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.v1.engine.exceptions import EngineGenerateError
 
+import dynamo.vllm.errors as errors
 import dynamo.vllm.handlers as mod
 from dynamo.common.memory.multimodal_embedding_cache_manager import (
     MultimodalEmbeddingCacheManager,
@@ -86,6 +89,57 @@ def test_native_generate_cache_salt_applies_to_prefill_prompt():
     mod._apply_nvext_cache_salt(request, prompt)
 
     assert prompt["cache_salt"] == "dynamo-cache-salt:policy-7"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, "client", "processor"])
+async def test_decode_canonical_decision_delegation(failure):
+    request = {"type": "worker_canonical_decision_v1", "request": {"input": "hello"}}
+    response = {"type": "worker_canonical_decision_v1", "outcomes": [], "usage": {}}
+    context = SimpleNamespace(id=MagicMock(return_value="decision-request-123"))
+    shutdown_event = asyncio.Event()
+    error = None
+    if failure == "client":
+        error = VLLMUnprocessableEntityError(
+            "Invalid decision input", parameter="input"
+        )
+    elif failure == "processor":
+        cause = ValueError("Failed to apply DecisionProcessor on data=...")
+        cause.__cause__ = ValueError("processor rejected input")
+        error = EngineGenerateError()
+        error.__cause__ = cause
+
+    async def handle(actual_request, actual_context, actual_shutdown_event):
+        assert actual_request is request
+        assert actual_context is context
+        assert actual_shutdown_event is shutdown_event
+        yield response
+        if error is not None:
+            raise error
+
+    handler = object.__new__(mod.DecodeWorkerHandler)
+    handler._decision_worker = SimpleNamespace(handle=handle)
+    handler.shutdown_event = shutdown_event
+    chunks = []
+    expected_error = (
+        pytest.raises(InvalidArgument if failure == "processor" else HttpError)
+        if failure is not None
+        else nullcontext()
+    )
+    with patch.object(errors.logger, "warning") as warning, expected_error as raised:
+        async for chunk in handler.generate(request, context):
+            chunks.append(chunk)
+
+    assert chunks == [response]
+    context.id.assert_called_once_with()
+    if failure is not None:
+        assert raised.value.__cause__ is error
+    if failure == "client":
+        assert raised.value.code == 422
+    elif failure == "processor":
+        assert warning.call_args.args[1] == "decision-request-123"
+    else:
+        warning.assert_not_called()
 
 
 # ── Helpers ──────────────────────────────────────────────────────────

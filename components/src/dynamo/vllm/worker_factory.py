@@ -38,6 +38,7 @@ from .args import Config
 from .cache_info import configure_kv_event_block_size
 from .capacity import per_rank_kv_blocks
 from .constants import DisaggregationMode
+from .decision_execution import native_decision_model, validate_native_decision_config
 from .dp_topology import get_dp_range_for_worker
 from .handlers import (
     BaseWorkerHandler,
@@ -2615,6 +2616,10 @@ class WorkerFactory:
             runtime, config
         )
 
+        is_native_decision = native_decision_model(vllm_config.model_config)
+        if is_native_decision:
+            validate_native_decision_config(vllm_config, config)
+
         handler = DecodeWorkerHandler(
             runtime,
             config,
@@ -2707,6 +2712,13 @@ class WorkerFactory:
             worker_type
         )
 
+        if is_native_decision:
+            # Keep the native decision SDK optional for ordinary generation workers.
+            from .decision_worker import DecisionWorker
+
+            handler._decision_worker = DecisionWorker(engine_client)
+            await handler._decision_worker.initialize(shutdown_event)
+
         await self.register_vllm_model(
             model_input,
             model_type,
@@ -2716,6 +2728,11 @@ class WorkerFactory:
             vllm_config,
             worker_type=worker_type,
             needs=needs,
+            worker_decision_capabilities=(
+                handler._decision_worker.capabilities()
+                if handler._decision_worker is not None
+                else None
+            ),
         )
         # Serving now: a failover that got here succeeded. Gated on was_failover
         # (same as the attempt) so bootup isn't counted and success pairs with attempt.
@@ -2724,9 +2741,12 @@ class WorkerFactory:
             if was_failover:
                 failover_metrics.record_switch_success()
 
-        health_check_payload = VllmHealthCheckPayload(
-            engine_client, use_text_input=config.use_vllm_tokenizer
-        ).to_dict()
+        if handler._decision_worker is not None:
+            health_check_payload = handler._decision_worker.health_check_payload()
+        else:
+            health_check_payload = VllmHealthCheckPayload(
+                engine_client, use_text_input=config.use_vllm_tokenizer
+            ).to_dict()
 
         perf_endpoint = runtime.endpoint(
             f"{config.namespace}.{config.component}.get_perf_metrics"

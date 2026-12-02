@@ -4,6 +4,7 @@
 """The same decision lifecycle for native generation and pooling strategies."""
 
 import asyncio
+import json
 import threading
 from collections import UserDict
 from types import SimpleNamespace
@@ -13,7 +14,10 @@ import pytest
 
 pytest.importorskip("vllm.entrypoints.openai.decisions.strategies")
 
-from vllm.entrypoints.openai.decisions.strategies import ClefFlashStrategy
+from vllm.entrypoints.openai.decisions.strategies import (
+    ClefFlashStrategy,
+    DecisionLimits,
+)
 from vllm.outputs import RequestOutput
 
 from dynamo.llm.exceptions import HttpError, InvalidArgument, WorkerOverloaded
@@ -135,10 +139,10 @@ class Strategy:
         self.task = task
         self.ask = []
 
-    make_read_question = staticmethod(decisions.make_read_question)
+    make_read_question = decisions.ReadStrategy.make_read_question
 
     def limits(self):
-        return SimpleNamespace(max_questions=200, max_options=26)
+        return DecisionLimits(max_questions=200, max_options=26)
 
     def num_requests(self, questions):
         return 1 if self.task == "token_classify" else len(questions)
@@ -169,13 +173,17 @@ class Strategy:
                 cached += output.num_cached_tokens
         return [
             SimpleNamespace(
-                probs=[0.25, 0.75],
+                probs=(
+                    [0.25, 0.75]
+                    if len(question.options) == 2
+                    else [1 / len(question.options)] * len(question.options)
+                ),
                 label_mass=1.0,
                 input_tokens=sum(map(len, prompts)) if i == 0 else 0,
                 output_tokens=len(prompts) if i == 0 and self.task == "generate" else 0,
                 cached_tokens=cached if i == 0 else 0,
             )
-            for i in range(len(questions))
+            for i, question in enumerate(questions)
         ]
 
 
@@ -191,15 +199,19 @@ def worker(task="generate", concurrency=2):
 
 
 @pytest.mark.parametrize("native_limit, expected", [(64, 64), (512, 200)])
+@pytest.mark.parametrize(
+    "labeled, max_options, expected_candidates",
+    [(True, 8, 8), (True, 256, 26), (False, 77, 77), (False, 256, 256)],
+)
 def test_capabilities_intersect_strategy_and_native_request_limits(
-    native_limit, expected
+    native_limit, expected, labeled, max_options, expected_candidates
 ):
     instance = worker()
-    instance.strategy.limits = lambda: SimpleNamespace(
-        max_questions=native_limit, max_options=256
+    instance.strategy.limits = lambda: DecisionLimits(
+        max_questions=native_limit, max_options=max_options, labeled=labeled
     )
     assert instance.capabilities()["max_questions"] == expected
-    assert instance.capabilities()["max_candidates"] == 26
+    assert instance.capabilities()["max_candidates"] == expected_candidates
 
 
 @pytest.mark.asyncio
@@ -207,7 +219,7 @@ def test_capabilities_intersect_strategy_and_native_request_limits(
 @pytest.mark.parametrize("bound", ["questions", "candidates"])
 async def test_shared_limits_reject_both_dialects_before_native_work(dialect, bound):
     instance = worker()
-    instance.strategy.limits = lambda: SimpleNamespace(
+    instance.strategy.limits = lambda: DecisionLimits(
         max_questions=512, max_options=256
     )
     request = envelope(dialect, count=201 if bound == "questions" else 1)
@@ -220,13 +232,119 @@ async def test_shared_limits_reject_both_dialects_before_native_work(dialect, bo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "dialect,count", [("Jev", 77), ("Jev", 256), ("OpenAi", 77), ("OpenAi", 255)]
+)
+async def test_unlabeled_strategy_accepts_more_candidates_than_letter_labels(
+    dialect, count
+):
+    instance = worker()
+    instance.strategy.limits = lambda: DecisionLimits(
+        max_questions=200, max_options=count, labeled=False
+    )
+    request = envelope(dialect)
+    question = request["request"]["questions"][0]
+    question["kind"] = "Choice"
+    question["candidates"] = [
+        {"value": f"category-{i}", "description": None, "label": None}
+        for i in range(count)
+    ]
+    response = await instance.execute(request, context(), None)
+    assert len(instance.engine.calls) == 1
+    native_values = [option.name for option in instance.strategy.ask[0].options]
+    if dialect == "OpenAi":
+        native_values = [json.loads(value) for value in native_values]
+    assert native_values == [candidate["value"] for candidate in question["candidates"]]
+    probabilities = response["outcomes"][0]["outcome"]["Answer"]["probabilities"]
+    assert probabilities == pytest.approx([1 / count] * count)
+
+
+@pytest.mark.parametrize(
+    "labeled,limit,count,accepted",
+    [
+        (True, 256, 26, True),
+        (True, 256, 27, False),
+        (False, 77, 77, True),
+        (False, 77, 78, False),
+        (False, 256, 255, True),
+    ],
+)
+def test_native_adapter_hook_respects_strategy_label_limits(
+    labeled, limit, count, accepted
+):
+    instance = worker()
+    instance.strategy.limits = lambda: DecisionLimits(
+        max_questions=200, max_options=limit, labeled=labeled
+    )
+    question = decisions.DecisionRequest.model_validate(
+        {
+            "model": "test",
+            "input": "test evidence",
+            "questions": [
+                {
+                    "type": "choice",
+                    "instructions": "Choose a category",
+                    "choices": [{"value": f"category-{i}"} for i in range(count)],
+                }
+            ],
+        }
+    ).questions[0]
+    if accepted:
+        native = instance.strategy.make_read_question(0, question, limit)
+        assert len(native.options) == count
+    else:
+        with pytest.raises(decisions.StructuredDecisionError, match="at most"):
+            instance.strategy.make_read_question(0, question, limit)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dialect", ["Jev", "OpenAi"])
+async def test_unlabeled_strategy_rejects_above_its_own_candidate_limit(dialect):
+    instance = worker()
+    instance.strategy.limits = lambda: DecisionLimits(
+        max_questions=200, max_options=77, labeled=False
+    )
+    request = envelope(dialect)
+    request["request"]["questions"][0].update(
+        kind="Choice",
+        candidates=[
+            {"value": f"category-{i}", "description": None, "label": None}
+            for i in range(78)
+        ],
+    )
+    with pytest.raises(InvalidArgument, match="capabilities"):
+        await instance.execute(request, context(), None)
+    assert not instance.engine.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "task,outputs,inputs,cached", [("generate", 2, 26, 6), ("token_classify", 0, 13, 3)]
 )
-@pytest.mark.parametrize("dialect", ["Jev", "OpenAi"])
+@pytest.mark.parametrize(
+    "dialect,native_predicate_type",
+    [("Jev", "noul"), ("OpenAi", "choice"), ("OpenAi", "noul")],
+)
 async def test_shared_worker_preserves_native_results_and_actual_usage(
-    task, outputs, inputs, cached, dialect
+    task, outputs, inputs, cached, dialect, native_predicate_type
 ):
     instance = worker(task)
+
+    def adapt_predicate(index, question, max_options):
+        names = (
+            ("false", "true")
+            if native_predicate_type == "choice"
+            else ("true", "false")
+        )
+        return decisions.Question(
+            id=str(index),
+            type=decisions.get_question_type(native_predicate_type),
+            instructions=question.instructions,
+            options=tuple(decisions.Option(name) for name in names),
+            labels=(),
+        )
+
+    # Native SDKs represent predicates either as false/true choices or true/false nouls.
+    instance.strategy.make_read_question = adapt_predicate
     response = await instance.execute(envelope(dialect, count=2), context(), None)
     assert response["usage"] == {
         "input_tokens": inputs,
@@ -235,7 +353,7 @@ async def test_shared_worker_preserves_native_results_and_actual_usage(
         "reasoning_tokens": 0,
     }
     assert [q.id for q in instance.strategy.ask] == ["question-0", "question-1"]
-    probabilities = [0.75, 0.25] if dialect == "OpenAi" else [0.25, 0.75]
+    probabilities = [0.75, 0.25] if native_predicate_type == "choice" else [0.25, 0.75]
     assert (
         response["outcomes"][0]["outcome"]["Answer"]["probabilities"] == probabilities
     )
@@ -304,7 +422,7 @@ async def test_overload_and_terminal_metadata_are_not_normal_answers(task):
 @pytest.mark.asyncio
 async def test_question_limits_come_from_strategy_and_reject_before_inference():
     instance = worker()
-    instance.strategy.limits = lambda: SimpleNamespace(max_questions=2, max_options=26)
+    instance.strategy.limits = lambda: DecisionLimits(max_questions=2, max_options=26)
     assert instance.capabilities()["max_questions"] == 2
     with pytest.raises(InvalidArgument, match="capabilities"):
         await instance.execute(envelope(count=3), context(), None)

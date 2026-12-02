@@ -332,7 +332,11 @@ class DecisionWorker:
         questions, candidates = _request_limits()
         return {
             "max_questions": min(limits.max_questions, questions),
-            "max_candidates": min(limits.max_options, candidates),
+            "max_candidates": (
+                min(limits.max_options, candidates)
+                if limits.labeled
+                else limits.max_options
+            ),
             "question_types": ["Predicate", "Choice", "Score"],
             "measured_cache_reads": True,
             "prompt_format_version": 1,
