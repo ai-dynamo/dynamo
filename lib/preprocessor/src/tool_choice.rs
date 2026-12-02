@@ -1242,7 +1242,7 @@ mod tests {
             }
         }));
         let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/data/sample-models/mock-llama-3.1-8b-instruct");
+            .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
 
         let mut mdc_vllm = ModelDeploymentCard::load_from_disk(&model_path, None).unwrap();
         mdc_vllm.runtime_config.tool_call_parser = Some("kimi_k3".to_string());
@@ -1307,7 +1307,7 @@ mod tests {
             "response_format": {"type": "json_object"}
         }));
         let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/data/sample-models/mock-llama-3.1-8b-instruct");
+            .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
         let mut mdc = ModelDeploymentCard::load_from_disk(&model_path, None).unwrap();
         mdc.runtime_config.tool_call_parser = Some("kimi_k3".to_string());
         mdc.runtime_config.reasoning_parser = Some("kimi_k3".to_string());
