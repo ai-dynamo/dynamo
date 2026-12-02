@@ -111,3 +111,30 @@ features:
 ```
 
 Set replica floors and `max_gpu_budget` before disabling advisory mode. See [Tune the Planner](../../../../kubernetes/auto-deployment/dynamo-planner.mdx) for the deployment workflow and the [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx) for every field and validation rule.
+
+## Feature Matrix
+
+| Feature | Throughput-Based | Load-Based |
+|---------|:----------------:|:-------------------------:|
+| **Deployment** | | |
+| Disaggregated | ✅ | ✅ |
+| Aggregated | ✅ | ✅ |
+| **LLM Framework** | | |
+| SGLang | ✅ | ✅ |
+| TensorRT-LLM | ✅ | ✅ |
+| vLLM | ✅ | ✅ |
+| **Requires Pre-deployment Data** | No; recommended for faster warmup when native AIC is unavailable | No |
+| **Load Predictors** | ARIMA, Prophet, Kalman, Constant | — |
+| **Router** | | |
+| Standard routing (round-robin, random, etc.) | ✅ | ✅ |
+| KV-aware routing | ✅ | ✅ |
+| **Inference Optimizations** | | |
+| KV cache reuse | ✅ | ✅ |
+| Speculative decoding | ✅ | ✅ |
+| **Connectors** | | |
+| KubernetesConnector | ✅ | ✅ |
+| VirtualConnector | ✅ | ✅ |
+
+**Legend:** ✅ Supported; — Not applicable.
+
+Router mode does not constrain either scaling method. Load-based scaling consumes FPM directly from the engines through the Dynamo event plane, so it does not require the KV router. When runtime metrics are available, both scaling methods account for KV cache reuse through KV hit rate and speculative decoding through accepted tokens per forward pass. The Planner uses these signals for capacity estimates; it does not enable the engine features.
