@@ -36,7 +36,7 @@ spec:
                 - --disaggregation-mode
                 - decode
                 - --ais-perf-model
-                - '{"attention_dp":1,"backend":"vllm","backend_version":"0.30.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
+                - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
                 - --engine-type
                 - vllm
               command:
@@ -66,7 +66,7 @@ spec:
                 - --disaggregation-mode
                 - prefill
                 - --ais-perf-model
-                - '{"attention_dp":1,"backend":"vllm","backend_version":"0.30.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
+                - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
                 - --engine-type
                 - vllm
               command:
@@ -95,7 +95,7 @@ spec:
   podTemplate:
     metadata:
       annotations:
-        nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+        nvidia.com/dynamo-operator-origin-version: $var:operator-version
       labels:
         nvidia.com/dynamo-worker-hash: "$var:worker-hash"
     spec:
@@ -110,7 +110,7 @@ spec:
             - --disaggregation-mode
             - decode
             - --ais-perf-model
-            - '{"attention_dp":1,"backend":"vllm","backend_version":"0.30.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
+            - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
             - --engine-type
             - vllm
           command:
@@ -171,7 +171,7 @@ spec:
             - --disaggregation-mode
             - decode
             - --ais-perf-model
-            - '{"attention_dp":1,"backend":"vllm","backend_version":"0.30.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
+            - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
             - --engine-type
             - vllm
           command:
@@ -443,7 +443,7 @@ spec:
             - --disaggregation-mode
             - prefill
             - --ais-perf-model
-            - '{"attention_dp":1,"backend":"vllm","backend_version":"0.30.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
+            - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
             - --engine-type
             - vllm
           command:
@@ -567,7 +567,7 @@ spec:
   podTemplate:
     metadata:
       annotations:
-        nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+        nvidia.com/dynamo-operator-origin-version: $var:operator-version
     spec:
       containers:
         - args:
@@ -593,7 +593,7 @@ spec:
   podTemplate:
     metadata:
       annotations:
-        nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+        nvidia.com/dynamo-operator-origin-version: $var:operator-version
       labels:
         nvidia.com/dynamo-worker-hash: "$var:worker-hash"
     spec:
@@ -608,7 +608,7 @@ spec:
             - --disaggregation-mode
             - prefill
             - --ais-perf-model
-            - '{"attention_dp":1,"backend":"vllm","backend_version":"0.30.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
+            - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
             - --engine-type
             - vllm
           command:

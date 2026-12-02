@@ -368,6 +368,17 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 		}
 	}
 
+	// Validate the compilation cache against the backend framework rendering resolves.
+	if spec.CompilationCache != nil {
+		compilationCachePath := fldPath.Child("compilationCache")
+		backendFramework, err := dynamo.DetermineBackendFrameworkForComponent(spec, options.backendFramework)
+		if err != nil {
+			allErrs = append(allErrs, field.Forbidden(compilationCachePath, fmt.Sprintf("requires a resolvable backend framework: %v", err)))
+		} else {
+			allErrs = append(allErrs, v.validateCompilationCacheConfig(spec.CompilationCache, compilationCachePath, backendFramework)...)
+		}
+	}
+
 	allErrs = append(allErrs, dynamo.ValidateComponentSidecarConfiguration(spec, fldPath)...)
 
 	allErrs = append(allErrs, v.validateSharedExperimentalSpec(spec, fldPath, options.grovePathway, options.backendFramework)...)
@@ -397,9 +408,29 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 	return allErrs
 }
 
+// validateCompilationCacheConfig validates config against the backend framework
+// rendering resolves. config and fldPath must not be nil.
+func (v *sharedValidation) validateCompilationCacheConfig(
+	config *nvidiacomv1beta1.CompilationCacheConfig,
+	fldPath *field.Path,
+	backendFramework dynamo.BackendFramework,
+) field.ErrorList {
+	var allErrs field.ErrorList
+
+	if config.MountPath == "" && dynamo.DefaultCompilationCacheMountPoint(backendFramework) == "" {
+		allErrs = append(allErrs, field.Required(fldPath.Child("mountPath"), fmt.Sprintf("is required for backend framework %s (no default available)", backendFramework)))
+	}
+
+	if config.MountPath != "" && (backendFramework == dynamo.BackendFrameworkSGLang || backendFramework == dynamo.BackendFrameworkTRTLLM) {
+		v.warnf("%s: the operator mounts the PVC but sets no compilation cache environment for backend framework %s", fldPath.String(), backendFramework)
+	}
+
+	return allErrs
+}
+
 // validateSharedExperimentalSpec validates the experimental rules that need the
 // whole component. spec and fldPath must not be nil. explicitBackendFramework is
-// the owning resource's backendFramework and may be empty.
+// the framework rendering resolves the component against and may be empty.
 func (v *sharedValidation) validateSharedExperimentalSpec(
 	spec *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
 	fldPath *field.Path,
