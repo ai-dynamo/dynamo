@@ -11,6 +11,7 @@
 //!
 //! The Preprocessor will accept any IngressRequest and transform it to a BackendRequest.
 
+pub mod content_timing;
 mod edit;
 pub(crate) const CLIENT_STREAMING_CONTEXT_KEY: &str = "client_streaming";
 pub mod media;
@@ -9036,16 +9037,7 @@ impl
         let request_id = context.id().to_string();
         let original_stream_flag = request.inner.stream.unwrap_or(false);
 
-        let track_content_timing = context
-            .get_optional::<bool>(CLIENT_STREAMING_CONTEXT_KEY)
-            .ok()
-            .flatten()
-            .map_or(original_stream_flag, |streaming| *streaming)
-            && request.inner.n.unwrap_or(1) == 1
-            && dynamo_frontend_protocols::nvext::NvExtResponseFieldSelection::from_nvext(
-                request.nvext.as_ref(),
-            )
-            .timing;
+        let track_content_timing = content_timing::is_enabled(&context, &request);
 
         // Build request payload handle (None if request trace is disabled / not eligible).
         // The handle snapshots the pristine request and its arrival time here;
@@ -9239,36 +9231,21 @@ impl
         // leaves its handle before `next.generate` returns, so one check here is enough.
         let reply_tracker = reply_tracker.filter(|tracker| tracker.classifier_progress().is_some());
         let mut first_content_time = None;
-        let transformed_stream =
-            edit::edit_items(transformed_stream, move |response| {
-                if let Some(tracker) = &content_tracker
-                    && let Some(chunk) = response.data.as_mut()
-                {
-                    if first_content_time.is_none() && chunk.inner.choices.iter().any(|choice| {
-                        matches!(
-                            &choice.delta.content,
-                            Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(text))
-                                if !text.is_empty()
-                        )
-                    }) {
-                        tracker.record_first_content_token();
-                        first_content_time = tracker.time_to_first_content_token_ms();
-                    }
-                    // The delta generator creates timing before response parsing finishes.
-                    if let Some(time) = first_content_time
-                        && let Some(timing) = chunk
-                            .nvext
-                            .as_mut()
-                            .and_then(|nvext| nvext.get_mut("timing"))
-                            .and_then(serde_json::Value::as_object_mut)
-                    {
-                        timing.insert("time_to_first_content_token_ms".into(), time.into());
-                    }
-                }
-                if let Some(tracker) = &reply_tracker {
-                    record_reply_end(tracker, response);
-                }
-            });
+        let mut saw_finish = false;
+        let transformed_stream = edit::edit_items(transformed_stream, move |response| {
+            if let Some(tracker) = &content_tracker {
+                content_timing::annotate(
+                    tracker,
+                    &mut first_content_time,
+                    &mut saw_finish,
+                    false,
+                    response,
+                );
+            }
+            if let Some(tracker) = &reply_tracker {
+                record_reply_end(tracker, response);
+            }
+        });
         let transformed_stream = Self::normalize_chat_stream_roles(transformed_stream);
 
         // Request payload capture is a pass-through: every chunk reaches the HTTP
@@ -17633,7 +17610,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_content_timing_reaches_chat_sse_but_not_unary_responses() {
+    async fn first_content_timing_reaches_chat_and_responses_streams_only() {
         use dynamo_runtime::pipeline::{ServiceBackend, ServiceFrontend, Source};
         let mut card = ModelDeploymentCard::load_from_disk(
             "tests/data/sample-models/mock-llama-3.1-8b-instruct",
@@ -17738,6 +17715,42 @@ mod tests {
         assert_eq!(
             response["nvext"]["engine_data"]["vllm"]["metrics"]["speculative_decoding"]["num_spec_steps"],
             2
+        );
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/v1/responses"))
+            .json(
+                &serde_json::json!({"model":"test-model", "input":"hi", "stream": true,
+                "nvext":{"extra_fields":["timing", "engine_data"]}}),
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let events = response
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str::<serde_json::Value>(data).unwrap())
+            .collect::<Vec<_>>();
+        let completed = events.last().unwrap();
+        assert_eq!(completed["type"], "response.completed");
+        assert!(
+            completed["response"]["nvext"]["timing"]["time_to_first_content_token_ms"].is_number()
+        );
+        assert!(completed["response"]["nvext"]["timing"]["request_received_ms"].is_u64());
+        assert_eq!(
+            completed["response"]["nvext"]["engine_data"]["vllm"]["metrics"]["speculative_decoding"]
+                ["num_spec_steps"],
+            2
+        );
+        assert!(
+            events[..events.len() - 1]
+                .iter()
+                .all(|event| event["response"].get("nvext").is_none())
         );
         cancel.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(5), join)
