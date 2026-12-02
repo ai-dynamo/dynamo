@@ -13,15 +13,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dynamo_llm::admission_gate::{AdmissionEngine, WorkerAdmissionGate};
-use dynamo_llm::first_token::FirstTokenSource;
-use dynamo_llm::worker_type::WorkerType;
 use dynamo_model_card::local_model::runtime_config::{
     DisaggregatedEndpoint, ModelRuntimeConfig, StructuralTagConfig, TOPOLOGY_TAINT_PREFIX,
 };
 use dynamo_model_card::local_model::{LocalModel, LocalModelBuilder, update_model_taints};
 use dynamo_model_card::media_config::{MediaDecoder, MediaFetcher};
 use dynamo_model_card::model_type::{ModelInput, ModelType};
+use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::config::HealthStatus;
 use dynamo_runtime::engine_routes::EngineRouteCallback;
 use dynamo_runtime::pipeline::network::Ingress;
@@ -33,11 +31,13 @@ use dynamo_runtime::{DistributedRuntime, Runtime};
 use tokio_util::sync::CancellationToken;
 
 use crate::adapter::{EngineAdapter, RawEngineAdapter};
+use crate::admission_gate::{AdmissionEngine, WorkerAdmissionGate};
 use crate::disagg::DisaggregationMode;
 use crate::engine::{
     EngineConfig, KvEventSource, LLMEngine, MetricsBindings, MetricsCtx, RawEngine,
 };
 use crate::error::{BackendError, DynamoError, ErrorType};
+use crate::first_token::FirstTokenSource;
 use crate::publisher::{PublisherHandles, setup_publishers};
 
 /// Default grace-period in seconds between discovery unregister and engine drain.
@@ -2240,7 +2240,7 @@ pub(crate) async fn build_local_model(
     // Publish the disaggregated bootstrap endpoint when the engine
     // returned one. Only meaningful for prefill workers — decode/agg
     // engines leave both fields `None`. The frontend's `PrefillRouter`
-    // reads this from `model_manager.get_disaggregated_endpoint(...)` to
+    // reads this from `model_manager.prefill_worker_info(...)` to
     // take its optimised "Bootstrap path" (route decode concurrent with
     // prefill instead of waiting for prefill to drain).
     let disaggregated_endpoint = match (&llm.bootstrap_host, llm.bootstrap_port) {

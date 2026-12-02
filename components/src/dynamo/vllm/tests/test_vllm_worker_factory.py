@@ -2643,7 +2643,10 @@ async def test_decode_call_site_stops_workers_when_benchmark_wait_raises(
 
 
 @pytest.mark.asyncio
-async def test_encode_registration_preserves_ngc_identity_across_local_caches(tmp_path):
+@pytest.mark.parametrize("revision", [None, "base-sha"])
+async def test_encode_registration_preserves_ngc_identity_across_local_caches(
+    tmp_path, revision
+):
     model = "ngc://example/team/model:1"
     for worker in ("encoder-a", "encoder-b"):
         config = Config()
@@ -2652,7 +2655,9 @@ async def test_encode_registration_preserves_ngc_identity_across_local_caches(tm
         config.endpoint = "generate"
         config.model = model
         config.served_model_name = "public-model"
-        config.engine_args = SimpleNamespace(model=str(tmp_path / worker / "model"))
+        config.engine_args = SimpleNamespace(
+            model=str(tmp_path / worker / "model"), revision=revision
+        )
         config.embedding_transfer_mode = "nixl"
         config.frontend_decoding = False
         config.multimodal_embedding_cache_capacity_gb = 0.0
@@ -2676,6 +2681,7 @@ async def test_encode_registration_preserves_ngc_identity_across_local_caches(tm
         register.assert_awaited_once()
         assert register.await_args.args[3] == model
         assert register.await_args.kwargs["model_name"] == "public-model"
+        assert register.await_args.kwargs["revision"] == revision
 
 
 @pytest.mark.asyncio

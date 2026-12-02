@@ -116,7 +116,8 @@ def test_router_loads_stage_configs_from_model_deploy_config():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("output_modalities", [["image"], ["IMAGE"], []])
-async def test_stage_router_advertises_no_image_edits(output_modalities):
+@pytest.mark.parametrize("revision", [None, "base-sha"])
+async def test_stage_router_advertises_no_image_edits(output_modalities, revision):
     """Stage-router discovery must reject edits, including fallback image output."""
     config = SimpleNamespace(
         namespace="test",
@@ -126,6 +127,7 @@ async def test_stage_router_advertises_no_image_edits(output_modalities):
         served_model_name="served-model",
         output_modalities=output_modalities,
         stage_configs_path="stages.yaml",
+        engine_args=SimpleNamespace(revision=revision),
     )
     router = _make_router([_make_stage_cfg(0)], {})
     generate_endpoint = SimpleNamespace(serve_endpoint=AsyncMock())
@@ -146,6 +148,7 @@ async def test_stage_router_advertises_no_image_edits(output_modalities):
         await stage_router.init_omni_stage_router(runtime, config, shutdown_endpoints)
 
     register.assert_awaited_once()
+    assert register.call_args.kwargs["revision"] == revision
     assert register.call_args.kwargs["user_data"] == {
         "image_edits": {"schema_version": 1, "max_input_images": 0}
     }

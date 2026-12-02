@@ -11,8 +11,7 @@ areas:
   - examples/chat_templates/
   - lib/bindings/python/rust/parsers.rs
   - lib/generate-format-catalog/
-  - lib/llm/src/generate_format.rs
-  - lib/llm/src/generate_format/
+  - lib/generate-format/
   - lib/llm/src/entrypoint.rs
   - lib/llm/src/entrypoint/
   - lib/llm/src/entrypoint/input.rs
@@ -28,13 +27,14 @@ areas:
   - lib/llm/src/http/
   - lib/llm/src/http/service.rs
   - lib/llm/src/http/service/
-  - lib/llm/src/lora.rs
-  - lib/llm/src/lora/
-  - lib/llm/src/lora_routing.rs
+  - lib/discovery/src/lora.rs
+  - lib/discovery/src/lora/
+  - lib/discovery/src/pipeline.rs
+  - lib/router-host/src/lora_routing.rs
   - lib/lora/
-  - lib/llm/src/preprocessor.rs
-  - lib/llm/src/preprocessor/
-  - lib/llm/src/preprocessor/tools/
+  - lib/preprocessor/src/lib.rs
+  - lib/preprocessor/src/
+  - lib/preprocessor/src/tools/
   - lib/frontend-protocols/
   - lib/frontend-protocols/src/lib.rs
   - lib/frontend-protocols/src/
@@ -45,8 +45,8 @@ areas:
   - lib/frontend-protocols/src/openai/
   - lib/model-card/src/parser_family.rs
   - lib/model-card/src/tensor_model.rs
-  - lib/llm/tests/test_reasoning_parser.rs
-  - lib/llm/tests/test_streaming_tool_parsers.rs
+  - lib/preprocessor/tests/test_reasoning_parser.rs
+  - lib/preprocessor/tests/test_streaming_tool_parsers.rs
   - tests/frontend/
   - tests/frontend/grpc/
 - label: agents
@@ -76,12 +76,19 @@ areas:
   - lib/router/session-affinity/
   - lib/router/slot-tracker/
   - lib/router/worker-selection/
-  - lib/llm/src/kv_router.rs
-  - lib/llm/src/kv_router/
-  - lib/llm/src/routing_policy.rs
-  - lib/llm/src/kv_router/indexer/
-  - lib/llm/src/kv_router/prefill_router/
-  - lib/llm/src/kv_router/publisher/
+  - lib/router-host/
+  - lib/discovery/src/shared_cache.rs
+  - lib/state-sync/src/indexer/
+  - lib/state-sync/src/sequence.rs
+  - lib/state-sync/src/sequence/
+  - lib/state-sync/src/load/active_load.rs
+  - lib/state-sync/src/load/metrics_subscriber.rs
+  - lib/state-sync/src/load/routing_load.rs
+  - lib/state-sync/src/load/serving_load.rs
+  - lib/state-sync/src/metrics.rs
+  - lib/state-sync/src/metrics/
+  - lib/backend-common/src/kv_publisher/
+  - lib/kv-state-agent/
   - tests/router/
   - tests/router/configs/
   - lib/router-plugins/
@@ -101,9 +108,7 @@ areas:
   - docs/fern/pages/reference/components/pool-relay-configuration.md
   - docs/fern/pages/reference/components/global-discovery-service-configuration.md
   - lib/bindings/python/rust/llm/pool_relay.rs
-  - lib/llm/src/pool_relay.rs
-  - lib/llm/src/pool_relay/
-  - lib/llm/tests/fixtures/relay-sources-canonical.json
+  - lib/pool-relay/
   - tests/router/test_pool_relay_e2e.py
 - label: backend-vllm
   github_team: '@ai-dynamo/dynamo-backend-vllm-codeowners'
@@ -128,6 +133,7 @@ areas:
   - examples/backends/trtllm/
   - lib/mocker/servers/trtllm/
   - lib/sidecar/trtllm/
+  - lib/backends/trtllm/
 - label: backend-sglang
   github_team: '@ai-dynamo/dynamo-backend-sglang-codeowners'
   path_globs:
@@ -143,7 +149,9 @@ areas:
   path_globs:
   - components/src/dynamo/triton/**
   - docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/triton/
+  - lib/mocker/servers/triton/
   - lib/sidecar/triton/
+  - lib/backends/triton/
 - label: sidecar
   github_team: '@ai-dynamo/dynamo-sidecar-codeowners'
   path_globs:
@@ -158,11 +166,8 @@ areas:
   - lib/bindings/python/src/dynamo/nixl_connect/
   - lib/kv-hashing/
   - lib/memory/
-  - lib/memory/bin/
   - lib/memory/src/nixl.rs
   - lib/memory/src/nixl/
-  - lib/memory/src/numa/
-  - lib/memory/src/pool/
   - lib/tokens/
   - lib/tokens/docs/
   - tests/lmcache/
@@ -178,8 +183,8 @@ areas:
   - components/src/dynamo/vllm/multimodal_handlers/
   - components/src/dynamo/vllm/multimodal_utils/
   - components/src/dynamo/vllm/omni/
-  - lib/llm/src/preprocessor/media.rs
-  - lib/llm/src/preprocessor/media/
+  - lib/preprocessor/src/media.rs
+  - lib/preprocessor/src/media/
   - lib/model-card/src/media_config.rs
   - tests/benchmarks/multimodal/
   - tests/mm_router/
@@ -236,19 +241,24 @@ areas:
   - lib/bindings/python/
   - lib/error/
   - lib/llm/
+  - lib/router-host/src/migration.rs
+  - lib/router-host/src/migration/
+  - lib/router-host/src/session_affinity/
+  - lib/preprocessor/
+  - lib/preprocessor/src/backend.rs
+  - lib/state-sync/
   - lib/llm/benches/
-  - lib/llm/examples/
   - lib/llm/src/bin/
-  - lib/llm/src/common/
-  - lib/llm/src/discovery/
+  - lib/discovery/
   - lib/model-card/src/local_model/
   - lib/lora/src/huggingface.rs
   - lib/lora/src/routing/
   - lib/lora/tests/
   - lib/model-card/
-  - lib/llm/src/perf/
-  - lib/llm/src/utils/
+  - lib/telemetry/
+  - lib/telemetry/src/perf/
   - lib/llm/tests/
+  - lib/router-host/tests/
   - lib/runtime/
   - lib/runtime/benches/
   - lib/runtime/docs/
@@ -291,7 +301,11 @@ areas:
   - dev/docker-observability-xpu.yml
   - dev/docker-observability.yml
   - dev/observability/
-  - lib/llm/src/telemetry/
+  - lib/telemetry/src/bus.rs
+  - lib/telemetry/src/jsonl.rs
+  - lib/telemetry/src/jsonl_gz.rs
+  - lib/telemetry/src/lib.rs
+  - lib/telemetry/src/stream.rs
   - lib/metrics/
   - lib/runtime/src/metrics/
 - label: fault-tolerance
@@ -370,7 +384,7 @@ areas:
   - DCO.md
   - LICENSE
   - SECURITY.md
-  - skills
+  - skills/
 - label: operator
   github_team: '@ai-dynamo/dynamo-operator-codeowners'
   path_globs:
@@ -425,6 +439,7 @@ areas:
   - deploy/operator/internal/controller/lpx/
   - deploy/operator/internal/dynamo/lpx/
   - lib/sidecar/lpx/
+  - lib/backends/lpx/
 - label: gms
   github_team: '@ai-dynamo/dynamo-gms-codeowners'
   path_globs:
@@ -478,6 +493,8 @@ areas:
   - benchmarks/request_trace/README.md
   - benchmarks/request_trace/__init__.py
   - benchmarks/request_trace/convert_to_perfetto.py
+  - benchmarks/request_trace/nsys_request_timeline.py
+  - benchmarks/request_trace/tests/
   - benchmarks/request_trace/validate_convert_to_perfetto.py
   - benchmarks/router/
   - benchmarks/sin_load_generator/
@@ -580,6 +597,10 @@ shared:
   - router
   - agents
 - glob: .agents/
+  owners:
+  - process
+  - agents
+- glob: skills/
   owners:
   - process
   - agents
@@ -817,11 +838,11 @@ shared:
   owners:
   - backend-vllm
   - observability
-- glob: lib/llm/src/fpm_publisher.rs
+- glob: lib/fpm/
   owners:
   - runtime
   - observability
-- glob: lib/llm/src/mocker/
+- glob: lib/mocker/engine/
   owners:
   - runtime
   - performance
@@ -837,7 +858,7 @@ shared:
   owners:
   - frontend
   - diffusion
-- glob: lib/llm/src/request_trace/
+- glob: lib/telemetry/src/request_trace/
   owners:
   - runtime
   - agents
@@ -1082,10 +1103,14 @@ shared:
   - router
   - multimodal
   - kv-memory
-- glob: lib/llm/src/discovery/worker_monitor.rs
+- glob: lib/state-sync/src/load/worker_monitor.rs
   owners:
   - runtime
   - epp
+- glob: lib/state-sync/AGENTS.md
+  owners:
+  - runtime
+  - router
 - glob: lib/llm/src/entrypoint.rs
   owners:
   - frontend
@@ -1119,32 +1144,40 @@ shared:
   owners:
   - frontend
   - observability
-- glob: lib/llm/src/kv_router/README.md
+- glob: lib/discovery/src/lora.rs
+  owners:
+  - frontend
+  - observability
+- glob: lib/router-host/src/README.md
   owners:
   - router
   - epp
-- glob: lib/llm/src/kv_router/prefill_router/query.rs
+- glob: lib/router-host/src/prefill_router/query.rs
   owners:
   - router
   - epp
-- glob: lib/llm/src/kv_router/routing_load.rs
+- glob: lib/state-sync/src/load/routing_load.rs
   owners:
   - router
   - epp
-- glob: lib/llm/src/kv_router/shared_cache.rs
+- glob: lib/state-sync/src/load/serving_load.rs
+  owners:
+  - router
+  - global-router
+- glob: lib/discovery/src/shared_cache.rs
   owners:
   - router
   - kv-memory
-- glob: lib/llm/src/lora_routing.rs
+- glob: lib/router-host/src/lora_routing.rs
   owners:
   - frontend
   - router
-- glob: lib/llm/src/preprocessor/mm_routing/
+- glob: lib/preprocessor/src/mm_routing/
   owners:
   - frontend
   - multimodal
   - router
-- glob: lib/llm/src/preprocessor/media/rdma.rs
+- glob: lib/preprocessor/src/media/rdma.rs
   owners:
   - multimodal
   - router
@@ -1160,6 +1193,11 @@ shared:
   owners:
   - performance
   - backend-sglang
+  - sidecar
+- glob: lib/mocker/servers/triton/
+  owners:
+  - performance
+  - backend-triton
   - sidecar
 - glob: lib/mocker/servers/trtllm/
   owners:
@@ -1270,6 +1308,18 @@ shared:
 - glob: lib/backends/vllm/
   owners:
   - backend-vllm
+  - sidecar
+- glob: lib/backends/trtllm/
+  owners:
+  - backend-trtllm
+  - sidecar
+- glob: lib/backends/lpx/
+  owners:
+  - lpx
+  - sidecar
+- glob: lib/backends/triton/
+  owners:
+  - backend-triton
   - sidecar
 - glob: tests/serve/test_sidecar.py
   owners:

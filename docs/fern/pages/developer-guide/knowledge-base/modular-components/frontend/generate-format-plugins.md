@@ -28,8 +28,8 @@ Each worker advertises a capability in its runtime data. The frontend sends a re
 
 | Path | Contents | Owner |
 |---|---|---|
-| `lib/llm/src/generate_format.rs` | The `GenerateFormat` and `GenerateExchange` traits, and the format registry | Frontend |
-| `lib/llm/src/generate_format/error.rs` | The error types that map worker errors to HTTP status and request metrics | Frontend |
+| `lib/generate-format/src/lib.rs` | The `GenerateFormat` and `GenerateExchange` traits, and the format registry | Frontend |
+| `lib/generate-format/src/error.rs` | The error types that map worker errors to HTTP status and request metrics | Frontend |
 | `lib/llm/src/http/service/format_generate.rs` | The shared HTTP handler for all formats | Frontend |
 | `lib/generate-format-catalog` | The default catalog, which registers the built-in formats | Frontend |
 | `lib/backends/sglang` (`generate_format`) | The SGLang format, in the crate that also holds the SGLang engine | SGLang backend |
