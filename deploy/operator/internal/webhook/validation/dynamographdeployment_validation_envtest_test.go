@@ -970,6 +970,14 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			wantWebhookErrs: []string{"spec.components[1].experimental.gpuMemoryService.mode: Invalid value: \"InterPod\": the inter-pod GMS layout is currently supported only for vLLM (detected backend: <unset>)"},
 		},
 		{
+			// Legacy origins inherit the graph framework only off the Grove pathway, so the
+			// commandless worker resolves to its sibling's vLLM and only the Grove rule fails.
+			name:            "inter-pod GMS resolves a commandless worker from its vLLM sibling",
+			groveDisabled:   true,
+			deployment:      betaDGDForAdmission(setBetaCommandlessInterPodGMSWorkerBesideVLLMSibling),
+			wantWebhookErrs: []string{`spec.components[2].experimental.gpuMemoryService.mode: Forbidden: requires the Grove pathway, but workload provider "component" is selected`},
+		},
+		{
 			name: "KV transfer policy selector is rejected by CEL before webhook validation",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				dgd.Spec.Experimental = &nvidiacomv1beta1.DynamoGraphDeploymentExperimentalSpec{
@@ -5070,6 +5078,21 @@ func setBetaCommandlessElasticEPWorkerBesideVLLMSibling(dgd *nvidiacomv1beta1.Dy
 			}},
 		}},
 	})
+}
+
+// setBetaCommandlessInterPodGMSWorkerBesideVLLMSibling clears the graph
+// framework, points the fixture worker at vLLM, and appends a commandless worker
+// with the inter-pod GMS layout.
+func setBetaCommandlessInterPodGMSWorkerBesideVLLMSibling(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+	dgd.Spec.BackendFramework = ""
+	betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.vllm"}
+	dgd.Spec.Components = append(dgd.Spec.Components, nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+		ComponentName:          "worker-b",
+		ComponentType:          nvidiacomv1beta1.ComponentTypeWorker,
+		RuntimeVersionOverride: "1.1.0",
+		Replicas:               new(int32(1)),
+	})
+	enableBetaInterPodGMS(dgd.GetComponentByName("worker-b"))
 }
 
 // setBetaCustomFailoverWorkerBesideVLLMSibling clears the graph framework,

@@ -415,6 +415,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 	for i := range spec.Components {
 		component := &spec.Components[i]
 		componentPath := componentsPath.Index(i)
+		componentFramework := opts.componentFrameworks[component.ComponentName]
 
 		// Draft fanout expands models; the target owns the shared endpoint and availability.
 		if lpxComponentCount == 2 && independentEngineCount == 1 && component.IsLPX() {
@@ -467,8 +468,8 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 				allErrs = append(allErrs, field.Forbidden(modePath, opts.grovePathwayRequirement))
 			}
 
-			// Resolve the backend as rendering does, so an unset backendFramework falls back to the command.
-			backendFramework, err := dynamo.DetermineBackendFrameworkForComponent(component, spec.BackendFramework)
+			// Resolve the backend as rendering does, so an unset component framework falls back to the command.
+			backendFramework, err := dynamo.DetermineBackendFrameworkForComponent(component, componentFramework)
 			if err != nil {
 				allErrs = append(allErrs, field.Invalid(modePath, gms.Mode, "the inter-pod GMS layout requires a consistent vLLM backend"))
 			} else if backendFramework != dynamo.BackendFrameworkVLLM {
@@ -483,7 +484,6 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 		// Phase-1 power accounting reads scalar GPU resources and cannot account for DRA devices.
 		allErrs = append(allErrs, v.validateDGDComponentPowerAnnotation(component, componentPath)...)
 
-		componentFramework := opts.componentFrameworks[component.ComponentName]
 		allErrs = append(allErrs, validateElasticEPRequiresCommand(componentFramework, component, componentPath)...)
 		allErrs = append(allErrs, dynamo.ValidateSnapshotFailover(component, componentPath, componentFramework)...)
 
