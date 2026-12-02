@@ -29,6 +29,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -540,23 +541,29 @@ func TestHandlePendingPhaseRetriesProfilingJobConflict(t *testing.T) {
 	require.NoError(t, nvidiacomv1beta1.AddToScheme(scheme))
 
 	dgdr := &nvidiacomv1beta1.DynamoGraphDeploymentRequest{
-		Name:       "pending-conflict",
-		Namespace:  "default",
-		Generation: 1,
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "pending-conflict",
+			Namespace:  "default",
+			Generation: 1,
+		},
 		Spec: nvidiacomv1beta1.DynamoGraphDeploymentRequestSpec{
-			Model:   "test-model",
-			Backend: nvidiacomv1beta1.BackendTypeVllm,
-			Image:   "test-profiler:latest",
-			Hardware: &nvidiacomv1beta1.HardwareSpec{
-				GPUSKU:         nvidiacomv1beta1.GPUSKUTypeH100SXM,
-				VRAMMB:         new(81920.0),
-				NumGPUsPerNode: new(int32(8)),
-				TotalGPUs:      new(int32(8)),
+			DynamoGraphDeploymentRequestNativeSpec: nvidiacomv1beta1.DynamoGraphDeploymentRequestNativeSpec{
+				Model:   "test-model",
+				Backend: nvidiacomv1beta1.BackendTypeVllm,
+				Image:   "test-profiler:latest",
+				Hardware: &nvidiacomv1beta1.HardwareSpec{
+					GPUSKU:         nvidiacomv1beta1.GPUSKUTypeH100SXM,
+					VRAMMB:         new(81920.0),
+					NumGPUsPerNode: new(int32(8)),
+					TotalGPUs:      new(int32(8)),
+				},
 			},
 		},
 		Status: nvidiacomv1beta1.DynamoGraphDeploymentRequestStatus{
-			Phase:              nvidiacomv1beta1.DGDRPhasePending,
-			ObservedGeneration: 1,
+			DynamoGraphDeploymentRequestNativeStatus: nvidiacomv1beta1.DynamoGraphDeploymentRequestNativeStatus{
+				Phase:              nvidiacomv1beta1.DGDRPhasePending,
+				ObservedGeneration: 1,
+			},
 		},
 	}
 	fakeClient := fake.NewClientBuilder().
