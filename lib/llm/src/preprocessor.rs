@@ -8901,6 +8901,7 @@ impl
                         self.tool_call_parser.clone(),
                         self.runtime_config.reasoning_parser.clone(),
                     );
+                    options.structured_response = Self::has_structured_response_format(&request);
                     options.tool_choice = request.inner.tool_choice.clone();
                     options.guided_tool_constraint = guided_tool_constraint.clone();
                     options.parallel_tool_calls = request.inner.parallel_tool_calls;
