@@ -43,17 +43,12 @@ use super::{NvCreateChatCompletionStreamResponse, stream_choice_chunk_from_templ
 static V1_REASONING_PARSER_NAMES: LazyLock<Vec<&'static str>> =
     LazyLock::new(dynamo_parsers::reasoning::get_available_reasoning_parsers);
 
-// TODO: when glm47 is added here,
-// port the streaming <tool_call> truncation recovery from apply_tool_calling_jail
-// (preprocessor.rs) to tool_parser_v2::apply_stream. The v2 path skips the jail
-// entirely, so the ChoiceRecovery buffer and finish_reason=length synthetic-chunk
-// logic will not run. The aggregator.rs (non-streaming) half is parser-agnostic
-// and keeps working on both paths — only the streaming side needs porting.
 /// Map Dynamo tool-parser names onto the corresponding v2 registry family.
 fn v2_family(parser: &str) -> Option<&'static str> {
     match parser {
         "qwen3_coder" => Some("qwen3_coder"),
         "deepseek_v4" | "deepseek-v4" | "deepseekv4" => Some("deepseek_v4"),
+        "glm47" => Some("glm47"),
         _ => None,
     }
 }
@@ -227,8 +222,18 @@ pub(crate) fn parse_complete(
     tools: Option<&[ToolDefinition]>,
     family: &str,
 ) -> anyhow::Result<(Vec<ToolCallResponse>, String)> {
+    let family = canonical_family(family);
+    let content = if family == dynamo_model_card::parser_family::GLM47_UNIFIED_FAMILY {
+        let incomplete_start = super::unified_parser::glm_unfinished_call(
+            content,
+            dynamo_parsers_v2::UnifiedParserStartingState::Response,
+        )?;
+        &content[..incomplete_start.unwrap_or(content.len())]
+    } else {
+        content
+    };
     let v2_tools = to_v2_tools(tools);
-    let mut parser = create_tool_parser_for_family(canonical_family(family), &v2_tools)?;
+    let mut parser = create_tool_parser_for_family(family, &v2_tools)?;
     let result = parser.parse_complete(content)?;
 
     let tool_calls = result
@@ -430,6 +435,9 @@ fn emit_tool_chunks(
 struct ChoiceState {
     parser: Box<dyn ToolParser>,
     opened: HashSet<usize>,
+    glm_input: Option<String>,
+    glm_emitted_text_bytes: usize,
+    incomplete_native_call: bool,
 }
 
 #[cfg(test)]
@@ -438,7 +446,58 @@ impl ChoiceState {
         Ok(Self {
             parser: create_tool_parser_for_family(family, tools)?,
             opened: HashSet::new(),
+            glm_input: (family == dynamo_model_card::parser_family::GLM47_UNIFIED_FAMILY)
+                .then(String::new),
+            glm_emitted_text_bytes: 0,
+            incomplete_native_call: false,
         })
+    }
+
+    fn push(&mut self, text: &str) -> anyhow::Result<dynamo_parsers_v2::ToolParseResult> {
+        if let Some(input) = self.glm_input.as_mut() {
+            input.push_str(text);
+        }
+        let result = self.parser.push(text)?;
+        if self.glm_input.is_some() {
+            self.glm_emitted_text_bytes += result.normal_text.len();
+        }
+        Ok(result)
+    }
+
+    fn finish(&mut self) -> anyhow::Result<dynamo_parsers_v2::ToolParseResult> {
+        if let Some(input) = self.glm_input.as_deref() {
+            match super::unified_parser::glm_unfinished_call(
+                input,
+                UnifiedParserStartingState::Response,
+            ) {
+                Ok(Some(start)) => {
+                    self.incomplete_native_call = true;
+                    let recovered = super::unified_parser::recover_glm_buffered_prefix(
+                        &input[..start],
+                        UnifiedParserStartingState::Response,
+                        self.glm_emitted_text_bytes,
+                        0,
+                    );
+                    let normal_text: String = recovered
+                        .into_iter()
+                        .filter_map(|event| match event {
+                            UnifiedParserEvent::Text(text) => Some(text),
+                            _ => None,
+                        })
+                        .collect();
+                    self.glm_emitted_text_bytes += normal_text.len();
+                    return Ok(dynamo_parsers_v2::ToolParseResult {
+                        calls: Vec::new(),
+                        normal_text,
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, why = "glm_pending_input_failed", "using parser finish recovery");
+                }
+            }
+        }
+        self.parser.finish()
     }
 
     /// Map v2 per-chunk deltas onto OpenAI streaming tool-call chunks.
@@ -475,7 +534,7 @@ fn finish_unterminated_choices(
         let state = states
             .get_mut(&index)
             .expect("choice index came from parser state map");
-        let result = match state.parser.finish() {
+        let result = match state.finish() {
             Ok(result) => result,
             Err(error) => {
                 tracing::warn!(error = %error, choice_index = index, "v2 stream finish failed");
@@ -487,9 +546,12 @@ fn finish_unterminated_choices(
             tool_emitted.insert(index);
         }
         // A choice that produced tool calls during the stream must terminate
-        // with `ToolCalls` even when the backend never sent a finish_reason.
+        // with `ToolCalls` even when the backend never sent a finish_reason,
+        // unless a truncated native GLM call requires `Length`.
         // Text-only output without an upstream finish reason stays `None`.
-        let finish_reason = if tool_emitted.contains(&index) {
+        let finish_reason = if state.incomplete_native_call {
+            Some(FinishReason::Length)
+        } else if tool_emitted.contains(&index) {
             Some(FinishReason::ToolCalls)
         } else {
             None
@@ -656,7 +718,7 @@ where
                 let mut result = dynamo_parsers_v2::ToolParseResult::default();
                 let mut parsed_any = false;
                 if let Some(text) = text.as_deref() {
-                    match state.parser.push(text) {
+                    match state.push(text) {
                         Ok(r) => {
                             result.append(r);
                             parsed_any = true;
@@ -668,7 +730,7 @@ where
                 }
                 // Flush on the terminating chunk so a value truncated at EOF is dropped.
                 if choice.finish_reason.is_some() && finished.insert(choice.index) {
-                    match state.parser.finish() {
+                    match state.finish() {
                         Ok(r) => {
                             result.append(r);
                             parsed_any = true;
@@ -698,10 +760,18 @@ where
 
                 // OpenAI streaming contract: once a choice has emitted tool calls, a
                 // `Stop` terminating reason must be reported as `ToolCalls` (mirrors the
-                // v1 jail's fix_finish_reason). Length/ContentFilter are preserved as-is.
+                // v1 jail's fix_finish_reason), unless a truncated native GLM call
+                // requires `Length`. Length/ContentFilter are preserved as-is.
                 // Runs regardless of parsed_any so a role-only terminating chunk that
                 // still carries finish_reason gets fixed.
-                if choice.finish_reason == Some(FinishReason::Stop)
+                if state.incomplete_native_call
+                    && matches!(
+                        choice.finish_reason,
+                        Some(FinishReason::Stop | FinishReason::ToolCalls)
+                    )
+                {
+                    choice.finish_reason = Some(FinishReason::Length);
+                } else if choice.finish_reason == Some(FinishReason::Stop)
                     && tool_emitted.contains(&choice.index)
                 {
                     choice.finish_reason = Some(FinishReason::ToolCalls);
@@ -1383,6 +1453,9 @@ mod tests {
             ChoiceState {
                 parser: Box::new(FinishErrorParser),
                 opened: HashSet::new(),
+                glm_input: None,
+                glm_emitted_text_bytes: 0,
+                incomplete_native_call: false,
             },
         )]);
         let mut finished = HashSet::new();
@@ -2113,5 +2186,181 @@ mod tests {
             metric_choices[0].delta.reasoning_content.is_some(),
             "packed choice order must not move metrics onto the later visible choice"
         );
+    }
+
+    const GLM47_GET_WEATHER: &str =
+        "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>";
+    const GLM47_GET_TIME: &str =
+        "<tool_call>get_time<arg_key>tz</arg_key><arg_value>UTC</arg_value></tool_call>";
+
+    fn chunk_with_finish(
+        text: &str,
+        finish_reason: Option<FinishReason>,
+    ) -> Annotated<NvCreateChatCompletionStreamResponse> {
+        let mut c = chunk(text, false);
+        c.data.as_mut().unwrap().inner.choices[0].finish_reason = finish_reason;
+        c
+    }
+
+    #[test]
+    fn glm47_parser_version_validation_and_v2_family_support() {
+        assert!(supports_family("glm47"));
+        assert!(!supports_family("glm45"));
+
+        for version in [ParserVersion::Auto, ParserVersion::V2] {
+            for (tool, reasoning) in [
+                (Some("glm47"), None),
+                (Some("glm47"), Some("glm45")),
+                (Some("glm47"), Some("glm47")),
+                (None, Some("glm45")),
+                (None, Some("glm47")),
+            ] {
+                assert!(
+                    validate_parser_version_for_mode(version, tool, reasoning).is_ok(),
+                    "{version:?} {tool:?}/{reasoning:?}"
+                );
+            }
+        }
+        assert!(validate_parser_version_for_mode(ParserVersion::V1, Some("glm47"), None).is_ok());
+        assert!(
+            validate_parser_version_for_mode(ParserVersion::V1, Some("glm47"), Some("glm45"))
+                .is_ok()
+        );
+        assert!(validate_parser_version_for_mode(ParserVersion::V1, None, Some("glm45")).is_ok());
+        assert!(
+            validate_parser_version_for_mode(ParserVersion::V1, Some("glm47"), Some("glm47"))
+                .is_err()
+        );
+        assert!(validate_parser_version_for_mode(ParserVersion::V1, Some("glm45"), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn glm47_v2_stream_parses_single_parallel_and_mixed_calls() {
+        let turn = format!("Checking now. {GLM47_GET_WEATHER}{GLM47_GET_TIME}");
+        let mut chunks: Vec<_> = turn
+            .as_bytes()
+            .chunks(7)
+            .map(|b| chunk(std::str::from_utf8(b).unwrap(), false))
+            .collect();
+        chunks.push(chunk("", true));
+
+        let out = apply_stream(stream::iter(chunks), None, "glm47".to_string())
+            .collect::<Vec<_>>()
+            .await;
+
+        let (calls, content) = reassemble(&out);
+        assert_eq!(content, "Checking now. ");
+        assert_eq!(calls.len(), 2, "expected two parallel calls: {calls:?}");
+        assert_eq!(calls[0].0, "get_weather");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[0].1).unwrap(),
+            serde_json::json!({"city": "Paris"})
+        );
+        assert_eq!(calls[1].0, "get_time");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[1].1).unwrap(),
+            serde_json::json!({"tz": "UTC"})
+        );
+        assert_eq!(final_finish_reason(&out), Some(FinishReason::ToolCalls));
+    }
+
+    #[tokio::test]
+    async fn glm47_v2_stream_truncation_recovery_on_length_stop_and_eof() {
+        // Length finish mid-<arg_value> with buffered prose behind an unclosed quote.
+        let truncated =
+            r#"I said "hello <tool_call>get_weather<arg_key>city</arg_key><arg_value>Bos"#;
+        let out = apply_stream(
+            stream::iter([
+                chunk_with_finish(&truncated[..20], None),
+                chunk_with_finish(&truncated[20..], Some(FinishReason::Length)),
+            ]),
+            None,
+            "glm47".to_string(),
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let (calls, content) = reassemble(&out);
+        assert!(calls.is_empty(), "truncated call must not emit: {calls:?}");
+        assert_eq!(content, r#"I said "hello "#);
+        assert!(!content.contains("<tool_call>"));
+        assert_eq!(final_finish_reason(&out), Some(FinishReason::Length));
+
+        // Complete sibling + unclosed second call missing </tool_call> after </arg_value>.
+        let unclosed_sibling = format!(
+            "{GLM47_GET_WEATHER}<tool_call>get_time<arg_key>tz</arg_key><arg_value>UTC</arg_value>"
+        );
+        for terminal in [Some(FinishReason::Length), Some(FinishReason::Stop), None] {
+            let mut chunks = vec![chunk_with_finish(&unclosed_sibling[..40], None)];
+            chunks.push(chunk_with_finish(&unclosed_sibling[40..], terminal));
+            let out = apply_stream(stream::iter(chunks), None, "glm47".to_string())
+                .collect::<Vec<_>>()
+                .await;
+            let (calls, content) = reassemble(&out);
+            assert_eq!(calls.len(), 1, "terminal={terminal:?} calls={calls:?}");
+            assert_eq!(calls[0].0, "get_weather");
+            assert!(
+                !content.contains("<tool_call>"),
+                "terminal={terminal:?} leaked markup: {content:?}"
+            );
+            assert_eq!(
+                final_finish_reason(&out),
+                Some(FinishReason::Length),
+                "terminal={terminal:?}"
+            );
+        }
+
+        // Quoted "<tool_call>" prose stays visible on length finish.
+        let quoted = r#"The literal "<tool_call>" marker is prose."#;
+        let out = apply_stream(
+            stream::iter([chunk_with_finish(quoted, Some(FinishReason::Length))]),
+            None,
+            "glm47".to_string(),
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let (calls, content) = reassemble(&out);
+        assert!(calls.is_empty());
+        assert_eq!(content, quoted);
+        assert_eq!(final_finish_reason(&out), Some(FinishReason::Length));
+    }
+
+    #[tokio::test]
+    async fn glm47_unified_stream_parses_reasoning_parallel_calls_and_truncation() {
+        let turn = format!("<think>Plan tools.</think>{GLM47_GET_WEATHER}{GLM47_GET_TIME}");
+        let mut chunks: Vec<_> = turn
+            .as_bytes()
+            .chunks(9)
+            .map(|b| chunk(std::str::from_utf8(b).unwrap(), false))
+            .collect();
+        chunks.push(chunk("", true));
+
+        let out = apply_unified_stream(stream::iter(chunks), None, "glm47".to_string(), true)
+            .collect::<Vec<_>>()
+            .await;
+        let (calls, content, reasoning) = reassemble_unified(&out);
+        assert_eq!(reasoning, "Plan tools.");
+        assert!(content.is_empty());
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "get_weather");
+        assert_eq!(calls[1].0, "get_time");
+        assert_eq!(final_finish_reason(&out), Some(FinishReason::ToolCalls));
+
+        let truncated = "<think>Check weather.</think>Checking. <tool_call>get_weather<arg_key>city</arg_key><arg_value>Par";
+        let out = apply_unified_stream(
+            stream::iter([
+                chunk_with_finish(&truncated[..35], None),
+                chunk_with_finish(&truncated[35..], Some(FinishReason::Length)),
+            ]),
+            None,
+            "glm47".to_string(),
+            true,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let (calls, content, reasoning) = reassemble_unified(&out);
+        assert_eq!(reasoning, "Check weather.");
+        assert_eq!(content, "Checking. ");
+        assert!(calls.is_empty());
+        assert_eq!(final_finish_reason(&out), Some(FinishReason::Length));
     }
 }

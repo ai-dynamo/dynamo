@@ -1394,25 +1394,54 @@ fn batch_tool_output_mode(
 
 /// Ask the grammar owner which source bytes remain uncommitted. A literal tool
 /// closer inside an argument must not hide an unfinished sibling from recovery.
-fn glm_unfinished_call(input: &str) -> anyhow::Result<Option<usize>> {
+pub(super) fn glm_unfinished_call(
+    input: &str,
+    starting_state: UnifiedParserStartingState,
+) -> anyhow::Result<Option<usize>> {
     let mut parser = create_unified_parser_for_family(GLM47_UNIFIED_FAMILY, &[])?;
+    parser.initialize_request(UnifiedParserInit {
+        starting_state,
+        ..UnifiedParserInit::default()
+    })?;
     let mut output = UnifiedParserOutput::default();
     parser.parse_into(input, &mut output)?;
     let pending = parser.reset();
     let prefix = input
         .strip_suffix(&pending)
         .ok_or_else(|| anyhow::anyhow!("GLM pending input is not a source suffix"))?;
-    // Only prose after the last completed call can quote a pending marker.
-    // Argument quotes belong to the native grammar and cannot span sibling calls.
+    // Only prose within the current channel after the last completed call can
+    // quote a pending marker. Argument quotes belong to the native grammar and
+    // cannot span sibling calls, and quotes in one reasoning/text span cannot
+    // cross a `<think>` / `</think>` boundary into the next channel.
     let mut prose = String::new();
+    let mut active_is_reasoning: Option<bool> = None;
     for event in output.events {
         match event {
-            UnifiedParserEvent::ToolCall(call) if call.complete => prose.clear(),
-            UnifiedParserEvent::Text(text) | UnifiedParserEvent::Reasoning(text) => {
-                prose.push_str(&text)
+            UnifiedParserEvent::ToolCall(call) if call.complete => {
+                prose.clear();
+                active_is_reasoning = None;
+            }
+            UnifiedParserEvent::Text(text) => {
+                if active_is_reasoning == Some(true) {
+                    prose.clear();
+                }
+                active_is_reasoning = Some(false);
+                prose.push_str(&text);
+            }
+            UnifiedParserEvent::Reasoning(text) => {
+                if active_is_reasoning == Some(false) {
+                    prose.clear();
+                }
+                active_is_reasoning = Some(true);
+                prose.push_str(&text);
             }
             _ => {}
         }
+    }
+    if starting_state != UnifiedParserStartingState::Response
+        && (prefix.ends_with("<think>") || prefix.ends_with("</think>"))
+    {
+        prose.clear();
     }
     let pending_offset = prose.len();
     prose.push_str(&pending);
@@ -1423,6 +1452,73 @@ fn glm_unfinished_call(input: &str) -> anyhow::Result<Option<usize>> {
         .filter_map(|marker| first_unquoted_marker_position_after(&prose, marker, pending_offset))
         .min()
         .map(|start| prefix.len() + start - pending_offset))
+}
+
+/// Recover buffered GLM prose or reasoning that preceded an unfinished
+/// `<tool_call>` (for example held behind an unclosed quote) without
+/// duplicating text or reasoning already emitted during streaming `push` calls.
+pub(super) fn recover_glm_buffered_prefix(
+    prefix: &str,
+    starting_state: UnifiedParserStartingState,
+    mut skip_text_bytes: usize,
+    mut skip_reasoning_bytes: usize,
+) -> Vec<UnifiedParserEvent> {
+    let Ok(mut parser) = create_unified_parser_for_family(GLM47_UNIFIED_FAMILY, &[]) else {
+        return Vec::new();
+    };
+    if parser
+        .initialize_request(UnifiedParserInit {
+            starting_state,
+            ..UnifiedParserInit::default()
+        })
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let mut output = UnifiedParserOutput::default();
+    if parser.parse_into(prefix, &mut output).is_err() {
+        return Vec::new();
+    }
+    if let Ok(finished) = parser.finish() {
+        output.events.extend(finished.events);
+    }
+    let mut recovered = Vec::new();
+    for event in output.events {
+        match event {
+            UnifiedParserEvent::Text(text) => {
+                if skip_text_bytes >= text.len() {
+                    skip_text_bytes -= text.len();
+                } else {
+                    let tail = if text.is_char_boundary(skip_text_bytes) {
+                        &text[skip_text_bytes..]
+                    } else {
+                        ""
+                    };
+                    skip_text_bytes = 0;
+                    if !tail.is_empty() {
+                        recovered.push(UnifiedParserEvent::Text(tail.to_string()));
+                    }
+                }
+            }
+            UnifiedParserEvent::Reasoning(text) => {
+                if skip_reasoning_bytes >= text.len() {
+                    skip_reasoning_bytes -= text.len();
+                } else {
+                    let tail = if text.is_char_boundary(skip_reasoning_bytes) {
+                        &text[skip_reasoning_bytes..]
+                    } else {
+                        ""
+                    };
+                    skip_reasoning_bytes = 0;
+                    if !tail.is_empty() {
+                        recovered.push(UnifiedParserEvent::Reasoning(tail.to_string()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    recovered
 }
 
 /// Merge adjacent same-kind text/reasoning deltas so one `push` does not become three
@@ -1589,6 +1685,18 @@ struct QwenXmlStreamState {
 #[derive(Default)]
 struct GlmNativeStreamState {
     input_for_truncation_check: String,
+    starting_state: UnifiedParserStartingState,
+    emitted_text_bytes: usize,
+    emitted_reasoning_bytes: usize,
+}
+
+impl GlmNativeStreamState {
+    fn new(starting_state: UnifiedParserStartingState) -> Self {
+        Self {
+            starting_state,
+            ..Self::default()
+        }
+    }
 }
 
 /// Per-choice streaming state: one parser instance plus the bookkeeping the OpenAI
@@ -2085,6 +2193,11 @@ impl ChoiceState {
             }
             parser
         };
+        let glm_starting_state = if prefill.prefix.is_some() {
+            UnifiedParserStartingState::None
+        } else {
+            prefill.starting_state
+        };
         if family != "gpt_oss"
             && let Some(prefix) = prefill.prefix
         {
@@ -2102,7 +2215,7 @@ impl ChoiceState {
                 if uses_qwen_xml_grammar(family) {
                     NativeGrammarState::QwenXml(QwenXmlStreamState::default())
                 } else if family == GLM47_UNIFIED_FAMILY {
-                    NativeGrammarState::Glm(GlmNativeStreamState::default())
+                    NativeGrammarState::Glm(GlmNativeStreamState::new(glm_starting_state))
                 } else {
                     NativeGrammarState::None
                 }
@@ -2231,7 +2344,20 @@ impl ChoiceState {
         }
         let mut output = UnifiedParserOutput::default();
         match self.parser.parse_into(text, &mut output) {
-            Ok(()) => output.events,
+            Ok(()) => {
+                if let NativeGrammarState::Glm(glm) = &mut self.native_grammar_state {
+                    for event in &output.events {
+                        match event {
+                            UnifiedParserEvent::Text(text) => glm.emitted_text_bytes += text.len(),
+                            UnifiedParserEvent::Reasoning(text) => {
+                                glm.emitted_reasoning_bytes += text.len();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                output.events
+            }
             Err(error) if self.family == BEAM_UNIFIED_FAMILY => {
                 self.failed = true;
                 self.parse_error = Some(error);
@@ -2365,9 +2491,9 @@ impl ChoiceState {
         if self.failed {
             return Vec::new();
         }
-        if let NativeGrammarState::Glm(glm) = &self.native_grammar_state {
+        if let NativeGrammarState::Glm(glm) = &mut self.native_grammar_state {
             let input = &glm.input_for_truncation_check;
-            match glm_unfinished_call(input) {
+            match glm_unfinished_call(input, glm.starting_state) {
                 Ok(Some(start)) => {
                     self.incomplete_native_call = true;
                     tracing::warn!(
@@ -2376,8 +2502,31 @@ impl ChoiceState {
                         suppressed_bytes = input.len() - start,
                         "suppressing unfinished native tool call"
                     );
-                    self.parser.reset();
-                    return Vec::new();
+                    let pending = self.parser.reset();
+                    let keep_prefix = input
+                        .strip_suffix(&pending)
+                        .is_some_and(|emitted_prefix| start > emitted_prefix.len());
+                    let recovered = if keep_prefix {
+                        recover_glm_buffered_prefix(
+                            &input[..start],
+                            glm.starting_state,
+                            glm.emitted_text_bytes,
+                            glm.emitted_reasoning_bytes,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    for event in &recovered {
+                        match event {
+                            UnifiedParserEvent::Text(text) => glm.emitted_text_bytes += text.len(),
+                            UnifiedParserEvent::Reasoning(text) => {
+                                glm.emitted_reasoning_bytes += text.len();
+                            }
+                            _ => {}
+                        }
+                    }
+                    glm.input_for_truncation_check.clear();
+                    return recovered;
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -2996,12 +3145,18 @@ fn parse_complete_in_mode(
         }
         _ => None,
     };
+    let batch_starting_state = policy.batch_starting_state(family, content)?;
     let incomplete_start = (family == GLM47_UNIFIED_FAMILY
         && matches!(&effective_mode, UnifiedToolOutputMode::Native))
-    .then(|| glm_unfinished_call(content))
+    .then(|| glm_unfinished_call(content, batch_starting_state))
     .transpose()?
     .flatten();
     let content = &content[..incomplete_start.unwrap_or(content.len())];
+    let starting_state = if incomplete_start.is_some() {
+        policy.batch_starting_state(family, content)?
+    } else {
+        batch_starting_state
+    };
     parser.initialize_request(UnifiedParserInit {
         prompt_token_ids: if family == "gpt_oss"
             && matches!(&effective_mode, UnifiedToolOutputMode::Native)
@@ -3011,7 +3166,7 @@ fn parse_complete_in_mode(
         } else {
             Vec::new()
         },
-        starting_state: policy.batch_starting_state(family, content)?,
+        starting_state,
         tool_output_mode: effective_mode,
         ..UnifiedParserInit::default()
     })?;
@@ -15398,7 +15553,10 @@ mod tests {
             } else {
                 0
             };
-            assert_eq!(glm_unfinished_call(&input).unwrap(), Some(expected_start));
+            assert_eq!(
+                glm_unfinished_call(&input, UnifiedParserStartingState::None).unwrap(),
+                Some(expected_start)
+            );
             for split in input
                 .char_indices()
                 .map(|(at, _)| at)
@@ -15423,7 +15581,175 @@ mod tests {
             r#"The literal "<tool_call>" stays visible."#.to_string(),
             format!("{complete} The literal \"<tool_call>\" stays visible."),
         ] {
-            assert_eq!(glm_unfinished_call(&input).unwrap(), None);
+            assert_eq!(
+                glm_unfinished_call(&input, UnifiedParserStartingState::None).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn glm_unfinished_call_recovers_buffered_prose_and_reasoning_across_splits() {
+        let tools = write_file_tools();
+        for (input, prefill, expected_reasoning, expected_text) in [
+            (
+                r#"He said "hello <tool_call>write_file<arg_key>content</arg_key><arg_value>Bos"#,
+                UnifiedParserStartingState::None,
+                "",
+                r#"He said "hello "#,
+            ),
+            (
+                r#"<think>Check "foo <tool_call>write_file<arg_key>content</arg_key><arg_value>Bos"#,
+                UnifiedParserStartingState::None,
+                r#"Check "foo "#,
+                "",
+            ),
+            (
+                r#"Check "foo <tool_call>write_file<arg_key>content</arg_key><arg_value>Bos"#,
+                UnifiedParserStartingState::Reasoning,
+                r#"Check "foo "#,
+                "",
+            ),
+        ] {
+            if prefill == UnifiedParserStartingState::None {
+                let batch = parse_complete(
+                    GLM47_UNIFIED_FAMILY,
+                    input,
+                    &GuidedToolConstraint::None,
+                    &tools,
+                )
+                .unwrap();
+                assert!(batch.incomplete_native_call, "batch: {input}");
+                assert!(batch.tool_calls.is_empty(), "batch: {input}");
+                assert_eq!(batch.reasoning, expected_reasoning, "batch: {input}");
+                assert_eq!(batch.text, expected_text, "batch: {input}");
+            }
+
+            for split in input
+                .char_indices()
+                .map(|(at, _)| at)
+                .chain(std::iter::once(input.len()))
+            {
+                let mut terminal = chunk(&input[split..], false);
+                terminal.data.as_mut().unwrap().inner.choices[0].finish_reason =
+                    Some(FinishReason::Length);
+                let output = apply_stream(
+                    stream::iter([chunk(&input[..split], false), terminal]),
+                    Some(tools.clone()),
+                    None,
+                    false,
+                    prefill,
+                    GLM47_UNIFIED_FAMILY,
+                )
+                .collect::<Vec<_>>()
+                .await;
+                let choices = collect_choices(&output);
+                let text: String = choices
+                    .iter()
+                    .filter_map(|choice| match choice.delta.content.as_ref() {
+                        Some(ChatCompletionMessageContent::Text(t)) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let reasoning: String = choices
+                    .iter()
+                    .filter_map(|choice| choice.delta.reasoning_content.as_deref())
+                    .collect();
+                assert_eq!(text, expected_text, "split={split} input={input}");
+                assert_eq!(reasoning, expected_reasoning, "split={split} input={input}");
+                assert!(
+                    choices.iter().all(|c| c.delta.tool_calls.is_none()),
+                    "split={split} input={input}"
+                );
+                assert_eq!(
+                    choices.last().and_then(|c| c.finish_reason),
+                    Some(FinishReason::Length),
+                    "split={split} input={input}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn glm_reasoning_then_unclosed_tool_call_preserves_reasoning_text_and_length() {
+        let tools = write_file_tools();
+        for (input, prefill, expected_reasoning, expected_text) in [
+            (
+                r#"<think>Check "quote</think>hello <tool_call>write_file<arg_key>content</arg_key><arg_value>Bos</arg_value>"#,
+                UnifiedParserStartingState::None,
+                r#"Check "quote"#,
+                "hello ",
+            ),
+            (
+                r#"Check "quote</think>hello <tool_call>write_file<arg_key>content</arg_key><arg_value>Bos</arg_value>"#,
+                UnifiedParserStartingState::Reasoning,
+                r#"Check "quote"#,
+                "hello ",
+            ),
+            (
+                r#"<think>Check "quote"</think><tool_call>write_file<arg_key>content</arg_key><arg_value>"Bos</arg_value>"#,
+                UnifiedParserStartingState::None,
+                r#"Check "quote""#,
+                "",
+            ),
+            (
+                r#"Check "quote"</think><tool_call>write_file<arg_key>content</arg_key><arg_value>"Bos</arg_value>"#,
+                UnifiedParserStartingState::Reasoning,
+                r#"Check "quote""#,
+                "",
+            ),
+        ] {
+            let batch = parse_complete(
+                GLM47_UNIFIED_FAMILY,
+                input,
+                &GuidedToolConstraint::None,
+                &tools,
+            )
+            .unwrap();
+            assert!(batch.incomplete_native_call, "batch: {input}");
+            assert!(batch.tool_calls.is_empty(), "batch: {input}");
+            assert_eq!(batch.reasoning, expected_reasoning, "batch: {input}");
+            assert_eq!(batch.text, expected_text, "batch: {input}");
+
+            for split in input
+                .char_indices()
+                .map(|(at, _)| at)
+                .chain(std::iter::once(input.len()))
+            {
+                let output = apply_stream(
+                    stream::iter([chunk(&input[..split], false), chunk(&input[split..], true)]),
+                    Some(tools.clone()),
+                    None,
+                    false,
+                    prefill,
+                    GLM47_UNIFIED_FAMILY,
+                )
+                .collect::<Vec<_>>()
+                .await;
+                let choices = collect_choices(&output);
+                let reasoning: String = choices
+                    .iter()
+                    .filter_map(|choice| choice.delta.reasoning_content.as_deref())
+                    .collect();
+                let text: String = choices
+                    .iter()
+                    .filter_map(|choice| match choice.delta.content.as_ref() {
+                        Some(ChatCompletionMessageContent::Text(t)) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(reasoning, expected_reasoning, "split={split} input={input}");
+                assert_eq!(text, expected_text, "split={split} input={input}");
+                assert!(
+                    choices.iter().all(|c| c.delta.tool_calls.is_none()),
+                    "split={split} input={input}"
+                );
+                assert_eq!(
+                    choices.last().and_then(|c| c.finish_reason),
+                    Some(FinishReason::Length),
+                    "split={split} input={input}"
+                );
+            }
         }
     }
 }
