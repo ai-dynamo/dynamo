@@ -156,9 +156,21 @@ pub(crate) fn emit_router_selection(
     // Sort on the routing task; the scheduler actor hands the rows over unordered.
     rows.sort_unstable_by(|a, b| a.cost.total_cmp(&b.cost));
     let candidates = rows
-        .into_iter()
+        .iter()
         .map(|row| (row.worker.worker_id, row.worker.dp_rank, row.cost))
         .collect();
+    // A column no candidate filled is omitted, so cost-only policies keep the old shape.
+    fn aligned_or_empty<T>(values: Vec<Option<T>>) -> Vec<Option<T>> {
+        if values.iter().any(Option::is_some) {
+            values
+        } else {
+            Vec::new()
+        }
+    }
+    let candidate_overlap_blocks =
+        aligned_or_empty(rows.iter().map(|row| row.overlap_blocks).collect());
+    let candidate_active_prefill_tokens =
+        aligned_or_empty(rows.iter().map(|row| row.active_prefill_tokens).collect());
     publish(RequestTraceRecord {
         schema: RequestTraceSchema::V1,
         event_type: RequestTraceEventType::RouterSelection,
@@ -174,6 +186,8 @@ pub(crate) fn emit_router_selection(
             pinned,
             candidate_count: candidate_count as u64,
             candidates,
+            candidate_overlap_blocks,
+            candidate_active_prefill_tokens,
         }),
     });
 }

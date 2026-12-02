@@ -89,6 +89,17 @@ pub struct RequestTraceRouterSelection {
     pub pinned: bool,
     pub candidate_count: u64,
     pub candidates: Vec<(u64, u32, f64)>,
+    /// Effective cached prefix the router credited to each candidate, in blocks, aligned
+    /// with `candidates`. Empty and omitted when the policy's scorers read no cache input;
+    /// an input only the picker declared is not recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_overlap_blocks: Vec<Option<f64>>,
+    /// Prefill tokens the router had booked on each candidate before this request, aligned
+    /// with `candidates`. `null` for a candidate whose load the router had not observed,
+    /// which is not zero load. Empty and omitted when the policy's scorers read no load
+    /// input, or when no candidate's load was observed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_active_prefill_tokens: Vec<Option<u64>>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -489,6 +500,42 @@ mod tests {
     }
 
     #[test]
+    fn router_selection_inputs_align_with_candidates_and_older_rows_still_parse() {
+        let selection = RequestTraceRouterSelection {
+            request_id: "req-1".to_string(),
+            worker_type: "prefill".to_string(),
+            pinned: false,
+            candidate_count: 2,
+            candidates: vec![(7, 0, 1.5), (3, 0, 2.25)],
+            candidate_overlap_blocks: vec![Some(0.0), Some(30.0)],
+            candidate_active_prefill_tokens: vec![Some(512), None],
+        };
+        let value = serde_json::to_value(&selection).unwrap();
+        assert_eq!(
+            value["candidate_overlap_blocks"],
+            serde_json::json!([0.0, 30.0])
+        );
+        assert_eq!(
+            value["candidate_active_prefill_tokens"],
+            serde_json::json!([512, null])
+        );
+        let roundtrip: RequestTraceRouterSelection = serde_json::from_value(value).unwrap();
+        assert_eq!(roundtrip, selection);
+
+        // A row written before the input columns existed.
+        let older: RequestTraceRouterSelection = serde_json::from_value(serde_json::json!({
+            "request_id": "req-0",
+            "worker_type": "decode",
+            "pinned": false,
+            "candidate_count": 1,
+            "candidates": [[7, 0, 1.5]],
+        }))
+        .unwrap();
+        assert!(older.candidate_overlap_blocks.is_empty());
+        assert!(older.candidate_active_prefill_tokens.is_empty());
+    }
+
+    #[test]
     fn router_selection_record_serializes_candidate_triples() {
         let record = RequestTraceRecord {
             schema: RequestTraceSchema::V1,
@@ -505,10 +552,18 @@ mod tests {
                 pinned: false,
                 candidate_count: 40,
                 candidates: vec![(7, 0, 1.5), (9, 1, 1.5), (3, 0, 2.25)],
+                candidate_overlap_blocks: Vec::new(),
+                candidate_active_prefill_tokens: Vec::new(),
             }),
         };
 
         let value = serde_json::to_value(&record).unwrap();
+        assert!(value["selection"].get("candidate_overlap_blocks").is_none());
+        assert!(
+            value["selection"]
+                .get("candidate_active_prefill_tokens")
+                .is_none()
+        );
         assert_eq!(value["event_type"], "router_selection");
         assert!(value.get("request").is_none());
         assert_eq!(value["selection"]["request_id"], "req-1");

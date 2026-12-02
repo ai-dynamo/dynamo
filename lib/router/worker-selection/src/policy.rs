@@ -111,6 +111,8 @@ struct ComposedPolicyState {
     scorers: Vec<(WorkerInputs, Box<dyn WorkerScorer>)>,
     picker: Box<dyn WorkerPicker>,
     filter_inputs: WorkerInputs,
+    /// The scorers' declarations alone; a selection trace carries only these inputs.
+    scorer_inputs: WorkerInputs,
     scorer_picker_inputs: WorkerInputs,
     picker_inputs: WorkerInputs,
     /// The picker's declaration before any stripping, which decides whether it can run hosted.
@@ -248,9 +250,12 @@ impl WorkerSelectionPolicy {
             .fold(WorkerInputs::NONE, |inputs, (required, _)| {
                 inputs | *required
             });
-        let scorer_picker_inputs = scorers
+        let scorer_inputs = scorers
             .iter()
-            .fold(picker_inputs, |inputs, (required, _)| inputs | *required);
+            .fold(WorkerInputs::NONE, |inputs, (required, _)| {
+                inputs | *required
+            });
+        let scorer_picker_inputs = scorer_inputs | picker_inputs;
         Self {
             worker_label,
             exclusive_affinity: false,
@@ -260,6 +265,7 @@ impl WorkerSelectionPolicy {
                 scorers,
                 picker,
                 filter_inputs,
+                scorer_inputs,
                 scorer_picker_inputs,
                 picker_inputs,
                 picker_declared_inputs,
@@ -725,7 +731,9 @@ impl ComposedPolicyState {
     ) -> Result<RowPick, SelectionFailure> {
         let Self {
             picker,
+            scorer_inputs,
             picker_inputs,
+            unscored_candidates: scored_rows,
             candidates,
             cache_inputs,
             load_inputs,
@@ -733,6 +741,7 @@ impl ComposedPolicyState {
             max_raw_cached_tokens,
             ..
         } = self;
+        let scored_rows: &[CandidateData] = scored_rows;
         if candidates.is_empty() {
             return Err(if has_eligible_worker {
                 SelectionFailure::AllFiltered
@@ -800,7 +809,14 @@ impl ComposedPolicyState {
         let info = request.info();
         log_scored_candidates(info.request_id(), worker_label, candidates, row);
         let trace = trace.map(|spec| {
-            build_selection_trace(candidates, row, info.pinned_worker().is_some(), spec)
+            build_selection_trace(
+                candidates,
+                scored_rows,
+                *scorer_inputs,
+                row,
+                info.pinned_worker().is_some(),
+                spec,
+            )
         });
         Ok(RowPick {
             worker: candidate.worker,
@@ -975,31 +991,46 @@ impl PreparedRows {
 /// otherwise the `top_k` lowest-cost rows plus the selected row when it is not among
 /// them. Rows are unordered: this runs on the scheduler actor, so sorting is left to
 /// the trace emitter on the routing task.
+///
+/// `scored_rows` are the scorer rows in candidate order; a picker-only policy keeps none,
+/// and its trace rows carry no cache or load inputs. A row carries an input only when
+/// `scorer_inputs` holds it: the rows also hold the picker's inputs, which the trace omits.
 fn build_selection_trace(
     candidates: &[ScoredWorkerCandidate],
+    scored_rows: &[CandidateData],
+    scorer_inputs: WorkerInputs,
     selected_row: usize,
     pinned: bool,
     spec: SelectionTraceSpec,
 ) -> SelectionTrace {
     let candidate_count = candidates.len();
-    let row_of = |candidate: &ScoredWorkerCandidate| SelectionTraceRow {
-        worker: candidate.worker,
-        cost: candidate.cost,
+    let aligned = scored_rows.len() == candidate_count;
+    let reads_cache = aligned && scorer_inputs.contains(WorkerInputs::CACHE);
+    let reads_load = aligned && scorer_inputs.contains(WorkerInputs::LOAD);
+    let row_of = |index: usize| {
+        let candidate = &candidates[index];
+        SelectionTraceRow {
+            worker: candidate.worker,
+            cost: candidate.cost,
+            overlap_blocks: reads_cache.then(|| scored_rows[index].cache.effective_overlap_blocks),
+            active_prefill_tokens: (reads_load && scored_rows[index].load.available)
+                .then(|| scored_rows[index].load.active_prefill_tokens as u64),
+        }
     };
     let rows = if spec.top_k == 0 || spec.top_k >= candidate_count {
-        candidates.iter().map(row_of).collect()
+        (0..candidate_count).map(row_of).collect()
     } else {
         let mut rows: Vec<SelectionTraceRow> = Vec::with_capacity(spec.top_k + 1);
         // Index into `rows` of the costliest retained row.
         let mut costliest = 0;
-        for candidate in candidates {
+        for (index, candidate) in candidates.iter().enumerate() {
             if rows.len() < spec.top_k {
                 if rows.is_empty() || candidate.cost > rows[costliest].cost {
                     costliest = rows.len();
                 }
-                rows.push(row_of(candidate));
+                rows.push(row_of(index));
             } else if candidate.cost < rows[costliest].cost {
-                rows[costliest] = row_of(candidate);
+                rows[costliest] = row_of(index);
                 for (index, row) in rows.iter().enumerate() {
                     if row.cost > rows[costliest].cost {
                         costliest = index;
@@ -1009,7 +1040,7 @@ fn build_selection_trace(
         }
         let selected = &candidates[selected_row];
         if !rows.iter().any(|row| row.worker == selected.worker) {
-            rows.push(row_of(selected));
+            rows.push(row_of(selected_row));
         }
         rows
     };
@@ -1061,6 +1092,17 @@ mod selection_trace_tests {
             .collect()
     }
 
+    /// A trace of a policy whose scorers read no cache or load input.
+    fn cost_only_trace(
+        rows: &[ScoredWorkerCandidate],
+        selected_row: usize,
+        pinned: bool,
+        top_k: usize,
+    ) -> SelectionTrace {
+        let spec = SelectionTraceSpec { top_k };
+        build_selection_trace(rows, &[], WorkerInputs::NONE, selected_row, pinned, spec)
+    }
+
     fn worker_ids_by_cost(trace: &SelectionTrace) -> Vec<u64> {
         let mut rows = trace.rows.clone();
         rows.sort_by(|a, b| a.cost.total_cmp(&b.cost));
@@ -1070,7 +1112,7 @@ mod selection_trace_tests {
     #[test]
     fn zero_top_k_keeps_every_candidate() {
         let rows = candidates(&[3.0, 1.0, 2.0]);
-        let trace = build_selection_trace(&rows, 2, false, SelectionTraceSpec { top_k: 0 });
+        let trace = cost_only_trace(&rows, 2, false, 0);
         assert_eq!(trace.candidate_count, 3);
         assert_eq!(worker_ids_by_cost(&trace), vec![1, 2, 0]);
         assert!(!trace.pinned);
@@ -1080,28 +1122,113 @@ mod selection_trace_tests {
     fn top_k_keeps_lowest_costs_and_appends_selected_row() {
         let rows = candidates(&[5.0, 1.0, 4.0, 2.0, 3.0, 0.5]);
         // Selected row 0 costs 5.0, the worst candidate: it is appended after the three cheapest.
-        let trace = build_selection_trace(&rows, 0, true, SelectionTraceSpec { top_k: 3 });
+        let trace = cost_only_trace(&rows, 0, true, 3);
         assert_eq!(trace.candidate_count, 6);
         assert_eq!(worker_ids_by_cost(&trace), vec![5, 1, 3, 0]);
         assert!(trace.pinned);
 
         // Selected row already among the cheapest: nothing is appended.
-        let trace = build_selection_trace(&rows, 1, false, SelectionTraceSpec { top_k: 3 });
+        let trace = cost_only_trace(&rows, 1, false, 3);
         assert_eq!(worker_ids_by_cost(&trace), vec![5, 1, 3]);
     }
 
     #[test]
     fn top_k_at_or_above_candidate_count_keeps_everything() {
         let rows = candidates(&[2.0, 1.0]);
-        let trace = build_selection_trace(&rows, 0, false, SelectionTraceSpec { top_k: 8 });
+        let trace = cost_only_trace(&rows, 0, false, 8);
         assert_eq!(worker_ids_by_cost(&trace), vec![1, 0]);
+    }
+
+    /// `prefill` is `None` when the host had no load projection for the worker.
+    fn scored_row(worker_id: u64, overlap: f64, prefill: Option<usize>) -> CandidateData {
+        CandidateData {
+            worker: WorkerWithDpRank::from_worker_id(worker_id),
+            inputs: WorkerInputs::CACHE | WorkerInputs::LOAD,
+            raw_cached_tokens: 0,
+            cache: WorkerCacheData {
+                effective_overlap_blocks: overlap,
+                ..Default::default()
+            },
+            load: WorkerLoadInput {
+                available: prefill.is_some(),
+                active_prefill_tokens: prefill.unwrap_or_default(),
+                ..Default::default()
+            },
+            transfer: None,
+            preferred_taint_multiplier: None,
+            dp_size: 0,
+        }
+    }
+
+    #[test]
+    fn retained_rows_carry_the_inputs_the_scorers_read() {
+        let rows = candidates(&[3.0, 1.0, 2.0]);
+        let inputs = WorkerInputs::CACHE | WorkerInputs::LOAD;
+        let scored = [
+            scored_row(0, 7.0, Some(100)),
+            scored_row(1, 0.0, Some(0)),
+            scored_row(2, 4.5, None),
+        ];
+        // Keep the cheapest row plus the selected row 0, the one with the most overlap.
+        let trace = build_selection_trace(
+            &rows,
+            &scored,
+            inputs,
+            0,
+            false,
+            SelectionTraceSpec { top_k: 1 },
+        );
+        let mut retained = trace.rows.clone();
+        retained.sort_by_key(|row| row.worker.worker_id);
+        assert_eq!(
+            retained
+                .iter()
+                .map(|row| (
+                    row.worker.worker_id,
+                    row.overlap_blocks,
+                    row.active_prefill_tokens
+                ))
+                .collect::<Vec<_>>(),
+            vec![(0, Some(7.0), Some(100)), (1, Some(0.0), Some(0))]
+        );
+
+        let trace = build_selection_trace(
+            &rows,
+            &scored,
+            inputs,
+            1,
+            false,
+            SelectionTraceSpec { top_k: 0 },
+        );
+        let row_2 = trace
+            .rows
+            .iter()
+            .find(|row| row.worker.worker_id == 2)
+            .unwrap();
+        // Row 2's load was not observed, which is not zero load.
+        assert_eq!(
+            (row_2.overlap_blocks, row_2.active_prefill_tokens),
+            (Some(4.5), None)
+        );
+    }
+
+    #[test]
+    fn picker_only_policies_trace_costs_without_inputs() {
+        let rows = candidates(&[2.0, 1.0]);
+        let trace = cost_only_trace(&rows, 1, false, 0);
+        assert!(
+            trace
+                .rows
+                .iter()
+                .all(|row| row.overlap_blocks.is_none() && row.active_prefill_tokens.is_none())
+        );
     }
 
     #[test]
     fn top_k_pass_tracks_the_costliest_retained_row() {
         // Descending costs force a replacement on every candidate after the first k.
         let rows = candidates(&[9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0]);
-        let trace = build_selection_trace(&rows, 6, false, SelectionTraceSpec { top_k: 2 });
+        let trace = cost_only_trace(&rows, 6, false, 2);
         assert_eq!(worker_ids_by_cost(&trace), vec![6, 5]);
     }
 }
@@ -1525,6 +1652,95 @@ mod row_source_tests {
                 vec![expected_worker; expected_calls],
                 "{case}"
             );
+        }
+    }
+
+    #[test]
+    fn trace_rows_carry_only_the_inputs_the_scorers_declared() {
+        struct Declares(WorkerInputs);
+
+        impl WorkerScorer for Declares {
+            fn required_worker_inputs(&self) -> WorkerInputs {
+                self.0
+            }
+
+            fn score(
+                &self,
+                _request: &WorkerSelectionRequest<'_>,
+                _candidates: WorkerCandidates<'_>,
+                costs: &mut [f64],
+            ) -> Result<(), WorkerSelectionPolicyError> {
+                costs.fill(0.0);
+                Ok(())
+            }
+        }
+
+        impl WorkerPicker for Declares {
+            fn required_worker_inputs(&self) -> WorkerInputs {
+                self.0
+            }
+
+            fn pick(
+                &self,
+                _request: &WorkerSelectionRequest<'_>,
+                _input: WorkerInputView<'_>,
+            ) -> Result<usize, WorkerSelectionPolicyError> {
+                Ok(0)
+            }
+        }
+
+        let mut table = Table::new(vec![rank(0, 32, 2.0), rank(1, 16, 1.0)]);
+        for worker_id in 0..2 {
+            table.loads.insert(
+                WorkerWithDpRank::from_worker_id(worker_id),
+                WorkerLoadInput {
+                    available: true,
+                    active_prefill_tokens: 64,
+                    ..Default::default()
+                },
+            );
+        }
+        // Rows hold the scorers' and the picker's inputs; the trace keeps the scorers' alone.
+        for (scorer, picker) in [
+            (WorkerInputs::CACHE, WorkerInputs::LOAD),
+            (WorkerInputs::LOAD, WorkerInputs::CACHE),
+        ] {
+            let policy = WorkerSelectionPolicy::new(
+                "test",
+                vec![Box::new(Declares(scorer))],
+                Box::new(Declares(picker)),
+            );
+            let prepared = policy
+                .candidate_preparer()
+                .unwrap()
+                .prepare_with(table.ranks.len(), |inputs, rows| {
+                    table.visit_ranks(&mut CollectRows { inputs, rows });
+                })
+                .unwrap();
+            for prepared in [None, Some(prepared)] {
+                let adopted = prepared.is_some();
+                let trace = policy
+                    .select_rows(
+                        &request(),
+                        &table,
+                        prepared,
+                        Some(SelectionTraceSpec { top_k: 0 }),
+                    )
+                    .unwrap()
+                    .trace
+                    .unwrap();
+                assert_eq!(trace.rows.len(), 2);
+                for row in &trace.rows {
+                    assert_eq!(
+                        (
+                            row.overlap_blocks.is_some(),
+                            row.active_prefill_tokens.is_some()
+                        ),
+                        (scorer == WorkerInputs::CACHE, scorer == WorkerInputs::LOAD),
+                        "scorer {scorer:?}, picker {picker:?}, adopted {adopted}"
+                    );
+                }
+            }
         }
     }
 
