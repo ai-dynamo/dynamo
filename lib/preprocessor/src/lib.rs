@@ -2139,8 +2139,8 @@ pub struct OpenAIPreprocessor {
     /// `None` disables exact MM routing.
     #[cfg(feature = "mm-routing")]
     routing_image_prompt_layout: Option<RoutingImagePromptLayout>,
-    /// Dimension semantics used by URL-passthrough routing. Kimi-K3's vLLM
-    /// processor applies EXIF transpose before rendering its dimension block.
+    /// Dimension semantics used by URL-passthrough routing. vLLM applies EXIF
+    /// transpose when it loads an image URL.
     #[cfg(feature = "mm-routing")]
     routing_image_dimension_policy: RoutingImageDimensionPolicy,
     /// BOS token id to prepend to the routing-side sequence so per-block
