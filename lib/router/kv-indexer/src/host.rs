@@ -57,7 +57,7 @@ pub use crate::types::{
 };
 
 // What the frontend host (lib/frontend/llm, lib/router/state-sync), worker-side publisher
-// (lib/backend-common), and KV state agent (lib/router/kv-state-agent) name beyond the lists above.
+// (lib/backends/common), and KV state agent (lib/router/kv-state-agent) name beyond the lists above.
 pub use crate::api::{
     IndexerQueryRequest, IndexerQueryResponse, IndexerRecordRoutingDecisionRequest,
     IndexerRecordRoutingDecisionResponse, KV_INDEXER_QUERY_ENDPOINT,

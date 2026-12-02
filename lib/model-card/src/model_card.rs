@@ -3288,8 +3288,9 @@ mod tests {
 
     #[test]
     pub fn test_config_json_llama3() -> anyhow::Result<()> {
-        let config_file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct/config.json");
+        let config_file = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct/config.json",
+        );
         let config = HFConfig::from_json_file(&config_file)?;
         assert_eq!(config.bos_token_id(), Some(128000));
         // eos_token_ids can be in any order as long as the set is correct
@@ -3300,8 +3301,9 @@ mod tests {
 
     #[test]
     pub fn test_config_json_llama4() -> anyhow::Result<()> {
-        let config_file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../frontend/llm/tests/data/sample-models/Llama-4-Scout-17B-16E-Instruct/config.json");
+        let config_file = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../frontend/llm/tests/data/sample-models/Llama-4-Scout-17B-16E-Instruct/config.json",
+        );
         let config = HFConfig::from_json_file(&config_file)?;
         assert_eq!(config.bos_token_id(), Some(200000));
         Ok(())
@@ -3313,7 +3315,8 @@ mod tests {
     #[test]
     fn test_invalid_json_but_py_accepts_it() {
         dynamo_runtime::logging::init();
-        let path = "../frontend/llm/tests/data/sample-models/NVIDIA-Nemotron-Nano-12B-v2-Base/config.json";
+        let path =
+            "../frontend/llm/tests/data/sample-models/NVIDIA-Nemotron-Nano-12B-v2-Base/config.json";
         let _ = HFConfig::from_json_file(path).unwrap();
     }
 
@@ -3345,8 +3348,9 @@ mod tests {
     /// resolved through `added_tokens_decoder`.
     #[test]
     fn test_config_json_eos_bos_from_tokenizer_config_only() -> anyhow::Result<()> {
-        let config_file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../frontend/llm/tests/data/sample-models/mock-tokenizer-config-only/config.json");
+        let config_file = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../frontend/llm/tests/data/sample-models/mock-tokenizer-config-only/config.json",
+        );
         let config = HFConfig::from_json_file(&config_file)?;
         assert_eq!(config.bos_token_id(), Some(101));
         let eos: HashSet<_> = config.eos_token_ids().iter().cloned().collect();
@@ -3390,8 +3394,9 @@ mod tests {
     /// layout (ids/strings kept identical to the real model).
     #[test]
     fn test_config_json_eos_bos_from_tokenizer_json_fallback() -> anyhow::Result<()> {
-        let config_file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../frontend/llm/tests/data/sample-models/mock-tokenizer-json-fallback/config.json");
+        let config_file = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../frontend/llm/tests/data/sample-models/mock-tokenizer-json-fallback/config.json",
+        );
         let config = HFConfig::from_json_file(&config_file)?;
         let eos: HashSet<_> = config.eos_token_ids().iter().cloned().collect();
         assert!(

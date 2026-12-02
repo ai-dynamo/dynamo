@@ -9,11 +9,11 @@ SPDX-License-Identifier: Apache-2.0
 lifecycle. Engine implementations own inference behavior; the Worker owns
 runtime registration, endpoint serving, cancellation monitoring, and shutdown.
 The Python `Worker`
-([`dynamo.common.backend`](../../components/src/dynamo/common/backend/)) is a
+([`dynamo.common.backend`](../../../components/src/dynamo/common/backend/)) is a
 thin shim over this crate.
 
 > **Looking for a walkthrough?** Start with
-> [Writing Unified Backends](../../docs/fern/pages/developer-guide/advanced-customizations/writing-custom-backends/writing-unified-backends.md)
+> [Writing Unified Backends](../../../docs/fern/pages/developer-guide/advanced-customizations/writing-custom-backends/writing-unified-backends.md)
 > and choose the Rust tab.
 > This README is the in-tree reference: trait shape, file layout,
 > disaggregation contract, error taxonomy, and the conformance kit.
@@ -87,7 +87,7 @@ lives at
 cargo run --release -- --help
 ```
 
-See the [walkthrough](../../docs/fern/pages/developer-guide/advanced-customizations/writing-custom-backends/writing-unified-backends.md) and choose
+See the [walkthrough](../../../docs/fern/pages/developer-guide/advanced-customizations/writing-custom-backends/writing-unified-backends.md) and choose
 the Rust tab for how to set up the crate (Cargo.toml, `tokio_unstable` cfg
 flag, toolchain pin) and write the engine.
 
@@ -145,7 +145,7 @@ fn main() -> anyhow::Result<()> {
 
 See [`examples/mocker/src/engine.rs`](examples/mocker/src/engine.rs)
 for a complete, runnable reference and the
-[walkthrough](../../docs/fern/pages/developer-guide/advanced-customizations/writing-custom-backends/writing-unified-backends.md) for the
+[walkthrough](../../../docs/fern/pages/developer-guide/advanced-customizations/writing-custom-backends/writing-unified-backends.md) for the
 Rust step-by-step including Cargo.toml, `tokio_unstable` cfg, and the
 conformance kit.
 
@@ -176,7 +176,7 @@ Roles and `Worker` behavior:
 | `Decode`     | Resume from a prefill peer's KV | Honors `enable_local_indexer` for declared KV event sources |
 
 The crate re-exports `PrefillResult` and `BootstrapInfo` from
-[`dynamo-frontend-protocols`](../frontend/protocols/src/worker/preprocessor.rs);
+[`dynamo-frontend-protocols`](../../frontend/protocols/src/worker/preprocessor.rs);
 these decorate `PreprocessedRequest` on decode-bound requests. Prefill
 terminals carry their handoff payload via the engine's terminal chunk
 (e.g. `disaggregated_params`).
@@ -230,7 +230,7 @@ body, not `abort` — `abort` only fires on explicit cancel. The mocker's
 
 Errors returned from `start`, `generate`, `cleanup`, and `from_args`
 use `ErrorType::Backend(BackendError::X)` from
-[`dynamo-runtime`](../runtime/). Common variants:
+[`dynamo-runtime`](../../runtime/). Common variants:
 
 | Variant | When |
 | --- | --- |
@@ -313,7 +313,7 @@ parent, so the full trace tree (frontend → NATS → worker → engine) is
 contiguous. Attributes are auto-recorded across the stream lifecycle.
 
 OTLP trace export is off by default; see the
-[OpenTelemetry environment variables](../../docs/fern/pages/reference/observability/environment-variables.mdx#opentelemetry-traces-and-logs)
+[OpenTelemetry environment variables](../../../docs/fern/pages/reference/observability/environment-variables.mdx#opentelemetry-traces-and-logs)
 to enable it. When trace export is off, the span still exists locally so `tracing` log
 events carry the `trace_id`, but per-chunk recording is skipped for cost.
 
@@ -384,7 +384,7 @@ or `get_distributed_tracing_context`. NATS egress is auto-injected.
 ## File Index
 
 ```text
-lib/backend-common/
+lib/backends/common/
     Cargo.toml
     CLAUDE.md            # Design notes (rationale, invariants, phase plans)
     README.md            # This file
@@ -417,16 +417,16 @@ lib/backend-common/
 
 The Python `Worker` shim that drives this crate from a backend's entry point
 (e.g. `dynamo.common.backend.sample_main`) lives at
-[`components/src/dynamo/common/backend/worker.py`](../../components/src/dynamo/common/backend/worker.py).
+[`components/src/dynamo/common/backend/worker.py`](../../../components/src/dynamo/common/backend/worker.py).
 
 ## See Also
 
-- [Writing Unified Backends](../../docs/fern/pages/developer-guide/advanced-customizations/writing-custom-backends/writing-unified-backends.md)
+- [Writing Unified Backends](../../../docs/fern/pages/developer-guide/advanced-customizations/writing-custom-backends/writing-unified-backends.md)
   — step-by-step walkthrough; choose the Rust tab.
 - [`CLAUDE.md`](CLAUDE.md) — design notes (rationale, invariants,
   Phase 2 PyO3 plans).
 - [Mocker example](examples/mocker/) — reference engine + compose stack.
-- [Python sibling](../../components/src/dynamo/common/backend/README.md)
+- [Python sibling](../../../components/src/dynamo/common/backend/README.md)
   — `dynamo.common.backend`, the Python ABC layered over this crate.
 - [DEP #8251](https://github.com/ai-dynamo/dynamo/issues/8251) —
   Backend Interface proposal and ongoing status.

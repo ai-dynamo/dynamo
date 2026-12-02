@@ -2776,7 +2776,7 @@ mod tests {
         std::os::unix::fs::symlink(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
+                "/../../frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
             ),
             repo.join("snapshots/rev"),
         )

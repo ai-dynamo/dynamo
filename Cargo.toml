@@ -60,9 +60,9 @@ members = [
     "examples/router/custom-policy-example/adaptive-imbalance",
     "lib/memory",
     "lib/bench",
-    "lib/backend-common",
+    "lib/backends/common",
     "lib/fpm",
-    "lib/backend-common/examples/mocker",
+    "lib/backends/common/examples/mocker",
     "lib/router/kv-state-agent",
     "lib/sidecar/common",
     "lib/sidecar/testkit",
@@ -151,7 +151,7 @@ dynamo-parsers = { version = "=11.0.15" }
 #   web:          https://crates.io/crates/dynamo-parsers-v2/versions
 #   sparse index: curl https://index.crates.io/dy/na/dynamo-parsers-v2   (one JSON line per release; read the "vers" field)
 dynamo-parsers-v2 = { version = "=0.10.12" }
-dynamo-backend-common = { path = "lib/backend-common", version = "1.8.0" }
+dynamo-backend-common = { path = "lib/backends/common", version = "1.8.0" }
 dynamo-fpm = { path = "lib/fpm", version = "1.8.0" }
 dynamo-kv-state-agent = { path = "lib/router/kv-state-agent", version = "1.8.0" }
 dynamo-sidecar-common = { path = "lib/sidecar/common", version = "1.8.0" }

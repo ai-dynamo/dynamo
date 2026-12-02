@@ -34,7 +34,7 @@ HOT_PATH_RULES = (
     ("lib/router/host/src/migration.rs", 7, "request retry/migration"),
     ("lib/router/host/src", 8, "llm kv routing"),
     ("lib/router/state-sync/src", 8, "router state sync"),
-    ("lib/backend-common/src/kv_publisher", 8, "worker kv publisher"),
+    ("lib/backends/common/src/kv_publisher", 8, "worker kv publisher"),
     ("lib/router/scheduler/src", 9, "router scheduling kernel"),
     ("lib/router/worker-selection/src", 8, "router worker selection"),
     ("lib/router/admission/src", 8, "router admission"),

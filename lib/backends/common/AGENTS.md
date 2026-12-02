@@ -7,7 +7,7 @@ drives one of two engine traits, selected by request modality:
   (`token_ids` in) and yields `LLMEngineOutput` (`token_ids` out), the
   same types the rest of the Rust pipeline uses. Served through
   `EngineAdapter`. A reference implementation lives at
-  `lib/backend-common/examples/mocker/`.
+  `lib/backends/common/examples/mocker/`.
 - `RawEngine` — raw media pipeline (image/video/audio generation).
   `generate` takes the forwarded request as `serde_json::Value` and
   yields response objects as `serde_json::Value` — no tokenizer,
@@ -22,7 +22,7 @@ the raw path alongside the LLM `chat`/`completions`/`embedding`/etc.
 
 ## Worker-Side Services
 
-Besides the engine contract and `Worker`, this crate owns `admission_gate`, `first_token`, and `kv_publisher` (including `worker_query_endpoint`). Read [`src/kv_publisher/AGENTS.md`](src/kv_publisher/AGENTS.md) before changing `kv_publisher/`; cross-process wire formats, subjects, and metrics follow the [N-2 rules](../frontend/llm/AGENTS.md#n-2-worker--frontend-compatibility).
+Besides the engine contract and `Worker`, this crate owns `admission_gate`, `first_token`, and `kv_publisher` (including `worker_query_endpoint`). Read [`src/kv_publisher/AGENTS.md`](src/kv_publisher/AGENTS.md) before changing `kv_publisher/`; cross-process wire formats, subjects, and metrics follow the [N-2 rules](../../frontend/llm/AGENTS.md#n-2-worker--frontend-compatibility).
 
 ## Engine Lifecycle
 
@@ -286,7 +286,7 @@ dep just to read these fields off `PreprocessedRequest`.
 ## Adding a New Engine
 
 1. Create the engine as a library crate depending on `dynamo-backend-common`, under `lib/backends/<backend>/`, beside `dynamo-sglang`, `dynamo-vllm`, `dynamo-trtllm` and `dynamo-lpx`. Do **not** place Rust crates under `components/src/dynamo/` — that tree is the Python package namespace.
-2. In `src/engine.rs`: `struct YourEngine; impl LLMEngine for YourEngine`, plus an inherent constructor that takes typed options: `impl YourEngine { pub async fn connect(options: YourEngineOptions) -> Result<(Self, WorkerConfig), DynamoError> }`. The options carry the caller's base `WorkerConfig`, and `connect` fills in what the engine reports; `DisaggregationMode::registration_component()` gives the component the role registers under. The options type has `pub fn validate(&self) -> Result<(), DynamoError>`, which rejects settings the engine cannot serve (it calls `self.transport.validate()`), and `connect` calls it first. The crate does not parse a command line or use `clap` (see [`lib/backends/AGENTS.md`](../backends/AGENTS.md)).
+2. In `src/engine.rs`: `struct YourEngine; impl LLMEngine for YourEngine`, plus an inherent constructor that takes typed options: `impl YourEngine { pub async fn connect(options: YourEngineOptions) -> Result<(Self, WorkerConfig), DynamoError> }`. The options carry the caller's base `WorkerConfig`, and `connect` fills in what the engine reports; `DisaggregationMode::registration_component()` gives the component the role registers under. The options type has `pub fn validate(&self) -> Result<(), DynamoError>`, which rejects settings the engine cannot serve (it calls `self.transport.validate()`), and `connect` calls it first. The crate does not parse a command line or use `clap` (see [`lib/backends/AGENTS.md`](../AGENTS.md)).
 3. Implement `start`, `generate`, `cleanup` (required) and `abort` (optional).
 4. Put the command line and `src/main.rs` in a separate binary crate: `lib/sidecar/<backend>/` for an engine that runs behind a sidecar. Its `Args` flatten `SidecarArgs`, and an `engine_options()` method maps them to the engine's options; `CommonArgs::worker_config()` gives the `WorkerConfig` that the common flags describe. `main` validates the options before the runtime starts, then hands the runtime settings and the `connect` future to the shared sidecar runner:
    ```rust
@@ -299,7 +299,7 @@ dep just to read these fields off `PreprocessedRequest`.
        ))
    }
    ```
-5. Use `engine.rs` from `lib/backend-common/examples/mocker/` as a template for the `LLMEngine` implementation. That example is one self-contained binary, so it parses its own arguments in `from_args(argv)` and its `main.rs` calls `dynamo_backend_common::run(Arc::new(engine), config)`.
+5. Use `engine.rs` from `lib/backends/common/examples/mocker/` as a template for the `LLMEngine` implementation. That example is one self-contained binary, so it parses its own arguments in `from_args(argv)` and its `main.rs` calls `dynamo_backend_common::run(Arc::new(engine), config)`.
 6. Run the conformance test kit (see Testing below) against your engine.
 
 ## Error Handling
@@ -442,7 +442,7 @@ before the first push.
 The kit asserts `kv_event_sources()` and `component_metrics_dp_ranks()`
 are idempotent across calls (rank sets stable for the engine's
 lifetime) and that `on_publisher_ready` runs at most once per
-`setup_metrics` invocation. See `lib/backend-common/src/testing.rs`.
+`setup_metrics` invocation. See `lib/backends/common/src/testing.rs`.
 
 ## Logging
 

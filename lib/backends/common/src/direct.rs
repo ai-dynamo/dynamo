@@ -659,7 +659,7 @@ mod tests {
 
     const MODEL: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
+        "/../../frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
     );
     const A: &str = "http://engine-a:30001";
     const B: &str = "http://engine-b:30001";

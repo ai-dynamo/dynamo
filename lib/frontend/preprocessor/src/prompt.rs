@@ -717,9 +717,8 @@ mod tests {
         use dynamo_renderer::{ChatTemplate, ContextMixins, PromptFormatter};
         use serde_json::json;
 
-        let template = include_str!(
-            "../../protocols/tests/data/muse_spark_open_deferred_tools.jinja"
-        );
+        let template =
+            include_str!("../../protocols/tests/data/muse_spark_open_deferred_tools.jinja");
         let config: ChatTemplate =
             serde_json::from_value(json!({"chat_template": template})).unwrap();
         let PromptFormatter::OAI(formatter) =

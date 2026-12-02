@@ -35,7 +35,7 @@ services:
     image: nats:2.11.4
     command: ["-c", "/etc/nats/nats-server.conf"]
     volumes:
-      - ../../../../dev/nats-server.conf:/etc/nats/nats-server.conf:ro
+      - ../../../../../dev/nats-server.conf:/etc/nats/nats-server.conf:ro
     ports:
       - "4222:4222"
       - "8222:8222"
@@ -62,8 +62,8 @@ services:
 
   frontend:
     build:
-      context: ../../../..
-      dockerfile: lib/backend-common/examples/mocker/Dockerfile.frontend
+      context: ../../../../..
+      dockerfile: lib/backends/common/examples/mocker/Dockerfile.frontend
     command: ["--http-port", "8000"]
     environment:
       - NATS_SERVER=nats://nats-server:4222
@@ -86,8 +86,8 @@ services:
     image: dynamo-mocker-backend:latest
     build:
       # Build context is the workspace root so cargo can see all crates.
-      context: ../../../..
-      dockerfile: lib/backend-common/examples/mocker/Dockerfile
+      context: ../../../../..
+      dockerfile: lib/backends/common/examples/mocker/Dockerfile
     # --model-path points at a real HF repo so the frontend can load a
     # tokenizer + chat template. The engine still emits mocked token
     # IDs (no weights needed); Qwen3-0.6B is just a small, openly
