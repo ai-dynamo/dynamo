@@ -1246,7 +1246,11 @@ impl KvCacheGroupResidency {
     /// known as hybrid before its first one arrives. It stops being hybrid
     /// when it is removed.
     pub fn declare_layout(&self, owner: ResidencyOwner) {
-        self.get_or_create(owner);
+        // A declared owner is the common case: the reconciler declares every
+        // hybrid rank again on each pass. One lookup, and no shared write.
+        if !self.registry.load().owners.contains_key(&owner) {
+            self.get_or_create(owner);
+        }
     }
 
     /// Tagged events are consumed even if unsupported; never send them to attention.
