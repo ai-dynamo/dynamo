@@ -1521,14 +1521,14 @@ async fn lora_request_naming_an_unready_worker_reaches_only_that_worker() {
     config
         .set_engine_specific("runtime_lora_schemes", vec!["custom"])
         .unwrap();
-    let runtime_adapter = crate::lora::runtime::adapter_key("test", "custom:///opaque");
+    let runtime_adapter = dynamo_lora::runtime::adapter_key("test", "custom:///opaque");
     let runtime_hints = RoutingHints {
         lora_name: Some(runtime_adapter.clone()),
         base_model_name: Some("test".into()),
-        lora_source_uri: Some(crate::lora::runtime::RuntimeLoraSourceUri::new(
+        lora_source_uri: Some(dynamo_lora::runtime::RuntimeLoraSourceUri::new(
             "custom:///opaque".into(),
         )),
-        lora_resolution_version: Some(crate::lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION),
+        lora_resolution_version: Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION),
         ..Default::default()
     };
     let legacy_hints = RoutingHints {
@@ -1547,7 +1547,7 @@ async fn lora_request_naming_an_unready_worker_reaches_only_that_worker() {
         for worker in [UNREADY_WORKER, READY_WORKER] {
             tracker.handle_mdc_addition(
                 WorkerWithDpRank::new(worker, 0),
-                &crate::lora::LoraInfo {
+                &dynamo_lora::LoraInfo {
                     name: runtime_adapter.clone(),
                     max_gpu_lora_count: Some(2),
                 },
@@ -1666,7 +1666,7 @@ async fn legacy_lora_request_naming_a_worker_is_never_answered_by_another() {
     for worker in [named, other] {
         tracker.handle_mdc_addition(
             WorkerWithDpRank::new(worker, 0),
-            &crate::lora::LoraInfo {
+            &dynamo_lora::LoraInfo {
                 name: "adapter".into(),
                 max_gpu_lora_count: Some(2),
             },

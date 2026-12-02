@@ -697,8 +697,8 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             cohort_video_contract(&members).as_deref(),
             cohort_excludes_images(&members),
         );
-        let fingerprint_changed =
-            status_checksum(&old_status).is_some_and(|previous| previous != fingerprint);
+        let contract_changed = status_checksum(&old_status)
+            .is_some_and(|previous| previous != fingerprint || policy_changed);
         let below_initial_workers = members.first().is_some_and(|representative| {
             admitted_ids(&members).len() < self.host.min_initial_workers(representative)
         });
@@ -884,7 +884,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 generation,
                 cancellation,
                 ..
-            } if building_checksum == fingerprint && !below_initial_workers => {
+            } if building_checksum == fingerprint && !policy_changed && !below_initial_workers => {
                 GroupStatus::Building {
                     mdc_checksum: fingerprint,
                     generation,

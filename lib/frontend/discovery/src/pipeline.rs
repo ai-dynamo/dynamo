@@ -38,6 +38,7 @@ use dynamo_runtime::{
         Context, ManyOut, MultimodalCacheKeyExtractor, Operator, RouterMode, SegmentSource,
         ServiceBackend, ServiceEngine, SingleIn, Source,
     },
+    traits::DistributedRuntimeProvider,
 };
 use dynamo_state_sync::{
     indexer::{preprocessed_multimodal_cache_keys, try_build_cache_indexer},
@@ -88,29 +89,29 @@ async fn wait_for_min_initial_workers(
         return Ok(());
     }
 
-    let mut watcher = client.instance_avail_watcher();
-    loop {
-        let available = watcher.borrow_and_update().len();
-        if available >= min_initial_workers {
-            return Ok(());
-        }
-
-        tokio::time::timeout(Duration::from_secs(120), watcher.changed())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "timed out waiting for {} initial workers for endpoint {}",
-                    min_initial_workers,
-                    client.endpoint.id()
-                )
-            })?
-            .map_err(|_| {
+    // Unready workers count, as they do for a single worker above: a worker set's pipeline is
+    // built while its workers are unready, and they become routable when they turn ready.
+    //
+    // The wait has no deadline, like the single-worker wait: a worker can take longer to load
+    // its model than any fixed timeout, and this watch is silent until the instances change.
+    // The client keeps the watch open, so the wait also ends when the runtime shuts down.
+    let mut instances = client.instance_dispatch_watcher();
+    let shutdown = client.endpoint.drt().primary_token();
+    tokio::select! {
+        result = instances.wait_for(|instances| instances.ids().len() >= min_initial_workers) => {
+            result.map(|_| ()).map_err(|_| {
                 anyhow::anyhow!(
                     "instance watcher closed before {} workers appeared for endpoint {}",
                     min_initial_workers,
                     client.endpoint.id()
                 )
-            })?;
+            })
+        }
+        _ = shutdown.cancelled() => anyhow::bail!(
+            "runtime shut down before {} workers appeared for endpoint {}",
+            min_initial_workers,
+            client.endpoint.id()
+        ),
     }
 }
 
@@ -387,6 +388,86 @@ mod tests {
 
     use super::super::ModelManager;
     use super::*;
+
+    /// The wait for `DYN_ROUTER_MIN_INITIAL_WORKERS` workers has no deadline, so a pipeline
+    /// build that started with one worker is still waiting when a slow second one registers.
+    #[tokio::test]
+    async fn initial_worker_wait_outlasts_a_slow_second_worker() {
+        use dynamo_runtime::{Runtime, distributed::DistributedConfig};
+
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("initial-worker-wait")
+            .unwrap()
+            .component("workers")
+            .unwrap()
+            .endpoint("generate");
+        // No periodic reconciliation. It republishes the routable instances every interval, so
+        // a deadline that restarts on each publication would also outlast the three minutes.
+        let client = endpoint
+            .client_with_inhibited_duration(Duration::ZERO)
+            .await
+            .unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        let first_worker = client.wait_for_routable_instances().await.unwrap()[0].id();
+
+        tokio::time::pause();
+        let wait = tokio::spawn({
+            let client = client.clone();
+            async move { wait_for_min_initial_workers(&client, 2).await }
+        });
+        // The second worker takes three minutes to load its model. Time is paused, so the
+        // sleep runs every timer that is due in those three minutes.
+        tokio::time::sleep(Duration::from_secs(180)).await;
+        assert!(
+            !wait.is_finished(),
+            "the wait ended before the second worker registered"
+        );
+
+        client.override_discovered_instances(vec![first_worker, first_worker.wrapping_add(1)]);
+        wait.await.unwrap().unwrap();
+        tokio::time::resume();
+        runtime.shutdown();
+    }
+
+    /// The client keeps the instance watch open, so only the runtime's shutdown can end a wait
+    /// that never reaches its count.
+    #[tokio::test]
+    async fn initial_worker_wait_ends_when_the_runtime_shuts_down() {
+        use dynamo_runtime::{Runtime, distributed::DistributedConfig};
+
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("initial-worker-wait-shutdown")
+            .unwrap()
+            .component("workers")
+            .unwrap()
+            .endpoint("generate");
+        let client = endpoint.client().await.unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        client.wait_for_routable_instances().await.unwrap();
+
+        let wait = tokio::spawn({
+            let client = client.clone();
+            async move { wait_for_min_initial_workers(&client, 2).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!wait.is_finished());
+
+        runtime.shutdown();
+        let error = tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .expect("the wait outlived the runtime")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("runtime shut down"), "{error:#}");
+    }
 
     #[tokio::test]
     async fn invalid_runtime_lora_configuration_fails_before_waiting_for_workers() {
