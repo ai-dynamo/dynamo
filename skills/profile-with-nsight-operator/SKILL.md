@@ -8,7 +8,7 @@ description: >-
   deploy-dynamo-recipe for bring-up and troubleshoot-dynamo for failed deployments.
 license: Apache-2.0
 metadata:
-  author: NVIDIA
+  author: NVIDIA Dynamo Team <dynamo@nvidia.com>
   tags:
     - dynamo
     - kubernetes
@@ -194,6 +194,34 @@ Only pods created after the config exists are profiled.
 
 Use `nsys stats`, `nsys recipe`, or the agent skill that ships with recent Nsight Systems releases for analysis. Run
 heavy analysis where the reports are, not on shared login hosts.
+
+## Examples
+
+Configure profiling for frontend and aggregated workers with Nsight's Dynamo helper after checking the current context:
+
+```bash
+kubectl config current-context
+python3 nsight_operator_dynamo.py -n demo configure \
+  --deployment-name qwen-agg \
+  --components frontend worker \
+  --nsys-profile-args "-t cuda,nvtx,osrt --cuda-graph-trace=node --python-sampling=true"
+```
+
+Capture one timed 60-second window after load starts, then download and close the session:
+
+```bash
+python3 nsight_operator.py --tag default session-begin --title qwen-agg
+python3 nsight_operator.py --tag default profiler-start --delay 30 --duration 60
+python3 nsight_operator.py --tag default ls
+python3 nsight_operator.py --tag default download -o ./nsys-reports
+python3 nsight_operator.py --tag default session-end
+```
+
+Clean up the helper profile config only after every expected pod has a verified report:
+
+```bash
+python3 nsight_operator_dynamo.py -n demo unconfigure
+```
 
 ## Output Contract
 
