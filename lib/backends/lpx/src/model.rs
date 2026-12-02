@@ -12,8 +12,8 @@ use dynamo_backend_common::{
 };
 use dynamo_runtime::metrics::prometheus_names::labels;
 
-use crate::args::Args;
 use crate::client::{UNIDENTIFIED_PEER, invalid_argument, protocol_error};
+use crate::engine::LpxEngineOptions;
 use crate::{load, pb};
 
 /// The OpenEngine contract revision this sidecar implements.
@@ -195,14 +195,14 @@ impl DiscoveredEngine {
 
     /// The model path stays the tokenizer source; the served name is left to
     /// `EngineConfig`, which carries the engine's, and labels the metrics.
-    pub(crate) fn worker_config(&self, args: Args) -> WorkerConfig {
-        let base = args.sidecar.common.worker_config();
+    pub(crate) fn worker_config(&self, options: LpxEngineOptions) -> WorkerConfig {
+        let base = options.worker;
         let mode = base.disaggregation_mode;
         WorkerConfig {
             // LPX serves aggregated and decode only (prefill and encode are
             // rejected at startup).
             component: mode.registration_component(&base.component).to_string(),
-            model_name: args.model_path,
+            model_name: options.model_path,
             served_model_name: None,
             // An explicit Dynamo parser wins over the one the engine advertises.
             tool_call_parser: base

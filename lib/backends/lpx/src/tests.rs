@@ -16,7 +16,7 @@ use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
 use futures::StreamExt;
 use serde_json::{Value, json};
 
-use crate::engine::LpxSidecarEngine;
+use crate::engine::{LpxEngine, LpxEngineOptions};
 use crate::model::DiscoveredEngine;
 
 mod convert;
@@ -126,10 +126,10 @@ fn discovered(mode: DisaggregationMode) -> DiscoveredEngine {
 
 /// An engine in `mode` for `server` that skipped the bootstrap, as if it
 /// had passed, and started.
-async fn started(server: &FakeServer, mode: DisaggregationMode) -> LpxSidecarEngine {
+async fn started(server: &FakeServer, mode: DisaggregationMode) -> LpxEngine {
     let discovered = discovered(mode);
     let engine_config = discovered.engine_config();
-    let engine = LpxSidecarEngine::new(
+    let engine = LpxEngine::new(
         GrpcEndpoint::parse(&server.endpoint, "--grpc-endpoint").expect("valid test endpoint"),
         transport(),
         discovered,
@@ -141,7 +141,7 @@ async fn started(server: &FakeServer, mode: DisaggregationMode) -> LpxSidecarEng
 
 /// Runs one request to the end of its stream.
 async fn collect(
-    engine: &LpxSidecarEngine,
+    engine: &LpxEngine,
     request: PreprocessedRequest,
 ) -> Vec<Result<LLMEngineOutput, DynamoError>> {
     let context = dynamo_backend_common::testing::mock_context();
@@ -153,27 +153,18 @@ async fn collect(
         .await
 }
 
-/// Command-line arguments for a sidecar pointed at `endpoint`.
-fn argv(endpoint: &str, extra: &[&str]) -> Vec<String> {
-    let mut argv = vec![
-        "dynamo-lpx-sidecar".to_string(),
-        "--grpc-endpoint".to_string(),
-        endpoint.to_string(),
-        "--model-path".to_string(),
-        MODEL_PATH.to_string(),
-        "--grpc-retry-interval-secs".to_string(),
-        "1".to_string(),
-    ];
-    argv.extend(extra.iter().map(|arg| arg.to_string()));
-    argv
+/// Options for an engine at `endpoint`, as the sidecar's defaults would give
+/// them, retried every second.
+fn options(endpoint: &str) -> LpxEngineOptions {
+    let endpoint = GrpcEndpoint::parse(endpoint, "--grpc-endpoint").expect("valid test endpoint");
+    let mut options = LpxEngineOptions::new(endpoint, MODEL_PATH);
+    options.transport.retry_interval = Duration::from_secs(1);
+    options
 }
 
-/// Parses `argv` as the executable would and runs the bootstrap it defers.
-async fn discover(argv: Vec<String>) -> Result<(LpxSidecarEngine, WorkerConfig), DynamoError> {
-    let Ok((_, bootstrap)) = LpxSidecarEngine::try_from_args_async(argv) else {
-        panic!("the arguments must parse");
-    };
-    bootstrap.await
+/// Runs the bootstrap the sidecar defers.
+async fn discover(options: LpxEngineOptions) -> Result<(LpxEngine, WorkerConfig), DynamoError> {
+    LpxEngine::connect(options).await
 }
 
 fn assert_backend(error: &DynamoError, expected: BackendError) {

@@ -31,7 +31,7 @@ return engine  return metadata  (optional)         (concurrent)   predicate   re
 
 The trait has twelve methods. The constructor is NOT on the trait — each
 backend exposes its own inherent one that returns `(Self, WorkerConfig)`:
-`connect(options)` from typed options in `dynamo-sglang` and `dynamo-vllm`,
+`connect(options)` from typed options in `dynamo-sglang`, `dynamo-vllm`, `dynamo-trtllm` and `dynamo-lpx`,
 or a sync `from_args(argv)` as in the example.
 This keeps the trait fully object-safe without a `where Self: Sized`
 opt-out and lets `run.rs` stay non-generic.
@@ -281,7 +281,7 @@ dep just to read these fields off `PreprocessedRequest`.
 
 ## Adding a New Engine
 
-1. Create the engine as a library crate depending on `dynamo-backend-common`, under `lib/backends/<backend>/`, beside `dynamo-sglang` and `dynamo-vllm`. Do **not** place Rust crates under `components/src/dynamo/` — that tree is the Python package namespace.
+1. Create the engine as a library crate depending on `dynamo-backend-common`, under `lib/backends/<backend>/`, beside `dynamo-sglang`, `dynamo-vllm`, `dynamo-trtllm` and `dynamo-lpx`. Do **not** place Rust crates under `components/src/dynamo/` — that tree is the Python package namespace.
 2. In `src/engine.rs`: `struct YourEngine; impl LLMEngine for YourEngine`, plus an inherent constructor that takes typed options: `impl YourEngine { pub async fn connect(options: YourEngineOptions) -> Result<(Self, WorkerConfig), DynamoError> }`. The options carry the caller's base `WorkerConfig`, and `connect` fills in what the engine reports; `DisaggregationMode::registration_component()` gives the component the role registers under. The options type has `pub fn validate(&self) -> Result<(), DynamoError>`, which rejects settings the engine cannot serve (it calls `self.transport.validate()`), and `connect` calls it first. The crate does not parse a command line or use `clap` (see [`lib/backends/AGENTS.md`](../backends/AGENTS.md)).
 3. Implement `start`, `generate`, `cleanup` (required) and `abort` (optional).
 4. Put the command line and `src/main.rs` in a separate binary crate: `lib/sidecar/<backend>/` for an engine that runs behind a sidecar. Its `Args` flatten `SidecarArgs`, and an `engine_options()` method maps them to the engine's options; `CommonArgs::worker_config()` gives the `WorkerConfig` that the common flags describe. `main` validates the options before the runtime starts, then hands the runtime settings and the `connect` future to the shared sidecar runner:

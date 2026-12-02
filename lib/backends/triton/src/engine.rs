@@ -2,13 +2,94 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use async_trait::async_trait;
-use dynamo_backend_common::{DynamoError, EngineConfig, GenerateContext, RawEngine};
+use dynamo_backend_common::error::invalid_argument;
+use dynamo_backend_common::{DynamoError, EngineConfig, GenerateContext, RawEngine, WorkerConfig};
 use dynamo_frontend_protocols::tensor::NvCreateTensorRequest;
 use dynamo_model_card::tensor_model::TensorModelConfig;
+use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use futures::stream::BoxStream;
 
 use crate::client::TritonClient;
 use crate::convert::{from_triton_response, to_triton_request};
+
+/// What [`crate::connect`] needs to find and serve Triton's models.
+#[derive(Clone, Debug, Default)]
+pub struct TritonEngineOptions {
+    /// Triton's KServe v2 gRPC endpoint. At least one of `grpc_endpoint` and `http_endpoint` is required.
+    /// When both are set, inference requests alternate between the two protocols, and discovery uses gRPC.
+    pub grpc_endpoint: Option<GrpcEndpoint>,
+    /// Triton's KServe v2 HTTP/REST endpoint.
+    pub http_endpoint: Option<HttpEndpoint>,
+    /// Connection settings for both protocols, including how long to wait for Triton to become ready.
+    pub transport: GrpcTransportConfig,
+    /// Models to serve as KServe tensor models.
+    ///
+    /// With no `model_names`, `classify_models`, or `embeddings_models`, every READY model in Triton's repository index is served as a tensor model.
+    /// Naming a classify or embeddings model without `model_names` serves only the named models.
+    pub model_names: Vec<String>,
+    /// Models to serve on the frontend's OpenAI `/v1/classify` endpoint. Each must declare exactly one TYPE_STRING input with dims [1] or [-1] and exactly one TYPE_FP32 output.
+    pub classify_models: Vec<String>,
+    /// Models to serve on the frontend's OpenAI `/v1/embeddings` endpoint, with the same input and output requirements as `classify_models`.
+    pub embeddings_models: Vec<String>,
+    /// The caller's worker settings, shared by every model's worker.
+    /// [`crate::connect`] sets each model's `endpoint`, `model_name`, `served_model_name`, `model_input`, `endpoint_types`, and `metrics_labels`, and turns off KV routing, the local indexer, and disaggregation.
+    pub worker: WorkerConfig,
+}
+
+impl TritonEngineOptions {
+    /// Reject settings this engine cannot serve, before contacting Triton.
+    pub fn validate(&self) -> Result<(), DynamoError> {
+        self.transport.validate()?;
+        if self.grpc_endpoint.is_none() && self.http_endpoint.is_none() {
+            return Err(invalid_argument(
+                "at least one of `grpc_endpoint` and `http_endpoint` is required (`--grpc` and `--http` on the sidecar)",
+            ));
+        }
+        if let Some(model) = self
+            .classify_models
+            .iter()
+            .find(|model| self.embeddings_models.contains(model))
+        {
+            return Err(invalid_argument(format!(
+                "Triton model '{model}' is in both `classify_models` and `embeddings_models` (`--classify` and `--embeddings` on the sidecar); serve it through one"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Endpoint `model` is served through.
+    pub(crate) fn task(&self, model: &str) -> Task {
+        if self.classify_models.iter().any(|name| name == model) {
+            Task::Classify
+        } else if self.embeddings_models.iter().any(|name| name == model) {
+            Task::Embeddings
+        } else {
+            Task::Tensor
+        }
+    }
+
+    pub(crate) fn text_models(&self) -> impl Iterator<Item = &String> {
+        self.classify_models.iter().chain(&self.embeddings_models)
+    }
+}
+
+/// Endpoint a Triton model is served through.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Task {
+    Tensor,
+    Classify,
+    Embeddings,
+}
+
+impl Task {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Task::Tensor => "tensor",
+            Task::Classify => "classify",
+            Task::Embeddings => "embeddings",
+        }
+    }
+}
 
 pub(crate) struct TritonModelEngine {
     model: String,
@@ -97,12 +178,61 @@ mod tests {
     use futures::StreamExt;
     use serde_json::json;
 
-    use super::TritonModelEngine;
+    use super::{Task, TritonEngineOptions, TritonModelEngine};
     use crate::client::TritonClient;
     use crate::http::tests::{Reply, infer_reply, triton};
 
     fn engine(client: TritonClient) -> TritonModelEngine {
         TritonModelEngine::new("model".to_string(), client, Default::default())
+    }
+
+    #[test]
+    fn assigns_tasks_per_model() {
+        let options = TritonEngineOptions {
+            classify_models: vec!["classifier".to_string()],
+            embeddings_models: vec!["embedder".to_string(), "other_embedder".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(options.task("classifier"), Task::Classify);
+        assert_eq!(options.task("other_embedder"), Task::Embeddings);
+        assert_eq!(options.task("tensor_model"), Task::Tensor);
+        assert_eq!(
+            options.text_models().collect::<Vec<_>>(),
+            ["classifier", "embedder", "other_embedder"]
+        );
+    }
+
+    #[test]
+    fn validate_requires_an_endpoint_and_one_task_per_model() {
+        let mut options = TritonEngineOptions::default();
+        let error = options.validate().unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("at least one of `grpc_endpoint` and `http_endpoint`"),
+            "{error}"
+        );
+
+        options.grpc_endpoint =
+            Some(dynamo_sidecar_common::GrpcEndpoint::parse("localhost:8001", "test").unwrap());
+        options.validate().unwrap();
+
+        options.transport.retry_interval = std::time::Duration::ZERO;
+        let error = options.validate().unwrap_err().to_string();
+        assert!(error.contains("retry_interval"), "{error}");
+        options.transport = dynamo_sidecar_common::GrpcTransportConfig::default();
+
+        options.classify_models = vec!["a".to_string(), "b".to_string()];
+        options.embeddings_models = vec!["b".to_string()];
+        let error = options.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("'b' is in both `classify_models` and `embeddings_models`"),
+            "{error}"
+        );
     }
 
     fn request(model: &str) -> serde_json::Value {
