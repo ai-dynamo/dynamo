@@ -2683,6 +2683,7 @@ dependencies = [
  "dynamo-runtime",
  "dynamo-scheduler",
  "dynamo-session-affinity",
+ "dynamo-tokenizers",
  "futures",
  "hyper-util",
  "k8s-openapi",
@@ -2760,6 +2761,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-generate-format"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "axum 0.8.4",
+ "dynamo-error",
+ "dynamo-frontend-protocols",
+ "dynamo-metrics",
+ "dynamo-model-card",
+ "dynamo-runtime",
+ "mime",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dynamo-generate-format-catalog"
 version = "1.8.0"
 dependencies = [
@@ -2768,6 +2785,7 @@ dependencies = [
  "axum 0.8.4",
  "dynamo-discovery",
  "dynamo-frontend-protocols",
+ "dynamo-generate-format",
  "dynamo-llm",
  "dynamo-metrics",
  "dynamo-model-card",
@@ -3128,6 +3146,7 @@ dependencies = [
  "dynamo-discovery",
  "dynamo-error",
  "dynamo-frontend-protocols",
+ "dynamo-generate-format",
  "dynamo-http-server",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
@@ -3190,7 +3209,6 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
- "url",
  "utoipa 5.5.0",
  "utoipa-swagger-ui",
  "uuid",
@@ -3356,6 +3374,34 @@ dependencies = [
  "rand 0.9.4",
  "serde_json",
  "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "dynamo-mocker-engine"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "dynamo-backend-common",
+ "dynamo-frontend-protocols",
+ "dynamo-kv-events",
+ "dynamo-kv-hashing",
+ "dynamo-mocker",
+ "dynamo-preprocessor",
+ "dynamo-protocols 10.0.1",
+ "dynamo-router-host",
+ "dynamo-runtime",
+ "futures",
+ "prometheus",
+ "rand 0.9.4",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
  "tokio-util",
  "tracing",
  "uuid",
@@ -3899,9 +3945,10 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-error",
  "dynamo-frontend-protocols",
- "dynamo-llm",
+ "dynamo-generate-format",
  "dynamo-metrics",
  "dynamo-model-card",
+ "dynamo-preprocessor",
  "dynamo-protocols 10.0.1",
  "dynamo-runtime",
  "dynamo-sglang-mocker",
@@ -3996,6 +4043,7 @@ dependencies = [
  "dynamo-model-card",
  "dynamo-preprocessor",
  "dynamo-router-host",
+ "dynamo-router-protocol",
  "dynamo-runtime",
  "dynamo-sglang",
  "dynamo-sglang-mocker",
@@ -4249,7 +4297,6 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
- "dynamo-llm",
  "dynamo-model-card",
  "dynamo-preprocessor",
  "dynamo-router-protocol",
@@ -4291,13 +4338,15 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-error",
  "dynamo-frontend-protocols",
+ "dynamo-generate-format",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
- "dynamo-llm",
+ "dynamo-lora",
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-preprocessor",
  "dynamo-protocols 10.0.1",
+ "dynamo-router-protocol",
  "dynamo-runtime",
  "dynamo-sidecar-common",
  "futures",
