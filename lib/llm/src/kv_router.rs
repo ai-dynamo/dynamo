@@ -354,8 +354,24 @@ async fn reconcile_approximate_lru_snapshot(
     Ok(())
 }
 
-fn reconcile_recurrent_layouts(indexer: &Indexer, workers: &HashMap<WorkerId, ModelRuntimeConfig>) {
+/// The hybrid ranks in `workers` that `declared` does not hold yet; it holds
+/// them afterwards. A worker that left is forgotten, so it is declared again
+/// when it returns. The caller holds the watch's borrow, which blocks the
+/// watch's sender, so this touches no indexer.
+fn undeclared_recurrent_ranks(
+    workers: &HashMap<WorkerId, ModelRuntimeConfig>,
+    declared: &mut HashMap<WorkerId, std::ops::Range<u32>>,
+) -> Vec<WorkerWithDpRank> {
+    declared.retain(|worker_id, _| workers.contains_key(worker_id));
+    let mut pending = Vec::new();
     for (&worker_id, config) in workers {
+        let Ok(ranks) = config.data_parallel_rank_range() else {
+            continue;
+        };
+        // Declared with these ranks on an earlier pass.
+        if declared.get(&worker_id) == Some(&ranks) {
+            continue;
+        }
         // The worker joins its recurrent groups and publishes one event per
         // complete checkpoint, so the group list only says whether it has any.
         let is_hybrid = config
@@ -367,13 +383,14 @@ fn reconcile_recurrent_layouts(indexer: &Indexer, workers: &HashMap<WorkerId, Mo
         if !is_hybrid {
             continue;
         }
-        let Ok(ranks) = config.data_parallel_rank_range() else {
-            continue;
-        };
-        for rank in ranks {
-            indexer.declare_recurrent_layout(WorkerWithDpRank::new(worker_id, rank));
-        }
+        pending.extend(
+            ranks
+                .clone()
+                .map(|rank| WorkerWithDpRank::new(worker_id, rank)),
+        );
+        declared.insert(worker_id, ranks);
     }
+    pending
 }
 
 fn start_recurrent_layout_reconciler(
@@ -382,8 +399,15 @@ fn start_recurrent_layout_reconciler(
     cancellation: CancellationToken,
 ) {
     tokio::spawn(async move {
+        // What earlier passes declared, so that a change to one worker's
+        // runtime config does not declare the whole fleet again.
+        let mut declared = HashMap::new();
         loop {
-            reconcile_recurrent_layouts(&indexer, &workers.borrow_and_update());
+            // The borrow ends with this statement, before the indexer is touched.
+            let pending = undeclared_recurrent_ranks(&workers.borrow_and_update(), &mut declared);
+            for worker in pending {
+                indexer.declare_recurrent_layout(worker);
+            }
             tokio::select! {
                 _ = cancellation.cancelled() => break,
                 changed = workers.changed() => if changed.is_err() { break; },
@@ -2469,6 +2493,47 @@ mod tests {
             .set_engine_specific("kv_cache_group_layout_v1", layout)
             .unwrap();
         config
+    }
+
+    /// One reconciler pass with nothing declared before it.
+    fn reconcile_recurrent_layouts(
+        indexer: &Indexer,
+        workers: &HashMap<WorkerId, ModelRuntimeConfig>,
+    ) {
+        for worker in undeclared_recurrent_ranks(workers, &mut HashMap::new()) {
+            indexer.declare_recurrent_layout(worker);
+        }
+    }
+
+    /// A pass declares what earlier passes did not, and a worker that left
+    /// and returned is declared again.
+    #[test]
+    fn a_reconciler_pass_declares_only_what_is_new() {
+        let mut declared = HashMap::new();
+        let mut workers = HashMap::from([
+            (7, vllm_hybrid_worker(2)),
+            (8, ModelRuntimeConfig::default()),
+        ]);
+        let mut pass = |workers: &HashMap<WorkerId, ModelRuntimeConfig>| {
+            let mut pending = undeclared_recurrent_ranks(workers, &mut declared);
+            pending.sort();
+            pending
+        };
+        let ranks = |worker_id, ranks: std::ops::Range<u32>| -> Vec<WorkerWithDpRank> {
+            ranks
+                .map(|rank| WorkerWithDpRank::new(worker_id, rank))
+                .collect()
+        };
+        assert_eq!(pass(&workers), ranks(7, 0..2));
+        assert!(pass(&workers).is_empty());
+
+        workers.insert(9, vllm_hybrid_worker(1));
+        assert_eq!(pass(&workers), ranks(9, 0..1));
+
+        workers.remove(&7);
+        assert!(pass(&workers).is_empty());
+        workers.insert(7, vllm_hybrid_worker(2));
+        assert_eq!(pass(&workers), ranks(7, 0..2));
     }
 
     fn is_hybrid(indexer: &Indexer, worker: WorkerWithDpRank) -> bool {

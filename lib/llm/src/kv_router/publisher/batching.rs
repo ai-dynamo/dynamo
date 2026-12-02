@@ -15,7 +15,9 @@ use super::sinks::emit;
 /// Pure accumulator for adjacent compatible placement mutations.
 ///
 /// The caller-provided key carries the exact logical owner/source and physical
-/// tier. The coalescer adds DP-rank, operation, and Store-chain boundaries. It
+/// tier. The coalescer adds DP-rank, operation, and Store-chain boundaries. A
+/// recurrent store names checkpoints, which have no chain, so two of them
+/// always merge. It
 /// deliberately owns no event IDs, timers, indexers, publishers, or error
 /// policy, so both publisher lifecycles can share it without sharing commits.
 #[derive(Debug)]
@@ -44,12 +46,14 @@ impl<K: Eq> PlacementEventCoalescer<K> {
         if matches!(event.event.data, KvCacheEventData::Cleared) {
             return [self.flush(), self.flush(), Some(event)];
         }
-        let lane = if event.placement.kv_cache_group.is_some() {
+        let is_recurrent = event.placement.kv_cache_group.is_some();
+        let lane = if is_recurrent {
             &mut self.recurrent_pending
         } else {
             &mut self.pending
         };
-        let [first, second] = Self::push_lane(lane, self.max_batch_blocks, key, event);
+        let [first, second] =
+            Self::push_lane(lane, self.max_batch_blocks, key, event, is_recurrent);
         [first, second, None]
     }
 
@@ -58,12 +62,13 @@ impl<K: Eq> PlacementEventCoalescer<K> {
         max_batch_blocks: usize,
         key: K,
         event: PlacementEvent,
+        is_recurrent: bool,
     ) -> [Option<PlacementEvent>; 2] {
         let can_merge = lane.as_ref().is_some_and(|(pending_key, pending)| {
             pending_key == &key
                 && pending.event.dp_rank == event.event.dp_rank
                 && pending.session_id == event.session_id
-                && compatible_data(&pending.event.data, &event.event.data)
+                && compatible_data(&pending.event.data, &event.event.data, is_recurrent)
         });
         if can_merge {
             let pending = &mut lane
@@ -105,10 +110,16 @@ fn merge_data(pending: &mut KvCacheEventData, next: KvCacheEventData) {
     }
 }
 
-fn compatible_data(pending: &KvCacheEventData, next: &KvCacheEventData) -> bool {
+fn compatible_data(
+    pending: &KvCacheEventData,
+    next: &KvCacheEventData,
+    is_recurrent: bool,
+) -> bool {
     match (pending, next) {
         (KvCacheEventData::Stored(pending), KvCacheEventData::Stored(next)) => {
-            next.parent_hash == pending.blocks.last().map(|block| block.block_hash)
+            // An attention store continues the pending one's chain. A
+            // recurrent store names checkpoints: there is no chain to follow.
+            is_recurrent || next.parent_hash == pending.blocks.last().map(|block| block.block_hash)
         }
         (KvCacheEventData::Removed(_), KvCacheEventData::Removed(_)) => true,
         _ => false,
@@ -326,6 +337,56 @@ mod tests {
         assert!(output[1].placement.kv_cache_group.is_some());
         assert!(matches!(output[2].event.data, KvCacheEventData::Cleared));
         assert!(!coalescer.has_pending());
+    }
+
+    /// Checkpoint stores have no parent chain. They merge up to the batch
+    /// size, where an attention store that continues no chain does not.
+    #[test]
+    fn recurrent_stores_merge_without_a_parent_chain() {
+        use dynamo_kv_events::residency::{KvCacheGroupKind, KvCacheGroupTag};
+        let recurrent = |block| {
+            let mut event = stored(None, block);
+            event.placement.kv_cache_group = Some(KvCacheGroupTag {
+                kind: KvCacheGroupKind::RecurrentCheckpoint,
+            });
+            event
+        };
+        let blocks = |event: &PlacementEvent| match &event.event.data {
+            KvCacheEventData::Stored(data) => data
+                .blocks
+                .iter()
+                .map(|block| block.block_hash.0)
+                .collect::<Vec<_>>(),
+            _ => unreachable!(),
+        };
+        let mut coalescer = PlacementEventCoalescer::new(3);
+        let mut output = Vec::new();
+        for input in [
+            recurrent(1),
+            recurrent(7),
+            stored(None, 20),
+            stored(None, 30),
+            recurrent(4),
+            recurrent(9),
+        ] {
+            output.extend(
+                coalescer
+                    .push(input.placement.clone(), input)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        while let Some(event) = coalescer.flush() {
+            output.push(event);
+        }
+        // The second attention store flushes the first; the third checkpoint
+        // fills a batch of three.
+        assert_eq!(
+            output.iter().map(blocks).collect::<Vec<_>>(),
+            [vec![20], vec![1, 7, 4], vec![30], vec![9]]
+        );
+        assert!(output[0].placement.kv_cache_group.is_none());
+        assert!(output[1].placement.kv_cache_group.is_some());
     }
 
     #[test]

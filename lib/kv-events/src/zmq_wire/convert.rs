@@ -17,10 +17,25 @@ use dynamo_router_protocol::worker::WorkerWithDpRank;
 
 use super::types::{BlockHashValue, Locality, RawKvEvent};
 
+/// Stores up to this many hashes are checked for a repeat in place.
+const PAIRWISE_DUPLICATE_CHECK_MAX: usize = 8;
+
 pub(super) fn has_duplicate_block_hashes(
     block_hashes: &[BlockHashValue],
     parent_block_hash: Option<BlockHashValue>,
 ) -> bool {
+    // Most stores carry a few hashes: a decode step stores one. Compare
+    // those with each other and allocate nothing.
+    if block_hashes.len() <= PAIRWISE_DUPLICATE_CHECK_MAX {
+        let parent = parent_block_hash.map(BlockHashValue::into_u64);
+        return block_hashes.iter().enumerate().any(|(index, hash)| {
+            let hash = hash.into_u64();
+            parent == Some(hash)
+                || block_hashes[..index]
+                    .iter()
+                    .any(|earlier| earlier.into_u64() == hash)
+        });
+    }
     let mut seen = HashSet::with_capacity(block_hashes.len() + 1);
     if let Some(parent) = parent_block_hash {
         seen.insert(parent.into_u64());
@@ -570,6 +585,45 @@ mod normalize_tests {
     use super::*;
     use dynamo_kv_hashing::multimodal::BlockMmObjectInfo;
     use dynamo_kv_hashing::multimodal::pad_value_for_mm_hash;
+
+    /// The in-place check for short stores and the set for long ones agree:
+    /// a repeat is found wherever it is, and so is a hash equal to the parent.
+    #[test]
+    fn duplicate_block_hashes_are_found_on_both_sides_of_the_pairwise_limit() {
+        for len in [
+            0usize,
+            1,
+            2,
+            PAIRWISE_DUPLICATE_CHECK_MAX,
+            PAIRWISE_DUPLICATE_CHECK_MAX + 1,
+            40,
+        ] {
+            let unique: Vec<_> = (1..=len as u64).map(BlockHashValue::Unsigned).collect();
+            assert!(!has_duplicate_block_hashes(&unique, None), "{len}");
+            assert!(
+                !has_duplicate_block_hashes(&unique, Some(BlockHashValue::Unsigned(0))),
+                "{len}"
+            );
+            if len == 0 {
+                continue;
+            }
+            assert!(
+                has_duplicate_block_hashes(&unique, Some(BlockHashValue::Unsigned(len as u64))),
+                "{len}: the parent repeats the last hash"
+            );
+            if len < 2 {
+                continue;
+            }
+            for (from, to) in [(0, len - 1), (len - 1, 0), (0, 1)] {
+                let mut repeated = unique.clone();
+                repeated[to] = repeated[from];
+                assert!(
+                    has_duplicate_block_hashes(&repeated, None),
+                    "{len}: {from} repeated at {to}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn image_only_normalization_preserves_worker_order_and_clamping() {
