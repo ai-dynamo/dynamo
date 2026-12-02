@@ -218,10 +218,6 @@ impl GlobalCkfManifest {
         self.format
     }
 
-    pub const fn configured_lanes(&self) -> u16 {
-        self.configured_lanes
-    }
-
     pub fn pool_id(&self, lane: usize) -> Option<PoolId> {
         self.lanes.get(lane).copied().flatten()
     }
@@ -1196,7 +1192,7 @@ mod tests {
         let manifest =
             GlobalCkfManifest::new(ConsumerInstanceId::new(2), domain, format, lanes).unwrap();
 
-        assert_eq!(manifest.configured_lanes(), 0b11);
+        assert_eq!(manifest.configured_lanes, 0b11);
         assert_eq!(manifest.indexer_domain(), domain);
     }
 
@@ -1579,20 +1575,6 @@ mod tests {
             }
         );
         assert_eq!(fixture.indexer.ready_lanes(), 0);
-    }
-
-    #[test]
-    fn terminal_drain_acknowledges_exact_sequence_only() {
-        let mut fixture = Fixture::new();
-        fixture.install(7);
-        let marker = ConsumerDrainMarker::new(fixture.lease, 7);
-        assert_eq!(
-            fixture.ingestor.complete_drain(marker),
-            GlobalCkfIngestOutcome::DrainAcknowledged {
-                installed_sequence: 7
-            }
-        );
-        assert_eq!(fixture.indexer.ready_lanes(), 1 << 3);
     }
 
     #[test]

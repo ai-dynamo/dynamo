@@ -5,18 +5,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::{
-    discovery::{ModelManager, ModelWatcher},
-    engines::StreamingEngineAdapter,
-    entrypoint::{EngineConfig, RouterConfig, input::common},
+    entrypoint::{EngineConfig, input::common},
     grpc::service::kserve,
-    http::service::metrics::Metrics,
-    local_model::runtime_config::TokenizerBackend,
-    namespace::NamespaceFilter,
-    types::openai::chat_completions::{
-        NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
-    },
+};
+use dynamo_discovery::{ModelManager, ModelWatcher, engines::StreamingEngineAdapter};
+use dynamo_frontend_protocols::types::openai::chat_completions::{
+    NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
+};
+use dynamo_metrics::request::Metrics;
+use dynamo_model_card::{
+    local_model::runtime_config::TokenizerBackend, router_config::RouterConfig,
 };
 use dynamo_runtime::DistributedRuntime;
+use dynamo_runtime::namespace::NamespaceFilter;
 
 /// Build and run an KServe gRPC service
 pub async fn run(
@@ -24,12 +25,12 @@ pub async fn run(
     engine_config: EngineConfig,
 ) -> anyhow::Result<()> {
     let router_config = engine_config.local_model().router_config();
-    crate::kv_router::plugins::RouterPluginBuilder::default()
+    dynamo_router_host::plugins::RouterPluginBuilder::default()
         .validate_config(&router_config.kv_router_config)?;
-    crate::kv_router::check_hint_policies_route_on_kv_path(
+    dynamo_router_host::check_hint_policies_route_on_kv_path(
         router_config.router_mode,
         &router_config.kv_router_config,
-        &crate::kv_router::EVERY_ROLE,
+        &dynamo_router_host::EVERY_ROLE,
     )?;
 
     let mut grpc_service_builder = kserve::KserveService::builder()
@@ -150,7 +151,7 @@ async fn run_watcher(
     // Start the LoRA allocation controller when LoRA serving is enabled (mirrors http.rs;
     // additionally gated on DYN_LORA_ALLOCATION_ENABLED inside start_lora_controller). Without
     // this, gRPC LoRA deployments would never get dynamic placement (N3).
-    if crate::lora::lora_serving_enabled() {
+    if dynamo_lora::lora_serving_enabled() {
         let _controller_handle = model_manager.start_lora_controller(runtime.primary_token());
     }
 
@@ -194,7 +195,8 @@ async fn run_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{engines::make_echo_engine, local_model::LocalModelBuilder};
+    use dynamo_discovery::engines::make_echo_engine;
+    use dynamo_model_card::local_model::LocalModelBuilder;
     use dynamo_runtime::{Runtime, distributed::DistributedConfig};
     use std::time::Duration;
 
