@@ -5,5 +5,5 @@
 dynamo_sidecar_common::jemalloc_global_allocator!();
 
 fn main() -> anyhow::Result<()> {
-    dynamo_sidecar_common::run(dynamo_vllm_sidecar::VllmSidecarEngine::from_cli()?)
+    dynamo_sidecar_common::run(dynamo_vllm_sidecar::from_cli()?)
 }
