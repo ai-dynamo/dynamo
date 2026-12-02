@@ -1,15 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The Preprocessor consists of the following modules
-//!
-//! - `translation`: This module converts the allowed Ingress message types to the corresponding
-//!   internal representation.
-//! - `apply`: This module applies ModelConfig defaults to any empty optional fields specified
-//! - `prompt`: This module applies any prompt template logic to the internal Request object.
-//! - `tokenize`: This module tokenizes the formatted prompt string and returns the token ids.
-//!
-//! The Preprocessor will accept any IngressRequest and transform it to a BackendRequest.
+//! The frontend's request preprocessor: [`OpenAIPreprocessor`] applies model defaults and the
+//! prompt template, tokenizes the prompt, resolves tool choice and media, and turns an OpenAI-style
+//! request into a `PreprocessedRequest`; on the way back it runs the tool-call and reasoning
+//! parsers and the detokenizer (`backend`).
 
 pub mod backend;
 mod edit;
@@ -9350,7 +9345,7 @@ impl
     }
 }
 
-// Note: tests for jailing and parser detection live in `lib/llm/tests/test_jail.rs`
+// Note: streaming tests for jailing and parser detection live in `tests/test_streaming_tool_parsers.rs`.
 
 #[cfg(test)]
 mod token_data_tests {
@@ -10358,7 +10353,7 @@ mod extra_args_media_copy_tests {
 pub mod test_fixtures {
     use super::*;
 
-    pub fn preprocessed_budget_request(max_tokens: Option<u32>) -> PreprocessedRequest {
+    pub(crate) fn preprocessed_budget_request(max_tokens: Option<u32>) -> PreprocessedRequest {
         let stop_conditions = dynamo_frontend_protocols::worker::StopConditions {
             max_tokens,
             ..Default::default()

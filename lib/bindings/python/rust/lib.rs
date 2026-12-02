@@ -1500,7 +1500,7 @@ enum ModelInput {
 /// Each worker has exactly one role; values are not combinable. To express
 /// "an encode worker needs Prefill+Decode OR Aggregated", `register_model`
 /// takes `needs` in DNF form (a list of alternative AND-sets). See the Rust
-/// `WorkerType` enum in `lib/llm/src/worker_type.rs` and
+/// `WorkerType` enum in `lib/router/protocol/src/worker_type.rs` and
 /// `docs/proposals/health-disagg-readiness.md`.
 #[pyclass(eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
