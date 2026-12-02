@@ -101,6 +101,7 @@ pub struct ResponseStreamConverter {
     next_output_index: u32,
     // Usage stats from the backend's final chunk
     usage: Option<ResponseUsage>,
+    nvext: Option<serde_json::Value>,
     // The backend ended with a terminal reason that is not success-like.
     incomplete_reason: Option<&'static str>,
     terminal_failure_emitted: bool,
@@ -207,6 +208,7 @@ impl ResponseStreamConverter {
             deferred_tool_calls: Vec::new(),
             next_output_index: 0,
             usage: None,
+            nvext: None,
             incomplete_reason: None,
             terminal_failure_emitted: false,
         }
@@ -590,6 +592,10 @@ impl ResponseStreamConverter {
     ) -> bool {
         if self.terminal_failure_emitted {
             return false;
+        }
+
+        if let Some(nvext) = &chunk.nvext {
+            crate::nvext::merge_response_nvext(&mut self.nvext, Some(nvext.clone()));
         }
 
         // Capture usage stats from the final chunk (sent when stream_options.include_usage=true)
@@ -1594,6 +1600,13 @@ impl ResponseStreamConverter {
         };
         let echoed_tools = self.params.echoed_tools();
         let spec = ResponseSpecFields {
+            nvext: matches!(
+                event,
+                ResponseStreamEvent::ResponseCompleted(_)
+                    | ResponseStreamEvent::ResponseIncomplete(_)
+            )
+            .then_some(self.nvext.as_ref())
+            .flatten(),
             template_tools: echoed_tools.as_deref(),
             requested_tool_choice: self.params.tool_choice.as_ref(),
             presence_penalty: self.params.presence_penalty.unwrap_or(0.0),
@@ -1611,6 +1624,7 @@ impl ResponseStreamConverter {
 
 #[derive(Clone, Copy)]
 struct ResponseSpecFields<'a> {
+    nvext: Option<&'a serde_json::Value>,
     template_tools: Option<&'a [super::RequestTool]>,
     requested_tool_choice: Option<&'a RequestToolChoiceParam>,
     presence_penalty: f32,
@@ -1669,6 +1683,7 @@ impl Serialize for ResponseForSpec<'_> {
         let response = self.response;
         let mut map = serializer.serialize_map(None)?;
 
+        serialize_optional_entry(&mut map, "nvext", &self.spec.nvext)?;
         serialize_optional_entry(&mut map, "background", &response.background)?;
         map.serialize_entry("billing", &response.billing)?;
         map.serialize_entry("conversation", &response.conversation)?;
@@ -4110,6 +4125,40 @@ mod tests {
                 "response.output_item.added".to_string(),
                 "response.function_call_arguments.delta".to_string(),
             ]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::completed(FinishReason::Stop, "response.completed")]
+    #[case::incomplete(FinishReason::Length, "response.incomplete")]
+    fn stream_nvext_is_preserved_only_on_terminal_response(
+        #[case] finish: FinishReason,
+        #[case] terminal: &str,
+    ) {
+        let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
+        let mut events = conv.emit_start_events();
+        let mut chunk = text_chunk("answer");
+        chunk.nvext = Some(serde_json::json!({"timing": {"time_to_first_content_token_ms": 12.0}}));
+        events.extend(conv.process_chunk(&chunk));
+        let mut chunk = finish_chunk(finish);
+        chunk.nvext = Some(
+            serde_json::json!({"engine_data": {"vllm": {"metrics": {"time_to_first_token_ms": 3.0}}}}),
+        );
+        events.extend(conv.process_chunk(&chunk));
+        events.extend(conv.emit_end_events());
+        for event in &events[..events.len() - 1] {
+            assert!(event_json(event).get("nvext").is_none());
+            assert!(event_json(event)["response"].get("nvext").is_none());
+        }
+        assert_eq!(event_type(events.last().unwrap()), terminal);
+        let value = event_json(events.last().unwrap());
+        assert_eq!(
+            value["response"]["nvext"]["timing"]["time_to_first_content_token_ms"],
+            12.0
+        );
+        assert_eq!(
+            value["response"]["nvext"]["engine_data"]["vllm"]["metrics"]["time_to_first_token_ms"],
+            3.0
         );
     }
 

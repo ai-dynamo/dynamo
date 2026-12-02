@@ -1398,6 +1398,7 @@ class VllmProcessor:
         choice_top_logprobs = _choice_top_logprobs(request)
         return_tokens_as_token_ids = request.get("return_tokens_as_token_ids") is True
         prompt_logprobs = PromptLogprobsAccumulator(request)
+        include_engine_data = nvext_extra_field_requested(request, "engine_data")
         pending_terminals: dict[int, dict[str, Any]] = {}
         locally_stopped_requests: set[str] = set()
 
@@ -1418,6 +1419,13 @@ class VllmProcessor:
                 output["usage"] = reasoning_usage.annotate(usage)
 
         try:
+            if include_engine_data:
+                nvext = dynamo_preproc.setdefault("extra_args", {}).setdefault(
+                    "nvext", {}
+                )
+                extra_fields = nvext.setdefault("extra_fields", [])
+                if "engine_data" not in extra_fields:
+                    extra_fields.append("engine_data")
             _inject_routing_metadata(dynamo_preproc, dynamo_preproc, mm_routing_info)
             with _nvtx.annotate("mm_frontend:routed_engine_generate", color="red"):
                 dynamo_stream = await self.routed_engine.generate(
@@ -1510,6 +1518,10 @@ class VllmProcessor:
                         terminal = pending_terminals.pop(pending_idx)
                         attach_usage(terminal, finished=True)
                         prompt_logprobs.attach(terminal)
+                        if include_engine_data and engine_response.get("engine_data"):
+                            terminal.setdefault("nvext", {})[
+                                "engine_data"
+                            ] = engine_response["engine_data"]
                         yield {"_dynamo_annotated": True, "data": terminal}
 
                 if output_request_id in locally_stopped_requests:
@@ -1648,6 +1660,20 @@ class VllmProcessor:
                     attach_usage(usage_out, finished=False)
                     if "usage" in usage_out:
                         envelope["data"] = usage_out
+
+                if include_engine_data and raw_finish_reason:
+                    if engine_data := engine_response.get("engine_data"):
+                        data = envelope.setdefault(
+                            "data",
+                            {
+                                "id": f"chatcmpl-{request_id}",
+                                "choices": [],
+                                "created": int(time.time()),
+                                "model": request["model"],
+                                "object": "chat.completion.chunk",
+                            },
+                        )
+                        data.setdefault("nvext", {})["engine_data"] = engine_data
 
                 metrics = {
                     "input_tokens": input_tokens,

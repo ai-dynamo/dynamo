@@ -273,6 +273,74 @@ When the client requests response metadata via `extra_fields`, the response incl
 | `prompt_logprobs` | `extra_fields: ["prompt_logprobs"]` | Prompt log probabilities requested with the top-level `prompt_logprobs` field. Emitted on the final response. |
 | `token_ids` | Automatic (GAIE Stage 1) | Tokenized prompt for reuse in Stage 2 query-only mode. |
 
+### Time to First Content
+
+**Experimental.** Streaming single-choice requests to `/v1/chat/completions`,
+`/v1/completions`, and `/v1/responses` can return
+`nvext.timing.time_to_first_content_token_ms`. Request it with
+`"nvext": {"extra_fields": ["timing"]}`.
+
+The value measures milliseconds from creation of the frontend request tracker
+until the frontend first produces non-empty generated text content.
+Chat content is observed after reasoning and tool-call parsing; reasoning,
+tool calls, and echoed prompts do not trigger it. It measures the frontend's
+observation, not an engine timestamp or the client's receipt of the text.
+
+Native chat processing's locally measured `ttft_ms` uses the same origin.
+Python chat processing observes parsed output at the Rust adapter and adds
+TTFC without generating the other frontend timing fields. In standalone-router deployments,
+`ttft_ms` can instead contain router-side timing with a different origin. Existing
+`total_time_ms` is recorded before parsing and need not bound content latency.
+
+For example, a streaming reasoning response's terminal chunk may include:
+
+```json
+{
+  "nvext": {
+    "timing": {
+      "ttft_ms": 100.0,
+      "time_to_first_content_token_ms": 250.0
+    }
+  }
+}
+```
+
+The field is omitted for non-streaming requests, multiple choices, and requests
+with multiple prompts or no text content. It does not identify the final answer across a
+multi-request tool workflow. Chat processing supports both the native Rust and
+Python vLLM paths; Completions uses the native path. Responses streams include
+timing in `response.nvext` on `response.completed` or `response.incomplete`,
+not on intermediate events.
+
+### vLLM Engine Metrics
+
+**Experimental.** For single-choice requests handled by the Python vLLM worker,
+request `"nvext": {"extra_fields": ["engine_data"]}` to include available
+vLLM statistics in `nvext.engine_data.vllm.metrics` on the terminal chunk or
+aggregated response. Existing engine metadata is preserved.
+
+The timing fields reuse vLLM's per-request calculations:
+`time_to_first_token_ms`, `generation_time_ms`, `queue_time_ms`, `mean_itl_ms`,
+and `tokens_per_second`. Their origin is engine scheduling, not Dynamo ingress;
+queue time is the engine's queue wait. In disaggregated serving, these describe
+the worker returning the terminal output, not the complete prefill/decode path.
+Frontend TTFC remains separate under `nvext.timing`.
+
+When enabled on the worker with `--per-request-spec-decode-metrics summary`
+or `detailed`, `speculative_decoding` contains vLLM's acceptance rates,
+histogram, and counters; `detailed` also includes per-step arrays. Unavailable
+fields are omitted. Engine timing requires vLLM statistics collection, which
+`--disable-log-stats` disables. The response opt-in does not enable collection.
+Local stop detection can cancel generation before terminal statistics arrive;
+Dynamo does not wait for those statistics before returning the stopped response.
+
+Supported paths are Chat Completions and Responses through native Rust or
+vLLM Python chat processing, and single-prompt native Completions. Responses
+streams include engine metrics in the terminal event's `response.nvext`.
+The native gRPC vLLM sidecar does not expose these statistics yet.
+The existing `engine_data` opt-in also collects generated token IDs and
+available log probabilities; it is not a timing-only switch.
+
 ### Detailed Finish Reason
 
 The OpenAI-compatible API uses standard values in `finish_reason`.

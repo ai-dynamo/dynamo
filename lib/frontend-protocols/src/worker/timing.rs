@@ -66,6 +66,10 @@ pub struct TimingInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttft_ms: Option<f64>,
 
+    /// Streaming text-content latency from frontend tracker creation, after parsing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_to_first_content_token_ms: Option<f64>,
+
     /// Total request time in milliseconds
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_time_ms: Option<f64>,

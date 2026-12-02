@@ -2907,6 +2907,32 @@ async def _run_generate(
 
 class TestRoutedEnginePath:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("enabled", [False, True])
+    async def test_engine_data_survives_chat_processing(
+        self, vllm_processor_module, enabled
+    ):
+        engine_data = {"vllm": {"metrics": {"time_to_first_token_ms": 500.0}}}
+        routed_engine = _FakeRoutedEngine(
+            [
+                {"token_ids": [101]},
+                {"token_ids": [], "finish_reason": "stop", "engine_data": engine_data},
+            ]
+        )
+        processor = _make_processor(vllm_processor_module, routed_engine)
+        preproc = _base_preproc()
+        request = {"model": MODEL, "stream": True}
+        if enabled:
+            request["nvext"] = {"extra_fields": ["engine_data"]}
+        envelopes = await _run_generate(processor, preproc, request=request)
+        chunks = [item["data"] for item in envelopes if "data" in item]
+        assert "nvext" not in chunks[0]
+        assert chunks[-1].get("nvext", {}).get("engine_data") == (
+            engine_data if enabled else None
+        )
+        if enabled:
+            assert preproc["extra_args"]["nvext"]["extra_fields"] == ["engine_data"]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "stream,stream_options,intermediate_usage",
         [
@@ -3240,6 +3266,9 @@ class TestRoutedEnginePath:
             "prompt_logprobs": 0,
             "nvext": {"extra_fields": ["prompt_logprobs"]},
         }
+        include_engine_data = len(texts) == 1 and backend_end == "metadata"
+        if include_engine_data:
+            request["nvext"]["extra_fields"].append("engine_data")
         sampling_params = SamplingParams(
             n=len(texts),
             max_tokens=16,
@@ -3293,6 +3322,10 @@ class TestRoutedEnginePath:
             terminal = {"token_ids": [], "finish_reason": "length"}
             if backend_end == "metadata":
                 terminal["engine_data"] = {"prompt_logprobs": payload}
+                if include_engine_data:
+                    terminal["engine_data"]["vllm"] = {
+                        "metrics": {"time_to_first_token_ms": 500.0}
+                    }
                 terminal["completion_usage"] = {
                     "prompt_tokens": 7,
                     "completion_tokens": 999,
@@ -3370,6 +3403,10 @@ class TestRoutedEnginePath:
                 if any(choice["finish_reason"] for choice in chunk["choices"])
             ]
             assert terminal_chunks
+            if include_engine_data:
+                assert terminal_chunks[-1]["nvext"]["engine_data"]["vllm"] == {
+                    "metrics": {"time_to_first_token_ms": 500.0}
+                }
             for chunk in terminal_chunks:
                 assert chunk["usage"] == {
                     "prompt_tokens": 7,
@@ -3598,6 +3635,8 @@ class TestRoutedEnginePath:
                 prompt_logprobs=0,
                 nvext={"extra_fields": ["prompt_logprobs"]},
             )
+        elif n == 1:
+            request_data["nvext"] = {"extra_fields": ["engine_data"]}
         chunks = [
             chunk
             async for chunk in processor._generate_and_stream(

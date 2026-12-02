@@ -258,8 +258,10 @@ impl
         &self,
         request: SingleIn<NvCreateChatCompletionRequest>,
     ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
+        let tracker = dynamo_llm::preprocessor::content_timing::is_enabled(&request, &request)
+            .then(dynamo_frontend_protocols::request_state::tracker::RequestTracker::new);
         let runtime_config = self.runtime_config.clone();
-        generate_python_stream(
+        let stream = generate_python_stream(
             &self.engine,
             request,
             move |py, request| {
@@ -293,7 +295,13 @@ impl
             },
             buffered_typed_response_stream::<NvCreateChatCompletionStreamResponse>,
         )
-        .await
+        .await?;
+        Ok(match tracker {
+            Some(tracker) => {
+                dynamo_llm::preprocessor::content_timing::annotate_stream(stream, tracker)
+            }
+            None => stream,
+        })
     }
 }
 

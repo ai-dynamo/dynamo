@@ -41,6 +41,7 @@ impl NvCreateCompletionRequest {
 pub struct DeltaGenerator {
     state: DeltaGeneratorState,
     echo: Option<EchoState>,
+    track_content_timing: bool,
 }
 
 /// What `echo: true` needs to rebuild the prompt side of a choice: the prompt the
@@ -168,6 +169,7 @@ impl DeltaGenerator {
                 options,
             ),
             echo: None,
+            track_content_timing: false,
         }
     }
 
@@ -199,6 +201,11 @@ impl DeltaGenerator {
     /// Returns the request tracker. Tracking is always enabled. For sharing with PreprocessedRequest.
     pub fn tracker(&self) -> Arc<RequestTracker> {
         self.state.tracker()
+    }
+
+    /// Enable content timing when the client requested streaming timing metadata.
+    pub fn enable_content_timing(&mut self, enabled: bool) {
+        self.track_content_timing = enabled && self.state.options().response_fields.timing;
     }
 
     pub fn update_isl(&mut self, isl: u32) {
@@ -479,6 +486,18 @@ impl crate::openai::DeltaGeneratorExt<NvCreateCompletionResponse> for DeltaGener
                     logprobs,
                 });
             }
+        }
+
+        // Observe released generated text, before prompt echo is folded into it.
+        if self.track_content_timing
+            && response
+                .inner
+                .choices
+                .iter()
+                .any(|choice| !choice.text.is_empty())
+        {
+            self.state.tracker_ref().record_first_content_token();
+            self.track_content_timing = false;
         }
 
         // Build the nvext response payload via the shared gating helper on
@@ -983,6 +1002,35 @@ mod tests {
     }
 
     #[test]
+    fn content_timing_ignores_echo_only_output() {
+        let nvext = crate::nvext::NvExt::builder()
+            .extra_fields(vec!["timing".to_string()])
+            .build()
+            .unwrap();
+        let request = make_request_with_nvext(nvext);
+        for generated_text in ["", "answer"] {
+            let mut generator = request.response_generator("req-content-time".into());
+            generator.enable_content_timing(true);
+            generator.enable_echo(
+                Arc::new(vec![5]),
+                Some("prompt".into()),
+                Arc::new(MapTokenizer),
+                true,
+            );
+            let mut output = final_backend_output();
+            output.text = Some(generated_text.into());
+            let response = generator.choice_from_postprocessor(output).unwrap();
+            let nvext = response.nvext.unwrap();
+            assert_eq!(
+                nvext["timing"]
+                    .get("time_to_first_content_token_ms")
+                    .is_some(),
+                !generated_text.is_empty()
+            );
+        }
+    }
+
+    #[test]
     fn test_query_instance_id_emits_worker_id_and_token_ids() {
         use crate::nvext::NvExt;
         let nvext = NvExt::builder()
@@ -1258,6 +1306,7 @@ mod tests {
     fn echo_falls_back_to_the_prompt_text_when_the_engine_reports_no_prompt_logprobs() {
         let request = echo_request(Some(1));
         let mut generator = request.response_generator("req-echo-text".to_string());
+        generator.track_content_timing = true;
         generator.enable_echo(
             Arc::new(vec![5, 7]),
             Some("Hello world".to_string()),
@@ -1276,12 +1325,24 @@ mod tests {
             .expect("the choice's first chunk echoes the prompt, ahead of any generated text");
         assert_eq!(echo.text, "Hello world", "a text prompt is echoed verbatim");
         assert!(echo.logprobs.is_none(), "no prompt logprobs yet");
+        assert!(
+            generator
+                .tracker()
+                .time_to_first_content_token_ms()
+                .is_none()
+        );
 
         let mut last = final_backend_output();
         last.engine_data = None;
         let response = generator
             .choice_from_postprocessor(last)
             .expect("choice generation");
+        assert!(
+            generator
+                .tracker()
+                .time_to_first_content_token_ms()
+                .is_some()
+        );
         assert!(
             response.echo.is_none(),
             "the engine never reported prompt logprobs: nothing more to echo"

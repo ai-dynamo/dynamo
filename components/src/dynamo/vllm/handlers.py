@@ -117,6 +117,7 @@ from .engine_generate import (
     publish_json_multimodal_capability,
     response_mm_placeholders,
 )
+from .engine_metrics import per_request_metrics
 from .engine_monitor import VllmEngineMonitor
 from .errors import (
     processor_input_error,
@@ -3259,6 +3260,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         session_id=None,
         report_kv_cache_hit=True,
         want_engine_data=False,
+        report_per_request_metrics=False,
         kv_hints=None,
         artifact_session=None,
         emit_routed_experts=True,
@@ -3412,6 +3414,18 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                             out["engine_data"] = {
                                 "prompt_token_ids": list(engine_prompt_token_ids)
                             }
+                        if (
+                            report_per_request_metrics
+                            and sampling_params.n == 1
+                            and not failed_artifact_terminal
+                        ):
+                            engine_metrics = per_request_metrics(
+                                res, total_output_tokens_by_index[output_idx]
+                            )
+                            if engine_metrics:
+                                out.setdefault("engine_data", {})["vllm"] = {
+                                    "metrics": engine_metrics
+                                }
                         # With n > 1, later samples hit the prompt blocks earlier
                         # ones just cached, and vLLM keeps the first buffered
                         # sample's count when it merges outputs, so no sample's
@@ -4044,6 +4058,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         # decode attempt's count would not be local reuse.
                         report_kv_cache_hit=kv_params is None,
                         want_engine_data=want_engine_data or return_token_ids,
+                        report_per_request_metrics=want_engine_data,
                         kv_hints=kv_hints,
                         artifact_session=artifact_session,
                         emit_routed_experts=(

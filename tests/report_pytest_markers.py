@@ -266,6 +266,7 @@ STUB_MODULES = [
     "vllm.entrypoints.generate",
     "vllm.entrypoints.generate.base",
     "vllm.entrypoints.generate.base.protocol",
+    "vllm.entrypoints.generate.base.serving",
     "vllm.entrypoints.pooling",
     "vllm.entrypoints.pooling.embed",
     "vllm.entrypoints.pooling.embed.protocol",
