@@ -36,6 +36,7 @@ from dynamo.planner.config.planner_config import (
     ais_perf_model_role_config,
 )
 from dynamo.planner.core.perf_model.engine_query import (
+    AggPrefillWorkload,
     AISCoreEnginePerfModel,
     EngineCapacityRequest,
     EnginePerfLimits,
@@ -143,6 +144,12 @@ class PlannerEnginePerfModel:
         self._retained_iterations: list[list[ForwardPassMetrics]] = []
         self._avg_isl = _MovingAverage(config.max_num_fpm_samples)
         self._avg_decode_length = _MovingAverage(config.max_num_fpm_samples)
+        # Keep live workload state across AIS estimator rebuilds.
+        self._agg_prefill_workload = (
+            AggPrefillWorkload(config.max_num_fpm_samples)
+            if worker_type == "aggregated"
+            else None
+        )
 
         self._init_engine_model()
 
@@ -177,6 +184,7 @@ class PlannerEnginePerfModel:
                 limits=limits,
                 max_observations=self._config.max_num_fpm_samples,
                 attention_dp_size=self._attention_dp_size() or 1,
+                prefill_workload=self._agg_prefill_workload,
             )
             diagnostics = self._engine_diagnostics()
             logger.info(
@@ -407,6 +415,10 @@ class PlannerEnginePerfModel:
         if not valid:
             return
         iterations = self._iteration_groups(valid, for_query=False)
+        if self._agg_prefill_workload is not None:
+            self._agg_prefill_workload.observe_iterations(
+                iterations, attention_dp_size=self._attention_dp_size() or 1
+            )
         self._tune(iterations)
         if (
             self._engine_model is not None
