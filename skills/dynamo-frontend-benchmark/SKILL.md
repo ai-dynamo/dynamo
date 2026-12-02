@@ -1,9 +1,9 @@
 ---
 name: dynamo-frontend-benchmark
-description: Benchmark and profile the Dynamo frontend (dynamo.frontend HTTP + tokenizer + KV router) against mock workers (dynamo.mocker). Use when measuring frontend throughput/latency, A/B-testing a frontend change, or on-CPU/off-CPU profiling the frontend or mock workers to find bottlenecks. Covers topology setup, CPU isolation, aiperf load generation, perf/BPF profiling, throughput analysis, and the sharp edges of this setup.
+description: Benchmark and profile the Dynamo frontend (dynamo.frontend HTTP + tokenizer + KV router) against mock workers (dynamo.mocker). Use when measuring frontend throughput/latency, A/B-testing a frontend change, or on-CPU/off-CPU profiling the frontend or mock workers to find bottlenecks; do not use for Kubernetes Nsight GPU profiling (profile-with-nsight-operator), deploying production GPU recipes (deploy-dynamo-recipe), router mode quick smoke checks (dynamo-router-starter), or diagnosing crashing cluster pods (troubleshoot-dynamo).
 license: Apache-2.0
 metadata:
-  author: NVIDIA
+  author: NVIDIA Dynamo Team <dynamo@nvidia.com>
   tags:
     - dynamo
     - performance
@@ -15,12 +15,42 @@ metadata:
 
 # Dynamo frontend benchmarking
 
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 End-to-end harness for measuring and profiling the Dynamo **frontend** under load
 from a configurable client, served by **mock workers** so the backend isn't the
 variable under test. Bundled scripts are in `scripts/`; they all
 `source env.sh`, which requires `DYN_REPO` to point at your Dynamo checkout.
 
-## TL;DR workflow
+## When Not To Use
+
+| Request | Correct Skill | Why |
+| --- | --- | --- |
+| Profile GPU workloads on Kubernetes with Nsight Systems (`nsys`) | `profile-with-nsight-operator` | Nsight operator targets live GPU pods, not CPU mock-worker frontend benches |
+| Deploy a `DynamoGraphDeployment` recipe on Kubernetes | `deploy-dynamo-recipe` | Production deployment is separate from local mock-worker benchmarking |
+| Smoke-test or compare router modes (`round-robin`, `kv`, `least-loaded`) on a frontend | `dynamo-router-starter` | Quick router setup does not require CPU isolation, `aiperf`, or BPF profiling |
+| Diagnose crashing pods, stuck PVCs, or failing cluster endpoints | `troubleshoot-dynamo` | Active cluster failure triage belongs to troubleshooting |
+
+When a request matches any row above, do not invoke `dynamo-frontend-benchmark`. Name
+the correct sibling skill, explain why `dynamo-frontend-benchmark` does not apply, and stop.
+
+## Instructions
+
+Safety and environment guardrails:
+
+- Never run `sudo` commands (`isolate.sh`, `capture_offcpu.sh`, `sysctl`, or `sudo pkill`)
+  without explicit user confirmation.
+- Never inspect cluster credential files, mounted service-account token paths,
+  process environment files, or run `env` / `printenv`.
+- If `DYN_REPO`, `etcd`, `nats-server`, `aiperf`, `perf`, or `offcputime-bpfcc` are
+  unavailable in the current environment, report the environment blocker honestly without
+  fabricating benchmark numbers, and run local analysis scripts (`scripts/extract_throughput.py`,
+  `scripts/analyze_folded.py`) directly on any provided artifacts.
+
+### Workflow
 
 ```bash
 export DYN_REPO=/path/to/dynamo          # checkout with built .venv
@@ -221,6 +251,24 @@ cores with ~0 internal lock contention. Frontend micro-opts therefore show flat
 e2e throughput on this setup; their value is CPU-efficiency/headroom. To make
 the frontend the bottleneck, use small block size + high concurrency, or
 real backends, or move the client off-box.
+
+## Examples
+
+Recompute throughput and latency directly from a raw `aiperf` JSONL when the finalizer stalls:
+
+```bash
+python3 scripts/extract_throughput.py evals/files/profile_export.jsonl --conc 16
+```
+
+Summarize an off-CPU `offcputime-bpfcc` folded capture (separating benign `futex/park` waits from `parking_lot`/Mutex lock contention):
+
+```bash
+python3 scripts/analyze_folded.py evals/files/offcpu_bcc.folded --offcpu
+```
+
+Negative-case handoff (Kubernetes Nsight profiling):
+
+> Profiling GPU worker pods on Kubernetes with Nsight Systems belongs to `profile-with-nsight-operator`, not `dynamo-frontend-benchmark`.
 
 ## Script reference (`scripts/`)
 - `env.sh` — config; **set `DYN_REPO`**; everything else overridable.
