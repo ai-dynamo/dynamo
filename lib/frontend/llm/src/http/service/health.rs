@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{RouteDoc, service_v2};
+use super::{OpenApiRouteKind, RouteDoc, service_v2};
 use axum::{Json, Router, http::Method, http::StatusCode, response::IntoResponse, routing::get};
 use dynamo_runtime::instances::list_all_instances;
 use serde::Deserialize;
@@ -26,7 +26,10 @@ pub fn health_check_router(
 pub(super) const WORKER_READINESS_PATH: &str = "/v1/worker-readiness/{instance_id}";
 
 pub(super) fn worker_readiness_router(state: Arc<service_v2::State>) -> (Vec<RouteDoc>, Router) {
-    let docs = vec![RouteDoc::new(Method::GET, WORKER_READINESS_PATH)];
+    let docs = vec![
+        RouteDoc::new(Method::GET, WORKER_READINESS_PATH)
+            .with_openapi_kind(OpenApiRouteKind::WorkerReadiness),
+    ];
     let router = Router::new()
         .route(WORKER_READINESS_PATH, get(worker_readiness_handler))
         .with_state(state);
@@ -174,7 +177,7 @@ mod tests {
 
     struct WorkerWatches {
         admitted: watch::Sender<Vec<u64>>,
-        _dispatchable: watch::Sender<DispatchableInstances>,
+        dispatchable: watch::Sender<DispatchableInstances>,
     }
 
     fn commit_worker(
@@ -227,7 +230,7 @@ mod tests {
             .unwrap();
         WorkerWatches {
             admitted,
-            _dispatchable: dispatchable,
+            dispatchable,
         }
     }
 
@@ -378,7 +381,13 @@ mod tests {
         assert_eq!(probe(&router, 6).await, StatusCode::NO_CONTENT);
         assert_eq!(probe(&router, 5).await, StatusCode::SERVICE_UNAVAILABLE);
 
-        prefill_worker.admitted.send_replace(Vec::new());
+        // The WorkerSet client has caught up with membership while the hop's client
+        // still sees the withdrawn peer. Neither can vouch for the other's worker.
+        let successor = prefill_instance.wrapping_add(1);
+        prefill_worker.admitted.send_replace(vec![successor]);
+        prefill_worker
+            .dispatchable
+            .send_replace(DispatchableInstances::new(vec![successor], vec![successor]));
         assert_eq!(
             probe(&router, prefill_instance).await,
             StatusCode::SERVICE_UNAVAILABLE

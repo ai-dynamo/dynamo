@@ -49,7 +49,12 @@ fn worker_needs_are_met(set: &WorkerSet, roles: &[WorkerType]) -> bool {
             .any(|all| all.iter().all(|role| roles.contains(role)))
 }
 
-fn pd_pair_is_prepared(prefill: &WorkerSet, decode: &WorkerSet, worker_id: Option<u64>) -> bool {
+fn pd_pair_is_prepared(
+    prefill: &WorkerSet,
+    decode: &WorkerSet,
+    prefill_id: Option<u64>,
+    decode_id: Option<u64>,
+) -> bool {
     let roles = [WorkerType::Prefill, WorkerType::Decode];
     let (Some(target), Some(hop)) = (prefill.topology_target(), &decode.prefill_router) else {
         return false;
@@ -59,9 +64,8 @@ fn pd_pair_is_prepared(prefill: &WorkerSet, decode: &WorkerSet, worker_id: Optio
         && (decode.has_decode_engine() || decode.has_generate_engine())
         && worker_needs_are_met(prefill, &roles)
         && worker_needs_are_met(decode, &roles)
-        && decode.has_live_dispatchable_worker(None)
-        && prefill.has_live_dispatchable_worker(worker_id)
-        && hop.has_prepared_prefill(target, worker_id)
+        && decode.has_prepared_worker(decode_id)
+        && hop.has_prepared_prefill(target, prefill_id)
 }
 
 /// Emit a one-time deprecation warning when serving-readiness falls back to
@@ -712,27 +716,25 @@ impl Model {
             .values()
             .filter(|set| set.card().lora.is_none() && set.has_admitted_worker(worker_id));
         let first = owned.next()?;
-        let is_prepared = |set: &Arc<WorkerSet>| {
-            if !set.has_live_dispatchable_worker(Some(worker_id)) {
-                return false;
-            }
-            let peers = || {
-                worker_sets
-                    .values()
-                    .filter(|peer| peer.namespace() == set.namespace())
+        let is_prepared =
+            |set: &Arc<WorkerSet>| {
+                let peers = || {
+                    worker_sets
+                        .values()
+                        .filter(|peer| peer.namespace() == set.namespace())
+                };
+                match set.card().effective_worker_type() {
+                    WorkerType::Prefill => peers()
+                        .any(|decode| pd_pair_is_prepared(set, decode, Some(worker_id), None)),
+                    WorkerType::Decode => peers()
+                        .any(|prefill| pd_pair_is_prepared(prefill, set, None, Some(worker_id))),
+                    WorkerType::Aggregated | WorkerType::Encode => {
+                        set.has_any_serving_engine()
+                            && worker_needs_are_met(set, &[])
+                            && set.has_prepared_worker(Some(worker_id))
+                    }
+                }
             };
-            match set.card().effective_worker_type() {
-                WorkerType::Prefill => {
-                    peers().any(|decode| pd_pair_is_prepared(set, decode, Some(worker_id)))
-                }
-                WorkerType::Decode => {
-                    peers().any(|prefill| pd_pair_is_prepared(prefill, set, None))
-                }
-                WorkerType::Aggregated | WorkerType::Encode => {
-                    set.has_any_serving_engine() && worker_needs_are_met(set, &[])
-                }
-            }
-        };
         Some(is_prepared(first) && owned.all(is_prepared))
     }
 

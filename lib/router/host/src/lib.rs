@@ -1084,6 +1084,11 @@ impl KvRouter {
         &self.client
     }
 
+    fn has_prepared_worker(&self, worker_id: WorkerId) -> bool {
+        self.workers_with_configs.borrow().contains_key(&worker_id)
+            && self.selection.scheduler().has_registered_worker(worker_id)
+    }
+
     pub fn indexer(&self) -> &Indexer {
         &self.indexer
     }

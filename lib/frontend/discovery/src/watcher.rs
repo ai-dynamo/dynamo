@@ -894,6 +894,10 @@ impl ModelWatcher {
                 None
             };
 
+            if let Some(routing) = &preprocessed_routing {
+                worker_set.routing_host = Some(Arc::clone(&routing.routing_host));
+            }
+
             // Add chat engine only if the model supports chat
             if card.model_type.supports_chat() {
                 let routing = preprocessed_routing.as_ref().ok_or_else(|| {

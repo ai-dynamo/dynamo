@@ -477,7 +477,7 @@ fn create_operation_for_route(route: &RouteDoc) -> utoipa::openapi::path::Operat
         method.to_lowercase(),
         path.replace('/', "_").trim_matches('_')
     );
-    if route.method() == axum::http::Method::GET && path == super::health::WORKER_READINESS_PATH {
+    if route.openapi_kind() == Some(OpenApiRouteKind::WorkerReadiness) {
         use utoipa::openapi::{
             Required,
             path::{ParameterBuilder, ParameterIn},
@@ -487,7 +487,11 @@ fn create_operation_for_route(route: &RouteDoc) -> utoipa::openapi::path::Operat
             .summary(Some("Check a worker instance's frontend readiness"))
             .description(Some(
                 "Experimental rollout check for the exact instance on this frontend replica. \
-                 Reads committed routing state, including candidates held out of automatic routing.",
+                 Reads committed routing state, including candidates held out of automatic routing. \
+                 Kubernetes admission requires pod-mode discovery and distinct Pod names across \
+                 the rollout. Before releasing a candidate, the controller must verify Kubernetes \
+                 ContainersReady and absence of a deletion timestamp on the candidate and its \
+                 required peers in the same revision.",
             ))
             .parameter(
                 ParameterBuilder::new()
@@ -517,7 +521,7 @@ fn create_operation_for_route(route: &RouteDoc) -> utoipa::openapi::path::Operat
         Some(OpenApiRouteKind::Responses) => "/v1/responses",
         Some(OpenApiRouteKind::Decisions) => super::systemone::DECISIONS_PATH,
         Some(OpenApiRouteKind::SystemOne) => super::systemone::DEFAULT_PATH,
-        None => path,
+        Some(OpenApiRouteKind::WorkerReadiness) | None => path,
     };
     let summary = generate_summary_for_path(description_path);
     let description = generate_description_for_path(description_path);
@@ -1059,7 +1063,9 @@ mod tests {
                 OpenApiRouteKind::Completions => ("Create text completion", "given prompt"),
                 OpenApiRouteKind::Embeddings => ("Create embeddings", "embedding vector"),
                 OpenApiRouteKind::Responses => ("Create response", "given input"),
-                OpenApiRouteKind::Decisions | OpenApiRouteKind::SystemOne => {
+                OpenApiRouteKind::Decisions
+                | OpenApiRouteKind::SystemOne
+                | OpenApiRouteKind::WorkerReadiness => {
                     unreachable!("only completion, embedding, and response routers are registered")
                 }
             };
@@ -1214,6 +1220,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bytes.as_ptr(), cached.as_ptr());
+    }
+
+    #[test]
+    fn worker_readiness_openapi_describes_the_admission_contract() {
+        let service = super::super::service_v2::HttpService::builder()
+            .build()
+            .unwrap();
+        let (routes, _) = super::super::health::worker_readiness_router(service.state_clone());
+        let spec = generate_openapi_spec(&routes).unwrap();
+        let operation = &spec["paths"][routes[0].path()]["get"];
+        assert_eq!(operation["parameters"][0]["name"], "instance_id");
+        assert_eq!(operation["parameters"][0]["required"], true);
+        assert!(operation["responses"]["204"].is_object());
+        assert!(operation["responses"]["503"].is_object());
     }
 
     /// Handler prose takes precedence over URL spelling; untyped routes keep their fallback.

@@ -1441,7 +1441,6 @@ impl HttpServiceConfigBuilder {
             },
             super::health::health_check_router(state.clone(), var(HTTP_SVC_HEALTH_PATH_ENV).ok()),
             super::health::live_check_router(state.clone(), var(HTTP_SVC_LIVE_PATH_ENV).ok()),
-            super::health::worker_readiness_router(state.clone()),
         ];
         for extension in &config.frontend_route_extensions {
             let route_set = extension(FrontendExtensionContext::new(state.clone()))?;
@@ -1462,6 +1461,16 @@ impl HttpServiceConfigBuilder {
             append_route_docs(&mut all_docs, &mut seen_route_docs, route_docs)?;
             system_router = system_router.merge(route);
         }
+        // A 503 is expected while a candidate is being prepared. Keep probe polling at debug.
+        let (readiness_docs, readiness_router) =
+            super::health::worker_readiness_router(state.clone());
+        append_route_docs(&mut all_docs, &mut seen_route_docs, readiness_docs)?;
+        let readiness_router = readiness_router.layer(
+            TraceLayer::new_for_http()
+                .make_span_with(make_system_request_span)
+                .on_failure(()),
+        );
+
         // Inference routes (completions, chat, embeddings, etc.) — info-level spans
         let endpoint_routes = HttpServiceConfigBuilder::get_endpoints_router(
             state.clone(),
@@ -1551,7 +1560,9 @@ impl HttpServiceConfigBuilder {
                 .on_response(on_response),
         );
 
-        let router = system_router.merge(inference_router);
+        let router = system_router
+            .merge(readiness_router)
+            .merge(inference_router);
 
         // Return protocol-compatible JSON errors for unmatched routes. Register this router
         // outside `track_inflight_inference` so unmatched requests do not acquire an

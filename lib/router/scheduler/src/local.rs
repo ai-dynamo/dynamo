@@ -334,6 +334,14 @@ where
         Self::reconcile_worker_configs(&self.slots, current_workers, &mut applied);
     }
 
+    /// Whether this worker's topology has been installed in the scheduler.
+    pub fn has_registered_worker(&self, worker_id: WorkerId) -> bool {
+        self.applied_worker_configs
+            .lock()
+            .as_ref()
+            .is_some_and(|configs| configs.contains_key(&worker_id))
+    }
+
     pub async fn schedule_request(
         &self,
         request: ScheduleRequest,

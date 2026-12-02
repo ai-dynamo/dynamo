@@ -455,6 +455,7 @@ impl PrefillRouterLifecycle for PrefillRouter {
         let current = self.target.lock();
         if self.cancel_token.is_cancelled()
             || self.lifecycle_state() != PrefillLifecycleState::Active
+            || target.admitted_ids.has_changed().is_err()
         {
             return false;
         }
@@ -465,7 +466,14 @@ impl PrefillRouterLifecycle for PrefillRouter {
                     WorkerSetTargetId::Committed { group, generation }
                         if group == &target.group && *generation == target.generation,
                 )
-                && binding.router.has_dispatchable_worker(worker_id)
+                && binding.router.has_prepared_worker(
+                    target
+                        .admitted_ids
+                        .borrow()
+                        .iter()
+                        .copied()
+                        .filter(|&id| worker_id.is_none_or(|worker_id| id == worker_id)),
+                )
         })
     }
 

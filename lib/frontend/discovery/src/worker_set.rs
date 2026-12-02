@@ -17,7 +17,12 @@ use dynamo_runtime::{component::DispatchableInstances, protocols::EndpointId};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
+use crate::{
+    chat_input::ChatInputPolicy,
+    discovery::allocator::AllocatorTrimOnDrop,
+    kv_router::{EncoderRouter, RoutingHost, prefill_router::PrefillRouterLifecycle},
+    preprocessor::OpenAIPreprocessor,
+};
 use dynamo_frontend_protocols::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
@@ -219,6 +224,8 @@ pub struct WorkerSet {
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
 
+    pub(crate) routing_host: Option<Arc<RoutingHost>>,
+
     /// Cached tokenizer and prompt formatter for the System One API.
     pub(crate) systemone_preprocessor: Option<Arc<OpenAIPreprocessor>>,
 
@@ -288,6 +295,7 @@ impl WorkerSet {
             tensor_engine: None,
             realtime_engine: None,
             generate_engine: None,
+            routing_host: None,
             systemone_preprocessor: None,
             load_context: None,
             load_thresholds: None,
@@ -607,25 +615,33 @@ impl WorkerSet {
         })
     }
 
-    pub(super) fn has_live_dispatchable_worker(&self, worker_id: Option<u64>) -> bool {
-        let (Some(target), Some(dispatch)) = (&self.topology_target, &self.dispatch_rx) else {
+    pub(super) fn has_prepared_worker(&self, worker_id: Option<u64>) -> bool {
+        let Some(target) = &self.topology_target else {
             return false;
         };
         if self
             .lifecycle_cancellation
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
-            || dispatch.has_changed().is_err()
             || target.admitted_ids.has_changed().is_err()
         {
             return false;
         }
         let admitted = target.admitted_ids.borrow();
-        let dispatch = dispatch.borrow();
-        worker_id.map_or_else(
-            || admitted.iter().any(|id| dispatch.contains(*id)),
-            |id| admitted.contains(&id) && dispatch.contains(id),
-        )
+        let mut candidates = admitted
+            .iter()
+            .copied()
+            .filter(|&id| worker_id.is_none_or(|worker_id| id == worker_id));
+        match &self.routing_host {
+            Some(host) => host.has_prepared_worker(candidates),
+            None => self.dispatch_rx.as_ref().is_some_and(|dispatch| {
+                if dispatch.has_changed().is_err() {
+                    return false;
+                }
+                let dispatch = dispatch.borrow();
+                candidates.any(|id| dispatch.contains(id))
+            }),
+        }
     }
 
     /// Whether this set follows discovered workers. Its engines then go through a routing
@@ -772,6 +788,7 @@ impl WorkerSet {
             // inject the adapter identity. Fail closed instead of serving the base weights.
             realtime_engine: None,
             generate_engine,
+            routing_host: self.routing_host.clone(),
             systemone_preprocessor: None,
             load_context: self.load_context.clone(),
             load_thresholds: self.load_thresholds.clone(),

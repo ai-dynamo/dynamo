@@ -2743,7 +2743,7 @@ async fn decode_progress_collection_follows_picker_declaration() {
             router_track_output_blocks: false,
             ..Default::default()
         };
-        let (router, runtime) = router_with_config_classifier_and_policy(
+        let (router, runtime, _) = router_with_config_classifier_and_policy(
             None,
             HashMap::from([(7, ModelRuntimeConfig::default())]),
             config,
@@ -3046,14 +3046,15 @@ async fn router_with_config_and_classifier(
     config: KvRouterConfig,
     classifier: Option<impl RequestClassifier>,
 ) -> (RoutingHost, Runtime) {
-    router_with_config_classifier_and_policy(
+    let (router, runtime, _) = router_with_config_classifier_and_policy(
         session_affinity_ttl,
         workers,
         config,
         classifier,
         SelectionPolicySource::Registry,
     )
-    .await
+    .await;
+    (router, runtime)
 }
 
 async fn router_with_config_classifier_and_policy(
@@ -3062,7 +3063,11 @@ async fn router_with_config_classifier_and_policy(
     config: KvRouterConfig,
     classifier: Option<impl RequestClassifier>,
     policy: SelectionPolicySource,
-) -> (RoutingHost, Runtime) {
+) -> (
+    RoutingHost,
+    Runtime,
+    watch::Sender<HashMap<u64, ModelRuntimeConfig>>,
+) {
     let runtime = Runtime::from_current().unwrap();
     // Each runtime has its own in-memory discovery store, so fixture namespaces can repeat.
     let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
@@ -3076,7 +3081,7 @@ async fn router_with_config_classifier_and_policy(
     let endpoint = component.endpoint("generate");
     let client = endpoint.client().await.unwrap();
     let worker_ids = workers.keys().copied().collect::<Vec<_>>();
-    let (_tx, workers) = watch::channel(workers);
+    let (workers_tx, workers) = watch::channel(workers);
     let mut chooser = KvRouter::new(
         endpoint,
         client.clone(),
@@ -3117,7 +3122,45 @@ async fn router_with_config_classifier_and_policy(
         .client
         .override_discovered_instances(worker_ids.clone());
     router.inner.client.override_instance_avail(worker_ids);
-    (router, runtime)
+    (router, runtime, workers_tx)
+}
+
+#[tokio::test]
+async fn worker_readiness_waits_for_kv_scheduler_membership() {
+    let config = KvRouterConfig {
+        skip_initial_worker_wait: true,
+        use_kv_events: false,
+        router_track_active_blocks: false,
+        ..Default::default()
+    };
+    let (router, runtime, workers_tx) = Box::pin(router_with_config_classifier_and_policy(
+        None,
+        HashMap::from([(7, ModelRuntimeConfig::default())]),
+        config,
+        None::<RecordingClassifier>,
+        SelectionPolicySource::Registry,
+    ))
+    .await;
+    router
+        .inner
+        .client
+        .override_discovered_instances_with_unready(vec![7, 8], vec![8]);
+    assert!(router.has_prepared_worker([7]));
+    assert!(!router.has_prepared_worker([8]));
+
+    workers_tx.send_modify(|workers| {
+        workers.insert(8, ModelRuntimeConfig::default());
+    });
+    // On the current-thread runtime the reconciler has yet to consume this new config.
+    assert!(!router.has_prepared_worker([8]));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !router.has_prepared_worker([8]) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a held worker becomes prepared once the scheduler has installed its ranks");
+    runtime.shutdown();
 }
 
 #[tokio::test]
