@@ -1388,10 +1388,10 @@ async fn handler_completions(
     let request_id = get_or_create_request_id(&headers);
     let streaming = request.inner.stream.unwrap_or(false);
     // Canonicalize alias → primary for the metric label.
-    let canonical_model = state.manager().resolve_canonical_name(&request.inner.model);
+    let canonical_model = state.models().resolve_canonical_name(&request.inner.model);
     let cancellation_labels = CancellationLabels {
         model: state
-            .manager()
+            .models()
             .metric_model_for(&canonical_model)
             .to_string(),
         endpoint: Endpoint::Completions.to_string(),
@@ -1482,12 +1482,12 @@ async fn completions_single(
     // canonical primary (matching vLLM/SGLang, where an alias request still
     // responds with the primary served name). Non-aliases pass through, so
     // metric_model_for still applies its unknown-model cardinality guard.
-    let canonical = state.manager().resolve_canonical_name(&request.inner.model);
+    let canonical = state.models().resolve_canonical_name(&request.inner.model);
     if canonical != request.inner.model {
         request.inner.model = canonical;
     }
     let model = request.inner.model.clone();
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.models().metric_model_for(&model).to_string();
 
     // Create inflight_guard early to ensure all errors are counted
     let mut inflight_guard = state.metrics_clone().create_inflight_guard(
@@ -1503,7 +1503,7 @@ async fn completions_single(
     // todo - error handling should be more robust
     let nvtx_lookup = dynamo_nvtx_range!("frontend.http.completions.engine_lookup");
     let (engine, parsing_options) = state
-        .manager()
+        .models()
         .get_completions_engine_with_parsing(&model)
         .map_err(|e| {
             let err_response = ErrorMessage::from_model_error(&e);
@@ -1795,12 +1795,12 @@ async fn completions_batch(
     let request_id = request.id().to_string();
     let streaming = request.inner.stream.unwrap_or(false);
     // Resolve alias → primary served name (see completions_single).
-    let canonical = state.manager().resolve_canonical_name(&request.inner.model);
+    let canonical = state.models().resolve_canonical_name(&request.inner.model);
     if canonical != request.inner.model {
         request.inner.model = canonical;
     }
     let model = request.inner.model.clone();
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.models().metric_model_for(&model).to_string();
 
     // Create inflight_guard early to ensure all errors are counted
     let mut inflight_guard = state.metrics_clone().create_inflight_guard(
@@ -1815,7 +1815,7 @@ async fn completions_batch(
 
     let nvtx_lookup = dynamo_nvtx_range!("frontend.http.completions.engine_lookup");
     let (engine, parsing_options) = state
-        .manager()
+        .models()
         .get_completions_engine_with_parsing(&model)
         .map_err(|e| {
             let err_response = ErrorMessage::from_model_error(&e);
@@ -2064,7 +2064,7 @@ async fn embeddings(
     // Resolve alias → primary served name before wrapping the request, so
     // engine routing, metrics, and the response model all use the canonical
     // primary (see completions_single). `request` is still owned + mutable here.
-    let canonical = state.manager().resolve_canonical_name(&request.inner.model);
+    let canonical = state.models().resolve_canonical_name(&request.inner.model);
     if canonical != request.inner.model {
         request.inner.model = canonical;
     }
@@ -2092,7 +2092,7 @@ async fn embeddings(
     // todo - make the protocols be optional for model name
     // todo - when optional, if none, apply a default
     let model = &request.inner.model;
-    let metric_model = state.manager().metric_model_for(model).to_string();
+    let metric_model = state.models().metric_model_for(model).to_string();
 
     // Start the embedding-specific latency timer. Distinct from
     // `request_duration` (which has 1..512s LLM-gen buckets); pooling-model
@@ -2113,7 +2113,7 @@ async fn embeddings(
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
     // todo - error handling should be more robust
-    let engine = state.manager().get_embeddings_engine(model).map_err(|e| {
+    let engine = state.models().get_embeddings_engine(model).map_err(|e| {
         let err_response = ErrorMessage::from_model_error(&e);
         inflight.mark_error(extract_error_type_from_response(&err_response));
         err_response
@@ -2218,7 +2218,7 @@ async fn classify(
     // Resolve alias → primary served name before wrapping the request, so
     // engine routing, metrics, and the response model all use the canonical
     // primary (mirrors `embeddings` / `completions_single`).
-    let canonical = state.manager().resolve_canonical_name(&request.model);
+    let canonical = state.models().resolve_canonical_name(&request.model);
     if canonical != request.model {
         request.model = canonical;
     }
@@ -2231,7 +2231,7 @@ async fn classify(
     let streaming = false;
 
     let model = &request.model;
-    let metric_model = state.manager().metric_model_for(model).to_string();
+    let metric_model = state.models().metric_model_for(model).to_string();
 
     // Create inflight_guard early to ensure all errors (including validation)
     // are counted. Request validation runs after this point so a rejected
@@ -2257,7 +2257,7 @@ async fn classify(
     // Create http_queue_guard early - tracks time waiting to be processed
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
-    let engine = state.manager().get_classify_engine(model).map_err(|e| {
+    let engine = state.models().get_classify_engine(model).map_err(|e| {
         let err_response = ErrorMessage::from_model_error(&e);
         inflight.mark_error(extract_error_type_from_response(&err_response));
         err_response
@@ -2324,7 +2324,7 @@ async fn rerank(
         request.nvext = None;
     }
 
-    let canonical = state.manager().resolve_canonical_name(&request.model);
+    let canonical = state.models().resolve_canonical_name(&request.model);
     if canonical != request.model {
         request.model = canonical;
     }
@@ -2332,7 +2332,7 @@ async fn rerank(
     let request = context_from_headers(request, request_id, &headers)?;
     let request_id = request.id().to_string();
     let model = &request.model;
-    let metric_model = state.manager().metric_model_for(model).to_string();
+    let metric_model = state.models().metric_model_for(model).to_string();
     let mut inflight = state.metrics_clone().create_inflight_guard(
         &metric_model,
         Endpoint::Rerank,
@@ -2346,7 +2346,7 @@ async fn rerank(
     }
 
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
-    let engine = state.manager().get_rerank_engine(model).map_err(|error| {
+    let engine = state.models().get_rerank_engine(model).map_err(|error| {
         let response = ErrorMessage::from_model_error(&error);
         inflight.mark_error(extract_error_type_from_response(&response));
         response
@@ -2577,7 +2577,7 @@ async fn pooling(
     // Resolve alias → primary served name before wrapping the request, so
     // engine routing, metrics, and the response model all use the canonical
     // primary (mirrors `embeddings` / `completions_single`).
-    let canonical = state.manager().resolve_canonical_name(&request.model);
+    let canonical = state.models().resolve_canonical_name(&request.model);
     if canonical != request.model {
         request.model = canonical;
     }
@@ -2589,7 +2589,7 @@ async fn pooling(
     let streaming = false;
 
     let model = &request.model;
-    let metric_model = state.manager().metric_model_for(model).to_string();
+    let metric_model = state.models().metric_model_for(model).to_string();
 
     // Create inflight_guard early to ensure all errors (including validation)
     // are counted. Request validation runs after this point so a rejected
@@ -2623,7 +2623,7 @@ async fn pooling(
     // Create http_queue_guard early - tracks time waiting to be processed
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
-    let engine = state.manager().get_pooling_engine(model).map_err(|e| {
+    let engine = state.models().get_pooling_engine(model).map_err(|e| {
         let err_response = ErrorMessage::from_model_error(&e);
         inflight.mark_error(extract_error_type_from_response(&err_response));
         err_response
@@ -2791,10 +2791,10 @@ async fn handler_chat_completions(
     let streaming = request.inner.stream.unwrap_or(false);
     let resolved_model = resolve_request_model(&request.inner.model, template.as_ref());
     // Canonicalize alias → primary for the metric label.
-    let canonical_model = state.manager().resolve_canonical_name(resolved_model);
+    let canonical_model = state.models().resolve_canonical_name(resolved_model);
     let cancellation_labels = CancellationLabels {
         model: state
-            .manager()
+            .models()
             .metric_model_for(&canonical_model)
             .to_string(),
         endpoint: Endpoint::ChatCompletions.to_string(),
@@ -4263,12 +4263,12 @@ async fn chat_completions(
     // engine routing, metrics, and the OpenAI response.model all use the
     // canonical primary (matching vLLM/SGLang). Non-aliases pass through so
     // metric_model_for still applies its unknown-model cardinality guard.
-    let canonical = state.manager().resolve_canonical_name(&request.inner.model);
+    let canonical = state.models().resolve_canonical_name(&request.inner.model);
     if canonical != request.inner.model {
         request.inner.model = canonical;
     }
     let model = request.inner.model.clone();
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.models().metric_model_for(&model).to_string();
 
     tracing::trace!("Received chat completions request: {:?}", request.content());
 
@@ -4354,14 +4354,14 @@ async fn chat_completions(
     // same selection.
     let (model, engine_selection) = if crate::preprocessor::has_custom_content(request.content()) {
         state
-            .manager()
+            .models()
             .get_chat_completions_selection_for_capability(
                 &model,
                 dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
             )
     } else {
         state
-            .manager()
+            .models()
             .get_chat_completions_selection(&model)
             .map(Some)
     }
@@ -4906,7 +4906,7 @@ fn validation_error_response(e: anyhow::Error, request_kind: &str) -> ErrorRespo
 /// or the OpenAI limit. A request that asks for none skips the model lookup.
 fn request_max_logprobs(state: &service_v2::State, model: &str, requested: Option<u8>) -> u8 {
     match requested {
-        Some(count) if count > 0 => state.manager().max_logprobs(model),
+        Some(count) if count > 0 => state.models().max_logprobs(model),
         _ => dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS,
     }
 }
@@ -5056,10 +5056,10 @@ async fn handler_responses(
     let raw_model = request.inner.model.as_deref().unwrap_or("");
     let resolved_model = resolve_request_model(raw_model, template.as_ref());
     // Canonicalize alias → primary for the metric label.
-    let canonical_model = state.manager().resolve_canonical_name(resolved_model);
+    let canonical_model = state.models().resolve_canonical_name(resolved_model);
     let cancellation_labels = CancellationLabels {
         model: state
-            .manager()
+            .models()
             .metric_model_for(&canonical_model)
             .to_string(),
         endpoint: Endpoint::Responses.to_string(),
@@ -5140,13 +5140,13 @@ async fn responses(
     // primary. The Responses API wraps model in Option<String>, so re-wrap
     // after resolution. Non-aliases pass through metric_model_for's guard.
     let original_model = request.inner.model.clone().unwrap_or_default();
-    let canonical = state.manager().resolve_canonical_name(&original_model);
+    let canonical = state.models().resolve_canonical_name(&original_model);
     if canonical != original_model {
         request.inner.model = Some(canonical.clone());
     }
     let model = canonical;
     let streaming = request.inner.stream.unwrap_or(false);
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.models().metric_model_for(&model).to_string();
 
     // Create http_queue_guard early - tracks time waiting to be processed
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
@@ -5177,7 +5177,7 @@ async fn responses(
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
-    let engine_selection = state.manager().get_chat_completions_selection(&model);
+    let engine_selection = state.models().get_chat_completions_selection(&model);
     if let Ok((canonical, _)) = &engine_selection {
         request.inner.model = Some(canonical.clone());
     }
@@ -5734,7 +5734,7 @@ pub(crate) fn check_model_serving_ready(
     state: &Arc<service_v2::State>,
     model_name: &str,
 ) -> Result<(), ErrorResponse> {
-    let Some(model) = state.manager().get_committed_model(model_name) else {
+    let Some(model) = state.models().get_committed_model(model_name) else {
         // Not committed — let the per-endpoint engine accessor produce the
         // canonical 404. The readiness gate has nothing to say.
         return Ok(());
@@ -5771,7 +5771,7 @@ async fn list_models_openai(
         .as_secs();
 
     // Build context_length lookup from model deployment cards
-    let cards = state.manager().get_model_cards();
+    let cards = state.models().get_model_cards();
     let card_map: HashMap<String, u32> = cards
         .iter()
         .map(|c| (c.display_name.clone(), c.effective_context_length()))
@@ -5790,14 +5790,14 @@ async fn list_models_openai(
     // Only list models whose worker set is complete in at least one namespace.
     // A registered-but-broken deployment (e.g. decode-only with no prefill peer)
     // is hidden until a peer joins.
-    let models: HashSet<String> = state.manager().serving_ready_display_names();
+    let models: HashSet<String> = state.models().serving_ready_display_names();
     for model_name in models {
         // Alias entries have no card of their own (keyed by the primary's
         // display_name); fall back to the primary's context length.
         let context_window = cw_override.or_else(|| {
             card_map
                 .get(&model_name)
-                .or_else(|| card_map.get(&state.manager().resolve_canonical_name(&model_name)))
+                .or_else(|| card_map.get(&state.models().resolve_canonical_name(&model_name)))
                 .map(|&cl| cl as u64)
         });
         data.push(ModelListing {
@@ -6054,7 +6054,7 @@ async fn get_model_openai(
     // displayable ones, so a committed-but-not-yet-ready `foo/ready` still
     // wins over the readiness sub-resource of a sibling `foo`.
     // `get_model_retrieve` applies the readiness gate itself (503 if not ready).
-    if state.manager().get_committed_model(model_id).is_some() {
+    if state.models().get_committed_model(model_id).is_some() {
         check_ready(&state)?;
         return get_model_retrieve(&state, model_id);
     }
@@ -6064,7 +6064,7 @@ async fn get_model_openai(
     // the whole point of this endpoint is to diagnose committed models that
     // are not yet ready, so it must find them too.
     if let Some(base) = model_id.strip_suffix("/ready")
-        && state.manager().get_committed_model(base).is_some()
+        && state.models().get_committed_model(base).is_some()
     {
         return get_model_readiness(&state, base);
     }
@@ -6089,8 +6089,8 @@ fn get_model_retrieve(
     // Alias entries have no card of their own (cards are keyed by the primary's
     // display_name); fall back to the primary so an alias reports the same
     // context_window that `GET /v1/models` lists for it.
-    let canonical_model = state.manager().resolve_canonical_name(model_id);
-    let cards = state.manager().get_model_cards();
+    let canonical_model = state.models().resolve_canonical_name(model_id);
+    let cards = state.models().get_model_cards();
     let context_length = cards
         .iter()
         .find(|c| c.display_name == model_id || c.display_name == canonical_model)
@@ -6125,7 +6125,7 @@ pub(super) fn get_model_readiness(
     model_id: &str,
 ) -> Result<Response, ErrorResponse> {
     let model = state
-        .manager()
+        .models()
         .get_committed_model(model_id)
         .ok_or_else(ErrorMessage::model_not_found)?;
     let mut readiness = model.namespace_readiness();
@@ -6216,7 +6216,7 @@ async fn images_with_request(
 
     check_model_serving_ready(&state, &model)?;
 
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.models().metric_model_for(&model).to_string();
 
     // Create http_queue_guard early - tracks time waiting to be processed
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
@@ -6225,11 +6225,11 @@ async fn images_with_request(
     let input_count = request.input_reference.as_ref().map_or(0, Vec::len);
     let engine = if input_count == 0 {
         state
-            .manager()
+            .models()
             .get_images_engine(&model)
             .map_err(|e| ErrorMessage::from_model_error(&e))?
     } else {
-        let selection = state.manager().select_image_edit_engine(&model, input_count)
+        let selection = state.models().select_image_edit_engine(&model, input_count)
             .map_err(|e| ErrorMessage::from_model_error(&e))?
             .ok_or_else(|| ErrorMessage::from_http_error(ErrorClass::InvalidRequest, HttpError {
                 code: StatusCode::BAD_REQUEST.as_u16(),
@@ -6380,14 +6380,14 @@ async fn videos(
 
     // Get the model name from the request (video generation model)
     let model = request.model.clone();
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.models().metric_model_for(&model).to_string();
 
     // Create http_queue_guard early - tracks time waiting to be processed
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
     // Get the video generation engine
     let engine = state
-        .manager()
+        .models()
         .get_videos_engine(&model)
         .map_err(|e| ErrorMessage::from_model_error(&e))?;
 
@@ -6512,12 +6512,12 @@ async fn video_stream(
     let request_id = get_or_create_request_id(&headers);
     let request = context_from_headers(request, request_id, &headers)?;
     let model = request.model.clone();
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.models().metric_model_for(&model).to_string();
 
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
     let engine = state
-        .manager()
+        .models()
         .get_videos_engine(&model)
         .map_err(|e| ErrorMessage::from_model_error(&e))?;
 
@@ -6738,7 +6738,7 @@ async fn handler_audio_speech(
     // a ready model exists.
     let model = request.model.clone().unwrap_or_else(|| {
         state
-            .manager()
+            .models()
             .serving_ready_display_names()
             .into_iter()
             .next()
@@ -6753,7 +6753,7 @@ async fn handler_audio_speech(
     // its primary before it reaches routing, metrics, or the engine request.
     // Readiness is published per primary name, and every other alias-bearing
     // surface keeps the request model consistent with that name.
-    let model = state.manager().resolve_canonical_name(&model);
+    let model = state.models().resolve_canonical_name(&model);
     request.model = Some(model.clone());
 
     let context = request.context();
@@ -6761,7 +6761,7 @@ async fn handler_audio_speech(
         context,
         Some(state.metrics_clone()),
         CancellationLabels {
-            model: state.manager().metric_model_for(&model).to_string(),
+            model: state.models().metric_model_for(&model).to_string(),
             endpoint: Endpoint::Audios.to_string(),
             request_type: if streams_audio_chunks {
                 "stream"
@@ -6805,12 +6805,12 @@ async fn audio_speech(
     mut stream_handle: ConnectionHandle,
 ) -> Result<Response, ErrorResponse> {
     let request_id = request.id().to_string();
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.models().metric_model_for(&model).to_string();
 
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
     let engine = state
-        .manager()
+        .models()
         .get_audios_engine(&model)
         .map_err(|e| ErrorMessage::from_model_error(&e))?;
 

@@ -196,7 +196,7 @@ impl Frontend {
             .enable_chat_endpoints(true)
             .build()
             .unwrap();
-        let manager = service.state().manager_clone();
+        let manager = service.model_manager_clone();
         let cancel = CancellationToken::new();
         let stream = drt
             .discovery()

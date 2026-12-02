@@ -1940,8 +1940,8 @@ pub mod kserve_test {
             .build()
             .unwrap();
 
-        let state = service.state_clone();
-        let manager = state.manager();
+        let catalog = service.model_manager_clone();
+        let manager = catalog.as_ref();
 
         // Register completion model
         let mut card = ModelDeploymentCard::with_name_only("test_model");

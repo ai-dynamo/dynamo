@@ -38,19 +38,19 @@ impl FrontendExtensionContext {
     }
 
     pub fn has_any_ready_model(&self) -> bool {
-        self.state.manager().has_any_ready_model()
+        self.state.models().has_any_ready_model()
     }
 
     pub fn is_model_ready_to_serve(&self, model: &str) -> bool {
-        self.state.manager().is_model_ready_to_serve(model)
+        self.state.models().is_model_ready_to_serve(model)
     }
 
     pub fn model_display_names(&self) -> HashSet<String> {
-        self.state.manager().model_display_names()
+        self.state.models().model_display_names()
     }
 
     pub fn serving_ready_display_names(&self) -> HashSet<String> {
-        self.state.manager().serving_ready_display_names()
+        self.state.models().serving_ready_display_names()
     }
 }
 

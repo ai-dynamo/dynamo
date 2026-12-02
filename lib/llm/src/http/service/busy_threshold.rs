@@ -41,7 +41,7 @@
 //! {"thresholds": [{"model": "llama-3-70b", "active_decode_blocks_threshold": 0.85, "active_prefill_tokens_threshold": 1000, "active_prefill_tokens_threshold_frac": 0.8}]}
 //! ```
 
-use super::{RouteDoc, service_v2};
+use super::RouteDoc;
 use crate::discovery::ModelManager;
 use axum::{
     Json, Router,
@@ -120,14 +120,11 @@ async fn json_error_middleware(request: Request, next: Next) -> Response {
     }
 }
 
-pub fn busy_threshold_router(
-    state: Arc<service_v2::State>,
+pub(crate) fn busy_threshold_router(
+    manager: Arc<ModelManager>,
     path: Option<String>,
 ) -> (Vec<RouteDoc>, Router) {
-    router(
-        state.manager_clone(),
-        path.as_deref().unwrap_or("/busy_threshold"),
-    )
+    router(manager, path.as_deref().unwrap_or("/busy_threshold"))
 }
 
 pub(super) fn router(manager: Arc<ModelManager>, base_path: &str) -> (Vec<RouteDoc>, Router) {

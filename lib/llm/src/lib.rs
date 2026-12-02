@@ -16,6 +16,7 @@ pub mod entrypoint;
 pub mod first_token;
 pub mod fpm_publisher;
 pub mod fpm_trace;
+pub(crate) mod frontend_input;
 mod frontend_load;
 pub mod grpc;
 pub mod http;

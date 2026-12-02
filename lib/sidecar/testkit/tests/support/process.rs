@@ -232,7 +232,7 @@ impl Frontend {
             .unwrap();
         let watcher = Arc::new(ModelWatcher::new(
             env.runtime.clone(),
-            service.state().manager_clone(),
+            service.model_manager_clone(),
             RouterConfig {
                 router_mode: RouterMode::RoundRobin,
                 ..Default::default()

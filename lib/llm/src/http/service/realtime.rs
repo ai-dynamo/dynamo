@@ -551,7 +551,7 @@ where
             .await;
             continue;
         };
-        match state.manager().get_realtime_engine(model_name) {
+        match state.models().get_realtime_engine(model_name) {
             Ok(engine) => return Some((engine, session_update)),
             Err(ModelManagerError::ModelNotFound(_)) => {
                 send_error_event(

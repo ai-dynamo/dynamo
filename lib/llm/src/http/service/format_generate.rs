@@ -82,12 +82,12 @@ struct GenerateRoute {
 }
 
 fn canonical_generate_models(
-    manager: &crate::discovery::ModelManager,
+    catalog: &crate::frontend_input::Models,
     models: Vec<String>,
 ) -> Vec<String> {
     models
         .into_iter()
-        .map(|model| manager.resolve_canonical_name(&model))
+        .map(|model| catalog.resolve_canonical_name(&model))
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -294,12 +294,12 @@ async fn handler(
     drop(body);
     let capability = format.capability();
     let model = match model {
-        Some(model) => Ok(state.manager().resolve_canonical_name(&model)),
+        Some(model) => Ok(state.models().resolve_canonical_name(&model)),
         None => {
             let mut models = canonical_generate_models(
-                state.manager(),
+                state.models(),
                 state
-                    .manager()
+                    .models()
                     .list_generate_models_for_capability(capability),
             );
             match models.len() {
@@ -315,7 +315,7 @@ async fn handler(
     let metric_model = model
         .as_ref()
         .ok()
-        .map(|model| state.manager().metric_model_for(model))
+        .map(|model| state.models().metric_model_for(model))
         .unwrap_or(crate::discovery::UNKNOWN_METRIC_MODEL);
     let tracker = Arc::new(RequestTracker::new());
     tracker.record_isl(input_tokens, None);
@@ -370,7 +370,7 @@ async fn handler(
         return reject(adapt_openai_error(format, response));
     }
     let selection = match state
-        .manager()
+        .models()
         .get_generate_engine_for_capability_with_routing(&model, capability)
     {
         Ok(selection) => selection,
@@ -415,7 +415,7 @@ async fn handler(
             Err(response) => return reject(adapt_openai_error(format, response)),
         };
     let cancellation_labels = CancellationLabels {
-        model: state.manager().metric_model_for(&model).to_string(),
+        model: state.models().metric_model_for(&model).to_string(),
         endpoint: dynamo_metrics::request::Endpoint::Generate.to_string(),
         request_type: if streaming { "streaming" } else { "unary" }.to_string(),
     };

@@ -236,8 +236,7 @@ async fn start_audio_service(
         .unwrap();
     let card = ModelDeploymentCard::with_name_only("audio-model");
     service
-        .state_clone()
-        .manager()
+        .model_manager()
         .add_audios_model("audio-model", card.mdcsum(), engine)
         .unwrap();
 
@@ -685,7 +684,8 @@ async fn test_http_service() {
         .build()
         .unwrap();
     let state = service.state_clone();
-    let manager = state.manager();
+    let catalog = service.model_manager_clone();
+    let manager = catalog.as_ref();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -1042,10 +1042,11 @@ async fn test_draining_http1_rejection_closes_keepalive_without_cutting_admitted
             .build()
             .unwrap();
         let state = service.state_clone();
+        let catalog = service.model_manager_clone();
         let release = Arc::new(tokio::sync::Notify::new());
         let card = ModelDeploymentCard::with_name_only("drain-model");
-        state
-            .manager()
+        catalog
+            .as_ref()
             .add_chat_completions_model(
                 "drain-model",
                 card.mdcsum(),
@@ -1136,7 +1137,7 @@ async fn test_sse_keep_alive_emits_comments_during_idle_stream() {
         .sse_keep_alive(std::time::Duration::from_millis(25))
         .build()
         .unwrap();
-    let state = service.state_clone();
+    let catalog = service.model_manager_clone();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -1145,8 +1146,8 @@ async fn test_sse_keep_alive_emits_comments_during_idle_stream() {
 
     let first_token_gate = Arc::new(tokio::sync::Notify::new());
     let card = ModelDeploymentCard::with_name_only("idle-stream-model");
-    state
-        .manager()
+    catalog
+        .as_ref()
         .add_chat_completions_model(
             "idle-stream-model",
             card.mdcsum(),
@@ -1380,8 +1381,8 @@ async fn test_client_disconnect_cancellation_unary() {
         .port(port)
         .build()
         .unwrap();
-    let state = service.state_clone();
-    let manager = state.manager();
+    let catalog = service.model_manager_clone();
+    let manager = catalog.as_ref();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -1445,8 +1446,8 @@ async fn test_client_disconnect_cancellation_streaming() {
         .port(port)
         .build()
         .unwrap();
-    let state = service.state_clone();
-    let manager = state.manager();
+    let catalog = service.model_manager_clone();
+    let manager = catalog.as_ref();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -1515,8 +1516,8 @@ async fn test_request_id_annotation() {
         .port(port)
         .build()
         .unwrap();
-    let state = service.state_clone();
-    let manager = state.manager();
+    let catalog = service.model_manager_clone();
+    let manager = catalog.as_ref();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -1692,7 +1693,7 @@ async fn test_concurrent_requests_with_shared_client_request_id() {
         .enable_anthropic_endpoints(true)
         .build()
         .unwrap();
-    let state = service.state_clone();
+    let catalog = service.model_manager_clone();
     let token = CancellationToken::new();
     let cancel_token = token.clone();
     let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
@@ -1714,8 +1715,8 @@ async fn test_concurrent_requests_with_shared_client_request_id() {
         .link_terminal(frontend)
         .unwrap();
     let card = ModelDeploymentCard::with_name_only(MODEL);
-    state
-        .manager()
+    catalog
+        .as_ref()
         .add_chat_completions_model(MODEL, card.mdcsum(), pipeline)
         .unwrap();
 
@@ -1807,8 +1808,8 @@ async fn test_model_ready_endpoint() {
         .enable_chat_endpoints(true)
         .build()
         .unwrap();
-    let state = service.state_clone();
-    let manager = state.manager();
+    let catalog = service.model_manager_clone();
+    let manager = catalog.as_ref();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -1916,8 +1917,8 @@ async fn test_model_ready_endpoint_non_displayable_shadow() {
         .enable_chat_endpoints(true)
         .build()
         .unwrap();
-    let state = service.state_clone();
-    let manager = state.manager();
+    let catalog = service.model_manager_clone();
+    let manager = catalog.as_ref();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -1979,8 +1980,8 @@ async fn test_nvext_disabled_strips_request_and_response() {
         .port(port)
         .build()
         .unwrap();
-    let state = service.state_clone();
-    let manager = state.manager();
+    let catalog = service.model_manager_clone();
+    let manager = catalog.as_ref();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -2049,8 +2050,8 @@ async fn test_streaming_responses_returns_4xx_on_backend_invalid_argument() {
         ))
         .build()
         .unwrap();
-    let state = service.state_clone();
-    let manager = state.manager();
+    let catalog = service.model_manager_clone();
+    let manager = catalog.as_ref();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -2130,7 +2131,7 @@ async fn post_streaming_with_check(
         .streaming_backend_error_check(check)
         .build()
         .unwrap();
-    let state = service.state_clone();
+    let catalog = service.model_manager_clone();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -2141,12 +2142,12 @@ async fn post_streaming_with_check(
     let engine = Arc::new(InvalidArgumentEngine {
         delay: BACKEND_ERROR_DELAY,
     });
-    state
-        .manager()
+    catalog
+        .as_ref()
         .add_chat_completions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine.clone())
         .unwrap();
-    state
-        .manager()
+    catalog
+        .as_ref()
         .add_completions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine)
         .unwrap();
 
@@ -2194,7 +2195,7 @@ async fn test_streaming_chat_until_first_event_holds_status_for_first_item() {
         .streaming_backend_error_check(BackendErrorCheck::UntilFirstEvent)
         .build()
         .unwrap();
-    let state = service.state_clone();
+    let catalog = service.model_manager_clone();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -2203,8 +2204,8 @@ async fn test_streaming_chat_until_first_event_holds_status_for_first_item() {
 
     let first_token_gate = Arc::new(tokio::sync::Notify::new());
     let card = ModelDeploymentCard::with_name_only("gated-model");
-    state
-        .manager()
+    catalog
+        .as_ref()
         .add_chat_completions_model(
             "gated-model",
             card.mdcsum(),
@@ -2387,6 +2388,7 @@ async fn start_anthropic_first_event_service(
         .build()
         .unwrap();
     let state = service.state_clone();
+    let catalog = service.model_manager_clone();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -2396,8 +2398,8 @@ async fn start_anthropic_first_event_service(
 
     let metrics = state.metrics_clone();
     let card = ModelDeploymentCard::with_name_only(DELAYED_ERROR_MODEL);
-    state
-        .manager()
+    catalog
+        .as_ref()
         .add_chat_completions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine)
         .unwrap();
 
@@ -2654,6 +2656,7 @@ async fn assert_pre_commit_disconnect_is_recorded_once(on_kill: OnKill) {
         .build()
         .unwrap();
     let state = service.state_clone();
+    let catalog = service.model_manager_clone();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -2663,8 +2666,8 @@ async fn assert_pre_commit_disconnect_is_recorded_once(on_kill: OnKill) {
     let metrics = state.metrics_clone();
     let card = ModelDeploymentCard::with_name_only(MODEL);
     let engine = Arc::new(SilentEngine::new(on_kill));
-    state
-        .manager()
+    catalog
+        .as_ref()
         .add_chat_completions_model(MODEL, card.mdcsum(), engine.clone())
         .unwrap();
 
@@ -2843,7 +2846,7 @@ async fn test_batch_preflight_error_kills_sibling_prompts() {
         .streaming_backend_error_check(BackendErrorCheck::UntilFirstEvent)
         .build()
         .unwrap();
-    let state = service.state_clone();
+    let catalog = service.model_manager_clone();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -2852,8 +2855,8 @@ async fn test_batch_preflight_error_kills_sibling_prompts() {
 
     let card = ModelDeploymentCard::with_name_only(MODEL);
     let engine = Arc::new(BatchSiblingEngine::new());
-    state
-        .manager()
+    catalog
+        .as_ref()
         .add_completions_model(MODEL, card.mdcsum(), engine.clone())
         .unwrap();
 
@@ -3001,13 +3004,14 @@ async fn test_audio_speech_alias_meters_under_primary_model() {
         .enable_model_endpoint(EndpointType::Audios, true)
         .unwrap();
     let state = service.state_clone();
+    let catalog = service.model_manager_clone();
     let card = ModelDeploymentCard::with_name_only(PRIMARY);
-    state
-        .manager()
+    catalog
+        .as_ref()
         .add_audios_model(PRIMARY, card.mdcsum(), engine.clone())
         .unwrap();
     // Audio requests resolve an alias through its primary model registration.
-    assert!(state.manager().register_alias(ALIAS, PRIMARY));
+    assert!(catalog.as_ref().register_alias(ALIAS, PRIMARY));
 
     let token = CancellationToken::new();
     let task = service.spawn_with_listener(token.clone(), listener).await;
@@ -3118,8 +3122,8 @@ async fn test_audio_speech_speed_out_of_range_returns_400() {
         .enable_model_endpoint(dynamo_model_card::endpoint_type::EndpointType::Audios, true)
         .unwrap();
 
-    let state = service.state_clone();
-    let manager = state.manager();
+    let catalog = service.model_manager_clone();
+    let manager = catalog.as_ref();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -3223,7 +3227,8 @@ async fn test_audio_speech_backend_invalid_argument_returns_4xx() {
         .unwrap();
 
     let state = service.state_clone();
-    let manager = state.manager();
+    let catalog = service.model_manager_clone();
+    let manager = catalog.as_ref();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -3331,7 +3336,8 @@ async fn test_audio_speech_failed_status_meters_as_client_error() {
         .unwrap();
 
     let state = service.state_clone();
-    let manager = state.manager();
+    let catalog = service.model_manager_clone();
+    let manager = catalog.as_ref();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -3488,7 +3494,8 @@ async fn test_pooling_family_validation_errors_are_metered() {
         .unwrap();
 
     let state = service.state_clone();
-    let manager = state.manager();
+    let catalog = service.model_manager_clone();
+    let manager = catalog.as_ref();
 
     let token = CancellationToken::new();
     let cancel_token = token.clone();
@@ -3670,8 +3677,7 @@ async fn start_images_service(
         .unwrap();
     let card = ModelDeploymentCard::with_name_only("image-model");
     service
-        .state_clone()
-        .manager()
+        .model_manager()
         .add_images_model("image-model", card.mdcsum(), engine)
         .unwrap();
 
@@ -3782,8 +3788,7 @@ async fn test_videos_non_positive_counts_return_400() {
         .unwrap();
     let card = ModelDeploymentCard::with_name_only("video-model");
     service
-        .state_clone()
-        .manager()
+        .model_manager()
         .add_videos_model(
             "video-model",
             card.mdcsum(),
@@ -4055,6 +4060,7 @@ async fn check_reject_media_openai(status: StatusCode) {
         .build()
         .unwrap();
     let state = service.state_clone();
+    let catalog = service.model_manager_clone();
     let token = CancellationToken::new();
     let cancel_token = token.clone();
     let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
@@ -4073,8 +4079,8 @@ async fn check_reject_media_openai(status: StatusCode) {
         .unwrap();
     let checksum = card.mdcsum().to_string();
     let engine = Arc::new(NvExtCaptureEngine::default());
-    state
-        .manager()
+    catalog
+        .as_ref()
         .add_chat_completions_model_with_card("text-only", &checksum, card, engine.clone())
         .unwrap();
 
@@ -4197,8 +4203,8 @@ async fn check_reject_media_openai(status: StatusCode) {
         .chain(responses_image_cases)
         .chain([tool_image_case])
     {
-        let metric_model = state
-            .manager()
+        let metric_model = catalog
+            .as_ref()
             .metric_model_for(request["model"].as_str().unwrap())
             .to_string();
         let endpoint = if path == "/v1/responses" {
@@ -4327,6 +4333,7 @@ async fn check_reject_media_anthropic(status: StatusCode) {
         .build()
         .unwrap();
     let state = service.state_clone();
+    let catalog = service.model_manager_clone();
     let token = CancellationToken::new();
     let cancel_token = token.clone();
     let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
@@ -4341,11 +4348,11 @@ async fn check_reject_media_anthropic(status: StatusCode) {
         .unwrap();
     let checksum = card.mdcsum().to_string();
     let engine = Arc::new(NvExtCaptureEngine::default());
-    state
-        .manager()
+    catalog
+        .as_ref()
         .add_chat_completions_model_with_card("text-only", &checksum, card, engine.clone())
         .unwrap();
-    let metric_model = state.manager().metric_model_for("text-only").to_string();
+    let metric_model = catalog.as_ref().metric_model_for("text-only").to_string();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -4552,7 +4559,7 @@ impl ImageOmissionService {
             .enable_anthropic_endpoints(true)
             .build()
             .unwrap();
-        let state = service.state_clone();
+        let catalog = service.model_manager_clone();
         let engine = Arc::new(NvExtCaptureEngine::default());
         for (name, modalities) in [
             ("text-only", Some(vec!["text"])),
@@ -4566,8 +4573,8 @@ impl ImageOmissionService {
                     .unwrap();
             }
             let checksum = card.mdcsum().to_string();
-            state
-                .manager()
+            catalog
+                .as_ref()
                 .add_chat_completions_model_with_card(name, &checksum, card, engine.clone())
                 .unwrap();
         }

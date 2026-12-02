@@ -251,7 +251,7 @@ async fn handle_request(
         .max()
         .unwrap_or_default();
     let selection = match state
-        .manager()
+        .models()
         .get_systemone_execution_selection(&request.model, required_candidates)
     {
         Ok(selection) => selection,
@@ -336,7 +336,7 @@ async fn handle_request(
     };
 
     let metrics = state.metrics_clone();
-    let metric_model = state.manager().metric_model_for(&selection.canonical_model);
+    let metric_model = state.models().metric_model_for(&selection.canonical_model);
     metrics.observe_systemone_phase(
         metric_model,
         SystemOnePhase::Preflight,
@@ -353,7 +353,7 @@ async fn handle_request(
     let parent_context = parent.context();
     let cancellation_labels = CancellationLabels {
         model: state
-            .manager()
+            .models()
             .metric_model_for(&selection.canonical_model)
             .to_string(),
         endpoint: metric_endpoint(dialect).to_string(),

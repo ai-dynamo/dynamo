@@ -86,7 +86,7 @@ async fn native_parse_errors_match_the_original_http_contract() {
                 request.body(body).unwrap()
             };
             let expected = legacy_rejection(request(), is_sglang).await;
-            let (_, router) = format_generate::router(state(), None, format.clone());
+            let (_, router) = format_generate::router(state().state, None, format.clone());
             let actual = router.oneshot(request()).await.unwrap();
             assert_eq!(
                 actual.status(),
@@ -113,7 +113,7 @@ async fn native_parse_errors_match_the_original_http_contract() {
                 assert_eq!(actual, expected);
             }
         }
-        let (_, router) = format_generate::router(state(), None, format);
+        let (_, router) = format_generate::router(state().state, None, format);
         let response = router
             .oneshot(
                 Request::put("/generate")
@@ -256,7 +256,7 @@ async fn early_vllm_failures_keep_metrics_and_readiness_precedence() {
         }
         assert_eq!(
             state.metrics_clone().get_request_counter(
-                state.manager().metric_model_for("test-model"),
+                state.catalog.metric_model_for("test-model"),
                 &Endpoint::Generate,
                 &RequestType::Unary,
                 &Status::Error,

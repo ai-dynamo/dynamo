@@ -90,7 +90,7 @@ pub async fn tensor_response_stream(
 
     // todo - error handling should be more robust
     let engine = state
-        .manager()
+        .models()
         .get_tensor_engine(model)
         .map_err(|e| match e {
             crate::discovery::ModelManagerError::ModelUnavailable(_) => {

@@ -11,6 +11,7 @@ use crate::http::service::service_v2 as http_service;
 use dynamo_metrics::request::Metrics;
 
 use crate::discovery::ModelManager;
+use crate::frontend_input::{FrontendHandle, Models};
 use anyhow::Result;
 use derive_builder::Builder;
 use dynamo_frontend_protocols::tensor::{NvCreateTensorRequest, NvCreateTensorResponse};
@@ -93,7 +94,7 @@ use prost::Message;
 /// gRPC service state - shares metrics with HTTP service for unified metrics collection
 pub struct State {
     metrics: Arc<Metrics>,
-    manager: Arc<ModelManager>,
+    models: Models,
 }
 
 #[derive(Default, Builder)]
@@ -120,20 +121,24 @@ impl State {
         self.metrics.clone()
     }
 
-    pub fn manager(&self) -> &ModelManager {
-        Arc::as_ref(&self.manager)
+    /// The models this service serves. Read-only: the owner of the service fills
+    /// the catalog through [`KserveService::model_manager`].
+    pub(crate) fn models(&self) -> &Models {
+        &self.models
     }
 
-    pub fn manager_clone(&self) -> Arc<ModelManager> {
-        self.manager.clone()
+    /// The catalog, for a test that plays the owner of the service.
+    #[cfg(test)]
+    pub(crate) fn manager(&self) -> &ModelManager {
+        self.models.catalog()
     }
 
     fn is_tensor_model(&self, model: &String) -> bool {
-        self.manager.list_tensor_models().contains(model)
+        self.models.list_tensor_models().contains(model)
     }
 
     fn is_completions_model(&self, model: &String) -> bool {
-        self.manager.list_completions_models().contains(model)
+        self.models.list_completions_models().contains(model)
     }
 }
 
@@ -142,9 +147,11 @@ impl StateBuilder {
         let config = self.build_internal()?;
 
         Ok(State {
-            manager: config
-                .manager
-                .unwrap_or_else(|| Arc::new(ModelManager::new())),
+            models: Models::new(
+                config
+                    .manager
+                    .unwrap_or_else(|| Arc::new(ModelManager::new())),
+            ),
             metrics: config
                 .metrics
                 .unwrap_or_else(|| Arc::new(Metrics::default())),
@@ -157,8 +164,12 @@ pub struct KserveService {
     // The state we share with every request handler
     state: Arc<State>,
 
-    // HTTP service for metrics endpoint
-    http_service: http_service::HttpService,
+    // The catalog, when this service created its own frontend state. A frontend
+    // host keeps the catalog to itself.
+    owner_catalog: Option<Arc<ModelManager>>,
+
+    // HTTP service for the metrics endpoint, when no frontend host serves it
+    http_service: Option<http_service::HttpService>,
 
     port: u16,
     host: String,
@@ -167,6 +178,23 @@ pub struct KserveService {
     // gRPC server tuning configuration
     grpc_tuning: GrpcTuningConfig,
 }
+
+/// A [`KserveService`] that a frontend host built.
+///
+/// The host owns the model catalog and serves the system routes, so this type
+/// gives no way to reach either: it only serves gRPC.
+pub(crate) struct HostedKserveService(KserveService);
+
+impl HostedKserveService {
+    /// Serve until `cancel_token` is cancelled.
+    pub(crate) async fn run(&self, cancel_token: CancellationToken) -> Result<()> {
+        self.0.run(cancel_token).await
+    }
+}
+
+/// A hosted service is only reachable as a [`HostedKserveService`], which does
+/// not expose the catalog accessors.
+const HOSTED_HAS_NO_CATALOG: &str = "only a service without a frontend host exposes its catalog";
 
 #[derive(Clone, Builder)]
 #[builder(pattern = "owned", build_fn(private, name = "build_internal"))]
@@ -204,6 +232,13 @@ pub struct KserveServiceConfig {
 
     /// gRPC server tuning configuration.
     /// Default: GrpcTuningConfig::from_env() - reads from environment variables with fallback to defaults.
+    /// The frontend state this service serves from, when a frontend host owns it.
+    /// The host then serves the system routes, and this service does not read
+    /// `http_metrics_port`, `http_metrics_host`, `metrics_prefix`,
+    /// `http_cancel_token`, `runtime` or `namespace`.
+    #[builder(default = "None", private)]
+    frontend: Option<Arc<FrontendHandle>>,
+
     #[builder(default = "GrpcTuningConfig::from_env()")]
     grpc_tuning: GrpcTuningConfig,
 }
@@ -221,12 +256,22 @@ impl KserveService {
         Arc::as_ref(&self.state)
     }
 
+    /// The catalog this service serves from, for whoever built the service to
+    /// fill. Request handlers only read it.
     pub fn model_manager(&self) -> &ModelManager {
-        self.state().manager()
+        self.owner_catalog.as_deref().expect(HOSTED_HAS_NO_CATALOG)
     }
 
+    /// A shared handle to [`Self::model_manager`].
+    pub fn model_manager_clone(&self) -> Arc<ModelManager> {
+        self.owner_catalog.clone().expect(HOSTED_HAS_NO_CATALOG)
+    }
+
+    /// The HTTP service that serves the system routes of this service.
     pub fn http_service(&self) -> &http_service::HttpService {
-        &self.http_service
+        self.http_service
+            .as_ref()
+            .expect("only a service without a frontend host serves its system routes")
     }
 
     pub async fn spawn(&self, cancel_token: CancellationToken) -> JoinHandle<Result<()>> {
@@ -274,6 +319,17 @@ impl KserveService {
 }
 
 impl KserveServiceConfigBuilder {
+    /// Build a service on the state of a frontend host, which also serves the
+    /// system routes. The service does not read `http_metrics_port`,
+    /// `http_metrics_host`, `metrics_prefix`, `http_cancel_token`, `runtime` or
+    /// `namespace`.
+    pub(crate) fn build_hosted(
+        self,
+        frontend: Arc<FrontendHandle>,
+    ) -> Result<HostedKserveService, anyhow::Error> {
+        Ok(HostedKserveService(self.frontend(Some(frontend)).build()?))
+    }
+
     pub fn build(self) -> Result<KserveService, anyhow::Error> {
         let config: KserveServiceConfig = self.build_internal()?;
         anyhow::ensure!(
@@ -281,9 +337,27 @@ impl KserveServiceConfigBuilder {
             "RL worker discovery is not supported by the KServe gRPC frontend"
         );
 
-        // Create HTTP service with only non-inference endpoints (metrics, health, models list)
-        // This provides the metrics endpoint, the shared metrics object, and the
-        // frontend load publisher.
+        // A frontend host owns the catalog, the metrics and the system routes, and
+        // serves those routes itself.
+        if let Some(frontend) = config.frontend {
+            let state = Arc::new(State {
+                models: frontend.models().clone(),
+                metrics: frontend.request_metrics().clone(),
+            });
+            return Ok(KserveService {
+                state,
+                owner_catalog: None,
+                http_service: None,
+                port: config.port,
+                host: config.host,
+                request_template: config.request_template,
+                grpc_tuning: config.grpc_tuning,
+            });
+        }
+
+        // Without a host, create an HTTP service with only non-inference endpoints
+        // (metrics, health, models list). This provides the metrics endpoint, the
+        // shared metrics object, and the frontend load publisher.
         // With a runtime, attach the HTTP service's registry to the DRT tree,
         // as the HTTP frontend does, so OTLP exports the frontend families
         // that /metrics serves.
@@ -306,17 +380,17 @@ impl KserveServiceConfigBuilder {
             .enable_anthropic_endpoints(false)
             .build()?;
 
-        // Share the HTTP service's model manager and metrics object with gRPC state
-        let state = Arc::new(
-            State::builder()
-                .manager(http_service.state().manager_clone())
-                .metrics(http_service.state().metrics_clone())
-                .build()?,
-        );
+        // Share the HTTP service's model catalog and metrics object with gRPC state
+        let frontend = http_service.frontend();
+        let state = Arc::new(State {
+            models: frontend.models().clone(),
+            metrics: frontend.request_metrics().clone(),
+        });
 
         Ok(KserveService {
             state,
-            http_service,
+            owner_catalog: Some(http_service.model_manager_clone()),
+            http_service: Some(http_service),
             port: config.port,
             host: config.host,
             request_template: config.request_template,
@@ -684,7 +758,7 @@ impl GrpcInferenceService for KserveService {
         &self,
         request: Request<ModelMetadataRequest>,
     ) -> Result<Response<ModelMetadataResponse>, Status> {
-        let cards = self.state.manager().get_model_cards();
+        let cards = self.state.models().get_model_cards();
         let request_model_name = &request.into_inner().name;
         if let Some(card) = cards
             .into_iter()
@@ -819,7 +893,7 @@ impl GrpcInferenceService for KserveService {
         &self,
         request: Request<ModelConfigRequest>,
     ) -> Result<Response<ModelConfigResponse>, Status> {
-        let cards = self.state.manager().get_model_cards();
+        let cards = self.state.models().get_model_cards();
         let request_model_name = &request.into_inner().name;
         if let Some(card) = cards
             .into_iter()
@@ -934,7 +1008,7 @@ impl GrpcInferenceService for KserveService {
         // actually serve an inference request — a registered ModelDeploymentCard
         // is not enough (the WorkerSet is wired up afterwards).
         Ok(Response::new(inference::ServerReadyResponse {
-            ready: self.state.manager().has_any_ready_model(),
+            ready: self.state.models().has_any_ready_model(),
         }))
     }
 
@@ -946,7 +1020,7 @@ impl GrpcInferenceService for KserveService {
         Ok(Response::new(inference::ModelReadyResponse {
             ready: self
                 .state
-                .manager()
+                .models()
                 .is_model_ready_to_serve(request_model_name),
         }))
     }

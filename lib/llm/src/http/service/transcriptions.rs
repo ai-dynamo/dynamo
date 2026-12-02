@@ -219,20 +219,20 @@ async fn audio_transcription(
     let model = match request.model.take() {
         Some(model) => model,
         None => state
-            .manager()
+            .models()
             .list_transcriptions_models()
             .into_iter()
-            .find(|model| state.manager().is_model_ready_to_serve(model))
+            .find(|model| state.models().is_model_ready_to_serve(model))
             .unwrap_or_default(),
     };
     // Gate readiness on the requested name so a 503 quotes back what the caller
     // asked for, then resolve a --served-model-name alias to its primary before
     // it reaches routing, metrics, or the engine request (as /v1/audio/speech does).
     check_model_serving_ready(&state, &model)?;
-    let model = state.manager().resolve_canonical_name(&model);
+    let model = state.models().resolve_canonical_name(&model);
     request.model = Some(model.clone());
 
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.models().metric_model_for(&model).to_string();
     let request_id = get_or_create_request_id(&headers);
     let request = context_from_headers(request, request_id, &headers)?;
     let request_id = request.id().to_string();
@@ -284,7 +284,7 @@ async fn dispatch_audio_transcription(
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
     let request_context = request.context();
     let engine = state
-        .manager()
+        .models()
         .get_transcriptions_engine(&model)
         .map_err(|error| {
             let response = ErrorMessage::from_model_error(&error);

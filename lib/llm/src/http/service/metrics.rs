@@ -266,7 +266,7 @@ impl Collector for ModelServingLoadCollector {
     }
 }
 
-pub(super) fn register_with_model_manager(
+pub(crate) fn register_with_model_manager(
     metrics: &Metrics,
     registry: &Registry,
     manager: Arc<ModelManager>,

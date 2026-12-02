@@ -95,10 +95,7 @@ async fn handle_http(
     };
     let requested_model = request.model.as_str();
     let endpoint = metric_endpoint(request.dialect);
-    let metric_model = state
-        .manager()
-        .metric_model_for(requested_model)
-        .to_string();
+    let metric_model = state.models().metric_model_for(requested_model).to_string();
     let mut guard =
         state
             .metrics_clone()

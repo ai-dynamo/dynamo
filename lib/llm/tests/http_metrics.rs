@@ -425,8 +425,8 @@ async fn test_metrics_with_mock_model() {
             .build()
             .unwrap();
 
-        let state = service.state_clone();
-        let manager = state.manager();
+        let catalog = service.model_manager_clone();
+        let manager = catalog.as_ref();
 
         // Start the HTTP service
         let token = CancellationToken::new();
@@ -532,8 +532,8 @@ async fn test_multimodal_count_metrics_exposed() {
             .build()
             .unwrap();
 
-        let state = service.state_clone();
-        let manager = state.manager();
+        let catalog = service.model_manager_clone();
+        let manager = catalog.as_ref();
 
         let token = CancellationToken::new();
         let cancel_token = token.clone();
@@ -637,8 +637,8 @@ async fn test_unknown_model_uses_sentinel_label() {
             .build()
             .unwrap();
 
-        let state = service.state_clone();
-        let manager = state.manager();
+        let catalog = service.model_manager_clone();
+        let manager = catalog.as_ref();
 
         let token = CancellationToken::new();
         let cancel_token = token.clone();
@@ -761,8 +761,8 @@ async fn assert_non_streaming_observes_metrics_before_preflight(
             .build()
             .unwrap();
 
-        let state = service.state_clone();
-        let manager = state.manager();
+        let catalog = service.model_manager_clone();
+        let manager = catalog.as_ref();
 
         let token = CancellationToken::new();
         let cancel_token = token.clone();
@@ -1056,9 +1056,10 @@ async fn test_frontend_metrics_reach_the_otlp_export_path() {
             .unwrap();
         let own_registry = service.prometheus_registry().clone();
         let state = service.state_clone();
+        let catalog = service.model_manager_clone();
         let card = ModelDeploymentCard::with_name_only("otlpmodel");
-        state
-            .manager()
+        catalog
+            .as_ref()
             .add_chat_completions_model("otlpmodel", card.mdcsum(), Arc::new(MockModelEngine {}))
             .unwrap();
         let (token, task) = spawn_service(service, listener);
@@ -1233,7 +1234,7 @@ mod integration_tests {
 
         let model_watcher = ModelWatcher::new(
             distributed_runtime.clone(),
-            service.state().manager_clone(),
+            service.model_manager_clone(),
             dynamo_model_card::router_config::RouterConfig::default(),
             0,    // migration_limit
             None, // migration_max_seq_len
@@ -1412,7 +1413,7 @@ mod integration_tests {
             // Use ModelWatcher to find and remove the model (following ModelWatcher::handle_delete pattern)
             let watcher = ModelWatcher::new(
                 distributed_runtime.clone(),
-                service.state().manager_clone(),
+                service.model_manager_clone(),
                 dynamo_model_card::router_config::RouterConfig::default(),
                 0, // migration_limit
                 None,

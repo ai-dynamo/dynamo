@@ -83,8 +83,8 @@ async fn boot_service_with_model(model_name: &str) -> (u16, CancellationToken) {
         .build()
         .expect("HttpService build");
 
-    let state = service.state_clone();
-    let manager = state.manager();
+    let catalog = service.model_manager_clone();
+    let manager = catalog.as_ref();
 
     let token = CancellationToken::new();
     let run_token = token.clone();

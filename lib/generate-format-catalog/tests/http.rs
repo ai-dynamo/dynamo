@@ -51,7 +51,7 @@ fn sglang() -> SharedFormat {
 }
 
 async fn respond(
-    state: Arc<service_v2::State>,
+    state: TestState,
     format: SharedFormat,
     engine: dynamo_frontend_protocols::types::openai::generate::GenerateStreamingEngine,
     body: Value,
@@ -63,8 +63,8 @@ async fn respond(
         .insert(format.capability().into(), Value::Bool(true));
     let ws = dynamo_llm::discovery::WorkerSet::new("test".into(), "test".into(), card)
         .with_generate_engine(engine);
-    assert!(state.manager().add_worker_set("test-model", "test", ws));
-    let (_, router) = format_generate::router(state, None, format);
+    assert!(state.catalog.add_worker_set("test-model", "test", ws));
+    let (_, router) = format_generate::router(state.state.clone(), None, format);
     let mut request = Request::post("/generate")
         .body(Body::from(body.to_string()))
         .unwrap();
@@ -73,11 +73,27 @@ async fn respond(
     router.oneshot(request).await.unwrap()
 }
 
-fn state() -> Arc<service_v2::State> {
-    service_v2::HttpService::builder()
-        .build()
-        .unwrap()
-        .state_clone()
+/// The handler state of a service, with the model catalog its owner fills.
+#[derive(Clone)]
+struct TestState {
+    state: Arc<service_v2::State>,
+    catalog: Arc<dynamo_llm::discovery::ModelManager>,
+}
+
+impl std::ops::Deref for TestState {
+    type Target = service_v2::State;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+fn state() -> TestState {
+    let service = service_v2::HttpService::builder().build().unwrap();
+    TestState {
+        state: service.state_clone(),
+        catalog: service.model_manager_clone(),
+    }
 }
 
 async fn json(response: Response) -> Value {
@@ -235,10 +251,7 @@ async fn vllm_format_preserves_binding_terminal_status_and_wire_shape() {
         let hints = bound.request.routing.as_ref().unwrap();
         assert_eq!(hints.dp_rank, Some(3));
         assert_eq!(hints.priority, Some(7));
-        let state = service_v2::HttpService::builder()
-            .build()
-            .unwrap()
-            .state_clone();
+        let state = state();
         let output = LLMEngineOutput {
             token_ids: vec![2, 3],
             finish_reason: (!missing_logprobs).then_some(finish),
@@ -303,10 +316,7 @@ async fn unary_dispatch_joins_chunks_and_maps_stream_errors() {
             serde_json::json!({"error": {"message": "Internal server error"}}),
         ),
     ] {
-        let state = service_v2::HttpService::builder()
-            .build()
-            .unwrap()
-            .state_clone();
+        let state = state();
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             respond(
@@ -338,7 +348,7 @@ async fn custom_codec_renders_raw_and_decoded_request_errors() {
     let format: SharedFormat = Arc::new(SglangFormat::with_codec("custom-errors", Codec));
     for body in [b"{".as_slice(), br#"{"input_ids":"invalid"}"#] {
         for (format, custom) in [(sglang(), false), (format.clone(), true)] {
-            let (_, router) = format_generate::router(state(), None, format);
+            let (_, router) = format_generate::router(state().state, None, format);
             let response = router
                 .oneshot(
                     Request::post("/generate")
@@ -394,8 +404,8 @@ async fn overlapping_public_ids_have_independent_cancellation_contexts() {
         .insert(format.capability().into(), Value::Bool(true));
     let ws = dynamo_llm::discovery::WorkerSet::new("test".into(), "test".into(), card)
         .with_generate_engine(Arc::new(Capture(tx)));
-    assert!(state.manager().add_worker_set("test-model", "test", ws));
-    let (_, router) = format_generate::router(state, None, format);
+    assert!(state.catalog.add_worker_set("test-model", "test", ws));
+    let (_, router) = format_generate::router(state.state.clone(), None, format);
     let request = || {
         Request::post("/generate")
             .header("content-type", "application/json")
@@ -543,8 +553,8 @@ async fn concurrent_requests_sharing_a_client_id_get_their_own_output() {
             .insert(format.capability().into(), Value::Bool(true));
         let ws = dynamo_llm::discovery::WorkerSet::new("test".into(), "test".into(), card)
             .with_generate_engine(pipeline);
-        assert!(state.manager().add_worker_set("test-model", "test", ws));
-        let (_, router) = format_generate::router(state, None, format.clone());
+        assert!(state.catalog.add_worker_set("test-model", "test", ws));
+        let (_, router) = format_generate::router(state.state.clone(), None, format.clone());
         let tokens_key = if format.name() == "sglang" {
             "input_ids"
         } else {

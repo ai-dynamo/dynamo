@@ -452,9 +452,9 @@ async fn handler_anthropic_messages(
 ) -> Result<Response, Response> {
     let (model, streaming) = request.identity();
     let resolved_model = resolve_request_model(&model, template.as_ref());
-    let canonical_model = state.manager().resolve_canonical_name(resolved_model);
+    let canonical_model = state.models().resolve_canonical_name(resolved_model);
     let metric_model = state
-        .manager()
+        .models()
         .metric_model_for(&canonical_model)
         .to_string();
     let mut inflight_guard = state.metrics_clone().create_inflight_guard(
@@ -485,7 +485,7 @@ async fn handler_anthropic_messages(
         }
     }
     let engine_selection = state
-        .manager()
+        .models()
         .get_chat_completions_selection(resolved_model);
     let mut request = request.into_request(&headers).map_err(|error| {
         AnthropicHandlerError::validation(error).into_marked_response(&mut inflight_guard)
@@ -617,7 +617,7 @@ async fn anthropic_messages(
         request.model.clone_from(canonical);
     }
     let model = request.model.clone();
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.models().metric_model_for(&model).to_string();
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
 
     tracing::trace!("Received Anthropic messages request: {:?}", &*request);
@@ -1110,7 +1110,7 @@ async fn handler_count_tokens(
 /// Build a lookup of model display_name -> context_length from model cards.
 fn build_model_context_map(state: &service_v2::State) -> std::collections::HashMap<String, u32> {
     state
-        .manager()
+        .models()
         .get_model_cards()
         .iter()
         .map(|c| (c.display_name.clone(), c.effective_context_length()))
@@ -1154,7 +1154,7 @@ fn resolve_context_window(
     env_override.or_else(|| {
         card_map
             .get(model_name)
-            .or_else(|| card_map.get(&state.manager().resolve_canonical_name(model_name)))
+            .or_else(|| card_map.get(&state.models().resolve_canonical_name(model_name)))
             .map(|&cl| cl as u64)
     })
 }
@@ -1174,7 +1174,7 @@ async fn list_models(
     // Only advertise models whose worker set is complete in at least one
     // namespace, matching the OpenAI `/v1/models` gate. A registered-but-broken
     // deployment (e.g. decode-only with no prefill peer) stays hidden.
-    let models: HashSet<String> = state.manager().serving_ready_display_names();
+    let models: HashSet<String> = state.models().serving_ready_display_names();
     let card_map = build_model_context_map(&state);
     let (cw_override, mot_override) = model_env_overrides();
 
@@ -1253,16 +1253,16 @@ async fn get_model(
     // Strip leading slash from wildcard capture (axum `/{*key}` includes it).
     let model_id = model_id.strip_prefix('/').unwrap_or(&model_id);
 
-    if state.manager().get_committed_model(model_id).is_none()
+    if state.models().get_committed_model(model_id).is_none()
         && let Some(base) = model_id.strip_suffix("/ready")
-        && state.manager().get_committed_model(base).is_some()
+        && state.models().get_committed_model(base).is_some()
     {
         return super::openai::get_model_readiness(&state, base);
     }
 
     super::openai::check_ready(&state)?;
 
-    let models: HashSet<String> = state.manager().model_display_names();
+    let models: HashSet<String> = state.models().model_display_names();
     if !models.contains(model_id) {
         return Err(super::openai::ErrorMessage::model_not_found());
     }

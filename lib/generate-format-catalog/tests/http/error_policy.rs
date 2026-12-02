@@ -176,7 +176,7 @@ async fn native_error_phase_and_nested_chain_compatibility() {
                     assert_eq!(body, expected_body, "{kinds:?}");
                     assert_eq!(
                         state.metrics_clone().get_request_counter(
-                            state.manager().metric_model_for("test-model"),
+                            state.catalog.metric_model_for("test-model"),
                             &Endpoint::Generate,
                             &if streaming {
                                 RequestType::Stream
