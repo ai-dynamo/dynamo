@@ -3,7 +3,6 @@
 
 //! Dispatching queued requests: which lane heads may go now, and the drain that admits them.
 
-use super::refresh::RefreshEnd;
 use super::*;
 
 /// Whether a head's eligible ranks are the class's: no pin, caller allow-list, LoRA, or
@@ -139,14 +138,24 @@ impl<
     P: SequencePublisher + 'static,
     C: WorkerConfigLike + Send + Sync + 'static,
     Sel: WorkerSelector<C> + Send + 'static,
-    RF: OverlapScoresRefresh + Send + Sync + 'static,
-> SchedulerQueueActor<P, C, Sel, RF>
+> SchedulerQueueActor<P, C, Sel>
 {
+    /// Whether the drain is waiting for an overlap refresh to end.
+    fn refresh_is_running(&self) -> bool {
+        self.head_refresher
+            .as_ref()
+            .is_some_and(HeadRefresher::is_running)
+    }
+
     /// Whether a lane head can dispatch now. A hold this asks about still arms the gate's
-    /// recheck, so a newly exposed root is woken at its own deadline.
+    /// recheck, so a newly exposed root is woken at its own deadline. None can while a
+    /// refresh runs, and the drain that follows the refresh asks the heads itself.
     pub(super) fn has_dispatchable_ready_head(&mut self) -> bool {
+        if self.refresh_is_running() {
+            return false;
+        }
         let gate = self.dispatch_gate.get().cloned();
-        self.with_dispatch_pass(gate.as_deref(), Instant::now(), |pending, pass| {
+        self.with_dispatch_pass(gate.as_deref(), Instant::now(), |pending, pass, _| {
             pending
                 .any_ready_head(|class_index, class, queued| pass.check(class_index, class, queued))
         })
@@ -154,12 +163,16 @@ impl<
 
     /// Runs `ask` over the pending queue with a pass that starts here: no class has a room
     /// answer and the full ranks are not recorded yet. The earliest recheck the gate asked
-    /// for during the pass is kept.
+    /// for during the pass is kept. `ask` also gets the queue's refresher, if it has one.
     fn with_dispatch_pass<R>(
         &mut self,
         gate: Option<&dyn DispatchGate>,
         decay_now: Instant,
-        ask: impl FnOnce(&mut PolicyQueue<QueuedRequest>, &mut DispatchPass<'_, P, C>) -> R,
+        ask: impl FnOnce(
+            &mut PolicyQueue<QueuedRequest>,
+            &mut DispatchPass<'_, P, C>,
+            Option<&HeadRefresher>,
+        ) -> R,
     ) -> R {
         let gate_recheck_at = Cell::new(self.gate_recheck_at);
         self.class_room.clear();
@@ -176,7 +189,7 @@ impl<
             class_room: &mut self.class_room,
             decay_now,
         };
-        let result = ask(&mut self.pending, &mut pass);
+        let result = ask(&mut self.pending, &mut pass, self.head_refresher.as_ref());
         self.gate_recheck_at = gate_recheck_at.get();
         result
     }
@@ -185,16 +198,22 @@ impl<
     /// waiting on that worker and every session lane blocked on capacity; a full recheck
     /// re-asks every capacity-blocked lane. Lanes the gate holds are re-asked only when the
     /// gate wakes the actor or its hold timer fires, since capacity alone cannot free them.
-    /// `recheck` widens the scope for the caller's own reason.
-    pub(super) fn recheck_capacity_updates(&mut self, recheck: Option<RecheckScope>) {
+    /// `recheck` widens the scope for the caller's own reason. Returns whether an overlap
+    /// refresh ended since the last call.
+    pub(super) fn recheck_capacity_updates(&mut self, recheck: Option<RecheckScope>) -> bool {
         let drained = self.capacity_updates.drain_into(&mut self.capacity_workers);
+        if drained.refresh_ended
+            && let Some(refresher) = &self.head_refresher
+        {
+            refresher.settle();
+        }
         let mut scope = recheck;
         if drained.gate_recheck {
             scope = Some(RecheckScope::All);
         }
         // Consume hints even when there is no pending work.
         if self.pending.pending_count() == 0 {
-            return;
+            return drained.refresh_ended;
         }
         let mut capacity_all = drained.full_recheck;
         if !capacity_all && scope.is_none() {
@@ -220,114 +239,74 @@ impl<
                 }
             }
         }
-    }
-
-    pub(super) async fn handle_capacity_updates(&mut self, drain_cleanup: bool) {
-        self.expire_due_classes(Instant::now());
-        let cleanup_ready = drain_cleanup && self.drain_cleanup();
-        self.recheck_capacity_updates(cleanup_ready.then_some(RecheckScope::All));
-        if self.pending.pending_count() == 0 {
-            return;
-        }
-        self.drain_ready(None).await;
+        drained.refresh_ended
     }
 
     /// Drains after a change that may free blocked lanes: `recheck` names the lanes to ask
     /// again beyond what the recorded capacity changes call for.
-    pub(super) async fn handle_update(
-        &mut self,
-        reply: Option<CommandReply>,
-        recheck: Option<RecheckScope>,
-    ) {
+    pub(super) fn handle_update(&mut self, recheck: Option<RecheckScope>) {
         self.expire_due_classes(Instant::now());
-        self.recheck_capacity_updates(recheck);
-        self.drain_ready(reply).await;
+        let refresh_ended = self.recheck_capacity_updates(recheck);
+        self.drain_ready(refresh_ended);
     }
 
-    /// Admits ready work until no lane head can dispatch. `reply`, from the command that started
-    /// the drain, is sent before the first refresh await or when the drain ends, never held across
-    /// that await.
-    async fn drain_ready(&mut self, mut reply: Option<CommandReply>) {
+    /// Admits ready work until no lane head can dispatch. It never awaits. The head DRR
+    /// chose refreshes its overlap scores first if they are older than the threshold: it
+    /// stays queued, and the drain ends here and waits until that refresh ends, when the
+    /// pick is made again. `refresh_ended` is whether a refresh ended in this turn.
+    fn drain_ready(&mut self, refresh_ended: bool) {
+        // An empty queue returns before the gate is cloned: every completion wakes the actor.
+        if self.pending.pending_count() == 0 || self.refresh_is_running() {
+            return;
+        }
         // The gate is installed once, before the actor starts.
         let gate = self.dispatch_gate.get().cloned();
         // Continuation draining stays actor-local; never self-send through the
         // bounded command channel while processing an update.
-        loop {
-            if self.pending.pending_count() == 0 {
-                break;
-            }
+        while self.pending.pending_count() > 0 {
             let decay_now = Instant::now();
             // An expired head is rejected here rather than dispatched.
             self.expire_due_classes(decay_now);
             // Load is read after the previous admission booked, so this one sees that
             // reservation. Frees and peer bookings from other tasks can land between
             // two reads, as they can right after the gate.
-            let extracted = self.with_dispatch_pass(gate.as_deref(), decay_now, |pending, pass| {
-                pending.extract_next(|class_index, class, queued| {
-                    pass.check(class_index, class, queued)
-                })
-            });
-            let Some((mut candidate, charge)) = extracted else {
+            let extracted =
+                self.with_dispatch_pass(gate.as_deref(), decay_now, |pending, pass, refresher| {
+                    let check =
+                        |class_index: usize, class: &PolicyClassConfig, queued: &QueuedRequest| {
+                            pass.check(class_index, class, queued)
+                        };
+                    match refresher {
+                        None => pending.extract_next(check),
+                        Some(refresher) => pending.extract_next_if(check, |queued| {
+                            !refresher.holds(queued, decay_now, refresh_ended)
+                        }),
+                    }
+                });
+            let Some((candidate, charge)) = extracted else {
                 break;
             };
-            let snapshot = candidate.snapshot();
             let class_index = candidate.class_index();
-            self.class_counters[class_index].sub(snapshot);
-            let queued = candidate.payload_mut();
-            let mut refreshed = false;
-            let mut released = false;
-            let mut stopping = false;
-            let refreshing = should_refresh_overlap(
-                self.overlap_scores_refresh.is_some(),
-                self.overlap_refresh_after,
-                queued.block_hashes.as_deref(),
-                queued.enqueue_at,
-                decay_now,
-            );
-            if refreshing {
-                if let Some(reply) = reply.take() {
-                    reply.send();
-                }
-                // NOTE: Overlap refresh is bounded by `OVERLAP_REFRESH_TIMEOUT`. We intentionally
-                // accept load crossing the class threshold during this await: busy
-                // thresholds guide admission, not reservation. The candidate's DRR
-                // charge stays unpaid until its admission outcome is known.
-                match self.refresh_candidate(queued, decay_now).await {
-                    RefreshEnd::Finished(Some(snapshot)) => {
-                        refreshed = true;
-                        tracing::debug!(
-                            request_id = queued.request.mode.request_id().unwrap_or("unknown"),
-                            wait_ms = queued.enqueue_at.elapsed().as_millis() as u64,
-                            "refreshed overlap scores after long queue wait"
-                        );
-                        queued.request.overlap = snapshot.overlap;
-                        queued.request.kv_transfer_candidates =
-                            if queued.request.retain_kv_transfer_chain {
-                                snapshot.kv_transfer_candidates
-                            } else {
-                                None
-                            };
-                    }
-                    RefreshEnd::Finished(None) => {}
-                    end => {
-                        tracing::debug!(
-                            request_id = queued.request.mode.request_id().unwrap_or("unknown"),
-                            wait_ms = queued.enqueue_at.elapsed().as_millis() as u64,
-                            outcome = ?end,
-                            "overlap refresh ended unfinished"
-                        );
-                        released = matches!(end, RefreshEnd::Released);
-                        stopping = matches!(end, RefreshEnd::Shutdown);
-                    }
-                }
-                self.turn_prepared.drop_judged_load();
-            }
             let mut queued = candidate.into_payload();
+            // A refresh that ended while the request waited replaces its queued scores.
+            let refreshed = queued.refresh.get_mut().take_scores();
+            let was_refreshed = refreshed.is_some();
+            if let Some(refreshed) = refreshed {
+                tracing::debug!(
+                    request_id = queued.request.mode.request_id().unwrap_or("unknown"),
+                    wait_ms = queued.enqueue_at.elapsed().as_millis() as u64,
+                    "refreshed overlap scores after long queue wait"
+                );
+                queued.request.overlap = refreshed.overlap;
+                queued.request.kv_transfer_candidates = if queued.request.retain_kv_transfer_chain {
+                    refreshed.kv_transfer_candidates
+                } else {
+                    None
+                };
+            }
             // The request selects under the target its dispatch check judged; the gate learns
             // the head left the queue once, here.
-            if let Some(gate) = &gate
-                && !released
-            {
+            if let Some(gate) = &gate {
                 queued.request.affinity_target = queued.affinity_target();
                 let target = queued.gate_target.take();
                 let policy_class = &self.profile.class(class_index).name;
@@ -336,37 +315,23 @@ impl<
                     queued.request.pinned_worker.or(target),
                 );
             }
-            let prepared = self.turn_prepared.take_for(queued.enqueue_turn, refreshed);
-            // The due time can pass during the refresh. Admission checks it again before
-            // selection and before booking or delivery.
-            let admission = if released {
-                Admission::Refused
-            } else if refreshing && queued.due_at.is_some_and(|due_at| due_at <= Instant::now()) {
-                let mut request = queued.request;
-                self.reject_due_time_passed(class_index, &mut request);
-                Admission::Refused
-            } else {
-                tracing::trace!(
-                    policy_class = self.profile.class(class_index).name,
-                    "scheduling request from pending queue"
-                );
-                let context = AdmissionContext {
-                    class_index,
-                    due_at: queued.due_at,
-                    attempt_tx: queued.attempt_tx,
-                    lifecycle_transfer: queued.lifecycle_transfer,
-                };
-                self.admit_one(context, queued.request, Instant::now(), prepared)
+            let prepared = self
+                .turn_prepared
+                .take_for(queued.enqueue_turn, was_refreshed);
+            tracing::trace!(
+                policy_class = self.profile.class(class_index).name,
+                "scheduling request from pending queue"
+            );
+            let context = AdmissionContext {
+                class_index,
+                due_at: queued.due_at,
+                attempt_tx: queued.attempt_tx,
+                lifecycle_transfer: queued.lifecycle_transfer,
             };
+            // Admission checks the due time again before selection and before booking or
+            // delivery.
+            let admission = self.admit_one(context, queued.request, Instant::now(), prepared);
             self.pending.settle(charge, admission != Admission::Refused);
-            self.rearm_class_timer(class_index);
-            // Every sender is gone, so the actor stops next.
-            if stopping {
-                break;
-            }
-        }
-        if let Some(reply) = reply {
-            reply.send();
         }
     }
 }

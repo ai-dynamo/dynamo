@@ -22,10 +22,9 @@ use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use crate::{
     backend::Backend,
-    discovery::{LoadThresholdHandle, RuntimeConfigWatch, WorkerSet},
+    discovery::WorkerSet,
     entrypoint::{self, ChatEngineFactoryCallback},
-    kv_router::plugins::RouterPluginBuilder,
-    kv_router::{EncoderRouter, PrefillRouter, RouterLoadSource, RoutingLoadContext, role_routing},
+    kv_router::{EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, role_routing},
     preprocessor::OpenAIPreprocessor,
     worker_type::WorkerType,
 };
@@ -61,6 +60,10 @@ use dynamo_model_card::{
     model_card::ModelDeploymentCard,
     model_type::{ModelInput, ModelType},
     router_config::RouterConfig,
+};
+use dynamo_state_sync::{
+    load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext},
+    runtime_configs::RuntimeConfigWatch,
 };
 
 use super::readiness::normalize_legacy_prefill_topology;
@@ -484,6 +487,7 @@ impl ModelWatcher {
         let mut worker_set =
             WorkerSet::new(namespace.clone(), spec.mdc_checksum.clone(), card.clone());
         worker_set.set_input_policy(crate::chat_input::ChatInputPolicy::from_card(card));
+        worker_set.set_excludes_images(spec.excludes_images);
         let mut tokenizer = None;
         check_unified_family_tokens(card, &mut tokenizer)?;
         let allocator_trim = worker_set.initialize_allocator_trim_on_teardown();
@@ -499,6 +503,7 @@ impl ModelWatcher {
             generation: spec.generation,
             card: Arc::new(card.clone()),
             admitted_ids,
+            excludes_images: spec.excludes_images,
         });
         worker_set.set_instance_watcher(instance_watcher);
 
@@ -806,6 +811,7 @@ impl ModelWatcher {
                     anyhow::anyhow!("chat pipeline requires preprocessed routing")
                 })?;
                 let chat_engine = if let Some(ref factory) = self.chat_engine_factory {
+                    worker_set.chat_engine_parses_output = true;
                     let routed_engine = routing
                         .build_preprocessed_pipeline(
                             card,
@@ -1270,6 +1276,7 @@ impl ControllerHost for ModelWatcher {
         let mdc_checksum = card.mdcsum().to_string();
         let projection_fingerprint = lora_projection_fingerprint(&card)?;
         let video_contract = qwen_video_contract_digest(&card);
+        let excludes_images = super::worker_set::card_excludes_images(&card);
         Ok(Some(DesiredInstance {
             key: mcid.to_path(),
             mcid,
@@ -1279,6 +1286,7 @@ impl ControllerHost for ModelWatcher {
             mdc_checksum,
             projection_fingerprint,
             video_contract,
+            excludes_images,
         }))
     }
 
@@ -1895,6 +1903,7 @@ mod tests {
             fingerprint: desired.mdc_checksum.clone(),
             generation: 1,
             video_contract: desired.video_contract.clone(),
+            excludes_images: false,
             representative: desired,
         };
         let (admission_tx, admitted) = tokio::sync::watch::channel(vec![worker_id]);
@@ -3118,6 +3127,7 @@ request_classifier:
                 fingerprint: desired.mdc_checksum.clone(),
                 generation: instance as u64 + 1,
                 video_contract: desired.video_contract.clone(),
+                excludes_images: desired.excludes_images,
                 representative: desired,
             };
             let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![worker_id]);
@@ -3264,6 +3274,7 @@ request_classifier:
             mdc_checksum: card.mdcsum().to_string(),
             projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
             video_contract: qwen_video_contract_digest(&card),
+            excludes_images: super::super::worker_set::card_excludes_images(&card),
             card,
             group_key: key.clone(),
         };
@@ -3274,6 +3285,7 @@ request_classifier:
             generation: 1,
             representative: desired.clone(),
             video_contract: desired.video_contract.clone(),
+            excludes_images: desired.excludes_images,
         };
         let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
         let prepared = watcher
@@ -3359,6 +3371,7 @@ request_classifier:
                 mdc_checksum: card.mdcsum().to_string(),
                 projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
                 video_contract: qwen_video_contract_digest(&card),
+                excludes_images: super::super::worker_set::card_excludes_images(&card),
                 card,
                 group_key: key.clone(),
             };
@@ -3369,6 +3382,7 @@ request_classifier:
                 generation: 1,
                 representative: desired.clone(),
                 video_contract: desired.video_contract.clone(),
+                excludes_images: desired.excludes_images,
             };
             let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
             let prepared = watcher
@@ -3584,6 +3598,7 @@ request_classifier:
             mdc_checksum: card.mdcsum().to_string(),
             projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
             video_contract: qwen_video_contract_digest(&card),
+            excludes_images: super::super::worker_set::card_excludes_images(&card),
             card,
             group_key: key.clone(),
         };
@@ -3594,6 +3609,7 @@ request_classifier:
             generation: 1,
             representative: desired,
             video_contract: None,
+            excludes_images: false,
         };
         let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
 
@@ -3631,6 +3647,91 @@ request_classifier:
         let workers = prepared.worker_set.as_ref().unwrap();
         assert!(workers.has_chat_engine());
         assert!(!workers.has_generate_engine());
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn prepare_worker_set_respects_cohort_excludes_images_over_representative_card() {
+        use dynamo_model_card::local_model::runtime_config::SUPPORTED_INPUT_MODALITIES;
+        use dynamo_runtime::{Runtime, distributed::DistributedConfig};
+
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let mut watcher = ModelWatcher::new(
+            drt,
+            Arc::new(ModelManager::new()),
+            RouterConfig::default(),
+            0,
+            None,
+            None,
+            None,
+            Arc::new(Metrics::new_with_prefix(Some(
+                "watcher_cohort_excludes_images_test".to_string(),
+            ))),
+        );
+        watcher.chat_engine_factory = Some(Arc::new(|_, _, _| {
+            Box::pin(async {
+                Ok(Arc::new(UncalledEngine)
+                    as dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine)
+            })
+        }));
+
+        let mcid = ModelCardInstanceId {
+            namespace: "mixed-cohort-ns".to_string(),
+            component: "workers".to_string(),
+            endpoint: "generate".to_string(),
+            instance_id: 1,
+            model_suffix: None,
+        };
+        let mut card = ModelDeploymentCard::with_name_only("mixed-cohort-model");
+        card.model_input = ModelInput::Text;
+        card.model_type = ModelType::Chat;
+        card.runtime_config.runtime_data.insert(
+            SUPPORTED_INPUT_MODALITIES.to_string(),
+            serde_json::json!(["text"]),
+        );
+        assert!(super::super::worker_set::card_excludes_images(&card));
+
+        let endpoint_id = model_card_endpoint_id(&mcid);
+        let key = GroupKey {
+            model_name: card.name().to_string(),
+            worker_set_key: worker_set_key(&endpoint_id, card.model_type, card.worker_type),
+        };
+        let desired = DesiredInstance {
+            key: mcid.to_path(),
+            mcid,
+            endpoint_id,
+            mdc_checksum: card.mdcsum().to_string(),
+            projection_fingerprint: lora_projection_fingerprint(&card).unwrap(),
+            video_contract: qwen_video_contract_digest(&card),
+            excludes_images: true,
+            card,
+            group_key: key.clone(),
+        };
+        // Representative card lists ["text"], but the cohort spec has excludes_images = false
+        // (e.g. a mixed cohort where another worker accepts images or omits the declaration).
+        let spec = GroupSpec {
+            key,
+            mdc_checksum: desired.mdc_checksum.clone(),
+            fingerprint: desired.mdc_checksum.clone(),
+            generation: 1,
+            representative: desired,
+            video_contract: None,
+            excludes_images: false,
+        };
+        let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
+
+        let prepared = watcher
+            .prepare_worker_set(&spec, admission_rx, CancellationToken::new())
+            .await
+            .unwrap();
+        let workers = prepared.worker_set.as_ref().unwrap();
+        assert!(
+            !workers.allows_image_omission(),
+            "mixed cohort must not omit images even when the representative card lists [\"text\"]"
+        );
         runtime.shutdown();
     }
 
@@ -4323,6 +4424,7 @@ request_classifier:
                 fingerprint: desired.mdc_checksum.clone(),
                 generation: index + 1,
                 video_contract: desired.video_contract.clone(),
+                excludes_images: desired.excludes_images,
                 representative: desired.clone(),
             };
             let (_tx, rx) = tokio::sync::watch::channel(vec![worker_id]);
@@ -4363,6 +4465,8 @@ request_classifier:
                 assert!(model.has_chat_engine());
                 assert_eq!(model.has_completions_engine(), completions);
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
+                let (_, parsing_options) = model.get_chat_engine_with_parsing().unwrap();
+                assert!(parsing_options.output_parsed_by_chat_processor);
             } else {
                 let error = prepared
                     .err()
