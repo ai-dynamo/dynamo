@@ -20,6 +20,7 @@ use futures::stream::BoxStream;
 use tokio::sync::watch;
 
 use crate::error::DynamoError;
+pub use crate::nvtx_stages::HandlerStages;
 
 pub use dynamo_frontend_protocols::worker::llm_backend::{
     LLMEngineOutput, LogProbs, TopLogprob, TopLogprobs,
@@ -43,6 +44,7 @@ pub struct GenerateContext {
     inner: Arc<dyn AsyncEngineContext>,
     first_token: Option<FirstTokenNotifier>,
     metadata: BTreeMap<String, String>,
+    nvtx_stages: HandlerStages,
 }
 
 impl GenerateContext {
@@ -54,6 +56,7 @@ impl GenerateContext {
             inner,
             first_token: FirstTokenNotifier::for_request(first_token, None, "", None),
             metadata: BTreeMap::new(),
+            nvtx_stages: HandlerStages::default(),
         }
     }
 
@@ -66,6 +69,7 @@ impl GenerateContext {
             inner,
             first_token: FirstTokenNotifier::for_request(first_token, None, "", None),
             metadata,
+            nvtx_stages: HandlerStages::default(),
         }
     }
 
@@ -79,7 +83,14 @@ impl GenerateContext {
             inner,
             first_token,
             metadata,
+            nvtx_stages: HandlerStages::default(),
         }
+    }
+
+    /// Attach the request's NVTX handler stages. Set by the framework's adapter.
+    pub(crate) fn with_nvtx_stages(mut self, stages: HandlerStages) -> Self {
+        self.nvtx_stages = stages;
+        self
     }
 
     /// Clone the underlying runtime context Arc — for spawned tasks
@@ -112,6 +123,16 @@ impl GenerateContext {
 
     pub fn metadata(&self) -> &BTreeMap<String, String> {
         &self.metadata
+    }
+
+    /// This request's NVTX handler stages (`worker.handler.prepare:<role>`, then
+    /// `worker.engine.first_output:<role>`). The framework opens and closes them, so an
+    /// engine needs no calls. To be precise, call [`HandlerStages::engine_start`] just before
+    /// the request is submitted to the engine, or [`HandlerStages::end_prepare`] with the
+    /// engine's own request id when the stream submits it later. Every method is a no-op
+    /// while NVTX annotations are off.
+    pub fn nvtx_stages(&self) -> &HandlerStages {
+        &self.nvtx_stages
     }
 }
 

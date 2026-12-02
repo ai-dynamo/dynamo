@@ -870,6 +870,8 @@ impl LLMEngine for VllmEngine {
             } else {
                 Some(self.admit_lora_request(&proto_request.lora_name).await?)
             };
+            // After LoRA admission, so its wait counts as prepare.
+            ctx.nvtx_stages().engine_start(None);
             client
                 .generate_stream(proto_request, data_parallel_rank)
                 .await

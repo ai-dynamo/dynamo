@@ -18,11 +18,13 @@ path = "src/main.rs"
 [features]
 # On for the standalone binary. The Python bindings turn them off by default and
 # forward their own opt-in `mm-routing` feature, so the default wheel stays lean.
-default = ["mm-routing", "jemalloc"]
+default = ["mm-routing", "jemalloc", "nvtx"]
 # Resolve the image placeholder token for exact multimodal KV routing.
 mm-routing = ["dynamo-vllm/mm-routing"]
 # jemalloc as the binary's global allocator.
 jemalloc = ["dynamo-sidecar-common/jemalloc"]
+# NVTX ranges for Nsight Systems, off at run time unless DYN_NVTX is set.
+nvtx = ["dynamo-sidecar-common/nvtx"]
 
 [dependencies]
 dynamo-vllm = { workspace = true }

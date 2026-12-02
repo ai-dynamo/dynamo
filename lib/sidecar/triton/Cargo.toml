@@ -15,6 +15,12 @@ description = "Dynamo Triton sidecar: hosts the Triton engines from dynamo-trito
 name = "dynamo-triton-sidecar"
 path = "src/main.rs"
 
+[features]
+# On for the standalone binary, as for the other sidecars, which share its build.
+default = ["nvtx"]
+# NVTX ranges for Nsight Systems, off at run time unless DYN_NVTX is set.
+nvtx = ["dynamo-sidecar-common/nvtx"]
+
 [dependencies]
 dynamo-backend-common = { workspace = true }
 dynamo-runtime = { workspace = true }
