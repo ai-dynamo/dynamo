@@ -157,6 +157,7 @@ async fn run_watcher(
     }
 
     // Create metrics for migration tracking (not exposed via /metrics in gRPC mode)
+    crate::http::service::metrics::install_nvtx_first_token_hook();
     let metrics = Arc::new(Metrics::new_with_prefix(metrics_prefix));
     let mut watch_obj = ModelWatcher::new(
         runtime.clone(),
