@@ -5,8 +5,8 @@ use axum::http::StatusCode;
 
 use dynamo_error::http::{ClientErrorAction, SanitizedError};
 use dynamo_error::{
-    ErrorClass, REQUEST_DEADLINE_EXCEEDED_MESSAGE, request_deadline_exceeded, request_was_cancelled,
-    request_was_rejected, request_was_unavailable,
+    ErrorClass, REQUEST_DEADLINE_EXCEEDED_MESSAGE, request_deadline_exceeded,
+    request_was_cancelled, request_was_rejected, request_was_unavailable,
 };
 use dynamo_metrics::request::ErrorType;
 
