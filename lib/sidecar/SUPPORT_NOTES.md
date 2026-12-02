@@ -18,6 +18,20 @@ Runtime weight updates require the engine to report support for weight updates. 
 
 If an output stream closes early without an error, the sidecar treats the closure as a protocol error. Request migration does not retry this error. See the [shared operational limits](#operational-limits) for migration rules, observability, planning, cache offloading, and shutdown behavior.
 
+### Realtime serving
+
+The experimental vLLM sidecar supports streaming ASR on `/v1/realtime`. For Qwen3-ASR, run the engine and sidecar in separate processes.
+
+```bash
+vllm serve Qwen/Qwen3-ASR-0.6B --port 8001 \
+  --hf-overrides '{"architectures":["Qwen3ASRRealtimeGeneration"]}'
+
+dynamo-vllm-sidecar --endpoint-types realtime --vllm-http-endpoint http://127.0.0.1:8001
+```
+
+The sidecar registers a base model and its vLLM aliases. Use `--model <id>` to expose just one name or to select a model when the catalog is ambiguous.
+Each connection accepts one manually committed utterance of up to 60 seconds of mono 24 kHz PCM16 audio. See the [transcription client](../../examples/backends/vllm/launch/realtime_audio_client.py).
+
 ## SGLang
 
 The standard gRPC generation path requires one completion per request (`n=1`). It accepts image, video, and audio input as `http://`, `https://`, or `data:` URLs. The sidecar does not accept per-request `mm_processor_kwargs` or separate encoder handoffs. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend.

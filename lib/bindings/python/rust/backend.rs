@@ -119,7 +119,7 @@ fn vllm_sidecar_argv(argv: Vec<String>) -> Vec<String> {
     cli_argv
 }
 
-/// Run the native vLLM sidecar in the current process.
+/// Run the native vLLM or ASR sidecar in the current process.
 ///
 /// Python's module launcher passes only option arguments, while clap's
 /// `try_parse_from` expects the program name at index zero. Add that stable
@@ -128,10 +128,7 @@ fn vllm_sidecar_argv(argv: Vec<String>) -> Vec<String> {
 #[pyo3(signature = (argv=None))]
 fn _run_vllm_sidecar(py: Python<'_>, argv: Option<Vec<String>>) -> PyResult<()> {
     let cli_argv = vllm_sidecar_argv(argv.unwrap_or_default());
-    let bootstrap =
-        dynamo_vllm_sidecar::try_from_args_async(cli_argv).map_err(sidecar_startup_to_pyerr)?;
-
-    py.detach(move || dynamo_sidecar_common::run(bootstrap))
+    py.detach(move || dynamo_vllm_sidecar::run(cli_argv))
         .map_err(sidecar_run_to_pyerr)
 }
 

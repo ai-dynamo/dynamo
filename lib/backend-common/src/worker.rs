@@ -32,10 +32,11 @@ use dynamo_runtime::traits::DistributedRuntimeProvider;
 use dynamo_runtime::{DistributedRuntime, Runtime};
 use tokio_util::sync::CancellationToken;
 
-use crate::adapter::{EngineAdapter, RawEngineAdapter};
+use crate::adapter::{BidirectionalEngineAdapter, EngineAdapter, RawEngineAdapter};
 use crate::disagg::DisaggregationMode;
 use crate::engine::{
-    EngineConfig, KvEventSource, LLMEngine, MetricsBindings, MetricsCtx, RawEngine,
+    BidirectionalEngine, EngineConfig, KvEventSource, LLMEngine, MetricsBindings, MetricsCtx,
+    RawEngine,
 };
 use crate::error::{BackendError, DynamoError, ErrorType};
 use crate::publisher::{PublisherHandles, setup_publishers};
@@ -173,9 +174,8 @@ pub struct WorkerConfig {
     pub served_model_name: Option<String>,
     /// Whether the engine consumes tokens (`Tokens`) or raw text (`Text`).
     pub model_input: ModelInput,
-    /// Comma-separated list, e.g. `"chat,completions"`.
-    /// Accepted values: `chat`, `completions`, `embedding`/`embeddings`,
-    /// `classify`, `tensor`, `prefill` (see `parse_endpoint_types`).
+    /// Comma-separated endpoint types, e.g. `"chat,completions"`.
+    /// A bidirectional worker serves `"realtime"` exclusively.
     pub endpoint_types: String,
     /// Optional path to a custom Jinja chat template. When `None`, the
     /// template shipped with `model_name` is used.
@@ -234,6 +234,31 @@ pub struct WorkerConfig {
 }
 
 impl WorkerConfig {
+    /// Validate the surface and topology a bidirectional realtime worker can serve.
+    pub fn validate_realtime(&self) -> Result<(), DynamoError> {
+        let mut endpoints = self
+            .endpoint_types
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .peekable();
+        if endpoints.peek().is_none() || !endpoints.all(|s| s.eq_ignore_ascii_case("realtime")) {
+            return Err(crate::error::invalid_argument(
+                "realtime workers serve only the realtime endpoint type",
+            ));
+        }
+        if self.model_input != ModelInput::Text
+            || self.disaggregation_mode != DisaggregationMode::Aggregated
+            || self.route_to_encoder
+            || self.enable_rl
+        {
+            return Err(crate::error::invalid_argument(
+                "realtime workers require text input in aggregated mode without encoder or RL routing",
+            ));
+        }
+        Ok(())
+    }
+
     /// Effective `enable_local_indexer`, accounting for disaggregation
     /// mode. Encode workers force this off because they don't
     /// host the in-process KV indexer endpoint and must not advertise it.
@@ -297,15 +322,14 @@ enum EngineRouteLifecycle {
     ShuttingDown,
 }
 
-/// The engine a [`Worker`] drives, tagged by request modality. Both variants
-/// share the lifecycle (driven via the forwarders below); they differ only in
-/// the serve-loop adapter: `Llm` → token pipeline ([`EngineAdapter`]), `Raw` →
-/// JSON passthrough ([`RawEngineAdapter`]) for media. A new media modality is
-/// a new `Raw` engine, not a new variant.
+/// The engine a [`Worker`] drives, tagged by request shape. All variants share
+/// one lifecycle; bidirectional sessions differ in their streaming input.
+/// A new media modality with a single request remains a new `Raw` engine.
 #[derive(Clone)]
 pub(crate) enum EngineKind {
     Llm(Arc<dyn LLMEngine>),
     Raw(Arc<dyn RawEngine>),
+    Bidirectional(Arc<dyn BidirectionalEngine>),
 }
 
 impl EngineKind {
@@ -313,6 +337,7 @@ impl EngineKind {
         match self {
             EngineKind::Llm(e) => e.start(worker_id).await,
             EngineKind::Raw(e) => e.start(worker_id).await,
+            EngineKind::Bidirectional(e) => e.start(worker_id).await,
         }
     }
 
@@ -320,6 +345,7 @@ impl EngineKind {
         match self {
             EngineKind::Llm(e) => e.cleanup().await,
             EngineKind::Raw(e) => e.cleanup().await,
+            EngineKind::Bidirectional(e) => e.cleanup().await,
         }
     }
 
@@ -328,6 +354,7 @@ impl EngineKind {
         match self {
             EngineKind::Llm(e) => e.is_quiescent().await,
             EngineKind::Raw(e) => e.is_quiescent().await,
+            EngineKind::Bidirectional(_) => Ok(None),
         }
     }
 
@@ -335,6 +362,7 @@ impl EngineKind {
         match self {
             EngineKind::Llm(e) => e.setup_metrics(ctx).await,
             EngineKind::Raw(e) => e.setup_metrics(ctx).await,
+            EngineKind::Bidirectional(e) => e.setup_metrics(ctx).await,
         }
     }
 
@@ -342,7 +370,7 @@ impl EngineKind {
     async fn engine_lost(&self) -> DynamoError {
         match self {
             EngineKind::Llm(e) => e.engine_lost().await,
-            EngineKind::Raw(_) => std::future::pending().await,
+            EngineKind::Raw(_) | EngineKind::Bidirectional(_) => std::future::pending().await,
         }
     }
 
@@ -350,7 +378,7 @@ impl EngineKind {
         match self {
             EngineKind::Llm(e) => e.kv_event_sources().await,
             // Raw media engines have no block-structured KV cache to route on.
-            EngineKind::Raw(_) => Ok(Vec::new()),
+            EngineKind::Raw(_) | EngineKind::Bidirectional(_) => Ok(Vec::new()),
         }
     }
 
@@ -358,12 +386,13 @@ impl EngineKind {
         match self {
             EngineKind::Llm(e) => e.health_check_payload().await,
             EngineKind::Raw(e) => e.health_check_payload().await,
+            EngineKind::Bidirectional(_) => Ok(None),
         }
     }
 
     fn tensor_model_config(&self) -> Option<dynamo_model_card::tensor_model::TensorModelConfig> {
         match self {
-            EngineKind::Llm(_) => None,
+            EngineKind::Llm(_) | EngineKind::Bidirectional(_) => None,
             EngineKind::Raw(engine) => engine.tensor_model_config(),
         }
     }
@@ -372,7 +401,7 @@ impl EngineKind {
         match self {
             EngineKind::Llm(e) => e.supported_controls().await,
             // Raw media engines advertise no semantic engine controls.
-            EngineKind::Raw(_) => Ok(Vec::new()),
+            EngineKind::Raw(_) | EngineKind::Bidirectional(_) => Ok(Vec::new()),
         }
     }
 
@@ -383,7 +412,7 @@ impl EngineKind {
     ) -> Result<serde_json::Value, DynamoError> {
         match self {
             EngineKind::Llm(e) => e.engine_control(control, body).await,
-            EngineKind::Raw(_) => Ok(serde_json::json!({
+            EngineKind::Raw(_) | EngineKind::Bidirectional(_) => Ok(serde_json::json!({
                 "status": "error",
                 "message": format!("unsupported engine control: {control}"),
             })),
@@ -397,7 +426,7 @@ impl EngineKind {
     ) -> Result<(), DynamoError> {
         match self {
             EngineKind::Llm(e) => e.validate_engine_control(control, body),
-            EngineKind::Raw(_) => Ok(()),
+            EngineKind::Raw(_) | EngineKind::Bidirectional(_) => Ok(()),
         }
     }
 
@@ -405,7 +434,7 @@ impl EngineKind {
         match self {
             EngineKind::Llm(e) => e.supported_updates().await,
             // Raw media engines advertise no semantic engine updates.
-            EngineKind::Raw(_) => Ok(Vec::new()),
+            EngineKind::Raw(_) | EngineKind::Bidirectional(_) => Ok(Vec::new()),
         }
     }
 
@@ -416,7 +445,7 @@ impl EngineKind {
     ) -> Result<serde_json::Value, DynamoError> {
         match self {
             EngineKind::Llm(e) => e.engine_update(update, body).await,
-            EngineKind::Raw(_) => Ok(serde_json::json!({
+            EngineKind::Raw(_) | EngineKind::Bidirectional(_) => Ok(serde_json::json!({
                 "status": "error",
                 "message": format!("unsupported engine update: {update}"),
             })),
@@ -430,15 +459,15 @@ impl EngineKind {
         match self {
             EngineKind::Llm(e) => e.on_endpoint_ready(endpoint).await,
             // Raw media engines publish no discovery records of their own.
-            EngineKind::Raw(_) => Ok(()),
+            EngineKind::Raw(_) | EngineKind::Bidirectional(_) => Ok(()),
         }
     }
 
     /// Raw media engines (image/video/audio) register name-only — the engine
     /// loads the model itself and the model has no LLM artifacts (tokenizer /
     /// chat template / config.json) for Dynamo to fetch.
-    fn is_raw(&self) -> bool {
-        matches!(self, EngineKind::Raw(_))
+    fn uses_name_only_registration(&self) -> bool {
+        matches!(self, EngineKind::Raw(_) | EngineKind::Bidirectional(_))
     }
 }
 
@@ -488,6 +517,11 @@ impl Worker {
     /// (image/video/audio generation).
     pub fn new_raw(engine: Arc<dyn RawEngine>, config: WorkerConfig) -> Self {
         Self::with_engine(EngineKind::Raw(engine), config)
+    }
+
+    /// Build a worker for bidirectional realtime sessions.
+    pub fn new_bidirectional(engine: Arc<dyn BidirectionalEngine>, config: WorkerConfig) -> Self {
+        Self::with_engine(EngineKind::Bidirectional(engine), config)
     }
 
     fn with_engine(engine: EngineKind, config: WorkerConfig) -> Self {
@@ -551,7 +585,7 @@ impl Worker {
         // it here means a user who passes an unsupported `model_input`
         // doesn't pay the cost of installing signal handlers and spawning
         // a listener task just to get an InvalidArgument error.
-        validate_model_input(self.config.model_input, &self.engine)?;
+        validate_engine_input(&self.config, &self.engine)?;
         validate_route_to_encoder(&self.config)?;
 
         // Install the OS signal handlers synchronously, before spawning
@@ -600,7 +634,7 @@ impl Worker {
         drt: DistributedRuntime,
         shutdown: CancellationToken,
     ) -> Result<(), DynamoError> {
-        validate_model_input(self.config.model_input, &self.engine)?;
+        validate_engine_input(&self.config, &self.engine)?;
         validate_route_to_encoder(&self.config)?;
         self.run_with_shutdown(drt.runtime().clone(), Some(drt), shutdown)
             .await
@@ -1056,7 +1090,10 @@ impl Worker {
         endpoint: dynamo_runtime::component::Endpoint,
         shutdown: CancellationToken,
     ) -> Result<(), DynamoError> {
-        let model_type = resolve_model_type(&self.config)?;
+        let model_type = match self.engine {
+            EngineKind::Bidirectional(_) => ModelType::Realtime,
+            _ => resolve_model_type(&self.config)?,
+        };
         let (worker_type, needs) = resolve_worker_type_and_needs(&self.config);
         let rl_config = if self.config.enable_rl {
             Some(
@@ -1075,7 +1112,7 @@ impl Worker {
         let mut local_model = build_local_model(
             &self.config,
             engine_config,
-            self.engine.is_raw(),
+            self.engine.uses_name_only_registration(),
             self.engine.tensor_model_config(),
         )
         .await?;
@@ -1133,12 +1170,11 @@ impl Worker {
         // Build the request adapter and a JSON-shaped health-check probe
         // engine for the worker's modality. The token pipeline
         // (`EngineAdapter`) needs a `JsonProbeAdapter` wrapper to expose a
-        // `serde_json::Value` probe surface; the raw pipeline
-        // (`RawEngineAdapter`) is already JSON-shaped, so it serves as its
-        // own probe. The tuple annotation drives the trait-object coercions.
+        // `serde_json::Value` probe surface; the raw adapter serves its own
+        // probe. Streaming input has no finite canary, as in the Python path.
         let (ingress, probe_engine): (
             Arc<dyn dynamo_runtime::pipeline::network::PushWorkHandler>,
-            dynamo_runtime::local_endpoint_registry::LocalAsyncEngine,
+            Option<dynamo_runtime::local_endpoint_registry::LocalAsyncEngine>,
         ) = match &self.engine {
             EngineKind::Llm(engine) => {
                 let mut engine_adapter =
@@ -1175,7 +1211,7 @@ impl Worker {
                     )
                 })?;
                 let probe = Arc::new(crate::adapter::JsonProbeAdapter::new(engine_adapter));
-                (ingress, probe)
+                (ingress, Some(probe))
             }
             EngineKind::Raw(engine) => {
                 let raw_adapter = Arc::new(RawEngineAdapter::new(engine.clone()));
@@ -1185,7 +1221,17 @@ impl Worker {
                         format!("ingress: {e}"),
                     )
                 })?;
-                (ingress, raw_adapter)
+                (ingress, Some(raw_adapter))
+            }
+            EngineKind::Bidirectional(engine) => {
+                let adapter = Arc::new(BidirectionalEngineAdapter::new(engine.clone()));
+                let ingress = Ingress::for_engine(adapter).map_err(|e| {
+                    err(
+                        ErrorType::Backend(BackendError::Unknown),
+                        format!("bidirectional ingress: {e}"),
+                    )
+                })?;
+                (ingress, None)
             }
         };
 
@@ -1231,7 +1277,7 @@ impl Worker {
             .handler(ingress)
             .metrics_labels(metrics_labels)
             .graceful_shutdown(true);
-        if let Some(payload) = probe {
+        if let (Some(payload), Some(probe_engine)) = (probe, probe_engine) {
             builder = builder.health_check_payload(payload);
             // The runtime's `HealthCheckManager` fires the canary by looking
             // up a `LocalAsyncEngine` for this endpoint name. Register the
@@ -2201,9 +2247,9 @@ pub(crate) fn validate_llm_model_input(model_input: ModelInput) -> Result<(), Dy
     ))
 }
 
-/// Check `model_input` matches the engine modality: [`LLMEngine`] needs
-/// `Tokens`; [`RawEngine`] needs `Text`/`Tensor` (no tokenizer stage).
-fn validate_model_input(model_input: ModelInput, engine: &EngineKind) -> Result<(), DynamoError> {
+/// Check that the configured input matches the worker's request shape.
+fn validate_engine_input(config: &WorkerConfig, engine: &EngineKind) -> Result<(), DynamoError> {
+    let model_input = config.model_input;
     match engine {
         EngineKind::Llm(_) => validate_llm_model_input(model_input),
         EngineKind::Raw(_) => {
@@ -2218,6 +2264,7 @@ fn validate_model_input(model_input: ModelInput, engine: &EngineKind) -> Result<
                 Ok(())
             }
         }
+        EngineKind::Bidirectional(_) => config.validate_realtime(),
     }
 }
 
@@ -2583,6 +2630,67 @@ mod tests {
 
     fn raw_kind() -> EngineKind {
         EngineKind::Raw(Arc::new(ValidationRawMock))
+    }
+
+    #[test]
+    fn realtime_registration_requires_bidirectional_aggregated_text_input() {
+        let config = WorkerConfig {
+            model_input: ModelInput::Text,
+            endpoint_types: "realtime".into(),
+            ..WorkerConfig::default()
+        };
+        config.validate_realtime().unwrap();
+        // Direct and single-request workers still use the native endpoint resolver.
+        for endpoint_types in ["realtime", "chat,realtime"] {
+            assert!(
+                resolve_model_type(&WorkerConfig {
+                    endpoint_types: endpoint_types.into(),
+                    ..WorkerConfig::default()
+                })
+                .is_err()
+            );
+        }
+        for config in [
+            WorkerConfig {
+                endpoint_types: "realtime,audios".into(),
+                ..config.clone()
+            },
+            WorkerConfig {
+                endpoint_types: String::new(),
+                ..config.clone()
+            },
+            WorkerConfig {
+                model_input: ModelInput::Tokens,
+                ..config.clone()
+            },
+            WorkerConfig {
+                disaggregation_mode: DisaggregationMode::Prefill,
+                ..config.clone()
+            },
+            WorkerConfig {
+                route_to_encoder: true,
+                ..config.clone()
+            },
+            WorkerConfig {
+                enable_rl: true,
+                ..config.clone()
+            },
+        ] {
+            assert!(config.validate_realtime().is_err());
+        }
+    }
+
+    fn validate_model_input(
+        model_input: ModelInput,
+        engine: &EngineKind,
+    ) -> Result<(), DynamoError> {
+        validate_engine_input(
+            &WorkerConfig {
+                model_input,
+                ..WorkerConfig::default()
+            },
+            engine,
+        )
     }
 
     #[test]

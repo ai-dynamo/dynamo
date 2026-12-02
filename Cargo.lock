@@ -3759,6 +3759,8 @@ version = "1.8.0"
 dependencies = [
  "anyhow",
  "async-stream",
+ "axum 0.8.4",
+ "base64 0.22.1",
  "clap",
  "dynamo-backend-common",
  "dynamo-frontend-protocols",
@@ -4061,15 +4063,22 @@ dependencies = [
  "futures",
  "pep440_rs",
  "prost-types 0.14.3",
+ "reqwest 0.12.28",
+ "rubato",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-stream",
+ "tokio-tungstenite",
  "tokio-util",
  "tonic 0.14.6",
  "tonic-health 0.14.6",
  "tracing",
+ "url",
+ "uuid",
  "vllm-proto",
  "xxhash-rust",
 ]
@@ -8884,6 +8893,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "realfft"
+version = "3.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "538895ccf2006b473aafbe8d72770e21038961ab67aae34f3c577485fc703a7d"
+dependencies = [
+ "rustfft",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9224,6 +9242,18 @@ dependencies = [
  "quote",
  "rand 0.8.6",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "rubato"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5258099699851cfd0082aeb645feb9c084d9a5e1f1b8d5372086b989fc5e56a1"
+dependencies = [
+ "num-complex",
+ "num-integer",
+ "num-traits",
+ "realfft",
 ]
 
 [[package]]
@@ -10810,7 +10840,11 @@ checksum = "7a9daff607c6d2bf6c16fd681ccb7eecc83e4e2cdc1ca067ffaadfca5de7f084"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite",
 ]
 
@@ -11332,6 +11366,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.4",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror 2.0.18",
  "utf-8",

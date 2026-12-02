@@ -9,7 +9,7 @@ authors.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "Dynamo vLLM sidecar: hosts the vLLM engine from dynamo-vllm in a Dynamo worker."
+description = "Dynamo vLLM sidecar: hosts native gRPC and realtime ASR engines in Dynamo workers."
 
 [[bin]]
 name = "dynamo-vllm-sidecar"

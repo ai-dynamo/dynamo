@@ -1332,7 +1332,7 @@ async fn vllm_generation_controls_preserve_values_over_grpc() {
             "--dyn-reasoning-parser",
             "qwen3",
         ]);
-        let (engine, _) = dynamo_vllm::VllmEngine::connect(args.unwrap().engine_options())
+        let (engine, _) = dynamo_vllm::VllmEngine::connect(args.unwrap().native_engine_options().unwrap())
             .await
             .unwrap();
         let config = engine.start(0).await.unwrap();

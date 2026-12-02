@@ -20,6 +20,8 @@ futures = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true }
+base64 = "0.22"
 # The SGLang, vLLM, TensorRT-LLM and LPX fixtures parse the sidecars' command lines.
 clap = { version = "4", features = ["derive", "env"] }
 # `tonic-v14`: the PD scenario reads vLLM's prost 0.14 handoff as JSON.
