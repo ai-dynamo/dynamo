@@ -17,7 +17,10 @@ use tracing::Instrument;
 use super::PrefillError;
 use crate::kv_router::UnknownPolicyClassRefusal;
 use crate::protocols::{
-    common::llm_backend::{FinishReason, LLMEngineOutput},
+    common::{
+        llm_backend::{FinishReason, LLMEngineOutput},
+        preprocessor::MigrationState,
+    },
     response_merge::{PREFILL_OUTPUT_ANNOTATION, PrefillNeed},
 };
 use dynamo_http_server::metrics::request_deadline_exceeded;
@@ -116,12 +119,14 @@ impl PrefillTask {
     /// After success, drain decode and await prefill cleanup; late failures are logged.
     /// `output` sends prefill's output into the stream as soon as prefill
     /// finishes (`BeforeLast`), or before any decode output (`BeforeFirst`).
+    /// `migration_state` is present when Migration can retry the request.
     pub(super) async fn forward_decode(
         self,
         decode: impl Future<Output = anyhow::Result<ManyOut<Annotated<LLMEngineOutput>>>>,
         request_context: Arc<dyn AsyncEngineContext>,
         output: PrefillNeed,
         prefill_context: Arc<dyn AsyncEngineContext>,
+        migration_state: Option<MigrationState>,
     ) -> anyhow::Result<ManyOut<Annotated<LLMEngineOutput>>> {
         let emit = output != PrefillNeed::None; // Prefill metadata, not generated tokens.
         let mut completion = Box::pin(self.wait());
@@ -149,7 +154,6 @@ impl PrefillTask {
         // Move the completion future into the response stream. The task itself
         // keeps running if this stream is dropped during client cancellation.
         let context = response.context();
-        let stream_context = context.clone();
         let stream = async_stream::stream! {
             if output == PrefillNeed::BeforeFirst {
                 // Admission refusals are the first decode stream item on this path.
@@ -179,12 +183,15 @@ impl PrefillTask {
                         }
                     }
                     Err(error) => {
-                        request_context.stop_generating();
-                        stream_context.stop_generating();
-                        if !decode_ended {
-                            drain_stopped_decode(&mut response).await;
-                        }
-                        yield Annotated::from_err(error);
+                        let failure = stop_decode(
+                            error,
+                            &mut response,
+                            decode_ended,
+                            request_context.as_ref(),
+                            migration_state.as_ref(),
+                        )
+                        .await;
+                        yield failure;
                         return;
                     }
                 }
@@ -210,10 +217,15 @@ impl PrefillTask {
                                 yield item;
                             },
                             Err(error) => {
-                                request_context.stop_generating();
-                                stream_context.stop_generating();
-                                drain_stopped_decode(&mut response).await;
-                                yield Annotated::from_err(error);
+                                let failure = stop_decode(
+                                    error,
+                                    &mut response,
+                                    false,
+                                    request_context.as_ref(),
+                                    migration_state.as_ref(),
+                                )
+                                .await;
+                                yield failure;
                                 return;
                             }
                         }
@@ -245,13 +257,16 @@ impl PrefillTask {
                                     yield item;
                                 },
                                 Err(error) => {
-                                    request_context.stop_generating();
-                                    stream_context.stop_generating();
                                     // Bare EOF means decode already ended.
-                                    if output.is_some() {
-                                        drain_stopped_decode(&mut response).await;
-                                    }
-                                    yield Annotated::from_err(error);
+                                    let failure = stop_decode(
+                                        error,
+                                        &mut response,
+                                        output.is_none(),
+                                        request_context.as_ref(),
+                                        migration_state.as_ref(),
+                                    )
+                                    .await;
+                                    yield failure;
                                     return;
                                 }
                             }
@@ -279,27 +294,57 @@ impl PrefillTask {
     }
 }
 
-/// Wait up to `DECODE_DRAIN_TIMEOUT` for stopped decode to end before a prefill
-/// failure reaches the caller.
+/// Stop decode after a prefill failure and return the failure as a stream item.
 ///
-/// Decode's routing host releases decode's booking and classifier lifecycle,
-/// both keyed by the request ID, when its stream ends, and waits until the
-/// scheduler has released the booking; dropping the stream only queues that
-/// release. Migration retries a prefill failure under the same request ID and
-/// keeps this stream until that retry dispatches, so decode must end first or
-/// the retry collides with it.
-async fn drain_stopped_decode(response: &mut ManyOut<Annotated<LLMEngineOutput>>) {
-    let drained = tokio::time::timeout(DECODE_DRAIN_TIMEOUT, async {
-        while response.next().await.is_some() {}
-    })
-    .await;
-    if drained.is_err() {
+/// Unless decode has already ended, this waits up to `DECODE_DRAIN_TIMEOUT` for
+/// it to end. When its stream ends, decode's routing host releases decode's
+/// booking, keyed by the request ID, and waits until the scheduler has released
+/// it; dropping the stream only queues that release. Migration retries a prefill
+/// failure under the same request ID and keeps this stream until that retry
+/// dispatches, so decode must end first or the retry collides with it.
+///
+/// When Migration can retry the failure, the stop is marked as one for a retry,
+/// so decode's routing host parks the request's classifier lifecycle for the
+/// retry to continue, as it does after a migratable decode failure. The mark is
+/// taken back before the failure is returned, so the retry's own decode never
+/// sees it.
+async fn stop_decode(
+    error: PrefillError,
+    response: &mut ManyOut<Annotated<LLMEngineOutput>>,
+    decode_ended: bool,
+    request_context: &dyn AsyncEngineContext,
+    migration_state: Option<&MigrationState>,
+) -> Annotated<LLMEngineOutput> {
+    let failure = Annotated::from_err(error);
+    let retry = migration_state.filter(|_| {
+        !decode_ended
+            && failure
+                .error
+                .as_ref()
+                .is_some_and(|error| crate::migration::is_migratable(error))
+    });
+    if let Some(state) = retry {
+        state.mark_stop_for_retry();
+    }
+    request_context.stop_generating();
+    response.context().stop_generating();
+    if !decode_ended
+        && tokio::time::timeout(DECODE_DRAIN_TIMEOUT, async {
+            while response.next().await.is_some() {}
+        })
+        .await
+        .is_err()
+    {
         tracing::warn!(
             request_id = %response.context().id(),
             timeout_secs = DECODE_DRAIN_TIMEOUT.as_secs(),
             "Stopped decode did not end after a prefill failure; a retry may find its booking"
         );
     }
+    if let Some(state) = retry {
+        state.take_stop_for_retry();
+    }
+    failure
 }
 
 /// Cancel prefill when decode dispatch fails with an admission refusal, because the decode
@@ -371,6 +416,19 @@ mod tests {
         ))
     }
 
+    /// A prefill failure Migration can retry: the prefill worker disconnected.
+    fn migratable_failure() -> Result<PrefillOutput, PrefillError> {
+        Err(PrefillError::PrefillError(
+            "prefill connection lost".to_string(),
+            Some(Box::new(
+                DynamoError::builder()
+                    .error_type(ErrorType::Backend(BackendError::Disconnected))
+                    .message("prefill worker disconnected")
+                    .build(),
+            )),
+        ))
+    }
+
     /// Decode as its routing host returns it: the stream yields `items`, then
     /// ends only once stopped, releasing decode's booking (the returned flag).
     fn decode_until_stopped(
@@ -393,6 +451,31 @@ mod tests {
         (ResponseStream::new(Box::pin(decode), context), released)
     }
 
+    /// Decode as its routing host returns it when it owns the request's
+    /// classifier lifecycle: the stream yields `items` and ends once stopped,
+    /// taking the stop's retry mark from `state` as the routing host does. The
+    /// returned slot holds whether the stop was marked, once decode has ended.
+    fn decode_taking_retry_mark(
+        context: Arc<Controller>,
+        items: Vec<Annotated<LLMEngineOutput>>,
+        state: MigrationState,
+    ) -> (
+        ManyOut<Annotated<LLMEngineOutput>>,
+        Arc<std::sync::Mutex<Option<bool>>>,
+    ) {
+        let marked = Arc::new(std::sync::Mutex::new(None));
+        let stream_marked = marked.clone();
+        let stream_context = context.clone();
+        let decode = async_stream::stream! {
+            for item in items {
+                yield item;
+            }
+            stream_context.stopped().await;
+            *stream_marked.lock().unwrap() = Some(state.take_stop_for_retry());
+        };
+        (ResponseStream::new(Box::pin(decode), context), marked)
+    }
+
     #[tokio::test]
     async fn failure_interrupts_pending_decode_dispatch() {
         let (tx, task) = pending_prefill();
@@ -402,6 +485,7 @@ mod tests {
             context.clone(),
             PrefillNeed::None,
             Arc::new(Controller::default()),
+            None,
         ));
         assert!(response.as_mut().now_or_never().is_none());
         tx.send(failure()).unwrap();
@@ -424,6 +508,7 @@ mod tests {
                 context.clone(),
                 PrefillNeed::None,
                 Arc::new(Controller::default()),
+                None,
             )
             .await
             .unwrap();
@@ -443,26 +528,36 @@ mod tests {
         assert!(response.next().await.is_none());
     }
 
-    /// A prefill failure surfaces only after stopped decode has ended, so decode's
-    /// booking under the request ID is gone before Migration retries under that ID.
-    #[tokio::test]
-    async fn prefill_failure_ends_decode_before_surfacing() {
+    /// Decode's output for each point where a prefill failure stops it: the
+    /// main loop (`None`), before decode's first item reaches the caller
+    /// (`BeforeFirst`), and at decode's terminal frame (`BeforeLast`).
+    fn stopping_points() -> [(PrefillNeed, Vec<Annotated<LLMEngineOutput>>); 3] {
         let token = || {
             Annotated::from_data(LLMEngineOutput {
                 token_ids: vec![7],
                 ..Default::default()
             })
         };
-        for (output, items) in [
+        [
             (PrefillNeed::None, vec![token()]),
             (PrefillNeed::BeforeFirst, vec![token()]),
             (
                 PrefillNeed::BeforeLast,
                 vec![token(), Annotated::from_data(LLMEngineOutput::length())],
             ),
-        ] {
+        ]
+    }
+
+    /// A prefill failure surfaces only after stopped decode has ended, so decode's
+    /// booking under the request ID is gone before Migration retries under that ID.
+    /// Decode without a classifier lifecycle leaves the retry mark alone, and the
+    /// mark is gone before the failure surfaces.
+    #[tokio::test]
+    async fn prefill_failure_ends_decode_before_surfacing() {
+        for (output, items) in stopping_points() {
             let (tx, task) = pending_prefill();
             let context = Arc::new(Controller::default());
+            let state = MigrationState::default();
             let (decode, released) = decode_until_stopped(context.clone(), items);
             let mut response = task
                 .forward_decode(
@@ -470,6 +565,7 @@ mod tests {
                     context.clone(),
                     output,
                     Arc::new(Controller::default()),
+                    Some(state.clone()),
                 )
                 .await
                 .unwrap();
@@ -477,7 +573,7 @@ mod tests {
             while let Some(item) = response.next().now_or_never() {
                 assert!(item.is_some_and(|item| item.err().is_none()), "{output:?}");
             }
-            tx.send(failure()).unwrap();
+            tx.send(migratable_failure()).unwrap();
             let item = tokio::time::timeout(Duration::from_secs(1), response.next())
                 .await
                 .unwrap()
@@ -487,16 +583,65 @@ mod tests {
                 released.load(std::sync::atomic::Ordering::SeqCst),
                 "{output:?}: decode must end before the prefill failure surfaces"
             );
+            assert!(
+                !state.take_stop_for_retry(),
+                "{output:?}: the retry mark must not reach the retry's decode"
+            );
             assert!(response.next().await.is_none());
         }
     }
 
+    /// A prefill failure Migration can retry marks decode's stop as one for a
+    /// retry, at each point where it stops decode, so decode's routing host
+    /// parks the classifier lifecycle for the retry. Any other failure stops
+    /// decode as a cancel.
+    #[tokio::test]
+    async fn prefill_failure_marks_decode_stop_only_when_migration_can_retry() {
+        for retry in [true, false] {
+            for (output, items) in stopping_points() {
+                let (tx, task) = pending_prefill();
+                let context = Arc::new(Controller::default());
+                let state = MigrationState::default();
+                let (decode, marked) =
+                    decode_taking_retry_mark(context.clone(), items, state.clone());
+                let mut response = task
+                    .forward_decode(
+                        async { Ok(decode) },
+                        context.clone(),
+                        output,
+                        Arc::new(Controller::default()),
+                        Some(state.clone()),
+                    )
+                    .await
+                    .unwrap();
+                while let Some(item) = response.next().now_or_never() {
+                    assert!(item.is_some_and(|item| item.err().is_none()), "{output:?}");
+                }
+                tx.send(if retry {
+                    migratable_failure()
+                } else {
+                    failure()
+                })
+                .unwrap();
+                let item = tokio::time::timeout(Duration::from_secs(1), response.next())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(item.err().is_some(), "{output:?}");
+                assert_eq!(*marked.lock().unwrap(), Some(retry), "{output:?}");
+                assert!(response.next().await.is_none());
+            }
+        }
+    }
+
     /// A decode stream that ignores the stop delays a prefill failure by at most
-    /// the drain bound; it never hides the failure.
+    /// the drain bound; it never hides the failure, and the retry mark is gone
+    /// before the failure surfaces.
     #[tokio::test(start_paused = true)]
     async fn prefill_failure_surfaces_when_decode_ignores_stop() {
         let (tx, task) = pending_prefill();
         let context = Arc::new(Controller::default());
+        let state = MigrationState::default();
         let decode: ManyOut<Annotated<LLMEngineOutput>> =
             ResponseStream::new(Box::pin(stream::pending()), context.clone());
         let mut response = task
@@ -505,16 +650,18 @@ mod tests {
                 context.clone(),
                 PrefillNeed::None,
                 Arc::new(Controller::default()),
+                Some(state.clone()),
             )
             .await
             .unwrap();
         assert!(response.next().now_or_never().is_none());
-        tx.send(failure()).unwrap();
+        tx.send(migratable_failure()).unwrap();
         let started = tokio::time::Instant::now();
         let item = response.next().await.unwrap();
         assert!(item.err().is_some());
         assert_eq!(started.elapsed(), DECODE_DRAIN_TIMEOUT);
         assert!(context.is_stopped());
+        assert!(!state.take_stop_for_retry());
     }
 
     #[tokio::test]
@@ -542,6 +689,7 @@ mod tests {
                 context.clone(),
                 PrefillNeed::None,
                 Arc::new(Controller::default()),
+                None,
             )
             .await
             .unwrap();
@@ -579,6 +727,7 @@ mod tests {
                 context,
                 PrefillNeed::None,
                 Arc::new(Controller::default()),
+                None,
             )
             .await
             .unwrap();
@@ -606,6 +755,7 @@ mod tests {
                 context,
                 PrefillNeed::None,
                 Arc::new(Controller::default()),
+                None,
             )
             .await
             .unwrap();
@@ -640,6 +790,7 @@ mod tests {
                 context.clone(),
                 PrefillNeed::None,
                 Arc::new(Controller::default()),
+                None,
             )
             .await
             .unwrap();
@@ -672,6 +823,7 @@ mod tests {
                 context.clone(),
                 PrefillNeed::None,
                 Arc::new(Controller::default()),
+                None,
             )
             .await
             .unwrap();
@@ -711,6 +863,7 @@ mod tests {
                     context.clone(),
                     PrefillNeed::BeforeFirst,
                     Arc::new(Controller::default()),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -744,6 +897,7 @@ mod tests {
             context.clone(),
             PrefillNeed::BeforeFirst,
             Arc::new(Controller::default()),
+            None,
         );
         let mut response = response.await.unwrap();
         tx.send(failure()).unwrap();
@@ -772,6 +926,7 @@ mod tests {
                 context,
                 PrefillNeed::BeforeLast,
                 Arc::new(Controller::default()),
+                None,
             )
             .await
             .unwrap();
@@ -824,6 +979,7 @@ mod tests {
                     context.clone(),
                     PrefillNeed::BeforeFirst,
                     Arc::new(Controller::default()),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -879,6 +1035,7 @@ mod tests {
                 request_context,
                 output,
                 prefill_context.clone(),
+                None,
             )
             .await;
         let Err(error) = result else {
@@ -923,6 +1080,7 @@ mod tests {
                 request_context,
                 output,
                 prefill_context.clone(),
+                None,
             )
             .await
             .unwrap();
@@ -959,6 +1117,7 @@ mod tests {
                 request_context,
                 output,
                 prefill_context.clone(),
+                None,
             )
             .await;
         assert!(result.is_err());

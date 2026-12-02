@@ -761,11 +761,18 @@ impl
             (true, false) => PrefillNeed::BeforeLast,
             (true, true) => PrefillNeed::BeforeFirst,
         };
+        let migration_state = decode_req.migration_state.clone();
         let decode = next.generate(context.map(|_| decode_req));
         match prefill_completion {
             Some(completion) => {
                 completion
-                    .forward_decode(decode, engine_ctx, output, prefill_engine_ctx)
+                    .forward_decode(
+                        decode,
+                        engine_ctx,
+                        output,
+                        prefill_engine_ctx,
+                        migration_state,
+                    )
                     .await
             }
             None => decode.await,
@@ -1288,6 +1295,7 @@ mod tests {
                     Context::new(()).context(),
                     PrefillNeed::None,
                     Context::new(()).context(),
+                    None,
                 )
                 .await
                 .unwrap_err();

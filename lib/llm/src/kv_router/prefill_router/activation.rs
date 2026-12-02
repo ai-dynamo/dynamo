@@ -664,7 +664,9 @@ mod tests {
     use super::*;
     use crate::discovery::CommittedWorkerSetTarget;
     use crate::kv_router::prefill_router::PrefillRouterLifecycle;
-    use crate::protocols::common::llm_backend::{LLMEngineOutput, PreprocessedRequest};
+    use crate::protocols::common::llm_backend::{
+        FinishReason, LLMEngineOutput, PreprocessedRequest,
+    };
     use dynamo_kv_router::config::KvRouterConfig;
     use dynamo_runtime::protocols::annotated::Annotated;
     use dynamo_runtime::{
@@ -1726,8 +1728,8 @@ mod tests {
     }
 
     /// Decode worker. The first request across the workers sharing `calls`
-    /// streams `first_tokens` and then waits for KV that never arrives. Later
-    /// requests stream token 7. Every stream stays open until stopped or released.
+    /// streams `first_tokens` and then waits for KV that never arrives, until
+    /// stopped or released. Later requests stream token 7 and finish.
     struct WaitingDecodeWorker {
         calls: Arc<std::sync::atomic::AtomicU32>,
         first_tokens: &'static [u32],
@@ -1746,15 +1748,21 @@ mod tests {
             &self,
             request: SingleIn<PreprocessedRequest>,
         ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
-            let tokens = match self.calls.fetch_add(1, Ordering::SeqCst) {
-                0 => self.first_tokens,
-                _ => &[7],
-            };
+            let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+            let first_tokens = self.first_tokens;
             let context = request.context();
             let worker_context = context.clone();
             let held = self.held.clone();
             let response = async_stream::stream! {
-                for &id in tokens {
+                if !first {
+                    yield Annotated::from_data(LLMEngineOutput {
+                        token_ids: vec![7],
+                        finish_reason: Some(FinishReason::Stop),
+                        ..Default::default()
+                    });
+                    return;
+                }
+                for &id in first_tokens {
                     yield token(id);
                 }
                 tokio::select! {
@@ -1766,15 +1774,42 @@ mod tests {
         }
     }
 
-    struct PassThroughClassifier;
+    use dynamo_kv_router::plugins::request_classifier::{
+        ClassifyEvent, ClassifyRequest, RequestClassifier, RequestClassifierError,
+    };
 
-    impl dynamo_kv_router::plugins::request_classifier::RequestClassifier for PassThroughClassifier {}
+    /// Records what decode's classifier sees, in order: each `classify` call
+    /// and each lifecycle event.
+    struct RecordingClassifier(tokio::sync::mpsc::UnboundedSender<&'static str>);
+
+    #[async_trait::async_trait]
+    impl RequestClassifier for RecordingClassifier {
+        fn classify(
+            &mut self,
+            request: ClassifyRequest,
+            _workers: dynamo_kv_router::plugins::worker_selection::WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+            let _ = self.0.send("classify");
+            Ok(request)
+        }
+
+        async fn on_event(&mut self, event: ClassifyEvent) {
+            let _ = self.0.send(match event {
+                ClassifyEvent::Sent { .. } => "sent",
+                ClassifyEvent::Responding { .. } => "responding",
+                ClassifyEvent::Completed { .. } => "completed",
+                ClassifyEvent::Aborted { .. } => "aborted",
+                _ => "other",
+            });
+        }
+    }
 
     /// On the bootstrap path decode runs while prefill finishes. Prefill fails
     /// with a migratable error after decode streamed `decode_tokens`, and
     /// Migration retries under the same request ID: the retry must book decode
-    /// again and stream from it. With `classifier`, each decode attempt also holds
-    /// a classifier lifecycle under the request ID.
+    /// again and stream from it. With `classifier`, decode classifies the
+    /// request, and the retry must continue the failed attempt's classifier
+    /// lifecycle, as after a decode failure: one classification, no abort.
     async fn bootstrap_prefill_failure_rebooks_decode(
         decode_tokens: &'static [u32],
         classifier: bool,
@@ -1965,9 +2000,10 @@ mod tests {
         )
         .await
         .unwrap();
+        let (classifier_events, mut seen) = tokio::sync::mpsc::unbounded_channel();
         if classifier {
             decode_router = decode_router
-                .with_request_classifier(PassThroughClassifier)
+                .with_request_classifier(RecordingClassifier(classifier_events))
                 .unwrap();
         }
         let decode = Arc::new(
@@ -2008,16 +2044,14 @@ mod tests {
                     fail_prefill.notify_one();
                     failed = true;
                 }
+                // Read to the end, so the retry's decode completes its lifecycle.
                 let Some(item) = response.next().await else {
-                    anyhow::bail!("response ended after tokens {tokens:?}");
+                    return Ok(tokens);
                 };
                 if let Some(error) = item.err() {
                     return Err(anyhow::Error::from(error));
                 }
                 tokens.extend(item.data.map(|data| data.token_ids).unwrap_or_default());
-                if tokens.last() == Some(&7) {
-                    return Ok(tokens);
-                }
             }
         })
         .await
@@ -2035,6 +2069,26 @@ mod tests {
                 "the migration retry must book decode under the same request ID again; client \
                  got: {error:#}\n{report}"
             ),
+        }
+        if classifier {
+            let mut expected = vec!["classify", "sent"];
+            if !decode_tokens.is_empty() {
+                expected.push("responding");
+            }
+            expected.extend(["sent", "responding", "completed"]);
+            let events = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut events = Vec::new();
+                while let Some(event) = seen.recv().await {
+                    events.push(event);
+                    if matches!(event, "completed" | "aborted") {
+                        break;
+                    }
+                }
+                events
+            })
+            .await
+            .expect("the classifier must see the request end");
+            assert_eq!(events, expected, "{report}");
         }
         held.cancel();
         drop(pipeline);
@@ -2065,9 +2119,9 @@ mod tests {
                 .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
                 .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
                 .kill_on_drop(true);
-            // Longer than both scenarios' own deadlines (20 s each), so a hang
-            // fails inside the child, whose output shows where it stopped.
-            let output = tokio::time::timeout(Duration::from_secs(60), child.output())
+            // Longer than the three scenarios' own deadlines (25 s each), so a
+            // hang fails inside the child, whose output shows where it stopped.
+            let output = tokio::time::timeout(Duration::from_secs(90), child.output())
                 .await
                 .unwrap()
                 .unwrap();
@@ -2083,8 +2137,10 @@ mod tests {
         // Decode has streamed a token when prefill fails.
         bootstrap_prefill_failure_rebooks_decode(&[5], false).await;
         // Decode routing classifies requests, so the failed attempt's decode
-        // also holds a classifier lifecycle under the request ID.
+        // also holds a classifier lifecycle under the request ID, before and
+        // after decode's first token.
         bootstrap_prefill_failure_rebooks_decode(&[], true).await;
+        bootstrap_prefill_failure_rebooks_decode(&[5], true).await;
     }
 
     #[tokio::test]

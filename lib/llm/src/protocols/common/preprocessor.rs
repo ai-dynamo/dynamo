@@ -151,6 +151,7 @@ struct MigrationStateInner {
     last_error: Option<DynamoError>,
     request_lifecycle: Option<Box<RequestLifecycle>>,
     prefill_release: Option<RequestAttemptRelease>,
+    stop_for_retry: bool,
 }
 
 impl MigrationState {
@@ -239,6 +240,30 @@ impl MigrationState {
             return;
         };
         lifecycle.abort(error.map(owned_abort_error));
+    }
+
+    /// Mark the next stop of this request's decode stream as one Migration
+    /// will retry, so decode's routing host parks the classifier lifecycle for
+    /// the retry instead of aborting it. The prefill hop marks the stop after a
+    /// migratable prefill failure and takes the mark back once decode has ended.
+    pub(crate) fn mark_stop_for_retry(&self) {
+        self.inner
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stop_for_retry = true;
+    }
+
+    /// Take the mark set by [`Self::mark_stop_for_retry`], clearing it.
+    pub(crate) fn take_stop_for_retry(&self) -> bool {
+        self.inner.get().is_some_and(|inner| {
+            std::mem::take(
+                &mut inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .stop_for_retry,
+            )
+        })
     }
 
     /// Park the latest attempt's remote prefill booking. Its prefill can

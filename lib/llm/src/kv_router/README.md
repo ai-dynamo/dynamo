@@ -117,10 +117,15 @@ hops.
 - If the prefill worker publishes bootstrap information, prefill runs in the background and
   decode is routed immediately. Otherwise the hop waits for `disaggregated_params`.
 - If background prefill fails while decode streams, the hop stops decode and waits up to 5 s
-  for its stream to end before returning the failure, so decode's booking and classifier
-  lifecycle are released before Migration retries under the same request id. If decode has not
-  ended by then, the hop logs a warning and returns the failure anyway, and the retry may fail
-  because decode still holds its booking.
+  for its stream to end before returning the failure, so decode's booking is released before
+  Migration retries under the same request id. When Migration can retry the failure, the hop
+  first marks the stop as one for a retry, and decode's routing host parks the classifier
+  lifecycle for the retry to resume instead of aborting it, as after a migratable decode
+  failure. If decode has not ended within 5 s, the hop logs a warning and returns the failure
+  anyway, and the retry may fail because decode still holds its booking.
+- If background prefill fails while decode is still being dispatched, the hop returns the
+  failure at once and drops decode's request, which aborts its classifier lifecycle with no
+  cause; the retry starts a new one.
 - A prefill that finishes the whole request (for example EOS on the one-token step) is returned
   directly; decode does not run.
 - Its KV router tracks neither active nor output blocks, whatever the prefill card, the decode
@@ -160,7 +165,7 @@ errors, which return to the client.
 | Pins, DP ranks, priority, LoRA, cache namespace, constraints, allowed workers | `PreprocessedRequest::routing` (`RoutingHints`), from `nvext` and `x-dynamo-*` headers |
 | Scoring and accounting overrides | `PreprocessedRequest::router_config_override` |
 | Aggregated prompt-logprob cache credit | `output_options.prompt_logprobs`: when present, including zero, selection conservatively counts the full prompt without cache credit |
-| Excluded workers, parked classifier lifecycle | `PreprocessedRequest::migration_state` |
+| Excluded workers, parked classifier lifecycle, a decode stop marked for retry | `PreprocessedRequest::migration_state` |
 | Staged KV that only this decode can release | `PreprocessedRequest::staged_kv_cleanup` |
 | Query-only selection (KV plane) | annotation `query_instance_id` in `PreprocessedRequest::annotations` |
 | Decode progress (experimental picker input) | Original streamed-output observations in this frontend's native bookings; enabled by the policy's `DECODE_PROGRESS` declaration, independent of output-block accounting. The standalone EPP has no producer and supplies none. |

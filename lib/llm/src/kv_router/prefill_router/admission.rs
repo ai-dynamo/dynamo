@@ -388,6 +388,7 @@ mod tests {
                     context,
                     PrefillNeed::None,
                     Arc::new(Controller::default()),
+                    None,
                 )
                 .await
             {
