@@ -23,7 +23,9 @@ You need:
 - Gateway API, GAIE, and a compatible Gateway implementation installed. See
   [Install Gateway API Inference Extension](../installation/gateway-api-routing.mdx).
     - With agentgateway, set `AGW_NAMESPACE` to `$NAMESPACE` before running the
-      install script so the Gateway is created in the DGD namespace.
+      install script so the Gateway is created in the DGD namespace. This also
+      installs the agentgateway controller in that namespace, so only do this on
+      a cluster that doesn't already run agentgateway in another namespace.
 
 This page modifies an existing DGD named `qwen` that serves `Qwen/Qwen3-0.6B`. Keep your existing
 model credentials, storage, worker images, and backend settings when adapting the example.
