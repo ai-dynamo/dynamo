@@ -402,10 +402,15 @@ def _get_per_instance_gpus(
                 pass
             continue
 
-        if _match_flag(arg, next_arg, DP_FLAGS) is not None:
-            if data_parallel_uses_worker_gpu_count:
-                return None
+        dp_value = _match_flag(arg, next_arg, DP_FLAGS)
+        if dp_value is not None:
             saw_parallelism_flag = True
+            if data_parallel_uses_worker_gpu_count:
+                try:
+                    if int(dp_value) > 1:
+                        return None
+                except ValueError:
+                    pass
 
     if not saw_parallelism_flag:
         return None

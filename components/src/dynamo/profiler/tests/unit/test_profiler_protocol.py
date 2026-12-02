@@ -686,6 +686,38 @@ def test_vllm_parallel_setters_place_from_final_args(setter_name: str) -> None:
     assert worker["multinode"] == {"nodeCount": 2}
 
 
+@pytest.mark.parametrize("setter_name", ["set_config_tp_size", "set_config_tep_size"])
+def test_vllm_parallel_setters_preserve_pipeline_parallel_placement(
+    setter_name: str,
+) -> None:
+    """DP=1 must not hide pipeline-parallel ranks from placement sizing."""
+    modifier = CONFIG_MODIFIERS["vllm"]
+    config = modifier.load_default_config(mode="agg")
+    worker = _component_by_type(config, "worker")
+    _main_container(worker)["args"] = [
+        "--tensor-parallel-size",
+        "8",
+        "--pipeline-parallel-size",
+        "2",
+        "--data-parallel-size",
+        "1",
+    ]
+
+    result = getattr(modifier, setter_name)(
+        config,
+        8,
+        num_gpus_per_node=8,
+    )
+
+    worker = _component_by_type(result, "worker")
+    args = _main_container(worker)["args"]
+    assert args[args.index("--tensor-parallel-size") + 1] == "8"
+    assert args[args.index("--pipeline-parallel-size") + 1] == "2"
+    assert args[args.index("--data-parallel-size") + 1] == "1"
+    assert _main_container(worker)["resources"]["limits"]["nvidia.com/gpu"] == "8"
+    assert worker["multinode"] == {"nodeCount": 2}
+
+
 @pytest.mark.parametrize(
     "setter_name",
     ["set_config_tp_size", "set_config_tep_size", "set_config_dep_size"],
