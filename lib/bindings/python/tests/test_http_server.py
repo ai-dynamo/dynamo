@@ -445,7 +445,7 @@ async def test_runtime_http_error_public_symbols(http_server, streaming):
         (422, "invalid_lora_adapter", 400, "invalid_lora_adapter"),
         (500, "lora_plugin_error", 500, "lora_plugin_error"),
         (503, "lora_resolver_unavailable", 503, "lora_resolver_unavailable"),
-        (400, "lora_not_found", 400, "Invalid request"),
+        (400, "lora_not_found", 400, "Bad Request"),
         (
             503,
             "lora_resolver_unavailable token=secret",
@@ -759,7 +759,7 @@ async def test_streaming_chat_completion_http_error_waits_for_first_item(http_se
         async with session.post(url, json=data) as response:
             assert response.status == 400
             assert await response.json() == expected_error_body(
-                400, "Invalid request", "Bad Request"
+                400, "Bad Request", "Bad Request"
             )
 
 
