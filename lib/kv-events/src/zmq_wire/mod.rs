@@ -320,9 +320,9 @@ impl ZmqEventNormalizer {
             return Err(ZmqEventFilterReason::NonLocalLocality);
         }
 
-        // Recurrent groups are classified first, on every medium: a Mamba store
-        // teaches its group, and an event of a recurrent group that this source
-        // has not opted into is filtered before the lower-tier bypass.
+        // A Mamba store teaches its group first, on every medium, so that a
+        // recurrent event never takes the lower-tier bypass below: it is
+        // classified with every other event after the medium check.
         //
         // Other events are then classified by medium:
         //  - Device / HostPinned (GPU, CPU offload #10368) stay on the normalizer
@@ -337,24 +337,21 @@ impl ZmqEventNormalizer {
         //    which drops them, would instead accept the event, burn a
         //    next_event_id, and leave an id gap the event processor mistakes for
         //    an engine drop -- the same trap the locality gate above avoids.
-        let recurrent_metadata = raw.metadata();
-        if recurrent_metadata.kv_cache_spec_kind == Some(KvCacheSpecKind::Mamba)
-            && matches!(raw, RawKvEvent::BlockStored { .. })
-        {
-            self.learn_metadata(recurrent_metadata, worker.dp_rank);
+        let metadata = raw.metadata();
+        let is_store = matches!(raw, RawKvEvent::BlockStored { .. });
+        let learned_early = is_store && metadata.kv_cache_spec_kind == Some(KvCacheSpecKind::Mamba);
+        if learned_early {
+            self.learn_metadata(metadata, worker.dp_rank);
         }
         // Resolved once. A later store of another kind is learned below, and
         // an event that names its kind does not resolve through what is
         // learned, so this stays the event's kind for the rest of the call.
-        let kind = self.resolved_kind(recurrent_metadata, worker.dp_rank);
+        let kind = self.resolved_kind(metadata, worker.dp_rank);
         let recurrent_group = match kind {
             Some((group_idx, KvCacheSpecKind::Mamba)) => group_idx,
             _ => None,
         };
         let recurrent = matches!(kind, Some((_, KvCacheSpecKind::Mamba)));
-        if recurrent && let Some(reason) = self.filter_reason(kind, recurrent_metadata) {
-            return Err(reason);
-        }
         let mut is_lower_tier = false;
         if let Some(m) = raw.medium() {
             match StorageTier::from_kv_medium(m) {
@@ -367,8 +364,7 @@ impl ZmqEventNormalizer {
             }
         }
 
-        let metadata = raw.metadata();
-        if matches!(raw, RawKvEvent::BlockStored { .. }) {
+        if is_store && !learned_early {
             self.learn_metadata(metadata, worker.dp_rank);
         }
         match self.filter_reason(kind, metadata) {

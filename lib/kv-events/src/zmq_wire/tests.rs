@@ -1174,16 +1174,14 @@ fn recurrent_stores_have_their_own_size_checks_and_leave_the_block_history_alone
         Some(ZmqEventFilterReason::CheckpointUnchanged)
     );
     assert!(normalizer.full_block_workers.is_empty());
-    for label in ["recurrent_placeholder", "recurrent_block_size"] {
-        assert!(
-            [
-                ZmqEventFilterReason::RecurrentPlaceholder,
-                ZmqEventFilterReason::RecurrentBlockSize
-            ]
-            .iter()
-            .any(|reason| reason.as_label() == label)
-        );
-    }
+    assert_eq!(
+        ZmqEventFilterReason::RecurrentPlaceholder.as_label(),
+        "recurrent_placeholder"
+    );
+    assert_eq!(
+        ZmqEventFilterReason::RecurrentBlockSize.as_label(),
+        "recurrent_block_size"
+    );
 }
 
 /// vLLM can cache one hash in several physical blocks: two cold requests that
@@ -2534,6 +2532,15 @@ fn default_mode_filters_recurrent_groups_on_every_medium() {
             );
         }
     }
+    // On a medium the router does not know, a recurrent event is counted
+    // under the label every other event gets there.
+    let mut normalizer = ZmqEventNormalizer::new(4);
+    let payload = serde_json::json!({"type":"BlockStored", "block_hashes":[11], "token_ids":[], "block_size":4, "medium":"FS", "group_idx":0, "kv_cache_spec_kind":"mamba"});
+    let raw: RawKvEvent = from_slice(&rmp_serde::to_vec_named(&payload).unwrap()).unwrap();
+    assert_eq!(
+        normalizer.preprocess_with_reason(raw, worker).unwrap_err(),
+        ZmqEventFilterReason::UnknownMedium
+    );
 }
 
 #[test]
