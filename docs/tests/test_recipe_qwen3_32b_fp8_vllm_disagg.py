@@ -115,6 +115,12 @@ def test_disaggregation_mode_matches_nixl_kv_role(worker: str) -> None:
     tokens = _launch_tokens(_services()[worker])
     expected_mode, expected_kv_role = EXPECTED_WORKER_ROLES[worker]
 
+    # argparse keeps the last value of a repeated option, so require exactly one
+    # occurrence; otherwise the config checked here could differ from the
+    # effective one.
+    assert (
+        _flag_count(tokens, KV_TRANSFER_CONFIG_FLAG) == 1
+    ), f"{worker} must pass {KV_TRANSFER_CONFIG_FLAG} exactly once"
     kv_config = _flag_value(tokens, KV_TRANSFER_CONFIG_FLAG)
     assert kv_config is not None, f"{worker} must pass {KV_TRANSFER_CONFIG_FLAG}"
     parsed = yaml.safe_load(kv_config)
