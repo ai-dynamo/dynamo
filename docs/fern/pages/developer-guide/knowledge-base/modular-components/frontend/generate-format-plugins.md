@@ -5,7 +5,7 @@ title: Generate Format Plugins
 subtitle: How the frontend serves engine-native token-in/token-out routes through format plugins
 ---
 
-The Dynamo frontend serves engine-native `/generate` routes through format plugins. A format plugin is a Rust crate that owns one client-facing wire format.
+The Dynamo frontend serves engine-native `/generate` routes through format plugins. A format plugin is a Rust type that owns one client-facing wire format. Each built-in format is the `generate_format` module of its backend crate. A format that you add is a crate of its own.
 
 The frontend owns routing, dispatch, streaming, and metrics. The format plugin owns every request field and every response field. The frontend reads no field of the client body.
 
@@ -32,10 +32,10 @@ Each worker advertises a capability in its runtime data. The frontend sends a re
 | `lib/llm/src/generate_format/error.rs` | The error types that map worker errors to HTTP status and request metrics | Frontend |
 | `lib/llm/src/http/service/format_generate.rs` | The shared HTTP handler for all formats | Frontend |
 | `lib/generate-format-catalog` | The default catalog, which registers the built-in formats | Frontend |
-| `lib/generate-formats/sglang` | The SGLang format | SGLang backend |
-| `lib/generate-formats/vllm` | The vLLM format | vLLM backend |
+| `lib/backends/sglang` (`generate_format`) | The SGLang format, in the crate that also holds the SGLang engine | SGLang backend |
+| `lib/backends/vllm` (`generate_format`) | The vLLM format, in the crate that also holds the vLLM engine | vLLM backend |
 
-The backend teams own their format crates. A change to SGLang or vLLM request rules stays in the crate of that backend.
+Each backend team owns its format, the `generate_format` module of its backend crate. A change to SGLang or vLLM request rules stays in the crate of that backend.
 
 ## Request Flow
 
@@ -104,7 +104,7 @@ The handler owns the Server-Sent Events (SSE) transport and client disconnect ha
 
 Requests on `/generate` routes do not migrate to another worker. The frontend sets the migration limit to 0 for these routes.
 
-The native body holds request state that the canonical fields do not describe. An example is the token budget in `sglang_tito.sampling_params.max_new_tokens`. A retry must update that state, and only the format can read it. Thus, migration support for a format needs changes in the crate of that format.
+The native body holds request state that the canonical fields do not describe. An example is the token budget in `sglang_tito.sampling_params.max_new_tokens`. A retry must update that state, and only the format can read it. Thus, migration support for a format needs changes in the code of that format.
 
 ## Errors
 

@@ -78,7 +78,13 @@ from dynamo.common.utils.input_params import (
     InputParamManager,
     resolve_thinking_token_budget,
 )
-from dynamo.common.utils.structural_tag import serialize_structural_tag
+from dynamo.common.utils.structural_tag import (
+    publish_vllm_structural_tag_backend,
+    publish_vllm_structural_tag_reasoning_policy,
+    serialize_structural_tag,
+    structural_tag_backend_compatible,
+    structural_tag_backend_error,
+)
 from dynamo.common.utils.time_section import time_and_log_code_section
 from dynamo.common.utils.token_ids import normalize_request_token_ids
 from dynamo.llm import (
@@ -118,7 +124,11 @@ from .engine_generate import (
     response_mm_placeholders,
 )
 from .engine_monitor import VllmEngineMonitor
-from .errors import uuid_image_cache_miss_error, vllm_client_error_to_http_error
+from .errors import (
+    processor_input_error,
+    uuid_image_cache_miss_error,
+    vllm_client_error_to_http_error,
+)
 from .lora_state import LoRAState
 from .multimodal_utils.custom_encoder import (
     AsyncVisionEncoder,
@@ -980,6 +990,7 @@ ResponseT = TypeVar("ResponseT")
 async def _translate_vllm_client_errors(
     generator: AsyncIterator[ResponseT],
     request: dict[str, Any],
+    request_id: str,
 ) -> AsyncIterator[ResponseT]:
     """Keep request-side vLLM errors client-visible on worker endpoints."""
     try:
@@ -990,6 +1001,10 @@ async def _translate_vllm_client_errors(
     except (ValueError, EngineGenerateError) as exc:
         if error := uuid_image_cache_miss_error(exc, request):
             raise error from exc
+        if isinstance(exc, EngineGenerateError):
+            client_error = processor_input_error(exc, request_id)
+            if client_error is not None:
+                raise client_error from exc
         raise
 
 
@@ -1034,6 +1049,19 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
     # run_in_executor hands back an asyncio Future, not a concurrent.futures one.
     _ep_capacity_inflight: Optional["asyncio.Future[dict]"] = None
     _ep_capacity_executor: Optional[ThreadPoolExecutor] = None
+
+    def _validate_structural_tag_backend(self, sampling_params: SamplingParams) -> None:
+        structured_outputs = sampling_params.structured_outputs
+        if structured_outputs is None or not structured_outputs.structural_tag:
+            return
+
+        # The selected worker knows the effective backend, even when workers
+        # serving the same model have different structured-output settings.
+        backend = self.engine_client.vllm_config.structured_outputs_config.backend
+        if not structural_tag_backend_compatible(
+            structured_outputs.structural_tag, backend
+        ):
+            raise InvalidArgument(structural_tag_backend_error(backend))
 
     @property
     def loaded_loras(self) -> dict[str, LoRAInfo]:
@@ -2418,6 +2446,12 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         )
         runtime_config.tool_call_parser = self.config.dyn_tool_call_parser
         runtime_config.reasoning_parser = self.config.dyn_reasoning_parser
+        publish_vllm_structural_tag_backend(
+            runtime_config, self.engine_client.vllm_config
+        )
+        publish_vllm_structural_tag_reasoning_policy(
+            runtime_config, self.engine_client.vllm_config
+        )
 
         if lora_worker_type in (WorkerType.Aggregated, WorkerType.Decode):
             lora_config = self.engine_client.vllm_config.lora_config
@@ -3565,7 +3599,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 # Token-in-token-out mode: internal protocol format
                 generator = self._generate_token_mode(request, context, request_id)
 
-            async for chunk in _translate_vllm_client_errors(generator, request):
+            async for chunk in _translate_vllm_client_errors(
+                generator, request, request_id
+            ):
                 if first_token:
                     decode_timer.stop_interval()
                     first_token = False
@@ -3851,6 +3887,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 enable_rl=self.config.enable_rl,
             )
         )
+        self._validate_structural_tag_backend(sampling_params)
 
         if kv_params is not None:
             _update_kv_transfer_params(sampling_params, kv_params)
@@ -4234,7 +4271,9 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         # Token-in-token-out mode: internal protocol format
         with time_and_log_code_section(f"[PREFILL] request: {request_id} generate"):
             generator = self._generate_token_mode(request, context, request_id)
-            async for chunk in _translate_vllm_client_errors(generator, request):
+            async for chunk in _translate_vllm_client_errors(
+                generator, request, request_id
+            ):
                 yield chunk
 
     def _prefill_kv_protocol(
@@ -4323,6 +4362,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             self.model_max_len,
             enable_rl=self.config.enable_rl,
         )
+        self._validate_structural_tag_backend(sampling_params)
 
         kv_protocol = self._prefill_kv_protocol(is_local_probe, sampling_params)
 
@@ -4816,7 +4856,7 @@ class EmbeddingWorkerHandler:
                 # Input vLLM rejects here (e.g. a conversation that renders
                 # to an empty prompt) is a client error, as with ``vllm serve``.
                 async for out in _translate_vllm_client_errors(
-                    self.engine_client.encode(**encode_kwargs), request
+                    self.engine_client.encode(**encode_kwargs), request, request_id
                 ):
                     final_output = out
             if final_output is None:

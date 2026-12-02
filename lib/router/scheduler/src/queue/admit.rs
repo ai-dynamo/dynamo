@@ -96,8 +96,7 @@ impl<
     P: SequencePublisher + 'static,
     C: WorkerConfigLike + Send + Sync + 'static,
     Sel: WorkerSelector<C> + Send + 'static,
-    RF: OverlapScoresRefresh + Send + Sync + 'static,
-> SchedulerQueueActor<P, C, Sel, RF>
+> SchedulerQueueActor<P, C, Sel>
 {
     /// `admitted` selections may carry the installed selection trace; advisory
     /// probes never do, so they do not pay for capture.
@@ -109,6 +108,7 @@ impl<
     ) -> Result<SelectedWorkerForRequest, KvSchedulerError> {
         self.eligibility.with(
             request,
+            request.affinity_target,
             &self.workers_with_configs,
             &self.full_ranks,
             true,

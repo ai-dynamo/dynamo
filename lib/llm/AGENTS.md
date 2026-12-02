@@ -24,8 +24,9 @@ separate exemption from checksum equality. See
 succession contract. N-3 and older combinations are unsupported unless a
 narrower temporary exception is explicitly documented.
 
-Treat model deployment cards, discovery metadata, and worker/frontend wire
-formats owned by this crate as cross-process compatibility surfaces. Consider
+Treat model deployment cards (`dynamo-model-card`), discovery metadata, and
+worker/frontend wire formats as cross-process compatibility surfaces, whether
+this crate or a crate split out of it owns them. Consider
 both age directions: an older worker with a newer frontend and a newer worker
 with an older frontend, anywhere within the supported window.
 

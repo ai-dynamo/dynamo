@@ -250,7 +250,6 @@ fn frame_fixed(hasher: &mut blake3::Hasher, tag: u8, value: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use zeroize::Zeroize;
 
     use super::*;
     use dynamo_kv_hashing::multimodal::{BlockExtraInfo, BlockMmObjectInfo};
@@ -469,14 +468,11 @@ mod tests {
     }
 
     #[test]
-    fn retained_key_is_zeroizable_and_only_epoch_is_exposed() {
+    fn key_id_is_the_configured_epoch_and_none_in_public_mode() {
         let (_key_file, config) = keyed_config("2026-01", &[0xab; KEY_SIZE]);
-        let mut context = TrackingHashContext::new(config.clone());
+        let context = TrackingHashContext::new(config);
 
         assert_eq!(context.key_id(), Some("2026-01"));
-        let provider_key = context.provider_key.as_mut().unwrap();
-        provider_key.zeroize();
-        assert_eq!(provider_key.as_ref(), &[0_u8; KEY_SIZE]);
 
         let public = TrackingHashContext::new(TrackingHashConfig::default());
         assert_eq!(public.key_id(), None);
