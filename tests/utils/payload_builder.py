@@ -1067,14 +1067,17 @@ def reasoning_payloads() -> list[BasePayload]:
         **sampling,
         "messages": [{"role": "user", "content": f"{question} Answer in one word."}],
     }
-    # "source" is not in the prompt, so only the enforced grammar produces it.
+    # "source" is not in the prompt, so only the enforced grammar produces it. It
+    # comes first so the model can close the object after "capital", as the prompt
+    # shows; listed last, the grammar forbids that "}" and allows unlimited
+    # whitespace instead, which a small sampled model can pad to max_tokens.
     answer_schema = {
         "type": "object",
         "properties": {
-            "capital": {"type": "string"},
             "source": {"type": "string", "enum": ["dynamo-sidecar-e2e"]},
+            "capital": {"type": "string"},
         },
-        "required": ["capital", "source"],
+        "required": ["source", "capital"],
         "additionalProperties": False,
     }
     with_schema = {
