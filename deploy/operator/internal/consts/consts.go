@@ -256,6 +256,10 @@ const (
 	GroveRoleSuffixWorker = "wkr"
 	GroveRoleSuffixGMS    = "gms"
 
+	// Grove PodCliqueScalingGroup pod labels
+	GroveLabelPCSG             = "grove.io/podcliquescalinggroup"
+	GroveLabelPCSGReplicaIndex = "grove.io/podcliquescalinggroup-replica-index"
+
 	// MaxCombinedGroveResourceNameLength is the maximum allowed combined length for Grove
 	// resource names (PCS name + PCSG config name + PCLQ template name).
 	// This constraint comes from Grove's PodCliqueSet webhook validation.

@@ -12,10 +12,12 @@ import (
 	"time"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
+	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -42,6 +44,7 @@ type groveMultinodeRestartReconciler struct {
 }
 
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups=nvidia.com,resources=dynamographdeployments,verbs=get;list;watch
 
 func (r *groveMultinodeRestartReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var pod corev1.Pod
@@ -52,25 +55,30 @@ func (r *groveMultinodeRestartReconciler) Reconcile(ctx context.Context, req ctr
 		return ctrl.Result{}, err
 	}
 
-	if !isGroveMultinodeRestartEligible(&pod) || !hasRestartedContainer(&pod) {
+	if !isGroveMultinodeRestartEligible(&pod) || totalRestartCount(&pod) == 0 {
 		return ctrl.Result{}, nil
 	}
 
-	pcsg := pod.Labels[groveLabelPCSG]
-	pcsgReplica := pod.Labels[groveLabelPCSGReplicaIndex]
+	eligible, err := r.isMultinodeCascadeComponent(ctx, &pod)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !eligible {
+		return ctrl.Result{}, nil
+	}
+
+	pcsg := pod.Labels[commonconsts.GroveLabelPCSG]
+	pcsgReplica := pod.Labels[commonconsts.GroveLabelPCSGReplicaIndex]
 	groupSelector := client.MatchingLabels{
-		commonconsts.KubeLabelDynamoComponent: pod.Labels[commonconsts.KubeLabelDynamoComponent],
-		commonconsts.KubeLabelDynamoNamespace: pod.Labels[commonconsts.KubeLabelDynamoNamespace],
-		groveLabelPCSG:                        pcsg,
-		groveLabelPCSGReplicaIndex:            pcsgReplica,
+		commonconsts.KubeLabelDynamoComponent:   pod.Labels[commonconsts.KubeLabelDynamoComponent],
+		commonconsts.KubeLabelDynamoNamespace:   pod.Labels[commonconsts.KubeLabelDynamoNamespace],
+		commonconsts.GroveLabelPCSG:             pcsg,
+		commonconsts.GroveLabelPCSGReplicaIndex: pcsgReplica,
 	}
 
 	var groupPods corev1.PodList
 	if err := r.List(ctx, &groupPods, client.InNamespace(pod.Namespace), groupSelector); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list Grove multinode group pods: %w", err)
-	}
-	if len(groupPods.Items) <= 1 {
-		return ctrl.Result{}, nil
 	}
 
 	groupKey := pod.Namespace + "/" + pcsg + "/" + pcsgReplica
@@ -99,6 +107,37 @@ func (r *groveMultinodeRestartReconciler) Reconcile(ctx context.Context, req ctr
 			pod.Name, len(groupPods.Items), pcsg, pcsgReplica)
 	}
 	return ctrl.Result{}, nil
+}
+
+func (r *groveMultinodeRestartReconciler) isMultinodeCascadeComponent(ctx context.Context, pod *corev1.Pod) (bool, error) {
+	dgdName := pod.Labels[commonconsts.KubeLabelDynamoGraphDeploymentName]
+	componentName := pod.Labels[commonconsts.KubeLabelDynamoComponent]
+	if dgdName == "" || componentName == "" {
+		return false, nil
+	}
+
+	var dgd nvidiacomv1beta1.DynamoGraphDeployment
+	if err := r.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: dgdName}, &dgd); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("get DynamoGraphDeployment %s/%s: %w", pod.Namespace, dgdName, err)
+	}
+	if !dgd.DeletionTimestamp.IsZero() {
+		return false, nil
+	}
+
+	for i := range dgd.Spec.Components {
+		comp := &dgd.Spec.Components[i]
+		if comp.ComponentName != componentName {
+			continue
+		}
+		return comp.GetNumberOfNodes() > 1 &&
+			!comp.IsInterPodGMSEnabled() &&
+			!comp.IsInterPodFailoverEnabled() &&
+			!comp.IsLPX(), nil
+	}
+	return false, nil
 }
 
 func (r *groveMultinodeRestartReconciler) setupWithManager(mgr ctrl.Manager) error {
@@ -145,33 +184,29 @@ func isGroveMultinodeRestartEligible(pod *corev1.Pod) bool {
 		return false
 	}
 	labels := pod.Labels
-	return labels[commonconsts.KubeLabelDynamoComponent] != "" &&
+	return labels[commonconsts.KubeLabelDynamoGraphDeploymentName] != "" &&
+		labels[commonconsts.KubeLabelDynamoComponent] != "" &&
 		labels[commonconsts.KubeLabelDynamoNamespace] != "" &&
-		labels[groveLabelPCSG] != "" &&
-		labels[groveLabelPCSGReplicaIndex] != "" &&
-		labels[commonconsts.KubeLabelDynamoFailoverEngineGroupMember] != commonconsts.KubeLabelValueTrue
+		labels[commonconsts.GroveLabelPCSG] != "" &&
+		labels[commonconsts.GroveLabelPCSGReplicaIndex] != ""
 }
 
-func hasRestartedContainer(pod *corev1.Pod) bool {
+func totalRestartCount(pod *corev1.Pod) int32 {
+	var total int32
 	for i := range pod.Status.InitContainerStatuses {
-		if pod.Status.InitContainerStatuses[i].RestartCount > 0 {
-			return true
-		}
+		total += pod.Status.InitContainerStatuses[i].RestartCount
 	}
 	for i := range pod.Status.ContainerStatuses {
-		if pod.Status.ContainerStatuses[i].RestartCount > 0 {
-			return true
-		}
+		total += pod.Status.ContainerStatuses[i].RestartCount
 	}
-	return false
+	return total
 }
 
+// Intentionally edge-triggered on Update (CreateFunc=false) so operator restarts do not
+// delete healthy Pods that carry historical restart counts.
 func groveMultinodeRestartPredicate() predicate.Predicate {
 	return predicate.Funcs{
-		CreateFunc: func(e event.CreateEvent) bool {
-			pod, ok := e.Object.(*corev1.Pod)
-			return ok && isGroveMultinodeRestartEligible(pod) && hasRestartedContainer(pod)
-		},
+		CreateFunc:  func(event.CreateEvent) bool { return false },
 		DeleteFunc:  func(event.DeleteEvent) bool { return false },
 		GenericFunc: func(event.GenericEvent) bool { return false },
 		UpdateFunc: func(e event.UpdateEvent) bool {
@@ -179,8 +214,7 @@ func groveMultinodeRestartPredicate() predicate.Predicate {
 			newPod, okNew := e.ObjectNew.(*corev1.Pod)
 			return okOld && okNew &&
 				isGroveMultinodeRestartEligible(newPod) &&
-				!hasRestartedContainer(oldPod) &&
-				hasRestartedContainer(newPod)
+				totalRestartCount(newPod) > totalRestartCount(oldPod)
 		},
 	}
 }

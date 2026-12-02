@@ -26,8 +26,8 @@ import (
 // the same pod index within a PCSG replica. When any one of them terminates,
 // the whole group must be torn down so Grove can recreate it as a healthy unit.
 const (
-	groveLabelPCSG             = "grove.io/podcliquescalinggroup"
-	groveLabelPCSGReplicaIndex = "grove.io/podcliquescalinggroup-replica-index"
+	groveLabelPCSG             = commonconsts.GroveLabelPCSG
+	groveLabelPCSGReplicaIndex = commonconsts.GroveLabelPCSGReplicaIndex
 	groveLabelPodIndex         = "grove.io/podclique-pod-index"
 )
 

@@ -10,10 +10,12 @@ import (
 	"testing"
 	"time"
 
+	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -23,16 +25,21 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 )
 
-func newGroveMultinodePod(name, replicaIdx string, mainRestarts, sidecarRestarts int32) *corev1.Pod {
+const cascadeTestDGDName = "test-graph"
+
+func newGroveMultinodePod(name, component, replicaIdx string, mainRestarts, sidecarRestarts int32) *corev1.Pod {
 	return &corev1.Pod{
-		Name:      name,
-		Namespace: cascadeTestNamespace,
-		UID:       types.UID("uid-" + name),
-		Labels: map[string]string{
-			commonconsts.KubeLabelDynamoComponent: "worker",
-			commonconsts.KubeLabelDynamoNamespace: "test-ns-graph",
-			groveLabelPCSG:                        cascadeTestPCSG,
-			groveLabelPCSGReplicaIndex:            replicaIdx,
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: cascadeTestNamespace,
+			UID:       types.UID("uid-" + name),
+			Labels: map[string]string{
+				commonconsts.KubeLabelDynamoGraphDeploymentName: cascadeTestDGDName,
+				commonconsts.KubeLabelDynamoComponent:           component,
+				commonconsts.KubeLabelDynamoNamespace:           "test-ns-graph",
+				commonconsts.GroveLabelPCSG:                     cascadeTestPCSG,
+				commonconsts.GroveLabelPCSGReplicaIndex:         replicaIdx,
+			},
 		},
 		Status: corev1.PodStatus{
 			ContainerStatuses:     []corev1.ContainerStatus{{Name: "main", RestartCount: mainRestarts}},
@@ -41,9 +48,22 @@ func newGroveMultinodePod(name, replicaIdx string, mainRestarts, sidecarRestarts
 	}
 }
 
+func newCascadeTestDGD(components ...nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) *nvidiacomv1beta1.DynamoGraphDeployment {
+	return &nvidiacomv1beta1.DynamoGraphDeployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      cascadeTestDGDName,
+			Namespace: cascadeTestNamespace,
+		},
+		Spec: nvidiacomv1beta1.DynamoGraphDeploymentSpec{
+			Components: components,
+		},
+	}
+}
+
 func newGroveMultinodeRestartTestReconciler(now time.Time, objs ...client.Object) (*groveMultinodeRestartReconciler, client.Client, *time.Time) {
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
+	_ = nvidiacomv1beta1.AddToScheme(scheme)
 	cb := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&corev1.Pod{})
 	for _, o := range objs {
 		cb = cb.WithObjects(o)
@@ -59,21 +79,30 @@ func newGroveMultinodeRestartTestReconciler(now time.Time, objs ...client.Object
 }
 
 func TestGroveMultinodeRestart_DeletesOnlyAffectedGroup(t *testing.T) {
-	leader := newGroveMultinodePod("wkr-0-ldr", "0", 0, 1)
-	worker0 := newGroveMultinodePod("wkr-0-wkr-0", "0", 0, 0)
-	worker1 := newGroveMultinodePod("wkr-0-wkr-1", "0", 0, 0)
-	otherReplica := newGroveMultinodePod("wkr-1-ldr", "1", 0, 0)
+	t.Log("Build a 3-node DGD worker component with two replicas and a standalone Frontend")
+	dgd := newCascadeTestDGD(nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+		ComponentName: "worker",
+		Multinode:     &nvidiacomv1beta1.MultinodeSpec{NodeCount: 3},
+	})
+	leader := newGroveMultinodePod("wkr-0-ldr", "worker", "0", 0, 1)
+	worker0 := newGroveMultinodePod("wkr-0-wkr-0", "worker", "0", 0, 0)
+	worker1 := newGroveMultinodePod("wkr-0-wkr-1", "worker", "0", 0, 0)
+	otherReplica := newGroveMultinodePod("wkr-1-ldr", "worker", "1", 0, 0)
 	frontend := &corev1.Pod{
-		Name:      "frontend-0",
-		Namespace: cascadeTestNamespace,
-		UID:       "uid-frontend",
-		Labels: map[string]string{
-			commonconsts.KubeLabelDynamoComponent: "frontend",
-			commonconsts.KubeLabelDynamoNamespace: "test-ns-graph",
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "frontend-0",
+			Namespace: cascadeTestNamespace,
+			UID:       "uid-frontend",
+			Labels: map[string]string{
+				commonconsts.KubeLabelDynamoGraphDeploymentName: cascadeTestDGDName,
+				commonconsts.KubeLabelDynamoComponent:           "frontend",
+				commonconsts.KubeLabelDynamoNamespace:           "test-ns-graph",
+			},
 		},
 	}
 
-	r, c, _ := newGroveMultinodeRestartTestReconciler(time.Unix(1000, 0), leader, worker0, worker1, otherReplica, frontend)
+	t.Log("Reconcile the restarted leader and verify only replica 0 pods are deleted")
+	r, c, _ := newGroveMultinodeRestartTestReconciler(time.Unix(1000, 0), dgd, leader, worker0, worker1, otherReplica, frontend)
 	res, err := r.Reconcile(context.Background(), ctrl.Request{Name: leader.Name, Namespace: cascadeTestNamespace})
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, res)
@@ -87,37 +116,67 @@ func TestGroveMultinodeRestart_DeletesOnlyAffectedGroup(t *testing.T) {
 	assert.ElementsMatch(t, []string{"wkr-1-ldr", "frontend-0"}, names)
 }
 
-func TestGroveMultinodeRestart_SkipsSinglePodAndGMSFailover(t *testing.T) {
-	solo := newGroveMultinodePod("solo-0", "0", 1, 0)
-	gmsLdr := newGroveMultinodePod("gms-ldr", "1", 1, 0)
-	gmsLdr.Labels[commonconsts.KubeLabelDynamoFailoverEngineGroupMember] = commonconsts.KubeLabelValueTrue
-	gmsWkr := newGroveMultinodePod("gms-wkr", "1", 0, 0)
-	gmsWkr.Labels[commonconsts.KubeLabelDynamoFailoverEngineGroupMember] = commonconsts.KubeLabelValueTrue
+func TestGroveMultinodeRestart_SkipsStandaloneGMSFailoverAndLPX(t *testing.T) {
+	t.Log("Build non-eligible PCSG components: standalone inter-pod GMS, failover GMS, and LPX")
+	dgd := newCascadeTestDGD(
+		nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+			ComponentName: "gms-standalone",
+			Experimental: &nvidiacomv1beta1.ExperimentalSpec{
+				GPUMemoryService: &nvidiacomv1beta1.GPUMemoryServiceSpec{Mode: nvidiacomv1beta1.GMSModeInterPod},
+			},
+		},
+		nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+			ComponentName: "gms-failover",
+			Multinode:     &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2},
+			Experimental: &nvidiacomv1beta1.ExperimentalSpec{
+				Failover: &nvidiacomv1beta1.FailoverSpec{Mode: nvidiacomv1beta1.GMSModeInterPod},
+			},
+		},
+		nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+			ComponentName: "lpx-worker",
+			Multinode:     &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2},
+			ComponentType: nvidiacomv1beta1.ComponentTypeLPX,
+		},
+	)
+	gmsEngine := newGroveMultinodePod("gms-engine", "gms-standalone", "0", 1, 0)
+	gmsServer := newGroveMultinodePod("gms-server", "gms-standalone", "0", 0, 0)
+	failoverGMS := newGroveMultinodePod("failover-gms", "gms-failover", "1", 1, 0)
+	failoverEngine := newGroveMultinodePod("failover-engine", "gms-failover", "1", 0, 0)
+	lpxLdr := newGroveMultinodePod("lpx-ldr", "lpx-worker", "2", 1, 0)
+	lpxWkr := newGroveMultinodePod("lpx-wkr", "lpx-worker", "2", 0, 0)
 
-	r, c, _ := newGroveMultinodeRestartTestReconciler(time.Unix(1000, 0), solo, gmsLdr, gmsWkr)
-	for _, name := range []string{solo.Name, gmsLdr.Name} {
+	t.Log("Reconcile each restarted pod and verify none of those groups are deleted")
+	r, c, _ := newGroveMultinodeRestartTestReconciler(
+		time.Unix(1000, 0), dgd, gmsEngine, gmsServer, failoverGMS, failoverEngine, lpxLdr, lpxWkr,
+	)
+	for _, name := range []string{gmsEngine.Name, failoverGMS.Name, lpxLdr.Name} {
 		_, err := r.Reconcile(context.Background(), ctrl.Request{Name: name, Namespace: cascadeTestNamespace})
 		require.NoError(t, err)
 	}
 
 	var remaining corev1.PodList
 	require.NoError(t, c.List(context.Background(), &remaining, client.InNamespace(cascadeTestNamespace)))
-	assert.Len(t, remaining.Items, 3)
+	assert.Len(t, remaining.Items, 6)
 }
 
 func TestGroveMultinodeRestart_CooldownThrottlesRepeatedCascades(t *testing.T) {
-	leader := newGroveMultinodePod("wkr-0-ldr", "0", 1, 0)
-	worker := newGroveMultinodePod("wkr-0-wkr", "0", 0, 0)
+	t.Log("Cascade a 2-node group on its first restart")
+	dgd := newCascadeTestDGD(nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+		ComponentName: "worker",
+		Multinode:     &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2},
+	})
+	leader := newGroveMultinodePod("wkr-0-ldr", "worker", "0", 1, 0)
+	worker := newGroveMultinodePod("wkr-0-wkr", "worker", "0", 0, 0)
 
-	r, c, cur := newGroveMultinodeRestartTestReconciler(time.Unix(1000, 0), leader, worker)
+	r, c, cur := newGroveMultinodeRestartTestReconciler(time.Unix(1000, 0), dgd, leader, worker)
 	res, err := r.Reconcile(context.Background(), ctrl.Request{Name: leader.Name, Namespace: cascadeTestNamespace})
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, res)
 
-	// Recreated pods fault again 20s later -> requeued for remaining 40s.
+	t.Log("Verify a second fault 20s later is requeued for the remaining 40s cooldown")
 	*cur = cur.Add(20 * time.Second)
-	leader2 := newGroveMultinodePod("wkr-0-ldr-2", "0", 1, 0)
-	worker2 := newGroveMultinodePod("wkr-0-wkr-2", "0", 0, 0)
+	leader2 := newGroveMultinodePod("wkr-0-ldr-2", "worker", "0", 1, 0)
+	worker2 := newGroveMultinodePod("wkr-0-wkr-2", "worker", "0", 0, 0)
 	require.NoError(t, c.Create(context.Background(), leader2))
 	require.NoError(t, c.Create(context.Background(), worker2))
 
@@ -129,7 +188,7 @@ func TestGroveMultinodeRestart_CooldownThrottlesRepeatedCascades(t *testing.T) {
 	require.NoError(t, c.List(context.Background(), &remaining, client.InNamespace(cascadeTestNamespace)))
 	assert.Len(t, remaining.Items, 2)
 
-	// After cooldown elapses, cascade succeeds.
+	t.Log("Advance past the cooldown and verify the cascade deletes the recreated group")
 	*cur = cur.Add(40 * time.Second)
 	res, err = r.Reconcile(context.Background(), ctrl.Request{Name: leader2.Name, Namespace: cascadeTestNamespace})
 	require.NoError(t, err)
@@ -139,15 +198,20 @@ func TestGroveMultinodeRestart_CooldownThrottlesRepeatedCascades(t *testing.T) {
 	assert.Empty(t, remaining.Items)
 }
 
-func TestGroveMultinodeRestart_PredicateTriggersOnlyOnZeroToNonZero(t *testing.T) {
+func TestGroveMultinodeRestart_PredicateIgnoresCreateAndTracksRestartIncreases(t *testing.T) {
+	t.Log("Build pod snapshots with increasing restart counts")
 	pred := groveMultinodeRestartPredicate()
-	zero := newGroveMultinodePod("ldr", "0", 0, 0)
-	one := newGroveMultinodePod("ldr", "0", 0, 1)
-	two := newGroveMultinodePod("ldr", "0", 0, 2)
+	zero := newGroveMultinodePod("ldr", "worker", "0", 0, 0)
+	one := newGroveMultinodePod("ldr", "worker", "0", 0, 1)
+	two := newGroveMultinodePod("ldr", "worker", "0", 1, 1)
 
+	t.Log("Verify Create events are ignored even when pods have restart history")
+	assert.False(t, pred.Create(event.CreateEvent{Object: zero}))
+	assert.False(t, pred.Create(event.CreateEvent{Object: one}))
+
+	t.Log("Verify Update triggers on every total restart-count increase and ignores no-op updates")
 	assert.False(t, pred.Update(event.UpdateEvent{ObjectOld: zero, ObjectNew: zero}))
 	assert.True(t, pred.Update(event.UpdateEvent{ObjectOld: zero, ObjectNew: one}))
-	assert.False(t, pred.Update(event.UpdateEvent{ObjectOld: one, ObjectNew: two}))
-	assert.True(t, pred.Create(event.CreateEvent{Object: one}))
-	assert.False(t, pred.Create(event.CreateEvent{Object: zero}))
+	assert.True(t, pred.Update(event.UpdateEvent{ObjectOld: one, ObjectNew: two}))
+	assert.False(t, pred.Update(event.UpdateEvent{ObjectOld: two, ObjectNew: two}))
 }

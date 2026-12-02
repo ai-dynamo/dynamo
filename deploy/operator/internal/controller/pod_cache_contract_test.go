@@ -105,11 +105,16 @@ func TestProjectedPodSupportsControllerContract(t *testing.T) {
 	})
 
 	t.Run("Grove multinode restart cascade", func(t *testing.T) {
-		multinodePod := pod.DeepCopy()
-		delete(multinodePod.Labels, consts.KubeLabelDynamoFailoverEngineGroupMember)
-		multinodePod.Labels[groveLabelPCSG] = "graph-0-worker"
-		multinodePod.Labels[groveLabelPCSGReplicaIndex] = "0"
-		assert.True(t, groveMultinodeRestartPredicate().Create(event.CreateEvent{Object: multinodePod}))
+		t.Log("Build old and new projected Grove multinode Pods across a sidecar restart")
+		newPod := pod.DeepCopy()
+		newPod.Labels[consts.GroveLabelPCSG] = "graph-0-worker"
+		newPod.Labels[consts.GroveLabelPCSGReplicaIndex] = "0"
+		oldPod := newPod.DeepCopy()
+		oldPod.Status.InitContainerStatuses[0].RestartCount = 0
+
+		t.Log("Verify the predicate ignores Create and triggers on the projected restart-count increase")
+		assert.False(t, groveMultinodeRestartPredicate().Create(event.CreateEvent{Object: newPod}))
+		assert.True(t, groveMultinodeRestartPredicate().Update(event.UpdateEvent{ObjectOld: oldPod, ObjectNew: newPod}))
 	})
 
 	t.Run("GMS Pod replacement", func(t *testing.T) {
