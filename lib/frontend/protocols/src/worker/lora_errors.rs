@@ -201,6 +201,7 @@ mod tests {
     fn runtime_error_projection_preserves_identity_without_private_context() {
         for (class, message) in [
             (ErrorClass::InvalidRequest, "invalid_lora_adapter"),
+            (ErrorClass::InvalidRequest, "runtime_lora_affinity_conflict"),
             (ErrorClass::NotFound, "lora_not_found"),
             (ErrorClass::CapacityExhausted, "lora_capacity_exceeded"),
             (ErrorClass::DeadlineExceeded, "runtime_lora_resolve_timeout"),

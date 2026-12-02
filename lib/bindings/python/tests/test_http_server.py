@@ -393,7 +393,7 @@ async def test_chat_completion_success(http_server):
 
 
 HTTP_ERROR_CASES = (
-    (MSG_CONTAINS_ERROR, 400, "Invalid request", "Bad Request"),
+    (MSG_CONTAINS_ERROR, 400, "Bad Request", "Bad Request"),
     (
         MSG_CONTAINS_STATUS_ERROR,
         415,

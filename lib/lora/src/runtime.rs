@@ -30,6 +30,7 @@ fn capability_taint(protocol_version: u16) -> String {
 pub fn public_error_code(status: u16, code: &str) -> Option<&'static str> {
     Some(match (status, code) {
         (400, "invalid_lora_model_id") => "invalid_lora_model_id",
+        (400, "runtime_lora_affinity_conflict") => "runtime_lora_affinity_conflict",
         (400, "runtime_lora_identity_mismatch") => "runtime_lora_identity_mismatch",
         (400, "runtime_lora_unsupported") => "runtime_lora_unsupported",
         (400, "unsupported_lora_scheme") => "unsupported_lora_scheme",
@@ -456,6 +457,7 @@ mod tests {
     fn public_error_codes_require_exact_status_and_symbol() {
         for (status, symbol) in [
             (400, "invalid_lora_model_id"),
+            (400, "runtime_lora_affinity_conflict"),
             (400, "runtime_lora_identity_mismatch"),
             (400, "runtime_lora_unsupported"),
             (400, "unsupported_lora_scheme"),

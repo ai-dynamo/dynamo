@@ -3863,13 +3863,16 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
         // Keep an explicit legacy client status and its canonical message.
         let class = error.class().normalized();
         let legacy_client_status = status.is_client_error()
-            && status != StatusCode::BAD_REQUEST
             && status.as_u16() != 499
             && class != ErrorClass::CapacityExhausted
             && (class == ErrorClass::InvalidRequest
                 || class == backend_http_error_class(status, Some(&message)))
             && error.public_message().is_none()
-            && error.public_details().is_none();
+            && error.public_details().is_none()
+            // Typed validation without a legacy HTTP envelope also defaults to 400.
+            && (status != StatusCode::BAD_REQUEST
+                || serde_json::from_str::<ErrorPayload>(error.message())
+                    .is_ok_and(|payload| payload.code == Some(400)));
         if is_classified
             && !legacy_client_status
             && let Some(response) =
