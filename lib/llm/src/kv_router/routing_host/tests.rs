@@ -39,7 +39,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use super::*;
 use crate::lora::{LoadEstimator, LoraFilter};
 use crate::{
-    kv_router::{RoutingLoadContext, routing_host::request_guard::RouteObservation},
+    kv_router::routing_host::request_guard::RouteObservation,
     lora::{LoraReplicaConfig, LoraRoutingTable, LoraStateTracker},
     migration::Migration,
 };
@@ -50,6 +50,7 @@ use dynamo_frontend_protocols::{
 };
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+use dynamo_state_sync::load::RoutingLoadContext;
 
 fn request() -> PreprocessedRequest {
     PreprocessedRequest::builder()
@@ -65,8 +66,8 @@ fn request() -> PreprocessedRequest {
 async fn test_load_context(client: &Client) -> Arc<RoutingLoadContext> {
     RoutingLoadContext::start(
         client.clone(),
-        crate::kv_router::RouterLoadSource::Aggregated,
-        crate::discovery::LoadThresholdHandle::new(Default::default()),
+        dynamo_state_sync::load::RouterLoadSource::Aggregated,
+        dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
         &client.endpoint.drt().child_token(),
         None,
     )

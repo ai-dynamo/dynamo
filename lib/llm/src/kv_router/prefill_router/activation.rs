@@ -18,9 +18,9 @@ use dynamo_runtime::{
 use super::{PrefillBinding, PrefillBuildContext, PrefillLifecycleState, PrefillRouter};
 
 use crate::{
-    discovery::{EncoderPolicy, LoadThresholdHandle, ModelManager, WorkerSetTarget},
+    discovery::{EncoderPolicy, ModelManager, WorkerSetTarget},
     kv_router::{
-        RouterLoadSource, RoutingHost, RoutingLoadContext, SelectionPolicySource,
+        RoutingHost, SelectionPolicySource,
         role_routing::{self, DecodeRouting},
     },
     session_affinity::{SessionAffinityMode, create_affinity_coordinator},
@@ -29,6 +29,7 @@ use dynamo_frontend_protocols::{
     request_state::tracker::WORKER_TYPE_PREFILL, worker::preprocessor::PreprocessedRequest,
 };
 use dynamo_model_card::{model_card::ModelDeploymentCard, router_config::RouterConfig};
+use dynamo_state_sync::load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext};
 
 /// Routing state of a prefill hop, resolved atomically by [`PrefillRouter::activation_snapshot`].
 pub(super) enum ActivationSnapshot {

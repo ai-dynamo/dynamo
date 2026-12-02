@@ -270,9 +270,7 @@ impl<
             let Some((mut candidate, charge)) = extracted else {
                 break;
             };
-            let snapshot = candidate.snapshot();
             let class_index = candidate.class_index();
-            self.class_counters[class_index].sub(snapshot);
             let queued = candidate.payload_mut();
             let mut refreshed = false;
             let mut released = false;
@@ -359,7 +357,6 @@ impl<
                 self.admit_one(context, queued.request, Instant::now(), prepared)
             };
             self.pending.settle(charge, admission != Admission::Refused);
-            self.rearm_class_timer(class_index);
             // Every sender is gone, so the actor stops next.
             if stopping {
                 break;

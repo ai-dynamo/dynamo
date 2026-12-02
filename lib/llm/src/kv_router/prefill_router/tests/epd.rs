@@ -11,6 +11,7 @@ use dynamo_model_card::{
     model_card::ModelDeploymentCard,
 };
 use dynamo_runtime::protocols::maybe_error::MaybeError;
+use dynamo_state_sync::load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext};
 
 #[derive(Default)]
 struct RecordingDecodeDispatch {
@@ -93,7 +94,7 @@ fn conditional_router(supports_cancellation: bool) -> Arc<PrefillRouter> {
         SessionAffinityMode::Hard,
         "model".to_string(),
         "namespace".to_string(),
-        crate::discovery::LoadThresholdHandle::new(Default::default()),
+        LoadThresholdHandle::new(Default::default()),
         CancellationToken::new(),
         None,
     );
@@ -116,10 +117,10 @@ pub(super) async fn local_prefill_binding(namespace: &str) -> Arc<PrefillBinding
         .unwrap()
         .endpoint("generate");
     let client = endpoint.client().await.unwrap();
-    let load_context = crate::kv_router::RoutingLoadContext::start(
+    let load_context = RoutingLoadContext::start(
         client.clone(),
-        crate::kv_router::RouterLoadSource::Prefill,
-        crate::discovery::LoadThresholdHandle::new(Default::default()),
+        RouterLoadSource::Prefill,
+        LoadThresholdHandle::new(Default::default()),
         &distributed.child_token(),
         None,
     )
@@ -152,7 +153,7 @@ fn fresh_decode_router_with_mode(mode: RouterMode) -> Arc<PrefillRouter> {
         SessionAffinityMode::Hard,
         "model".to_string(),
         "namespace".to_string(),
-        crate::discovery::LoadThresholdHandle::new(Default::default()),
+        LoadThresholdHandle::new(Default::default()),
         CancellationToken::new(),
     )
 }
@@ -384,7 +385,6 @@ async fn active_prefill_binding_reads_do_not_wait_for_target_publication() {
 
 #[tokio::test]
 async fn retired_prefill_enforces_handoff_consumption_policy() {
-    use crate::kv_router::{RouterLoadSource, RoutingLoadContext};
     use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
 
     let runtime = Runtime::from_current().unwrap();
@@ -407,7 +407,7 @@ async fn retired_prefill_enforces_handoff_consumption_policy() {
     let load_context = RoutingLoadContext::start(
         client.clone(),
         RouterLoadSource::Prefill,
-        crate::discovery::LoadThresholdHandle::new(Default::default()),
+        LoadThresholdHandle::new(Default::default()),
         &distributed.child_token(),
         None,
     )
