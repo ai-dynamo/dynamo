@@ -798,7 +798,9 @@ class FrontendArgGroup(ArgGroup):
                 "Dynamo sidecar beside them, instead of discovering Dynamo workers. "
                 "Requires --engine-url. Routing, disaggregated prefill/decode serving "
                 "and request migration work as they do with sidecars. Uses in-process "
-                "discovery, so --discovery-backend is ignored."
+                "discovery, so --discovery-backend is ignored. The switch is explicit so that a "
+                "stray DYN_ENGINE_URLS fails startup instead of changing how the "
+                "frontend discovers workers."
             ),
             env=self.env,
         )
@@ -810,7 +812,8 @@ class FrontendArgGroup(ArgGroup):
             choices=["sglang"],
             help=(
                 "Engine family behind --engine-url in --direct mode: SGLang's Rust "
-                "server (SGLANG_RUST_SERVER=1, v0.5.23 or later) with --grpc-port."
+                "server (SGLANG_RUST_SERVER=1, v0.5.23 or later) with --grpc-port and "
+                "--incremental-streaming-output."
             ),
             env=self.env,
         )
@@ -822,8 +825,9 @@ class FrontendArgGroup(ArgGroup):
             dest="engine_urls",
             action=_ReplaceEnvList,
             help=(
-                "Engine gRPC endpoint to route to in --direct mode, for example "
-                "http://host:30001. May be repeated. Each engine reports its own role "
+                "Engine gRPC endpoint to route to in --direct mode, as host:port, "
+                "http://host:port or grpc://host:port. May be repeated; list one URL "
+                "per SGLang node. Each engine reports its own role "
                 "(aggregated, prefill or decode). DYN_ENGINE_URLS accepts "
                 "whitespace-separated values, and is ignored when --engine-url is given."
             ),
