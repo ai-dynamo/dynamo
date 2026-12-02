@@ -833,7 +833,7 @@ shared:
   owners:
   - backend-vllm
   - observability
-- glob: lib/backend-common/src/fpm_publisher.rs
+- glob: lib/fpm/
   owners:
   - runtime
   - observability

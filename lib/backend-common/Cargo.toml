@@ -31,11 +31,9 @@ dynamo-model-card = { workspace = true }
 dynamo-kv-hints = { workspace = true }
 dynamo-kv-events = { workspace = true }
 dynamo-kv-indexer = { workspace = true }
-dynamo-mocker = { workspace = true }
 dynamo-scheduler = { workspace = true }
 dynamo-slot-tracker = { workspace = true }
 dynamo-state-sync = { workspace = true }
-dynamo-telemetry = { workspace = true }
 dynamo-protocols = { workspace = true }
 dynamo-rl = { workspace = true }
 dynamo-router-protocol = { workspace = true }

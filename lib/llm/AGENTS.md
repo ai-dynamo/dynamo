@@ -16,7 +16,8 @@ Everything else that used to live here is its own workspace crate, and `dynamo-l
 | `dynamo-model-card` | `lib/model-card` | model deployment card, runtime config, local model, readiness, and model types |
 
 - The chain is frontend -> discovery -> router-host -> state-sync -> frontend-protocols -> model-card. `dynamo-preprocessor`, `dynamo-telemetry`, and `dynamo-generate-format` sit beside `dynamo-state-sync` above the protocols/metrics/model-card crates. No crate in the table depends on one above it.
-- Worker-side code lives in `dynamo-backend-common` (`lib/backend-common`: `admission_gate`, `first_token`, `fpm_publisher`, `kv_publisher` including `worker_query_endpoint`) and `dynamo-kv-state-agent` (`lib/kv-state-agent`, linked only by `lib/bindings/python`). `dynamo-llm` depends on `dynamo-backend-common` for the worker entrypoint only; neither depends on `dynamo-llm`.
+- Worker-side code lives in `dynamo-backend-common` (`lib/backend-common`: `admission_gate`, `first_token`, `kv_publisher` including `worker_query_endpoint`) and `dynamo-kv-state-agent` (`lib/kv-state-agent`, linked only by `lib/bindings/python`). `dynamo-llm` depends on `dynamo-backend-common` for the worker entrypoint only; neither depends on `dynamo-llm`.
+- Forward-pass metrics publishing lives in `dynamo-fpm` (`lib/fpm`, linked only by `dynamo-mocker-engine` and `lib/bindings/python`, keeping `dynamo-mocker` and `dynamo-telemetry` out of `dynamo-backend-common` and Rust sidecars).
 - The mocker runtime engine adapter lives in `dynamo-mocker-engine` (`lib/mocker/engine`), above `dynamo-backend-common`; `dynamo-llm` does not depend on it.
 - The Pool Relay lives in `dynamo-pool-relay` (`lib/pool-relay`), above `dynamo-state-sync`; `dynamo-llm` does not depend on it.
 - Under all of them: `dynamo-http-server`, `dynamo-metrics`, and `dynamo-error` (`http` feature).

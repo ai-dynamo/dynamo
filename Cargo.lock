@@ -2396,7 +2396,6 @@ dependencies = [
  "dynamo-kv-hashing",
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
- "dynamo-mocker",
  "dynamo-model-card",
  "dynamo-protocols 10.0.1",
  "dynamo-rl",
@@ -2405,7 +2404,6 @@ dependencies = [
  "dynamo-scheduler",
  "dynamo-slot-tracker",
  "dynamo-state-sync",
- "dynamo-telemetry",
  "futures",
  "opentelemetry",
  "parking_lot",
@@ -2711,6 +2709,25 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "validator",
+]
+
+[[package]]
+name = "dynamo-fpm"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "dynamo-mocker",
+ "dynamo-runtime",
+ "dynamo-telemetry",
+ "futures",
+ "parking_lot",
+ "rmp-serde",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -3387,6 +3404,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "dynamo-backend-common",
+ "dynamo-fpm",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",

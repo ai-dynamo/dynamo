@@ -2178,7 +2178,6 @@ dependencies = [
  "dynamo-kv-events",
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
- "dynamo-mocker",
  "dynamo-model-card",
  "dynamo-protocols 10.0.1",
  "dynamo-rl",
@@ -2187,7 +2186,6 @@ dependencies = [
  "dynamo-scheduler",
  "dynamo-slot-tracker",
  "dynamo-state-sync",
- "dynamo-telemetry",
  "futures",
  "opentelemetry",
  "parking_lot",
@@ -2270,6 +2268,24 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "dynamo-fpm"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "dynamo-mocker",
+ "dynamo-runtime",
+ "dynamo-telemetry",
+ "futures",
+ "parking_lot",
+ "rmp-serde",
+ "serde",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -2726,6 +2742,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "dynamo-backend-common",
+ "dynamo-fpm",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-mocker",
@@ -2998,6 +3015,7 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-discovery",
  "dynamo-error",
+ "dynamo-fpm",
  "dynamo-frontend-protocols",
  "dynamo-generate-format",
  "dynamo-generate-format-catalog",

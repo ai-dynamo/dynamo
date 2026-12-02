@@ -14,7 +14,7 @@
 //! [`admission_gate`] (one admission gate per backend worker, in front of the engine),
 //! [`first_token`] (the first-token notification), [`kv_publisher`] (the KV event and
 //! worker metrics publishers, the ZMQ listener and its recovery), and
-//! [`fpm_publisher`] (the forward-pass-metrics relay). It never depends on `dynamo-llm`;
+//! It never depends on `dynamo-llm`, `dynamo-mocker`, or `dynamo-telemetry`;
 //! `dynamo-llm` depends on this crate.
 //!
 //! See `CLAUDE.md` in this crate for the design contract.
@@ -27,7 +27,6 @@ pub mod disagg;
 pub mod engine;
 pub mod error;
 pub mod first_token;
-pub mod fpm_publisher;
 pub mod kv_publisher;
 pub mod metrics;
 mod publisher;
