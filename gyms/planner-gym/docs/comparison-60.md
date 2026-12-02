@@ -31,6 +31,60 @@ runtime, and runs the rolling queue. Free CPU slots are filled as jobs finish.
 Reinvoking it resumes pending work and preserves completed results. Genuine
 failures stay explicit. A campaign lock prevents overlapping launchers.
 
+### Dynamo's planner_config for each case
+
+The policy key `dynamo_planner_config` names a JSON file with Dynamo's
+`planner_config` for each case:
+[dynamo-planner-config.json](../configs/60traces/dynamo-planner-config.json).
+The name is a path relative to the policy file. It cannot be absolute and
+cannot contain `..`. `run_campaign.py` copies the file into the workspace as
+`dynamo-planner-config.json`, next to its copy of the policy. The workspace
+copy is rewritten on each call until the plan exists; edit the original.
+
+```json
+{
+  "schema_version": 1,
+  "cases": {
+    "A-HT-S01": {},
+    "A-HT-S02": {"load_scaling_down_sensitivity": 50}
+  }
+}
+```
+
+- `schema_version` is 1. `cases` maps a case id to a mapping of `PlannerConfig`
+  fields. Other top-level keys, such as `description`, are not read.
+- Preparation merges a case's mapping into `backend.planner_config` of its
+  Dynamo job. The jobs of the other planners do not change.
+- `{}` keeps the gym's defaults for Dynamo for that case. These are the values
+  of `_sim_planner_config` in `src/autoscaling_arena/match_runner.py`, not the
+  defaults of `PlannerConfig`.
+- The file names every case of the catalog. A case id outside the catalog is
+  rejected.
+- Reserved keys are rejected. The resource policy sets `min_endpoint`;
+  `prefill_min_endpoint` and `decode_min_endpoint` are reserved with it. The
+  runner sets `report_interval_hours` and `live_dashboard_port`. The Match
+  Config owns `mode`, `advisory`, `max_gpu_budget`, `min_gpu_budget`,
+  `prefill_engine_num_gpu`, `decode_engine_num_gpu`, `report_output_dir` and
+  `report_filename`. `ttft_ms` and `itl_ms` come from the case's SLO profile; a
+  different value is rejected.
+
+Preparation checks the file format, the case ids, the reserved keys and that
+every number is finite. It checks all jobs before it writes a file, and an
+error about the per-case file names that file. With `run_campaign.py`, errors
+found after the copy (case ids, Match Config checks) name the workspace copy.
+The job itself checks the rest when it starts: it fails on a key that is not a
+field of the installed Dynamo's `PlannerConfig`, and on a value that
+`PlannerConfig` rejects. Use field names; an alias such as `ttft` for `ttft_ms`
+is not accepted.
+
+To make Dynamo's scaling decisions repeat, set the
+[fixed hash key](reproducibility.md#dynamos-random-hash-key) on the
+`run_campaign.py` command.
+
+The saved Dynamo results were made with this file
+([Dynamo's row](reproducibility.md#dynamos-row)). Remove the key to run Dynamo
+with the gym's defaults in every case.
+
 ## KnowLine on a GPU cluster
 
 The model is `PelaAI/KnowLine-31B-Gen1` at revision

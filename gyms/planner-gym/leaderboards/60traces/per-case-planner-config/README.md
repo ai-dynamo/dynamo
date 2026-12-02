@@ -6,22 +6,28 @@ SPDX-License-Identifier: Apache-2.0
 # Per-case planner configuration for Dynamo
 
 For each of the 60 leaderboard cases, this directory records the
-`planner_config` overrides with which the Dynamo planner reached its highest
-goodput per GPU among the configurations run on that case (below: the pick of
-the case), and how that run ranks against the saved results of the other five
-planners. It is data and documentation only. The [leaderboard](../README.md),
-its inputs, pages and scripts are unchanged, and its Dynamo row is still one
-untuned configuration for all 60 cases.
+`planner_config` overrides of the pick of the case: the best, by goodput per
+GPU, of the 5 to 15 shortlisted configurations that were run again on that case.
+It also records how that run ranks against the saved results of the other five
+planners. The Dynamo row of the [leaderboard](../README.md) is these picks, run
+again with this branch's planner code from
+[dynamo-planner-config.json](../../../configs/60traces/dynamo-planner-config.json)
+([how](../../../docs/reproducibility.md#dynamos-row)). In 60 of the 60 cases
+that run has exactly the goodput per GPU recorded here. The numbers below are
+those of the runs that selected the picks.
 
 | File | Contents |
 | --- | --- |
-| [per-case-planner-config.json](per-case-planner-config.json) | Provenance, the summary below, and one record per case: the exact overrides, the run's metrics and ranks, the untuned run and the leaderboard's Dynamo row. The fields are listed under [JSON fields](#json-fields) |
+| [per-case-planner-config.json](per-case-planner-config.json) | Provenance, the summary below, and one record per case: the exact overrides, the run's metrics and ranks, the untuned run and the Dynamo row the leaderboard had before. The fields are listed under [JSON fields](#json-fields) |
 
-Both files are written by one export script from the run results and from
-[aggregated-runs.csv](../aggregated-runs.csv) and
-[disaggregated-runs.csv](../disaggregated-runs.csv) as of commit `92d38b4ada`.
-The script and the run results are not part of this branch. Generated on
-2026-12-01 (UTC).
+Both files are written by one export script from the run results and from the
+leaderboard's two run CSVs as they were at commit `92d38b4ada`, before Dynamo's
+row was replaced
+(`git show 92d38b4ada:gyms/planner-gym/leaderboards/60traces/aggregated-runs.csv`,
+and the same for `disaggregated-runs.csv`). The rows of the other five planners
+are the same in today's [aggregated-runs.csv](../aggregated-runs.csv) and
+[disaggregated-runs.csv](../disaggregated-runs.csv). The script and the run
+results are not part of this branch. Generated on 2026-12-02 (UTC).
 
 ## Summary
 
@@ -29,14 +35,15 @@ Ranks follow [the ranking rules](../../../README.md#the-ranking-rules): within a
 case the six planners are ranked by goodput per GPU, exact ties share the
 average rank, and the mean is taken over the 30 cases of a topology. Each row
 below takes Dynamo's seat in turn; the other five planners keep their saved
-results. "Cases at rank 1" counts untied first places. Every row is from seed-0
-runs.
+results. "Cases at rank 1" counts untied first places. Every row except the
+first is from seed-0 runs; the row the leaderboard had before was made without
+the fixed hash key.
 
 ### Aggregated serving, 30 cases
 
 | Dynamo planner | Mean rank ↓ | HT | LC | Cases at rank 1 | Mean good rate |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| On the leaderboard today | 3.700 | 3.867 | 3.533 | 5 | 81.23% |
+| On the leaderboard before | 3.700 | 3.867 | 3.533 | 5 | 81.23% |
 | Untuned, code of these runs | 3.800 | 4.067 | 3.533 | 5 | 77.45% |
 | Best single configuration | 2.483 | 2.433 | 2.533 | 8 | 70.23% |
 | Per-case configuration | 1.483 | 1.700 | 1.267 | 17 | 66.49% |
@@ -45,13 +52,13 @@ runs.
 
 | Dynamo planner | Mean rank ↓ | HT | LC | Cases at rank 1 | Mean good rate |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| On the leaderboard today | 3.017 | 3.167 | 2.867 | 5 | 62.33% |
+| On the leaderboard before | 3.017 | 3.167 | 2.867 | 5 | 62.33% |
 | Untuned, code of these runs | 2.700 | 2.533 | 2.867 | 8 | 66.28% |
 | Best single configuration | 2.100 | 2.467 | 1.733 | 11 | 72.53% |
 | Per-case configuration | 1.367 | 1.600 | 1.133 | 19 | 77.86% |
 
-- **On the leaderboard today** is the Dynamo row of the two CSVs: one untuned
-  configuration.
+- **On the leaderboard before** is the Dynamo row of the two CSVs at commit
+  `92d38b4ada`: one untuned configuration.
 - **Untuned, code of these runs** sets no knob, on the planner code described
   below.
 - **Best single configuration** is one configuration for all 30 cases of the
@@ -60,7 +67,8 @@ runs.
   `sens=100 hold=0.5 spacing=1 ratio=0.7 thr=feedforward pred=constant int=15 util=0.85 eligible` †
   (short forms as in [The knobs](#the-knobs)).
 - **Per-case configuration** uses the picks listed under
-  [Per-case configuration](#per-case-configuration).
+  [Per-case configuration](#per-case-configuration). It is the row the
+  leaderboard shows now; its ranks are in-sample (see [Limits](#limits)).
 
 **Seed 1.** Aggregated: 30 of the 30 picks have a seed-1 run. Their mean rank is
 1.483 with seed 1 and 1.483 with seed 0; every rank is the same, and goodput per
@@ -72,14 +80,17 @@ state before it.
 
 ## How the runs were made
 
-- **Planner code.** The planner of this branch plus the decision logic of
-  [ai-dynamo/dynamo#19700](https://github.com/ai-dynamo/dynamo/pull/19700) (head
-  `babe05e2be`, open and not merged on 2026-12-01), applied as a source overlay.
-  That pull request adds eight optional `PlannerConfig` fields, all off by
+- **Planner code.** The planner of commit `92d38b4ada` plus the decision logic
+  of [ai-dynamo/dynamo#19700](https://github.com/ai-dynamo/dynamo/pull/19700),
+  applied as a source overlay. The overlay followed the pull request up to
+  commit `babe05e2be`. The pull request was merged on 2026-12-01 as
+  `a720f81a0c`. It adds eight optional `PlannerConfig` fields, all off by
   default. In a tick-level comparison with the fields set and scripted
   perf-model answers, the overlay and the pull request's tree made the same
   decisions; with each tree's own AISimulate build they were not compared. This
-  branch does not contain that logic.
+  branch now holds a port: the planner logic of pull request commit `f8f0caa331`
+  on the planner of commit `92d38b4ada`. The leaderboard's Dynamo row was run on
+  this branch's planner code, with the fixed hash key and seed 0.
 - **What was changed.** Only `backend.planner_config` of a case configuration.
   The GPU ceiling, the starting fleet, the worker bounds, the objectives and
   `min_endpoint` are those of the case.
@@ -89,14 +100,14 @@ state before it.
   rank and use the gym's default perf model.
 - **Seeds.** Dynamo's replays differ from run to run; the
   [reproducibility](../../../docs/reproducibility.md) page reports the size and
-  leaves the cause open. In this experiment the differences were traced to the
-  iteration order of a Rust standard hash map in which the perf model keeps its
-  regression samples; the map's random key differs from process to process. The
-  runs here were made with a preloaded library that fixes the random key of the
-  standard hash maps of the replay process, which made repeated runs identical
-  on the cases where that was checked: seed 0 for the selection, seed 1 as a
-  check. The library is not part of this branch or of the pull request. The
-  other planners' results are the saved ones.
+  the cause: the iteration order of a Rust standard hash map in which the perf
+  model keeps its regression samples; the map's random key differs from process
+  to process. The runs here were made with a preloaded library that fixes the
+  random key of the standard hash maps of the replay process, which made
+  repeated runs identical on the cases where that was checked: seed 0 for the
+  selection, seed 1 as a check. The library is
+  [fixed_hashmap_seed.c](../../../scripts/fixed_hashmap_seed.c) of this branch.
+  The other planners' results are the saved ones.
 - **Selection.** Three exploration rounds with seed 0, on earlier states of the
   overlay, covered 326 distinct configurations (168 for aggregated, 158 for
   disaggregated serving); a case was run with between 17 and 157 of them, HT
@@ -210,13 +221,13 @@ overlay now ignores the key. The JSON lists it under
 
 Rows marked PR are fields of
 [ai-dynamo/dynamo#19700](https://github.com/ai-dynamo/dynamo/pull/19700), whose
-description and documentation say when to use each and what it costs. The others
-exist in this branch's planner.
+description and documentation say when to use each and what it costs; this
+branch's planner has them through the port. The others existed in it before.
 
 | Short form | `planner_config` key | Meaning |
 | --- | --- | --- |
 | `itl=expected` | `load_agg_itl_estimate` | PR. Aggregated ITL estimate that SLA load scaling compares with the objective. `worst_case` (default) is the duration of a forward pass that carries a typical prefill; `expected` estimates the mean inter-token latency from the share of recent passes that carried prefill; on average it is at or below that mean, and in the replays made for the pull request it was below the measured mean ITL in 16 of 16 runs (by 5% to 68%), so the planner scales up later and scales down sooner than with the default. |
-| `cooldown=N` | `load_scale_cooldown_seconds` | PR. After a load-scaling change, further load-scaling changes (scale-ups included) are held for N seconds. 0 (default) disables. |
+| `cooldown=N` | `load_scale_cooldown_seconds` | PR. After a load-scaling change of a pool, further load-scaling changes of that pool (scale-ups included) are held for N seconds. Each pool of a disaggregated deployment has its own cooldown. 0 (default) disables. |
 | `hold=k` | `load_scale_down_hold_share_ticks` | PR. A load-driven scale-down of a pool must be asked for on floor(k × G / g) consecutive load ticks, with G the GPUs of the ready fleet and g the GPUs of one replica of the pool. 0 (default) disables. |
 | `spacing=f` | `load_scale_down_spacing_request_factor` | PR. Minimum time between two load-driven scale-downs of the same pool, as a multiple of the observed mean request duration (at most 600 s). 0 (default) disables. |
 | `ratio=r` | `load_scale_down_min_completion_ratio` | PR. Load-driven scale-downs are held while, over the last traffic window, fewer requests completed than r times the requests that arrived. Unset (default) disables. |
@@ -254,7 +265,7 @@ configuration, the `planner_config` of its LC runs and, in `ht_runs_add` and
 | `configurations_compared` | Number of configurations of the case's shortlist with a finished seed-0 run. |
 | `same_score_configurations` | The other configurations of the shortlist with exactly the pick's goodput per GPU: run label, short form, scale events. |
 | `untuned` | The run with no override on the planner code of these runs: goodput per GPU, good rate, rank in Dynamo's seat. |
-| `leaderboard_dynamo` | The Dynamo row of the leaderboard CSV for the case, same three values. |
+| `leaderboard_dynamo` | The Dynamo row the leaderboard had for the case before (one untuned configuration), same three values. |
 
 ## Limits
 
@@ -312,33 +323,39 @@ configuration, the `planner_config` of its LC runs and, in `ht_runs_add` and
   to 6 at 2.
 - **Goodput per GPU is not SLO success.** The picks are chosen for the
   leaderboard's score. Their mean good rate is 66.49% on aggregated serving
-  (untuned on the same code: 77.45%; leaderboard row: 81.23%) and 77.86% on
-  disaggregated serving (untuned on the same code: 66.28%; leaderboard row:
-  62.33%). 34 of the 60 picks have a lower good rate than the untuned run on
-  their case (24 of 30 aggregated, 10 of 30 disaggregated), among them all 17
-  picks with `itl=expected` (mean good rate 70.2% against 85.1% untuned).
+  (untuned on the same code: 77.45%; the leaderboard's row before: 81.23%) and
+  77.86% on disaggregated serving (untuned on the same code: 66.28%; the
+  leaderboard's row before: 62.33%). 34 of the 60 picks have a lower good rate
+  than the untuned run on their case (24 of 30 aggregated, 10 of 30
+  disaggregated), among them all 17 picks with `itl=expected` (mean good rate
+  70.2% against 85.1% untuned).
 - **No cold start.** Every case configuration sets `cold_start_delay_s: 0`. 14
   picks make more than 1,000 scale events (the most: A-LC-S04 with 11,413). The
   picks were not run with a start-up delay.
-- **Not replayable on this branch.** The planner here has none of the eight
-  fields and does not reject unknown `planner_config` keys (read in the code,
-  not run), so a configuration from this directory would run here as if the new
-  keys were absent. The numbers reproduce only with the logic of the pull
-  request available to the gym and with the hash key fixed as described under
-  Seeds; without the fixed key Dynamo's results vary from run to run. The pull
-  request is open, so its fields can still change. The overlay is built on this
-  branch's planner, not on the main branch that the pull request targets, and
-  the pull request's own tree was not run in the gym.
-- **The untuned row is not the leaderboard's Dynamo row.** With no knob set, the
-  overlay decided as this branch's planner in every comparison made, and the
-  planner source of this branch is the same at the commit of the runs and at the
-  commit named above. On the 30 LC cases the two rows have the same goodput per
-  GPU on 16 cases and differ by at most 0.90% (D-LC-L01) on the others, within
-  the run-to-run differences that the reproducibility page reports for Dynamo.
-  On the 30 HT cases the untuned run builds the perf model for 8 ranks and
+- **Replaying on this branch.** The planner of this branch has the eight fields,
+  and a replay stops on a `planner_config` key that `PlannerConfig` does not
+  define.
+  [dynamo-planner-config.json](../../../configs/60traces/dynamo-planner-config.json)
+  holds the picks without the removed key (†); `scripts/prepare_comparison.py`
+  merges a case's mapping into its Dynamo job, and
+  [reproducibility](../../../docs/reproducibility.md#dynamos-row) has the
+  commands. The numbers repeat only with the hash key fixed (seed 0); without
+  the fixed key Dynamo's results vary from run to run. The port sits on the
+  planner of commit `92d38b4ada`, which is the planner of Dynamo main at
+  `45e30e07a4` (2026-10-27); main's planner has changed since, so the port does
+  not decide as main does in every case (example: main's GPU-ceiling clamp no
+  longer grows the decode pool of a disaggregated deployment). Neither the pull
+  request's own tree nor main was run in the gym.
+- **The untuned row is not the row the leaderboard had before.** With no knob
+  set, the overlay decided as the planner of commit `92d38b4ada` in every
+  comparison made; the planner source is the same at the commit of the runs and
+  at that commit. On the 30 LC cases the two rows have the same goodput per GPU
+  on 16 cases and differ by at most 0.90% (D-LC-L01) on the others, within the
+  run-to-run differences that the reproducibility page reports for Dynamo. On
+  the 30 HT cases the untuned run builds the perf model for 8 ranks and
   registers the engine's KV capacity per rank, as the pull request does, while
-  the leaderboard row uses the gym's default model: goodput per GPU differs by
-  between -55.6% and +35.0%.
+  that row used the gym's default model: goodput per GPU differs by between
+  -55.6% and +35.0%.
 - **Two seeds only.** All 60 picks have a seed-1 run. Two seeds are two runs,
   not a distribution. Of all shortlist runs, picks or not, 175 have both seeds
   (145 on LC and 30 on HT cases). Between the two seeds their goodput per GPU is

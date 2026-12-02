@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "provenance": {
-    "date": "2026-12-01",
+    "date": "2026-12-02",
     "date_note": "UTC",
     "leaderboard": {
       "repository": "yimingzhang2026/dynamo",
@@ -11,18 +11,27 @@
         "aggregated-runs.csv": "ad64e6c62aa5ec14e259be3718b5908c3f916b671945dcc61f4b6112ad805721",
         "disaggregated-runs.csv": "f89153a2f4997c98b73a86aec49993b2d7415517be5fad6d9164f91991371d3b"
       },
-      "note": "The five other planners' results and the leaderboard's Dynamo row are read from these two files."
+      "note": "The five other planners' results and the Dynamo row the leaderboard had before (leaderboard_dynamo) are read from these two files as they are in this commit.",
+      "now": {
+        "dynamo_rows_replaced": 60,
+        "same_goodput_per_gpu_as_recorded": 60,
+        "same_rank_as_recorded": 60,
+        "max_relative_goodput_difference": 0.0,
+        "rows_of_the_other_planners_unchanged": 300,
+        "planner_configs": "configs/60traces/dynamo-planner-config.json holds the planner_config of every pick without the keys listed under keys_not_in_pr"
+      }
     },
     "planner_code": {
       "base": "planner of yimingzhang2026/dynamo at d193ac715c0fa49921838f0f2d8f781114327afa (the planner source is identical at the leaderboard commit)",
       "logic": {
         "repository": "ai-dynamo/dynamo",
         "pull_request": 19700,
-        "head_sha": "babe05e2beba0db87c3a6ac97479e0977ca319ea",
         "url": "https://github.com/ai-dynamo/dynamo/pull/19700",
-        "state_on_date": "open, not merged"
+        "overlay_followed_up_to_sha": "babe05e2beba0db87c3a6ac97479e0977ca319ea",
+        "merged_on": "2026-12-01",
+        "merge_commit": "a720f81a0c5a6c984bd8058bfd9fe45ae744e86e"
       },
-      "applied_as": "source overlay on the base planner; the leaderboard branch does not contain this logic",
+      "applied_as": "source overlay on the base planner for the runs recorded here; the leaderboard branch holds a port of the planner logic of pull request commit f8f0caa33182732bb9453f1b6ec225cadb47bb45 on the planner of its commit 92d38b4adab248a8eb19a2c8bb4b5331d2b00fb3; its Dynamo row was run on that planner code with hash key seed 0",
       "per_case_field": "planner_code is the state of the overlay a pick's seed-0 run was made on: 'final', 'previous' (the state before the final one; HT picks) or 'earlier' (the state before that; LC picks). The seed-0 runs of 'previous' and 'earlier' picks were not repeated on the final state",
       "states_compared": {
         "last_two_states": {
@@ -51,7 +60,7 @@
     "seeds": {
       "selection": 0,
       "check": 1,
-      "meaning": "seed of a preloaded library that fixes the random key of Rust's standard hash maps in the replay process (the perf model keeps its regression samples in one); the library is not part of the leaderboard branch or of the pull request; rank_seed1 is null while the seed-1 run of a pick does not exist"
+      "meaning": "seed of a preloaded library that fixes the random key of Rust's standard hash maps in the replay process (the perf model keeps its regression samples in one); the library is scripts/fixed_hashmap_seed.c of the leaderboard branch; rank_seed1 is null while the seed-1 run of a pick does not exist"
     },
     "selection": "per case, the run with the highest seed-0 goodput_per_gpu among the configurations_compared of its shortlist; exact ties go to the first run label, the others are listed under same_score_configurations; in-sample",
     "exploration": {
