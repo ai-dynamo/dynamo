@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use super::check_candidate_policy;
 use dynamo_admission::host::QueueRejection;
@@ -117,22 +117,14 @@ impl RoutingHost {
     /// The workers a policy check counts as live: the routable ones, plus the unready worker
     /// the caller names for this phase. Every other unready worker stays out, so one that
     /// advertises a different resolver cannot fail the check for the workers in service.
-    fn policy_live_workers(&self, named_worker: Option<WorkerId>) -> HashSet<WorkerId> {
-        let client = &self.inner.client;
-        let mut live = client
-            .instance_ids_avail()
-            .into_iter()
-            .collect::<HashSet<_>>();
-        // Dispatchable and not routable is unready.
-        if let Some(worker_id) = named_worker
-            && !live.contains(&worker_id)
-            && client
-                .dispatchable_instance_ids()
-                .is_some_and(|dispatchable| dispatchable.contains(&worker_id))
-        {
-            live.insert(worker_id);
-        }
-        live
+    ///
+    /// An ordinary request shares the client's routable set. Only a request that names an
+    /// unready worker pays for a copy.
+    fn policy_live_workers(&self, named_worker: Option<WorkerId>) -> Arc<HashSet<WorkerId>> {
+        self.inner
+            .client
+            .available_instance_ids_for(named_worker)
+            .unwrap_or_default()
     }
 
     /// Recheck the selected `worker` against the request's policy. A worker that became

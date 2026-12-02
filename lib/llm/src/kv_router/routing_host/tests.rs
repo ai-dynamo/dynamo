@@ -2993,6 +2993,12 @@ async fn kv_reaches_an_unready_worker_only_through_a_caller_pin() {
         .client
         .override_discovered_instances_with_unready(vec![READY, UNREADY], vec![UNREADY]);
     let budget = CleanupBudget::default();
+    // A request that names no worker and may use `worker` alone.
+    let only_allowed = |worker: u64| {
+        let mut request = request();
+        request.routing_mut().allowed_worker_ids = Some(HashSet::from([worker]));
+        request
+    };
 
     for (field, phase) in [
         ("backend_instance_id", RequestPhase::Aggregated),
@@ -3006,6 +3012,15 @@ async fn kv_reaches_an_unready_worker_only_through_a_caller_pin() {
                 .unwrap();
             assert_eq!(selection.worker.worker_id, READY, "{phase:?}");
         }
+        // Allowed to use the unready worker alone, a request that does not name it has no
+        // worker to go to. The scheduler's choice between the two workers plays no part.
+        assert!(
+            router
+                .select_with_affinity(&Context::new(only_allowed(UNREADY)), phase, true, &budget)
+                .await
+                .is_err(),
+            "{phase:?}: an unready worker was eligible for a request that does not name it"
+        );
 
         let mut pinned = request();
         pinned.routing = Some(serde_json::from_value(serde_json::json!({field: UNREADY})).unwrap());
@@ -3066,23 +3081,17 @@ async fn kv_reaches_an_unready_worker_only_through_a_caller_pin() {
         .inner
         .client
         .override_discovered_instances_with_unready(vec![READY, UNREADY], vec![]);
-    let mut selected = HashSet::new();
-    for _ in 0..64 {
-        let (selection, _) = router
-            .select_with_affinity(
-                &Context::new(request()),
-                RequestPhase::Aggregated,
-                true,
-                &budget,
-            )
-            .await
-            .unwrap();
-        selected.insert(selection.worker.worker_id);
-    }
-    assert!(
-        selected.contains(&UNREADY),
-        "the worker that turned ready took no automatic request"
-    );
+    // The worker has turned ready. The same request now goes to it.
+    let (selection, _) = router
+        .select_with_affinity(
+            &Context::new(only_allowed(UNREADY)),
+            RequestPhase::Aggregated,
+            true,
+            &budget,
+        )
+        .await
+        .expect("the worker that turned ready took no automatic request");
+    assert_eq!(selection.worker.worker_id, UNREADY);
 
     drop(router);
     runtime.shutdown();
@@ -7345,6 +7354,18 @@ async fn runtime_lora_counts_an_unready_worker_only_for_the_caller_that_names_it
             .unwrap_or_else(|error| panic!("pin={pin:?}: {error:#}"));
         assert_eq!(selected, 101, "pin={pin:?}");
     }
+    // The caller that names the unready worker brings it into the check, and its resolver
+    // no longer matches.
+    let error = preview(Some(202))
+        .await
+        .expect_err("a pin to a worker with another resolver was accepted");
+    assert!(
+        match_error_chain(error.as_ref(), &[ErrorType::Unavailable], &[])
+            && error
+                .to_string()
+                .contains("runtime_lora_capability_unavailable"),
+        "{error:#}"
+    );
 
     drop(router);
     runtime.shutdown();
