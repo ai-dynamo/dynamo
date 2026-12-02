@@ -73,9 +73,6 @@ struct QueryCorpus {
     specs: Box<[QuerySpec]>,
 }
 
-// Events dominate the corpus. Boxing them would cost the issuer threads an
-// extra free per issued event, which distorts the replay timing.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(crate) enum MooncakeOperationPayload {
     Query,
@@ -136,8 +133,6 @@ impl PreparedMooncakeCorpus {
     }
 }
 
-// Unboxed for the same reason as `MooncakeOperationPayload`.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 enum DispatchPayload {
     Query { lane: usize },
@@ -1227,7 +1222,7 @@ pub async fn run_open_loop<T: SyncIndexer>(
         for &(worker, _) in &trial.expected_events_by_worker {
             router
                 .indexer
-                .declare_recurrent_layout(WorkerWithDpRank::new(worker, 0), true, 1);
+                .declare_recurrent_layout(WorkerWithDpRank::new(worker, 0));
         }
     }
     if let Some(lower) = &lower_tier

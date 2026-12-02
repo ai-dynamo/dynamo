@@ -758,32 +758,20 @@ mod tests {
 
     #[test]
     fn device_candidates_preserve_raw_bounds_and_dp() {
-        for case in [
-            "bound",
-            "bound_missing",
-            "unsupported_alignment",
-            "dp",
-            "clear_readd",
-        ] {
+        for case in ["bound", "bound_missing", "dp", "clear_readd"] {
             let target = WorkerWithDpRank::new(64, u32::from(case == "dp"));
             let others: Vec<_> = (1..=63).map(|id| WorkerWithDpRank::new(id, 0)).collect();
             let residency = KvCacheGroupResidency::new();
             for &worker in &others {
-                residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
+                residency.declare_layout(ResidencyOwner::worker(worker));
                 for position in 1..=8 {
                     store_device_checkpoint(&residency, worker, position);
                 }
             }
-            let alignment = if case == "unsupported_alignment" {
-                2
-            } else {
-                1
-            };
-            residency.declare_layout(ResidencyOwner::worker(target), true, alignment);
+            residency.declare_layout(ResidencyOwner::worker(target));
             let positions: &[u64] = match case {
                 "bound" => &[8, 3],
                 "bound_missing" => &[8, 7],
-                "unsupported_alignment" => &[7, 2],
                 _ => &[999],
             };
             for &position in positions {
@@ -791,7 +779,7 @@ mod tests {
             }
             let wrong_dp = WorkerWithDpRank::new(64, 0);
             if case == "dp" {
-                residency.declare_layout(ResidencyOwner::worker(wrong_dp), true, 1);
+                residency.declare_layout(ResidencyOwner::worker(wrong_dp));
                 for position in 1..=8 {
                     store_device_checkpoint(&residency, wrong_dp, position);
                 }
@@ -908,7 +896,7 @@ mod tests {
         let hybrid = WorkerWithDpRank::new(7, 0);
         let dense = WorkerWithDpRank::new(8, 0);
         let residency = KvCacheGroupResidency::new();
-        residency.declare_layout(ResidencyOwner::worker(hybrid), true, 1);
+        residency.declare_layout(ResidencyOwner::worker(hybrid));
         let mut evaluator = HybridPrefixEvaluator::new(&residency, None);
         evaluator.prepare_device(&MatchDetails::default());
 
@@ -937,7 +925,7 @@ mod tests {
         let owner = ResidencyOwner::worker(worker);
         for legacy_first in [false, true] {
             let residency = KvCacheGroupResidency::new();
-            residency.declare_layout(owner, true, 1);
+            residency.declare_layout(owner);
             let gpu = crate::testing::recurrent_store(worker, StorageTier::Device, 2);
             let host = crate::testing::recurrent_store(worker, StorageTier::HostPinned, 2);
             residency.apply(&gpu);
@@ -992,7 +980,7 @@ mod tests {
             [(&[3, 4][..], 2), (&[3][..], 1), (&[2][..], 0), (&[][..], 0)]
         {
             let residency = KvCacheGroupResidency::new();
-            residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
+            residency.declare_layout(ResidencyOwner::worker(worker));
             store_device_checkpoint(&residency, worker, 2);
             for &position in host_checkpoints {
                 residency.apply(&crate::testing::recurrent_store(
@@ -1051,7 +1039,7 @@ mod tests {
         let walks = [(first, 21), (second, 22)];
         let residency = KvCacheGroupResidency::new();
         for (worker, at_two) in walks {
-            residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
+            residency.declare_layout(ResidencyOwner::worker(worker));
             residency.apply(&crate::testing::recurrent_store(
                 worker,
                 StorageTier::HostPinned,
@@ -1098,7 +1086,7 @@ mod tests {
         let residency = KvCacheGroupResidency::new();
         let mut evaluator = HybridPrefixEvaluator::new(&residency, None);
         evaluator.observe_worker(worker);
-        residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
+        residency.declare_layout(ResidencyOwner::worker(worker));
         residency.apply(&crate::testing::recurrent_store(
             worker,
             StorageTier::HostPinned,
@@ -1133,7 +1121,7 @@ mod tests {
         let other = WorkerWithDpRank::new(8, 0);
         for stale in [false, true] {
             let residency = KvCacheGroupResidency::new();
-            residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
+            residency.declare_layout(ResidencyOwner::worker(worker));
             let source = if stale { worker } else { other };
             let event = crate::testing::recurrent_store(source, StorageTier::Device, 2);
             residency.apply(&event);
@@ -1204,7 +1192,7 @@ mod tests {
             for mutation in ["unchanged", "add_owner", "remove", "remove_readd"] {
                 let residency = KvCacheGroupResidency::new();
                 for worker in [first, second] {
-                    residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
+                    residency.declare_layout(ResidencyOwner::worker(worker));
                 }
                 let checkpoint = |worker, position: usize| {
                     crate::testing::recurrent_store(
@@ -1361,7 +1349,7 @@ mod tests {
         let residency = KvCacheGroupResidency::new();
         let hybrid = WorkerWithDpRank::new(7, 0);
         let dense = WorkerWithDpRank::new(8, 0);
-        residency.declare_layout(ResidencyOwner::worker(hybrid), true, 1);
+        residency.declare_layout(ResidencyOwner::worker(hybrid));
         let mut evaluator = HybridPrefixEvaluator::new(&residency, None);
         // As the lower-tier walk announces the owner of a hit.
         evaluator.on_tier(StorageTier::HostPinned);
@@ -1440,7 +1428,7 @@ mod tests {
                 .into_iter()
                 .map(ExternalSequenceBlockHash)
                 .collect();
-            indexer.declare_recurrent_layout(worker, true, 1);
+            indexer.declare_recurrent_layout(worker);
             let stored = RouterEvent::new(
                 27,
                 KvCacheEvent {
@@ -1492,7 +1480,6 @@ mod tests {
                 )
                 .with_kv_cache_group(KvCacheGroupTag {
                     kind: KvCacheGroupKind::RecurrentCheckpoint,
-                    alignment_blocks: Some(1),
                 })
             };
             // A state outside the matched attention path never proves reuse.

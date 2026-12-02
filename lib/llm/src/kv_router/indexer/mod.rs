@@ -361,7 +361,7 @@ mod tests {
                 .unwrap();
             let hybrid = WorkerWithDpRank::new(10, 0);
             let dense = WorkerWithDpRank::new(20, 0);
-            indexer.declare_recurrent_layout(hybrid, true, 1);
+            indexer.declare_recurrent_layout(hybrid);
 
             let routed: Vec<_> = [11, 12, 13].into_iter().map(LocalBlockHash).collect();
             for worker in [hybrid, dense] {

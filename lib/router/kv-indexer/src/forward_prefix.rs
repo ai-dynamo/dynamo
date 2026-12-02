@@ -461,7 +461,7 @@ mod tests {
     fn checkpoints_are_read_at_emission_with_current_state_semantics() {
         let table = KvCacheGroupResidency::new();
         let worker = WorkerWithDpRank::new(1, 0);
-        table.declare_layout(ResidencyOwner::worker(worker), true, 1);
+        table.declare_layout(ResidencyOwner::worker(worker));
         store_device_checkpoint(&table, worker, 1);
         let raw = raw_device([(worker, 1)].into_iter());
         let mut observer = ForwardDeviceEvaluator::new(&table, None);
@@ -486,13 +486,13 @@ mod tests {
         let table = KvCacheGroupResidency::new();
         let known = WorkerWithDpRank::new(1, 0);
         let unknown = WorkerWithDpRank::new(2, 0);
-        table.declare_layout(ResidencyOwner::worker(known), true, 1);
+        table.declare_layout(ResidencyOwner::worker(known));
         store_device_checkpoint(&table, known, 1);
         let mut raw = raw_device([(known, 1), (unknown, 1)].into_iter());
         let mut observer = ForwardDeviceEvaluator::new(&table, None);
         begin_forward(&mut observer, &raw, 1);
         observer.observe_block(1, ExternalSequenceBlockHash(1));
-        table.declare_layout(ResidencyOwner::worker(unknown), true, 1);
+        table.declare_layout(ResidencyOwner::worker(unknown));
         store_device_checkpoint(&table, unknown, 1);
         observer.finish(&mut raw);
         assert_eq!(raw.overlap_scores.scores.get(&known), Some(&1));
@@ -505,7 +505,7 @@ mod tests {
         let first = WorkerWithDpRank::new(1, 0);
         let second = WorkerWithDpRank::new(1, 1);
         for worker in [first, second] {
-            table.declare_layout(ResidencyOwner::worker(worker), true, 1);
+            table.declare_layout(ResidencyOwner::worker(worker));
         }
         store_device_checkpoint(&table, first, 1);
         store_device_checkpoint(&table, first, 2);
@@ -580,7 +580,7 @@ mod tests {
                 let hybrid = next(8) != 0;
                 let mut points = Vec::new();
                 if hybrid {
-                    residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
+                    residency.declare_layout(ResidencyOwner::worker(worker));
                     for position in 1..=DEPTH {
                         if next(5) == 0 {
                             store_device_checkpoint(&residency, worker, chain[position - 1]);
@@ -714,7 +714,7 @@ mod tests {
         let last_workers = FxHashSet::from_iter([surviving]);
         let cutoffs = FxHashMap::default();
         for worker in [dropped, surviving] {
-            residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
+            residency.declare_layout(ResidencyOwner::worker(worker));
             store_device_checkpoint(&residency, worker, 8);
         }
         let mut evaluator = ForwardDeviceEvaluator::new(&residency, None);
@@ -752,7 +752,7 @@ mod tests {
         let dropped = WorkerWithDpRank::new(1, 0);
         let surviving = WorkerWithDpRank::new(2, 0);
         for worker in [dropped, surviving] {
-            residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
+            residency.declare_layout(ResidencyOwner::worker(worker));
             for position in [4, 8] {
                 store_device_checkpoint(&residency, worker, position);
             }
@@ -801,25 +801,13 @@ mod tests {
     }
 
     #[test]
-    fn forward_device_gives_no_credit_for_an_unsupported_alignment() {
-        let residency = KvCacheGroupResidency::new();
-        let worker = WorkerWithDpRank::new(1, 0);
-        let mut event = crate::testing::recurrent_store(worker, StorageTier::Device, 2);
-        event.kv_cache_group.as_mut().unwrap().alignment_blocks = Some(2);
-        residency.apply(&event);
-        let raw = raw_device([(worker, 3)].into_iter());
-        let actual = forward_details(&residency, &raw, None, 3);
-        assert!(!actual.overlap_scores.scores.contains_key(&worker));
-    }
-
-    #[test]
     fn forward_device_requires_exact_workers_and_reachable_bound() {
         let residency = KvCacheGroupResidency::new();
         let first = WorkerWithDpRank::new(1, 0);
         let second = WorkerWithDpRank::new(2, 0);
         let wrong = WorkerWithDpRank::new(3, 0);
         for worker in [first, second, wrong] {
-            residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
+            residency.declare_layout(ResidencyOwner::worker(worker));
         }
         for worker in [first, wrong] {
             store_device_checkpoint(&residency, worker, 3);
@@ -880,7 +868,7 @@ mod tests {
         let unknown_full = WorkerWithDpRank::new(3, 0);
         let unknown_partial = WorkerWithDpRank::new(4, 0);
         for worker in [partial, full] {
-            residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
+            residency.declare_layout(ResidencyOwner::worker(worker));
             for position in [4, 8] {
                 store_device_checkpoint(&residency, worker, position);
             }
@@ -940,7 +928,7 @@ mod tests {
 
         let worker = WorkerWithDpRank::new(7, 0);
         let residency = KvCacheGroupResidency::new();
-        residency.declare_layout(ResidencyOwner::worker(worker), true, 1);
+        residency.declare_layout(ResidencyOwner::worker(worker));
         store_device_checkpoint(&residency, worker, 3);
         let primary = ThreadPoolIndexer::new(ConcurrentRadixTreeCompressed::new(), 1, 4);
         primary

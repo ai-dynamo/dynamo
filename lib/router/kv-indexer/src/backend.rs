@@ -445,13 +445,14 @@ impl Indexer {
         Ok(())
     }
 
+    /// Whether [`Self::declare_recurrent_layout`] has an effect on this
+    /// indexer.
+    pub fn keeps_recurrent_layouts(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
     /// See [`crate::KvCacheGroupResidency::declare_layout`].
-    pub fn declare_recurrent_layout(
-        &self,
-        worker: WorkerWithDpRank,
-        recurrent: bool,
-        alignment_blocks: u32,
-    ) {
+    pub fn declare_recurrent_layout(&self, worker: WorkerWithDpRank) {
         let residency = match self {
             Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
                 lower_tier.group_residency()
@@ -461,11 +462,7 @@ impl Indexer {
             } => recurrent_layouts.as_ref(),
             Self::None => return,
         };
-        residency.declare_layout(
-            crate::prelude::ResidencyOwner::worker(worker),
-            recurrent,
-            alignment_blocks,
-        );
+        residency.declare_layout(crate::prelude::ResidencyOwner::worker(worker));
     }
 
     /// Consume recurrent events separately; untagged clears invalidate both indexes.
@@ -1185,7 +1182,6 @@ mod tests {
             )
             .with_kv_cache_group(KvCacheGroupTag {
                 kind: KvCacheGroupKind::RecurrentCheckpoint,
-                alignment_blocks: Some(1),
             })
         };
         let has_checkpoint = |indexer: &Indexer, hash: u64| {
@@ -1253,7 +1249,6 @@ mod tests {
         )
         .with_kv_cache_group(KvCacheGroupTag {
             kind: KvCacheGroupKind::RecurrentCheckpoint,
-            alignment_blocks: Some(1),
         });
         indexer.try_apply_event(tagged).await.unwrap();
         if let Indexer::Single {
@@ -1350,7 +1345,6 @@ mod tests {
         )
         .with_kv_cache_group(KvCacheGroupTag {
             kind: KvCacheGroupKind::RecurrentCheckpoint,
-            alignment_blocks: Some(1),
         });
         indexer.apply_event_routed(mamba).await.unwrap();
         if let Indexer::Single { primary, .. } = &indexer {
@@ -1948,7 +1942,7 @@ mod tests {
         let flat = indexer.find_matches(sequence).await.unwrap();
         assert_eq!(flat.scores.get(&confirmed).copied(), Some(2));
         assert_eq!(flat.scores.get(&predicted).copied(), Some(1));
-        indexer.declare_recurrent_layout(predicted, true, 1);
+        indexer.declare_recurrent_layout(predicted);
         let capped = indexer
             .find_tiered_matches(vec![
                 LocalBlockHash(11),

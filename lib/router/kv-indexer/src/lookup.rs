@@ -798,7 +798,7 @@ mod tests {
             let workers = [WorkerWithDpRank::new(1, 0), WorkerWithDpRank::new(2, 0)];
             // Declare every layout before storing the common checkpoint.
             for worker in workers {
-                indexer.declare_recurrent_layout(worker, true, 1);
+                indexer.declare_recurrent_layout(worker);
             }
             for worker in workers {
                 indexer
@@ -878,7 +878,7 @@ mod tests {
             let sequence: Vec<_> = [11, 12, 13].into_iter().map(LocalBlockHash).collect();
             let chain = compute_seq_hash_for_block(&sequence);
             for id in [1, 2] {
-                indexer.declare_recurrent_layout(WorkerWithDpRank::new(id, 0), true, 1);
+                indexer.declare_recurrent_layout(WorkerWithDpRank::new(id, 0));
             }
             for id in 1..=if with_dense_worker { 3 } else { 2 } {
                 indexer
@@ -979,7 +979,7 @@ mod tests {
                 } else {
                     make_test_indexer()
                 };
-                indexer.declare_recurrent_layout(worker, true, 1);
+                indexer.declare_recurrent_layout(worker);
                 indexer
                     .try_apply_event(store_event(
                         7,
@@ -1148,7 +1148,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        indexer.declare_recurrent_layout(worker, true, 1);
+        indexer.declare_recurrent_layout(worker);
         for hash in [chain[1], chain[2]] {
             indexer
                 .try_apply_event(checkpoint(worker, StorageTier::HostPinned, hash))
@@ -2133,7 +2133,7 @@ mod tests {
         // it on each response.
         let local_layouts = Arc::new(KvCacheGroupResidency::new());
         for worker in [capped, zero] {
-            local_layouts.declare_layout(ResidencyOwner::worker(worker), true, 1);
+            local_layouts.declare_layout(ResidencyOwner::worker(worker));
         }
         let limits = Arc::new(std::sync::Mutex::new(Vec::new()));
         let indexer = Indexer::Remote {
@@ -2229,7 +2229,7 @@ mod tests {
         let declared = WorkerWithDpRank::new(7, 0);
         let pending = WorkerWithDpRank::new(8, 0);
         let layouts = KvCacheGroupResidency::new();
-        layouts.declare_layout(ResidencyOwner::worker(declared), true, 1);
+        layouts.declare_layout(ResidencyOwner::worker(declared));
         let known = layouts.known_worker_read();
         let mut primary = super::MatchDetails::default();
         primary.overlap_scores.scores.insert(declared, 1);

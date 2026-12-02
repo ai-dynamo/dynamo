@@ -606,10 +606,8 @@ mod tests {
             .apply_event_routed(store_event(7, 0, 1, &[], &[11, 12], StorageTier::Device))
             .await
             .unwrap();
-        let tag: KvCacheGroupTag = serde_json::from_value(
-            serde_json::json!({"kind":"recurrent_checkpoint", "alignment_blocks":1}),
-        )
-        .unwrap();
+        let tag: KvCacheGroupTag =
+            serde_json::from_value(serde_json::json!({"kind":"recurrent_checkpoint"})).unwrap();
         indexer
             .apply_event_routed(
                 RouterEvent::new(

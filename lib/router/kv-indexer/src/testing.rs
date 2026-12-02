@@ -391,6 +391,5 @@ pub fn recurrent_store(
     )
     .with_kv_cache_group(KvCacheGroupTag {
         kind: KvCacheGroupKind::RecurrentCheckpoint,
-        alignment_blocks: Some(1),
     })
 }

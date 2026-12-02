@@ -32,7 +32,6 @@ pub enum CheckpointPolicy {
 pub(crate) fn checkpoint_tag() -> KvCacheGroupTag {
     KvCacheGroupTag {
         kind: KvCacheGroupKind::RecurrentCheckpoint,
-        alignment_blocks: Some(1),
     }
 }
 

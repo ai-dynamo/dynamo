@@ -710,7 +710,6 @@ impl MockerExecutionContext {
                                 engine_owned_mm_identity: false,
                                 idempotent_stores: false,
                                 recurrent_groups: None,
-                                recurrent_alignment_blocks: 1,
                                 recovery: None,
                             });
                             match KvEventPublisher::new_with_local_indexer(

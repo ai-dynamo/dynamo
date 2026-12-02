@@ -364,7 +364,6 @@ mod tests {
             );
             let tagged = dense.clone().with_kv_cache_group(KvCacheGroupTag {
                 kind: KvCacheGroupKind::RecurrentCheckpoint,
-                alignment_blocks: Some(1),
             });
             let mut wire = serde_json::to_value(vec![tagged, dense]).unwrap();
             assert_eq!(
@@ -386,11 +385,28 @@ mod tests {
         }
 
         #[test]
+        fn tagging_names_a_missing_domain_as_worker() {
+            let mut event = RouterEvent::new(
+                7,
+                KvCacheEvent {
+                    event_id: 1,
+                    dp_rank: 0,
+                    data: KvCacheEventData::Cleared,
+                },
+            );
+            event.residency_domain = WireResidencyDomain::Missing;
+            let tagged = event.with_kv_cache_group(KvCacheGroupTag {
+                kind: KvCacheGroupKind::RecurrentCheckpoint,
+            });
+            let wire = serde_json::to_value(&tagged).unwrap();
+            assert_eq!(wire["residency_domain"], "worker+kv_cache_group");
+        }
+
+        #[test]
         fn tagged_events_are_unsupported_for_pre_tag_consumers_and_parsed_by_new_ones() {
             let tagged = RouterEvent::with_storage_tier(7, stored(1), StorageTier::HostPinned)
                 .with_kv_cache_group(KvCacheGroupTag {
                     kind: KvCacheGroupKind::RecurrentCheckpoint,
-                    alignment_blocks: Some(1),
                 });
             let bytes = rmp_serde::to_vec_named(&tagged).unwrap();
 
