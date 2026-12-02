@@ -540,12 +540,14 @@ func TestHandlePendingPhaseRetriesProfilingJobConflict(t *testing.T) {
 	require.NoError(t, batchv1.AddToScheme(scheme))
 	require.NoError(t, nvidiacomv1beta1.AddToScheme(scheme))
 
+	t.Log("Prepare a pending request with manually supplied hardware")
+	metadata := metav1.ObjectMeta{
+		Name:       "pending-conflict",
+		Namespace:  "default",
+		Generation: 1,
+	}
 	dgdr := &nvidiacomv1beta1.DynamoGraphDeploymentRequest{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:       "pending-conflict",
-			Namespace:  "default",
-			Generation: 1,
-		},
+		ObjectMeta: metadata,
 		Spec: nvidiacomv1beta1.DynamoGraphDeploymentRequestSpec{
 			DynamoGraphDeploymentRequestNativeSpec: nvidiacomv1beta1.DynamoGraphDeploymentRequestNativeSpec{
 				Model:   "test-model",
