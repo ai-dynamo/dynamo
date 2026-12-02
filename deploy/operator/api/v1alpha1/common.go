@@ -148,7 +148,7 @@ type VolumeMount struct {
 // Deprecated: This field is deprecated and ignored. Use DynamoGraphDeploymentScalingAdapter
 // with HPA, KEDA, or Planner for autoscaling instead. See
 // https://docs.nvidia.com/dynamo/dev/kubernetes/model-deployment/deploy-with-dgd
-// for migration guidance. This field will be removed in a future API version.
+// for autoscaling configuration. This field will be removed in a future API version.
 type Autoscaling struct {
 	// Deprecated: This field is ignored.
 	// +optional
