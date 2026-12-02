@@ -477,6 +477,37 @@ fn create_operation_for_route(route: &RouteDoc) -> utoipa::openapi::path::Operat
         method.to_lowercase(),
         path.replace('/', "_").trim_matches('_')
     );
+    if route.method() == axum::http::Method::GET && path == super::health::WORKER_READINESS_PATH {
+        use utoipa::openapi::{
+            Required,
+            path::{ParameterBuilder, ParameterIn},
+        };
+        return OperationBuilder::new()
+            .operation_id(Some(operation_id))
+            .summary(Some("Check a worker instance's frontend readiness"))
+            .description(Some(
+                "Experimental rollout check for the exact instance on this frontend replica. \
+                 Reads committed routing state, including candidates held out of automatic routing.",
+            ))
+            .parameter(
+                ParameterBuilder::new()
+                    .name("instance_id")
+                    .parameter_in(ParameterIn::Path)
+                    .required(Required::True)
+                    .description(Some("Worker instance ID as an unsigned decimal integer"))
+                    .schema(Some(<String as utoipa::PartialSchema>::schema()))
+                    .build(),
+            )
+            .response("204", ResponseBuilder::new().description("Worker path prepared").build())
+            .response("400", ResponseBuilder::new().description("Invalid worker instance ID").build())
+            .response(
+                "503",
+                ResponseBuilder::new()
+                    .description("Frontend or exact worker path is unavailable")
+                    .build(),
+            )
+            .build();
+    }
     // Select the built-in prose by handler identity, even at a remapped URL.
     // Other routes retain their existing path-based descriptions.
     let description_path = match route.openapi_kind() {

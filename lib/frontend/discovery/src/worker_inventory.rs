@@ -62,7 +62,15 @@ impl WorkerInventory {
         }
     }
 
-    pub fn snapshot(&self) -> Vec<(String, WorkerGroupObservation)> {
+    /// An instance can publish multiple model cards. A prepared group cannot
+    /// vouch for another observed group that has not admitted the instance.
+    pub(super) fn has_uncommitted_worker(&self, worker_id: u64) -> bool {
+        self.groups.lock().values().any(|group| {
+            group.workers.contains_key(&worker_id) && !group.committed.contains(&worker_id)
+        })
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<(String, WorkerGroupObservation)> {
         self.groups
             .lock()
             .iter()

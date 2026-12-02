@@ -472,6 +472,19 @@ impl ModelManager {
         self.catalog.load().models.get(model_name).cloned()
     }
 
+    pub(crate) fn is_worker_prepared(&self, worker_id: u64) -> bool {
+        if self.worker_inventory.has_uncommitted_worker(worker_id) {
+            return false;
+        }
+        let catalog = self.catalog.load();
+        let mut prepared = catalog
+            .models
+            .iter()
+            .filter(|(name, _)| !catalog.aliases.contains_key(name.as_str()))
+            .filter_map(|(_, model)| model.worker_preparation(worker_id));
+        prepared.next() == Some(true) && prepared.all(|prepared| prepared)
+    }
+
     /// Committed primary models with their aliases, sorted by name.
     pub fn committed_model_views(&self) -> Vec<ModelLoadView> {
         let catalog = self.catalog.load();

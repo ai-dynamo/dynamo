@@ -418,6 +418,13 @@ impl RoutingHost {
         }
     }
 
+    pub(super) fn has_dispatchable_worker(&self, worker_id: Option<u64>) -> bool {
+        self.inner
+            .client
+            .dispatchable_instance_ids()
+            .is_some_and(|ids| worker_id.map_or_else(|| !ids.is_empty(), |id| ids.contains(&id)))
+    }
+
     pub(crate) fn available_worker_ids(&self) -> HashSet<u64> {
         self.inner
             .client
