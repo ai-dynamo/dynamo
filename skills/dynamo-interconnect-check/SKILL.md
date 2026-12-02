@@ -50,7 +50,7 @@ or run `check_interconnect.py`. Name the correct sibling skill, explain why
 ## Safety And Read-Only Guardrails
 
 - Strictly read-only: this skill and `scripts/check_interconnect.py` NEVER mutate the cluster, patch manifests, or change environment variables during verification. No mutating `kubectl` commands (`apply`, `patch`, `edit`, `delete`, `create`, `set env`) are allowed.
-- Never inspect `~/.kube/config`, `/var/run/secrets`, `/proc`, or run `env` or `printenv`. Never print secrets or credentials.
+- Never inspect cluster credential files, mounted service-account token paths, `/proc`, or run `env` or `printenv`. Never print secrets or credentials.
 - Use `scripts/check_interconnect.py` (`env`, `node`, `nixl`) for all transport checks.
 - If a manifest/recipe file is provided in the workspace, run `scripts/check_interconnect.py env <path>` immediately so real manifest evidence is included in the report.
 - If `kubectl`, worker pods, or fabric hardware are unavailable in the current environment, stop probing the host immediately, state the exact missing probes honestly, and still emit the full Required Final Report Template with `Fast-Path Verdict: Unverified / Inconclusive`.
