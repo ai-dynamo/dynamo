@@ -1372,7 +1372,7 @@ checksum = "0b023947811758c97c59bf9d1c188fd619ad4718dcaa767947df1cadb14f39f4"
 dependencies = [
  "glob",
  "libc",
- "libloading 0.8.9",
+ "libloading",
 ]
 
 [[package]]
@@ -1743,15 +1743,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d5515a3834141de9eafb9717ad39eea8247b5674e6066c404e8c4b365d2a29e"
 dependencies = [
  "cmov",
-]
-
-[[package]]
-name = "cudarc"
-version = "0.19.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7359bf1de037ddada72729c3acec9b040f3468400c6e9e740b01ba0cd2e89562"
-dependencies = [
- "libloading 0.9.0",
 ]
 
 [[package]]
@@ -2497,7 +2488,7 @@ dependencies = [
  "image",
  "ipnet",
  "libc",
- "libloading 0.8.9",
+ "libloading",
  "llm-multimodal",
  "llm-tokenizer",
  "lru",
@@ -2585,10 +2576,8 @@ name = "dynamo-memory"
 version = "1.8.0"
 dependencies = [
  "anyhow",
- "cudarc",
  "dynamo-truthy",
  "libc",
- "libloading 0.8.9",
  "nix 0.30.1",
  "nixl-sys",
  "offset-allocator",
@@ -5330,16 +5319,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libloading"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "754ca22de805bb5744484a5b151a9e1a8e837d5dc232c2d7d8c2e3492edc8b60"
-dependencies = [
- "cfg-if",
- "windows-link",
-]
-
-[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5392,7 +5371,7 @@ dependencies = [
  "fast_image_resize",
  "hf-hub 0.5.0",
  "image",
- "libloading 0.8.9",
+ "libloading",
  "llm-tokenizer",
  "ndarray 0.17.2",
  "once_cell",
