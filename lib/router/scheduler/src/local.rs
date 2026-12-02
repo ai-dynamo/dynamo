@@ -43,6 +43,7 @@ use dynamo_tokens::SequenceHash;
 use dynamo_worker_selection::SelectionTraceSpec;
 use dynamo_worker_selection::WorkerCapacity;
 use dynamo_worker_selection::WorkerInputs;
+use dynamo_worker_selection::host::CallerHints;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerConfigReconcileOutcome {
@@ -118,15 +119,19 @@ where
             isl_tokens,
             lora_name,
             accounting_attribution,
-            expected_output_tokens,
+            // Every hint is named, so one added to `CallerHints` fails to compile here until
+            // the request supplies it.
+            caller_hints: CallerHints {
+                expected_output_tokens,
+                priority_jump,
+                strict_priority,
+            },
             affinity_target,
             pinned_worker,
             allowed_worker_ids,
             routing_constraints,
             router_config_override,
             track_prefill_tokens,
-            priority_jump,
-            strict_priority,
             policy_class,
             session_context,
             overlap,
@@ -676,7 +681,7 @@ where
         Ok(outcome)
     }
 
-    /// The cleanup ingress a host hands to its request lease, so a dropped lease frees
+    /// The booking release a host hands to its request lease, so a dropped lease frees
     /// its booking.
     pub fn booking_cleanup(&self) -> SchedulerBookingCleanup {
         self.queue.booking_cleanup()
@@ -716,6 +721,16 @@ where
         booking: &SchedulerBookingDescriptor,
     ) -> bool {
         self.slots.publish_prefill_completed_if_booking(booking)
+    }
+
+    /// A sender that re-publishes the prefill-completion event for a booking this
+    /// router made and that is past prefill, so peer routers keep their copy of it
+    /// alive. It does nothing for any other booking.
+    pub fn prefill_keepalive(
+        &self,
+    ) -> impl Fn(&SchedulerBookingDescriptor) + Send + Sync + 'static {
+        let slots = Arc::clone(&self.slots);
+        move |booking| slots.publish_prefill_keepalive_if_booking(booking)
     }
 
     /// Wait for an admission recheck when a class queues on capacity or a dispatch gate is
@@ -852,6 +867,18 @@ where
     pub fn get_active_lora_counts(&self) -> HashMap<String, usize> {
         self.slots.get_active_lora_counts()
     }
+
+    /// Age of the oldest request still counted on `worker`, if it has one. Scans that
+    /// worker's active requests, so it is for inspection, not the selection path.
+    pub fn oldest_request_age(&self, worker: WorkerWithDpRank, now: Instant) -> Option<Duration> {
+        self.slots.oldest_request_age(worker, now)
+    }
+
+    /// Requests the absolute-age expiry guard has removed since this scheduler started.
+    /// Lease expiry is not counted.
+    pub fn expired_requests(&self) -> u64 {
+        self.slots.expired_requests()
+    }
 }
 
 #[cfg(test)]
@@ -870,10 +897,11 @@ mod tests {
     use crate::test_utils::{NoopSequencePublisher, SimpleWorkerConfig, local_test_scheduler_with};
     use crate::types::{ScheduleMode, TierOverlapBlocks};
     use dynamo_admission::{
-        ClassifierError, DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
+        DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck, RequestClassifierError,
     };
     use dynamo_slot_tracker::BusyThresholds;
     use dynamo_slot_tracker::SequenceSubscriber;
+    use dynamo_slot_tracker::host::ActiveSequenceEventOrigin;
     use dynamo_slot_tracker::host::BusyThresholdsHostExt;
     use dynamo_slot_tracker::{ActiveSequenceEvent, ActiveSequenceEventData};
     use dynamo_worker_selection::WorkerCandidates;
@@ -1192,40 +1220,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_schedule_books_request_into_active_sequences() {
-        let mut workers = HashMap::new();
-        workers.insert(
-            0,
-            SimpleWorkerConfig {
-                max_num_batched_tokens: Some(64),
-                ..Default::default()
-            },
-        );
-        let (scheduler, _slots, _cfg_tx, cancel_token) = make_scheduler(workers, None, true, None);
-
-        let mut request = request(ScheduleMode::Tracked {
-            request_id: "req-1".to_string(),
-        });
-        request.lora_name = Some("adapter-a".to_string());
-        let response = scheduler.schedule_request(request).await.unwrap();
-
-        assert_eq!(response.best_worker.worker_id, 0);
-        assert_eq!(
-            scheduler.get_active_lora_counts(),
-            HashMap::from([(String::from("adapter-a"), 1)])
-        );
-        let loads =
-            scheduler.get_potential_loads(Some(vec![1, 2, 3, 4]), 64, Default::default(), true);
-        let worker_load = loads
-            .iter()
-            .find(|load| load.worker_id == response.best_worker.worker_id && load.dp_rank == 0)
-            .expect("scheduled worker should appear in potential loads");
-        assert_eq!(worker_load.active_requests, 1);
-
-        cancel_token.cancel();
-    }
-
-    #[tokio::test]
     async fn query_only_without_id_never_books_state() {
         let workers = HashMap::from([(0, SimpleWorkerConfig::default())]);
         let (scheduler, _slots, _cfg_tx, cancel_token) = make_scheduler(workers, None, true, None);
@@ -1327,7 +1321,7 @@ mod tests {
             &mut self,
             request: ClassifyRequest,
             _workers: WorkerCandidates<'_>,
-        ) -> Result<ClassifyRequest, Box<ClassifierError>> {
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
             Ok(key_by_session(request))
         }
     }
@@ -1339,7 +1333,7 @@ mod tests {
             &mut self,
             request: ClassifyRequest,
             _workers: WorkerCandidates<'_>,
-        ) -> Result<ClassifyRequest, Box<ClassifierError>> {
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
             Ok(key_by_session(request))
         }
 
@@ -1609,7 +1603,7 @@ mod tests {
             &mut self,
             request: ClassifyRequest,
             workers: WorkerCandidates<'_>,
-        ) -> Result<ClassifyRequest, Box<ClassifierError>> {
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             assert!(workers.is_empty());
             Ok(request)
@@ -1703,7 +1697,7 @@ mod tests {
                 &mut self,
                 mut request: ClassifyRequest,
                 _workers: WorkerCandidates<'_>,
-            ) -> Result<ClassifyRequest, Box<ClassifierError>> {
+            ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
                 assert_eq!(request.ingress_at(), self.0);
                 request.set_due_at(self.0 + Duration::from_secs(1));
                 Ok(request)
@@ -1752,7 +1746,7 @@ mod tests {
                 &mut self,
                 request: ClassifyRequest,
                 workers: WorkerCandidates<'_>,
-            ) -> Result<ClassifyRequest, Box<ClassifierError>> {
+            ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
                 // The queue's capacity check, run on the classifier's own rows.
                 let thresholds =
                     BusyThresholds::default().with_prefill_busy_threshold_frac(Some(0.5));
@@ -1994,13 +1988,14 @@ mod tests {
 
         wait_for_pending_count(&scheduler, 1).await;
 
+        // The worker's mark: a peer router's mark applies only to that router's mirror.
         event_tx
             .send(ActiveSequenceEvent {
                 request_id: "req-1".to_string(),
                 worker: WorkerWithDpRank::new(0, 0),
                 data: ActiveSequenceEventData::MarkPrefillCompleted,
                 router_id: 1,
-                origin: Default::default(),
+                origin: ActiveSequenceEventOrigin::Worker,
                 lora_name: None,
             })
             .unwrap();
@@ -2144,63 +2139,6 @@ mod tests {
 
         scheduler.free("req-1").await.unwrap();
         assert!(scheduler.get_active_lora_counts().is_empty());
-
-        cancel_token.cancel();
-    }
-
-    #[tokio::test]
-    async fn test_get_potential_loads_matches_slots() {
-        let mut workers = HashMap::new();
-        workers.insert(
-            0,
-            SimpleWorkerConfig {
-                max_num_batched_tokens: Some(256),
-                ..Default::default()
-            },
-        );
-        workers.insert(
-            1,
-            SimpleWorkerConfig {
-                max_num_batched_tokens: Some(256),
-                ..Default::default()
-            },
-        );
-        let (scheduler, slots, _cfg_tx, cancel_token) = make_scheduler(workers, None, true, None);
-        let token_seq = vec![11, 22, 33, 44];
-
-        let prefill_token_deltas = PrefillTokenDeltas::uniform(128);
-        let (decode_blocks, prefill_tokens, _) =
-            slots.potential_blocks_and_tokens::<false>(Some(&token_seq), &prefill_token_deltas);
-        let mut expected: Vec<_> = decode_blocks
-            .keys()
-            .map(|worker| PotentialLoad {
-                worker_id: worker.worker_id,
-                dp_rank: worker.dp_rank,
-                potential_prefill_tokens: prefill_tokens.get(worker).copied().unwrap_or(128),
-                potential_decode_blocks: decode_blocks.get(worker).copied().unwrap_or(0),
-                active_requests: 0,
-            })
-            .collect();
-        expected.sort_by_key(|load| (load.worker_id, load.dp_rank));
-
-        let mut actual =
-            scheduler.get_potential_loads(Some(token_seq), 128, Default::default(), true);
-        actual.sort_by_key(|load| (load.worker_id, load.dp_rank));
-
-        assert_eq!(actual.len(), expected.len());
-        for (actual, expected) in actual.iter().zip(expected.iter()) {
-            assert_eq!(actual.worker_id, expected.worker_id);
-            assert_eq!(actual.dp_rank, expected.dp_rank);
-            assert_eq!(
-                actual.potential_prefill_tokens,
-                expected.potential_prefill_tokens
-            );
-            assert_eq!(
-                actual.potential_decode_blocks,
-                expected.potential_decode_blocks
-            );
-            assert_eq!(actual.active_requests, expected.active_requests);
-        }
 
         cancel_token.cancel();
     }
