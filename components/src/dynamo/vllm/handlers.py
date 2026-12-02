@@ -118,7 +118,11 @@ from .engine_generate import (
     response_mm_placeholders,
 )
 from .engine_monitor import VllmEngineMonitor
-from .errors import uuid_image_cache_miss_error, vllm_client_error_to_http_error
+from .errors import (
+    ControlTokensGainedError,
+    uuid_image_cache_miss_error,
+    vllm_client_error_to_http_error,
+)
 from .lora_state import LoRAState
 from .multimodal_utils.custom_encoder import (
     AsyncVisionEncoder,
@@ -137,6 +141,7 @@ from .multimodal_utils.request_processor import (
     MissingMultimodalHandoffError,
     MultimodalTransferError,
     VllmMultimodalRequestProcessor,
+    gained_control_tokens_reason,
 )
 from .state_agent import state_agent_settings
 
@@ -985,6 +990,9 @@ async def _translate_vllm_client_errors(
     try:
         async for chunk in generator:
             yield chunk
+    except ControlTokensGainedError as exc:
+        # Dynamo's own check, not a vLLM error: its reason is for the caller.
+        raise InvalidArgument(str(exc)) from exc
     except VLLMClientError as exc:
         raise vllm_client_error_to_http_error(exc) from exc
     except (ValueError, EngineGenerateError) as exc:
@@ -3991,7 +3999,15 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         if return_token_ids and prompt.get("multi_modal_data"):
             # Expand the images to return their token positions in the prompt.
             # This caches the images, so only do it once all checks passed.
-            (prompt,) = await self.engine_client.renderer.render_cmpl_async([prompt])
+            (rendered,) = await self.engine_client.renderer.render_cmpl_async([prompt])
+            # A rendered prompt skips the input processing where the worker
+            # compares vLLM's ids with the caller's, so compare here.
+            reason = await gained_control_tokens_reason(
+                self.engine_client, prompt, rendered.get("prompt_token_ids")
+            )
+            if reason:
+                raise InvalidArgument(reason)
+            prompt = rendered
 
         with (
             closing(artifact_session) if artifact_session is not None else nullcontext()

@@ -1179,6 +1179,12 @@ or `on`, case-insensitive.
   or blank value leaves protection enabled. Dynamo reads the value when the frontend process
   builds its first prompt formatter. Restart the process after changing the setting. Dynamo
   rejects rendered chat prompts containing NUL bytes before tokenization.
+
+  TensorRT-LLM, SGLang, and vLLM workers read the same variable from their own environment, by
+  the same rule, when they start. While it is enabled, a worker rejects a media request whose
+  prompt gains control tokens when the engine tokenizes it again; see each backend's multimodal
+  page. Set it to `0`, `false`, `off`, or `no` on a worker to skip that check. Setting it on the
+  frontend does not set it on the workers.
 </ParamField>
 
 ### Media refusal for text-only models

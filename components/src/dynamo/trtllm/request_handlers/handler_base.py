@@ -49,7 +49,10 @@ from dynamo.common.backend.engine import is_generation_stage
 from dynamo.common.constants import DisaggregationMode as CommonDisaggregationMode
 from dynamo.common.multimodal.cache_uuid import reject_unsupported_multimodal_uuids
 from dynamo.common.utils.structural_tag import serialize_structural_tag
-from dynamo.common.utils.token_ids import token_ids_to_list
+from dynamo.common.utils.token_ids import (
+    gained_control_tokens_check_enabled,
+    token_ids_to_list,
+)
 from dynamo.health_check import HEALTH_CHECK_KEY
 from dynamo.llm.exceptions import EngineShutdown, InvalidArgument
 from dynamo.logits_processing.examples import HelloWorldLogitsProcessor
@@ -347,6 +350,8 @@ class HandlerBase(BaseGenerativeHandler):
         self._engine_orders_by_priority: Optional[bool] = None
         self.encode_client = config.encode_client
         self.multimodal_processor = config.multimodal_processor
+        # Off with DYN_REQUEST_CONTROL_TOKENS_AS_TEXT=0 in the worker's environment.
+        self._checks_gained_control_tokens = gained_control_tokens_check_enabled()
         self.first_generation = True
         self.connector = config.connector
         # Store runtime reference for graceful shutdown
@@ -948,6 +953,16 @@ class HandlerBase(BaseGenerativeHandler):
                 request, embeddings, ep_disaggregated_params
             )
             if mm_result:
+                if (
+                    self._checks_gained_control_tokens
+                    and self._engine_tokenizes_prompt(mm_result)
+                ):
+                    # Tokenizes the whole prompt: keep it off the event loop.
+                    await asyncio.to_thread(
+                        self.multimodal_processor.reject_control_tokens_gained_by_engine,
+                        mm_result,
+                        request.get("token_ids"),
+                    )
                 return mm_result
 
             # If multimodal processing returned None but request has multimodal data,
@@ -961,6 +976,28 @@ class HandlerBase(BaseGenerativeHandler):
 
         # Fallback: text-only flow (no multimodal processor or no multimodal data)
         return request.get("token_ids")
+
+    def _engine_tokenizes_prompt(self, processed_input: dict) -> bool:
+        """Whether TRT-LLM tokenizes text for this input, not the frontend's ids.
+
+        It may whenever the input carries `prompt` text: for audio and
+        pre-computed embeddings there are no ids, and in the encode worker's
+        handoff, which carries both, most input processors tokenize the text.
+        Without `prompt`, it does for media on a model whose input processor
+        cannot expand media placeholders in `prompt_token_ids`: that processor
+        decodes the ids and tokenizes the text.
+        """
+        if processed_input.get("prompt") is not None:
+            return True
+        if not (
+            processed_input.get("multi_modal_data")
+            or processed_input.get("multi_modal_embeddings")
+        ):
+            return False
+        # Text-only models use DefaultInputProcessor, which has no such flag.
+        return not getattr(
+            self.engine.llm.input_processor, "supports_token_id_mm_expansion", False
+        )
 
     def _request_has_multimodal(self, request: dict) -> bool:
         if request.get("multi_modal_data"):

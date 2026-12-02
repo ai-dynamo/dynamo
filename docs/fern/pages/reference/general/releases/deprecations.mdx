@@ -205,6 +205,10 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate:** For non-Harmony Jinja templates that rely on clients sending control tokens in message text, set `DYN_REQUEST_CONTROL_TOKENS_AS_TEXT=0`.
 
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Workers reject a media request whose prompt gains control tokens when the engine tokenizes it again.** For some requests with media, TensorRT-LLM, SGLang, and vLLM tokenize the prompt's text again instead of running the frontend's token IDs. When that turns a control-token spelling that the frontend encoded as ordinary text into the control token, the worker answers HTTP 400 instead of running the changed prompt. Text-only requests, and media requests whose token IDs the engine keeps, are not affected.
+
+  > **Migrate:** Remove the control-token spelling from the request text, or send the request without media. `DYN_REQUEST_CONTROL_TOKENS_AS_TEXT=0` on the frontend turns the frontend's handling off and this rejection with it. Workers read the same variable from their own environment: set to `0` on a worker, it skips the worker's check.
+
 <a id="v170"></a>
 
 ## v1.7.0 - Nov 23, 2026

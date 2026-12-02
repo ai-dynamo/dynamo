@@ -10,6 +10,7 @@ from vllm.exceptions import (
     VLLMClientError,
     VLLMNotFoundError,
     VLLMUnprocessableEntityError,
+    VLLMValidationError,
 )
 from vllm.v1.engine.exceptions import EngineGenerateError
 
@@ -19,6 +20,15 @@ from dynamo.llm.exceptions import HttpError, InvalidArgument
 _IMAGE_CACHE_MISS = re.compile(
     r"Cache miss for (?:image|vision_chunk) at index ([0-9]{1,10}) but data is not provided\."
 )
+
+
+class ControlTokensGainedError(VLLMValidationError):
+    """A media prompt gained control tokens when vLLM tokenized it again.
+
+    Dynamo's own check raises it from inside vLLM's input processing. It is a
+    vLLM client error so that ``AsyncLLM.generate`` passes it through instead
+    of wrapping it in ``EngineGenerateError``.
+    """
 
 
 def uuid_image_cache_miss_error(

@@ -35,7 +35,10 @@ from dynamo.llm import (
     unregister_llm,
 )
 from dynamo.runtime import DistributedRuntime
-from dynamo.sglang._compat import supports_disagg_prefill_cancel_anytime
+from dynamo.sglang._compat import (
+    reject_control_tokens_gained_by_engine,
+    supports_disagg_prefill_cancel_anytime,
+)
 from dynamo.sglang.args import Config
 from dynamo.sglang.capacity import kv_event_block_size
 from dynamo.sglang.drain import DrainConflict, WorkerDrain
@@ -605,6 +608,7 @@ class BaseWorkerHandler(
 
         if engine is not None:
             self._max_input_token_id = self._resolve_max_input_token_id(engine)
+            reject_control_tokens_gained_by_engine(engine)
             self.input_param_manager = InputParamManager(
                 self.engine.tokenizer_manager.tokenizer
                 if self.use_sglang_tokenizer
