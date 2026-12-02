@@ -14,8 +14,6 @@ use std::{
 };
 
 mod common;
-pub(crate) use common::build_preprocessed_routing_with_session_affinity_mode;
-pub use common::{PreprocessedRouting, build_preprocessed_routing};
 pub mod endpoint;
 pub mod grpc;
 pub mod http;
@@ -120,7 +118,7 @@ pub async fn run_input_with_frontend_route_extensions(
     // Registered before initialization, not after: `spawn_workers` reads the
     // registration count to decide whether the process-wide sinks follow the
     // caller's token, and this input owns their teardown.
-    let active_input = crate::request_trace::ActiveInput::register();
+    let active_input = dynamo_telemetry::request_trace::ActiveInput::register();
 
     if !matches!(&in_opt, Input::Http)
         && let Err(error) = initialize_input(&drt, &engine_config).await
@@ -160,7 +158,7 @@ pub(crate) fn reject_shadow_taps_for_text_engine(
     engine_config: &super::EngineConfig,
 ) -> anyhow::Result<()> {
     if matches!(engine_config, super::EngineConfig::InProcessText { .. })
-        && crate::shadow::is_configured()
+        && dynamo_shadow::is_configured()
     {
         anyhow::bail!(
             "shadow taps mirror tokenized requests and do not support an in-process text engine; \
@@ -178,12 +176,14 @@ pub(crate) async fn initialize_input(
     // Unlike the trace sinks below, a bad shadow tap config stops the
     // frontend: a mistyped filter must not mirror more than was intended.
     reject_shadow_taps_for_text_engine(engine_config)?;
-    crate::shadow::taps(drt).await?;
+    dynamo_shadow::taps(drt).await?;
 
-    if let Err(e) = crate::request_trace::init_from_env_with_shutdown(drt.child_token()).await {
+    if let Err(e) =
+        dynamo_telemetry::request_trace::init_from_env_with_shutdown(drt.child_token()).await
+    {
         tracing::warn!(error = %e, "Request trace initialization failed; continuing without trace sink");
     }
-    if let Err(e) = crate::request_trace::start_tool_event_ingest_from_policy(
+    if let Err(e) = dynamo_telemetry::request_trace::start_tool_event_ingest_from_policy(
         drt.clone(),
         engine_config.local_model(),
     )

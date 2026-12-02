@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::Parser;
-use dynamo_llm::shadow::{ShadowEnvelope, ShadowOutcome};
 use dynamo_runtime::transports::event_plane::EventSubscriber;
 use dynamo_runtime::{DistributedRuntime, Runtime, Worker, logging};
+use dynamo_shadow::{ShadowEnvelope, ShadowOutcome};
 use serde::Serialize;
 
 #[derive(Parser, Debug)]

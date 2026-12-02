@@ -38,13 +38,15 @@ use futures::{StreamExt, stream};
 use http_body_util::LengthLimitError;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use dynamo_preprocessor::parsing_options::apply_request_tool_call_parsing_options;
+
 use super::{
-    RouteDoc, apply_request_tool_call_parsing_options,
+    RouteDoc,
     disconnect::{
         StreamErrorSignal, monitor_for_disconnects_with_activity_and_error_signal,
         monitor_for_disconnects_with_error_signal, monitor_for_responses_disconnects,
     },
-    error::{ContextLengthDetails, Protocol, invalid_argument, public_message_for},
+    error::invalid_argument,
     metadata::{attach_x_request_id, extract_metadata_from_http},
     metrics::{
         EventConverter, process_chat_response_and_observe_metrics,
@@ -54,10 +56,6 @@ use super::{
     },
     response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders},
     service_v2::{self, BackendErrorCheck},
-};
-use crate::preprocessor::{
-    PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
-    decode_base64_to_floats,
 };
 use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::{
@@ -110,6 +108,10 @@ use dynamo_frontend_protocols::{
 use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
 use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType};
 use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
+use dynamo_preprocessor::{
+    PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
+    decode_base64_to_floats,
+};
 use dynamo_protocols::types::ChatCompletionMessageContent;
 use dynamo_protocols::types::ChatCompletionMessageToolCallChunk;
 use dynamo_protocols::types::ChatCompletionStreamResponseDelta;
@@ -142,8 +144,9 @@ static LEGACY_REASONING_REPLAY: LazyLock<bool> =
     LazyLock::new(|| env_is_truthy(env_llm::DYN_RESPONSES_LEGACY_REASONING_REPLAY));
 
 use dynamo_error::http::{
-    BackendStatusAction, ClientErrorAction, HttpError, SanitizedError,
-    find_canonical_error_in_chain, http_action_for_error, overload_status_code,
+    BackendStatusAction, ClientErrorAction, ContextLengthDetails, HttpError, Protocol,
+    SanitizedError, find_canonical_error_in_chain, http_action_for_error, overload_status_code,
+    public_message_for,
 };
 
 pub(super) fn rl_router(
@@ -423,7 +426,7 @@ pub(super) fn media_refusal(
     request: &NvCreateChatCompletionRequest,
 ) -> Option<MediaRefusal> {
     media_refusal_for_content_type(state, || {
-        crate::preprocessor::request_media_content_types(&request.inner.messages)
+        dynamo_preprocessor::request_media_content_types(&request.inner.messages)
             .first()
             .copied()
     })
@@ -549,7 +552,7 @@ fn responses_error_code(status_code: StatusCode) -> ResponseErrorCode {
 }
 
 fn stream_error_type(error: &dynamo_runtime::error::DynamoError) -> ErrorType {
-    use dynamo_metrics::request::{
+    use dynamo_error::{
         request_was_cancelled, request_was_rejected, request_was_timed_out, request_was_unavailable,
     };
 
@@ -633,9 +636,9 @@ impl ErrorMessage {
     /// registered model with no servable worker set (whichever role is missing).
     /// It returns the identical canonical 503 body so both code paths speak with
     /// one voice to the client.
-    pub fn from_model_error(e: &crate::discovery::ModelManagerError) -> ErrorResponse {
+    pub fn from_model_error(e: &dynamo_discovery::ModelManagerError) -> ErrorResponse {
         match e {
-            crate::discovery::ModelManagerError::ModelUnavailable(model) => {
+            dynamo_discovery::ModelManagerError::ModelUnavailable(model) => {
                 Self::service_unavailable_with_body(model_not_ready_message(model))
             }
             _ => Self::model_not_found(),
@@ -999,13 +1002,13 @@ impl ErrorMessage {
             );
         }
 
-        if let Some(error) = dynamo_metrics::request::queue_deadline_error(err.as_ref()) {
+        if let Some(error) = dynamo_error::queue_deadline_error(err.as_ref()) {
             dynamo_metrics::request::record_failure(error);
             let code = StatusCode::TOO_MANY_REQUESTS;
             return (
                 code,
                 Json(ErrorMessage {
-                    message: dynamo_metrics::request::REQUEST_DEADLINE_EXCEEDED_MESSAGE.to_string(),
+                    message: dynamo_error::REQUEST_DEADLINE_EXCEEDED_MESSAGE.to_string(),
                     error_type: map_error_code_to_error_type(code),
                     code: code.as_u16(),
                     details: None,
@@ -1015,7 +1018,7 @@ impl ErrorMessage {
             );
         }
 
-        if dynamo_metrics::request::request_was_cancelled(err.as_ref()) {
+        if dynamo_error::request_was_cancelled(err.as_ref()) {
             return ErrorMessage::sanitized_with_details(
                 SanitizedError::Cancelled,
                 format!("{err:#}"),
@@ -1031,7 +1034,7 @@ impl ErrorMessage {
         }
 
         // Check for ResourceExhausted anywhere in the error chain → HTTP 529
-        if dynamo_metrics::request::request_was_rejected(err.as_ref()) {
+        if dynamo_error::request_was_rejected(err.as_ref()) {
             return ErrorMessage::sanitized_with_details(
                 SanitizedError::Overloaded,
                 format!("{err:#}"),
@@ -1039,7 +1042,7 @@ impl ErrorMessage {
         }
 
         // No backend workers are currently routable → HTTP 503.
-        if dynamo_metrics::request::request_was_unavailable(err.as_ref()) {
+        if dynamo_error::request_was_unavailable(err.as_ref()) {
             return ErrorMessage::sanitized_with_details(
                 SanitizedError::Unavailable,
                 format!("{err:#}"),
@@ -1313,12 +1316,12 @@ fn copy_context_metadata<T: Send + Sync + 'static, U: Send + Sync + 'static>(
     source: &Context<T>,
     target: &mut Context<U>,
 ) {
-    if crate::request_trace::is_enabled()
+    if dynamo_telemetry::request_trace::is_enabled()
         && let Ok(x_request_id) =
-            source.get::<String>(crate::request_trace::X_REQUEST_ID_CONTEXT_KEY)
+            source.get::<String>(dynamo_telemetry::request_trace::X_REQUEST_ID_CONTEXT_KEY)
     {
         target.insert(
-            crate::request_trace::X_REQUEST_ID_CONTEXT_KEY,
+            dynamo_telemetry::request_trace::X_REQUEST_ID_CONTEXT_KEY,
             x_request_id.as_ref().clone(),
         );
     }
@@ -1513,7 +1516,7 @@ async fn completions_single(
     drop(nvtx_lookup);
 
     let mut response_collector = inflight_guard.response_collector();
-    crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
+    dynamo_preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     // prepare to process any annotations
     let annotations = request.annotations();
@@ -1522,7 +1525,7 @@ async fn completions_single(
     // Covers preprocessing, routing and the wire handoff to the worker.
     let nvtx_generate = dynamo_nvtx_range!("frontend.http.completions.generate");
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::Completions);
@@ -1593,6 +1596,10 @@ async fn completions_single(
                     data.fold_echo();
                 }
                 let semantic_error = set_stream_semantic_error(&response, &producer_error_signal);
+                crate::http::service::metrics::observe_completion_finish_reason(
+                    &response,
+                    &mut response_collector,
+                );
                 // Calls observe_response() on each token
                 let result = process_response_using_event_converter_and_observe_metrics(
                     EventConverter::from(response),
@@ -1631,6 +1638,10 @@ async fn completions_single(
         // with release time instead of arrival time.
         let mut http_queue_guard = Some(http_queue_guard);
         let stream = stream.inspect(move |response| {
+            crate::http::service::metrics::observe_completion_finish_reason(
+                response,
+                &mut response_collector,
+            );
             // Calls observe_response() on each token - drops http_queue_guard on first token
             process_response_and_observe_metrics(
                 response,
@@ -1860,7 +1871,7 @@ async fn completions_batch(
         );
         copy_context_metadata(&request, &mut single_request_context);
         // The preprocessor adds each prompt's tokens to the one tracked request.
-        crate::preprocessor::request_metrics::attach(
+        dynamo_preprocessor::request_metrics::attach(
             inflight_guard.request_metrics(),
             &mut single_request_context,
         );
@@ -1869,7 +1880,7 @@ async fn completions_batch(
         // prompt's preprocessing, routing and wire handoff.
         let nvtx_generate = dynamo_nvtx_range!("frontend.http.completions.generate");
         let stream = engine.generate(single_request_context).await.map_err(|e| {
-            if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+            if dynamo_error::request_was_rejected(e.as_ref()) {
                 state
                     .metrics_clone()
                     .inc_rejection(&model, dynamo_metrics::request::Endpoint::Completions);
@@ -1972,6 +1983,10 @@ async fn completions_batch(
                     data.fold_echo();
                 }
                 let semantic_error = set_stream_semantic_error(&response, &producer_error_signal);
+                crate::http::service::metrics::observe_completion_finish_reason(
+                    &response,
+                    &mut response_collector,
+                );
                 // Calls observe_response() on each token
                 let result = process_response_using_event_converter_and_observe_metrics(
                     EventConverter::from(response),
@@ -2007,6 +2022,10 @@ async fn completions_batch(
         // Tap the stream to collect metrics for non-streaming requests without altering items
         let mut http_queue_guard = Some(http_queue_guard);
         let stream = merged_stream.inspect(move |response| {
+            crate::http::service::metrics::observe_completion_finish_reason(
+                response,
+                &mut response_collector,
+            );
             // Calls observe_response() on each token - drops http_queue_guard on first token
             process_response_and_observe_metrics(
                 response,
@@ -2122,11 +2141,11 @@ async fn embeddings(
     let mut response_collector = inflight.response_collector();
     let model_name = model.to_string();
 
-    crate::preprocessor::request_metrics::attach(inflight.request_metrics(), &mut request);
+    dynamo_preprocessor::request_metrics::attach(inflight.request_metrics(), &mut request);
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Embeddings);
@@ -2268,7 +2287,7 @@ async fn classify(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Classify);
@@ -2354,7 +2373,7 @@ async fn rerank(
     let mut response_collector = inflight.response_collector();
     let model_name = model.to_string();
     let stream = engine.generate(request).await.map_err(|error| {
-        if dynamo_metrics::request::request_was_rejected(error.as_ref()) {
+        if dynamo_error::request_was_rejected(error.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model_name, Endpoint::Rerank);
@@ -2634,7 +2653,7 @@ async fn pooling(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Pooling);
@@ -2811,9 +2830,10 @@ async fn handler_chat_completions(
             }
         };
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
-    if let Some(captured) = crate::request_trace::payload::capture_http_headers(&headers) {
+    if let Some(captured) = dynamo_telemetry::request_trace::payload::capture_http_headers(&headers)
+    {
         request.insert(
-            crate::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,
+            dynamo_telemetry::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,
             captured,
         );
     }
@@ -3246,11 +3266,11 @@ fn extract_backend_error_if_present<T: serde::Serialize>(
         let overloaded = event
             .error
             .as_ref()
-            .is_some_and(|error| dynamo_metrics::request::request_was_rejected(error));
+            .is_some_and(|error| dynamo_error::request_was_rejected(error));
         let metric_error_type = event
             .error
             .as_ref()
-            .filter(|error| dynamo_metrics::request::request_was_timed_out(*error))
+            .filter(|error| dynamo_error::request_was_timed_out(*error))
             .map(|_| ErrorType::ResponseTimeout);
 
         // Parse the status-bearing node's own message. The diagnostic string
@@ -4350,26 +4370,27 @@ async fn chat_completions(
     // frontend.http.chat.validate, whose duration includes it.
     let nvtx_lookup = dynamo_nvtx_range!("frontend.http.chat.engine_lookup");
     // Text-input WorkerSets never run the preprocessor gate, so admit custom
-    // content only where a WorkerSet advertises it.
-    let (engine, parsing_options) = if crate::preprocessor::has_custom_content(request.content()) {
+    // content only where a WorkerSet advertises it. Image omission follows the
+    // same selection.
+    let (model, engine_selection) = if dynamo_preprocessor::has_custom_content(request.content()) {
         state
             .manager()
-            .get_chat_completions_engine_with_parsing_for_capability(
+            .get_chat_completions_selection_for_capability(
                 &model,
                 dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
             )
     } else {
         state
             .manager()
-            .get_chat_completions_engine_with_parsing(&model)
+            .get_chat_completions_selection(&model)
             .map(Some)
     }
     .map_err(|e| ErrorMessage::from_model_error(&e))
     .and_then(|selected| {
         selected.ok_or_else(|| {
             ErrorMessage::from_anyhow(
-                invalid_argument(crate::preprocessor::CUSTOM_CONTENT_UNSUPPORTED).into(),
-                crate::preprocessor::CUSTOM_CONTENT_UNSUPPORTED,
+                invalid_argument(dynamo_preprocessor::CUSTOM_CONTENT_UNSUPPORTED).into(),
+                dynamo_preprocessor::CUSTOM_CONTENT_UNSUPPORTED,
             )
         })
     })
@@ -4377,11 +4398,22 @@ async fn chat_completions(
         inflight_guard.mark_error(extract_error_type_from_response(err_response));
     })?;
     drop(nvtx_lookup);
+    request.inner.model = model.clone();
+    if engine_selection.omit_images {
+        let replaced_images = super::image_omission::omit_chat_images(&mut request.inner.messages);
+        super::image_omission::log_image_omission(&model, replaced_images);
+    }
+
+    let dynamo_discovery::ChatEngineSelection {
+        engine,
+        parsing_options,
+        ..
+    } = engine_selection;
 
     // Beam route, before generic validation (which rejects what this normalizes): a
     // legacy `builtin_tools` declaration is promoted into `tools` (see
     // `tool_choice::declare_legacy_builtin_tools_for_beam`).
-    crate::preprocessor::tool_choice::declare_legacy_builtin_tools_for_beam(
+    dynamo_preprocessor::tool_choice::declare_legacy_builtin_tools_for_beam(
         &mut request,
         parsing_options.tool_call_parser.as_deref(),
         parsing_options.reasoning_parser.as_deref(),
@@ -4427,7 +4459,7 @@ async fn chat_completions(
     // Any force_nonempty_content=true request: surface reasoning as content when
     // the turn produced none. See `wants_reasoning_as_content_when_empty`.
     let move_reasoning_to_content_when_empty =
-        crate::preprocessor::OpenAIPreprocessor::wants_reasoning_as_content_when_empty(
+        dynamo_preprocessor::OpenAIPreprocessor::wants_reasoning_as_content_when_empty(
             request.chat_template_args.as_ref(),
         );
     let parsing_options = parsing_options
@@ -4440,7 +4472,7 @@ async fn chat_completions(
         request_stream_can_defer_all_output(&parsing_options, request.chat_template_args.as_ref());
 
     let mut response_collector = inflight_guard.response_collector();
-    crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
+    dynamo_preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     let annotations = request.annotations();
 
@@ -4449,7 +4481,7 @@ async fn chat_completions(
     // between the validated request and a live response stream.
     let nvtx_generate = dynamo_nvtx_range!("frontend.http.chat.generate");
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::ChatCompletions);
@@ -4814,7 +4846,7 @@ fn request_stream_can_defer_all_output(
     parsing_options: &ParsingOptions,
     chat_template_args: Option<&HashMap<String, serde_json::Value>>,
 ) -> bool {
-    crate::preprocessor::OpenAIPreprocessor::stream_can_defer_all_output(
+    dynamo_preprocessor::OpenAIPreprocessor::stream_can_defer_all_output(
         parsing_options.tool_call_parser.as_deref(),
         parsing_options.reasoning_parser.as_deref(),
         chat_template_args,
@@ -5061,9 +5093,10 @@ async fn handler_responses(
         explicit_body_affinity,
     )?;
     attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
-    if let Some(captured) = crate::request_trace::payload::capture_http_headers(&headers) {
+    if let Some(captured) = dynamo_telemetry::request_trace::payload::capture_http_headers(&headers)
+    {
         request.insert(
-            crate::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,
+            dynamo_telemetry::request_trace::payload::HTTP_HEADERS_CONTEXT_KEY,
             captured,
         );
     }
@@ -5164,6 +5197,17 @@ async fn responses(
     })) {
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
+    }
+    let engine_selection = state.manager().get_chat_completions_selection(&model);
+    if let Ok((canonical, _)) = &engine_selection {
+        request.inner.model = Some(canonical.clone());
+    }
+    if engine_selection
+        .as_ref()
+        .is_ok_and(|(_, selected)| selected.omit_images)
+    {
+        let replaced_images = super::image_omission::omit_response_images(&mut request.inner.input);
+        super::image_omission::log_image_omission(&model, replaced_images);
     }
 
     // A `top_logprobs` above the model's limit is lowered to it, not refused.
@@ -5274,14 +5318,18 @@ async fn responses(
 
     tracing::trace!("Getting chat completions engine for model: {}", model);
 
-    let (engine, parsing_options) = state
-        .manager()
-        .get_chat_completions_engine_with_parsing(&model)
-        .map_err(|e| {
-            let err_response = ErrorMessage::from_model_error(&e);
-            inflight_guard.mark_error(extract_error_type_from_response(&err_response));
-            err_response
-        })?;
+    let (
+        model,
+        dynamo_discovery::ChatEngineSelection {
+            engine,
+            parsing_options,
+            ..
+        },
+    ) = engine_selection.map_err(|e| {
+        let err_response = ErrorMessage::from_model_error(&e);
+        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        err_response
+    })?;
 
     response_params.emit_backend_reasoning = parsing_options.responses_emit_raw_reasoning;
     response_params.preserve_tool_spelling =
@@ -5292,12 +5340,18 @@ async fn responses(
         request.insert(PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, true);
     }
 
-    if crate::request_trace::policy().emit_request_end_records()
-        && let Some(tool_names) = response_params.tool_names.clone()
-    {
+    if dynamo_telemetry::request_trace::policy().emit_request_end_records() {
+        if let Some(tool_names) = response_params.tool_names.clone() {
+            request.insert(
+                dynamo_telemetry::request_trace::CLIENT_TOOL_NAMES_CONTEXT_KEY,
+                dynamo_telemetry::request_trace::ClientToolNames(std::sync::Arc::new(tool_names)),
+            );
+        }
+        // The output conversions derive each `call_id` from the call itself,
+        // so the trace derives the same one with the final params.
         request.insert(
-            crate::request_trace::CLIENT_TOOL_NAMES_CONTEXT_KEY,
-            crate::request_trace::ClientToolNames(std::sync::Arc::new(tool_names)),
+            dynamo_telemetry::request_trace::CLIENT_TOOL_CALL_IDS_CONTEXT_KEY,
+            dynamo_telemetry::request_trace::responses_client_tool_call_ids(&response_params),
         );
     }
 
@@ -5330,7 +5384,7 @@ async fn responses(
     // `wants_reasoning_as_content_when_empty`, but the aggregating branch reads
     // this flag instead.
     let move_reasoning_to_content_when_empty =
-        crate::preprocessor::OpenAIPreprocessor::wants_reasoning_as_content_when_empty(
+        dynamo_preprocessor::OpenAIPreprocessor::wants_reasoning_as_content_when_empty(
             request.chat_template_args.as_ref(),
         );
     let parsing_options = parsing_options
@@ -5344,13 +5398,13 @@ async fn responses(
         request_stream_can_defer_all_output(&parsing_options, request.chat_template_args.as_ref());
 
     let mut response_collector = inflight_guard.response_collector();
-    crate::preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
+    dynamo_preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
 
     tracing::trace!("Issuing generate call for responses");
 
     // issue the generate call on the engine
     let engine_stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::Responses);
@@ -6209,7 +6263,7 @@ async fn images_with_request(
                 message: format!("No serving worker set supports {input_count} input images for this model"),
             }))?;
         if let Some(snapshot) = selection.snapshot {
-            request.insert(crate::discovery::image_edits::SNAPSHOT_KEY, snapshot);
+            request.insert(dynamo_discovery::image_edits::SNAPSHOT_KEY, snapshot);
         }
         selection.engine
     };
@@ -6243,7 +6297,7 @@ async fn images_with_request(
     // a single response below.
     let stream = engine.generate(request).await.map_err(|e| {
         connection_handle.disarm();
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Images);
@@ -6376,7 +6430,7 @@ async fn videos(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Videos);
@@ -6504,7 +6558,7 @@ async fn video_stream(
     let mut response_collector = inflight.response_collector();
 
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Videos);
@@ -6799,7 +6853,7 @@ async fn audio_speech(
     let ctx = request.context();
     inflight.mark_error(ErrorType::Cancelled);
     let stream = engine.generate(request).await.map_err(|e| {
-        if dynamo_metrics::request::request_was_rejected(e.as_ref()) {
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Audios);
@@ -7152,7 +7206,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::discovery::ModelManagerError;
+    use dynamo_discovery::ModelManagerError;
     use dynamo_frontend_protocols::nvext::NvExt;
     use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
     use dynamo_frontend_protocols::openai::common_ext::CommonExt;
@@ -8490,7 +8544,7 @@ mod tests {
         ] {
             let err = delivered_refusal(error_type);
             assert!(
-                dynamo_metrics::request::request_was_rejected(err.as_ref()),
+                dynamo_error::request_was_rejected(err.as_ref()),
                 "{error_type:?}"
             );
             let response = ErrorMessage::from_anyhow(err, BACKUP_ERROR_MESSAGE);
@@ -8669,7 +8723,7 @@ mod tests {
 
         // The legacy shape has no capacity signal, so the overload override does
         // not engage.
-        assert!(!dynamo_metrics::request::request_was_rejected(
+        assert!(!dynamo_error::request_was_rejected(
             event.error.as_ref().expect("error is set")
         ));
 
@@ -9120,9 +9174,7 @@ mod tests {
             .message("internal deadline detail")
             .build()
             .into();
-        assert!(!dynamo_metrics::request::request_was_rejected(
-            error.as_ref()
-        ));
+        assert!(!dynamo_error::request_was_rejected(error.as_ref()));
 
         let response = ErrorMessage::from_anyhow(error, BACKUP_ERROR_MESSAGE);
         assert_eq!(response.0, StatusCode::TOO_MANY_REQUESTS);
@@ -9298,7 +9350,7 @@ mod tests {
             .build();
 
         let message =
-            crate::generate_format::WorkerError::canonical_invalid_request_message(&error)
+            dynamo_generate_format::WorkerError::canonical_invalid_request_message(&error)
                 .expect("context overflow is an invalid-request error");
 
         assert!(

@@ -5,12 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::{
-    discovery::{ModelManager, ModelWatcher},
-    engines::StreamingEngineAdapter,
     entrypoint::{EngineConfig, input::common},
     grpc::service::kserve,
-    namespace::NamespaceFilter,
 };
+use dynamo_discovery::{ModelManager, ModelWatcher, engines::StreamingEngineAdapter};
 use dynamo_frontend_protocols::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
@@ -19,6 +17,7 @@ use dynamo_model_card::{
     local_model::runtime_config::TokenizerBackend, router_config::RouterConfig,
 };
 use dynamo_runtime::DistributedRuntime;
+use dynamo_runtime::namespace::NamespaceFilter;
 
 /// Build and run an KServe gRPC service
 pub async fn run(
@@ -28,15 +27,15 @@ pub async fn run(
     // A dynamic engine builds its pipelines in the background watcher, where a
     // bad tap config would leave models unregistered behind a running server.
     super::reject_shadow_taps_for_text_engine(&engine_config)?;
-    crate::shadow::taps(&distributed_runtime).await?;
+    dynamo_shadow::taps(&distributed_runtime).await?;
 
     let router_config = engine_config.local_model().router_config();
-    crate::kv_router::plugins::RouterPluginBuilder::default()
+    dynamo_router_host::plugins::RouterPluginBuilder::default()
         .validate_config(&router_config.kv_router_config)?;
-    crate::kv_router::check_hint_policies_route_on_kv_path(
+    dynamo_router_host::check_hint_policies_route_on_kv_path(
         router_config.router_mode,
         &router_config.kv_router_config,
-        &crate::kv_router::EVERY_ROLE,
+        &dynamo_router_host::EVERY_ROLE,
     )?;
 
     let mut grpc_service_builder = kserve::KserveService::builder()
@@ -111,7 +110,7 @@ pub async fn run(
                 model.card(),
                 inner_engine.clone(),
                 tokenizer.clone(),
-                crate::shadow::taps(&distributed_runtime).await?,
+                dynamo_shadow::taps(&distributed_runtime).await?,
             )
             .await?;
             manager.add_chat_completions_model(model.service_name(), checksum, chat_pipeline)?;
@@ -120,7 +119,7 @@ pub async fn run(
                 model.card(),
                 inner_engine,
                 tokenizer,
-                crate::shadow::taps(&distributed_runtime).await?,
+                dynamo_shadow::taps(&distributed_runtime).await?,
             )?;
             manager.add_completions_model(model.service_name(), checksum, cmpl_pipeline)?;
             grpc_service
@@ -166,7 +165,7 @@ async fn run_watcher(
     // Start the LoRA allocation controller when LoRA serving is enabled (mirrors http.rs;
     // additionally gated on DYN_LORA_ALLOCATION_ENABLED inside start_lora_controller). Without
     // this, gRPC LoRA deployments would never get dynamic placement (N3).
-    if crate::lora::lora_serving_enabled() {
+    if dynamo_lora::lora_serving_enabled() {
         let _controller_handle = model_manager.start_lora_controller(runtime.primary_token());
     }
 
@@ -210,7 +209,7 @@ async fn run_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engines::make_echo_engine;
+    use dynamo_discovery::engines::make_echo_engine;
     use dynamo_model_card::local_model::LocalModelBuilder;
     use dynamo_runtime::{Runtime, distributed::DistributedConfig};
     use std::time::Duration;
@@ -290,7 +289,7 @@ mod tests {
         .await
         .unwrap();
 
-        let started = crate::shadow::TEST_CONFIG_PATH.scope(
+        let started = dynamo_shadow::TEST_CONFIG_PATH.scope(
             Some(config.path().to_path_buf()),
             tokio::time::timeout(Duration::from_secs(5), run(drt, engine_config)),
         );
@@ -328,7 +327,7 @@ mod tests {
         .await
         .unwrap();
 
-        let started = crate::shadow::TEST_CONFIG_PATH.scope(
+        let started = dynamo_shadow::TEST_CONFIG_PATH.scope(
             Some(config.path().to_path_buf()),
             tokio::time::timeout(Duration::from_secs(5), run(drt, engine_config)),
         );
