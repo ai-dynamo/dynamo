@@ -1,7 +1,7 @@
 #  SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #  SPDX-License-Identifier: Apache-2.0
 
-"""SGLang processor metrics and import tests with lightweight backend stubs."""
+"""SGLang processor tests with lightweight backend stubs."""
 
 import asyncio
 import builtins
@@ -189,6 +189,7 @@ def _load_processor_module(
         SglangStreamingPostProcessor=object,
         ToolCallParserType=object,
         _client_wants_separate_reasoning=lambda *_args, **_kwargs: False,
+        _effective_reasoning_parser_name=lambda *_args, **_kwargs: None,
         _get_history_tool_calls_count=lambda *_args, **_kwargs: 0,
         _guided_output_requires_reasoning=lambda *_args, **_kwargs: False,
         convert_tools=lambda *_args, **_kwargs: None,
@@ -214,6 +215,7 @@ def _load_processor_module(
         "dynamo.llm.exceptions",
         HttpError=type("HttpError", (Exception,), {}),
         InvalidArgument=type("InvalidArgument", (Exception,), {}),
+        RoutedEngineError=type("RoutedEngineError", (ValueError,), {}),
         Unknown=type("Unknown", (Exception,), {}),
         WorkerUnavailable=type("WorkerUnavailable", (Exception,), {}),
     )

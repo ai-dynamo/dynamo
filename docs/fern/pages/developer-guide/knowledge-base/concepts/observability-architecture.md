@@ -27,8 +27,11 @@ the endpoint. The frontend exposes metrics on its HTTP port. Workers and standal
 them through the system-status server when `DYN_SYSTEM_PORT` is enabled.
 
 Traces and logs use a push model. Each participating process exports OTLP records to a collector.
-`OTEL_EXPORT_ENABLED` intentionally controls both signals so their trace context stays aligned. The
-collector can route the records to different backends, such as Tempo and Loki.
+`OTEL_EXPORT_ENABLED` turns on both signals, and `OTEL_TRACES_EXPORTER` and `OTEL_LOGS_EXPORTER` can
+export or suppress each one separately. Logs carry trace context either way: in logs-only mode the
+`trace_id` still groups a request's logs, but no trace with that ID is exported, so it does not open
+in Tempo. The collector can route the records to different backends, such as Tempo and Loki. See
+[Environment Variables](../../../reference/observability/environment-variables.mdx#opentelemetry-traces-and-logs).
 
 ## Trace and Log Correlation
 
@@ -125,7 +128,10 @@ different default; see
    `DYN_HEALTH_CHECK_PAYLOAD`.
 4. **Apply the result.** The runtime marks the endpoint `ready` when the first response has no error.
    A failed request, an empty stream, an error in the first response, or no first response within
-   `DYN_HEALTH_CHECK_REQUEST_TIMEOUT` marks the endpoint `notready`.
+   `DYN_HEALTH_CHECK_REQUEST_TIMEOUT` marks the endpoint `notready`. On workers that publish
+   forward-pass metrics, each completed engine forward pass restarts that timeout, up to 10 minutes
+   in total, so a canary waiting behind a long prefill does not fail while the engine makes
+   progress.
 
 Normal traffic suppresses unnecessary canaries because response activity shows engine progress;
 it does not establish completion of every request or successful client delivery. Active checks are
