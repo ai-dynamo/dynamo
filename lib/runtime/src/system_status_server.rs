@@ -1230,7 +1230,6 @@ mod tests {
         assert_eq!(body["ready"], false);
         assert!(drt.is_start_unready());
 
-        // The call, with the worker ID as a decimal string.
         let ready = json!({"worker_id": worker_id.to_string(), "ready": true});
         let (code, body) = mark_ready(json!({"worker_id": worker_id.to_string()})).await;
         assert_eq!(code, StatusCode::OK);

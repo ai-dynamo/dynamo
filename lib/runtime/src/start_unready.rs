@@ -230,7 +230,6 @@ mod tests {
         drop(registration);
         assert_eq!(mark_ready.await.unwrap(), MarkReady::Marked);
         assert!(updated.load(Ordering::Acquire));
-        // An endpoint that registers from now on is ready.
         assert!(!state.registration().await.unready());
     }
 }

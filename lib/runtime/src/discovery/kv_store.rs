@@ -1442,7 +1442,6 @@ mod tests {
             assert!(listed.contains(&expected), "{expected:?} not in {listed:?}");
         }
 
-        // A repeated call has nothing to change.
         assert_eq!(client.set_endpoint_ready(true).await.unwrap(), 0);
     }
 
