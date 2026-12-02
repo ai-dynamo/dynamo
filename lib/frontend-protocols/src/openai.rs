@@ -459,6 +459,10 @@ pub struct ParsingOptions {
 
     pub reasoning_parser: Option<String>,
 
+    /// Frontend-only Responses output policy of the selected deployment.
+    #[serde(skip)]
+    pub responses_emit_raw_reasoning: bool,
+
     /// A disabled thinking request must not regain a reasoning channel during raw batch recovery.
     #[serde(default)]
     pub reasoning_disabled: bool,
@@ -520,6 +524,12 @@ pub struct ParsingOptions {
     /// round-tripped, so it is skipped rather than wired into the wire format.
     #[serde(skip)]
     pub tools: Vec<ToolDefinition>,
+
+    /// The chat engine is a Python chat processor that already split reasoning
+    /// and tool calls from the generated text. Non-streaming aggregation keeps
+    /// its content and structured calls instead of parsing the text again.
+    #[serde(default)]
+    pub output_parsed_by_chat_processor: bool,
 }
 
 impl Default for ParsingOptions {
@@ -533,6 +543,7 @@ impl ParsingOptions {
         Self {
             tool_call_parser,
             reasoning_parser,
+            responses_emit_raw_reasoning: false,
             reasoning_disabled: false,
             structured_response: false,
             default_thinking_mode: None,
@@ -545,7 +556,18 @@ impl ParsingOptions {
             exclude_tools_when_tool_choice_none:
                 dynamo_model_card::local_model::runtime_config::default_exclude_tools_when_tool_choice_none(),
             tools: Vec::new(),
+            output_parsed_by_chat_processor: false,
         }
+    }
+
+    pub fn responses_preserve_bare_tool_spelling(&self) -> bool {
+        use chat_completions::unified_parser::selected_family;
+        use dynamo_model_card::parser_family::KIMI_K3_UNIFIED_FAMILY;
+
+        let tool_parser = self.tool_call_parser.as_deref();
+        selected_family(tool_parser, self.reasoning_parser.as_deref())
+            == Some(KIMI_K3_UNIFIED_FAMILY)
+            || matches!(tool_parser, Some("kimi_k3" | "kimi-k3"))
     }
 
     pub fn with_guided_tool_constraint(mut self, constraint: GuidedToolConstraint) -> Self {

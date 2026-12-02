@@ -183,10 +183,10 @@ Dynamo applies `disable_caching` on chat completions, completions, Responses, an
 Messages. This is also true when `DYN_DISABLE_FRONTEND_NVEXT=true`.
 
 > [!NOTE]
-> No backend applies `disable_caching` yet. The default frontend preprocessor forwards it to
-> workers in the `disable_caching` field of the preprocessed request. Backends can add support when
-> their engines get a per-request option. The vLLM and SGLang chat processors that
-> `--dyn-chat-processor` selects do not forward it yet.
+> No backend applies `disable_caching` yet. The frontend forwards it to workers in the
+> `disable_caching` field of the preprocessed request, from the default preprocessor and from the
+> chat processors that `--dyn-chat-processor` selects. Backends can add support when their engines
+> get a per-request option.
 
 ## Agent Hints
 

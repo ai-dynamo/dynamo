@@ -38,16 +38,22 @@ use dynamo_protocols::types::{ChatChoiceStream, ChatCompletionMessageContent, Fi
 
 use super::{
     ResponseParams, chat_logprobs_to_output_text, output_text_logprobs_to_events,
-    responses_incomplete_reason,
+    responses_incomplete_reason, tool_call_item_id,
 };
+use crate::anthropic::types::backend_id_occurrence;
 use crate::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use crate::unified::ResponsesContext;
 
 /// State machine that converts a chat completion stream into Responses API events.
 pub struct ResponseStreamConverter {
     response_id: String,
+    /// The chat completion ID of the stream, which tool-call item IDs derive from.
+    chat_id: String,
     model: String,
     params: ResponseParams,
+    reasoning_plaintext_enabled: bool,
+    reasoning_output_enabled: bool,
+    reasoning_replay_enabled: bool,
     tool_names: super::ToolNameMap,
     allowed_names: Option<HashSet<String>>,
     /// Preserved Responses API-specific request context for faithful response reconstruction.
@@ -84,8 +90,7 @@ pub struct ResponseStreamConverter {
     // The message as published in `output_item.done`, reused for the closed
     // list and the terminal response instead of rebuilding its scores.
     finished_message: Option<OutputMessage>,
-    // Ordered reasoning spans; a new item opens when reasoning resumes after
-    // a tool call.
+    // Ordered reasoning spans separated by visible output or tool calls.
     reasoning_items: Vec<ReasoningState>,
     active_reasoning_index: Option<usize>,
     // Function call tracking
@@ -112,16 +117,22 @@ struct ReasoningState {
 }
 
 impl ReasoningState {
-    fn completed_item(&self, output_status: OutputStatus) -> ReasoningItem {
+    fn completed_item(
+        &self,
+        output_status: OutputStatus,
+        include_plaintext: bool,
+        include_encrypted: bool,
+    ) -> ReasoningItem {
         ReasoningItem {
             id: Some(self.item_id.clone()),
             summary: vec![],
-            content: Some(vec![ReasoningItemContent::ReasoningText(
-                ReasoningTextContent {
+            content: include_plaintext.then(|| {
+                vec![ReasoningItemContent::ReasoningText(ReasoningTextContent {
                     text: self.accumulated_text.clone(),
-                },
-            )]),
-            encrypted_content: None,
+                })]
+            }),
+            encrypted_content: include_encrypted
+                .then(|| super::reasoning_replay::encode(&self.accumulated_text)),
             status: Some(self.output_status.unwrap_or(output_status)),
         }
     }
@@ -164,9 +175,13 @@ impl ResponseStreamConverter {
 
         Self {
             response_id: format!("resp_{}", Uuid::new_v4().simple()),
+            chat_id: String::new(),
             model,
             tool_names,
             allowed_names,
+            reasoning_plaintext_enabled: params.reasoning_plaintext_enabled(),
+            reasoning_output_enabled: params.reasoning_output_enabled(),
+            reasoning_replay_enabled: params.reasoning_replay_enabled(),
             params,
             api_context: None,
             created_at,
@@ -359,43 +374,48 @@ impl ResponseStreamConverter {
                         item: OutputItem::Reasoning(ReasoningItem {
                             id: Some(item_id.clone()),
                             summary: vec![],
-                            content: Some(vec![]),
+                            content: self.reasoning_plaintext_enabled.then(Vec::new),
                             encrypted_content: None,
                             status: Some(OutputStatus::InProgress),
                         }),
                     });
                 events.push(self.make_sse_event(&item_added));
 
-                let part_added =
-                    ResponseStreamEvent::ResponseContentPartAdded(ResponseContentPartAddedEvent {
-                        sequence_number: self.next_seq(),
-                        item_id,
-                        output_index,
-                        content_index: 0,
-                        part: OutputContent::ReasoningText(ReasoningTextContent {
-                            text: String::new(),
-                        }),
-                    });
-                events.push(self.make_sse_event(&part_added));
+                if self.reasoning_plaintext_enabled {
+                    let part_added = ResponseStreamEvent::ResponseContentPartAdded(
+                        ResponseContentPartAddedEvent {
+                            sequence_number: self.next_seq(),
+                            item_id,
+                            output_index,
+                            content_index: 0,
+                            part: OutputContent::ReasoningText(ReasoningTextContent {
+                                text: String::new(),
+                            }),
+                        },
+                    );
+                    events.push(self.make_sse_event(&part_added));
+                }
 
                 state_index
             }
         };
 
-        let (item_id, output_index) = {
-            let state = &mut self.reasoning_items[state_index];
-            state.accumulated_text.push_str(reasoning);
-            (state.item_id.clone(), state.output_index)
-        };
-        let delta =
-            ResponseStreamEvent::ResponseReasoningTextDelta(ResponseReasoningTextDeltaEvent {
-                sequence_number: self.next_seq(),
-                item_id,
-                output_index,
-                content_index: 0,
-                delta: reasoning.to_string(),
-            });
-        events.push(self.make_sse_event(&delta));
+        self.reasoning_items[state_index]
+            .accumulated_text
+            .push_str(reasoning);
+        if self.reasoning_plaintext_enabled {
+            let state = &self.reasoning_items[state_index];
+            let (item_id, output_index) = (state.item_id.clone(), state.output_index);
+            let delta =
+                ResponseStreamEvent::ResponseReasoningTextDelta(ResponseReasoningTextDeltaEvent {
+                    sequence_number: self.next_seq(),
+                    item_id,
+                    output_index,
+                    content_index: 0,
+                    delta: reasoning.to_string(),
+                });
+            events.push(self.make_sse_event(&delta));
+        }
     }
 
     fn append_active_reasoning_done_events(
@@ -406,39 +426,45 @@ impl ResponseStreamConverter {
         let Some(state_index) = self.active_reasoning_index.take() else {
             return;
         };
-        let (item_id, output_index, text, item) = {
+        let (output_index, visible_reasoning, item) = {
             let state = &mut self.reasoning_items[state_index];
             if state.output_status.is_some() {
                 return;
             }
             state.output_status = Some(output_status);
             (
-                state.item_id.clone(),
                 state.output_index,
-                state.accumulated_text.clone(),
-                state.completed_item(output_status),
+                self.reasoning_plaintext_enabled
+                    .then(|| (state.item_id.clone(), state.accumulated_text.clone())),
+                state.completed_item(
+                    output_status,
+                    self.reasoning_plaintext_enabled,
+                    self.reasoning_replay_enabled,
+                ),
             )
         };
 
-        let text_done =
-            ResponseStreamEvent::ResponseReasoningTextDone(ResponseReasoningTextDoneEvent {
-                sequence_number: self.next_seq(),
-                item_id: item_id.clone(),
-                output_index,
-                content_index: 0,
-                text: text.clone(),
-            });
-        events.push(self.make_sse_event(&text_done));
+        if let Some((item_id, text)) = visible_reasoning {
+            let text_done =
+                ResponseStreamEvent::ResponseReasoningTextDone(ResponseReasoningTextDoneEvent {
+                    sequence_number: self.next_seq(),
+                    item_id: item_id.clone(),
+                    output_index,
+                    content_index: 0,
+                    text: text.clone(),
+                });
+            events.push(self.make_sse_event(&text_done));
 
-        let part_done =
-            ResponseStreamEvent::ResponseContentPartDone(ResponseContentPartDoneEvent {
-                sequence_number: self.next_seq(),
-                item_id: item_id.clone(),
-                output_index,
-                content_index: 0,
-                part: OutputContent::ReasoningText(ReasoningTextContent { text }),
-            });
-        events.push(self.make_sse_event(&part_done));
+            let part_done =
+                ResponseStreamEvent::ResponseContentPartDone(ResponseContentPartDoneEvent {
+                    sequence_number: self.next_seq(),
+                    item_id: item_id.clone(),
+                    output_index,
+                    content_index: 0,
+                    part: OutputContent::ReasoningText(ReasoningTextContent { text }),
+                });
+            events.push(self.make_sse_event(&part_done));
+        }
 
         let item_done = ResponseStreamEvent::ResponseOutputItemDone(ResponseOutputItemDoneEvent {
             sequence_number: self.next_seq(),
@@ -569,6 +595,9 @@ impl ResponseStreamConverter {
         if self.terminal_failure_emitted {
             return false;
         }
+        if self.chat_id.is_empty() {
+            self.chat_id.clone_from(&chunk.inner.id);
+        }
 
         // Capture usage stats from the final chunk (sent when stream_options.include_usage=true)
         if let Some(ref u) = chunk.inner.usage {
@@ -635,6 +664,13 @@ impl ResponseStreamConverter {
                 for call in choice.delta.tool_calls.iter().flatten() {
                     if self.params.parallel_tool_calls == Some(false) && call.index > 0 {
                         continue;
+                    }
+                    // A flushed call's public call_id counts lower-index IDs,
+                    // including one that arrives in this chunk.
+                    if let Some(state) = self.function_call_items.get_mut(call.index as usize)
+                        && let Some(id) = &call.id
+                    {
+                        state.call_id.clone_from(id);
                     }
                     if let Some(state) = self.function_call_items.get_mut(call.index as usize)
                         && state.deferred
@@ -717,13 +753,21 @@ impl ResponseStreamConverter {
         for choice in &chunk.inner.choices {
             let delta = &choice.delta;
 
+            let reasoning = delta
+                .reasoning_content
+                .as_deref()
+                .filter(|text| !text.is_empty() && self.reasoning_output_enabled);
+            if reasoning.is_some() && self.message_started {
+                // Close the visible item before publishing the next reasoning
+                // span. Scores on this choice belong to the new span.
+                let phase = self.message_phase;
+                self.resolve_unclassified_logprobs(true);
+                self.close_current_message(events);
+                self.message_phase = phase;
+            }
             self.queue_choice_logprobs(choice, end_boundary);
 
-            if let Some(reasoning) = delta.reasoning_content.as_deref()
-                && !reasoning.is_empty()
-                && !self.message_started
-                && self.params.reasoning_summary_requested()
-            {
+            if let Some(reasoning) = reasoning {
                 self.append_reasoning_delta(reasoning, events);
             }
 
@@ -870,7 +914,12 @@ impl ResponseStreamConverter {
 
                     // Identity and arguments can arrive in either order. Custom
                     // items have no incomplete status, so defer their publication
-                    // and preserve the order of any following parallel calls.
+                    // and preserve the order of any following parallel calls. A
+                    // call also waits for every lower-index call's ID, which its
+                    // public call_id counts.
+                    let lower_id_missing = self.function_call_items[..tc_index]
+                        .iter()
+                        .any(|call| call.call_id.is_empty());
                     let (should_start, should_defer, disallowed_name) = {
                         let state = &self.function_call_items[tc_index];
                         let has_identity = state.has_identity();
@@ -880,7 +929,9 @@ impl ResponseStreamConverter {
                             && state.output_status.is_none()
                             && has_identity
                             && is_allowed;
-                        let defer = state.custom || !self.deferred_tool_calls.is_empty();
+                        let defer = state.custom
+                            || lower_id_missing
+                            || !self.deferred_tool_calls.is_empty();
                         (
                             new_call && !defer,
                             new_call && defer,
@@ -947,6 +998,29 @@ impl ResponseStreamConverter {
         tc_index: usize,
         events: &mut Vec<Result<Event, anyhow::Error>>,
     ) {
+        if !self.function_call_items[tc_index].started {
+            // Derive the item ID as the unary conversion and the request trace
+            // do, so they agree on the public call_id. A boundary can flush a
+            // higher-index call before this call's ID arrives; skip any ID that
+            // call took, so the client never receives the same call_id twice.
+            let call_id = &self.function_call_items[tc_index].call_id;
+            let mut occurrence = backend_id_occurrence(
+                self.function_call_items[..tc_index]
+                    .iter()
+                    .map(|call| call.call_id.as_str()),
+                call_id,
+            );
+            let mut item_id = tool_call_item_id(&self.chat_id, call_id, occurrence);
+            while self
+                .function_call_items
+                .iter()
+                .any(|call| call.started && call.item_id == item_id)
+            {
+                occurrence += 1;
+                item_id = tool_call_item_id(&self.chat_id, call_id, occurrence);
+            }
+            self.function_call_items[tc_index].item_id = item_id;
+        }
         let state = &mut self.function_call_items[tc_index];
         let item_added = if !state.started {
             let output_index = self.next_output_index;
@@ -1008,7 +1082,9 @@ impl ResponseStreamConverter {
         output_status: OutputStatus,
         only_terminal_is_incomplete: bool,
     ) {
-        let deferred = std::mem::take(&mut self.deferred_tool_calls);
+        let mut deferred = std::mem::take(&mut self.deferred_tool_calls);
+        // A call deferred for a lower-index ID joins the list before that call.
+        deferred.sort_unstable();
         let last = deferred.len().saturating_sub(1);
         let interrupted = self.incomplete_reason.is_some();
         let mut dropped_terminal = false;
@@ -1263,7 +1339,11 @@ impl ResponseStreamConverter {
         for reasoning in &self.reasoning_items {
             output.push((
                 reasoning.output_index,
-                OutputItem::Reasoning(reasoning.completed_item(output_status)),
+                OutputItem::Reasoning(reasoning.completed_item(
+                    output_status,
+                    self.reasoning_plaintext_enabled,
+                    self.reasoning_replay_enabled,
+                )),
             ));
         }
         if self.message_started {
@@ -1853,6 +1933,155 @@ mod tests {
             }),
             ..default_params()
         }
+    }
+
+    #[test]
+    fn requested_encoded_reasoning_matches_done_and_terminal_snapshot() {
+        let params = ResponseParams {
+            emit_backend_reasoning: true,
+            include: Some(vec![super::super::IncludeEnum::ReasoningEncryptedContent]),
+            ..Default::default()
+        };
+        let mut converter = ResponseStreamConverter::new("m".into(), params);
+        assert!(
+            converter
+                .process_chunk(&reasoning_chunk("private reasoning"))
+                .is_empty()
+        );
+        assert!(converter.completed_output().is_empty());
+
+        for failure in [false, true] {
+            let params = ResponseParams {
+                legacy_reasoning_replay: true,
+                include: Some(vec![super::super::IncludeEnum::ReasoningEncryptedContent]),
+                ..Default::default()
+            };
+            let mut converter = ResponseStreamConverter::new("m".into(), params);
+            let mut events = converter.process_chunk(&reasoning_chunk(" exact\n"));
+            events.extend(converter.process_chunk(&reasoning_chunk("工具 ")));
+            events.extend(if failure {
+                converter.emit_error_events(ResponseError {
+                    misalignment: None,
+                    code: ResponseErrorCode::ServerError,
+                    message: "backend failed".into(),
+                })
+            } else {
+                converter.emit_end_events()
+            });
+            let expected = super::super::reasoning_replay::encode(" exact\n工具 ");
+            for (event_type, pointer) in [
+                ("response.output_item.done", "/item/encrypted_content"),
+                (
+                    if failure {
+                        "response.failed"
+                    } else {
+                        "response.completed"
+                    },
+                    "/response/output/0/encrypted_content",
+                ),
+            ] {
+                let event = events
+                    .iter()
+                    .find(|event| self::event_type(event) == event_type)
+                    .expect("reasoning completion event");
+                assert_eq!(
+                    event_json(event)
+                        .pointer(pointer)
+                        .and_then(serde_json::Value::as_str),
+                    Some(expected.as_str())
+                );
+            }
+            let output = converter.completed_output();
+            let OutputItem::Reasoning(item) = &output[0] else {
+                panic!("missing reasoning");
+            };
+            assert_eq!(
+                item.encrypted_content.as_deref(),
+                Some(super::super::reasoning_replay::encode(" exact\n工具 ").as_str())
+            );
+            assert!(item.content.is_none());
+            for event in &events {
+                let json = event_json(event);
+                let event_type = self::event_type(event);
+                assert!(!event_type.starts_with("response.reasoning_text."));
+                assert!(!event_type.starts_with("response.content_part."));
+                assert!(
+                    !json.to_string().contains(" exact"),
+                    "plaintext leaked: {json}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn replay_keeps_reasoning_after_visible_output_in_order() {
+        let params = ResponseParams {
+            legacy_reasoning_replay: true,
+            include: Some(vec![super::super::IncludeEnum::ReasoningEncryptedContent]),
+            ..default_params()
+        };
+        let mut converter = ResponseStreamConverter::new("test-model".into(), params);
+        let mut events: Vec<_> = [
+            reasoning_chunk("first"),
+            text_chunk("answer"),
+            reasoning_chunk(" second"),
+        ]
+        .iter()
+        .flat_map(|chunk| converter.process_chunk(chunk))
+        .collect();
+        events.extend(converter.emit_end_events());
+
+        let done: Vec<_> = events
+            .iter()
+            .filter(|event| event_type(event) == "response.output_item.done")
+            .map(event_json)
+            .collect();
+        assert_eq!(done.len(), 3);
+        let response = event_json(events.last().unwrap());
+        let output = response["response"]["output"].as_array().unwrap();
+        assert_eq!(output.len(), done.len());
+        for (index, event) in done.iter().enumerate() {
+            assert_eq!(event["output_index"], index);
+            assert_eq!(event["item"], output[index]);
+        }
+        assert_eq!(output[1]["content"][0]["text"], "answer");
+        for (index, text) in [(0, "first"), (2, " second")] {
+            let item = &output[index];
+            let replay = item["encrypted_content"].as_str().unwrap();
+            assert_eq!(
+                super::super::reasoning_replay::decode(replay)
+                    .unwrap()
+                    .as_deref(),
+                Some(text)
+            );
+            assert!(item["content"].is_null());
+        }
+        assert!(
+            events
+                .iter()
+                .all(|event| !event_type(event).starts_with("response.reasoning_text."))
+        );
+    }
+
+    #[test]
+    fn encrypted_reasoning_with_requested_summary_keeps_visible_reasoning() {
+        let mut params = reasoning_params();
+        params.legacy_reasoning_replay = true;
+        params.include = Some(vec![super::super::IncludeEnum::ReasoningEncryptedContent]);
+        let mut converter = ResponseStreamConverter::new("m".into(), params);
+        let mut events = converter.process_chunk(&reasoning_chunk("visible summary"));
+        events.extend(converter.emit_end_events());
+        assert!(
+            events
+                .iter()
+                .any(|event| event_type(event) == "response.reasoning_text.delta")
+        );
+        let output = converter.completed_output();
+        let OutputItem::Reasoning(item) = &output[0] else {
+            panic!("missing reasoning")
+        };
+        assert_eq!(reasoning_text(item), "visible summary");
+        assert!(item.encrypted_content.is_some());
     }
 
     fn reasoning_text(item: &ReasoningItem) -> &str {
@@ -3216,17 +3445,42 @@ mod tests {
     }
 
     #[test]
-    fn test_reasoning_without_requested_summary_emits_no_events() {
-        let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
+    fn test_reasoning_without_requested_summary_preserves_raw_content() {
+        let mut hidden = ResponseStreamConverter::new("test-model".into(), default_params());
+        assert!(
+            hidden
+                .process_chunk(&reasoning_chunk("private reasoning"))
+                .is_empty()
+        );
+        assert!(hidden.completed_output().is_empty());
+        let mut conv = ResponseStreamConverter::new(
+            "test-model".into(),
+            ResponseParams {
+                emit_backend_reasoning: true,
+                ..default_params()
+            },
+        );
 
-        let events = conv.process_chunk(&reasoning_chunk("private reasoning"));
+        let events = conv.process_chunk(&reasoning_chunk("backend reasoning"));
 
-        assert!(events.is_empty());
-        assert!(conv.completed_output().is_empty());
+        assert_eq!(
+            event_types(&events),
+            vec![
+                "response.output_item.added".to_string(),
+                "response.content_part.added".to_string(),
+                "response.reasoning_text.delta".to_string(),
+            ]
+        );
+        let output = conv.completed_output();
+        let OutputItem::Reasoning(reasoning) = &output[0] else {
+            panic!("expected backend reasoning output");
+        };
+        assert_eq!(reasoning_text(reasoning), "backend reasoning");
+        assert!(reasoning.encrypted_content.is_none());
     }
 
     #[test]
-    fn test_reasoning_text_ignores_updates_after_visible_output() {
+    fn test_reasoning_text_keeps_a_separate_item_after_visible_output() {
         use dynamo_protocols::types::responses::{Reasoning, ReasoningSummary};
 
         let params = ResponseParams {
@@ -3241,13 +3495,30 @@ mod tests {
 
         let _ = conv.process_chunk(&reasoning_chunk("summary"));
         let _ = conv.process_chunk(&text_chunk("answer"));
-        let late_events = conv.process_chunk(&reasoning_chunk(" must not be appended"));
-        assert!(late_events.is_empty());
+        let late_events = conv.process_chunk(&reasoning_chunk("follow-up"));
+        assert_eq!(
+            event_types(&late_events),
+            [
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.reasoning_text.delta",
+            ]
+        );
         let output = conv.completed_output();
-        let OutputItem::Reasoning(reasoning) = &output[0] else {
-            panic!("expected reasoning output");
+        let [
+            OutputItem::Reasoning(first),
+            OutputItem::Message(_),
+            OutputItem::Reasoning(last),
+        ] = output.as_slice()
+        else {
+            panic!("expected ordered reasoning, message, and reasoning");
         };
-        assert_eq!(reasoning_text(reasoning), "summary");
+        assert_eq!(reasoning_text(first), "summary");
+        assert_eq!(reasoning_text(last), "follow-up");
+        assert!(last.encrypted_content.is_none());
     }
 
     #[test]
@@ -3280,17 +3551,7 @@ mod tests {
 
     #[test]
     fn test_reasoning_text_does_not_start_after_visible_output() {
-        use dynamo_protocols::types::responses::{Reasoning, ReasoningSummary};
-
-        let params = ResponseParams {
-            reasoning: Some(Reasoning {
-                effort: None,
-                summary: Some(ReasoningSummary::Auto),
-                ..Default::default()
-            }),
-            ..default_params()
-        };
-        let mut conv = ResponseStreamConverter::new("test-model".into(), params);
+        let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
 
         let _ = conv.process_chunk(&text_chunk("answer"));
         let late_events = conv.process_chunk(&reasoning_chunk("out of order"));
@@ -3519,6 +3780,146 @@ mod tests {
             0,
             "finish-reason item completion must not repeat at EOF: {end_types:?}"
         );
+    }
+
+    /// The request trace derives `call_id` with `public_tool_call_id` from the
+    /// backend ID and occurrence alone, so streaming and unary output must agree
+    /// with it for bare-name, repeated and reserved-collision IDs.
+    #[test]
+    fn rewritten_call_ids_match_public_tool_call_id() {
+        let tools = serde_json::from_value(serde_json::json!([
+            {"type":"namespace", "name":"functions", "description":"", "tools":[
+                {"type":"function", "name":"exec", "parameters":{"type":"object"}}
+            ]}
+        ]))
+        .unwrap();
+        let params = ResponseParams {
+            tools: Some(tools),
+            preserve_tool_spelling: true,
+            ..default_params()
+        };
+        let reserved = "dynamo_bare_tool_v2_fc_00000000000040008000000000000001";
+        // A bare name, the same backend ID repeated, and a reserved backend ID.
+        let calls = [
+            ("call_1", "exec"),
+            ("call_1", "exec"),
+            (reserved, "functions.exec"),
+        ];
+        let expected: Vec<String> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (id, name))| {
+                let occurrence = calls[..index].iter().filter(|(e, _)| e == id).count() as u32;
+                params.public_tool_call_id("chat-1", id, occurrence, name)
+            })
+            .collect();
+        for (call_id, prefix) in expected.iter().zip([
+            "dynamo_bare_tool_v2_fc_",
+            "dynamo_bare_tool_v2_fc_",
+            "call_fc_",
+        ]) {
+            // The derived item ID keeps the UUIDv4 form that replay reserves.
+            let uuid = Uuid::parse_str(call_id.strip_prefix(prefix).unwrap()).unwrap();
+            assert_eq!(uuid.get_version_num(), 4);
+            assert_eq!(uuid.get_variant(), uuid::Variant::RFC4122);
+        }
+        assert_ne!(expected[0], expected[1]);
+
+        let mut conv = ResponseStreamConverter::new("test-model".into(), params.clone());
+        let _ = conv.emit_start_events();
+        for (index, (id, name)) in calls.iter().enumerate() {
+            let _ = conv.process_chunk(&tool_call_chunk(
+                index as u32,
+                Some(id),
+                Some(name),
+                Some("{}"),
+            ));
+        }
+        let _ = conv.process_chunk(&finish_chunk(FinishReason::ToolCalls));
+        let call_ids = |output: &[OutputItem]| -> Vec<String> {
+            output
+                .iter()
+                .map(|item| match item {
+                    OutputItem::FunctionCall(call) => call.call_id.clone(),
+                    other => panic!("expected function call, got {other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(call_ids(&conv.completed_output()), expected);
+
+        // Index 0's name arrives first and its ID last. The IDs still follow
+        // tool-call index order, as in the request trace.
+        let mut conv = ResponseStreamConverter::new("test-model".into(), params.clone());
+        let _ = conv.emit_start_events();
+        let _ = conv.process_chunk(&tool_call_chunk(0, None, Some(calls[0].1), Some("{}")));
+        for (index, (id, name)) in calls.iter().enumerate().skip(1) {
+            let _ = conv.process_chunk(&tool_call_chunk(
+                index as u32,
+                Some(id),
+                Some(name),
+                Some("{}"),
+            ));
+        }
+        let _ = conv.process_chunk(&tool_call_chunk(0, Some(calls[0].0), None, None));
+        let _ = conv.process_chunk(&finish_chunk(FinishReason::ToolCalls));
+        assert_eq!(call_ids(&conv.completed_output()), expected);
+
+        // Here index 0's ID arrives with text, which publishes the deferred
+        // calls before index 0 starts. They still count index 0's ID.
+        let mut conv = ResponseStreamConverter::new("test-model".into(), params.clone());
+        let _ = conv.emit_start_events();
+        let _ = conv.process_chunk(&tool_call_chunk(0, None, Some(calls[0].1), Some("{}")));
+        for (index, (id, name)) in calls.iter().enumerate().skip(1) {
+            let _ = conv.process_chunk(&tool_call_chunk(
+                index as u32,
+                Some(id),
+                Some(name),
+                Some("{}"),
+            ));
+        }
+        let mut chunk = tool_call_chunk(0, Some(calls[0].0), None, None);
+        chunk.inner.choices[0].delta.content =
+            Some(ChatCompletionMessageContent::Text("hi".into()));
+        let _ = conv.process_chunk(&chunk);
+        let _ = conv.process_chunk(&finish_chunk(FinishReason::ToolCalls));
+        let streamed: Vec<String> = conv
+            .completed_output()
+            .iter()
+            .filter_map(|item| match item {
+                OutputItem::FunctionCall(call) => Some(call.call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            streamed,
+            [&expected[1], &expected[2], &expected[0]].map(String::clone)
+        );
+
+        let mut unary: crate::openai::chat_completions::NvCreateChatCompletionResponse =
+            serde_json::from_value(serde_json::json!({
+                "id":"chat-1", "object":"chat.completion", "created":0, "model":"m",
+                "choices":[{"index":0, "finish_reason":"tool_calls", "message":{
+                    "role":"assistant", "tool_calls": calls.iter().map(|(id, name)| {
+                        serde_json::json!({"id":id, "type":"function",
+                            "function":{"name":name, "arguments":"{}"}})
+                    }).collect::<Vec<_>>()
+                }}]
+            }))
+            .unwrap();
+        let response =
+            super::super::chat_completion_to_response(unary.clone(), &params, None).unwrap();
+        assert_eq!(call_ids(&response.inner.output), expected);
+
+        // Ordered parser events name each call by backend ID; a repeated ID
+        // takes the next call that carries it.
+        unary.response_events = calls
+            .iter()
+            .map(|(id, _)| {
+                crate::openai::chat_completions::ResponseOutputEvent::ToolCall((*id).to_owned())
+            })
+            .collect();
+        let response = super::super::chat_completion_to_response(unary, &params, None).unwrap();
+        assert_eq!(call_ids(&response.inner.output), expected);
     }
 
     #[test]
