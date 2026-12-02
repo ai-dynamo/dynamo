@@ -381,20 +381,36 @@ def _text_stage_cfg(stage_id=0, **overrides):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_json_schema_forwarded_raw_to_supported_single_text_stage(streaming):
+@pytest.mark.parametrize(
+    "output_modalities",
+    [
+        ("text", "audio"),
+        ("audio", "text"),
+        ("text", "image"),
+        ("image", "text"),
+        ("text", "video"),
+        ("video", "text"),
+    ],
+    ids=lambda modes: "-".join(modes),
+)
+async def test_json_schema_forwarded_raw_to_supported_single_text_stage(
+    streaming, output_modalities
+):
     received = []
 
     async def stage0_handler(request):
         received.append(request)
         return {"shm_meta": {"name": "result"}, "finished": True}
 
+    modalities = list(output_modalities)
     router = _make_router(
         [_text_stage_cfg()],
         {"stage0": _StageClient(stage0_handler)},
-        output_modalities=["text"],
+        output_modalities=modalities,
     )
 
-    async def format_output(*args, **kwargs):
+    async def format_output(_output, _request_id, request_type, _context, **_kwargs):
+        assert request_type == RequestType.CHAT_COMPLETION
         yield {"choices": [{"delta": {"content": "ok"}}]}
 
     router._format_output = format_output
@@ -416,6 +432,8 @@ async def test_json_schema_forwarded_raw_to_supported_single_text_stage(streamin
     assert len(received) == 1
     assert received[0]["response_format"] == request["response_format"]
     assert "sampling_params_list" not in received[0]
+    assert router.config.output_modalities is modalities
+    assert modalities == list(output_modalities)
 
 
 @pytest.mark.asyncio

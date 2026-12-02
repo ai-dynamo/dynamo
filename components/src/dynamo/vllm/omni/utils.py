@@ -17,7 +17,10 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
 
 from dynamo.common.utils.output_modalities import RequestType, parse_request_type
 from dynamo.common.utils.video_utils import compute_num_frames, parse_size
-from dynamo.vllm.omni.request_validation import json_schema_stage_index
+from dynamo.vllm.omni.request_validation import (
+    json_schema_stage_index,
+    output_modalities_for_request,
+)
 
 DEFAULT_IMAGE_SIZE = "1024x1024"
 DEFAULT_VIDEO_SIZE = "832x480"
@@ -400,6 +403,7 @@ async def parse_omni_request(
         staged=True,
         output_modalities=output_modalities,
     )
+    output_modalities = output_modalities_for_request(request, output_modalities)
     _, request_type = parse_request_type(request, output_modalities)
 
     if request_type in (RequestType.VIDEO_GENERATION, RequestType.IMAGE_GENERATION):

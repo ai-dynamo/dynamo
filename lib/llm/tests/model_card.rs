@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_llm::common::checked_file::CheckedFile;
-use dynamo_llm::local_model::runtime_config::TokenizerBackend;
-use dynamo_llm::model_card::{ModelDeploymentCard, PromptFormatterArtifact, TokenizerKind};
-use dynamo_llm::tokenizers::{
+use dynamo_model_card::checked_file::CheckedFile;
+use dynamo_model_card::local_model::runtime_config::TokenizerBackend;
+use dynamo_model_card::model_card::{ModelDeploymentCard, PromptFormatterArtifact, TokenizerKind};
+use dynamo_tokenizers::{
     BasetenTokenizer, EncodeSegment, HuggingFaceTokenizer, TikTokenTokenizer, traits::Encoder,
 };
 use std::path::PathBuf;
@@ -120,9 +120,9 @@ fn test_mistral_native_checkpoint_serves_on_the_rust_frontend() {
     assert_eq!(ids.token_ids().iter().filter(|&&id| id == 3).count(), 1);
 
     let dynamo_renderer::PromptFormatter::OAI(formatter) =
-        dynamo_llm::preprocessor::prompt::prompt_formatter_from_mdc(&mdc).unwrap();
+        dynamo_preprocessor::prompt::prompt_formatter_from_mdc(&mdc).unwrap();
     assert!(formatter.renders_continuation_natively());
-    let mut request: dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionRequest =
+    let mut request: dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest =
         serde_json::from_value(serde_json::json!({
             "model": "mistral",
             "messages": [{"role": "user", "content": "hi"}],
@@ -159,9 +159,9 @@ fn native_selection_preserves_dual_format_metadata() {
             assert_eq!(&ids.token_ids()[..2], &[1, 3]);
             assert_eq!(ids.token_ids().iter().filter(|&&id| id == 3).count(), 1);
             let dynamo_renderer::PromptFormatter::OAI(formatter) =
-                dynamo_llm::preprocessor::prompt::prompt_formatter_from_mdc(&card).unwrap();
+                dynamo_preprocessor::prompt::prompt_formatter_from_mdc(&card).unwrap();
             let request = serde_json::from_value::<
-                dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionRequest,
+                dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest,
             >(
                 serde_json::json!({"model":"test", "messages":[{"role":"user","content":"hi"}]}),
             )

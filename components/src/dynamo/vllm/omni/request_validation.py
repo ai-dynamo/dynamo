@@ -33,6 +33,17 @@ def is_json_schema_request(request: dict[str, Any]) -> bool:
     )
 
 
+def output_modalities_for_request(
+    request: dict[str, Any], output_modalities: list[str]
+) -> list[str]:
+    """Select text for schema chat without changing deployment modalities."""
+    if is_json_schema_request(request) and any(
+        str(modality).lower() == "text" for modality in (output_modalities or [])
+    ):
+        return ["text"]
+    return output_modalities
+
+
 def _stage_value(stage: Any, key: str) -> Any:
     value = stage.get(key) if isinstance(stage, Mapping) else getattr(stage, key, None)
     return value.value if isinstance(value, Enum) else value

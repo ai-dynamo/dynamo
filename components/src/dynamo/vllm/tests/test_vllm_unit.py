@@ -834,17 +834,42 @@ def test_should_register_model_fetch_weights_for_default_load_format():
     assert should_register_model_ignore_weights(config) is False
 
 
-@pytest.mark.parametrize("shared_embedding", [False, True])
 @pytest.mark.parametrize(
-    "qualification",
-    ["disabled", "qualified", "architecture", "scheduler"],
+    "shared_embedding, qualification, benchmark_enabled, dp_size, is_moe, rejects_benchmark",
+    [
+        (False, "disabled", False, 1, False, False),
+        (True, "disabled", False, 1, False, False),
+        (False, "qualified", False, 1, False, False),
+        (True, "qualified", False, 1, False, False),
+        (False, "architecture", False, 1, False, False),
+        (True, "architecture", False, 1, False, False),
+        (False, "scheduler", False, 1, False, False),
+        (True, "scheduler", False, 1, False, False),
+        pytest.param(
+            False, "disabled", True, 2, False, True, id="dense-dp-benchmark-rejected"
+        ),
+        pytest.param(False, "disabled", True, 2, True, False, id="moe-dp-benchmark"),
+        pytest.param(
+            False, "disabled", True, 1, False, False, id="dense-single-rank-benchmark"
+        ),
+        pytest.param(False, "disabled", False, 2, False, False, id="dense-dp-serving"),
+    ],
 )
-def test_setup_vllm_engine_qualifies_resolved_config_before_factory(
-    monkeypatch, tmp_path, shared_embedding, qualification
+def test_setup_vllm_engine_validates_resolved_config_before_factory(
+    monkeypatch,
+    tmp_path,
+    shared_embedding,
+    qualification,
+    benchmark_enabled,
+    dp_size,
+    is_moe,
+    rejects_benchmark,
 ):
     from dynamo.vllm import main as vllm_main
 
     monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
+    monkeypatch.setenv("VLLM_NO_USAGE_STATS", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     order = []
 
     # Isolate NIXL env so allow_nixl_telemetry_capture() cannot leak into later tests.
@@ -878,12 +903,13 @@ def test_setup_vllm_engine_qualifies_resolved_config_before_factory(
         scheduler_config=SimpleNamespace(
             max_num_seqs=1, scheduler_cls=None, async_scheduling=False
         ),
-        parallel_config=SimpleNamespace(data_parallel_size=1),
+        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
         lora_config=None,
         speculative_config=None,
         kv_transfer_config=None,
         ec_transfer_config=None,
     )
+    vllm_config.model_config.is_moe = is_moe
 
     class FakeEngineArgs:
         enable_log_requests = False
@@ -957,6 +983,16 @@ def test_setup_vllm_engine_qualifies_resolved_config_before_factory(
         route_to_encoder=False,
         served_model_name="Qwen/Qwen3-0.6B",
     )
+    if benchmark_enabled:
+        config._benchmark_additional_config = {"mode": "agg"}
+
+    if rejects_benchmark:
+        with pytest.raises(ValueError) as exc_info:
+            vllm_main.setup_vllm_engine(config)
+        assert "--benchmark-mode" in str(exc_info.value)
+        assert "--data-parallel-size" in str(exc_info.value)
+        assert order == ["create_engine_config"]
+        return
 
     errors = {
         "architecture": "unsupported model architecture",
@@ -971,6 +1007,7 @@ def test_setup_vllm_engine_qualifies_resolved_config_before_factory(
     else:
         _, _, default_sampling_params, _, _ = vllm_main.setup_vllm_engine(config)
 
+        assert ("benchmark" in vllm_config.additional_config) is benchmark_enabled
         assert default_sampling_params == {"temperature": 0.7}
         factory_name = "shared_engine_factory" if shared_embedding else "engine_factory"
         assert order == (
@@ -2966,6 +3003,7 @@ async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch)
     for name in (
         "ModelRuntimeConfig",
         "publish_vllm_structural_tag_reasoning_policy",
+        "publish_vllm_structural_tag_backend",
         "publish_vllm_qwen_video_processor_contract",
         "publish_vllm_nemotron_video_processor_contract",
         "apply_data_parallel_runtime_config",
@@ -3015,3 +3053,27 @@ async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch)
     )
 
     assert order == ["freeze_gc_heap", "register_model"]
+
+
+@pytest.mark.parametrize(
+    "backend,expected",
+    [
+        ("auto", True),
+        ("xgrammar", True),
+        ("guidance", False),
+        ("outlines", False),
+        ("lm-format-enforcer", False),
+        ("future", None),
+    ],
+)
+def test_publish_structural_tag_backend(backend, expected):
+    main = _load_vllm_main()
+    runtime = SimpleNamespace(set_engine_specific=Mock())
+    main.publish_vllm_structural_tag_backend(
+        runtime,
+        SimpleNamespace(structured_outputs_config=SimpleNamespace(backend=backend)),
+    )
+    assert runtime.set_engine_specific.call_args_list == [
+        (("vllm_structured_output_backend", json.dumps(backend)),),
+        (("vllm_structural_tag_format_supported", json.dumps(expected)),),
+    ]

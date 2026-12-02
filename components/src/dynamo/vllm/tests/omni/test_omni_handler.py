@@ -68,6 +68,16 @@ def _live_context() -> MagicMock:
     return context
 
 
+_TEXT_MODALITY_ORDERS = (
+    ("text", "audio"),
+    ("audio", "text"),
+    ("text", "image"),
+    ("image", "text"),
+    ("text", "video"),
+    ("video", "text"),
+)
+
+
 def _json_schema_request(*, valid=True, streaming=False):
     return {
         "messages": [{"role": "user", "content": "Respond with JSON"}],
@@ -158,6 +168,33 @@ def _make_handler(stage_types=("diffusion",)):
 
 
 class TestHealthCanaries:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "output_modalities", _TEXT_MODALITY_ORDERS, ids=lambda modes: "-".join(modes)
+    )
+    async def test_json_schema_probe_uses_chat_completion(self, output_modalities):
+        handler = _make_handler(stage_types=("llm",))
+        modalities = list(output_modalities)
+        handler.config.output_modalities = modalities
+        handler.engine_client.stage_configs = [_text_stage_config()]
+        handler.engine_client.check_health = AsyncMock()
+        context = MagicMock()
+        context.id.return_value = "schema-health-test"
+        request = {**_json_schema_request(), HEALTH_CHECK_KEY: True}
+
+        async def generate(raw, received_context, request_id):
+            assert raw is request
+            assert received_context is context
+            assert request_id == "schema-health-test"
+            yield {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}
+
+        handler._generate_openai_mode = generate
+
+        assert [chunk async for chunk in handler.generate(request, context)] == [{}]
+        assert handler.engine_client.check_health.await_count == 2
+        assert handler.config.output_modalities is modalities
+        assert modalities == list(output_modalities)
+
     @pytest.mark.parametrize(
         "failure",
         [
@@ -673,14 +710,18 @@ class TestBuildEngineInputs:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("streaming", [False, True])
     @pytest.mark.parametrize("valid", [False, True], ids=["invalid", "valid"])
+    @pytest.mark.parametrize(
+        "output_modalities", _TEXT_MODALITY_ORDERS, ids=lambda modes: "-".join(modes)
+    )
     async def test_json_schema_native_validation_at_engine_boundary(
-        self, native_validation_config, streaming, valid
+        self, native_validation_config, streaming, valid, output_modalities
     ):
         from vllm.config import StructuredOutputsConfig
 
         model, tokenizer = native_validation_config
         handler = _make_handler(stage_types=("llm",))
-        handler.config.output_modalities = ["text", "image"]
+        modalities = list(output_modalities)
+        handler.config.output_modalities = modalities
         handler.engine_client.stage_configs = [_text_stage_config()]
         handler.engine_client.default_sampling_params_list = [SamplingParams()]
         handler._abort_monitor = lambda *args: nullcontext()
@@ -712,6 +753,26 @@ class TestBuildEngineInputs:
                 _ = [chunk async for chunk in response]
         assert len(received) == 1
         assert received[0].output_kind == RequestOutputKind.DELTA
+        assert handler.config.output_modalities is modalities
+        assert modalities == list(output_modalities)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "output_modalities", _TEXT_MODALITY_ORDERS, ids=lambda modes: "-".join(modes)
+    )
+    async def test_json_schema_parse_omni_request_uses_text_modalities(
+        self, output_modalities
+    ):
+        modalities = list(output_modalities)
+
+        result = await parse_omni_request(
+            _json_schema_request(), modalities, stage_config=_text_stage_config()
+        )
+
+        assert result["engine_inputs"] == "Respond with JSON"
+        assert result["original_prompt"] == {"prompt": "Respond with JSON"}
+        assert result["sampling_params_list"] is None
+        assert modalities == list(output_modalities)
 
     @pytest.mark.asyncio
     async def test_chat_completion(self):

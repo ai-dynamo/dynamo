@@ -168,6 +168,7 @@ def test_no_constraint_does_not_enable_structured_outputs(handlers, request_data
     )
 
 
+@pytest.mark.timeout(120)
 def test_native_backend_selection_does_not_mutate_defaults(
     handlers, native_validation_config
 ):
@@ -188,6 +189,7 @@ def test_native_backend_selection_does_not_mutate_defaults(
 
 @pytest.mark.parametrize("backend", ["auto", "xgrammar"])
 @pytest.mark.parametrize("kind", ["valid", "required-empty", "oneof-empty-null"])
+@pytest.mark.timeout(120)
 def test_text_schema_matches_token_worker_validation(
     handlers, native_validation_config, backend, kind
 ):
@@ -233,6 +235,7 @@ def test_text_schema_matches_token_worker_validation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("valid", [True, False])
+@pytest.mark.timeout(120)
 async def test_text_handler_delivers_schema_and_translates_native_rejection(
     handlers, native_validation_config, valid
 ):

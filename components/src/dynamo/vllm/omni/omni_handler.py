@@ -77,6 +77,7 @@ from dynamo.vllm.omni.request_validation import (
     is_json_schema_request,
     is_llm_stage,
     json_schema_stage_index,
+    output_modalities_for_request,
 )
 from dynamo.vllm.omni.utils import (
     audio_output_is_cumulative,
@@ -369,7 +370,10 @@ class OmniHandler(BaseOmniHandler):
 
         # A probe acknowledges a complete protocol result, never progress. This
         # also protects releases whose runtime checks only the first response.
-        _, request_type = parse_request_type(request, self.config.output_modalities)
+        _, request_type = parse_request_type(
+            request,
+            output_modalities_for_request(request, self.config.output_modalities),
+        )
         has_output = False
         async with aclosing(
             self._generate_openai_mode(request, context, request_id)
@@ -398,7 +402,8 @@ class OmniHandler(BaseOmniHandler):
             )
         try:
             parsed_request_raw, request_type = parse_request_type(
-                request, self.config.output_modalities
+                request,
+                output_modalities_for_request(request, self.config.output_modalities),
             )
         except ValueError as error:
             raise InvalidArgument(str(error)) from error

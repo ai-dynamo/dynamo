@@ -371,9 +371,9 @@ and the engine version. Versions below are the ones Dynamo's images pin.
 
 | Worker | Default | Notes |
 |---|---|---|
-| vLLM (`dynamo.vllm`) | On | vLLM 0.33.0 bundles XGrammar 0.2.8. |
+| vLLM (`dynamo.vllm`) | On | vLLM 0.34.0 bundles XGrammar 0.2.8. |
 | SGLang (`dynamo.sglang`) | On | SGLang 0.5.23 bundles XGrammar 0.2.7. |
-| TensorRT-LLM (`dynamo.trtllm`) | On, but ignored unless `--guided-decoding-backend xgrammar` is set | The backend default is unset, so default deployments ignore structural tags and do not enforce tool argument schemas. TensorRT-LLM 1.4.0rc3 bundles XGrammar 0.2.8. Releases that bundle XGrammar 0.1.32 reject several tool-call tag formats ([TensorRT-LLM #19913](https://github.com/NVIDIA/TensorRT-LLM/issues/19913)); on those releases, pass `--dyn-structural-tag false`. |
+| TensorRT-LLM (`dynamo.trtllm`) | On, but ignored unless `--guided-decoding-backend xgrammar` is set | The backend default is unset, so default deployments ignore structural tags and do not enforce tool argument schemas. TensorRT-LLM 1.4.0rc4 bundles XGrammar 0.2.8. Releases that bundle XGrammar 0.1.32 reject several tool-call tag formats ([TensorRT-LLM #19913](https://github.com/NVIDIA/TensorRT-LLM/issues/19913)); on those releases, pass `--dyn-structural-tag false`. |
 | vLLM sidecar (`dynamo-vllm-sidecar`) | On for vLLM 0.33 or later, including release candidates and development builds; off for older vLLM | Older vLLM gRPC servers reject these tags. |
 | SGLang sidecar (`dynamo-sglang-sidecar`) | On | |
 | TensorRT-LLM sidecar (`dynamo-trtllm-sidecar`) | Off | Enable with `--dyn-structural-tag` or `DYN_STRUCTURAL_TAG=true`. |
@@ -384,7 +384,7 @@ with these differences:
 
 - Neither adds the `tool_choice="none"` exclusion tag.
 - The `vllm` chat processor builds tags through vLLM's tool parser registry. In
-  vLLM 0.33.0, that registry returns no structural tag for `tool_choice="auto"`
+  vLLM 0.34.0, that registry returns no structural tag for `tool_choice="auto"`
   when every tool is explicitly `strict: false`. The `always` scope still
   attempts the tag, but cannot enforce the native tool envelope for that
   request. To override the opt-out and let vLLM build the tag, set schema mode
@@ -392,6 +392,35 @@ with these differences:
 - The `sglang` chat processor keeps the tool-call envelope for `strict: false`
   tools. A parameter-level tool strictness setting in SGLang enforces every
   tool's arguments regardless of `strict`.
+
+### Python vLLM Backend Selection
+
+For the `vllm` chat processor, modern structural tags require the worker's
+`auto` or `xgrammar` structured-output backend. The `guidance` backend accepts
+legacy tags with `triggers` and `structures`.
+
+The frontend checks worker support from model discovery after selecting the
+request's effective constraint. When discovery identifies an incompatible
+backend and the request still requires a structural tag, the frontend returns
+HTTP 400 before dispatch. If discovery cannot identify backend support, the
+frontend forwards the original constraint unchanged. On `guidance`, required
+and named tool calls can use native JSON or regex guidance when the parser
+supports the alternate format and it preserves the tool choice, argument
+constraints, and reasoning boundary. Caller-supplied constraints keep their
+existing precedence. Integrated workers also validate the final tag against
+their own configuration before engine submission.
+
+Backend tag support is separate from delaying grammar enforcement until
+reasoning ends. JSON `response_format` requests retain native JSON guidance
+when the worker delays enforcement or the prompt starts outside reasoning. A
+frontend reasoning-boundary override alone does not establish that the worker
+delays enforcement.
+
+Keep backend and reasoning settings consistent within each model route.
+During a rolling upgrade, compatible workers that have yet to advertise tag
+support can still serve these requests. Workers with the backend validation
+check reject unsupported tags before submitting them to the engine, even when
+discovery metadata is missing or stale.
 
 ## Limitations
 
@@ -432,12 +461,16 @@ The same policy applies to the native tags retained by
 [Disable Structural Tags](#disable-structural-tags). Adjustments are logged at
 debug level.
 
-The regex check is conservative across tag formats. XGrammar 0.2.7 and 0.2.8
-accept some leading lookaheads, such as `^(?!…)` or `^(?=…)`, when the pattern
-stays inside a JSON Schema. Their regex converter rejects lookahead, and
-lookahead elsewhere in a JSON Schema pattern can still fail. Do not assume
-that the backend ignores every lookahead. Automatic guidance can therefore
-omit a regex that a particular tag format would accept.
+The regex check is conservative across tag formats. The Rust list was fuzzed
+against XGrammar 0.2.7 for valid patterns, and its test table gets the same
+verdicts from 0.1.33 and 0.2.8. Both checks use XGrammar's regex converter, the
+strictest path. The JSON format of 0.2.7 and 0.2.8 is more lenient: it accepts
+some lookaheads, such as a leading `^(?!…)` or `^(?=…)`, and `(?P<name>`, `(?i)`,
+and possessive quantifiers. For parsers that use that format, automatic
+guidance can omit a regex the backend would accept. Lookahead elsewhere in a
+JSON Schema pattern can still fail; do not assume that the backend ignores
+every lookahead. The JSON format of 0.1.33 and 0.2.1 rejects lookahead, which
+this check covers; other differences between versions are not checked.
 
 If a `strict: true` tool fails backend compilation, either rewrite the regex
 for the installed XGrammar or set that tool's `strict` to `false` under schema
