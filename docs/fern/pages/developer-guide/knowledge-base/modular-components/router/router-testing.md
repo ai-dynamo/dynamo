@@ -33,6 +33,9 @@ Typical commands:
 ```bash
 cargo test -p dynamo-kv-router
 cargo test -p dynamo-state-sync
+cargo test -p dynamo-router-host      # request path: RoutingHost and the prefill hop
+cargo test -p dynamo-backend-common   # worker-side KV event publisher
+cargo test -p dynamo-discovery        # model catalog
 cargo test -p dynamo-llm --no-default-features
 ```
 
