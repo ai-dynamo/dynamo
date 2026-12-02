@@ -223,7 +223,6 @@
 /tests/__init__.py                                                                                      @ai-dynamo/dynamo-runtime-codeowners
 /tests/conftest.py                                                                                      @ai-dynamo/dynamo-runtime-codeowners
 /tests/hf_cache.py                                                                                      @ai-dynamo/dynamo-runtime-codeowners
-/lib/llm/src/utils/                                                                                     @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/tests/                                                                                     @ai-dynamo/dynamo-runtime-codeowners
 /lib/backend-common/                                                                                    @ai-dynamo/dynamo-runtime-codeowners
 /lib/sidecar/common/                                                                                    @ai-dynamo/dynamo-runtime-codeowners

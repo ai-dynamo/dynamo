@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use blake3;
-
 /// Generate a deterministic signed int32 ID from a LoRA name using blake3 hash.
 pub fn lora_name_to_id(lora_name: &str) -> i32 {
     let hash = blake3::hash(lora_name.as_bytes());

@@ -95,7 +95,6 @@ url = { workspace = true }
 uuid = { workspace = true }
 
 
-blake3 = { workspace = true }
 
 
 # input/text

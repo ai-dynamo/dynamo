@@ -39,7 +39,6 @@ use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::RouterPluginRegistry;
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_kv_router::plugins::host::RouterPlugins;
-use dynamo_llm::{self as llm_rs};
 use dynamo_model_card::router_config::RouterConfig;
 
 use crate::llm::entrypoint::RouterConfig as PyRouterConfig;
@@ -769,7 +768,7 @@ impl NvtxRange {
 #[pyfunction]
 #[pyo3(text_signature = "(lora_name)")]
 fn lora_name_to_id(lora_name: &str) -> i32 {
-    llm_rs::utils::lora_name_to_id(lora_name)
+    dynamo_lora::lora_name_to_id(lora_name)
 }
 
 /// Resolve the routing-side image-placeholder token id for a model using the

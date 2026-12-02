@@ -256,7 +256,6 @@ areas:
   - lib/model-card/
   - lib/telemetry/
   - lib/telemetry/src/perf/
-  - lib/llm/src/utils/
   - lib/llm/tests/
   - lib/router-host/tests/
   - lib/runtime/
