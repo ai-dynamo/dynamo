@@ -53,7 +53,10 @@ const (
 	// KubeAnnotationGroveUpdateStrategy temporarily exposes the Grove
 	// PodCliqueSet update strategy while the long-term DGD API is settled.
 	// Accepted values are defined by dynamo.ParseGroveUpdateStrategy.
-	KubeAnnotationGroveUpdateStrategy            = "nvidia.com/grove-update-strategy"
+	KubeAnnotationGroveUpdateStrategy = "nvidia.com/grove-update-strategy"
+
+	// KubeAnnotationGroveRecreateGroupOnPodRestart opts a DGD into recreating a multi-node
+	// Grove replica when any of its containers restarts.
 	KubeAnnotationGroveRecreateGroupOnPodRestart = "nvidia.com/grove-recreate-group-on-pod-restart"
 
 	// KubeAnnotationIstioSidecarInject is the standard Istio annotation that
@@ -256,10 +259,6 @@ const (
 	GroveRoleSuffixLeader = "ldr"
 	GroveRoleSuffixWorker = "wkr"
 	GroveRoleSuffixGMS    = "gms"
-
-	// Grove PodCliqueScalingGroup pod labels
-	GroveLabelPCSG             = "grove.io/podcliquescalinggroup"
-	GroveLabelPCSGReplicaIndex = "grove.io/podcliquescalinggroup-replica-index"
 
 	// MaxCombinedGroveResourceNameLength is the maximum allowed combined length for Grove
 	// resource names (PCS name + PCSG config name + PCLQ template name).

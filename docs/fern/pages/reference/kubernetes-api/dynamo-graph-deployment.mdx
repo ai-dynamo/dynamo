@@ -50,7 +50,7 @@ spec:
 
 ## Grove multinode restart cascade (opt-in)
 
-Set `metadata.annotations["nvidia.com/grove-recreate-group-on-pod-restart"]: "true"` on a Grove-backed DGD to delete and recreate all Pods in an affected multi-node scaling-group replica whenever a member container or native sidecar restarts (subject to a 60-second per-replica cooldown). This is off by default and intended as a temporary workaround for multi-node backends (such as vLLM TP/DP) whose peer Pods do not self-exit on leader or worker restart. Single-node components, inter-pod GMS, failover GMS, and LPX components are excluded even when the annotation is set. Enabling this deletes and reschedules all Pods in the affected replica rather than restarting containers in place.
+Set `metadata.annotations["nvidia.com/grove-recreate-group-on-pod-restart"]: "true"` on a Grove-backed DGD to delete and recreate all Pods of a multi-node replica when any of its containers restarts, instead of restarting the container in place. Use it for multi-node backends, such as vLLM, whose peers do not exit when the leader or a worker restarts. The operator recreates a replica at most once per minute. Inter-pod GMS, failover GMS, and LPX components are excluded.
 
 ```yaml
 metadata:
