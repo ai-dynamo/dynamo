@@ -109,6 +109,14 @@ func TestProjectedPodSupportsControllerContract(t *testing.T) {
 		newPod := pod.DeepCopy()
 		newPod.Labels[consts.GroveLabelPCSG] = "graph-0-worker"
 		newPod.Labels[consts.GroveLabelPCSGReplicaIndex] = "0"
+		newPod.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: "grove.io/v1alpha1",
+			Kind:       "PodClique",
+			Name:       "graph-0-worker-0-ldr",
+			UID:        types.UID("clique-uid"),
+			Controller: &controllerOwner,
+		}}
+		newPod = podcache.Project(newPod)
 		oldPod := newPod.DeepCopy()
 		oldPod.Status.InitContainerStatuses[0].RestartCount = 0
 
