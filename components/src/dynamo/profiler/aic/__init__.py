@@ -10,7 +10,7 @@ picking,predict,predictor,speculative,moe_comm_resolver}``,
 ``aisim.legacy_cli``. AISimulate is removing those modules, and this profiler
 is their last user. The performance model and its data stay in ``aisim_core``.
 
-Only the imports differ from the source. Terminal reporting (the summary table
+The code differs from the source only in its imports. Terminal reporting (the summary table
 and the plots) and the deprecation warning on the sweep functions are left out.
 Delete this package together with the v1beta1 profiler.
 """

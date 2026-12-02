@@ -134,7 +134,6 @@ def _merge_into_top_n(
             pf_copy["_task_key"] = exp_name
             pareto_dfs.append(pf_copy)
 
-    # Merge all best configs and take top N
     if best_configs_dfs:
         df_best_configs = pd.concat(best_configs_dfs, ignore_index=True)
         df_best_configs = df_best_configs.sort_values(

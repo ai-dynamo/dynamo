@@ -422,7 +422,6 @@ def get_pareto_front(
     if not maximize_y:
         working[y_col] = -working[y_col]
 
-    # Convert DataFrame columns to numpy array
     costs = working[[x_col, y_col]].values
     is_pareto_front = is_pareto(costs)
 

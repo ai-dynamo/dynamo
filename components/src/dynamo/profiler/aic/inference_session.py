@@ -822,13 +822,7 @@ class DisaggInferenceSession:
                         * rate_matching_decode_degradation_factor
                     )
 
-                    # criteria 1, try to make prefill_throughput larger than decode_throughput
-                    # otherwise, decode bs cannot be achieved and decode throughput cannot be
-                    # achieved as well.
-                    # if prefill_throughput < decode_throughput:
-                    #    continue
-
-                    # criteria 2, try to make the throughput per gpu larger
+                    # Keep the split with the highest throughput per GPU.
                     throughput_per_gpu = (
                         min(prefill_throughput_corrected, decode_throughput_corrected)
                         / num_gpu
@@ -857,19 +851,6 @@ class DisaggInferenceSession:
             """
             Find the best result under constraints
             """
-
-            # 1. we categorize the decode summary
-            #    df into different categories based on parallelism (we can use the parallel key in
-            #    the df). do the rate matching and sort the result by category - throughput.
-            # 2. for prefill, follow two rules: high throughput, if at same level, choose the one
-            #    with small batchsize. add one func for correct ttft (we have some formula,
-            #    just leave it blank for now)
-            # 3. prefill/decode correction are already applied to workers.
-            #    Additional correction can be a degradation factor for the final result during the
-            #   rate matching process.
-            # 4. rate matching. The prefill throughput should be 1.x larger than the decode
-            #    throughput.
-            #    "1.x" is an empirical value. Default is 1.1.
 
             # only ttft will be corrected here, other latency and throughput will not be
             # corrected. concurrency / num_prefill_workers = local_concurrency(lc);

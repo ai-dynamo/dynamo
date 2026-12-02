@@ -2694,7 +2694,6 @@ class Task:
                 continue
             value = getattr(self, f.name)
             if hasattr(value, "name") and hasattr(value, "value"):
-                # Enum — emit its name
                 value = value.name
             out[f.name] = value
         return out
