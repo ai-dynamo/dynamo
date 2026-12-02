@@ -909,13 +909,9 @@ func (v *dynamoGraphDeploymentValidation) validateObjectMetaUpdate(
 		))
 	}
 
-	// A newly materialized provider must name a program the controller
-	// implements. The create-side metadata rules do not run while an object is
-	// terminating, so this has to hold on the update path as well. Only
-	// materialization needs it: once a provider exists, the immutability rule
-	// below rejects any change to it, so checking the value again there would
-	// report the same annotation twice.
-	if !oldProviderExists && newProviderExists &&
+	// Ordinary updates validate provider values in the new-state traversal.
+	// Terminating updates skip it, so newly materialized values still need checking here.
+	if !newObjectMeta.DeletionTimestamp.IsZero() && !oldProviderExists && newProviderExists &&
 		!isSupportedWorkloadProvider(newProvider) {
 		allErrs = append(allErrs, field.NotSupported(
 			annotationsPath.Key(consts.KubeAnnotationWorkloadProvider),
