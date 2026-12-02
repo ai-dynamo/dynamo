@@ -1181,10 +1181,11 @@ or `on`, case-insensitive.
   rejects rendered chat prompts containing NUL bytes before tokenization.
 
   TensorRT-LLM, SGLang, and vLLM workers read the same variable from their own environment, by
-  the same rule, when they start. While it is enabled, a worker rejects a media request whose
-  prompt gains control tokens when the engine tokenizes it again; see each backend's multimodal
-  page. Set it to `0`, `false`, `off`, or `no` on a worker to skip that check. Setting it on the
-  frontend does not set it on the workers.
+  the same rule, when they start. While it is enabled, a worker compares the prompt an engine
+  tokenizes again for a media request with the frontend's token IDs, and answers HTTP 400 when
+  the engine's prompt has control tokens the frontend's does not; see each backend's multimodal
+  page. Set it to `0`, `false`, `off`, or `no` on a worker to skip that comparison. Setting it on
+  the frontend does not set it on the workers.
 </ParamField>
 
 ### Media refusal for text-only models
