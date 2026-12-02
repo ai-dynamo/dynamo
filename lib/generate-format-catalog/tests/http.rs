@@ -10,7 +10,7 @@ use dynamo_frontend_protocols::{
     Annotated,
     worker::llm_backend::{LLMEngineOutput, PreprocessedRequest},
 };
-use dynamo_llm::generate_format::{ClientRequest, SharedFormat};
+use dynamo_generate_format::{ClientRequest, SharedFormat};
 use dynamo_llm::http::service::{format_generate, service_v2};
 use dynamo_runtime::engine::{AsyncEngine, ResponseStream};
 use dynamo_runtime::error::DynamoError;
@@ -47,7 +47,7 @@ use dynamo_metrics::request::{Endpoint, ErrorType, RequestType, Status};
 use dynamo_runtime::protocols::maybe_error::MaybeError;
 
 fn sglang() -> SharedFormat {
-    Arc::new(dynamo_sglang_generate::SglangFormat::native())
+    Arc::new(dynamo_sglang::generate_format::SglangFormat::native())
 }
 
 async fn respond(
@@ -61,7 +61,7 @@ async fn respond(
     card.runtime_config
         .runtime_data
         .insert(format.capability().into(), Value::Bool(true));
-    let ws = dynamo_llm::discovery::WorkerSet::new("test".into(), "test".into(), card)
+    let ws = dynamo_discovery::WorkerSet::new("test".into(), "test".into(), card)
         .with_generate_engine(engine);
     assert!(state.manager().add_worker_set("test-model", "test", ws));
     let (_, router) = format_generate::router(state, None, format);
@@ -132,7 +132,7 @@ async fn native_responses_record_cached_token_metrics() {
         let state = state();
         let registry = Arc::new(prometheus::Registry::new());
         state.metrics_clone().register(&registry).unwrap();
-        let output = dynamo_sglang_generate::inspect(
+        let output = dynamo_sglang::generate_format::inspect(
             serde_json::json!({"output_ids": [7], "meta_info": {
                 "finish_reason": {"type": "length"}, "prompt_tokens": 3,
                 "completion_tokens": 1, "cached_tokens": 2,
@@ -211,7 +211,7 @@ async fn vllm_format_preserves_binding_terminal_status_and_wire_shape() {
             StatusCode::INTERNAL_SERVER_ERROR,
         ),
     ] {
-        let format: SharedFormat = Arc::new(dynamo_vllm_generate::VllmFormat);
+        let format: SharedFormat = Arc::new(dynamo_vllm::generate_format::VllmFormat);
         let mut headers = HeaderMap::new();
         headers.insert("content-type", "application/json".parse().unwrap());
         headers.insert("x-request-id", "header-id".parse().unwrap());
@@ -231,7 +231,7 @@ async fn vllm_format_preserves_binding_terminal_status_and_wire_shape() {
             })
             .unwrap();
         assert_eq!(opened.request_id, "header-id");
-        let bound = (opened.bind)(&dynamo_sglang_generate::testkit::worker()).unwrap();
+        let bound = (opened.bind)(&dynamo_sglang::generate_format::testkit::worker()).unwrap();
         let hints = bound.request.routing.as_ref().unwrap();
         assert_eq!(hints.dp_rank, Some(3));
         assert_eq!(hints.priority, Some(7));
@@ -326,7 +326,7 @@ async fn unary_dispatch_joins_chunks_and_maps_stream_errors() {
 
 #[tokio::test]
 async fn custom_codec_renders_raw_and_decoded_request_errors() {
-    use dynamo_sglang_generate::{ClientCodec, SglangFormat};
+    use dynamo_sglang::generate_format::{ClientCodec, SglangFormat};
 
     struct Codec;
     impl ClientCodec for Codec {
@@ -392,7 +392,7 @@ async fn overlapping_public_ids_have_independent_cancellation_contexts() {
     card.runtime_config
         .runtime_data
         .insert(format.capability().into(), Value::Bool(true));
-    let ws = dynamo_llm::discovery::WorkerSet::new("test".into(), "test".into(), card)
+    let ws = dynamo_discovery::WorkerSet::new("test".into(), "test".into(), card)
         .with_generate_engine(Arc::new(Capture(tx)));
     assert!(state.manager().add_worker_set("test-model", "test", ws));
     let (_, router) = format_generate::router(state, None, format);
@@ -457,7 +457,7 @@ async fn format_request_id_is_correlation_only() {
             "header-id",
         ),
         (
-            Arc::new(dynamo_vllm_generate::VllmFormat) as SharedFormat,
+            Arc::new(dynamo_vllm::generate_format::VllmFormat) as SharedFormat,
             serde_json::json!({"token_ids": [1], "sampling_params": {}, "request_id": "body-id"}),
             "client-id",
         ),
@@ -520,7 +520,7 @@ async fn concurrent_requests_sharing_a_client_id_get_their_own_output() {
             None,
         ),
         (
-            Arc::new(dynamo_vllm_generate::VllmFormat) as SharedFormat,
+            Arc::new(dynamo_vllm::generate_format::VllmFormat) as SharedFormat,
             serde_json::json!({"sampling_params": {}}),
             Some("shared-id"),
         ),
@@ -541,7 +541,7 @@ async fn concurrent_requests_sharing_a_client_id_get_their_own_output() {
         card.runtime_config
             .runtime_data
             .insert(format.capability().into(), Value::Bool(true));
-        let ws = dynamo_llm::discovery::WorkerSet::new("test".into(), "test".into(), card)
+        let ws = dynamo_discovery::WorkerSet::new("test".into(), "test".into(), card)
             .with_generate_engine(pipeline);
         assert!(state.manager().add_worker_set("test-model", "test", ws));
         let (_, router) = format_generate::router(state, None, format.clone());

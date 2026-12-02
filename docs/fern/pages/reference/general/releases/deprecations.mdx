@@ -49,7 +49,7 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
 Every worker-selection plugin is affected by the `WorkerSelectionPolicy::new`, policy factory, and `WorkerSelectionContext` rows, and by the `SharedCacheHits` row if it reads those fields. A plugin of either kind that reads a limit of a `BusyThresholds` or builds one with limits is affected by the `BusyThresholds` row. A plugin of either kind that reads the request ID, input length, session, or pinned worker, and a worker-selection plugin that reads the caller's expected output length or priorities, is affected by the `RequestInfo` row. Every request classifier is affected by the `ClassifierError` row: `classify` still receives `WorkerCandidates<'_>`, and the error type in its result is renamed. It also returns its result directly instead of a future; see the synchronous `classify` entry below. A plugin of either kind that matches one of the enums in the `match` row exhaustively adds the wildcard arm. A worker-selection plugin that declares or reads the KV copy input, or declares `OCCUPANCY`, is affected by the renamed-names row. The last three rows affect code that hosts the Router, not a plugin.
 
-The root `plugins` module now exports only the names both kinds share, such as `RouterPluginRegistry`, `WorkerInputs`, and the worker rows. Each experimental API (the dispatch gate, hint policies, resident block counts, decode progress) is imported by name from `dynamo_kv_router::plugins::experimental` and has no compatibility promise.
+The root `plugins` module now exports only the names both kinds share, such as `RouterPluginRegistry`, `WorkerInputs`, and the worker rows. Each experimental API (the dispatch gate, resident block counts, decode progress) is imported by name from `dynamo_kv_router::plugins::experimental` and has no compatibility promise.
 
 Names that existed only on `main` after the Router crate split ([#18055](https://github.com/ai-dynamo/dynamo/pull/18055)) and were in no release are also gone. Code that tracked `main` replaces them as follows:
 
@@ -57,14 +57,14 @@ Names that existed only on `main` after the Router crate split ([#18055](https:/
 | :---- | :---- |
 | `dynamo_kv_router::plugins::prelude` | `plugins::worker_selection` for a policy and `plugins::request_classifier` for a classifier. The kernel and host names it re-exported come from each owning crate's `host` module |
 | Stage and kernel names that `plugins::worker_selection` and `plugins::request_classifier` re-exported for hosts, such as `CandidateData`, `CandidatePreparer`, `RowPick`, `SelectionTrace`, `WorkerInputRows`, `WorkerInfoExt`, `RequestClassifierRuntime`, `RequestLifecycle`, `ClassificationOverrides`, and the `selection_config` helpers | The owning crate (`dynamo_worker_selection`, `dynamo_admission`, or `dynamo_scheduler`), through its `host` module where that lists the name. `HostedWorkerPicker`, `HostedSelectionRequest`, `SelectionFailure`, `SelectionTraceSpec`, and `WorkerSelectionPolicySelection` are in `plugins::host` |
-| The dispatch-gate names in `plugins::request_classifier`, and `Commitments`, `KvCopyLocations`, and `KvCopySource` in `plugins::worker_selection` | `plugins::experimental::dispatch_gate` and `plugins::experimental::hints` |
-| The `plugins::hint_policy` module and `plugins::worker_selection::experimental` | `plugins::experimental` for what a plugin names (`hints`, `resident_blocks`, `decode_progress`); `plugins::host` for `HintPolicyFactory`, `RoleHintPolicies`, and `HintPolicyEntry` |
+| The dispatch-gate names in `plugins::request_classifier` | `plugins::experimental::dispatch_gate` |
+| `plugins::worker_selection::experimental` | `plugins::experimental` (`resident_blocks`, `decode_progress`) |
 | `plugins::check_role` and `plugins::PluginConfigError` | The same names in `plugins::host` |
 | `request_id()` on the selection request, and `request_id()`, `isl_tokens()`, `session_context()`, and `pinned_worker()` on the experimental `DispatchHead` | The same accessors on the `RequestInfo` that `info()` returns. `DispatchHead::new` takes the same arguments as before |
 | `shared_cache_hits()` on the selection request | `shared_hits()` on a worker's cache row, as in `candidate.cache()`, which a policy and a request classifier both read |
 | `WorkerView`, `WorkerLoadView`, `WorkerCacheView`, and the `&dyn WorkerView` argument of `RequestClassifier::classify` | `classify` receives `WorkerCandidates<'_>`, as in v1.7. Read a row with `workers.get(row)` or `workers.iter()`, then `load()` and `cache()`; `effective_overlap_blocks` and `estimated_cached_tokens` are the two values of `accounting_cache_estimate()` |
 | `WorkerSelectionContext::new` and its `with_*` methods, `WorkerSelectionPolicy::{select_rows, candidate_preparer, accepts_prepared}` | `dynamo_worker_selection::host::{WorkerSelectionRequestHostExt, WorkerSelectionPolicyHostExt}`; `WorkerSelectionContext` is now `WorkerSelectionRequest` |
-| `ClassifyRequest::{with_timing, with_request_id, with_initial_policy_class, with_session_context, with_pinned_worker, with_sequence_hashes, with_busy_thresholds, lane_key, into_queue_inputs}`, `ClassifyRequest::for_test`, `RouterPluginRegistry::resolve_hint_policies` | `dynamo_admission::host::ClassifyRequestHostExt` and `RouterPluginRegistryHostExt`. In a plugin's tests, `dynamo_kv_router::plugins::testing::classify_request` |
+| `ClassifyRequest::{with_timing, with_request_id, with_initial_policy_class, with_session_context, with_pinned_worker, with_sequence_hashes, with_busy_thresholds, lane_key, into_queue_inputs}`, `ClassifyRequest::for_test` | `dynamo_admission::host::ClassifyRequestHostExt`. In a plugin's tests, `dynamo_kv_router::plugins::testing::classify_request` |
 | Public fields of `WorkerLoadInput` and `WorkerCopyInput` | The accessor with the field's name (`is_available()` for `available`). A host builds rows with `dynamo_worker_selection::host::{worker_load_input, worker_copy_input}` |
 | Public fields of `SelectionConfig` | The accessor with the field's name, as in `context.selection_config().router_temperature()`. A host sets a value with a `with_*` builder of `dynamo_worker_selection::host::SelectionConfigHostExt`, as in `SelectionConfig::default().with_router_temperature(0.7)` |
 
@@ -131,6 +131,8 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_runtime`, `dynamo_runtime::metrics`, `dynamo_llm`, or `dynamo_llm::http::service::metrics` must also name `dynamo_metrics`, for example `dynamo_metrics=<level>`. There is no runtime alias, so the old directive no longer selects these lines. The OTLP exporter and the transport instruments stay under `dynamo_runtime::metrics`.
 
+  > **Migrate (Rust):** The request error classifiers (`request_was_rejected`, `request_was_unavailable`, `request_was_cancelled`, `request_was_timed_out`, `request_deadline_exceeded`, `queue_deadline_error`) and `REQUEST_DEADLINE_EXCEEDED_MESSAGE` moved to the root of `dynamo-error`. A crate that imported them from `dynamo_llm::http::service::metrics`, `dynamo_http_server::metrics`, or `dynamo_metrics::request` adds `dynamo-error` to its `Cargo.toml` and imports them from `dynamo_error`, for example `dynamo_error::request_was_rejected`. None of those crates re-exports them.
+
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Model card modules moved into `dynamo-model-card`; Rust imports and log targets follow.** The model deployment card, the local model, the hub loader, and the configuration they carry moved out of the `dynamo-llm` crate into `dynamo-model-card`, so their log lines report a `dynamo_model_card` target and Rust code imports them from the new crate.
 
 | Log target before | Log target now |
@@ -155,6 +157,119 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
   > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm` or to `dynamo_llm::protocols` must also name `dynamo_frontend_protocols` or the new target, for example `dynamo_frontend_protocols=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
 
   > **Migrate (Rust):** A crate that imported `dynamo_llm::protocols::...` or `dynamo_llm::types::...` adds `dynamo-frontend-protocols` to its `Cargo.toml` and imports `dynamo_frontend_protocols::...` or `dynamo_frontend_protocols::types::...`. The `PreprocessedRequest`, `BackendOutput` and `PreprocessedEmbeddingRequest` that `dynamo_llm::preprocessor` re-exported are under `dynamo_frontend_protocols::worker`, for example `dynamo_frontend_protocols::worker::llm_backend::{PreprocessedRequest, BackendOutput}`. `dynamo-llm` does not re-export any of them.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Telemetry and tracing modules moved into `dynamo-telemetry`; Rust imports and log targets follow.** Request tracing, forward-pass metrics tracing, stream recorders, response logprob analysis, and the shared JSONL and bus helpers moved out of the `dynamo-llm` crate into `dynamo-telemetry`, so their module-path log lines report a `dynamo_telemetry` target and Rust code imports them from the new crate.
+
+| Log target before | Log target now |
+| :---- | :---- |
+| `dynamo_llm::telemetry::bus`, `dynamo_llm::telemetry::jsonl_gz` | `dynamo_telemetry::bus`, `dynamo_telemetry::jsonl_gz` |
+| `dynamo_llm::request_trace` and its submodules (`agent_context`, `config`, `integration`, `otel_sink`, `payload_stream`, `record`, `sink`, `tool_relay`), except events with an explicit `dynamo_llm::request_trace` or `dynamo.request_trace.otel.serde` target | `dynamo_telemetry::request_trace` and the same submodule |
+| `dynamo_llm::fpm_trace` and its submodules (`config`, `sink`) | `dynamo_telemetry::fpm_trace` and the same submodule |
+| `dynamo_llm::recorder` | `dynamo_telemetry::recorder` |
+
+  > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm` or to one of the modules in the table must also name `dynamo_telemetry` or the new target, for example `dynamo_telemetry=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
+
+  > **Migrate (Rust):** A crate that imported `dynamo_llm::request_trace`, `dynamo_llm::fpm_trace`, `dynamo_llm::recorder`, `dynamo_llm::perf`, or `dynamo_llm::telemetry` adds `dynamo-telemetry` to its `Cargo.toml` and imports the same path under `dynamo_telemetry` (the old `telemetry` module is the crate root, for example `dynamo_telemetry::bus::TelemetryBus` and `dynamo_telemetry::request_trace::RequestTraceRecord`). `dynamo-llm` does not re-export them.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Preprocessor and detokenizer moved into `dynamo-preprocessor`; Rust imports and log targets follow.** The OpenAI preprocessor (`OpenAIPreprocessor`, prompt formatting, tool choice, structural tags, media decoding, multimodal routing, speculative prefill) and the detokenizer (`backend`) moved out of the `dynamo-llm` crate into `dynamo-preprocessor`, so their module-path log lines report a `dynamo_preprocessor` target and Rust code imports them from the new crate.
+
+| Log target before | Log target now |
+| :---- | :---- |
+| `dynamo_llm::preprocessor` and its submodules (`media::*`, `mm_routing::*`, `prompt`, `speculative_prefill`, `structural_tag`, `tool_choice`), except events with an explicit `mm_routing` or `dynamo_unified` target | `dynamo_preprocessor` and the same submodule without the `preprocessor` segment, for example `dynamo_preprocessor::media::loader` |
+| `dynamo_llm::backend` | `dynamo_preprocessor::backend` |
+
+  > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm`, `dynamo_llm::preprocessor`, or `dynamo_llm::backend` must also name `dynamo_preprocessor` or the new target, for example `dynamo_preprocessor=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
+
+  > **Migrate (Rust):** A crate that imported `dynamo_llm::preprocessor::...` or `dynamo_llm::backend::...` adds `dynamo-preprocessor` to its `Cargo.toml` and imports `dynamo_preprocessor::...` or `dynamo_preprocessor::backend::...`, for example `dynamo_preprocessor::OpenAIPreprocessor` and `dynamo_preprocessor::backend::Backend`. `dynamo-llm` does not re-export them.
+
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Router state-sync modules moved into `dynamo-state-sync`; Rust imports and log targets follow.** KV index ingest and recovery, the remote indexer, active-sequence replica sync, worker load monitoring, KV event-source membership, and the runtime-config watch moved out of `dynamo-llm` into `dynamo-state-sync` (and the scheduler-load publisher moved to `dynamo_router_host::scheduler_load`), so their module-path log lines report a `dynamo_state_sync` (or `dynamo_router_host::scheduler_load`) target and Rust code imports them from the new crate.
+
+| Log target before | Log target now |
+| :---- | :---- |
+| `dynamo_llm::kv_router::indexer` and its submodules (`embedding_cache`, `ingress`, `remote`, `runtime_metrics`, `recovery::*`) | `dynamo_state_sync::indexer` and the same submodule |
+| `dynamo_llm::kv_router::sequence` and `dynamo_llm::kv_router::sequence::direct_zmq` | `dynamo_state_sync::sequence` and `dynamo_state_sync::sequence::direct_zmq`, and `dynamo_router_host::scheduler_load` for the scheduler-load publisher |
+| `dynamo_llm::kv_router::{metrics_subscriber, routing_load}`, `dynamo_llm::discovery::worker_monitor` | `dynamo_state_sync::load::{metrics_subscriber, routing_load, worker_monitor}` |
+| `dynamo_llm::discovery::kv_source_watch` | `dynamo_state_sync::membership::kv_source_watch` |
+| `dynamo_llm::discovery::runtime_configs` | `dynamo_state_sync::runtime_configs` |
+| `dynamo_llm::{direct_zmq_fan_in, direct_zmq_sub_pool}` | `dynamo_state_sync::{direct_zmq_fan_in, direct_zmq_sub_pool}` |
+
+  > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm`, `dynamo_llm::kv_router`, `dynamo_llm::discovery`, or one of the modules in the table must also name `dynamo_state_sync` or the new target, for example `dynamo_state_sync=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
+
+  > **Migrate (Rust):** A crate that imported these items from `dynamo_llm::kv_router` or `dynamo_llm::discovery` adds `dynamo-state-sync` to its `Cargo.toml` and imports them from `dynamo_state_sync`: `indexer` (`Indexer`, `MULTIMODAL_EMBEDDING_CACHE_SUBJECT`, `MultimodalEmbeddingCacheEvent`, `MultimodalEmbeddingCacheUpdate`), `sequence` (`ACTIVE_SEQUENCES_SUBJECT`), `load` (`active_load`, `ActiveLoad`, `KV_METRICS_SUBJECT`, `RouterLoadSource`, `RoutingLoadContext`, `SchedulerLoadSender`, `KvWorkerMonitor`, `LoadThresholdHandle`, `WorkerLoadState`), `membership` (`kv_source_membership`, `kv_state_agent`, `KvSourceMembershipWatch`, and the `kv_source_membership` re-exports), `runtime_configs` (`RuntimeConfigWatch`, `runtime_config_watch`), and `metrics` (`WORKER_LOAD_METRICS`, `WorkerLoadMetrics`, `RemoteIndexerMetrics`). `SCHEDULER_LOAD_SUBJECT` moved to `dynamo_state_sync::load::SCHEDULER_LOAD_SUBJECT`. `dynamo_llm::kv_router::publisher::KvStateIngressProtocol` is `dynamo_state_sync::membership::kv_state_agent::KvStateIngressProtocol`. `MultimodalEmbeddingCacheEvent` and `MultimodalEmbeddingCacheUpdate` were exported from `dynamo_llm::kv_router::publisher`, and `WORKER_LOAD_METRICS`, `WorkerLoadMetrics`, and `RemoteIndexerMetrics` from `dynamo_llm::kv_router::metrics`. `dynamo-llm` does not re-export `dynamo-state-sync`.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Router request-path modules moved into `dynamo-router-host`; Rust imports and log targets follow.** `KvRouter`, `RoutingHost`, the prefill and encode hops, per-role routing resolution, session affinity, request migration, and LoRA routing policies moved out of `dynamo-llm` into `dynamo-router-host` (the worker-side KV event publisher moved to `dynamo-backend-common` and the HiCache shared-cache client to `dynamo-discovery`; see their entries below), so their module-path log lines report a `dynamo_router_host` target and Rust code imports them from the new crate.
+
+| Log target before | Log target now |
+| :---- | :---- |
+| `dynamo_llm::kv_router` and its request-path submodules (`embedded`, `encoder_router`, `plugins`, `prefill_router::*`, `request_lease`, `role_routing`, `routing_host`, `routing_host::*`) | `dynamo_router_host` and the same submodule without the `kv_router` segment, for example `dynamo_router_host::routing_host::kv` |
+| `dynamo_llm::scheduler_load` | `dynamo_router_host::scheduler_load` |
+| `dynamo_llm::migration` and its submodules (`realtime`, `realtime::journal`), except events with an explicit `request_span` target | `dynamo_router_host::migration` and the same submodule |
+| `dynamo_llm::session_affinity::replica_sync` | `dynamo_router_host::session_affinity::replica_sync` |
+
+  > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm`, `dynamo_llm::kv_router`, `dynamo_llm::migration`, `dynamo_llm::scheduler_load`, or `dynamo_llm::session_affinity` must also name `dynamo_router_host` or the new target, for example `dynamo_router_host=debug,dynamo_discovery::shared_cache=debug,dynamo_backend_common::kv_publisher=debug` (the first selects the request path and `[ROUTING]` lines; the others cover the shared-cache client and the KV event publisher). There is no runtime alias, so the old directive no longer selects the moved lines.
+
+  > **Migrate (Rust):** A crate that imported `dynamo_llm::kv_router` (other than `publisher` and `shared_cache`), `dynamo_llm::session_affinity`, `dynamo_llm::migration`, or `dynamo_llm::lora_routing` adds `dynamo-router-host` to its `Cargo.toml` and imports from `dynamo_router_host`: the old `kv_router` module is the crate root (`KvRouter`, `ManagedKvRouter`, `RoutingHost`, `RoutingHostBuilder`, `PrefillRouter`, `EncoderRouter`, `plugins::*`, `prefill_router::*`, `metrics::*`, `role_routing::*`, `worker_set_target::*`), and `session_affinity`, `migration`, and `lora_routing` are submodules under the same names. `dynamo_llm::kv_router::WORKER_KV_INDEXER_BUFFER_SIZE` moved to `dynamo_backend_common::kv_publisher::WORKER_KV_INDEXER_BUFFER_SIZE`. `dynamo-llm` does not re-export `dynamo-router-host`.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Model catalog and routed-pipeline modules moved into `dynamo-discovery`; Rust imports and log targets follow.** `ModelWatcher`, `ModelManager`, `Model`, `WorkerSet`, the routed-pipeline builder (`PreprocessedRouting`, `build_preprocessed_routing`, `ChatEngineFactoryCallback`, `PrefillRoutedEngine`), the HiCache shared-cache client (`shared_cache`), the frontend LoRA allocation gauges and load-estimator subscription (`lora`), the Mistral input policy (`chat_input`), and the in-process echo/streaming engines (`engines`) moved out of `dynamo-llm` into `dynamo-discovery`, so their module-path log lines report a `dynamo_discovery` target and Rust code imports them from the new crate.
+
+| Log target before | Log target now |
+| :---- | :---- |
+| `dynamo_llm::discovery::{allocator, controller, endpoint_card, model, model_manager, watcher}`, except `watcher` events with an explicit `mm_routing` target | `dynamo_discovery::{allocator, controller, endpoint_card, model, model_manager, watcher}` |
+| `dynamo_llm::lora::subscription` | `dynamo_discovery::lora::subscription` |
+| `dynamo_llm::kv_router::shared_cache` | `dynamo_discovery::shared_cache` |
+| `dynamo_llm::chat_input` | `dynamo_discovery::chat_input` |
+
+  > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm`, `dynamo_llm::discovery`, `dynamo_llm::kv_router`, or `dynamo_llm::lora` must also name `dynamo_discovery` or the new target, for example `dynamo_discovery=debug` or `dynamo_discovery::shared_cache=debug` (the KV event publisher logs under `dynamo_backend_common::kv_publisher`; see below). There is no runtime alias, so the old directive no longer selects the moved lines.
+
+  > **Migrate (Rust):** A crate that imported `dynamo_llm::discovery`, `dynamo_llm::engines`, `dynamo_llm::kv_router::shared_cache`, `dynamo_llm::entrypoint::{PreprocessedRouting, build_preprocessed_routing, ChatEngineFactoryCallback, PrefillRoutedEngine}`, or `dynamo_llm::lora::{LoadEstimatorSubscription, controller_metrics}` adds `dynamo-discovery` to its `Cargo.toml` and imports from `dynamo_discovery` (the old `discovery` module is the crate root; `engines`, `shared_cache`, `lora`, and `chat_input` are submodules). The frontend LoRA allocation gauges (`LORA_*_GAUGE`) and `register_lora_allocation_metrics` moved from `dynamo_llm::http::service::metrics` to `dynamo_discovery::lora`. `ModelManager::prefill_worker_info` replaces `get_disaggregated_endpoint`, `get_data_parallel_size`, `worker_supports_runtime_capability`, and `get_kv_transfer_routing_constraints`: it returns the selected prefill worker's bootstrap endpoint, `data_parallel_size`, cancel-anytime capability, and KV transfer constraints from one read of the runtime configs. `dynamo_llm::scheduler_load::SCHEDULER_LOAD_SUBJECT` moved to `dynamo_state_sync::load::SCHEDULER_LOAD_SUBJECT`, and the retry helpers moved to `dynamo_runtime::utils::retry`. `dynamo-llm` does not re-export `dynamo-discovery`.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Pool Relay moved into `dynamo-pool-relay`; Rust imports, `ckf-diagnostics` feature, and log targets follow.** The Pool Relay (`PoolRelay`, endpoint-local CKF pool actors, discovery projection, pool identity and topology, worker/scheduler/frontend serving-load aggregation, Global Discovery pool registration, and the `dynamo.kvrelay.v1` gRPC protocol) moved out of `dynamo-llm` into `dynamo-pool-relay`, so its module-path log lines report a `dynamo_pool_relay` target and Rust code imports it from the new crate.
+
+| Log target before | Log target now |
+| :---- | :---- |
+| `dynamo_llm::pool_relay` and its submodules (`actor`, `discovery`, `host`, `load`, `membership_watch`, `pool_registry`, `publication::hub`, `routing_pool`, `serving_load`, `serving_load::{frontend, roster}`, `topology`, `wan::grpc::{global_view, server, service}`) | `dynamo_pool_relay` and the same submodule without the `pool_relay` segment, for example `dynamo_pool_relay::host` |
+
+  > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm` or `dynamo_llm::pool_relay` must also name `dynamo_pool_relay` or the new target, for example `dynamo_pool_relay=debug`. There is no runtime alias, so the old directive no longer selects the moved lines.
+
+  > **Migrate (Rust):** A crate that imported `dynamo_llm::pool_relay` adds `dynamo-pool-relay` to its `Cargo.toml` and imports from `dynamo_pool_relay` (for example `dynamo_pool_relay::PoolRelay` and `dynamo_pool_relay::wan::grpc::protocol`). The optional `ckf-diagnostics` Cargo feature moved from `dynamo-llm` to `dynamo-pool-relay` (the Python bindings continue to expose `ckf-diagnostics` and forward it to `dynamo-pool-relay`). The shared serving-readiness evaluator moved to `dynamo_model_card::readiness`, and `FRONTEND_LOAD_TOPIC` / `FRONTEND_LOAD_PUBLISH_INTERVAL` moved to `dynamo_state_sync::load`. `dynamo-llm` neither depends on nor re-exports `dynamo-pool-relay`.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Worker-side admission, first-token, and KV publisher modules moved into `dynamo-backend-common`; Rust imports and log targets follow.** The per-worker admission gate (`admission_gate`), first-token notification (`first_token`), and KV event publisher (`kv_router::publisher`) moved out of `dynamo-llm` into `dynamo-backend-common` (under `kv_publisher` for the KV event publisher), so their module-path log lines report `dynamo_backend_common` targets and Rust code imports them from `dynamo-backend-common`.
+
+| Log target before | Log target now |
+| :---- | :---- |
+| `dynamo_llm::{admission_gate, first_token}` | `dynamo_backend_common::{admission_gate, first_token}` |
+| `dynamo_llm::kv_router::publisher` and its submodules (apart from `state_agent`, `state_agent_host`, and `attachment_owner`) | `dynamo_backend_common::kv_publisher` and the same submodule |
+| `dynamo_llm::kv_router::indexer::recovery::worker_query_endpoint` (and `dynamo_state_sync::indexer::recovery::worker_query_endpoint`) | `dynamo_backend_common::kv_publisher::worker_query_endpoint` |
+
+  > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm`, `dynamo_llm::kv_router`, or one of the modules in the table must also name `dynamo_backend_common` or the new target, for example `dynamo_backend_common::kv_publisher=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
+
+  > **Migrate (Rust):** A crate that imported `dynamo_llm::{admission_gate, first_token}`, `dynamo_llm::kv_router::publisher` (apart from the KV state agent), `dynamo_llm::kv_router::WORKER_KV_INDEXER_BUFFER_SIZE`, or the worker query endpoint items (`KvStateAgentStatusCell`, `start_worker_kv_query_endpoint`, `start_worker_kv_query_endpoint_with_status` from `dynamo_llm::kv_router::indexer` / `dynamo_state_sync::indexer`) adds `dynamo-backend-common` to its `Cargo.toml` and imports them from `dynamo_backend_common::{admission_gate, first_token, kv_publisher}` (`fpm_publisher` moved to `dynamo-fpm`; see below). `dynamo-llm` and `dynamo-state-sync` do not re-export them.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **The KV state agent moved into `dynamo-kv-state-agent`; Rust imports and log targets follow.** The out-of-process KV state agent (`state_agent`), standalone host (`state_agent_host`), and worker-side attachment intent owner (`attachment_owner`) moved out of `dynamo-llm`'s `kv_router::publisher` into `dynamo-kv-state-agent`, so their module-path log lines report `dynamo_kv_state_agent` targets and Rust code imports them from the new crate.
+
+| Log target before | Log target now |
+| :---- | :---- |
+| `dynamo_llm::kv_router::publisher::{state_agent, state_agent_host, attachment_owner}` | `dynamo_kv_state_agent::{state_agent, state_agent_host, attachment_owner}` |
+
+  > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm`, `dynamo_llm::kv_router`, or `dynamo_llm::kv_router::publisher` must also name `dynamo_kv_state_agent`, for example `dynamo_kv_state_agent=<level>`. There is no runtime alias, so the old directive no longer selects these lines.
+
+  > **Migrate (Rust):** A crate that imported `KvStateAgent`, `KvStateAgentHost`, `KvStateAttachmentOwner`, `KvStateAttachmentDescriptor`, the `KvStateAgent*` configuration types, `resolve_stable_dp_slot_id`, or the `DEFAULT_KV_STATE_AGENT_*` constants from `dynamo_llm::kv_router::publisher` adds `dynamo-kv-state-agent` to its `Cargo.toml` and imports them from the `dynamo_kv_state_agent` crate root. Import `KvStateIngressProtocol` from `dynamo_state_sync::membership::kv_state_agent::KvStateIngressProtocol`.
+
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **The mocker runtime adapter, `/generate` format contract, and compatibility re-exports moved out of `dynamo-llm`.** The runtime mocker adapter (`mocker`) moved to `dynamo-mocker-engine` (`lib/mocker/engine`), the `/generate` format contract (`generate_format`) moved to `dynamo-generate-format` (`lib/generate-format`), and the remaining compatibility re-exports (`namespace`, `lora`, `tokenizers`, `file_json_field`/`log_json_err`, `worker_type`) and unused `common::versioned::Versioned` trait were removed from `dynamo-llm`.
+
+| Before (`dynamo_llm`) | Now |
+| :---- | :---- |
+| `dynamo_llm::fpm_publisher` (Rust path and `DYN_LOG` target) | `dynamo_fpm` |
+| `dynamo_llm::mocker` (Rust path and `DYN_LOG` target) | `dynamo_mocker_engine` |
+| `dynamo_llm::generate_format` | `dynamo_generate_format` |
+| `dynamo_llm::namespace` | `dynamo_runtime::namespace` |
+| `dynamo_llm::lora` | `dynamo_lora` |
+| `dynamo_llm::tokenizers`, `dynamo_llm::{file_json_field, log_json_err}` | `dynamo_tokenizers` |
+| `dynamo_llm::worker_type` | `dynamo_router_protocol::worker_type` |
+| `dynamo_llm::common::versioned::Versioned` | Removed (unused; `ModelDeploymentCard` implements `dynamo_runtime::storage::kv::Versioned`) |
+
+  > **Migrate:** Update `DYN_LOG` filters from `dynamo_llm::mocker=<level>` to `dynamo_mocker_engine=<level>`, and import moved Rust items directly from their owner crates above. `dynamo-llm` does not re-export them.
 
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Selecting `velo` while TLS is configured uses the tcp response plane** ([#17885](https://github.com/ai-dynamo/dynamo/pull/17885)). Velo has no TLS. A process that selects `velo` while any `DYN_TCP_TLS_*` path is set or `DYN_TCP_TLS_INSECURE` is true now runs on tcp and logs one warning, instead of refusing to start.
 
@@ -222,7 +337,7 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 | `ActiveSequences` and `DEFAULT_ACTIVE_REQUEST_EXPIRY_DURATION` at the root, under `sequences` and `sequences::single`, and `dynamo_llm::kv_router::sequence::ActiveSequences` | The single-worker slot tracker is crate-private in `dynamo-slot-tracker`. Use `ActiveSequencesMultiWorker`, which stays the public tracker. |
 | `protocols::{ActiveBlockEvent, ActiveBlockEventData, PrefillEvent, PrefillEventData}` | Unused wire types; nothing published them. |
 | The `dynamo-slot-tracker` `bench` feature and `ActiveSequencesMultiWorker::bench_project_worker_loads_into` | Benchmark-only surface; no replacement. |
-| `protocols::ActiveLoad` | Not re-exported, because `dynamo-kv-router` cannot depend on `dynamo-llm`. Import `dynamo_llm::kv_router::ActiveLoad`. |
+| `protocols::ActiveLoad` | Not re-exported, because `dynamo-state-sync`, which defines it, depends on `dynamo-kv-router`. Import `dynamo_state_sync::load::ActiveLoad`. |
 
   > **Migrate:** Delete the import. If the code depended on one of these for behavior, the `Reason` column names what owns it now; otherwise there is nothing to port.
 
