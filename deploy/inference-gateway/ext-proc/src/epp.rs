@@ -16,7 +16,10 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use dashmap::DashMap;
 use dynamo_discovery::ModelManager;
-use dynamo_frontend_protocols::nvext::{NvExt, NvExtProvider, routing_constraints_to_kv};
+use dynamo_frontend_protocols::nvext::{
+    HEADER_REQUEST_PRIORITY, HEADER_REQUEST_STRICT_PRIORITY, NvExt, NvExtProvider,
+    resolve_request_priority, routing_constraints_to_kv,
+};
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::types::openai::completions::NvCreateCompletionRequest;
 use dynamo_kv_router::config::try_kv_router_config_from_dynamo_env;
@@ -39,7 +42,7 @@ use dynamo_tokenizers::Encoding;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use crate::epp_router::{endpoint_in_subset, requested_policy_class};
+use crate::epp_router::{endpoint_in_subset, first_header, requested_policy_class};
 use crate::metrics::{self, Stage};
 use crate::picker::{
     CacheSaltForwarding, Endpoint, EndpointPicker, PickError, PickResult, PickTimings, RequestInfo,
@@ -461,8 +464,7 @@ impl Router {
         // TODO(epp-request-routing): Reuse shared preprocessing so expected output
         // length, LoRA, pins, sessions, topology constraints, additional protocols,
         // and multimodal routing hashes are preserved.
-        let priority_jump = extract_priority_jump(request.nvext.as_ref());
-        let strict_priority = extract_strict_priority(request.nvext.as_ref());
+        let (priority_jump, strict_priority) = extract_priorities(request.nvext.as_ref(), headers);
         let routing_constraints = extract_routing_constraints(request.nvext.as_ref());
         let cache_namespace = cache_namespace_from_request(&request, headers);
 
@@ -497,8 +499,7 @@ impl Router {
         request: NvCreateCompletionRequest,
         headers: &[(String, String)],
     ) -> Result<TokenizeResult> {
-        let priority_jump = extract_priority_jump(request.nvext.as_ref());
-        let strict_priority = extract_strict_priority(request.nvext.as_ref());
+        let (priority_jump, strict_priority) = extract_priorities(request.nvext.as_ref(), headers);
         let routing_constraints = extract_routing_constraints(request.nvext.as_ref());
         let cache_namespace = cache_namespace_from_request(&request, headers);
 
@@ -799,31 +800,24 @@ impl Router {
     }
 }
 
-/// Extract the router queue `priority_jump` from a request's
-/// `nvext.agent_hints.priority`.
+/// Extract router queue `(priority_jump, strict_priority)` from HTTP headers
+/// and `nvext.agent_hints`, with headers taking precedence per field via
+/// [`resolve_request_priority`].
 ///
-/// Negative priorities are clamped to `0.0` so a low-priority hint never
-/// pushes a request behind FCFS arrivals (matches the standalone preprocessor
-/// in `lib/frontend/preprocessor/src/lib.rs`). Falls back to the deprecated
-/// `latency_sensitivity` alias for callers still on the old field name.
-/// Returns `0.0` when `nvext` is absent. Shared by the chat and completion
-/// paths since both carry the same `nvext` block.
-fn extract_priority_jump(nvext: Option<&NvExt>) -> f64 {
-    nvext
-        .and_then(|n| n.agent_hints.as_ref())
-        .and_then(|h| {
-            h.priority
-                .map(|p| p.max(0) as f64)
-                .or(h.latency_sensitivity)
-        })
-        .unwrap_or(0.0)
-}
-
-fn extract_strict_priority(nvext: Option<&NvExt>) -> u32 {
-    nvext
-        .and_then(|n| n.agent_hints.as_ref())
-        .and_then(|h| h.strict_priority)
-        .unwrap_or(0)
+/// Negative priorities clamp to `0.0` so a low-priority hint never pushes a
+/// request behind FCFS arrivals (matching `lib/frontend/preprocessor/src/lib.rs`).
+fn extract_priorities(nvext: Option<&NvExt>, headers: &[(String, String)]) -> (f64, u32) {
+    let resolved = resolve_request_priority(
+        nvext.and_then(|n| n.agent_hints.as_ref()),
+        first_header(headers, HEADER_REQUEST_PRIORITY),
+        first_header(headers, HEADER_REQUEST_STRICT_PRIORITY),
+    );
+    let priority_jump = resolved
+        .priority
+        .map(|p| p.max(0) as f64)
+        .or(resolved.priority_jump)
+        .unwrap_or(0.0);
+    (priority_jump, resolved.strict_priority.unwrap_or(0))
 }
 
 /// Extract the router's `RoutingConstraints` from a request's
@@ -2040,7 +2034,7 @@ mod tests {
                 }"#,
             )
             .unwrap();
-        assert_eq!(extract_priority_jump(with_priority.nvext.as_ref()), 5.0);
+        assert_eq!(extract_priorities(with_priority.nvext.as_ref(), &[]).0, 5.0);
 
         let without_nvext: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest =
             serde_json::from_str(
@@ -2050,7 +2044,7 @@ mod tests {
                 }"#,
             )
             .unwrap();
-        assert_eq!(extract_priority_jump(without_nvext.nvext.as_ref()), 0.0);
+        assert_eq!(extract_priorities(without_nvext.nvext.as_ref(), &[]).0, 0.0);
     }
 
     #[test]
@@ -2064,7 +2058,7 @@ mod tests {
                 }"#,
             )
             .unwrap();
-        assert_eq!(extract_strict_priority(with_priority.nvext.as_ref()), 9);
+        assert_eq!(extract_priorities(with_priority.nvext.as_ref(), &[]).1, 9);
 
         let without_nvext: dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest =
             serde_json::from_str(
@@ -2074,11 +2068,11 @@ mod tests {
                 }"#,
             )
             .unwrap();
-        assert_eq!(extract_strict_priority(without_nvext.nvext.as_ref()), 0);
+        assert_eq!(extract_priorities(without_nvext.nvext.as_ref(), &[]).1, 0);
     }
 
     /// A `/v1/completions` request carries the same `nvext` block as chat, so
-    /// the shared priority extractors must lift `agent_hints` from it too.
+    /// the shared priority extractor must lift `agent_hints` from it too.
     #[test]
     fn priority_lifted_from_completion_nvext() {
         let request: NvCreateCompletionRequest = serde_json::from_str(
@@ -2089,8 +2083,139 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(extract_priority_jump(request.nvext.as_ref()), 4.0);
-        assert_eq!(extract_strict_priority(request.nvext.as_ref()), 7);
+        assert_eq!(extract_priorities(request.nvext.as_ref(), &[]), (4.0, 7));
+    }
+
+    async fn priority_test_router() -> Router {
+        use dynamo_kv_router::config::KvRouterConfig;
+        use dynamo_runtime::distributed::DistributedConfig;
+
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace(format!("epp-priority-{}", Uuid::new_v4()))
+            .unwrap()
+            .component("workers".to_string())
+            .unwrap()
+            .endpoint("generate");
+        let model_manager = Arc::new(ModelManager::new());
+        let config = KvRouterConfig {
+            use_kv_events: false,
+            router_track_active_blocks: false,
+            skip_initial_worker_wait: true,
+            ..Default::default()
+        };
+        let decode_router = model_manager
+            .managed_kv_router_for_with_worker_role(
+                &endpoint,
+                16,
+                Some(config.clone()),
+                None,
+                Some(WorkerType::Decode),
+                WORKER_TYPE_DECODE,
+                Some("test-model".to_string()),
+                false,
+            )
+            .await
+            .unwrap();
+        let (_prefill_tx, prefill_rx) = tokio::sync::oneshot::channel();
+        let prefill_router = PrefillRouter::new(
+            prefill_rx,
+            model_manager,
+            RouterMode::KV,
+            16,
+            Some(config),
+            None,
+            None,
+            dynamo_router_host::session_affinity::SessionAffinityMode::Hard,
+            "test-model".to_string(),
+            "test-ns".to_string(),
+            decode_router.load_context().load_thresholds(),
+            drt.child_token(),
+        );
+        Router {
+            prefill_router,
+            prefill_bookings: DashMap::new(),
+            decode_router,
+            preprocessor: tinyllama_preprocessor(),
+            runtime,
+            worker_index: Arc::new(RwLock::new(WorkerEndpointIndex::new(false))),
+            pod_store_ready: Arc::new(AtomicBool::new(true)),
+            served_model: "test-model".to_string(),
+        }
+    }
+
+    fn test_headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|&(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tokenize_priorities_honors_headers_and_body_precedence() {
+        let router = priority_test_router().await;
+
+        let chat_no_nvext = r#"{"model":"test","messages":[{"role":"user","content":"hi"}]}"#;
+        let chat_with_body = r#"{
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "nvext": {"agent_hints": {"priority": 5, "strict_priority": 2, "latency_sensitivity": 3.5}}
+        }"#;
+        let comp_with_body = r#"{
+            "model": "test",
+            "prompt": [1, 2, 3],
+            "nvext": {"agent_hints": {"priority": 4, "strict_priority": 7}}
+        }"#;
+
+        for (name, body, hdrs, want_jump, want_strict) in [
+            ("chat body only", chat_with_body, vec![], 5.0, 2),
+            (
+                "chat header only (case-insensitive, trimmed)",
+                chat_no_nvext,
+                test_headers(&[
+                    ("X-Dynamo-Request-Priority", " 6 "),
+                    (HEADER_REQUEST_STRICT_PRIORITY, "3"),
+                ]),
+                6.0,
+                3,
+            ),
+            (
+                "chat header overrides body independently",
+                chat_with_body,
+                test_headers(&[(HEADER_REQUEST_PRIORITY, "10")]),
+                10.0,
+                2,
+            ),
+            (
+                "negative priority clamps to zero; malformed strict falls back",
+                chat_with_body,
+                test_headers(&[
+                    (HEADER_REQUEST_PRIORITY, "-3"),
+                    (HEADER_REQUEST_STRICT_PRIORITY, "abc"),
+                ]),
+                0.0,
+                2,
+            ),
+            (
+                "completion headers override body",
+                comp_with_body,
+                test_headers(&[
+                    (HEADER_REQUEST_PRIORITY, "9"),
+                    (HEADER_REQUEST_STRICT_PRIORITY, "1"),
+                ]),
+                9.0,
+                1,
+            ),
+        ] {
+            let res = router.tokenize(body, &hdrs).await.expect(name);
+            assert_eq!(res.priority_jump, want_jump, "{name}: priority_jump");
+            assert_eq!(res.strict_priority, want_strict, "{name}: strict_priority");
+        }
+
+        router.runtime.shutdown();
     }
 
     /// Proves the hard-constraint feature: `nvext.routing_constraints.
