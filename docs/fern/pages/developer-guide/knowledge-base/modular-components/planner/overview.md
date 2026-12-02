@@ -10,8 +10,11 @@ It adds capacity when workers are overloaded and removes capacity when demand
 falls. This helps you balance GPU use against response latency without manually
 resizing the deployment for every traffic change.
 
-**[Get started with Planner on Kubernetes](../../../../kubernetes/auto-deployment/planner-get-started.mdx)**
-using built-in autoscaling, a bounded GPU budget, and one model.
+## Quick Start
+
+Follow [Get Started with Planner](../../../../kubernetes/auto-deployment/planner-get-started.mdx)
+for a one-model Kubernetes deployment with built-in autoscaling, a GPU budget,
+and verification commands.
 
 ## What Planner changes
 
@@ -65,16 +68,6 @@ assume it automatically discovers worker types, creates the best pool mix, or
 searches every engine configuration. The global guide describes the supported
 composition and its limitations.
 
-## Quick Start
-
-Use [Get Started with Planner](../../../../kubernetes/auto-deployment/planner-get-started.mdx)
-for a complete Kubernetes deployment and verification workflow. It starts with
-built-in autoscaling; SLA modeling and custom policies can follow after you have
-observed the first deployment.
-
-For configuration examples and other integration paths, see
-[Planner Examples](planner-examples.md).
-
 ## Current Limitations
 
 Load-based autoscaling needs ForwardPassMetrics (FPM), the per-iteration load
@@ -108,6 +101,7 @@ replicas, recommendations, and decision reasons over time.
 
 | Task | Guide |
 |---|---|
+| Explore configuration and integration examples | [Planner Examples](planner-examples.md) |
 | Choose settings after trying the default | [Choose a Planner Mode](choose-planner-mode.md) |
 | Check a policy against recorded traffic | [Simulate Planner Decisions](aisimulate-planner-replay.mdx) |
 | Look up fields and defaults | [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx) |

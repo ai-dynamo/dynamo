@@ -25,8 +25,7 @@ selects a pool for each request when the pools share a public endpoint.
 This guide covers the current centralized scaling execution layer. Pools are
 configured explicitly. Automatic discovery of worker types, creation of a new
 pool mix, and joint optimization of every pool and routing setting are outside
-this workflow. The local/global decomposition does not require you to start with
-a multi-pool deployment.
+this workflow.
 
 ## Why Global Planner?
 

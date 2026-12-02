@@ -170,12 +170,10 @@ kubectl delete dgd "$DGD_NAME" -n "$NAMESPACE"
 
 ## Next Steps
 
-- To inspect recommendations without changing replicas, start a separate DGDR
-  with `advisory: true` under `spec.features.planner`. Set this before submitting
-  the request: the DGDR spec becomes immutable when profiling starts. Advisory
-  mode does not demonstrate applied scaling, and generating an advisory DGD
-  does not enable worker scaling adapters. See
-  [validation and guardrails](dynamo-planner.mdx#validate-before-you-scale-for-real).
+- To inspect recommendations without changing replicas, follow
+  [advisory validation and guardrails](dynamo-planner.mdx#validate-before-you-scale-for-real)
+  on a separate deployment. Choose advisory mode before submitting its DGDR;
+  the spec becomes immutable when profiling starts.
 - To scale toward specific response-latency targets, see
   [Tune the Planner](dynamo-planner.mdx).
 - To compare policies on the same traffic before a live test, see
