@@ -16,7 +16,13 @@ from collections import deque
 
 import pytest
 import torch
-from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    ModelConfig,
+    SchedulerConfig,
+    VllmConfig,
+)
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -100,7 +106,10 @@ def scheduler(tmp_path, monkeypatch):
         cache_dtype="auto",
         enable_prefix_caching=False,
     )
+    # An explicit device: no GPU is needed, and CPU-only runners have no
+    # platform for vLLM to detect.
     vllm_config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
         scheduler_config=scheduler_config,
         model_config=model_config,
         cache_config=cache_config,
