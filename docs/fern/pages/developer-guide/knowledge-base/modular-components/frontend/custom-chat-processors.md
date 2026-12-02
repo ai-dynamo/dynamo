@@ -98,8 +98,9 @@ fit raises `RoutedEngineError`, which the Frontend returns as a context-length e
 A processor can yield finished OpenAI chat completion chunks, which the Frontend sends on as they
 are. It can instead yield parsed steps and let Dynamo build the chunks: the id, the role, usage,
 the finish reason, `nvext` and the Frontend's metrics. The built-in `vllm` and `sglang` processors
-do this. A stream is one or the other from its first item on. Yield parsed steps only after
-`routed_engine.generate` returns: Dynamo reads the prompt length when the first one arrives.
+do this. A stream is one or the other from its first item on; an item of the other kind after
+that is an error. Yield parsed steps only after `routed_engine.generate` returns: Dynamo reads
+the prompt length when the first one arrives.
 
 A parsed step is a dict tagged `_dynamo_parsed`:
 

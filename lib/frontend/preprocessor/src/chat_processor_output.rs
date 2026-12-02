@@ -201,7 +201,8 @@ impl ChatResponseStage {
     }
 
     /// The response chunks for what a chat processor yields: its finished chunks as they are,
-    /// and a chunk built for each parsed step from the first one on.
+    /// or a chunk built for each parsed step. The first item with data picks which, and an
+    /// item of the other kind after it is an error.
     pub fn stream<S>(
         self,
         items: S,
@@ -212,23 +213,27 @@ impl ChatResponseStage {
     {
         async_stream::stream! {
             let mut items = items;
+            let mut sent_chunk = false;
             while let Some(item) = items.next().await {
-                match item.data {
-                    Some(ChatProcessorItem::Parsed(_)) => {
-                        let steps = futures::stream::once(std::future::ready(item)).chain(items);
-                        let chunks = self.build(steps, context);
-                        futures::pin_mut!(chunks);
-                        while let Some(chunk) = chunks.next().await {
-                            yield chunk;
-                        }
-                        return;
+                let parsed = matches!(item.data, Some(ChatProcessorItem::Parsed(_)));
+                if parsed && !sent_chunk {
+                    let steps = futures::stream::once(std::future::ready(item)).chain(items);
+                    let chunks = self.build(steps, context);
+                    futures::pin_mut!(chunks);
+                    while let Some(chunk) = chunks.next().await {
+                        yield chunk;
                     }
-                    Some(ChatProcessorItem::Chunk(_)) | None => {
-                        yield item.map_data(|data| match data {
-                            ChatProcessorItem::Chunk(chunk) => Ok(*chunk),
-                            ChatProcessorItem::Parsed(_) => unreachable!("matched above"),
-                        });
-                    }
+                    return;
+                }
+                sent_chunk |= item.data.is_some();
+                yield item.map_data(|data| match data {
+                    ChatProcessorItem::Chunk(chunk) => Ok(*chunk),
+                    ChatProcessorItem::Parsed(_) => Err(
+                        "chat processor yielded a parsed step after a finished chunk".to_string(),
+                    ),
+                });
+                if parsed {
+                    return;
                 }
             }
         }
@@ -305,10 +310,25 @@ mod tests {
         )))
     }
 
+    /// The chunks of the response, which must not have an error.
     async fn respond(
         request: serde_json::Value,
         items: Vec<Annotated<ChatProcessorItem>>,
     ) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        for chunk in respond_annotated(request, items).await {
+            assert!(chunk.error.is_none(), "{:?}", chunk.error);
+            if let Some(data) = chunk.data {
+                out.push(serde_json::to_value(&data).unwrap());
+            }
+        }
+        out
+    }
+
+    async fn respond_annotated(
+        request: serde_json::Value,
+        items: Vec<Annotated<ChatProcessorItem>>,
+    ) -> Vec<Annotated<Chunk>> {
         let mut body = request;
         body["model"] = "m".into();
         body["messages"] = serde_json::json!([{"role": "user", "content": "hi"}]);
@@ -330,16 +350,10 @@ mod tests {
         scope.complete_request(&mut routed);
         scope.record_prompt(&routed);
 
-        let chunks = stage.stream(futures::stream::iter(items), request.context());
-        futures::pin_mut!(chunks);
-        let mut out = Vec::new();
-        while let Some(chunk) = chunks.next().await {
-            assert!(chunk.error.is_none(), "{:?}", chunk.error);
-            if let Some(data) = chunk.data {
-                out.push(serde_json::to_value(&data).unwrap());
-            }
-        }
-        out
+        stage
+            .stream(futures::stream::iter(items), request.context())
+            .collect()
+            .await
     }
 
     /// Parsed steps become chunks with the envelope Dynamo's preprocessor builds: one id,
@@ -444,16 +458,15 @@ mod tests {
                 {"type": "image_url", "image_url": {"url": "http://x/a.png"}},
                 {"type": "image_url", "image_url": {"url": "http://x/b.png"}},
                 {"type": "video_url", "video_url": {"url": "http://x/c.mp4"}},
+                {"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav"}},
             ]}],
         }))
         .unwrap();
         let counts = MultimodalCounts::from_messages(&request.inner.messages);
-        assert_eq!((counts.image, counts.video, counts.audio), (2, 1, 0));
+        assert_eq!((counts.image, counts.video, counts.audio), (2, 1, 1));
     }
 
-    /// A processor that builds its own chunks is passed through untouched.
-    #[tokio::test]
-    async fn finished_chunks_pass_through() {
+    fn finished_chunk() -> Annotated<ChatProcessorItem> {
         let chunk: Chunk = serde_json::from_value(serde_json::json!({
             "id": "from-processor",
             "object": "chat.completion.chunk",
@@ -462,15 +475,39 @@ mod tests {
             "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}],
         }))
         .unwrap();
-        let chunks = respond(
-            serde_json::json!({"stream": true}),
-            vec![Annotated::from_data(ChatProcessorItem::Chunk(Box::new(
-                chunk,
-            )))],
-        )
-        .await;
+        Annotated::from_data(ChatProcessorItem::Chunk(Box::new(chunk)))
+    }
+
+    /// A processor that builds its own chunks is passed through untouched.
+    #[tokio::test]
+    async fn finished_chunks_pass_through() {
+        let chunks = respond(serde_json::json!({"stream": true}), vec![finished_chunk()]).await;
 
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0]["id"], "from-processor");
+    }
+
+    /// The first item with data picks the stream's kind. An item of the other kind is an
+    /// error, so one response never carries two ids.
+    #[tokio::test]
+    async fn a_stream_keeps_its_first_kind() {
+        let parsed = || step(serde_json::json!({"delta": {"content": "x"}, "token_ids": [10]}));
+
+        let chunks = respond_annotated(
+            serde_json::json!({"stream": true}),
+            vec![finished_chunk(), parsed(), parsed()],
+        )
+        .await;
+        assert_eq!(chunks.len(), 2, "the response ends at the error");
+        assert_eq!(chunks[0].data.as_ref().unwrap().inner.id, "from-processor");
+        assert!(chunks[1].data.is_none() && chunks[1].error.is_some());
+
+        let chunks = respond_annotated(
+            serde_json::json!({"stream": true}),
+            vec![parsed(), finished_chunk()],
+        )
+        .await;
+        assert_eq!(chunks[0].data.as_ref().unwrap().inner.id, "chatcmpl-req-1");
+        assert!(chunks[1].data.is_none() && chunks[1].error.is_some());
     }
 }

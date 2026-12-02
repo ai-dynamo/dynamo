@@ -136,16 +136,16 @@ class PromptLogprobsAccumulator:
     """
 
     def __init__(self, request: dict[str, Any]):
-        self._include_root = (
+        # At the root of a unary response, or as an `nvext` extra field.
+        self._wanted = (
             request.get("prompt_logprobs") is not None
             and request.get("stream") is not True
-        )
-        self._include_nvext = nvext_extra_field_requested(request, "prompt_logprobs")
+        ) or nvext_extra_field_requested(request, "prompt_logprobs")
         self._received = False
 
     @property
     def needs_payload(self) -> bool:
-        return (self._include_root or self._include_nvext) and not self._received
+        return self._wanted and not self._received
 
     def update(self, engine_response: dict[str, Any]) -> None:
         engine_data = engine_response.get("engine_data")
