@@ -22,7 +22,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use arc_swap::ArcSwap;
 use dashmap::{DashMap, mapref::entry::Entry};
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
@@ -200,15 +199,18 @@ pub struct CheckpointLayout {
     pub is_complete: bool,
 }
 
-/// Only registration topology is shared as a snapshot. Checkpoint data lives in
-/// independent mutable records and has the same best-effort freshness as KV facts.
-#[derive(Debug, Default, Clone)]
+/// Which owners are hybrid. The maps are updated in place: a registration or
+/// a removal writes its own entries and copies nothing, and a reader holds an
+/// entry's shard for one lookup only, never while it takes another lock.
+/// Checkpoint data lives in independent mutable records and has the same
+/// best-effort freshness as KV facts.
+#[derive(Debug, Default)]
 struct OwnerRegistry {
-    owners: FxHashMap<ResidencyOwner, OwnerEntry>,
-    cache_owners: FxHashMap<ResidencyOwnerKey, ResidencyOwner>,
+    owners: DashMap<ResidencyOwner, OwnerEntry, FxBuildHasher>,
+    cache_owners: DashMap<ResidencyOwnerKey, ResidencyOwner, FxBuildHasher>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct OwnerEntry {
     state: Arc<RwLock<OwnerPresence>>,
     is_complete: Arc<AtomicBool>,
@@ -217,8 +219,10 @@ struct OwnerEntry {
 /// An owner a removal retired, with the registration it retired.
 type RetiredOwner = (ResidencyOwner, Arc<RwLock<OwnerPresence>>);
 
-/// Owner classification is captured once; checkpoint lookups read current
-/// records. A previously unknown owner remains unknown for this query.
+/// An owner's classification is read when the query first tracks the owner
+/// and kept for the rest of the query; checkpoint lookups read current
+/// records. An owner that was unknown when it was tracked remains unknown
+/// for this query.
 #[derive(Debug)]
 pub struct CheckpointReadView {
     registry: Arc<OwnerRegistry>,
@@ -232,9 +236,9 @@ impl CheckpointReadView {
             return layout;
         }
         let entry = self.registry.owners.get(&owner)?;
-        // A registered owner remains known to this query even if retirement
-        // happens before its first layout read. Its retired layout is incomplete,
-        // so absent checkpoints receive zero credit rather than dense KV credit.
+        // A retired owner stays listed until its checkpoints are cleared. Its
+        // layout is incomplete by then, so absent checkpoints receive zero
+        // credit rather than dense KV credit.
         // The owner lock is not taken: writers hold it across republication.
         Some(CheckpointLayout {
             is_complete: entry.is_complete.load(Ordering::Relaxed),
@@ -255,7 +259,7 @@ impl CheckpointReadView {
     }
 
     pub fn owner_for_key(&self, key: ResidencyOwnerKey) -> Option<ResidencyOwner> {
-        self.registry.cache_owners.get(&key).copied()
+        self.registry.cache_owners.get(&key).map(|owner| *owner)
     }
 
     pub fn track_cache_owner(&mut self, key: ResidencyOwnerKey) -> Option<ResidencyOwner> {
@@ -299,8 +303,10 @@ impl CheckpointReadView {
 
 #[derive(Debug, Default)]
 pub struct KvCacheGroupResidency {
-    registry: ArcSwap<OwnerRegistry>,
-    registry_writer: Mutex<()>,
+    registry: Arc<OwnerRegistry>,
+    /// Serializes registrations and unlistings, and counts the listed
+    /// owners: the length of a `DashMap` locks every shard.
+    registry_writer: Mutex<usize>,
     active: AtomicBool,
     checkpoints: Arc<CheckpointDirectory>,
     /// Keep no directory. The table then only declares owners and answers
@@ -329,15 +335,16 @@ impl KvCacheGroupResidency {
 
     pub fn read_view(&self) -> CheckpointReadView {
         CheckpointReadView {
-            registry: self.registry.load_full(),
+            registry: self.registry.clone(),
             layouts: FxHashMap::default(),
             checkpoints: self.checkpoints.clone(),
         }
     }
 
+    /// The owner's handle, copied out of the registry: the caller locks the
+    /// owner, or writes the registry, with no registry shard held.
     fn owner(&self, owner: ResidencyOwner) -> Option<Arc<RwLock<OwnerPresence>>> {
         self.registry
-            .load()
             .owners
             .get(&owner)
             .map(|entry| entry.state.clone())
@@ -385,18 +392,16 @@ impl KvCacheGroupResidency {
         // owner and cleared its checkpoints. An owner that is still listed
         // is returned as it is, so a replacement is created only once the
         // old registration can publish nothing more.
-        let _writer = self.registry_writer.lock();
-        let current = self.registry.load_full();
-        if let Some(entry) = current.owners.get(&owner) {
-            return entry.state.clone();
+        let mut listed = self.registry_writer.lock();
+        if let Some(state) = self.owner(owner) {
+            return state;
         }
-        let mut next = (*current).clone();
         let presence = OwnerPresence::default();
         // A new owner's checkpoint events are recorded from its first one.
         presence.publish_layout();
         let is_complete = presence.published_layout.clone();
         let state = Arc::new(RwLock::new(presence));
-        next.owners.insert(
+        self.registry.owners.insert(
             owner,
             OwnerEntry {
                 state: state.clone(),
@@ -404,9 +409,11 @@ impl KvCacheGroupResidency {
             },
         );
         if matches!(owner, ResidencyOwner::CacheOwner(_)) {
-            next.cache_owners.insert(owner.compact_key(), owner);
+            self.registry
+                .cache_owners
+                .insert(owner.compact_key(), owner);
         }
-        self.registry.store(Arc::new(next));
+        *listed += 1;
         self.active.store(true, Ordering::Relaxed);
         state
     }
@@ -415,9 +422,9 @@ impl KvCacheGroupResidency {
     /// known as hybrid before its first one arrives. It stops being hybrid
     /// when it is removed.
     pub fn declare_layout(&self, owner: ResidencyOwner) {
-        // A declared owner is the common case: the reconciler declares every
-        // hybrid rank again on each pass. One lookup, and no shared write.
-        if !self.registry.load().owners.contains_key(&owner) {
+        // An owner that is already declared takes one lookup: no registry
+        // lock, and no reference count on its handle.
+        if !self.registry.owners.contains_key(&owner) {
             self.get_or_create(owner);
         }
     }
@@ -496,11 +503,10 @@ impl KvCacheGroupResidency {
         .then_some(event.state_source)
         .flatten()
         .map(ResidencyOwner::cache_owner);
-        let registry = self.registry.load();
         for owner in [worker, cache_owner].into_iter().flatten() {
-            if let Some(entry) = registry.owners.get(&owner) {
+            if let Some(state) = self.owner(owner) {
                 // A cache clear preserves the declared layout; it only invalidates checkpoints.
-                self.clear_owner(owner, &mut entry.state.write());
+                self.clear_owner(owner, &mut state.write());
             }
         }
     }
@@ -522,7 +528,7 @@ impl KvCacheGroupResidency {
     fn retire_workers(&self, matches: impl Fn(WorkerWithDpRank) -> bool) {
         let retired = self.retire_registered(matches);
         // Most removals name a worker this table never registered: a dense
-        // fleet registers none. Nothing to lock, copy or publish then.
+        // fleet registers none. Nothing to lock or publish then.
         if !retired.is_empty() {
             self.unlist(&retired);
         }
@@ -538,15 +544,21 @@ impl KvCacheGroupResidency {
     /// its checkpoints are cleared; an event for it finds it retired and is
     /// dropped, and a query gives it no checkpoint credit.
     fn retire_registered(&self, matches: impl Fn(WorkerWithDpRank) -> bool) -> Vec<RetiredOwner> {
+        // A table with no owner has none to retire, and a walk over the
+        // registry locks each of its shards in turn, also when it is empty.
+        if !self.is_active() {
+            return Vec::new();
+        }
+        // The handles are copied out: no registry shard is held while an
+        // owner is cleared.
         let retired: Vec<RetiredOwner> = self
             .registry
-            .load()
             .owners
             .iter()
             .filter(
-                |(owner, _)| matches!(owner, ResidencyOwner::Worker(worker) if matches(*worker)),
+                |entry| matches!(entry.key(), ResidencyOwner::Worker(worker) if matches(*worker)),
             )
-            .map(|(owner, entry)| (*owner, entry.state.clone()))
+            .map(|entry| (*entry.key(), entry.state.clone()))
             .collect();
         for (owner, state) in &retired {
             let mut state = state.write();
@@ -565,38 +577,34 @@ impl KvCacheGroupResidency {
     /// removals of one worker overlap, the worker may have registered again
     /// by the time the second gets here.
     fn unlist(&self, retired: &[RetiredOwner]) {
-        let _writer = self.registry_writer.lock();
-        let current = self.registry.load_full();
-        let listed: Vec<ResidencyOwner> = retired
-            .iter()
-            .filter(|(owner, state)| {
-                current
-                    .owners
-                    .get(owner)
-                    .is_some_and(|entry| Arc::ptr_eq(&entry.state, state))
-            })
-            .map(|(owner, _)| *owner)
-            .collect();
-        if listed.is_empty() {
-            return;
+        let mut listed = self.registry_writer.lock();
+        for (owner, state) in retired {
+            let unlisted = self
+                .registry
+                .owners
+                .remove_if(owner, |_, entry| Arc::ptr_eq(&entry.state, state));
+            if unlisted.is_some() {
+                *listed -= 1;
+            }
         }
-        let mut next = (*current).clone();
-        for owner in &listed {
-            next.owners.remove(owner);
-        }
-        self.active
-            .store(!next.owners.is_empty(), Ordering::Relaxed);
-        self.registry.store(Arc::new(next));
+        self.active.store(*listed != 0, Ordering::Relaxed);
     }
 
     /// One store per owner and tier. An owner's home tier is dumped even when
     /// empty: that an owner is hybrid and holds no checkpoint must survive
     /// recovery.
     pub fn dump_events(&self) -> Vec<RouterEvent> {
-        let registry = self.registry.load();
+        // The handles are copied out: no registry shard is held while an
+        // owner's lock is taken.
+        let owners: Vec<_> = self
+            .registry
+            .owners
+            .iter()
+            .map(|entry| (*entry.key(), entry.state.clone()))
+            .collect();
         let mut out = Vec::new();
-        for (&owner, entry) in &registry.owners {
-            let state = entry.state.read();
+        for (owner, state) in owners {
+            let state = state.read();
             let home_tier = match owner {
                 ResidencyOwner::Worker(_) => StorageTier::Device,
                 ResidencyOwner::CacheOwner(_) => StorageTier::HostPinned,
@@ -653,7 +661,6 @@ impl KvCacheGroupResidency {
 
     pub fn is_hybrid(&self, worker: WorkerWithDpRank) -> bool {
         self.registry
-            .load()
             .owners
             .contains_key(&ResidencyOwner::worker(worker))
     }
@@ -738,21 +745,31 @@ mod tests {
         assert!(dump_only.is_hybrid(worker) && !dump_only.is_hybrid(other));
     }
 
-    /// Removing a worker the table never registered publishes no registry.
+    /// Removing a worker the table never registered takes no registry lock,
+    /// held here as a registration holds it, and leaves the registered ones.
     #[test]
     fn removing_an_unregistered_worker_leaves_the_registry_as_it_is() {
         let table = KvCacheGroupResidency::new();
         let worker = WorkerWithDpRank::new(1, 0);
         table.declare_layout(ResidencyOwner::worker(worker));
-        let before = table.registry.load_full();
-        table.remove_worker(2);
-        table.remove_worker_rank(WorkerWithDpRank::new(1, 1));
-        assert!(Arc::ptr_eq(&before, &table.registry.load_full()));
-        assert!(table.is_active());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let _held = table.registry_writer.lock();
+            scope.spawn(|| {
+                table.remove_worker(2);
+                table.remove_worker_rank(WorkerWithDpRank::new(1, 1));
+                sender.send(()).unwrap()
+            });
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the removal waited for the registry lock")
+        });
+        assert!(table.is_hybrid(worker) && table.is_active());
 
         table.remove_worker_rank(worker);
-        assert!(!Arc::ptr_eq(&before, &table.registry.load_full()));
-        assert!(!table.is_active());
+        assert!(!table.is_hybrid(worker) && !table.is_active());
+        // An empty table has no owner to look for.
+        assert!(table.retire_registered(|_| true).is_empty());
     }
 
     /// A removal clears its worker's checkpoints without the registry lock,
@@ -808,11 +825,15 @@ mod tests {
         assert!(!table.is_hybrid(worker));
 
         table.apply(&checkpoint(worker, StorageTier::Device, 22));
-        let before = table.registry.load_full();
+        let registered = table.owner(owner).unwrap();
         table.unlist(&second);
-        assert!(Arc::ptr_eq(&before, &table.registry.load_full()));
+        assert!(Arc::ptr_eq(&registered, &table.owner(owner).unwrap()));
         assert!(table.is_hybrid(worker) && table.is_active());
         assert!(has_checkpoint(&table, owner, 22, StorageTier::Device));
+
+        // The count of listed owners follows only what was unlisted.
+        table.remove_worker_rank(worker);
+        assert!(!table.is_hybrid(worker) && !table.is_active());
     }
 
     /// One owner through its life: announced without a checkpoint, dumped and
@@ -995,12 +1016,16 @@ mod tests {
         assert!(table.checkpoints.entries.is_empty());
     }
 
+    /// A view credits only the owners the query tracked, and keeps what it
+    /// read for each: an owner that registers after the view tracked it
+    /// stays unknown to that view.
     #[test]
-    fn read_view_tracks_only_requested_owners_from_its_registry_snapshot() {
+    fn read_view_tracks_only_requested_owners_and_keeps_what_it_read() {
         let table = KvCacheGroupResidency::new();
         let a = WorkerWithDpRank::new(7, 0);
         let b = WorkerWithDpRank::new(8, 0);
         let later = WorkerWithDpRank::new(9, 0);
+        let untracked = WorkerWithDpRank::new(10, 0);
         for worker in [a, b] {
             table.apply(&checkpoint(worker, StorageTier::Device, 11));
         }
@@ -1021,9 +1046,20 @@ mod tests {
                 .as_slice(),
             &[ResidencyOwner::worker(a), ResidencyOwner::worker(b)]
         );
-        table.apply(&checkpoint(later, StorageTier::Device, 11));
         assert!(view.track_owner(ResidencyOwner::worker(later)).is_none());
+        for worker in [later, untracked] {
+            table.apply(&checkpoint(worker, StorageTier::Device, 11));
+        }
         assert!(view.track_owner(ResidencyOwner::worker(later)).is_none());
+        assert_eq!(
+            view.owners_at(ExternalSequenceBlockHash(11), StorageTier::Device)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            &[ResidencyOwner::worker(a), ResidencyOwner::worker(b)]
+        );
+        // The registry is read as it is when an owner is first tracked.
+        let layout = view.track_owner(ResidencyOwner::worker(untracked));
+        assert_eq!(layout, Some(CheckpointLayout { is_complete: true }));
     }
 
     #[test]
@@ -1122,20 +1158,26 @@ mod tests {
         );
     }
 
+    /// A view keeps an owner it tracked through the owner's removal: the
+    /// owner stays hybrid for the query and holds no checkpoint. A view
+    /// that first tracks the owner after the removal does not know it.
     #[test]
-    fn retirement_after_view_capture_keeps_owner_known() {
+    fn retirement_after_layout_capture_keeps_owner_known() {
         let table = KvCacheGroupResidency::new();
         let worker = WorkerWithDpRank::new(7, 0);
         let owner = ResidencyOwner::worker(worker);
         table.apply(&checkpoint(worker, StorageTier::Device, 11));
         let mut view = table.read_view();
+        let mut late = table.read_view();
+        assert!(view.track_owner(owner).unwrap().is_complete);
         table.remove_worker_rank(worker);
-        assert!(!view.track_owner(owner).unwrap().is_complete);
+        assert!(view.layout(owner).is_some());
         assert!(
             view.owners_at(ExternalSequenceBlockHash(11), StorageTier::Device)
                 .next()
                 .is_none()
         );
+        assert!(late.track_owner(owner).is_none());
         assert!(table.read_view().capture_layout(owner).is_none());
     }
 
