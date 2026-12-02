@@ -5,9 +5,6 @@ title: Sidecar Backends
 subtitle: Run Dynamo beside a stock inference engine through its native gRPC API.
 ---
 
-> [!WARNING]
-> **Experimental.** Sidecar integration is under active development, so this page and the linked support notes may become stale. The sidecar path does not yet match every feature of the in-process backends.
-
 A Dynamo sidecar runs beside the inference engine process. It registers the
 engine with Dynamo discovery, forwards engine events into the Dynamo event
 plane, and serves requests from the Dynamo frontend by calling the engine's
@@ -53,16 +50,51 @@ native gRPC API.
 
 For engine-version requirements and launch examples, see [vLLM](../../modular-components/backends/vllm/sidecar.md), [SGLang](../../modular-components/backends/sglang/sidecar.md), and [TensorRT-LLM](../../modular-components/backends/tensorrt-llm/sidecar.md).
 
-## Design Goals
+### Protocol Versions
 
-- Keep the upstream engine's native serve path and argument surface.
-- Move toward public, versioned gRPC contracts with explicit backward
-  compatibility instead of importing private engine APIs.
-- Isolate Dynamo and engine dependencies in separate processes.
-- Attribute failures through engine-specific and Dynamo-specific logs and health
-  checks.
-- Reuse Dynamo's frontend, routing, planning, and disaggregated-serving
-  orchestration.
+Each sidecar talks to its engine through a public, versioned gRPC contract:
+
+| Engine | Engine gRPC server | Proto package | Rust crate |
+|---|---|---|---|
+| vLLM | `vllm-rs` | `vllm` (`Inference`, `Control`) | [`vllm-proto`](https://crates.io/crates/vllm-proto) |
+| SGLang | Rust server (`SGLANG_RUST_SERVER=1`) | `sglang.api.v1` | [`sglang-api-types`](https://crates.io/crates/sglang-api-types) |
+| TensorRT-LLM | OpenEngine | `openengine.v1` | None yet; Dynamo vendors the `.proto` files from [OpenEngine v0.1.0](https://github.com/ai-dynamo/openengine/tree/b5f2bd93721f7b888d3e2440679e0ae7012939d1/proto/openengine/v1) |
+
+The proto crates are versioned independently of engine releases and follow
+[semantic versioning](https://semver.org/). Because protobuf ignores unknown
+fields, a sidecar can serve an engine on an older or newer proto version. A
+feature added in a newer proto works only when both sides have it; the vLLM
+sidecar reads the engine's `ServerInfo.proto_version` and rejects a request
+that needs a newer schema than the engine reports, for example
+`max_thinking_tokens`, which needs `vllm-proto` 0.6.0 or later.
+
+Proto version built into each Dynamo sidecar:
+
+| Dynamo | vLLM sidecar | SGLang sidecar | TensorRT-LLM sidecar |
+|---|---|---|---|
+| `main` (1.8.0 in development) | `vllm-proto` 0.6.0 | `sglang-api-types` 0.1.1 (`sglang.api.v1`) | OpenEngine v0.1.0 |
+| 1.7.0 | `vllm-proto` 0.6.0 | Vendored `sglang.runtime.v1` | OpenEngine v0.1.0 |
+| 1.6.0 to 1.6.2 | `vllm-proto` 0.3.0 | Vendored `sglang.runtime.v1` | OpenEngine v0.1.0 |
+
+Proto version served by each engine release:
+
+| vLLM | `vllm-proto` |
+|---|---|
+| v0.34.0 | 0.7.0 (not yet published to crates.io) |
+| v0.33.0 | 0.6.0 |
+| v0.32.0 | 0.5.0 |
+| v0.31.0 | 0.4.0 |
+| v0.30.0 | 0.2.0 |
+
+| SGLang | API |
+|---|---|
+| `lmsysorg/sglang:dev` | `sglang.api.v1`, `sglang-api-types` 0.1.1 |
+| v0.5.23 | `sglang.api.v1`, `sglang-api-types` 0.1.0 |
+| v0.5.16 to v0.5.22 | `sglang.runtime.v1` (Dynamo 1.7.0 and earlier sidecars) |
+
+| TensorRT-LLM | API |
+|---|---|
+| `1.4.0a0` nightlies | OpenEngine v0.1.0; KV-aware routing needs `1.4.0a0.dev202610180820` or later |
 
 ## Architecture
 
@@ -141,6 +173,66 @@ For deployment examples, see the
 [SGLang guide](../../modular-components/backends/sglang/sidecar.md#deploy-on-kubernetes),
 the [vLLM guide](../../modular-components/backends/vllm/sidecar.md#deploy-on-kubernetes),
 and the [TensorRT-LLM guide](../../modular-components/backends/tensorrt-llm/sidecar.md#deploy-on-kubernetes).
+
+## Migrating from In-Process Backends
+
+An in-process worker runs the engine inside Dynamo's Python process
+(`python3 -m dynamo.vllm`, `dynamo.sglang`, or `dynamo.trtllm`) in a Dynamo
+runtime image. A sidecar worker runs the stock engine image unchanged, with the
+CPU-only sidecar beside it. The frontend, router, and discovery work the same
+way. Before you switch, check the [support matrix](#backend-support-matrix):
+the SLA planner, GMS, checkpoint/restore, and embeddings are not available
+through the sidecar.
+
+### Requirements
+
+| Component | Requirement |
+|---|---|
+| Dynamo operator and platform chart | 1.6.0 or later; 1.7.0 or later for multinode TP and DP |
+| Dynamo frontend and sidecar images | `dynamo-frontend` and `dynamo-sidecar`, 1.6.0 or later |
+| Kubernetes | 1.29 or later, for native sidecar containers |
+| vLLM | An image whose `vllm-rs` serves `vllm-proto` 0.6.0 or later (v0.33.0 or later) |
+| SGLang | v0.5.23 or later with `SGLANG_RUST_SERVER=1`; the Dynamo 1.7.0 sidecar needs v0.5.16 or later |
+| TensorRT-LLM | A `1.4.0a0` nightly with OpenEngine gRPC; see [Protocol Versions](#protocol-versions) |
+
+### DGD Changes
+
+| Field | In-process | Sidecar |
+|---|---|---|
+| `spec.backendFramework` | Optional | `vllm`, `sglang`, or `trtllm` |
+| Frontend image | `<engine>-runtime` | `dynamo-frontend` |
+| Worker `main` image | `nvcr.io/nvidia/ai-dynamo/<engine>-runtime` | Upstream engine image: `vllm/vllm-openai`, `lmsysorg/sglang`, or `nvcr.io/nvidia/tensorrt-llm/release` |
+| Worker `main` command | `python3 -m dynamo.<engine> ...` | The engine's native server with gRPC enabled (below) |
+| Worker init container | None | `runtime`: `dynamo-sidecar` image, `command: [dynamo-<engine>-sidecar]`, `restartPolicy: Always` |
+| Worker health probes | Dynamo system endpoint | gRPC probes on the engine's gRPC port, on `main` |
+
+The container names `main` and `runtime` turn on the operator's sidecar
+handling. Engine commands, with gRPC on port 30001:
+
+| Engine | `main` command |
+|---|---|
+| vLLM | `vllm-rs serve <model> --grpc-port 30001 --reasoning-parser none` |
+| SGLang | `python3 -m sglang.launch_server --model-path <model> --grpc-port 30001`, with `SGLANG_RUST_SERVER=1` set |
+| TensorRT-LLM | `python3 -m tensorrt_llm.commands.serve <model> --grpc --grpc-protocol openengine --port 30001` |
+
+### Where Flags Go
+
+In-process workers take engine and Dynamo flags on one command line. With a
+sidecar, they split across three containers:
+
+| Setting | Goes on | Examples |
+|---|---|---|
+| Model, parallelism, memory, quantization, speculative decoding, cache offloading | Engine (`main`), in its native CLI | `--tensor-parallel-size`, `--tp-size`, `--max_seq_len`, `--extra_llm_api_options` |
+| KV transfer for disaggregated serving | Engine | vLLM `--kv-transfer-config`; SGLang `--disaggregation-mode` and `--disaggregation-transfer-backend`; TensorRT-LLM `cache_transceiver_config` in `--extra_llm_api_options` |
+| KV event publishing for KV-aware routing | Engine | vLLM and SGLang `--kv-events-config`; TensorRT-LLM `kv_events_config` in `--extra_llm_api_options` |
+| Engine endpoint and gRPC transport | Sidecar (`runtime`) | `--grpc-endpoint`, `--grpc-connections` |
+| Disaggregation role | Sidecar, for vLLM and TensorRT-LLM; SGLang reads it from the engine | `--disaggregation-mode prefill` or `decode` |
+| Tool-call and reasoning parsers, namespace, endpoint types | Sidecar, as flags or `DYN_*` variables | `--dyn-tool-call-parser`, `--dyn-reasoning-parser`, `--endpoint-types` |
+| Routing and request migration | Frontend | `DYN_ROUTER_MODE=kv`, `--migration-limit` |
+
+Dynamo parses tool calls and reasoning in the frontend. With vLLM, keep the
+engine's parser off (`--reasoning-parser none`) and set the Dynamo parser on
+the sidecar.
 
 ## Topologies
 

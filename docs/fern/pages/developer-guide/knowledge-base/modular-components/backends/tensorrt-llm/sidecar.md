@@ -7,10 +7,6 @@ title: TensorRT-LLM Sidecar
 subtitle: Run Dynamo beside a TensorRT-LLM engine through its OpenEngine gRPC API.
 ---
 
-> [!WARNING]
-> **Experimental.** The sidecars and their deployment examples are
-> experimental. Manifests, flags, and behavior may change without notice.
-
 `dynamo-trtllm-sidecar` connects a Dynamo worker to TensorRT-LLM's OpenEngine
 gRPC server. See [Sidecar Backends](../../../concepts/system-architecture/sidecar-backends.md)
 for the architecture.

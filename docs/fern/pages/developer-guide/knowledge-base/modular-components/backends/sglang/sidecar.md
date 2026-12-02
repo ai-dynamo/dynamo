@@ -7,10 +7,6 @@ title: SGLang Sidecar
 subtitle: Run Dynamo beside SGLang's Rust server through native gRPC.
 ---
 
-> [!WARNING]
-> **Experimental.** The sidecars and their deployment examples are
-> experimental. Manifests, flags, and behavior may change without notice.
-
 `dynamo-sglang-sidecar` connects a Dynamo worker to SGLang's Rust server
 (`SGLANG_RUST_SERVER=1`, SGLang v0.5.23 or later) through its native gRPC
 service, `sglang.api.v1`. See

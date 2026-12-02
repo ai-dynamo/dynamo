@@ -7,10 +7,6 @@ title: vLLM Sidecar
 subtitle: Run Dynamo beside a stock vLLM engine through native gRPC.
 ---
 
-> [!WARNING]
-> **Experimental.** The sidecars and their deployment examples are
-> experimental. Manifests, flags, and behavior may change without notice.
-
 `dynamo-vllm-sidecar` connects a Dynamo worker to vLLM's native gRPC server
 (`vllm-rs`). See [Sidecar Backends](../../../concepts/system-architecture/sidecar-backends.md)
 for the architecture.
