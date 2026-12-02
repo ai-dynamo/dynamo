@@ -402,6 +402,12 @@ fn tool_content_part_as_user(
 
 type MediaInfo = (&'static str, Option<url::Url>, Option<String>);
 
+/// The watch of per-worker runtime configs. `dynamo-state-sync` names the same type
+/// `RuntimeConfigWatch`; this crate spells it out so it does not depend on that crate.
+type RuntimeConfigWatch = tokio::sync::watch::Receiver<
+    HashMap<u64, dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig>,
+>;
+
 enum MultimodalContentPart<'a> {
     User(&'a ChatCompletionRequestUserMessageContentPart),
     Tool(&'a ChatCompletionRequestToolMessageContentPart),
@@ -2149,11 +2155,7 @@ pub struct OpenAIPreprocessor {
     /// Per-model runtime configuration propagated to response generator (e.g., reasoning/tool parser)
     runtime_config: dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
     /// Resolve grammar timing against the selected worker during mixed-version serving.
-    runtime_configs: Option<
-        tokio::sync::watch::Receiver<
-            HashMap<u64, dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig>,
-        >,
-    >,
+    runtime_configs: Option<RuntimeConfigWatch>,
     structural_tag_reasoning_boundary: structural_tag::ResolvedReasoningBoundary,
     /// KV cache block size published in the model deployment card.
     kv_cache_block_size: usize,
@@ -3045,11 +3047,7 @@ impl OpenAIPreprocessor {
         mdc: ModelDeploymentCard,
         tokenizer: dynamo_tokenizers::Tokenizer,
         speculative_prefill_cancel: Option<CancellationToken>,
-        runtime_configs: Option<
-            tokio::sync::watch::Receiver<
-                HashMap<u64, dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig>,
-            >,
-        >,
+        runtime_configs: Option<RuntimeConfigWatch>,
     ) -> Result<Arc<Self>> {
         let (PromptFormatter::OAI(formatter), prompt_tool_history) =
             prompt_formatter_with_history_from_mdc(&mdc)?;
@@ -3132,9 +3130,7 @@ impl OpenAIPreprocessor {
         formatter: Arc<dyn OAIPromptFormatter>,
         tokenizer: dynamo_tokenizers::Tokenizer,
         speculative_prefill_cancel: Option<CancellationToken>,
-        runtime_configs: tokio::sync::watch::Receiver<
-            HashMap<u64, dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig>,
-        >,
+        runtime_configs: RuntimeConfigWatch,
     ) -> Result<Arc<Self>> {
         Self::new_with_parts_inner(
             mdc,
@@ -3158,11 +3154,7 @@ impl OpenAIPreprocessor {
         embedding_tokenizers: Option<EmbeddingTokenizerState>,
         speculative_prefill_cancel: Option<CancellationToken>,
         chat_pipeline: bool,
-        runtime_configs: Option<
-            tokio::sync::watch::Receiver<
-                HashMap<u64, dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig>,
-            >,
-        >,
+        runtime_configs: Option<RuntimeConfigWatch>,
     ) -> Result<Arc<Self>> {
         let validate_chat_parsers = chat_pipeline && mdc.model_type.supports_chat();
         use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
