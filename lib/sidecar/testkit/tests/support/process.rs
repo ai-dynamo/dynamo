@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dynamo_backend_common::{DisaggregationMode, LLMEngineOutput, PreprocessedRequest};
-use dynamo_llm::discovery::ModelWatcher;
+use dynamo_discovery::ModelWatcher;
 use dynamo_llm::http::service::service_v2::HttpService;
-use dynamo_llm::namespace::NamespaceFilter;
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_model_card::router_config::RouterConfig;
 use dynamo_runtime::component::Endpoint;
 use dynamo_runtime::discovery::{DiscoveryInstance, DiscoveryQuery};
 use dynamo_runtime::distributed::{DiscoveryBackend, DistributedConfig};
+use dynamo_runtime::namespace::NamespaceFilter;
 use dynamo_runtime::pipeline::{AsyncEngine, Context, ManyOut, PushRouter, RouterMode};
 use dynamo_runtime::protocols::annotated::Annotated;
 use dynamo_runtime::storage::kv::Selector;
@@ -135,7 +135,7 @@ impl Environment {
             Router::from_client_with_options(
                 client,
                 RouterMode::RoundRobin,
-                dynamo_llm::kv_router::plugins::push_router_options(),
+                dynamo_router_host::plugins::push_router_options(),
             )
             .await
             .unwrap(),

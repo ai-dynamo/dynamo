@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use dynamo_backend_common::DisaggregationMode;
 use dynamo_backend_common::direct::{DirectEngineOptions, DirectEngineSpec, serve_direct_engines};
-use dynamo_llm::worker_type::WorkerType;
+use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::pipeline::RouterMode;
 use dynamo_sglang::direct::direct_engine_factory;
 use dynamo_sidecar_testkit::{bounded, control::Controller};

@@ -4,13 +4,12 @@
 //! Router plugins Dynamo ships.
 //!
 //! Routing hosts always link the default through `default_registry`. The optional custom catalog
-//! adds the named default, `kvcr` with its `kv_fetch` hint policy, two-tier, and ThunderAgent
+//! adds the named default, `kvcr`, two-tier, and ThunderAgent
 //! providers through `register`. The default itself uses the same public candidate inputs and scorer/picker
 //! dispatch as external policies. Sequence tracking, eligibility, and admission remain in
 //! dynamo-kv-router.
 
 mod default;
-pub mod kv_fetch;
 mod output_length;
 pub mod router_modes;
 mod sticky_min_load;
@@ -48,8 +47,8 @@ use dynamo_kv_router::plugins::*;
 /// than overriding it.
 pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginRegistryError> {
     default::register(registry)?;
-    // kv_fetch names kvcr as a host, where it is on by default, so it registers with it.
-    kv_fetch::register(registry)?;
+    // The router's built-in hints run under kvcr by default, so they register with it.
+    registry.register_builtin_hint_policies()?;
     sticky_min_load::register(registry)?;
     two_tier_cost_fn::register(registry)?;
     thunderagent::register(registry)?;
@@ -203,9 +202,9 @@ worker_selection:
 "#,
             ))
             .unwrap();
-        assert_eq!(resolved.names(WorkerType::Prefill), [kv_fetch::POLICY_TYPE]);
+        assert_eq!(resolved.names(WorkerType::Prefill), ["kv_fetch"]);
         assert!(!resolved.uses_defaults(WorkerType::Prefill));
-        assert_eq!(resolved.names(WorkerType::Decode), [kv_fetch::POLICY_TYPE]);
+        assert_eq!(resolved.names(WorkerType::Decode), ["kv_fetch"]);
         assert!(resolved.uses_defaults(WorkerType::Decode));
         assert!(resolved.names(WorkerType::Aggregated).is_empty());
         assert!(resolved.names(WorkerType::Encode).is_empty());
@@ -216,7 +215,7 @@ worker_selection:
                 "worker_selection:\n  prefill:\n    type: dynamo-default-cost-fn\n    hints:\n      - type: kv_fetch\n",
             ))
             .unwrap();
-        assert_eq!(listed.names(WorkerType::Prefill), [kv_fetch::POLICY_TYPE]);
+        assert_eq!(listed.names(WorkerType::Prefill), ["kv_fetch"]);
         assert!(!listed.uses_defaults(WorkerType::Prefill));
 
         for parameters in ["{min_additional_blocks: 0}", "{min_blocks: 2}"] {
