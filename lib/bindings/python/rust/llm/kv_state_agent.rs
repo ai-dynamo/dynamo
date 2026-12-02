@@ -58,7 +58,7 @@ impl KvStateAgentHost {
     fn status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.started()?;
         crate::future_into_py(py, async move {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 pythonize::pythonize(py, inner.status().as_ref())
                     .map(|value| value.unbind())
                     .map_err(to_pyerr)
@@ -97,7 +97,7 @@ struct AttachmentDescriptorInput {
     indexer_domain_id: String,
     kv_block_size: u32,
     #[serde(default)]
-    ingress_protocol: Option<llm_rs::discovery::kv_state_agent::KvStateIngressProtocol>,
+    ingress_protocol: Option<dynamo_state_sync::membership::kv_state_agent::KvStateIngressProtocol>,
     raw_zmq_endpoint: String,
     #[serde(default)]
     raw_topic: String,
@@ -107,6 +107,8 @@ struct AttachmentDescriptorInput {
     video_token_id: Option<u32>,
     #[serde(default)]
     engine_owned_mm_identity: bool,
+    #[serde(default)]
+    process_local_inventory: bool,
     #[serde(default)]
     router_hint_source: Option<dynamo_kv_indexer::host::RouterHintSourceMetadata>,
 }
@@ -138,13 +140,14 @@ impl KvStateAttachmentOwner {
                     indexer_domain_id: input.indexer_domain_id.parse()?,
                     kv_block_size: input.kv_block_size,
                     ingress_protocol: input.ingress_protocol.unwrap_or(
-                        llm_rs::discovery::kv_state_agent::KvStateIngressProtocol::VllmResidencyV1,
+                        dynamo_state_sync::membership::kv_state_agent::KvStateIngressProtocol::VllmResidencyV1,
                     ),
                     raw_zmq_endpoint: input.raw_zmq_endpoint,
                     raw_topic: input.raw_topic,
                     image_token_id: input.image_token_id,
                     video_token_id: input.video_token_id,
                     engine_owned_mm_identity: input.engine_owned_mm_identity,
+                    process_local_inventory: input.process_local_inventory,
                     router_hint_source: input.router_hint_source,
                 })
             })
