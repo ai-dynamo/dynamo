@@ -1042,7 +1042,7 @@ class HandlerBase(BaseGenerativeHandler):
         # prefill / decode / aggregated all run through here, so one pair of
         # request-scoped NVTX ranges covers every role. Built inside the try so a
         # failure cannot skip _mark_request_finished(); arguments only when enabled.
-        nvtx_stages = _nvtx.NO_STAGES
+        nvtx_stages: Any = _nvtx.NO_STAGES
         try:
             if _nvtx.REQUEST_ENABLED:
                 nvtx_stages = _nvtx.handler_stages(
