@@ -102,12 +102,10 @@ def test_offline_planner_imports_and_constant_predictor_without_optional_deps():
             enable_throughput_scaling=False,
         )
 
-        # ConstantPredictor needs no optional forecasting libraries.
         const = ConstantPredictor(cfg)
         const.add_data_point(12.5)
         assert const.predict_next() == 12.5
 
-        # Forecasting predictors fail fast with clear ModuleNotFoundError.
         for cls, expected_pkg in (
             (ARIMAPredictor, "pmdarima"),
             (ProphetPredictor, "pandas"),
@@ -120,7 +118,6 @@ def test_offline_planner_imports_and_constant_predictor_without_optional_deps():
             else:
                 raise AssertionError(f"{cls} should fail without {expected_pkg}")
 
-        # Metrics works; PrometheusAPIClient fails cleanly when constructed.
         m = Metrics(ttft=10.0, itl=5.0, num_req=4.0, isl=100.0, osl=20.0, request_duration=1.0)
         assert m.is_valid()
         try:
@@ -130,7 +127,6 @@ def test_offline_planner_imports_and_constant_predictor_without_optional_deps():
         else:
             raise AssertionError("PrometheusAPIClient should fail without prometheus_api_client")
 
-        # DiagnosticsRecorder constructs cleanly; HTML rendering fails cleanly without plotly.
         rec = DiagnosticsRecorder(config=cfg)
         try:
             rec._build_report_html([TickSnapshot(timestamp_s=1.0)])
@@ -252,14 +248,6 @@ def test_optional_dependency_guards_in_process(monkeypatch):
     recorder = diagnostics_module.DiagnosticsRecorder(config=cfg)
     with pytest.raises(ModuleNotFoundError, match="plotly"):
         recorder._build_report_html([diagnostics_module.TickSnapshot(timestamp_s=1.0)])
-
-    monkeypatch.setattr(predictors_module, "pmdarima", None)
-    with pytest.raises(ModuleNotFoundError, match="pmdarima"):
-        predictors_module.ARIMAPredictor(cfg)
-
-    monkeypatch.setattr(predictors_module, "pd", None)
-    with pytest.raises(ModuleNotFoundError, match="pandas"):
-        predictors_module.ProphetPredictor(cfg)
 
     monkeypatch.setattr(predictors_module, "pd", MagicMock())
     monkeypatch.setattr(predictors_module, "Prophet", None)
