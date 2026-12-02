@@ -204,12 +204,22 @@ class PrefillHandler(HandlerBase):
 
         # Normal flow: Generate the prefill response locally with embeddings
         response_count = 0
+        bootstrap_sent = False
         async for res in self.generate_locally(
             request, context, embeddings_tensor, ep_disaggregated_params
         ):
-            response_count += 1
-            if response_count > 1:
-                raise ValueError("Prefill response should be generated only once.")
+            # Generation-first (DYN_TRTLLM_GEN_FIRST): one bootstrap output may
+            # precede the context response; the engine still answers once.
+            if (
+                not bootstrap_sent
+                and response_count == 0
+                and self._is_gen_first_bootstrap_output(res)
+            ):
+                bootstrap_sent = True
+            else:
+                response_count += 1
+                if response_count > 1:
+                    raise ValueError("Prefill response should be generated only once.")
 
             if context.is_stopped() or context.is_killed():
                 return

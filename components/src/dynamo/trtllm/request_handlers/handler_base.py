@@ -36,6 +36,11 @@ from tensorrt_llm.llmapi.llm import SamplingParams
 from tensorrt_llm.llmapi.llm_args import WaitingQueuePolicy
 
 try:
+    from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+except ImportError:  # TRT-LLM builds without generation-first scheduling
+    DisaggScheduleStyle = None  # type: ignore[assignment,misc]
+
+try:
     from tensorrt_llm.llmapi.llm import PreprocessedInputs
 except ImportError:  # older TRT-LLM
     PreprocessedInputs = None
@@ -96,6 +101,33 @@ logger = logging.getLogger(__name__)
 _decode_token_cap_warned = False
 
 BYPASS_REMOTE_PREFILL_ANNOTATION = "x-bypass-remote-prefill"
+
+# Generation-first disaggregated handoff (opt-in). The prefill worker yields a
+# bootstrap output (host, port, room) right after it submits the context-only
+# request, so the frontend's PrefillRouter dispatches the decode leg while the
+# context step runs (the route SGLang already uses); the decode worker then
+# builds generation-only params from `bootstrap_info` and TRT-LLM's
+# generation-first transfer pulls the KV and the first tokens from the context
+# worker's info endpoint. Off by default; read once per worker.
+GEN_FIRST_ENV = "DYN_TRTLLM_GEN_FIRST"
+_GEN_FIRST_LOG_EVERY = 1024
+
+
+def _gen_first_requested() -> bool:
+    return os.environ.get(GEN_FIRST_ENV, "0").strip().lower() in ("1", "true", "on")
+
+
+def _split_ctx_info_endpoint(endpoint: Any) -> tuple[str, int]:
+    """Split TRT-LLM's context info endpoint ("tcp://host:port") into host and port."""
+    if isinstance(endpoint, (list, tuple)):
+        endpoint = endpoint[0] if endpoint else None
+    if not isinstance(endpoint, str) or not endpoint.startswith("tcp://"):
+        raise ValueError(f"context info endpoint is not tcp://host:port: {endpoint!r}")
+    host, port_text = endpoint[len("tcp://") :].rsplit(":", 1)
+    port = int(port_text)
+    if not host or not 0 < port < 65536:
+        raise ValueError(f"context info endpoint is not tcp://host:port: {endpoint!r}")
+    return host, port
 
 
 @functools.lru_cache(maxsize=1)
@@ -326,6 +358,11 @@ class HandlerBase(BaseGenerativeHandler):
     across all generative handlers (LLM, video, image).
     """
 
+    # Generation-first handoff state (DYN_TRTLLM_GEN_FIRST); off unless
+    # _init_gen_first() engages it.
+    _gen_first_decode: bool = False
+    _gen_first_bootstrap: Optional[tuple[str, int]] = None
+
     def __init__(self, config: RequestHandlerConfig):
         self.engine = config.engine
         self.default_sampling_params = config.default_sampling_params
@@ -366,6 +403,126 @@ class HandlerBase(BaseGenerativeHandler):
         self._no_inflight_requests.set()
         self._pause_controller = TRTLLMEnginePauseController(config.engine)
         self._reject_new_requests = False
+        # Generation-first handoff (DYN_TRTLLM_GEN_FIRST). Prefill: the context
+        # info endpoint as (host, port), or None when the handoff is off.
+        self._gen_first_decode = False
+        self._gen_first_bootstrap: Optional[tuple[str, int]] = None
+        self._gen_first_counts = {"bootstrap": 0, "context_first": 0}
+        self._gen_first_logged_decode = False
+        if _gen_first_requested():
+            self._init_gen_first()
+
+    def _init_gen_first(self) -> None:
+        mode = self.disaggregation_mode
+        if mode not in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE):
+            return
+        if DisaggScheduleStyle is None:
+            logging.warning(
+                "%s declined on %s: this TensorRT-LLM has no DisaggScheduleStyle",
+                GEN_FIRST_ENV,
+                mode.value,
+            )
+            return
+        if mode == DisaggregationMode.DECODE:
+            self._gen_first_decode = True
+            logging.info(
+                "%s engaged on decode: generation-only params from bootstrap_info",
+                GEN_FIRST_ENV,
+            )
+            return
+        try:
+            # One blocking RPC at start-up; the endpoint is fixed for the
+            # worker's lifetime (KvCacheTransceiver.get_disaggregated_params).
+            params = self.engine.llm.disaggregated_params or {}
+            self._gen_first_bootstrap = _split_ctx_info_endpoint(
+                params.get("ctx_info_endpoint")
+            )
+        except Exception as e:
+            logging.warning(
+                "%s declined on prefill (requests stay context-first): %s",
+                GEN_FIRST_ENV,
+                e,
+            )
+            return
+        logging.info(
+            "%s engaged on prefill: bootstrap endpoint tcp://%s:%d",
+            GEN_FIRST_ENV,
+            *self._gen_first_bootstrap,
+        )
+
+    def _count_gen_first(self, key: str) -> None:
+        counts = self._gen_first_counts
+        counts[key] += 1
+        if (counts["bootstrap"] + counts["context_first"]) % _GEN_FIRST_LOG_EVERY == 0:
+            logging.info(
+                "[gen-first] %s handoffs: bootstrap=%d context_first=%d",
+                self.disaggregation_mode.value,
+                counts["bootstrap"],
+                counts["context_first"],
+            )
+
+    def _gen_first_bootstrap_output(self, disaggregated_params: Any) -> Optional[dict]:
+        """The early prefill output that lets the frontend dispatch decode now.
+
+        Shape required by the frontend's PrefillRouter: bootstrap_host,
+        bootstrap_port and bootstrap_room in disaggregated_params, a non-null
+        ctx_request_id for a context_only handoff, and no finish_reason (not
+        terminal). bootstrap_room is the request's disagg_request_id, the id the
+        context engine runs the request under.
+        """
+        if (
+            self._gen_first_bootstrap is None
+            or disaggregated_params is None
+            or disaggregated_params.request_type != "context_only"
+            or disaggregated_params.schedule_style
+            != DisaggScheduleStyle.GENERATION_FIRST
+            or disaggregated_params.disagg_request_id is None
+        ):
+            return None
+        host, port = self._gen_first_bootstrap
+        room = int(disaggregated_params.disagg_request_id)
+        return {
+            "token_ids": [],
+            "disaggregated_params": {
+                "bootstrap_host": host,
+                "bootstrap_port": port,
+                "bootstrap_room": room,
+                "ctx_request_id": room,
+                "request_type": "context_only",
+            },
+        }
+
+    def _is_gen_first_bootstrap_output(self, res: Any) -> bool:
+        if self._gen_first_bootstrap is None or not isinstance(res, dict):
+            return False
+        params = res.get("disaggregated_params")
+        return (
+            "finish_reason" not in res
+            and not res.get("token_ids")
+            and isinstance(params, dict)
+            and "bootstrap_room" in params
+        )
+
+    def _gen_first_decode_params(self, bootstrap_info: dict) -> Any:
+        """Generation-only params for a decode leg dispatched from bootstrap_info."""
+        host = bootstrap_info.get("bootstrap_host")
+        port = int(bootstrap_info["bootstrap_port"])
+        room = int(bootstrap_info["bootstrap_room"])
+        if not isinstance(host, str) or not host or not 0 < port < 65536:
+            raise ValueError(f"invalid bootstrap_info for decode: {bootstrap_info!r}")
+        if not 0 <= room < (1 << 64):
+            raise ValueError(f"invalid bootstrap_room for decode: {room}")
+        if not self._gen_first_logged_decode:
+            self._gen_first_logged_decode = True
+            logging.info("[gen-first] decode params from bootstrap_info")
+        return LlmDisaggregatedParams(
+            request_type="generation_only",
+            schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
+            ctx_request_id=room,
+            disagg_request_id=room,
+            ctx_info_endpoint=f"tcp://{host}:{port}",
+            ctx_dp_rank=None,
+        )
 
     def check_error(self, result: dict) -> bool:
         """
@@ -838,6 +995,19 @@ class HandlerBase(BaseGenerativeHandler):
                     get_compatible_global_disagg_request_id(self.disagg_machine_id)
                 )
 
+            # Generation-first handoff: text-only requests without encoder
+            # params; the bootstrap output below then hands decode the room.
+            if self._gen_first_bootstrap is not None:
+                if not ep_disaggregated_params and not self._request_has_multimodal(
+                    request
+                ):
+                    disaggregated_params.schedule_style = (
+                        DisaggScheduleStyle.GENERATION_FIRST
+                    )
+                    self._count_gen_first("bootstrap")
+                else:
+                    self._count_gen_first("context_first")
+
         # AGGREGATED (prefill_and_decode) mode with encoder disaggregation:
         # Pass the encode worker's DisaggregatedParams (containing
         # multimodal_embedding_handles) directly so TRT-LLM can import
@@ -866,6 +1036,19 @@ class HandlerBase(BaseGenerativeHandler):
                 disaggregated_params.orig_elapsed_s = elapsed_s
             # For full EPD flow, make decoded params available to multimodal processor
             ep_disaggregated_params = disaggregated_params
+            if self._gen_first_decode:
+                self._count_gen_first("context_first")
+        elif (
+            self._gen_first_decode
+            and self.disaggregation_mode == DisaggregationMode.DECODE
+            and request.get("bootstrap_info")
+        ):
+            # Generation-first: the frontend dispatched this leg from the
+            # prefill's bootstrap output, before the context step finished.
+            disaggregated_params = self._gen_first_decode_params(
+                request["bootstrap_info"]
+            )
+            self._count_gen_first("bootstrap")
 
         return disaggregated_params, ep_disaggregated_params, epd_metadata
 
@@ -1432,6 +1615,15 @@ class HandlerBase(BaseGenerativeHandler):
             async with self._cancellation_monitor(
                 abort_guard or generation_result, context
             ):
+                # Generation-first: hand the frontend the bootstrap now, so the
+                # decode leg is dispatched while the context step runs.
+                if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                    bootstrap_output = self._gen_first_bootstrap_output(
+                        disaggregated_params
+                    )
+                    if bootstrap_output is not None:
+                        yield bootstrap_output
+
                 async for res in generation_result:
                     # Signal first token to deferred abort guard
                     if abort_guard is not None:
