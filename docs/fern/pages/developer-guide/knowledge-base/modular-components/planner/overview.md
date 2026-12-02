@@ -10,7 +10,7 @@ It adds capacity when workers are overloaded and removes capacity when demand
 falls. This helps you balance GPU use against response latency without manually
 resizing the deployment for every traffic change.
 
-**[Get started with Planner on Kubernetes](../../../../kubernetes/auto-deployment/auto-deploy-with-dgdr.md#enable-the-planner-for-runtime-autoscaling)**
+**[Get started with Planner on Kubernetes](../../../../kubernetes/auto-deployment/planner-get-started.mdx)**
 using built-in autoscaling, a bounded GPU budget, and one model.
 
 ## What Planner changes
@@ -55,7 +55,7 @@ your workload before relying on a policy.
 
 | Your goal | Planner capability | Where to start |
 |---|---|---|
-| Add and remove workers as demand changes | Built-in replica autoscaling for a configured worker topology | [Get started](../../../../kubernetes/auto-deployment/auto-deploy-with-dgdr.md#enable-the-planner-for-runtime-autoscaling) |
+| Add and remove workers as demand changes | Built-in replica autoscaling for a configured worker topology | [Get started](../../../../kubernetes/auto-deployment/planner-get-started.mdx) |
 | Scale toward specific response-latency targets | Model-based sizing with the `sla` target | [Tune the Planner](../../../../kubernetes/auto-deployment/dynamo-planner.mdx) |
 | Revisit router and scaling settings as traffic changes | **Experimental** periodic retune; live retune is restricted to development clusters | [Periodic Retune](planner-guide.md#periodic-retune-experimental) |
 | Coordinate scaling across deployments | GlobalPlanner receives local scaling requests and applies shared policy | [Global Planner Guide](global-planner-guide.md) |
@@ -67,7 +67,7 @@ composition and its limitations.
 
 ## Quick Start
 
-Use [Get Started with Planner](../../../../kubernetes/auto-deployment/auto-deploy-with-dgdr.md#enable-the-planner-for-runtime-autoscaling)
+Use [Get Started with Planner](../../../../kubernetes/auto-deployment/planner-get-started.mdx)
 for a complete Kubernetes deployment and verification workflow. It starts with
 built-in autoscaling; SLA modeling and custom policies can follow after you have
 observed the first deployment.

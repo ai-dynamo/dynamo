@@ -205,6 +205,9 @@ kubectl create secret generic hf-token-secret \
 
 <Step title="Enable the Planner for runtime autoscaling">
 
+For a complete first deployment with a GPU budget and verification commands, follow
+[Get Started with Planner](planner-get-started.mdx).
+
 The **Planner** provides runtime autoscaling for disaggregated deployments: it adjusts prefill and decode replica counts to meet your SLA targets as traffic fluctuates. Enable it by setting `features.planner` to a PlannerConfig; DGDR passes the object through to the Planner service and generates Planner support in the final DGD.
 
 ```yaml

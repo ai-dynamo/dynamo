@@ -241,7 +241,10 @@ navigation:
             path: pages/kubernetes/auto-deployment/aisimulate-dgd.mdx
           - page: Dynamo Profiler
             path: pages/kubernetes/auto-deployment/dynamo-profiler.md
-          - page: Dynamo Planner
+          - page: Get Started with Planner
+            path: pages/kubernetes/auto-deployment/planner-get-started.mdx
+          - page: Tune the Planner
+            slug: dynamo-planner
             path: pages/kubernetes/auto-deployment/dynamo-planner.mdx
           - page: Planner Live Retune
             path: pages/kubernetes/auto-deployment/planner-live-retune.md
