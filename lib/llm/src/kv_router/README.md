@@ -138,11 +138,15 @@ hops.
 
 1. Strip any client-supplied bypass annotation: only the router may bypass remote prefill.
 2. Preview decode with `RoutingHost::preview_kv_route`: advisory, no booking, no affinity binding.
-3. The policy decides from prompt and cached tokens, plus the prefill pool's load when the
+3. With `media_requires_prefill`, uncovered or unknown media coverage keeps the request on
+   remote prefill. Coverage uses the selected DP rank's indexed primary prefix. An approximate
+   prediction or a separately reported lower-tier hit alone cannot establish coverage.
+4. The policy decides from prompt and cached tokens, plus the prefill pool's load when the
    policy needs it.
-4. If a decode busy threshold is configured, a busy or unknown decode worker vetoes the bypass.
-5. On bypass, `plan_kv_route_from_preview` admits the previewed worker (re-selected with
-   admission and pinned to it), and `dispatch_kv_plan` sends the request with the bypass
+5. If a decode busy threshold is configured, a busy or unknown decode worker vetoes the bypass.
+6. On bypass, `plan_kv_route_from_preview` admits the previewed worker (re-selected with
+   admission and pinned to its rank). Media coverage is checked against the admitted prefix
+   before `dispatch_kv_plan` sends the request with the bypass
    annotation. Otherwise the request takes the remote prefill path.
 
 A failed decision falls back to remote prefill, except for `Cancelled` and `InvalidArgument`

@@ -55,7 +55,7 @@ As a tuning starting point, we recommend choosing thresholds based on your workl
 | Flag | Default | Use |
 | --- | --- | --- |
 | `--router-conditional-disagg` | Disabled | Enables conditional disaggregation. Requires `--router-mode kv`, `--router-kv-events`, and separate prefill/decode worker pools. |
-| `--router-conditional-disagg-config` | Unset | JSON object for policy settings. Supported fields: `policy`, `eff_isl_threshold`, `eff_isl_ratio_threshold`, `prefill_busy_threshold`, and `decode_busy_threshold`. |
+| `--router-conditional-disagg-config` | Unset | JSON object for policy settings. Supported fields: `policy`, `eff_isl_threshold`, `eff_isl_ratio_threshold`, `prefill_busy_threshold`, `decode_busy_threshold`, and `media_requires_prefill`. |
 
 The config fields map to these policy settings:
 
@@ -66,6 +66,7 @@ The config fields map to these policy settings:
 | `eff_isl_ratio_threshold` | `0.7` | For `isl_bounding` and the ISL condition within `isl_or_load`, require the `effective ISL : raw ISL` ratio to be below this value. Must be in `[0.0, 1.0]`. |
 | `prefill_busy_threshold` | Unset | Sets the prefill busy threshold for `prefill_load` and `isl_or_load`. When unset, those policies inherit `--router-queue-threshold` if it is set. |
 | `decode_busy_threshold` | Unset | Decode-busy guard. When unset, the guard is disabled. When set, conditional disaggregation uses the normal remote-prefill path if the selected decode worker's projected active decode KV blocks exceed this fraction of KV capacity. If the selected decode worker does not report KV capacity, the router falls back to the normal prefill-decode disaggregation path instead. This uses router-side active decode block accounting. |
+| `media_requires_prefill` | `false` | Keep media requests on remote prefill unless the selected decode rank's indexed reusable prefix covers every media block. Missing coverage evidence, predicted cache hits, and separately reported lower-tier hits alone keep the request on remote prefill. Text-only requests follow the configured policy. |
 
 The available policies are:
 

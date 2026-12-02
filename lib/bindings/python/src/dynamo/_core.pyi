@@ -2040,6 +2040,7 @@ class KvRouterConfig:
         shared_cache_type: str = "none",
         router_predicted_ttl_secs: Optional[float] = None,
         conditional_disagg_enabled: bool = False,
+        conditional_disagg_media_requires_prefill: bool = False,
         conditional_disagg_policy: str = "isl_bounding",
         conditional_disagg_eff_isl_threshold: int = 2048,
         conditional_disagg_eff_isl_ratio_threshold: float = 0.7,
@@ -2119,6 +2120,7 @@ class KvRouterConfig:
             shared_cache_multiplier: Deprecated; set this in the default policy parameters. Omitted values use the policy default (0.5 when shared cache is enabled).
             shared_cache_type: External shared KV cache type, "none" or "hicache" (default: "none").
             conditional_disagg_enabled: Enable conditional-disagg bypass from prefill to decode (default: False).
+            conditional_disagg_media_requires_prefill: Keep media without block routing metadata on remote prefill.
             conditional_disagg_policy: Conditional-disagg policy, one of "isl_bounding", "prefill_load", or "isl_or_load" (default: "isl_bounding").
             conditional_disagg_eff_isl_threshold: For "isl_bounding" and the ISL arm of "isl_or_load", require effective ISL to be below this many tokens (default: 2048).
             conditional_disagg_eff_isl_ratio_threshold: For "isl_bounding" and the ISL arm of "isl_or_load", require effective ISL / raw ISL to be below this value (default: 0.7).

@@ -460,11 +460,19 @@ pub(super) enum FindBestMatchAdmission {
 pub struct AdmittedFindBestMatchOutcome {
     pub(super) outcome: FindBestMatchOutcome,
     pub(super) booking: Option<BookingHandle>,
+    cache_prefix: Option<CachePrefix>,
     /// The selected worker's scheduler-load snapshot; set only by advisory
     /// probes (`FindBestMatchAdmission::WithoutAdmission`), which never book.
     pub(super) advisory_load: Option<dynamo_scheduler::host::AdvisoryWorkerLoad>,
     /// Set by the request classifier; replaces the request's `priority` on dispatch.
     pub(super) backend_priority: Option<i32>,
+}
+
+/// Indexed prefix evidence for planning, independent of cache scoring weights.
+#[derive(Clone, Copy, Debug)]
+struct CachePrefix {
+    primary_blocks: u32,
+    possible_local_blocks: u32,
 }
 
 impl AdmittedFindBestMatchOutcome {
@@ -1484,6 +1492,7 @@ impl KvRouter {
                 return Ok(AdmittedFindBestMatchOutcome {
                     outcome: FindBestMatchOutcome::QueueRejected { rejection },
                     booking: None,
+                    cache_prefix: None,
                     advisory_load: None,
                     backend_priority: None,
                 });
@@ -1576,6 +1585,28 @@ impl KvRouter {
             None
         };
         let overlap_blocks = response.effective_overlap_blocks.round() as u32;
+        let tiers = &response.selected_worker_tiers;
+        // Approximate overlap predicts reuse from routing decisions. It does not
+        // provide residency evidence. The primary tier can include native host
+        // reuse for backends whose events report a combined view (TensorRT-LLM).
+        let cache_prefix = if self.kv_router_config.use_kv_events
+            && !matches!(self.indexer, Indexer::None)
+            && !self.indexer.records_routing_decisions()
+            && !needs_uncached_prefill
+        {
+            tiers
+                .dp_device_blocks
+                .binary_search_by_key(&response.best_worker.dp_rank, |&(rank, _)| rank)
+                .ok()
+                .map(|index| CachePrefix {
+                    primary_blocks: tiers.dp_device_blocks[index].1,
+                    // This is a worker-wide upper bound. It can only make a
+                    // primary-tier miss inconclusive, never authorize a bypass.
+                    possible_local_blocks: tiers.disk_blocks,
+                })
+        } else {
+            None
+        };
 
         // Routing metrics stay scoped to requests admitted by this call.
         if is_admitted_routing {
@@ -1628,6 +1659,7 @@ impl KvRouter {
                 kv_hint,
             },
             booking,
+            cache_prefix,
             advisory_load,
             backend_priority,
         })
