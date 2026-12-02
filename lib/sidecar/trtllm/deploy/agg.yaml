@@ -37,7 +37,7 @@ spec:
         containers:
         # Dynamo frontend; operator adds the command.
         - name: main
-          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.7.0
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.7.1
   - name: TRTLLMWorker
     type: worker
     replicas: 1
@@ -144,7 +144,7 @@ spec:
         initContainers:
         # Dynamo runtime starts first and receives discovery env and probes.
         - name: runtime
-          image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.7.0
+          image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.7.1
           restartPolicy: Always
           command:
           - python3
