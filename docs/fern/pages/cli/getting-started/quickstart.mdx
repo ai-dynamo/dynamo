@@ -13,26 +13,7 @@ import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
 
 {/* Looking for the project README? See /README.md at the repo root: https://github.com/ai-dynamo/dynamo/blob/main/README.md */}
 
-## Choose Your Path
-
-<CardGroup cols={4}>
-  <Card title="Quickstart" icon="regular bolt" href="quickstart.mdx">
-    You're here. Container fast path.
-  </Card>
-  <Card title="Local Installation" icon="regular laptop-code" href="../installation/install-dynamo.mdx">
-    Full walkthrough — PyPI, configuration.
-  </Card>
-  <Card title="Kubernetes" icon="regular cubes" href="../../kubernetes/model-deployment/introduction.mdx">
-    Kubernetes-native production path.
-  </Card>
-  <Card title="Build from Source" icon="regular code-branch" href="../../developer-guide/advanced-customizations/building-from-source.md">
-    For contributors against `main`.
-  </Card>
-</CardGroup>
-
-<Note>
-Dynamo is backend-agnostic and Kubernetes-native without being Kubernetes-only. Use this container path to try the same frontend/router/worker stack locally; use the Kubernetes path when you want the operator, CRDs, Gateway API integration, autoscaling, scheduling, and cluster lifecycle management.
-</Note>
+This page runs Dynamo from a container. To install the wheels with pip instead, see [Local Installation](../installation/install-dynamo.mdx). To build from `main`, see [Building from Source](../../developer-guide/advanced-customizations/building-from-source.md).
 
 ## Run Dynamo Locally
 
@@ -121,7 +102,7 @@ Dynamo is backend-agnostic and Kubernetes-native without being Kubernetes-only. 
 
 ## Dive Deeper
 
-Pick a full install path from the [four options above](#choose-your-path), or explore how Dynamo works under the hood:
+Explore how Dynamo works under the hood:
 
 <CardGroup cols={2}>
   <Card title="Architecture" icon="regular sitemap" href="../../developer-guide/knowledge-base/overview.md">

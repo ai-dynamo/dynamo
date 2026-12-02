@@ -11,26 +11,7 @@ import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
 
 {/* Looking for the project README? See /README.md at the repo root: https://github.com/ai-dynamo/dynamo/blob/main/README.md */}
 
-## 选择你的路径
-
-<CardGroup cols={4}>
-  <Card title="快速开始" icon="regular bolt" href="quickstart.mdx">
-    你在这里。容器快速路径。
-  </Card>
-  <Card title="本地安装" icon="regular laptop-code" href="../installation/install-dynamo.mdx">
-    完整演练 — PyPI、配置。
-  </Card>
-  <Card title="Kubernetes" icon="regular cubes" href="../../../../../pages/kubernetes/model-deployment/introduction.mdx">
-    生产级多节点集群。
-  </Card>
-  <Card title="从源码构建" icon="regular code-branch" href="../../developer-guide/advanced-customizations/building-from-source.md">
-    面向基于 `main` 的贡献者。
-  </Card>
-</CardGroup>
-
-<Note>
-Dynamo 与后端无关 — 每种安装路径都适用于 **SGLang**、**TensorRT-LLM** 和 **vLLM**。选择适合你环境的安装路径，然后选择后端。
-</Note>
+本页通过容器运行 Dynamo。如需改用 pip 安装 wheel，请参阅[本地安装](../installation/install-dynamo.mdx)。如需基于 `main` 构建，请参阅[从源码构建](../../developer-guide/advanced-customizations/building-from-source.md)。
 
 ## 拉取容器
 
@@ -146,7 +127,7 @@ curl localhost:8000/v1/chat/completions \
 
 ## 深入了解
 
-从[上面的四个选项](#选择你的路径)中选择一条完整安装路径，或探索 Dynamo 底层的工作原理：
+探索 Dynamo 底层的工作原理：
 
 <CardGroup cols={2}>
   <Card title="架构" icon="regular sitemap" href="../../developer-guide/knowledge-base/overview.md">
