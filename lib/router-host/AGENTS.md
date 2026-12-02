@@ -8,7 +8,7 @@
 - **No re-exports.** Hosts (`dynamo-llm`, Python bindings, Runtime EPP) import `dynamo_router_host` directly; `dynamo-llm` does not re-export it.
 - **Contracts.** Preserve selection, booking/release ordering, cancellation budgets, session affinity, migration, and hop activation semantics across refactors. Prometheus metric names/labels, log message text, and environment variables defined here are operational contracts.
 - **Log targets.** Module-path log statements report `dynamo_router_host::...` (the crate root logs as `dynamo_router_host`). Use `DYN_LOG=dynamo_router_host=debug` for `[ROUTING]` diagnostics.
-- **Features.** `testing` exports `metrics::test_fixtures` and the test-only `target_endpoint_id` hooks for `dynamo-llm`'s tests; enable it only from `[dev-dependencies]`.
+- **Features.** `testing` exports the test-only `target_endpoint_id` hooks for `dynamo-discovery`'s tests; enable it only from `[dev-dependencies]`.
 - **Tests.** Several tests start an in-memory distributed runtime and bind local ports; rerun a failing one alone before treating it as a regression.
 
 ## Test

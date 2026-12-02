@@ -151,8 +151,6 @@ rmp-serde = "1.3"
 dynamo-backend-common = { workspace = true, features = ["testing"] }
 dynamo-frontend-protocols = { workspace = true, features = ["testing"] }
 dynamo-preprocessor = { workspace = true, features = ["testing"] }
-dynamo-state-sync = { workspace = true, features = ["testing"] }
-dynamo-router-host = { workspace = true, features = ["testing"] }
 dynamo-lora = { workspace = true, features = ["testing"] }
 dynamo-kv-router = { workspace = true, features = ["testing"] }
 dynamo-runtime = { workspace = true, features = ["testing"] }

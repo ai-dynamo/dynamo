@@ -15,7 +15,8 @@ repository.workspace = true
 # Pull-only stats and snapshots of the worker query client, for the CKF Relay.
 # dynamo-pool-relay forwards its own ckf-diagnostics feature here.
 ckf-diagnostics = []
-# Exports the test fixtures and test-only handles that dynamo-llm's tests reuse.
+# Exports the test fixtures and test-only handles that the tests of dynamo-router-host,
+# dynamo-discovery, and dynamo-pool-relay reuse.
 testing = []
 
 [dependencies]
