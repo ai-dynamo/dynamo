@@ -21,6 +21,8 @@ It assumes you have already checked [when to share a GPU](when-to-share-a-gpu.md
 
 You don't need root. A single-user MPS daemon, its servers, its namespaces, and its clients all run as your own user.
 
+Run every step in one shell and from one directory. Later steps reuse the `CUDA_MPS_PIPE_DIRECTORY` setting from step 1 and the `serve` function from step 3, and step 5 writes its files to the current directory.
+
 <Steps toc={true}>
 <Step title="Start MPS on one GPU" id="start-mps-on-one-gpu">
 
@@ -149,7 +151,15 @@ serve neighbor neighbor 8002 0.38
 - **`--gpu-memory-utilization`** is a fraction of the whole GPU, so set it below the namespace's cap divided by the GPU's memory: 24 GiB ÷ 95.6 GiB is 0.25, and `0.22` leaves room for the CUDA context. The neighbor's 40 GiB cap gives 0.42, and `0.38` leaves the same room.
 - **`--no-enable-prefix-caching`** makes every request compute its full input, so the measurements don't depend on what the cache happens to hold.
 
-When both answer on `/v1/models`, check that each engine runs at its namespace's share. `docker exec` inherits the container's pipe directory, so the check runs in the same namespace:
+Each engine takes two to three minutes to start. Wait until both answer on `/v1/models`:
+
+```bash
+for port in 8001 8002; do
+  until curl -sf "http://127.0.0.1:$port/v1/models" > /dev/null; do sleep 5; done
+done
+```
+
+Then check that each engine runs at its namespace's share. `docker exec` inherits the container's pipe directory, so the check runs in the same namespace:
 
 ```bash
 docker exec model-a  python3 -c "import torch; print(torch.cuda.get_device_properties(0).multi_processor_count)"
@@ -195,49 +205,85 @@ Round the total up, and record it as the model's memory request. The example on 
 
 The compute share is the smallest share of the SMs at which the model still meets its latency targets at its expected traffic. Instead of load-testing one share at a time, measure how the engine's speed changes with its share once, then work out which shares meet the targets.
 
-1. **Measure the forward-pass curves.** For each share on a grid, such as 0.10 to 0.75 of the GPU, measure:
-   - the time of one prefill pass at your input length;
-   - the time of one decode step at batch sizes 1 to 32;
+This method is for models with low request rates, where a request usually finishes before the next one arrives. The load check below rejects any share at which a model's requests overlap. For a model with more traffic than that, load-test candidate shares instead, as [Benchmark GPU Fractions](benchmark-gpu-fractions.mdx) does.
+
+1. **Measure the forward-pass curves.** For each share on a grid, such as 0.10 to 0.75 of the GPU, measure with one request in flight:
+   - the time to first token (TTFT), which is close to the time of one prefill pass at your input length;
+   - the inter-token latency (ITL), which is close to the time of one decode step;
    - the memory the engine uses beyond its KV cache.
 
-   With one request in flight, the time to first token (TTFT) is close to one prefill pass, and the inter-token latency (ITL) is close to one decode step at batch 1. With `N` requests in flight, ITL is close to a decode step at batch `N`. Measure `model_a` with `vllm bench serve` at your input and output lengths, once per batch size:
+   Measure `model_a` with `vllm bench serve` at your input and output lengths. Each run adds a row to `curves.csv` with the share, the median TTFT, and the median ITL:
 
    ```bash
-   bench() {  # requests in flight, number of requests
+   echo share,prefill_ms,itl_ms > curves.csv
+   SHARE=0.25  # model_a's active thread percentage, as a fraction
+   bench() {
      docker run --rm --network=host --user "$(id -u):$(id -g)" -e HOME=/tmp \
-       -v ~/.cache/huggingface:/hf -e HF_HOME=/hf \
+       -v ~/.cache/huggingface:/hf -e HF_HOME=/hf -v "$PWD":/out \
        --entrypoint vllm vllm/vllm-openai:v0.34.0 bench serve \
        --base-url http://127.0.0.1:8001 --model Qwen/Qwen3-4B \
        --dataset-name random --random-input-len 2048 --random-output-len 256 \
-       --ignore-eos --max-concurrency "$1" --num-prompts "$2" \
-       --percentile-metrics ttft,itl --metric-percentiles 50
+       --ignore-eos --max-concurrency 1 --num-prompts 16 \
+       --percentile-metrics ttft,itl --metric-percentiles 50 \
+       --save-result --result-filename /out/bench.json
+     python3 -c 'import json, sys; r = json.load(open("bench.json")); print(sys.argv[1], round(r["median_ttft_ms"], 1), round(r["median_itl_ms"], 1), sep=",")' \
+       "$SHARE" >> curves.csv
    }
-   bench 1 16
-   bench 8 48
+   bench
    ```
 
-   Read `Median TTFT` and `Median ITL` from each run's output.
-
-   To move to the next share, stop `model_a`, change its namespace, and start it again. The neighbor keeps running:
+   To move to the next share, stop `model_a`, change its namespace, start it again, and set `SHARE` to match. The neighbor keeps running:
 
    ```bash
    docker rm -f model-a
    nvidia-cuda-mps-control -p 3 namespace set model_a --server=gpu0 --active-thread-percentage=20
    serve model-a model_a 8001 0.22
+   SHARE=0.20
+   until curl -sf http://127.0.0.1:8001/v1/models > /dev/null; do sleep 5; done
    ```
 
-   Check the new share with `docker exec` as before: at 20%, `model_a` gets 36 SMs on a 188-SM GPU. Measure once per model and GPU type, and reuse the curves for every packing decision.
+   Check the new share with `docker exec` as before: at 20%, `model_a` gets 36 SMs on a 188-SM GPU. Then run `bench` again to add the new share's row to `curves.csv`. Measure once per model and GPU type, and reuse the curves for every packing decision.
 2. **Set the targets.** For each model, write down its expected request rate `R` (from your historical traffic), its TTFT ceiling `TTFT_max` (your latency tolerance), and its ITL ceiling `ITL_max` (your interactivity tolerance).
 3. **Admit the shares that pass three checks.** A share is admitted only when it passes all three:
 
    | Check | Passes when |
    |---|---|
-   | ITL | A decode step at the model's batch size is at most `ITL_max`. |
-   | Load | The engine's load `rho`, the fraction of time it is busy serving `R`, is below 1. |
-   | Violation | The expected time until the first request misses `TTFT_max`, `tau`, is at least one hour or your own setting. |
+   | ITL | The ITL with one request in flight is at most `ITL_max`. |
+   | Load | The engine's load $$\rho$$, the fraction of time it is busy serving `R`, is below 1. |
+   | Violation | The expected time until the first request misses `TTFT_max`, $$\tau$$, is at least one hour or your own setting. |
+
+   The checks assume that requests arrive at random and independently, as a Poisson process with an average rate of `R`. Run them on every share in `curves.csv` with [`size_share.py`](https://github.com/ai-dynamo/dynamo/blob/main/examples/gpu-sharing/common/size_share.py), a single Python file with no dependencies. Pass `R` in requests per second, `TTFT_max` in seconds, and `ITL_max` in milliseconds:
+
+   ```bash
+   curl -fsSLO https://raw.githubusercontent.com/ai-dynamo/dynamo/main/examples/gpu-sharing/common/size_share.py
+   python3 size_share.py --rate 0.1 --osl 256 --ttft-max 20 --itl-max 100 --curves curves.csv
+   ```
+
+   For each share, it prints the ITL, $$\rho$$, $$\tau$$, and which checks fail, then the smallest admitted share. `--tau-min` changes the one-hour requirement, in seconds.
+
+   <details>
+   <summary>How the tool computes the checks</summary>
+
+   Where `OSL` is the output length:
+
+   | Value | Definition |
+   |---|---|
+   | $$T_p$$ | The time to prefill one request: the share's `prefill_ms`. |
+   | $$F_d$$ | The time of one decode step: the share's `itl_ms`. |
+   | $$T_{\text{eff}}$$ | The engine time each request takes, its prefill plus its decode steps: $$T_{\text{eff}} = T_p + \text{OSL} \cdot F_d$$. Each request queued ahead of a new one delays it by $$T_{\text{eff}}$$. |
+   | $$\rho$$ | The load: $$\rho = R \cdot T_{\text{eff}}$$. Below 1, a request finishes, on average, before the next one arrives. |
+   | $$l_{\max}$$ | The longest queue a new request can wait behind and still meet `TTFT_max`: $$l_{\max} = \lfloor (\text{TTFT}_{\max} - T_p) / T_{\text{eff}} \rfloor$$. If it is negative, the share fails. |
+   | $$p(k)$$ | The probability that $$k$$ requests arrive during one $$T_{\text{eff}}$$: $$p(k) = \rho^k e^{-\rho} / k!$$, and $$p(k) = 0$$ for $$k < 0$$. |
+   | $$Q$$ | The $$(l_{\max}+1) \times (l_{\max}+1)$$ matrix of how the queue length changes from $$j$$ to $$l$$ during one $$T_{\text{eff}}$$, in which the engine finishes one request: $$Q_{j,l} = p(l - j + 1)$$ for $$l \geq 1$$; $$Q_{0,0} = p(0) + p(1)$$, $$Q_{1,0} = p(0)$$, and $$Q_{j,0} = 0$$ for $$j \geq 2$$. A queue that grows past $$l_{\max}$$ has no column, so the rows sum to less than 1. |
+   | $$\theta_1$$ | The eigenvalue of $$Q$$ with the largest absolute value. |
+   | $$\tau$$ | The expected time to the first TTFT violation: $$\tau = T_{\text{eff}} / (1 - \theta_1)$$. |
+
+   The ITL a client sees includes the time to stream each token, so it is longer than the engine's own decode step. Using it makes $$T_{\text{eff}}$$ longer and the checks stricter.
+
+   </details>
 
    The violation check is the one that usually decides. Every request queued ahead of a new one adds a full prefill to its TTFT, so a slower prefill both raises the load and lowers how many queued requests still fit within `TTFT_max`.
-4. **Take the smallest admitted share.** Read the curves only at measured points: between two measured batch sizes, use the slower value. Look for plateaus, where a larger share is no faster.
+4. **Take the smallest admitted share.** The tool checks only the shares you measured, so measure every share you might assign. Look for plateaus, where a larger share is no faster.
 
 The targets decide how many models fit. For Qwen3-4B on one RTX PRO 6000 with 2048-token inputs and 256-token outputs, at `ITL_max` = 100 ms, the procedure packs this many models per GPU:
 

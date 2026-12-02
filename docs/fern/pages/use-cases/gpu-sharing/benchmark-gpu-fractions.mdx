@@ -236,8 +236,8 @@ Overpack's predicted worst-model TTFT p99 is 16.4 s, under the 20-second target,
 | Check | Limit | Share 0.20 (optimal) | Share 0.15 (overpack) |
 |---|---|---:|---:|
 | ITL: predicted decode step | at most 100 ms | 15.0 ms, passes | 19.8 ms, passes |
-| Load: `rho` | below 1 | 0.40, passes | 0.53, passes |
-| Expected time to first TTFT violation: `tau` | at least 1 hour | 13 hours, passes | 39 minutes, **fails** |
+| Load: $$\rho$$ | below 1 | 0.40, passes | 0.53, passes |
+| Expected time to first TTFT violation: $$\tau$$ | at least 1 hour | 13 hours, passes | 39 minutes, **fails** |
 
 ITL and load are not what limit the packing. Every share from 0.10 up passes both. The limit is the violation check, and it is set by prefill. At share 0.15 a 2048-token prefill takes 415 ms, half again as long as the 269 ms it takes at 0.20, because prefill time does not fall between shares 0.10 and 0.15 (see [Measured Curves](#measured-curves)). Each request queued ahead adds a full prefill to a new request's TTFT, so the longer prefill both raises the load and lowers the number of queued requests that still fit within 20 seconds. Together, those cut the expected time to the first TTFT violation from 13 hours to 39 minutes, below the one-hour requirement.
 
