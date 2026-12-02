@@ -910,6 +910,9 @@ struct OwnerEntry {
     is_complete: Arc<AtomicBool>,
 }
 
+/// An owner a removal retired, with the registration it retired.
+type RetiredOwner = (ResidencyOwner, Arc<RwLock<OwnerPresence>>);
+
 /// What a query reads about one registered worker without taking its lock.
 #[derive(Debug, Clone)]
 struct WorkerSummary {
@@ -1133,6 +1136,9 @@ pub struct KvCacheGroupResidency {
     registry_writer: Mutex<()>,
     active: AtomicBool,
     checkpoints: Arc<CheckpointDirectory>,
+    /// Keep no directory. The table then only declares owners and answers
+    /// [`Self::dump_events`], which reads each owner's own checkpoints.
+    is_dump_only: bool,
 }
 
 impl Default for KvCacheGroupResidency {
@@ -1151,6 +1157,7 @@ impl Default for KvCacheGroupResidency {
             registry_writer: Mutex::new(()),
             active: AtomicBool::new(false),
             checkpoints,
+            is_dump_only: false,
         }
     }
 }
@@ -1158,6 +1165,16 @@ impl Default for KvCacheGroupResidency {
 impl KvCacheGroupResidency {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A table for a worker's own index. No lookup reads it: it holds the
+    /// worker's checkpoints for a dump, so it keeps no directory of who
+    /// holds which checkpoint, and its read view finds none.
+    pub fn for_dumps() -> Self {
+        Self {
+            is_dump_only: true,
+            ..Self::default()
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -1180,8 +1197,12 @@ impl KvCacheGroupResidency {
     }
 
     /// Publish an owner's checkpoint changes. If they crowded the Device
-    /// filter, start its rebuild on a thread of its own.
+    /// filter, start its rebuild on a thread of its own. A dump-only table
+    /// keeps no directory, so it publishes nothing.
     fn publish(&self, owner: ResidencyOwner, updates: Vec<(u64, u8)>, state: &OwnerPresence) {
+        if self.is_dump_only {
+            return;
+        }
         let grow = self.checkpoints.publish_counted(
             owner,
             updates,
@@ -1230,6 +1251,9 @@ impl KvCacheGroupResidency {
         previous: FxHashMap<u64, u8>,
         state: &OwnerPresence,
     ) {
+        if self.is_dump_only {
+            return;
+        }
         let mut updates = state
             .complete_checkpoints
             .iter()
@@ -1257,8 +1281,10 @@ impl KvCacheGroupResidency {
         if let Some(state) = self.owner(owner) {
             return state;
         }
-        // The same lock serializes retirement and re-registration. Old handles
-        // are marked retired before a replacement can publish any checkpoints.
+        // A removal unlists its owner under this lock, after it retired the
+        // owner and cleared its checkpoints. An owner that is still listed
+        // is returned as it is, so a replacement is created only once the
+        // old registration can publish nothing more.
         let _writer = self.registry_writer.lock();
         let current = self.registry.load_full();
         if let Some(entry) = current.owners.get(&owner) {
@@ -1407,32 +1433,75 @@ impl KvCacheGroupResidency {
     }
 
     fn retire_workers(&self, matches: impl Fn(WorkerWithDpRank) -> bool) {
-        let _writer = self.registry_writer.lock();
-        let current = self.registry.load_full();
+        let retired = self.retire_registered(matches);
         // Most removals name a worker this table never registered: a dense
-        // fleet registers none. Nothing to copy or publish then.
-        let registered = current
-            .owners
-            .keys()
-            .any(|owner| matches!(owner, ResidencyOwner::Worker(worker) if matches(*worker)));
-        if !registered {
-            return;
+        // fleet registers none. Nothing to lock, copy or publish then.
+        if !retired.is_empty() {
+            self.unlist(&retired);
         }
-        let mut next = (*current).clone();
-        next.owners.retain(|owner, entry| {
-            if matches!(owner, ResidencyOwner::Worker(worker) if matches(*worker)) {
-                let mut state = entry.state.write();
+    }
+
+    /// Retire the registered workers that match and clear their checkpoints,
+    /// each under its own lock. The registry lock is not taken: the walk
+    /// over a worker's checkpoints is the long part of a removal, and a
+    /// registration or another removal does not wait for it.
+    ///
+    /// The workers stay listed until [`Self::unlist`]. A listed owner cannot
+    /// be registered again, so nothing is published under its name while
+    /// its checkpoints are cleared; an event for it finds it retired and is
+    /// dropped, a query gives it no checkpoint credit, and it takes no
+    /// prediction.
+    fn retire_registered(&self, matches: impl Fn(WorkerWithDpRank) -> bool) -> Vec<RetiredOwner> {
+        let retired: Vec<RetiredOwner> = self
+            .registry
+            .load()
+            .owners
+            .iter()
+            .filter(
+                |(owner, _)| matches!(owner, ResidencyOwner::Worker(worker) if matches(*worker)),
+            )
+            .map(|(owner, entry)| (*owner, entry.state.clone()))
+            .collect();
+        for (owner, state) in &retired {
+            let mut state = state.write();
+            // Another removal of the same worker may have got here first.
+            if !state.is_retired {
                 state.is_retired = true;
                 state.publish_layout();
                 self.clear_owner(*owner, &mut state);
-                false
-            } else {
-                true
             }
-        });
-        let owners = &next.owners;
-        next.workers
-            .retain(|worker, _| owners.contains_key(&ResidencyOwner::worker(*worker)));
+        }
+        retired
+    }
+
+    /// Drop retired owners from the registry. Each is dropped only while
+    /// the registry still lists the registration that was retired: when two
+    /// removals of one worker overlap, the worker may have registered again
+    /// by the time the second gets here.
+    fn unlist(&self, retired: &[RetiredOwner]) {
+        let _writer = self.registry_writer.lock();
+        let current = self.registry.load_full();
+        let listed: Vec<ResidencyOwner> = retired
+            .iter()
+            .filter(|(owner, state)| {
+                current
+                    .owners
+                    .get(owner)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.state, state))
+            })
+            .map(|(owner, _)| *owner)
+            .collect();
+        if listed.is_empty() {
+            return;
+        }
+        let mut next = (*current).clone();
+        for owner in &listed {
+            next.owners.remove(owner);
+            // A worker's summary goes with its registration.
+            if let Some(worker) = owner.as_worker() {
+                next.workers.remove(&worker);
+            }
+        }
         self.active
             .store(!next.owners.is_empty(), Ordering::Relaxed);
         self.registry.store(Arc::new(next));
@@ -1661,6 +1730,108 @@ mod tests {
         let mut view = table.read_view();
         view.track_owner(owner);
         owners_at(&view, ExternalSequenceBlockHash(hash), tier).any(|candidate| candidate == owner)
+    }
+
+    /// A worker's own table dumps what a queried table dumps and keeps no
+    /// directory, through stores, a removal, a clear and a retirement.
+    #[test]
+    fn a_dump_only_table_dumps_its_checkpoints_and_keeps_no_directory() {
+        let worker = WorkerWithDpRank::new(7, 0);
+        let other = WorkerWithDpRank::new(8, 0);
+        let fill = |table: &KvCacheGroupResidency| {
+            table.declare_layout(ResidencyOwner::worker(other));
+            for (tier, hash) in [
+                (StorageTier::Device, 11),
+                (StorageTier::Device, 12),
+                (StorageTier::HostPinned, 11),
+            ] {
+                assert!(table.apply(&checkpoint(worker, tier, hash)));
+            }
+            let mut removal = checkpoint(worker, StorageTier::Device, 12);
+            removal.event.data = KvCacheEventData::Removed(KvCacheRemoveData {
+                block_hashes: vec![ExternalSequenceBlockHash(12)],
+            });
+            assert!(table.apply(&removal));
+        };
+        let queried = KvCacheGroupResidency::new();
+        let dump_only = KvCacheGroupResidency::for_dumps();
+        fill(&queried);
+        fill(&dump_only);
+        assert_eq!(
+            format!("{:?}", dump_only.dump_events()),
+            format!("{:?}", queried.dump_events())
+        );
+        assert!(!queried.checkpoints.entries.is_empty());
+        assert!(dump_only.checkpoints.entries.is_empty());
+        assert!(dump_only.is_hybrid(worker) && dump_only.is_hybrid(other));
+
+        dump_only.clear_worker(worker);
+        dump_only.remove_worker(other.worker_id);
+        assert!(dump_only.checkpoints.entries.is_empty());
+        assert!(dump_only.is_hybrid(worker) && !dump_only.is_hybrid(other));
+    }
+
+    /// A removal clears its worker's checkpoints without the registry lock,
+    /// held here as a registration holds it. The worker stays listed, as a
+    /// retired owner, until it is unlisted.
+    #[test]
+    fn a_removal_clears_its_checkpoints_without_the_registry_lock() {
+        let table = KvCacheGroupResidency::new();
+        let worker = WorkerWithDpRank::new(7, 0);
+        let owner = ResidencyOwner::worker(worker);
+        table.apply(&checkpoint(worker, StorageTier::Device, 11));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let retired = std::thread::scope(|scope| {
+            let _held = table.registry_writer.lock();
+            scope.spawn(|| {
+                sender
+                    .send(table.retire_registered(|known| known == worker))
+                    .unwrap()
+            });
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the removal waited for the registry lock")
+        });
+        assert_eq!(retired.len(), 1);
+        assert!(table.checkpoints.entries.is_empty());
+        // Still listed and retired: an event for it is dropped.
+        assert!(table.is_hybrid(worker));
+        assert_eq!(
+            table.read_view().capture_layout(owner),
+            Some(CheckpointLayout { is_complete: false })
+        );
+        table.apply(&checkpoint(worker, StorageTier::Device, 22));
+        assert!(table.checkpoints.entries.is_empty());
+
+        table.unlist(&retired);
+        assert!(!table.is_hybrid(worker) && !table.is_active());
+        // The worker's summary went with its registration.
+        assert!(table.read_view().worker_read(worker).is_none());
+        table.apply(&checkpoint(worker, StorageTier::Device, 22));
+        assert!(has_checkpoint(&table, owner, 22, StorageTier::Device));
+    }
+
+    /// Two removals of one worker overlap, and the worker registers again
+    /// before the second one unlists. That registration stays.
+    #[test]
+    fn a_removal_unlists_only_the_registration_it_retired() {
+        let table = KvCacheGroupResidency::new();
+        let worker = WorkerWithDpRank::new(7, 0);
+        let owner = ResidencyOwner::worker(worker);
+        table.apply(&checkpoint(worker, StorageTier::Device, 11));
+        let first = table.retire_registered(|known| known == worker);
+        let second = table.retire_registered(|known| known == worker);
+        assert_eq!((first.len(), second.len()), (1, 1));
+        table.unlist(&first);
+        assert!(!table.is_hybrid(worker));
+
+        table.apply(&checkpoint(worker, StorageTier::Device, 22));
+        let before = table.registry.load_full();
+        table.unlist(&second);
+        assert!(Arc::ptr_eq(&before, &table.registry.load_full()));
+        assert!(table.is_hybrid(worker) && table.is_active());
+        assert!(table.read_view().worker_read(worker).is_some());
+        assert!(has_checkpoint(&table, owner, 22, StorageTier::Device));
     }
 
     /// One owner through its life: announced without a checkpoint, dumped and
