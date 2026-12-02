@@ -348,6 +348,96 @@ def test_engine_usage_reports_survive_flushes(module_stubs, stream_interval):
         assert usages[1]["completion_tokens"] == 3
 
 
+def _steps(module, frames, request, post):
+    processor = module.SglangProcessor(
+        tokenizer=None,
+        routed_engine=FakeRoutedEngine(items=frames),
+        tool_call_parser_name=None,
+        reasoning_parser_name=None,
+        eos_token_ids=None,
+    )
+    processor.stream_interval = 20
+
+    async def collect():
+        return [
+            item
+            async for item in processor._generate_and_stream("req", request, {}, post)
+        ]
+
+    return asyncio.run(collect())
+
+
+def test_report_stays_with_its_frame_across_a_logprob_shape_flush(module_stubs):
+    items = _steps(
+        _load_processor_module(module_stubs),
+        [
+            {"token_ids": [101]},
+            # Scored, and buffered behind the first step.
+            {"token_ids": [102], "log_probs": [-0.1]},
+            # Unscored: the change of shape sends the buffered frame first.
+            {
+                "token_ids": [103],
+                "finish_reason": "stop",
+                "engine_data": {"routed_experts": [7]},
+            },
+        ],
+        {"model": "test-model", "logprobs": True},
+        _PostProcessor(),
+    )
+
+    assert [item["token_ids"] for item in items] == [[101], [102], [103]]
+    assert [item.get("engine_data") for item in items] == [
+        None,
+        None,
+        {"routed_experts": [7]},
+    ]
+    assert items[2]["finish_reason"] == "stop"
+
+
+@pytest.mark.parametrize("release", ["last_frame", "end_of_stream"])
+def test_held_last_step_keeps_what_a_later_report_leaves_out(module_stubs, release):
+    frames = [
+        {
+            "token_ids": [101],
+            "completion_usage": {
+                "prompt_tokens": 3,
+                "completion_tokens": 1,
+                "prompt_tokens_details": {"cached_tokens": 2},
+            },
+        },
+        # Arrives after the stop, without the cache count.
+        {
+            "token_ids": [102],
+            "completion_usage": {"prompt_tokens": 3, "completion_tokens": 2},
+        },
+    ]
+    if release == "last_frame":
+        frames.append(
+            {
+                "token_ids": [],
+                "finish_reason": "stop",
+                "engine_data": {"prompt_logprobs": [None]},
+            }
+        )
+    # The first step matched a stop string, and is held for the prompt logprobs.
+    post = _PostProcessor()
+    post.locally_finished = True
+
+    items = _steps(
+        _load_processor_module(module_stubs),
+        frames,
+        {"model": "test-model", "nvext": {"extra_fields": ["prompt_logprobs"]}},
+        post,
+    )
+
+    assert [item["token_ids"] for item in items] == [[101]]
+    assert items[0]["completion_usage"] == {
+        "prompt_tokens": 3,
+        "completion_tokens": 2,
+        "prompt_tokens_details": {"cached_tokens": 2},
+    }
+
+
 @pytest.mark.parametrize(
     "tokenizer_module",
     [

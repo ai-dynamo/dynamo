@@ -89,6 +89,21 @@ except ModuleNotFoundError as exc:
 logger = logging.getLogger(__name__)
 
 
+def _merge_engine_report(
+    target: dict[str, Any], engine_response: dict[str, Any]
+) -> None:
+    """Add a worker frame's usage and engine data to ``target``.
+
+    A worker's reports can be sparse, so ``target`` keeps what this one leaves out.
+    """
+    for key in ("completion_usage", "engine_data"):
+        report = engine_response.get(key)
+        if isinstance(report, dict):
+            target.setdefault(key, {}).update(
+                (k, v) for k, v in report.items() if v is not None
+            )
+
+
 def _request_logprobs_count(request: dict[str, Any]) -> int | None:
     """Map OpenAI chat logprob fields onto ``output_options.logprobs``.
 
@@ -1048,19 +1063,12 @@ class SglangProcessor:
                 )
                 backend_finished = raw_finish_reason is not None
                 prompt_logprobs.update(engine_response)
-                # A worker's reports can be sparse, so one held for the next step
-                # keeps what a later one leaves out.
-                for key in ("completion_usage", "engine_data"):
-                    report = engine_response.get(key)
-                    if isinstance(report, dict):
-                        engine_report.setdefault(key, {}).update(
-                            (k, v) for k, v in report.items() if v is not None
-                        )
                 if pending_terminal is not None:
+                    # The held step ends the choice, so the worker's late reports
+                    # go on it.
+                    _merge_engine_report(pending_terminal, engine_response)
                     if prompt_logprobs.needs_payload and not backend_finished:
                         continue
-                    # The held step ends the choice with the worker's late report.
-                    pending_terminal.update(engine_report)
                     yield pending_terminal
                     pending_terminal = None
                     break
@@ -1095,6 +1103,10 @@ class SglangProcessor:
                             stop_reason=None,
                             stop_terminated=False,
                         )
+                        if post.locally_finished:
+                            # This frame's tokens follow the stop and are dropped,
+                            # so its report goes on the choice's last step.
+                            _merge_engine_report(step, engine_response)
                         if (
                             post.locally_finished
                             and prompt_logprobs.needs_payload
@@ -1109,6 +1121,8 @@ class SglangProcessor:
                 stop_reason = engine_response.get("stop_reason")
                 stop_terminated = raw_finish_reason in {"eos", "stop"}
 
+                # The frame's report leaves with the step that carries its tokens.
+                _merge_engine_report(engine_report, engine_response)
                 pending_token_ids.extend(new_ids)
                 if log_probs is not None:
                     if pending_log_probs is None:
@@ -1145,7 +1159,6 @@ class SglangProcessor:
                         break
             else:
                 if pending_terminal is not None:
-                    pending_terminal.update(engine_report)
                     yield pending_terminal
         except (InvalidArgument, RoutedEngineError, Unknown, WorkerUnavailable):
             raise
