@@ -339,6 +339,24 @@ async def _benchmark_decode_candidates(
     return pd.DataFrame(decode_rows) if decode_rows else pd.DataFrame()
 
 
+def _layouts_within_budget(disagg_df: pd.DataFrame, total_gpus: int) -> pd.DataFrame:
+    """Keep the layouts whose one replica fits in the GPU budget.
+
+    Prefill and decode engines are benchmarked one at a time, so a pair can
+    need more GPUs than the budget. The pickers rank such a pair with the ones
+    that fit, and the generator then gives it zero workers.
+    """
+    if not total_gpus or disagg_df.empty:
+        return disagg_df
+    fits = disagg_df[disagg_df["num_total_gpus"] <= total_gpus]
+    if fits.empty:
+        raise ValueError(
+            f"No profiled layout fits the budget of {total_gpus} GPUs: one replica "
+            f"of the smallest needs {int(disagg_df['num_total_gpus'].min())}."
+        )
+    return fits.reset_index(drop=True)
+
+
 def _pick_thorough_best_config(
     prefill_df: pd.DataFrame,
     decode_df: pd.DataFrame,
@@ -353,7 +371,9 @@ def _pick_thorough_best_config(
     if picking_mode == "autoscale":
         return pick_autoscale(prefill_df, decode_df, target_ttft, target_tpot)
     elif picking_mode == "load_match":
-        disagg_df = build_disagg_df_from_static(prefill_df, decode_df)
+        disagg_df = _layouts_within_budget(
+            build_disagg_df_from_static(prefill_df, decode_df), total_gpus
+        )
         lm_kwargs: dict = {
             "pareto_df": disagg_df,
             "serving_mode": "disagg",
