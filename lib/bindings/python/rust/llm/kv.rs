@@ -1093,6 +1093,15 @@ impl SelectionService {
     }
 
     /// Current per-model active load (pending counts + per-worker potential loads).
+    ///
+    /// Each model entry also has `expired_requests`, the requests removed by expiry since
+    /// the service started. A worker row with an active request also has
+    /// `oldest_request_age_secs`. Treat that key as optional: the age is read after the
+    /// counts, so a request that finishes in between leaves it out.
+    ///
+    /// Each call reads every active request, so its cost grows with their number: poll it,
+    /// do not call it once per request. The call blocks its thread for that read; from an
+    /// event loop, run it with `asyncio.to_thread`.
     #[pyo3(signature = (*, model_name = None, routing_group = None))]
     fn loads(
         &self,
@@ -1100,9 +1109,11 @@ impl SelectionService {
         model_name: Option<String>,
         routing_group: Option<String>,
     ) -> PyResult<Py<PyAny>> {
-        let loads = self
-            .inner
-            .loads(model_name.as_deref(), routing_group.as_deref());
+        // The age scan walks every active request: release the GIL for it.
+        let loads = py.detach(|| {
+            self.inner
+                .inspect_loads(model_name.as_deref(), routing_group.as_deref())
+        });
         pythonize(py, &loads).map(|o| o.unbind()).map_err(to_pyerr)
     }
 
@@ -2102,7 +2113,7 @@ mod metric_worker_type_tests {
 
         assert_eq!(
             router.load_context().source(),
-            llm_rs::kv_router::RouterLoadSource::Encode
+            dynamo_state_sync::load::RouterLoadSource::Encode
         );
         assert!(router.load_context().monitor().is_none());
         assert!(!router.load_context().scheduler_load_sender().is_enabled());
@@ -2249,7 +2260,7 @@ async fn create_kv_router_from_endpoint(
                     card.runtime_config.enable_eagle,
                     worker_role,
                     policy_worker_role,
-                    llm_rs::kv_router::RouterLoadSource::from_worker_type(
+                    dynamo_state_sync::load::RouterLoadSource::from_worker_type(
                         card.effective_worker_type(),
                     ),
                 )
@@ -2275,19 +2286,19 @@ async fn create_kv_router_from_endpoint(
                     if metric_worker_type
                         == dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL
                     {
-                        llm_rs::kv_router::RouterLoadSource::Prefill
+                        dynamo_state_sync::load::RouterLoadSource::Prefill
                     } else {
-                        llm_rs::kv_router::RouterLoadSource::Aggregated
+                        dynamo_state_sync::load::RouterLoadSource::Aggregated
                     },
                 )
             }
         }
     };
 
-    let load_context = llm_rs::kv_router::RoutingLoadContext::start(
+    let load_context = dynamo_state_sync::load::RoutingLoadContext::start(
         client.clone(),
         load_source,
-        llm_rs::discovery::LoadThresholdHandle::new(load_threshold_config),
+        dynamo_state_sync::load::LoadThresholdHandle::new(load_threshold_config),
         &endpoint.component().drt().child_token(),
         None,
     )

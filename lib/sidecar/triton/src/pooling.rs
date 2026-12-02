@@ -13,13 +13,13 @@ mod embeddings;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use dynamo_backend_common::error::{cannot_connect, invalid_argument};
 use dynamo_backend_common::{
     BackendError, DynamoError, EngineConfig, ErrorType, GenerateContext, HEALTH_CHECK_KEY,
     RawEngine,
 };
 use dynamo_llm::grpc::service::kserve::inference;
 use dynamo_llm::grpc::service::kserve::inference::infer_parameter::ParameterChoice;
-use dynamo_sidecar_common::{cannot_connect, invalid_argument};
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
 

@@ -4037,6 +4037,84 @@ async fn host_lease_manager_owns_expiry() {
 }
 
 #[tokio::test]
+async fn loads_and_inspect_loads_filter_and_order_partitions() {
+    let core = core_with_host(SelectionHost::default());
+    for (worker_id, model_name, routing_group) in [
+        (1, "model-b", "default"),
+        (2, "model-a", "group-b"),
+        (3, "model-a", "group-a"),
+    ] {
+        core.upsert_worker(WorkerRequest {
+            model_name: model_name.to_string(),
+            routing_group: routing_group.to_string(),
+            ..worker(worker_id)
+        })
+        .await
+        .unwrap();
+    }
+    let partitions = |model_name, routing_group| -> Vec<(String, String)> {
+        let loads = core
+            .loads(model_name, routing_group)
+            .into_iter()
+            .map(|partition| (partition.model_name, partition.routing_group));
+        let inspected = core
+            .inspect_loads(model_name, routing_group)
+            .into_iter()
+            .map(|partition| (partition.model_name, partition.routing_group));
+        let loads: Vec<_> = loads.collect();
+        assert_eq!(loads, inspected.collect::<Vec<_>>());
+        loads
+    };
+    let named =
+        |model_name: &str, routing_group: &str| (model_name.to_string(), routing_group.to_string());
+
+    assert_eq!(
+        partitions(None, None),
+        [
+            named("model-a", "group-a"),
+            named("model-a", "group-b"),
+            named("model-b", "default"),
+        ]
+    );
+    assert_eq!(
+        partitions(Some("model-a"), None),
+        [named("model-a", "group-a"), named("model-a", "group-b")]
+    );
+    assert_eq!(
+        partitions(None, Some("group-b")),
+        [named("model-a", "group-b")]
+    );
+    assert!(partitions(Some("model-b"), Some("group-a")).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn inspect_loads_reports_oldest_request_age_and_expired_requests() {
+    let core = core_with_host(SelectionHost::default());
+    core.upsert_worker(worker(1)).await.unwrap();
+    let inspect = || {
+        let partition = core.inspect_loads(Some("model"), Some("default")).remove(0);
+        (
+            partition.loads[0].load.active_requests,
+            partition.loads[0].oldest_request_age_secs,
+            partition.expired_requests,
+        )
+    };
+    assert_eq!(inspect(), (0, None, 0));
+
+    core.select_and_reserve(reserve_request("never-freed"))
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(40)).await;
+    assert_eq!(inspect(), (1, Some(40), 0));
+
+    // The periodic sweep removes the request once it is past the expiry age.
+    tokio::task::yield_now().await;
+    tokio::time::advance(active_request_expiry_duration() * 3).await;
+    tokio::task::yield_now().await;
+    assert_eq!(inspect(), (0, None, 1));
+}
+
+#[tokio::test]
 async fn catalog_updates_commit_in_order_without_exposing_candidates() {
     struct PausedUpdate {
         entered: tokio::sync::Notify,

@@ -12,7 +12,7 @@ impl<
     RF: OverlapScoresRefresh + Send + Sync + 'static,
 > SchedulerQueueActor<P, C, Sel, RF>
 {
-    /// Runs one turn per command, capacity wake, or class timer until every sender is gone.
+    /// Runs one turn per command, capacity wake, or due time until every sender is gone.
     pub(super) async fn run(mut self) {
         let mut commands_since_cleanup = 0usize;
         let capacity_updates = Arc::clone(&self.capacity_updates);
@@ -20,10 +20,12 @@ impl<
         affinity_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             self.turn_prepared.begin_turn();
-            let due_at = match (self.class_timers.next_deadline(), self.gate_recheck_at) {
-                (Some(class_due), Some(gate_due)) => Some(class_due.min(gate_due)),
-                (class_due, gate_due) => class_due.or(gate_due),
-            };
+            let due_at = self
+                .pending
+                .next_expiry()
+                .into_iter()
+                .chain(self.gate_recheck_at)
+                .min();
             let has_affinity_backlog = self.pending.has_affinity_backlog();
             let command = tokio::select! {
                 command = self.commands.next() => command,
@@ -67,9 +69,7 @@ impl<
         }
         self.drain_cleanup();
 
-        let class_counters = Arc::clone(&self.class_counters);
         for entry in self.pending.drain() {
-            class_counters[entry.class_index()].sub(entry.snapshot());
             let mut request = entry.into_payload().request;
             request.respond(Err(KvSchedulerError::SubscriberShutdown));
         }
