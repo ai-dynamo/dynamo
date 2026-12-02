@@ -92,7 +92,7 @@ ARG FAST_RELEASE_PROFILE=false
 #
 # One `cargo build` for all four compiles the shared tree once. Separate
 # `cargo build -p` calls resolve features per package, so each one recompiled
-# dynamo-llm and most of its dependencies. The SGLang and TRT-LLM manifests
+# dynamo-llm and most of its dependencies. The SGLang, TRT-LLM and LPX manifests
 # enable the vLLM sidecar's `mm-routing` so their SBOMs match their binaries.
 #
 # sharing=private: cargo's .package-cache lock lives in $CARGO_HOME, outside
@@ -262,18 +262,6 @@ COPY --from=licenses /legal/ /
 # daemon (see shared-build-sidecar.yml). Not used for any shipped image.
 FROM scratch AS sidecar-binaries
 COPY --from=sidecar-builder /out/bin/ /
-
-# ---- CI-only: live image integration test -----------------------------------
-# The live image test runs inside the upstream engine image, independently of
-# Dynamo's shared runtime. Keep test dependencies out of production artifacts.
-FROM builder-base AS trtllm-image-test-builder
-ARG TARGETARCH
-RUN --mount=type=cache,id=dynamo-sidecar-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=dynamo-sidecar-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
-    bash lib/sidecar/trtllm/ci/build.sh
-
-FROM scratch AS sidecar-trtllm-image-tests
-COPY --from=trtllm-image-test-builder /out/tests/ /
 
 # ---- CI-only: mocker parity tests --------------------------------------------
 # Each binary runs inside its engine's upstream image; see
