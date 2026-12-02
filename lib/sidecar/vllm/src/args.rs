@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use dynamo_sidecar_common::{HttpEndpoint, SidecarArgs};
-use dynamo_vllm::VllmEngineOptions;
+use dynamo_vllm::{DEFAULT_DECODE_CANCEL_DRAIN_TIMEOUT_SECS, VllmEngineOptions};
+use std::time::Duration;
 
 use std::num::NonZeroU32;
 
@@ -32,6 +33,25 @@ pub struct Args {
     /// The value includes tensor, pipeline, prefill-context, and data parallelism.
     #[arg(long, env = "DYN_VLLM_RL_WORLD_SIZE")]
     pub vllm_rl_world_size: Option<NonZeroU32>,
+
+    /// Seconds a cancelled decode request waits for vLLM's response headers
+    /// and first token before the sidecar sends `Control.Abort` and releases
+    /// it.
+    ///
+    /// The wait lets the request reach vLLM and finish its KV transfer. The
+    /// default matches the NIXL connector's default `kv_lease_duration`
+    /// (30 s), after which a prefill worker that hears no decode heartbeat
+    /// frees the blocks itself. The abort is safe at any point: vLLM's NIXL
+    /// scheduler frees the prefill blocks when it finishes an aborted request.
+    /// If you raise `kv_lease_duration` in `kv_connector_extra_config`, raise
+    /// this to match.
+    #[arg(
+        long,
+        env = "DYN_VLLM_DECODE_CANCEL_DRAIN_TIMEOUT_SECS",
+        default_value_t = DEFAULT_DECODE_CANCEL_DRAIN_TIMEOUT_SECS,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub decode_cancel_drain_timeout_secs: u64,
 }
 
 impl Args {
@@ -44,6 +64,7 @@ impl Args {
             http_endpoint: self.vllm_http_endpoint,
             rl_world_size: self.vllm_rl_world_size,
             structural_tag: common.dyn_structural_tag.take(),
+            decode_cancel_drain_timeout: Duration::from_secs(self.decode_cancel_drain_timeout_secs),
             worker: common.worker_config(),
         }
     }
@@ -77,6 +98,8 @@ mod tests {
             "http://worker.example:8120",
             "--vllm-rl-world-size",
             "4",
+            "--decode-cancel-drain-timeout-secs",
+            "17",
             "--dyn-structural-tag",
             "false",
             "--request-plane",
@@ -118,6 +141,7 @@ mod tests {
             Some(parse_http_endpoint("http://worker.example:8120").unwrap())
         );
         assert_eq!(options.rl_world_size, NonZeroU32::new(4));
+        assert_eq!(options.decode_cancel_drain_timeout, Duration::from_secs(17));
         // An explicit `false`, which the engine must not turn back on.
         assert_eq!(options.structural_tag, Some(StructuralTagFlag(None)));
 

@@ -33,7 +33,7 @@ pub mod proto;
 
 /// The transport types of [`TrtllmEngineOptions`].
 pub use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
-pub use engine::{TrtllmEngine, TrtllmEngineOptions};
+pub use engine::{DEFAULT_DECODE_CANCEL_DRAIN_TIMEOUT_SECS, TrtllmEngine, TrtllmEngineOptions};
 pub use headless::TrtllmFollower;
 pub use node::TrtllmNode;
 

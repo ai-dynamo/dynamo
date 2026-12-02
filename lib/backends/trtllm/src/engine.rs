@@ -18,7 +18,7 @@ use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, startup_deadline}
 use futures::stream::BoxStream;
 use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::{self, ModelInfo, TrtllmClient};
@@ -27,6 +27,9 @@ use crate::convert::{
 };
 use crate::model::ConfiguredModel;
 use crate::proto as pb;
+
+/// TensorRT-LLM 1.4.0rc2's default `CacheTransceiverConfig.kv_transfer_timeout_ms`, in seconds.
+pub const DEFAULT_DECODE_CANCEL_DRAIN_TIMEOUT_SECS: u64 = 60;
 
 const ALREADY_STARTED: &str = "TensorRT-LLM sidecar has already started";
 const LOAD_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -81,6 +84,43 @@ fn cancelled(state: &ResponseState) -> LLMEngineOutput {
     LLMEngineOutput::cancelled().with_usage(usage(state.prompt_tokens(), state.completion_tokens()))
 }
 
+async fn drain_expired(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Abort a cancelled handoff decode request TensorRT-LLM never answered. The
+/// adapter sends no abort before a first token, so this is the engine's only one.
+/// Shutdown interrupts the abort.
+async fn abort_undrained_decode(
+    client: &TrtllmClient,
+    request_id: &str,
+    timeout: Duration,
+    shutdown: impl std::future::Future<Output = ()>,
+) {
+    tracing::warn!(
+        request_id,
+        ?timeout,
+        "Cancelled TensorRT-LLM decode request produced no first token before the drain deadline; forcing abort"
+    );
+    tokio::select! {
+        biased;
+        _ = shutdown => {}
+        result = client.abort(request_id.to_string()) => {
+            if let Err(error) = result {
+                // Escaped: the message embeds the engine's gRPC status text.
+                tracing::warn!(
+                    request_id,
+                    error = %error.to_string().escape_debug(),
+                    "TensorRT-LLM Control.Abort failed"
+                );
+            }
+        }
+    }
+}
+
 pub struct TrtllmEngine {
     endpoint: GrpcEndpoint,
     transport: GrpcTransportConfig,
@@ -101,6 +141,9 @@ pub struct TrtllmEngine {
     /// Cancelled once TensorRT-LLM stops serving after `start`, with the reason set first.
     lost: CancellationToken,
     lost_reason: Arc<std::sync::OnceLock<String>>,
+    /// How long a cancelled handoff decode request waits for headers and its
+    /// first token before the sidecar aborts it.
+    decode_cancel_drain_timeout: Duration,
 }
 
 /// What [`TrtllmEngine::connect`] needs beyond what TensorRT-LLM reports about
@@ -126,6 +169,9 @@ pub struct TrtllmEngineOptions {
     /// sidecar sets it from `DYN_MM_ALLOW_REMOTE_URLS`, the shared media
     /// policy's variable.
     pub allow_remote_media_urls: bool,
+    /// How long a cancelled handoff decode request waits for headers and its
+    /// first token before the engine sends `Control.Abort`.
+    pub decode_cancel_drain_timeout: Duration,
     /// The caller's worker settings, including its disaggregation role, which
     /// TensorRT-LLM does not report. [`TrtllmEngine::connect`] sets
     /// `model_name` to `model_path`, clears `served_model_name`, turns
@@ -147,6 +193,9 @@ impl TrtllmEngineOptions {
             subagent_affinity_auth_key: None,
             structural_tag: None,
             allow_remote_media_urls: true,
+            decode_cancel_drain_timeout: Duration::from_secs(
+                DEFAULT_DECODE_CANCEL_DRAIN_TIMEOUT_SECS,
+            ),
             worker: WorkerConfig::default(),
         }
     }
@@ -200,7 +249,16 @@ impl TrtllmEngine {
             load_failed: CancellationToken::new(),
             lost: CancellationToken::new(),
             lost_reason: Arc::default(),
+            decode_cancel_drain_timeout: Duration::from_secs(
+                DEFAULT_DECODE_CANCEL_DRAIN_TIMEOUT_SECS,
+            ),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_decode_cancel_drain_timeout(mut self, timeout: Duration) -> Self {
+        self.decode_cancel_drain_timeout = timeout;
+        self
     }
 
     /// Shorten supervision so failure-path tests do not wait out production limits.
@@ -248,6 +306,7 @@ impl TrtllmEngine {
             subagent_affinity_auth_key,
             structural_tag,
             allow_remote_media_urls,
+            decode_cancel_drain_timeout,
             worker: base,
         } = options;
         let mode = base.disaggregation_mode;
@@ -266,6 +325,7 @@ impl TrtllmEngine {
         let mut engine = Self::new(endpoint, transport, model.clone(), mode);
         engine.subagent_affinity_auth_key = subagent_affinity_auth_key;
         engine.allow_remote_media_urls = allow_remote_media_urls;
+        engine.decode_cancel_drain_timeout = decode_cancel_drain_timeout;
         // Off by default: TensorRT-LLM's xgrammar rejects several tag formats (NVIDIA/TensorRT-LLM#19913).
         let structural_tag = resolve_structural_tag(structural_tag.as_ref(), false);
         let config = WorkerConfig {
@@ -579,11 +639,13 @@ impl LLMEngine for TrtllmEngine {
         // the dispatch entirely, leaving the prefill worker's blocks with no
         // decode leg to claim them. Both strand exactly what the deferral
         // exists to protect. Shutdown still wins -- the process is going away.
-        let stream = tokio::select! {
-            biased;
-            _ = &mut request_cancellation, if !needs_cancellation_deferral => None,
-            _ = &mut shutdown_cancellation => None,
-            result = async {
+        // One deadline, set at the first deferred cancellation, bounds the header
+        // and first-token waits; a silent engine then gets `Control.Abort`.
+        let drain_timeout = self.decode_cancel_drain_timeout;
+        let mut drain_deadline: Option<Instant> = None;
+        // Scoped so the dispatch, and its borrow of `request_id`, ends here.
+        let stream = {
+            let dispatch = async {
                 validate_remote_media_urls(&request, self.allow_remote_media_urls)?;
                 let proto_request = build_generate_request_with_routing(
                     request,
@@ -593,28 +655,78 @@ impl LLMEngine for TrtllmEngine {
                     self.mode,
                     use_dp_targeting,
                 )?;
-                client.generate(
-                    proto_request,
-                    target_dp_rank,
-                    parent_affinity.as_deref().zip(self.subagent_affinity_auth_key.as_deref()),
-                ).await
-            } => Some(result?),
+                client
+                    .generate(
+                        proto_request,
+                        target_dp_rank,
+                        parent_affinity
+                            .as_deref()
+                            .zip(self.subagent_affinity_auth_key.as_deref()),
+                    )
+                    .await
+            };
+            tokio::pin!(dispatch);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut request_cancellation, if drain_deadline.is_none() => {
+                        if !needs_cancellation_deferral {
+                            break None;
+                        }
+                        drain_deadline = Some(Instant::now() + drain_timeout);
+                    }
+                    _ = &mut shutdown_cancellation => break None,
+                    _ = drain_expired(drain_deadline) => {
+                        abort_undrained_decode(
+                            client,
+                            &request_id,
+                            drain_timeout,
+                            &mut shutdown_cancellation,
+                        )
+                        .await;
+                        break None;
+                    }
+                    result = &mut dispatch => break Some(result?),
+                }
+            }
         };
         let Some(mut stream) = stream else {
             let output = cancelled(&state);
             return Ok(Box::pin(futures::stream::once(async move { Ok(output) })));
         };
+        let abort_client = needs_cancellation_deferral.then(|| client.clone());
 
         Ok(Box::pin(async_stream::stream! {
             let mut is_transfer_settled = false;
             loop {
+                if drain_deadline.is_some() && is_transfer_settled {
+                    yield Ok(cancelled(&state));
+                    break;
+                }
                 tokio::select! {
                     biased;
-                    _ = &mut request_cancellation, if !needs_cancellation_deferral || is_transfer_settled => {
+                    _ = &mut request_cancellation, if drain_deadline.is_none() => {
+                        if needs_cancellation_deferral && !is_transfer_settled {
+                            drain_deadline = Some(Instant::now() + drain_timeout);
+                            continue;
+                        }
                         yield Ok(cancelled(&state));
                         break;
                     }
                     _ = &mut shutdown_cancellation => {
+                        yield Ok(cancelled(&state));
+                        break;
+                    }
+                    _ = drain_expired(drain_deadline), if drain_deadline.is_some() => {
+                        if let Some(client) = &abort_client {
+                            abort_undrained_decode(
+                            client,
+                            &request_id,
+                            drain_timeout,
+                            &mut shutdown_cancellation,
+                        )
+                        .await;
+                        }
                         yield Ok(cancelled(&state));
                         break;
                     }

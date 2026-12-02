@@ -26,7 +26,7 @@ pub use vllm_proto as proto;
 
 /// The transport types of [`VllmEngineOptions`].
 pub use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
-pub use engine::{VllmEngine, VllmEngineOptions};
+pub use engine::{DEFAULT_DECODE_CANCEL_DRAIN_TIMEOUT_SECS, VllmEngine, VllmEngineOptions};
 
 #[cfg(test)]
 mod tests;
