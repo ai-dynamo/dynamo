@@ -2649,6 +2649,36 @@ class TestLoadQwenGridParams:
         assert params.decode_embedding_dim == expected_decode_embedding_dim
 
 
+def _registry_info(limits):
+    return lambda _config: SimpleNamespace(supported_mm_limits=limits)
+
+
+def _registry_error(_config):
+    raise ValueError("tokenizer could not be created")
+
+
+@pytest.mark.parametrize(
+    "is_multimodal, get_processing_info, expected",
+    [
+        (False, _registry_error, frozenset()),
+        (True, _registry_info({"image": None}), frozenset({"image"})),
+        # A failed lookup on a multimodal model must not read as text-only.
+        (True, _registry_error, None),
+    ],
+    ids=["text-only", "multimodal", "multimodal-lookup-fails"],
+)
+def test_supported_modalities(
+    monkeypatch, is_multimodal, get_processing_info, expected
+):
+    model_config = MagicMock(spec=mod.ModelConfig)
+    model_config.is_multimodal_model = is_multimodal
+    monkeypatch.setattr(
+        mod.MULTIMODAL_REGISTRY, "get_processing_info", get_processing_info
+    )
+
+    assert mod.supported_modalities(model_config) == expected
+
+
 def test_unsupported_audio_is_rejected_before_any_media_loader(monkeypatch):
     processor = _processor(media_limits={"image": 8, "video": 8})
     monkeypatch.setattr(

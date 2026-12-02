@@ -91,11 +91,13 @@ def supported_modalities(model_config: Any) -> Optional[frozenset[str]]:
     # Unit-test doubles are not a loaded model. Leave their limits alone.
     if not isinstance(model_config, ModelConfig):
         return None
+    if not model_config.is_multimodal_model:
+        return frozenset()
     try:
         info = MULTIMODAL_REGISTRY.get_processing_info(model_config)
     except ValueError:
-        # No registered processor means the model accepts no media.
-        return frozenset()
+        # A multimodal model whose limits cannot be read is unknown, not text-only.
+        return None
     return frozenset(info.supported_mm_limits)
 
 
