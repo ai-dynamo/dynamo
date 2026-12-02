@@ -3,9 +3,25 @@
 
 use std::process::Command;
 
+fn sidecar_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dynamo-vllm-sidecar"));
+    // Keep subprocesses independent of the developer's runtime and engine settings.
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if ["DYN_", "ETCD_", "NATS_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            || name == "VLLM_HTTP_ENDPOINT"
+        {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
 #[test]
 fn executable_exposes_native_grpc_configuration() {
-    let output = Command::new(env!("CARGO_BIN_EXE_dynamo-vllm-sidecar"))
+    let output = sidecar_command()
         .arg("--help")
         .output()
         .expect("run dynamo-vllm-sidecar --help");
@@ -41,6 +57,23 @@ fn executable_exposes_native_grpc_configuration() {
     }
 }
 
+#[test]
+fn endpoint_type_selects_the_required_upstream() {
+    let run = |endpoint_types: &str, http: Option<&str>, args: &[&str]| {
+        let mut command = sidecar_command();
+        command.env("DYN_ENDPOINT_TYPES", endpoint_types).args(args);
+        if let Some(url) = http {
+            command.env("VLLM_HTTP_ENDPOINT", url);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        String::from_utf8(output.stderr).unwrap()
+    };
+    assert!(run("realtime", None, &["--model", "qwen"]).contains("requires --vllm-http-endpoint"));
+    assert!(run("realtime", Some("http://localhost:8001"), &[]).contains("requires --model"));
+    assert!(run("chat", Some("http://localhost:8001"), &[]).contains("--grpc-endpoint"));
+}
+
 struct Sidecar(std::process::Child);
 
 impl Drop for Sidecar {
@@ -51,15 +84,8 @@ impl Drop for Sidecar {
 }
 
 fn sidecar(engine: u16, logs: &std::fs::File, discovery: &std::path::Path) -> Sidecar {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_dynamo-vllm-sidecar"));
-    // Keep these subprocess tests independent of the developer's runtime settings.
-    for (key, _) in std::env::vars().filter(|(key, _)| {
-        key.starts_with("DYN_") || key.starts_with("ETCD_") || key.starts_with("NATS_")
-    }) {
-        command.env_remove(key);
-    }
     Sidecar(
-        command
+        sidecar_command()
             .args([
                 "--grpc-endpoint",
                 &format!("http://127.0.0.1:{engine}"),
@@ -192,14 +218,8 @@ fn invalid_arguments_fail_before_runtime_configuration() {
             "exceeds the supported monotonic clock range",
         ),
     ] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_dynamo-vllm-sidecar"));
-        for (key, _) in std::env::vars().filter(|(key, _)| {
-            key.starts_with("DYN_") || key.starts_with("ETCD_") || key.starts_with("NATS_")
-        }) {
-            command.env_remove(key);
-        }
         // A runtime configuration error must not mask a local argument error.
-        let output = command
+        let output = sidecar_command()
             .args(["--grpc-endpoint", "http://127.0.0.1:0"])
             .args(args)
             .env("ETCD_ENDPOINTS", "://invalid")

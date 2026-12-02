@@ -9,7 +9,7 @@ authors.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "Dynamo's vLLM integration: the engine for vLLM's native gRPC server and the vLLM /generate format."
+description = "Dynamo vLLM integration: native gRPC, experimental ASR, and the vLLM /generate format."
 
 [features]
 # Resolve the image placeholder token for exact multimodal KV routing.
@@ -34,6 +34,13 @@ async-trait = { workspace = true }
 axum = { workspace = true }
 base64 = "0.22"
 futures = { workspace = true }
+reqwest = { workspace = true }
+rubato = "0.16.2"
+rustls = { workspace = true }
+rustls-native-certs = "0.8"
+tokio-tungstenite = { version = "0.26.2", features = ["rustls-tls-native-roots"] }
+url = { workspace = true }
+uuid = { workspace = true }
 pep440_rs = "0.7"
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -50,4 +57,5 @@ vllm-proto = { workspace = true }
 [dev-dependencies]
 dynamo-backend-common = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true, features = ["net"] }

@@ -12,6 +12,7 @@
 //! [`generate_format`] is vLLM's token-in/token-out
 //! `POST /inference/v1/generate` format.
 
+mod asr;
 mod client;
 mod convert;
 mod engine;
@@ -24,6 +25,7 @@ mod model;
 #[doc(hidden)]
 pub use vllm_proto as proto;
 
+pub use asr::{AsrEngine, AsrOptions};
 /// The transport types of [`VllmEngineOptions`].
 pub use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 pub use engine::{VllmEngine, VllmEngineOptions};

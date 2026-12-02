@@ -168,7 +168,7 @@ impl SidecarFixture for Fixture {
             "1".into(),
         ];
         let args = <dynamo_vllm_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
-        VllmEngine::connect(args.unwrap().engine_options())
+        VllmEngine::connect(args.unwrap().native_engine_options().unwrap())
             .await
             .unwrap()
             .0
