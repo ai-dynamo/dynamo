@@ -23,6 +23,8 @@ independent DGD.
 To run a recommendation outside the operator and export deployment files directly, see
 [Generate a DGD with AISim](aisimulate-dgd.mdx).
 
+The workflow is **search → generate Candidates → apply DGD overrides → validate through API admission → manually create a DGD**. A search does not deploy a serving workload. `Valid=True` confirms strict DGD admission; review the deployment prerequisites and measure serving performance separately.
+
 ## Prerequisites
 
 Install the operator and matching DGDR v1beta2 CRDs as described in the
@@ -140,6 +142,8 @@ at least one SLA bound. See the [objective
 reference](../../reference/kubernetes-api/full-api-reference.mdx#objectivespec) for metrics and SLA
 combinations.
 
+For an initial trial, set `spec.aisim.inputOverrides.optimizer.max_trials` to bound search effort; omitting it defaults to 320 trials independently of `maxCandidates`. Use [native AISimulate input overrides](#override-native-aisimulate-input) to set this budget. Replace the synthetic workload defaults with representative traffic before using a recommendation to make a capacity decision.
+
 For a Pareto search, set `mode: Pareto`. The supported objectives are `ThroughputPerGPU` and
 `ThroughputPerUser`; omitting `metrics` selects that pair. When switching an existing scalar
 Request, remove its `metric` in the same update:
@@ -240,7 +244,30 @@ at execution time. The operator validates DGD overrides independently of AISimul
 [AISimulate Sweeper configuration](../../developer-guide/knowledge-base/modular-components/ai-simulate-experimental/sweeper-experimental/configuration.md)
 that matches the operator release.
 
+To search only aggregated configurations, also delete the default prefill and decode worker sections:
+
+```yaml
+spec:
+  aisim:
+    inputOverrides:
+      engine:
+        mode: aggregated
+        workers:
+          prefill: {"$null": true}
+          decode: {"$null": true}
+```
+
+The `{"$null": true}` object deletes that field during AISimulate input lowering. Use it with client-side `kubectl apply`, which removes native JSON `null` values before they reach the operator. `kubectl create` and server-side apply preserve native nulls. This alias belongs to `aisim.inputOverrides`, not `overrides.dgd`; see the [DGDR API reference](../../reference/kubernetes-api/dynamo-graph-deployment-request.mdx).
+
 ## Customize the Candidate DGD
+
+### Reuse Settings from an Existing Recipe
+
+DGDR v1beta2 searches configurations from its model, hardware, workload, objective, and AISimulate inputs. It does not import an existing DGD as an evaluated baseline. To reuse recipe settings, express the modeled configuration through the search inputs and copy deployment settings into `spec.overrides.dgd`. Recipe settings without a supported AISimulate input remain outside the evaluation; an output override does not add them to it.
+
+The override must use the `nvidia.com/v1beta1` DGD shape. A `v1alpha1` recipe with `spec.services` needs conversion to `spec.components`; changing only `apiVersion` does not convert it. See the [DGD reference](../../reference/kubernetes-api/dynamo-graph-deployment.mdx). Match override component names to the generated topology: a `decode` override cannot be applied to an aggregated result that has no `decode` component.
+
+### Apply an Output Override
 
 Add one partial `nvidia.com/v1beta1` DGD under `spec.overrides.dgd` to customize every selected
 Candidate independently. For example, add a scheduling constraint to the generated Frontend:
@@ -271,13 +298,21 @@ parameters continue to describe the original evaluation. For supported merge dir
 restrictions, and invalid-result diagnostics, see [v1beta2 DGD
 Overrides](../../reference/kubernetes-api/dynamo-graph-deployment-request.mdx#v1beta2-dgd-overrides).
 
+For example, changing a generated worker from one replica to three changes the stored deployment, while the metrics still describe the original one-replica evaluation. `Valid=True` can still hold because it checks API admission, not performance equivalence. Put settings that affect the intended evaluation into the search inputs and evaluate the resulting deployment under the target workload.
+
 ## Monitor the Run
 
-Resolve the active Run from the Request:
+Resolve the active Run, or the newest retained terminal Run after execution finishes. Use the native v1beta2 representation and wait until the controller has observed the current Request generation:
 
 ```bash
-RUN=$(kubectl get dgdr qwen-search -n inference \
-  -o jsonpath='{.status.activeRunRef.name}')
+RUN=$(kubectl get dynamographdeploymentrequests.v1beta2.nvidia.com qwen-search -n inference -o json \
+  | jq -er '
+      if .status.observedGeneration != .metadata.generation then
+        error("Request generation not yet observed; retry after acceptance")
+      else
+        .status.activeRunRef.name // .status.recentRunRefs[0].name
+        // error("No Run reference yet; retry after acceptance")
+      end')
 
 kubectl get dgdrrun "$RUN" -n inference -o yaml
 ```
@@ -331,6 +366,15 @@ is published, including invalid Candidates; it does not mean that every Candidat
 Retryable preparation errors, including an HTTP 403 from DGD dry-run admission, report
 `Published=False` and keep retrying after permissions are repaired. The Run controller owns
 `Completed` and the terminal outcome.
+
+Use the conditions together when inspecting results:
+
+| Check | What it establishes |
+| --- | --- |
+| Run `Completed=True` | Execution is terminal, including failure. |
+| Run `phase: Succeeded` | The search succeeded and at least one published Candidate is valid. |
+| Run `Published=True` | The current Candidate projection is published, including invalid results. |
+| Selected Candidate `Valid=True` | That Candidate passed strict DGD admission. It does not establish serving readiness or measured performance. |
 
 The Job has two containers. The planner image runs `aisimulate recommend` and writes atomic
 `dgdr_run` snapshots to a shared `emptyDir`. The publisher in the operator image reads those
@@ -411,6 +455,14 @@ Wait for the owning Run to become terminal, then inspect its outcome and select 
 ```bash
 kubectl wait --for=condition=Completed "dgdrrun/$RUN" -n inference --timeout=30m
 kubectl get dgdrrun "$RUN" -n inference
+kubectl get dgdrrun "$RUN" -n inference -o json \
+  | jq -e 'if .status.phase == "Succeeded" then .status.phase
+           else error("Run did not succeed: " + (.status.phase // "Unknown")) end'
+```
+
+Continue only when the Run succeeded. If it failed, inspect its condition messages; a search with no feasible result for its explored configurations differs from a Candidate that failed override or DGD validation. A successful Run can also contain invalid Candidates, so inspect the selected result and choose another from `status.candidateRefs` if necessary:
+
+```bash
 CANDIDATE=$(kubectl get dgdrrun "$RUN" -n inference \
   -o jsonpath='{.status.candidateRefs[0].name}')
 kubectl get dgdc "$CANDIDATE" -n inference -o yaml
@@ -433,8 +485,14 @@ kubectl get dgdc "$CANDIDATE" -n inference -o json \
     ' > qwen-production.yaml
 ```
 
-Review the generated manifest, select any labels and annotations intended for the new DGD, and
-create it:
+Review the generated manifest before creating it:
+
+- Verify that its runtime images exist and are compatible with the generated backend arguments.
+- Resolve referenced Secrets and PersistentVolumeClaims in the target namespace. A public model can still have a generated Secret reference that needs to be supplied or adjusted.
+- Check GPU placement, resource counts, network devices, and provider-specific settings against the cluster. Selecting a hardware SKU for simulation does not itself bind the DGD to a matching node pool.
+- Select any labels and annotations intended for the independent DGD. Performance-affecting output edits retain the original simulation metrics; validate the final deployment under the target workload.
+
+Create the reviewed DGD:
 
 ```bash
 kubectl create -f qwen-production.yaml
