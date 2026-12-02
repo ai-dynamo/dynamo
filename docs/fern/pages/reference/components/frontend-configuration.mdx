@@ -1194,9 +1194,16 @@ When `--reject-media` is off, the frontend replaces each image with the text
 A deployment doesn't accept images when its workers, and its prefill and encoder
 workers if it has them, all publish a `supported_input_modalities` list that is
 non-empty and contains only `text`, `audio`, or `video`. If any of them accepts
-images, or doesn't publish a valid list, the image is sent unchanged. Today, only
-TensorRT-LLM workers served through the Dynamo sidecar publish this list; built-in
-vLLM and SGLang workers always receive images.
+images, or doesn't publish a valid list, the image is sent unchanged. These
+workers publish the list:
+
+- TensorRT-LLM workers served through the Dynamo sidecar, when the engine reports
+  its complete media support.
+- Native vLLM workers and Python SGLang workers, as `["text"]`, when the engine
+  reports a text-only model. They don't publish it for a multimodal model.
+- Python vLLM workers, when vLLM reports the model's full set of input modalities.
+
+Other workers, such as native SGLang workers, always receive images.
 
 The decision is made per request, for the deployment the request is routed to.
 If the same model name is served by a text-only deployment and an image-capable

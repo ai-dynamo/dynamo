@@ -111,6 +111,7 @@ from .multimodal_utils.models.nemotron_video_routing import (
 from .multimodal_utils.models.qwen_video_routing import (
     publish_vllm_qwen_video_processor_contract,
 )
+from .multimodal_utils.request_processor import supported_modalities
 from .publisher import DYNAMO_COMPONENT_REGISTRY, StatLoggerFactory
 from .snapshot import apply_restore_served_model_name, prepare_snapshot_engine
 from .state_agent import (
@@ -124,6 +125,7 @@ logger = logging.getLogger(__name__)
 shutdown_endpoints: list = []
 SPEC_DECODE_RUNTIME_KEY = "spec_decode"
 LLGUIDANCE_LARK_GRAMMAR_RUNTIME_KEY = "llguidance_lark_grammar"
+SUPPORTED_INPUT_MODALITIES_RUNTIME_KEY = "supported_input_modalities"
 
 
 async def close_configured_artifact_runtime() -> None:
@@ -215,6 +217,36 @@ def publish_vllm_llguidance_lark_grammar(
     runtime_config.set_engine_specific(
         LLGUIDANCE_LARK_GRAMMAR_RUNTIME_KEY,
         json.dumps(backend == "guidance"),
+    )
+
+
+# Frontend contract names; anything else means the list may be incomplete.
+_INPUT_MODALITY_NAMES = {
+    "image": "image",
+    "vision_chunk": "image",
+    "video": "video",
+    "audio": "audio",
+}
+
+
+def publish_vllm_supported_input_modalities(
+    runtime_config: ModelRuntimeConfig, vllm_config: VllmConfig
+) -> None:
+    """Publish the model's complete input-modality list, when it is known.
+
+    This is a model capability, independent of `--enable-multimodal`. Every
+    worker type of a model publishes the same list, because the frontend keeps
+    images for a pipeline when any peer leaves the key out.
+    """
+    modalities = supported_modalities(vllm_config.model_config)
+    if modalities is None or not modalities <= _INPUT_MODALITY_NAMES.keys():
+        return
+    media = {_INPUT_MODALITY_NAMES[name] for name in modalities}
+    runtime_config.set_engine_specific(
+        SUPPORTED_INPUT_MODALITIES_RUNTIME_KEY,
+        json.dumps(
+            ["text"] + [name for name in ("image", "video", "audio") if name in media]
+        ),
     )
 
 
@@ -963,6 +995,7 @@ async def register_vllm_model(
     publish_vllm_structural_tag_reasoning_policy(runtime_config, vllm_config)
     publish_vllm_llguidance_lark_grammar(runtime_config, vllm_config)
     publish_vllm_structural_tag_backend(runtime_config, vllm_config)
+    publish_vllm_supported_input_modalities(runtime_config, vllm_config)
     publish_vllm_qwen_video_processor_contract(runtime_config, vllm_config)
     publish_vllm_nemotron_video_processor_contract(runtime_config, vllm_config)
     dp_range = get_dp_range_for_worker(vllm_config)

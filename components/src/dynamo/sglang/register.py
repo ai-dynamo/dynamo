@@ -70,11 +70,13 @@ from dynamo.sglang.gateway import (
     gateway_engine_id,
 )
 from dynamo.sglang.kv_hints import publish_kvcr_hint_capabilities
+from dynamo.sglang.request_handlers.llm.mm_disagg_utils import engine_consumes_media
 from dynamo.sglang.state_agent import inventory_sources
 from dynamo.sglang.video_routing import publish_sglang_qwen_video_processor_contract
 
 SGLANG_HICACHE_MOONCAKE_RUNTIME_KEY = "sglang_hicache_mooncake"
 SPEC_DECODE_RUNTIME_KEY = "spec_decode"
+SUPPORTED_INPUT_MODALITIES_RUNTIME_KEY = "supported_input_modalities"
 SGLANG_SYSTEMONE_SERIAL_V1 = "sglang_systemone_serial_v1"
 TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY = (
     "tool_call_structural_tag_reasoning_gate"
@@ -660,6 +662,11 @@ async def get_runtime_config(
     # generation overflow handling to their downstream backend.
     if engine is not None:
         publish_token_budget(runtime_config, _get_token_budget(engine, server_args))
+        # Only a known text-only model publishes; absence keeps images.
+        if not engine_consumes_media(engine):
+            runtime_config.set_engine_specific(
+                SUPPORTED_INPUT_MODALITIES_RUNTIME_KEY, json.dumps(["text"])
+            )
         # Hash forwarding currently exists on SGLang's aggregated generation
         # path. Do not advertise exact video routing to disaggregated workers,
         # whose prefill/decode handlers would otherwise publish incompatible

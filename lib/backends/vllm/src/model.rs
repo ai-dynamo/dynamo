@@ -7,7 +7,8 @@ use dynamo_backend_common::{
     DynamoError, EngineConfig, LlmRegistration, RlAdminBaseUrl, RlWorkerMetadata,
 };
 use dynamo_model_card::local_model::runtime_config::{
-    TOKEN_BUDGET_RUNTIME_KEY, TokenBudget, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
+    SUPPORTED_INPUT_MODALITIES, TOKEN_BUDGET_RUNTIME_KEY, TokenBudget,
+    VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
 };
 use pep440_rs::Version;
 
@@ -247,6 +248,13 @@ impl DiscoveredModel {
                     .expect("token budget is serializable"),
                 )
             }))
+            // A multimodal model does not say which media it takes, so it stays unknown.
+            .chain((!self.supports_multimodal).then(|| {
+                (
+                    SUPPORTED_INPUT_MODALITIES.to_string(),
+                    serde_json::json!(["text"]),
+                )
+            }))
             .collect(),
             llm: Some(LlmRegistration {
                 context_length: nonzero(self.server.max_model_len),
@@ -400,7 +408,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_fixtures::{model_info, server_info};
+    use crate::test_fixtures::{model_info, multimodal_model_info, server_info};
     use serde_json::json;
 
     #[test]
@@ -435,6 +443,24 @@ mod tests {
                 "reject_prompt_overflow": true,
                 "reject_total_overflow": false,
             }))
+        );
+        assert_eq!(
+            model
+                .engine_config(true)
+                .unwrap()
+                .runtime_data
+                .get(SUPPORTED_INPUT_MODALITIES),
+            Some(&json!(["text"]))
+        );
+        let multimodal = DiscoveredModel::from_proto(multimodal_model_info(), server_info())
+            .expect("valid discovery");
+        assert_eq!(
+            multimodal
+                .engine_config(true)
+                .unwrap()
+                .runtime_data
+                .get(SUPPORTED_INPUT_MODALITIES),
+            None
         );
     }
 

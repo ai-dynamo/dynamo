@@ -82,6 +82,23 @@ def mark_forwarded_mm_hashes_for_routing(
     return marked_hashes
 
 
+def supported_modalities(model_config: Any) -> Optional[frozenset[str]]:
+    """Model-side media modalities the loaded model accepts, or None if unknown.
+
+    Names are vLLM's, not the frontend's: Kimi registers images as
+    ``vision_chunk``.
+    """
+    # Unit-test doubles are not a loaded model. Leave their limits alone.
+    if not isinstance(model_config, ModelConfig):
+        return None
+    try:
+        info = MULTIMODAL_REGISTRY.get_processing_info(model_config)
+    except ValueError:
+        # No registered processor means the model accepts no media.
+        return frozenset()
+    return frozenset(info.supported_mm_limits)
+
+
 def _normalize_forwarded_mm_modality(
     modality: str,
     use_unified_vision_chunk: bool,
@@ -548,18 +565,7 @@ class VllmMultimodalRequestProcessor:
         model_config = getattr(
             getattr(self.engine_client, "vllm_config", None), "model_config", None
         )
-        # Unit-test doubles are not a loaded model. Leave their limits alone.
-        if not isinstance(model_config, ModelConfig):
-            return None
-
-        try:
-            info = MULTIMODAL_REGISTRY.get_processing_info(model_config)
-        except ValueError:
-            # No registered processor means the model accepts no media.
-            modalities: frozenset[str] = frozenset()
-        else:
-            modalities = frozenset(info.supported_mm_limits)
-
+        modalities = supported_modalities(model_config)
         self._cached_supported_modalities = modalities
         return modalities
 

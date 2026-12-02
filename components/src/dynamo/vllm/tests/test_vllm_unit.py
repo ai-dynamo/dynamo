@@ -2999,6 +2999,7 @@ async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch)
         "ModelRuntimeConfig",
         "publish_vllm_structural_tag_reasoning_policy",
         "publish_vllm_structural_tag_backend",
+        "publish_vllm_supported_input_modalities",
         "publish_vllm_qwen_video_processor_contract",
         "publish_vllm_nemotron_video_processor_contract",
         "apply_data_parallel_runtime_config",
@@ -3072,3 +3073,28 @@ def test_publish_structural_tag_backend(backend, expected):
         (("vllm_structured_output_backend", json.dumps(backend)),),
         (("vllm_structural_tag_format_supported", json.dumps(expected)),),
     ]
+
+
+@pytest.mark.parametrize(
+    "modalities,expected",
+    [
+        (frozenset(), ["text"]),
+        (frozenset({"video", "image"}), ["text", "image", "video"]),
+        (frozenset({"vision_chunk"}), ["text", "image"]),
+        (frozenset({"image", "mystery"}), None),
+        (None, None),
+    ],
+)
+def test_publish_supported_input_modalities(monkeypatch, modalities, expected):
+    main = _load_vllm_main()
+    monkeypatch.setattr(main, "supported_modalities", lambda _: modalities)
+    runtime = SimpleNamespace(set_engine_specific=Mock())
+    main.publish_vllm_supported_input_modalities(
+        runtime, SimpleNamespace(model_config=object())
+    )
+    if expected is None:
+        runtime.set_engine_specific.assert_not_called()
+    else:
+        runtime.set_engine_specific.assert_called_once_with(
+            "supported_input_modalities", json.dumps(expected)
+        )

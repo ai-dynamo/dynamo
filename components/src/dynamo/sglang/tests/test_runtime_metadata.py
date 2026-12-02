@@ -264,6 +264,11 @@ def test_token_budget_matches_sglang_policy(
         ),
     ],
 )
+@pytest.mark.parametrize(
+    "is_multimodal",
+    [False, True, "missing"],
+    ids=["text-only", "multimodal", "no-model-config"],
+)
 def test_runtime_config_publishes_supported_disagg_capabilities(
     register,
     monkeypatch,
@@ -273,6 +278,7 @@ def test_runtime_config_publishes_supported_disagg_capabilities(
     worker_flags,
     capability_expected,
     reasoning_gate_expected,
+    is_multimodal,
 ):
     server_args = SimpleNamespace(
         allow_auto_truncate=False,
@@ -323,6 +329,11 @@ def test_runtime_config_publishes_supported_disagg_capabilities(
                 validate_total_tokens=True,
                 num_reserved_tokens=0,
                 rid_to_state={},
+                **(
+                    {}
+                    if is_multimodal == "missing"
+                    else {"model_config": SimpleNamespace(is_multimodal=is_multimodal)}
+                ),
             ),
             _scheduler_init_result=SimpleNamespace(scheduler_infos=[{}]),
         )
@@ -342,6 +353,12 @@ def test_runtime_config_publishes_supported_disagg_capabilities(
     assert (reasoning_gate in runtime_config.runtime_data) is reasoning_gate_expected
     if reasoning_gate in runtime_config.runtime_data:
         assert json.loads(runtime_config.runtime_data[reasoning_gate]) is True
+    # Only a known text-only engine publishes; encoders (no engine) do not.
+    modalities = runtime_config.runtime_data.get("supported_input_modalities")
+    if engine is not None and is_multimodal is False:
+        assert json.loads(modalities) == ["text"]
+    else:
+        assert modalities is None
     assert "Failed to get runtime config" not in caplog.text
 
 
