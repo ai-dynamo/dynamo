@@ -3125,8 +3125,15 @@ async fn router_with_config_classifier_and_policy(
     (router, runtime, workers_tx)
 }
 
+/// A WorkerSet with a KV router has not finished its setup for a worker until the router's
+/// scheduler has registered the worker. The scheduler installs a worker on its own task,
+/// after discovery publishes the worker's runtime config.
 #[tokio::test]
-async fn worker_readiness_waits_for_kv_scheduler_membership() {
+async fn worker_admission_waits_for_the_kv_scheduler_to_register_the_worker() {
+    use crate::discovery::{CommittedWorkerSetTarget, ModelManager, WorkerSet};
+    use dynamo_model_card::model_card::ModelDeploymentCard;
+    use dynamo_runtime::component::DispatchableInstances;
+
     let config = KvRouterConfig {
         skip_initial_worker_wait: true,
         use_kv_events: false,
@@ -3141,25 +3148,68 @@ async fn worker_readiness_waits_for_kv_scheduler_membership() {
         SelectionPolicySource::Registry,
     ))
     .await;
-    router
-        .inner
-        .client
-        .override_discovered_instances_with_unready(vec![7, 8], vec![8]);
-    assert!(router.has_prepared_worker([7]));
-    assert!(!router.has_prepared_worker([8]));
+    let RoutingPolicy::Kv(chooser) = &router.policy else {
+        panic!("the fixture builds a KV routing host");
+    };
+
+    // A committed WorkerSet that routes with `chooser`. It has admitted workers 7 and 8 and
+    // can dispatch to both. Worker 8 is unready, and the scheduler does not know it yet.
+    let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let endpoint = distributed
+        .namespace("admission")
+        .unwrap()
+        .component("workers")
+        .unwrap()
+        .endpoint("generate");
+    let key = endpoint.id().to_string();
+    let card = ModelDeploymentCard::with_name_only("kv-admission");
+    let mut set = WorkerSet::new(
+        endpoint.id().namespace,
+        card.mdcsum().to_string(),
+        card.clone(),
+    );
+    set.kv_chooser = Some(chooser.clone());
+    let (_admitted, admitted_ids) = watch::channel(vec![7, 8]);
+    let (_dispatchable, dispatch_rx) =
+        watch::channel(DispatchableInstances::new(vec![7, 8], vec![8]));
+    set.set_topology_target(CommittedWorkerSetTarget {
+        endpoint,
+        group: key.clone(),
+        generation: 1,
+        card: Arc::new(card.clone()),
+        admitted_ids,
+        excludes_images: false,
+    });
+    set.set_dispatch_watcher(dispatch_rx);
+    let manager = ModelManager::new();
+    manager
+        .commit_discovery_group(&key, &key, set, vec![(key.clone(), card)], vec![])
+        .unwrap();
+    let admitted = |id| manager.is_worker_admitted(id, |_| true);
+
+    assert!(admitted(7));
+    assert!(!admitted(8));
 
     workers_tx.send_modify(|workers| {
         workers.insert(8, ModelRuntimeConfig::default());
     });
-    // On the current-thread runtime the reconciler has yet to consume this new config.
-    assert!(!router.has_prepared_worker([8]));
+    // On the current-thread runtime the scheduler has yet to consume this new config.
+    assert!(!admitted(8));
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !router.has_prepared_worker([8]) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        while !admitted(8) {
+            tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("a held worker becomes prepared once the scheduler has installed its ranks");
+    .expect("the scheduler registers an unready worker once it has installed its ranks");
+
+    // The router stops vouching for a worker as soon as its runtime config is gone.
+    workers_tx.send_modify(|workers| {
+        workers.remove(&8);
+    });
+    assert!(!admitted(8));
     runtime.shutdown();
 }
 

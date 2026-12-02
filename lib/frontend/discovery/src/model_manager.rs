@@ -472,17 +472,28 @@ impl ModelManager {
         self.catalog.load().models.get(model_name).cloned()
     }
 
-    pub(crate) fn is_worker_prepared(&self, worker_id: u64) -> bool {
+    /// Whether this frontend has completed admission of the worker: every registration of
+    /// `worker_id` that discovery has observed is committed, and each WorkerSet that owns the
+    /// worker has finished its setup for it. `routes_enabled` reports whether the HTTP routes
+    /// of a WorkerSet's engines are enabled.
+    ///
+    /// A registration that discovery has not observed yet cannot hold the answer back, so a
+    /// caller that expects several registrations for one worker must not rely on it.
+    pub(crate) fn is_worker_admitted(
+        &self,
+        worker_id: u64,
+        routes_enabled: impl Fn(&WorkerSet) -> bool,
+    ) -> bool {
         if self.worker_inventory.has_uncommitted_worker(worker_id) {
             return false;
         }
         let catalog = self.catalog.load();
-        let mut prepared = catalog
+        let mut admitted = catalog
             .models
             .iter()
             .filter(|(name, _)| !catalog.aliases.contains_key(name.as_str()))
-            .filter_map(|(_, model)| model.worker_preparation(worker_id));
-        prepared.next() == Some(true) && prepared.all(|prepared| prepared)
+            .filter_map(|(_, model)| model.worker_admission(worker_id, &routes_enabled));
+        admitted.next() == Some(true) && admitted.all(|admitted| admitted)
     }
 
     /// Committed primary models with their aliases, sorted by name.

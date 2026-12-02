@@ -224,7 +224,8 @@ pub struct WorkerSet {
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
 
-    /// The serving chooser whose scheduler must also recognize a dispatchable worker.
+    /// The KV router of this set's own pipeline. Its scheduler must have registered a
+    /// worker before the frontend has completed the worker's admission.
     pub(crate) kv_chooser: Option<Arc<KvRouter>>,
 
     /// Cached tokenizer and prompt formatter for the System One API.
@@ -609,6 +610,7 @@ impl WorkerSet {
         }
     }
 
+    /// Whether the committed admission list of this set names `worker_id`.
     pub(super) fn has_admitted_worker(&self, worker_id: u64) -> bool {
         self.topology_target.as_ref().is_some_and(|target| {
             target.admitted_ids.has_changed().is_ok()
@@ -616,7 +618,11 @@ impl WorkerSet {
         })
     }
 
-    pub(super) fn has_prepared_worker(&self, worker_id: Option<u64>) -> bool {
+    /// Whether the frontend has finished the setup that it owes `worker_id` in this set: the
+    /// set is live, it has admitted the worker, its client can dispatch to the worker, and its
+    /// own KV scheduler, if it has one, has registered the worker. True for an unready
+    /// worker, which automatic routing leaves out.
+    pub(super) fn has_prepared_worker(&self, worker_id: u64) -> bool {
         let (Some(target), Some(dispatch)) = (&self.topology_target, &self.dispatch_rx) else {
             return false;
         };
@@ -629,16 +635,12 @@ impl WorkerSet {
         {
             return false;
         }
-        let admitted = target.admitted_ids.borrow();
-        let dispatch = dispatch.borrow();
-        admitted.iter().copied().any(|id| {
-            worker_id.is_none_or(|worker_id| id == worker_id)
-                && dispatch.contains(id)
-                && self
-                    .kv_chooser
-                    .as_ref()
-                    .is_none_or(|chooser| chooser.has_registered_worker(id))
-        })
+        target.admitted_ids.borrow().contains(&worker_id)
+            && dispatch.borrow().contains(worker_id)
+            && self
+                .kv_chooser
+                .as_ref()
+                .is_none_or(|chooser| chooser.has_registered_worker(worker_id))
     }
 
     /// Whether this set follows discovered workers. Its engines then go through a routing

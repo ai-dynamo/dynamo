@@ -477,22 +477,22 @@ fn create_operation_for_route(route: &RouteDoc) -> utoipa::openapi::path::Operat
         method.to_lowercase(),
         path.replace('/', "_").trim_matches('_')
     );
-    if route.openapi_kind() == Some(OpenApiRouteKind::WorkerReadiness) {
+    if route.openapi_kind() == Some(OpenApiRouteKind::WorkerAdmission) {
         use utoipa::openapi::{
             Required,
             path::{ParameterBuilder, ParameterIn},
         };
         return OperationBuilder::new()
             .operation_id(Some(operation_id))
-            .summary(Some("Check a worker instance's frontend readiness"))
+            .summary(Some("Check whether this frontend has admitted a worker"))
             .description(Some(
-                "Experimental rollout check for the exact instance on this frontend replica. \
-                 Reads committed routing state, including candidates held out of automatic routing. \
-                 Kubernetes admission requires pod-mode discovery and distinct Pod names across \
-                 the rollout. Before releasing a candidate, the controller must verify Kubernetes \
-                 ContainersReady and absence of a deletion timestamp for the instance it probes. \
-                 For prefill/decode, also require a 204 from this frontend for a specific locally \
-                 ready, nonterminating worker in the opposite role of the same revision.",
+                "Experimental. Reports whether this frontend replica has completed admission of \
+                 one worker instance: the frontend has discovered the worker, has committed it \
+                 to a pipeline, can dispatch to it, and has enabled the HTTP routes of that \
+                 pipeline. The frontend answers from its own state and sends nothing to the \
+                 worker. A worker that automatic routing still leaves out can be admitted. The \
+                 answer covers the named worker only, not a worker of another role that a \
+                 request also needs. Each frontend replica answers for itself.",
             ))
             .parameter(
                 ParameterBuilder::new()
@@ -503,12 +503,25 @@ fn create_operation_for_route(route: &RouteDoc) -> utoipa::openapi::path::Operat
                     .schema(Some(<String as utoipa::PartialSchema>::schema()))
                     .build(),
             )
-            .response("204", ResponseBuilder::new().description("Worker path prepared").build())
-            .response("400", ResponseBuilder::new().description("Invalid worker instance ID").build())
+            .response(
+                "204",
+                ResponseBuilder::new()
+                    .description("This frontend has completed admission of the worker")
+                    .build(),
+            )
+            .response(
+                "400",
+                ResponseBuilder::new()
+                    .description("Invalid worker instance ID")
+                    .build(),
+            )
             .response(
                 "503",
                 ResponseBuilder::new()
-                    .description("Frontend or exact worker path is unavailable")
+                    .description(
+                        "This frontend has not completed admission of the worker, or the \
+                         frontend itself is not ready",
+                    )
                     .build(),
             )
             .build();
@@ -522,7 +535,7 @@ fn create_operation_for_route(route: &RouteDoc) -> utoipa::openapi::path::Operat
         Some(OpenApiRouteKind::Responses) => "/v1/responses",
         Some(OpenApiRouteKind::Decisions) => super::systemone::DECISIONS_PATH,
         Some(OpenApiRouteKind::SystemOne) => super::systemone::DEFAULT_PATH,
-        Some(OpenApiRouteKind::WorkerReadiness) | None => path,
+        Some(OpenApiRouteKind::WorkerAdmission) | None => path,
     };
     let summary = generate_summary_for_path(description_path);
     let description = generate_description_for_path(description_path);
@@ -1066,7 +1079,7 @@ mod tests {
                 OpenApiRouteKind::Responses => ("Create response", "given input"),
                 OpenApiRouteKind::Decisions
                 | OpenApiRouteKind::SystemOne
-                | OpenApiRouteKind::WorkerReadiness => {
+                | OpenApiRouteKind::WorkerAdmission => {
                     unreachable!("only completion, embedding, and response routers are registered")
                 }
             };
@@ -1224,17 +1237,19 @@ mod tests {
     }
 
     #[test]
-    fn worker_readiness_openapi_describes_the_admission_contract() {
+    fn worker_admission_openapi_describes_the_admission_contract() {
         let service = super::super::service_v2::HttpService::builder()
             .build()
             .unwrap();
-        let (routes, _) = super::super::health::worker_readiness_router(service.state_clone());
+        let (routes, _) = super::super::health::worker_admission_router(service.state_clone());
+        assert_eq!(routes[0].path(), "/v1/workers/{instance_id}/admitted");
         let spec = generate_openapi_spec(&routes).unwrap();
         let operation = &spec["paths"][routes[0].path()]["get"];
         assert_eq!(operation["parameters"][0]["name"], "instance_id");
         assert_eq!(operation["parameters"][0]["required"], true);
-        assert!(operation["responses"]["204"].is_object());
-        assert!(operation["responses"]["503"].is_object());
+        for status in ["204", "400", "503"] {
+            assert!(operation["responses"][status].is_object(), "{status}");
+        }
     }
 
     /// Handler prose takes precedence over URL spelling; untyped routes keep their fallback.

@@ -23,24 +23,34 @@ pub fn health_check_router(
     (docs, router)
 }
 
-pub(super) const WORKER_READINESS_PATH: &str = "/v1/worker-readiness/{instance_id}";
+const WORKER_ADMISSION_PATH: &str = "/v1/workers/{instance_id}/admitted";
 
-pub(super) fn worker_readiness_router(state: Arc<service_v2::State>) -> (Vec<RouteDoc>, Router) {
+pub(super) fn worker_admission_router(state: Arc<service_v2::State>) -> (Vec<RouteDoc>, Router) {
     let docs = vec![
-        RouteDoc::new(Method::GET, WORKER_READINESS_PATH)
-            .with_openapi_kind(OpenApiRouteKind::WorkerReadiness),
+        RouteDoc::new(Method::GET, WORKER_ADMISSION_PATH)
+            .with_openapi_kind(OpenApiRouteKind::WorkerAdmission),
     ];
     let router = Router::new()
-        .route(WORKER_READINESS_PATH, get(worker_readiness_handler))
+        .route(WORKER_ADMISSION_PATH, get(worker_admission_handler))
         .with_state(state);
     (docs, router)
 }
 
-async fn worker_readiness_handler(
+/// Reports whether this frontend replica has completed admission of one worker instance.
+///
+/// The answer comes from the frontend's own committed state, and the handler sends nothing to
+/// the worker. A `204` does not mean that automatic routing selects the worker: the frontend
+/// also admits an unready worker. It does not cover a worker of another role that a request
+/// needs as well, so each worker is checked on its own.
+async fn worker_admission_handler(
     axum::extract::State(state): axum::extract::State<Arc<service_v2::State>>,
     axum::extract::Path(instance_id): axum::extract::Path<u64>,
 ) -> impl IntoResponse {
-    let status = if state.is_ready() && state.manager().is_worker_prepared(instance_id) {
+    let admitted = state.is_ready()
+        && state
+            .manager()
+            .is_worker_admitted(instance_id, |set| state.worker_set_http_routes_enabled(set));
+    let status = if admitted {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::SERVICE_UNAVAILABLE
@@ -157,65 +167,97 @@ mod tests {
             worker_inventory::{WorkerGroupObservation, WorkerGroupState},
         },
         engines::{StreamingEngineAdapter, make_echo_engine},
-        kv_router::{PrefillRouter, SelectionPolicySource},
-        session_affinity::SessionAffinityMode,
         worker_type::WorkerType,
     };
     use axum::{body::Body, http::Request};
-    use dynamo_model_card::{model_card::ModelDeploymentCard, model_type::ModelType};
+    use dynamo_model_card::{
+        endpoint_type::EndpointType, model_card::ModelDeploymentCard, model_type::ModelType,
+    };
     use dynamo_runtime::{
         DistributedRuntime, Runtime,
-        component::{DispatchableInstances, Endpoint, TransportType},
-        discovery::DiscoverySpec,
+        component::{DispatchableInstances, Endpoint},
         distributed::DistributedConfig,
-        pipeline::RouterMode,
     };
-    use dynamo_state_sync::load::LoadThresholdHandle;
-    use std::time::Duration;
+    use dynamo_state_sync::load::RouterLoadSource;
     use tokio::sync::watch;
+    use tokio_util::sync::CancellationToken;
     use tower::ServiceExt;
+
+    const MODEL: &str = "test-model";
 
     struct WorkerWatches {
         admitted: watch::Sender<Vec<u64>>,
         dispatchable: watch::Sender<DispatchableInstances>,
+        routable: watch::Sender<Vec<u64>>,
     }
 
+    impl WorkerWatches {
+        /// The worker turns ready, so automatic routing may select it.
+        fn mark_ready(&self, id: u64) {
+            self.dispatchable
+                .send_replace(DispatchableInstances::new(vec![id], Vec::new()));
+            self.routable.send_replace(vec![id]);
+        }
+    }
+
+    /// What discovery reports for the group of one worker.
+    fn observation(
+        endpoint: &Endpoint,
+        role: WorkerType,
+        model_type: ModelType,
+        id: u64,
+        committed: bool,
+    ) -> WorkerGroupObservation {
+        WorkerGroupObservation {
+            model: MODEL.into(),
+            endpoint: endpoint.id(),
+            worker_type: RouterLoadSource::from_worker_type(role).metric_label(),
+            model_type,
+            workers: [(id, Default::default())].into(),
+            committed: committed.then_some(id).into_iter().collect(),
+            checksum_mismatches: Default::default(),
+            state: if committed {
+                WorkerGroupState::Ready
+            } else {
+                WorkerGroupState::Pending
+            },
+        }
+    }
+
+    /// Commit a WorkerSet with one unready worker, as discovery does once it has built the
+    /// set: the worker is admitted and dispatchable, and automatic routing does not select it.
+    /// A Prefill set and an Encode set get no public engine. Every other set serves completions.
     fn commit_worker(
         manager: &ModelManager,
         endpoint: Endpoint,
         role: WorkerType,
+        needs: Vec<Vec<WorkerType>>,
         id: u64,
-        prefill_router: Option<Arc<PrefillRouter>>,
     ) -> WorkerWatches {
         let endpoint_id = endpoint.id();
         let key = endpoint_id.to_string();
-        let mut card = ModelDeploymentCard::with_name_only("test-model");
+        let mut card = ModelDeploymentCard::with_name_only(MODEL);
         card.worker_type = Some(role);
-        card.model_type = if role == WorkerType::Prefill {
-            ModelType::Prefill
-        } else {
-            ModelType::Completions
+        card.model_type = match role {
+            WorkerType::Prefill => ModelType::Prefill,
+            WorkerType::Encode => ModelType::empty(),
+            _ => ModelType::Completions,
         };
-        card.needs = match role {
-            WorkerType::Prefill => vec![vec![WorkerType::Decode]],
-            WorkerType::Decode => vec![vec![WorkerType::Prefill]],
-            _ => Vec::new(),
-        };
+        card.needs = needs;
         let mut set = WorkerSet::new(
             endpoint_id.namespace,
             card.mdcsum().to_string(),
             card.clone(),
         );
-        if role != WorkerType::Prefill {
+        if card.model_type.supports_completions() {
             set.completions_engine =
                 Some(Arc::new(StreamingEngineAdapter::new(make_echo_engine())));
-        }
-        if let Some(router) = prefill_router {
-            set.prefill_router = Some(router);
         }
         let (admitted, admitted_ids) = watch::channel(vec![id]);
         let (dispatchable, dispatch_rx) =
             watch::channel(DispatchableInstances::new(vec![id], vec![id]));
+        let (routable, routable_rx) = watch::channel(Vec::new());
+        let committed = observation(&endpoint, role, card.model_type, id, true);
         set.set_topology_target(CommittedWorkerSetTarget {
             endpoint,
             group: key.clone(),
@@ -225,174 +267,251 @@ mod tests {
             excludes_images: false,
         });
         set.set_dispatch_watcher(dispatch_rx);
+        set.set_instance_watcher(routable_rx);
+        set.set_lifecycle_cancellation(CancellationToken::new());
         manager
             .commit_discovery_group(&key, &key, set, vec![(key.clone(), card)], vec![])
             .unwrap();
+        manager.publish_worker_group_observation(key, Some(committed));
         WorkerWatches {
             admitted,
             dispatchable,
+            routable,
         }
+    }
+
+    /// Discovery has observed a worker and has not committed it yet. `commit_worker` for the
+    /// same endpoint replaces the observation.
+    fn observe_uncommitted(manager: &ModelManager, group: String, endpoint: &Endpoint, id: u64) {
+        manager.publish_worker_group_observation(
+            group,
+            Some(observation(
+                endpoint,
+                WorkerType::Aggregated,
+                ModelType::Completions,
+                id,
+                false,
+            )),
+        );
     }
 
     async fn probe(router: &Router, path_id: impl std::fmt::Display) -> StatusCode {
         let response = router
             .clone()
             .oneshot(
-                Request::get(format!("/v1/worker-readiness/{path_id}"))
+                Request::get(format!("/v1/workers/{path_id}/admitted"))
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        response.status()
+        let status = response.status();
+        if status != StatusCode::BAD_REQUEST {
+            assert_eq!(
+                response.headers()[axum::http::header::CACHE_CONTROL],
+                "no-store"
+            );
+        }
+        status
     }
 
-    #[tokio::test]
-    async fn worker_readiness_is_exact_and_stops_when_admission_is_removed() {
-        let runtime = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let endpoint = drt
-            .namespace("aggregated")
-            .unwrap()
-            .component("workers")
-            .unwrap()
-            .endpoint("generate");
-        let endpoint_id = endpoint.id();
-        let service = service_v2::HttpService::builder().build().unwrap();
-        let worker = commit_worker(
-            service.model_manager(),
-            endpoint,
-            WorkerType::Aggregated,
-            7,
-            None,
-        );
-        let state = service.state_clone();
-        let (_, router) = worker_readiness_router(state.clone());
-        assert_eq!(probe(&router, 7).await, StatusCode::NO_CONTENT);
-        assert_eq!(probe(&router, 8).await, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(probe(&router, "bad-id").await, StatusCode::BAD_REQUEST);
-
-        let manager = state.manager();
-        manager.publish_worker_group_observation(
-            "another-model".into(),
-            Some(WorkerGroupObservation {
-                model: "another-model".into(),
-                endpoint: endpoint_id,
-                worker_type: "aggregated",
-                model_type: ModelType::Completions,
-                workers: [(7, Default::default())].into(),
-                committed: Default::default(),
-                checksum_mismatches: Default::default(),
-                state: WorkerGroupState::Pending,
-            }),
-        );
-        assert_eq!(probe(&router, 7).await, StatusCode::SERVICE_UNAVAILABLE);
-        manager.publish_worker_group_observation("another-model".into(), None);
-
-        worker.admitted.send_replace(Vec::new());
-        assert_eq!(probe(&router, 7).await, StatusCode::SERVICE_UNAVAILABLE);
-        worker.admitted.send_replace(vec![7]);
-        state.start_draining();
-        assert_eq!(probe(&router, 7).await, StatusCode::SERVICE_UNAVAILABLE);
-        runtime.shutdown();
+    struct Fixture {
+        runtime: Runtime,
+        drt: DistributedRuntime,
+        service: service_v2::HttpService,
+        router: Router,
     }
 
-    #[tokio::test]
-    async fn worker_readiness_waits_for_the_prefill_binding_to_the_same_revision() {
-        let runtime = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let generation = drt.namespace("new-revision").unwrap();
-        let prefill = generation
-            .component("prefill")
-            .unwrap()
-            .endpoint("generate");
-        let decode = generation.component("decode").unwrap().endpoint("generate");
-        let old_prefill = drt
-            .namespace("old-revision")
-            .unwrap()
-            .component("prefill")
-            .unwrap()
-            .endpoint("generate");
-        let id = prefill.id();
-        let prefill_instance = drt
-            .discovery()
-            .register(DiscoverySpec::Endpoint {
-                namespace: id.namespace.clone(),
-                component: id.component,
-                endpoint: id.name,
-                transport: TransportType::Tcp("127.0.0.1:8000".into()),
-                device_type: None,
-                request_plane_codec: None,
-                ready: false,
-            })
-            .await
-            .unwrap()
-            .instance_id();
-
-        let service = service_v2::HttpService::builder().build().unwrap();
-        let state = service.state_clone();
-        let prefill_router = PrefillRouter::new_with_selection_policy(
-            None,
-            state.manager_clone(),
-            RouterMode::RoundRobin,
-            false,
-            16,
-            None,
-            SelectionPolicySource::Registry,
-            None,
-            None,
-            SessionAffinityMode::Hard,
-            "test-model".into(),
-            id.namespace,
-            LoadThresholdHandle::new(Default::default()),
-            drt.child_token(),
-            None,
-        );
-        let manager = state.manager_clone();
-        let (_, router) = worker_readiness_router(state);
-        let _old = commit_worker(&manager, old_prefill, WorkerType::Prefill, 5, None);
-        let _decode = commit_worker(
-            &manager,
-            decode,
-            WorkerType::Decode,
-            6,
-            Some(prefill_router),
-        );
-        assert_eq!(probe(&router, 6).await, StatusCode::SERVICE_UNAVAILABLE);
-
-        let prefill_worker = commit_worker(
-            &manager,
-            prefill,
-            WorkerType::Prefill,
-            prefill_instance,
-            None,
-        );
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while probe(&router, prefill_instance).await != StatusCode::NO_CONTENT {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+    impl Fixture {
+        async fn new() -> Self {
+            let runtime = Runtime::from_current().unwrap();
+            let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+                .await
+                .unwrap();
+            let service = service_v2::HttpService::builder().build().unwrap();
+            let (_, router) = worker_admission_router(service.state_clone());
+            Self {
+                runtime,
+                drt,
+                service,
+                router,
             }
-        })
-        .await
-        .expect("the prefill hop must activate while both peers are gated");
-        assert_eq!(probe(&router, 6).await, StatusCode::NO_CONTENT);
-        assert_eq!(probe(&router, 5).await, StatusCode::SERVICE_UNAVAILABLE);
+        }
 
-        // The WorkerSet client has caught up with membership while the hop's client
-        // still sees the withdrawn peer. Neither can vouch for the other's worker.
-        let successor = prefill_instance.wrapping_add(1);
-        prefill_worker.admitted.send_replace(vec![successor]);
-        prefill_worker
-            .dispatchable
-            .send_replace(DispatchableInstances::new(vec![successor], vec![successor]));
+        fn endpoint(&self, component: &str) -> Endpoint {
+            self.drt
+                .namespace("revision")
+                .unwrap()
+                .component(component)
+                .unwrap()
+                .endpoint("generate")
+        }
+
+        fn manager(&self) -> &ModelManager {
+            self.service.model_manager()
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_admission_is_exact_and_follows_the_frontend_state() {
+        let fixture = Fixture::new().await;
+        let endpoint = fixture.endpoint("workers");
+        let worker = commit_worker(
+            fixture.manager(),
+            endpoint.clone(),
+            WorkerType::Aggregated,
+            Vec::new(),
+            7,
+        );
+        let router = &fixture.router;
+
+        // The WorkerSet is committed before the frontend enables the route of its engine.
+        assert_eq!(probe(router, 7).await, StatusCode::SERVICE_UNAVAILABLE);
+        fixture
+            .service
+            .enable_model_endpoint(EndpointType::Completion, true)
+            .unwrap();
+        assert_eq!(probe(router, 7).await, StatusCode::NO_CONTENT);
+        assert_eq!(probe(router, 8).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(probe(router, "bad-id").await, StatusCode::BAD_REQUEST);
+
+        // A second registration of the same worker that is not committed holds the answer back.
+        observe_uncommitted(fixture.manager(), "another-group".into(), &endpoint, 7);
+        assert_eq!(probe(router, 7).await, StatusCode::SERVICE_UNAVAILABLE);
+        fixture
+            .manager()
+            .publish_worker_group_observation("another-group".into(), None);
+        assert_eq!(probe(router, 7).await, StatusCode::NO_CONTENT);
+
+        // The worker turns ready. The frontend had admitted it before, and still has.
+        worker.mark_ready(7);
+        assert_eq!(probe(router, 7).await, StatusCode::NO_CONTENT);
+
+        // The frontend stops dispatching to the worker, for example after a transport error.
+        worker.dispatchable.send_replace(Default::default());
+        assert_eq!(probe(router, 7).await, StatusCode::SERVICE_UNAVAILABLE);
+        worker.mark_ready(7);
+        worker.admitted.send_replace(Vec::new());
+        assert_eq!(probe(router, 7).await, StatusCode::SERVICE_UNAVAILABLE);
+        worker.admitted.send_replace(vec![7]);
+        assert_eq!(probe(router, 7).await, StatusCode::NO_CONTENT);
+
+        fixture.service.state_clone().start_draining();
+        assert_eq!(probe(router, 7).await, StatusCode::SERVICE_UNAVAILABLE);
+        fixture.runtime.shutdown();
+    }
+
+    /// A rollout that waits for the Encode Pod to become ready before it starts the Aggregated
+    /// Pod can only proceed when the frontend admits the Encode worker on its own.
+    #[tokio::test]
+    async fn an_encode_worker_is_admitted_before_the_aggregated_worker_that_needs_it() {
+        const ENCODE: u64 = 5;
+        const AGGREGATED: u64 = 6;
+        let fixture = Fixture::new().await;
+        let router = &fixture.router;
+        let aggregated_endpoint = fixture.endpoint("aggregated");
+
+        assert_eq!(probe(router, ENCODE).await, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
-            probe(&router, prefill_instance).await,
+            probe(router, AGGREGATED).await,
             StatusCode::SERVICE_UNAVAILABLE
         );
-        assert_eq!(probe(&router, 6).await, StatusCode::SERVICE_UNAVAILABLE);
-        runtime.shutdown();
+
+        // The Encode worker has no public engine and no HTTP route, and no worker consumes it.
+        let _encode = commit_worker(
+            fixture.manager(),
+            fixture.endpoint("encode"),
+            WorkerType::Encode,
+            vec![vec![WorkerType::Aggregated]],
+            ENCODE,
+        );
+        assert_eq!(probe(router, ENCODE).await, StatusCode::NO_CONTENT);
+        assert_eq!(
+            probe(router, AGGREGATED).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // The frontend has observed the Aggregated worker and is still building its pipeline.
+        observe_uncommitted(
+            fixture.manager(),
+            aggregated_endpoint.id().to_string(),
+            &aggregated_endpoint,
+            AGGREGATED,
+        );
+        assert_eq!(probe(router, ENCODE).await, StatusCode::NO_CONTENT);
+        assert_eq!(
+            probe(router, AGGREGATED).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // The Aggregated set is committed and its route is not enabled yet. The Encode
+        // worker does not wait for the route of another worker's set.
+        let aggregated = commit_worker(
+            fixture.manager(),
+            aggregated_endpoint,
+            WorkerType::Aggregated,
+            vec![vec![WorkerType::Encode]],
+            AGGREGATED,
+        );
+        assert_eq!(probe(router, ENCODE).await, StatusCode::NO_CONTENT);
+        assert_eq!(
+            probe(router, AGGREGATED).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // Both workers are admitted while both are still unready.
+        fixture
+            .service
+            .enable_model_endpoint(EndpointType::Completion, true)
+            .unwrap();
+        assert_eq!(probe(router, ENCODE).await, StatusCode::NO_CONTENT);
+        assert_eq!(probe(router, AGGREGATED).await, StatusCode::NO_CONTENT);
+
+        aggregated.mark_ready(AGGREGATED);
+        assert_eq!(probe(router, ENCODE).await, StatusCode::NO_CONTENT);
+        assert_eq!(probe(router, AGGREGATED).await, StatusCode::NO_CONTENT);
+        fixture.runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn prefill_and_decode_workers_are_admitted_independently() {
+        const PREFILL: u64 = 5;
+        const DECODE: u64 = 6;
+        let fixture = Fixture::new().await;
+        let router = &fixture.router;
+
+        // A Prefill set has no HTTP engine, so it waits for no route.
+        let prefill = commit_worker(
+            fixture.manager(),
+            fixture.endpoint("prefill"),
+            WorkerType::Prefill,
+            vec![vec![WorkerType::Decode]],
+            PREFILL,
+        );
+        assert_eq!(probe(router, PREFILL).await, StatusCode::NO_CONTENT);
+        assert_eq!(probe(router, DECODE).await, StatusCode::SERVICE_UNAVAILABLE);
+
+        fixture
+            .service
+            .enable_model_endpoint(EndpointType::Completion, true)
+            .unwrap();
+        let _decode = commit_worker(
+            fixture.manager(),
+            fixture.endpoint("decode"),
+            WorkerType::Decode,
+            vec![vec![WorkerType::Prefill]],
+            DECODE,
+        );
+        assert_eq!(probe(router, PREFILL).await, StatusCode::NO_CONTENT);
+        assert_eq!(probe(router, DECODE).await, StatusCode::NO_CONTENT);
+
+        // The Decode worker stays admitted when the frontend withdraws its Prefill peer.
+        prefill.admitted.send_replace(Vec::new());
+        assert_eq!(
+            probe(router, PREFILL).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(probe(router, DECODE).await, StatusCode::NO_CONTENT);
+        fixture.runtime.shutdown();
     }
 }

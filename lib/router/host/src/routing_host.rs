@@ -418,19 +418,6 @@ impl RoutingHost {
         }
     }
 
-    pub(crate) fn has_prepared_worker(&self, candidates: impl IntoIterator<Item = u64>) -> bool {
-        let Some(dispatchable) = self.inner.client.dispatchable_instance_ids() else {
-            return false;
-        };
-        candidates.into_iter().any(|id| {
-            dispatchable.contains(&id)
-                && match &self.policy {
-                    RoutingPolicy::Kv(chooser) => chooser.has_registered_worker(id),
-                    _ => true,
-                }
-        })
-    }
-
     pub(crate) fn available_worker_ids(&self) -> HashSet<u64> {
         self.inner
             .client

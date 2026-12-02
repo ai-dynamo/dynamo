@@ -25,10 +25,7 @@ use dynamo_worker_selection::host::ConditionalDisaggPolicy;
 use futures::{StreamExt, stream};
 
 use crate::{
-    discovery::{
-        CommittedWorkerSetTarget, ModelManager, RouterTargetState, WorkerSetTarget,
-        WorkerSetTargetId,
-    },
+    discovery::{ModelManager, RouterTargetState, WorkerSetTarget, WorkerSetTargetId},
     kv_router::{RoutingHost, SelectionPolicySource, routing_host::PrefillDispatch},
     session_affinity::{AffinityTarget, SessionAffinityMode},
     worker_set_target::{RouterTargetState, WorkerSetTarget, WorkerSetTargetId},
@@ -402,16 +399,6 @@ pub trait PrefillRouterLifecycle: Send + Sync {
         inspect(RouterTargetState::Pending)
     }
 
-    /// Whether the active hop can dispatch to the named prefill instance or to any
-    /// instance in the target when the controller is checking a decode worker.
-    fn has_prepared_prefill(
-        &self,
-        _target: &CommittedWorkerSetTarget,
-        _worker_id: Option<u64>,
-    ) -> bool {
-        false
-    }
-
     /// Whether the prefill hop of this router is bound to the group, whatever the state of
     /// its binding. The default reads [`Self::available_worker_ids_for`], which answers
     /// `Some` for a group the router targets, also while its binding is pending.
@@ -445,36 +432,6 @@ impl PrefillRouterLifecycle for PrefillRouter {
             Some(target_tx) => inspect(RouterTargetState::Active(target_tx.borrow().as_ref())),
             None => inspect(RouterTargetState::Active(None)),
         }
-    }
-
-    fn has_prepared_prefill(
-        &self,
-        target: &CommittedWorkerSetTarget,
-        worker_id: Option<u64>,
-    ) -> bool {
-        let current = self.target.lock();
-        if self.cancel_token.is_cancelled()
-            || self.lifecycle_state() != PrefillLifecycleState::Active
-            || target.admitted_ids.has_changed().is_err()
-        {
-            return false;
-        }
-        self.binding.load().as_ref().is_some_and(|binding| {
-            current.as_ref() == Some(&binding.target_id)
-                && matches!(
-                    &binding.target_id,
-                    WorkerSetTargetId::Committed { group, generation }
-                        if group == &target.group && *generation == target.generation,
-                )
-                && binding.router.has_prepared_worker(
-                    target
-                        .admitted_ids
-                        .borrow()
-                        .iter()
-                        .copied()
-                        .filter(|&id| worker_id.is_none_or(|worker_id| id == worker_id)),
-                )
-        })
     }
 
     fn targets_group(&self, group_id: &str, endpoint: &EndpointId) -> bool {

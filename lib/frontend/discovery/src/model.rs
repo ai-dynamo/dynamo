@@ -16,7 +16,7 @@ use serde::Serialize;
 use super::ModelManagerError;
 use super::worker_set::WorkerSet;
 use crate::chat_input::ChatInputPolicy;
-use crate::{preprocessor::OpenAIPreprocessor, worker_type::WorkerType};
+use crate::preprocessor::OpenAIPreprocessor;
 use dynamo_frontend_protocols::openai::ParsingOptions;
 use dynamo_model_card::local_model::runtime_config::{
     VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY, VLLM_GENERATE_CONTENT_PARTS_CAPABILITY,
@@ -40,33 +40,6 @@ use dynamo_frontend_protocols::types::{
 };
 
 const SYSTEMONE_MAX_QUESTIONS: usize = 128;
-
-fn worker_needs_are_met(set: &WorkerSet, roles: &[WorkerType]) -> bool {
-    let needs = &set.card().needs;
-    needs.is_empty()
-        || needs
-            .iter()
-            .any(|all| all.iter().all(|role| roles.contains(role)))
-}
-
-fn pd_pair_is_prepared(
-    prefill: &WorkerSet,
-    decode: &WorkerSet,
-    prefill_id: Option<u64>,
-    decode_id: Option<u64>,
-) -> bool {
-    let roles = [WorkerType::Prefill, WorkerType::Decode];
-    let (Some(target), Some(hop)) = (prefill.topology_target(), &decode.prefill_router) else {
-        return false;
-    };
-    prefill.card().effective_worker_type() == WorkerType::Prefill
-        && decode.card().effective_worker_type() == WorkerType::Decode
-        && (decode.has_decode_engine() || decode.has_generate_engine())
-        && worker_needs_are_met(prefill, &roles)
-        && worker_needs_are_met(decode, &roles)
-        && decode.has_prepared_worker(decode_id)
-        && hop.has_prepared_prefill(target, prefill_id)
-}
 
 /// Emit a one-time deprecation warning when serving-readiness falls back to
 /// the legacy path because a namespace still contains a legacy card (a
@@ -709,33 +682,25 @@ impl Model {
         self.first_ready_workers().is_some()
     }
 
-    /// Read the exact worker's committed paths, including peers that are themselves gated.
-    pub(super) fn worker_preparation(&self, worker_id: u64) -> Option<bool> {
+    /// Whether this frontend has completed admission of `worker_id` for this model. `None`
+    /// when no base WorkerSet of the model has admitted the worker.
+    ///
+    /// The answer covers only the worker's own WorkerSets. It does not depend on a worker of
+    /// another role that a request also needs, such as the Prefill peer of a Decode worker or
+    /// the Encode peer of an Aggregated worker: [`Self::is_workers_ready`] answers for those.
+    /// `routes_enabled` reports whether the HTTP routes of a WorkerSet's engines are enabled.
+    pub(super) fn worker_admission(
+        &self,
+        worker_id: u64,
+        routes_enabled: &dyn Fn(&WorkerSet) -> bool,
+    ) -> Option<bool> {
         let worker_sets = self.worker_sets.load();
         let mut owned = worker_sets
             .values()
-            .filter(|set| set.card().lora.is_none() && set.has_admitted_worker(worker_id));
-        let first = owned.next()?;
-        let is_prepared =
-            |set: &Arc<WorkerSet>| {
-                let peers = || {
-                    worker_sets
-                        .values()
-                        .filter(|peer| peer.namespace() == set.namespace())
-                };
-                match set.card().effective_worker_type() {
-                    WorkerType::Prefill => peers()
-                        .any(|decode| pd_pair_is_prepared(set, decode, Some(worker_id), None)),
-                    WorkerType::Decode => peers()
-                        .any(|prefill| pd_pair_is_prepared(prefill, set, None, Some(worker_id))),
-                    WorkerType::Aggregated | WorkerType::Encode => {
-                        set.has_any_serving_engine()
-                            && worker_needs_are_met(set, &[])
-                            && set.has_prepared_worker(Some(worker_id))
-                    }
-                }
-            };
-        Some(is_prepared(first) && owned.all(is_prepared))
+            .filter(|set| set.card().lora.is_none() && set.has_admitted_worker(worker_id))
+            .peekable();
+        owned.peek()?;
+        Some(owned.all(|set| set.has_prepared_worker(worker_id) && routes_enabled(set)))
     }
 
     /// Whether this model can serve a request that names `named`.
