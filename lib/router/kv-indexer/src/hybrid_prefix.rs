@@ -153,6 +153,11 @@ impl HybridPrefixEvaluator {
         self.size_tier(StorageTier::Device);
     }
 
+    /// See [`CheckpointReadView::release_guard`].
+    pub(crate) fn release_guard(&mut self) {
+        self.view.release_guard();
+    }
+
     /// Reserve the tier's block index for the whole query without filling
     /// it. A walk extends it to the depth it reaches, with no allocation
     /// under a tree guard.

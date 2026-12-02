@@ -863,7 +863,7 @@ pub struct CheckpointLayout {
 
 /// Only registration topology is shared as a snapshot. Checkpoint data lives in
 /// independent mutable records and has the same best-effort freshness as KV facts.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 struct OwnerRegistry {
     owners: FxHashMap<ResidencyOwner, OwnerEntry>,
     cache_owners: FxHashMap<ResidencyOwnerKey, ResidencyOwner>,
@@ -919,20 +919,53 @@ impl KnownWorkerRead {
     }
 }
 
+/// A query's hold on the registry snapshot.
+#[derive(Debug)]
+enum RegistryRead {
+    /// Writes no shared reference count. It occupies one of its thread's
+    /// eight fast arc-swap slots until it is dropped.
+    Guard(Guard<Arc<OwnerRegistry>>),
+    /// A counted reference, for a view that waits on another thread.
+    Counted(Arc<OwnerRegistry>),
+}
+
+impl Deref for RegistryRead {
+    type Target = OwnerRegistry;
+
+    fn deref(&self) -> &OwnerRegistry {
+        match self {
+            Self::Guard(guard) => guard,
+            Self::Counted(counted) => counted,
+        }
+    }
+}
+
 /// Owner classification is captured once; checkpoint lookups read current
 /// records. A previously unknown owner remains unknown for this query.
 ///
-/// The view holds a guard on the registry snapshot and reaches the checkpoint
-/// directory through it, so creating and dropping one writes no reference
-/// count that other lookups share. A view that outlives arc-swap's per-thread
-/// fast guards, as one held across an await can, costs one count.
+/// The view reaches the checkpoint directory through the registry snapshot.
+/// It starts with a guard on the snapshot, so creating and dropping one
+/// writes no reference count that other lookups share. A view that waits on
+/// another thread calls [`Self::release_guard`] first.
 #[derive(Debug)]
 pub struct CheckpointReadView {
-    registry: Guard<Arc<OwnerRegistry>>,
+    registry: RegistryRead,
     layouts: FxHashMap<ResidencyOwner, Option<CheckpointLayout>>,
 }
 
 impl CheckpointReadView {
+    /// Trade the guard for a counted reference. A lookup calls this before
+    /// it waits on another thread. A waiting guard keeps one of its
+    /// thread's fast arc-swap slots, and once they are all taken every other
+    /// load on that thread counts its reference.
+    pub(crate) fn release_guard(&mut self) {
+        let counted = match &self.registry {
+            RegistryRead::Guard(guard) => Arc::clone(guard),
+            RegistryRead::Counted(_) => return,
+        };
+        self.registry = RegistryRead::Counted(counted);
+    }
+
     pub fn capture_layout(&self, owner: ResidencyOwner) -> Option<CheckpointLayout> {
         if let Some(&layout) = self.layouts.get(&owner) {
             return layout;
@@ -1048,12 +1081,16 @@ pub struct KvCacheGroupResidency {
 
 impl Default for KvCacheGroupResidency {
     fn default() -> Self {
-        // Every registry snapshot names the one directory.
+        // Every registry snapshot names the one directory: the first is
+        // built here and the later ones are copies of their predecessor.
         let checkpoints = Arc::new(CheckpointDirectory::default());
         Self {
             registry: ArcSwap::from_pointee(OwnerRegistry {
+                owners: FxHashMap::default(),
+                cache_owners: FxHashMap::default(),
+                workers: FxHashMap::default(),
+                filter_bits_assigned: 0,
                 checkpoints: checkpoints.clone(),
-                ..Default::default()
             }),
             registry_writer: Mutex::new(()),
             active: AtomicBool::new(false),
@@ -1118,7 +1155,7 @@ impl KvCacheGroupResidency {
 
     pub fn read_view(&self) -> CheckpointReadView {
         CheckpointReadView {
-            registry: self.registry.load(),
+            registry: RegistryRead::Guard(self.registry.load()),
             layouts: FxHashMap::default(),
         }
     }
@@ -2791,6 +2828,47 @@ mod tests {
         let dense = WorkerWithDpRank::new(3, 0);
         table.predict_checkpoint(dense, 4, ExternalSequenceBlockHash(40), ttl);
         assert!(predictions_at(&table, dense, 0, 9, Instant::now()).is_empty());
+    }
+
+    /// A view that gave up its guard reads the snapshot it captured, and
+    /// every snapshot names the table's own directory.
+    #[test]
+    fn a_view_keeps_its_snapshot_after_it_releases_its_guard() {
+        let table = KvCacheGroupResidency::new();
+        let known = hybrid_worker(&table, 1);
+        let mut view = table.read_view();
+        assert!(matches!(view.registry, RegistryRead::Guard(_)));
+        view.release_guard();
+        assert!(matches!(view.registry, RegistryRead::Counted(_)));
+
+        // A worker registered later is not in the captured snapshot.
+        let later = hybrid_worker(&table, 2);
+        assert!(view.capture_layout(ResidencyOwner::worker(known)).is_some());
+        assert!(view.capture_layout(ResidencyOwner::worker(later)).is_none());
+        assert!(Arc::ptr_eq(&view.registry.checkpoints, &table.checkpoints));
+        let fresh = table.read_view();
+        assert!(
+            fresh
+                .capture_layout(ResidencyOwner::worker(later))
+                .is_some()
+        );
+        assert!(Arc::ptr_eq(&fresh.registry.checkpoints, &table.checkpoints));
+    }
+
+    /// Removing a worker the table never registered publishes no registry.
+    #[test]
+    fn removing_an_unregistered_worker_leaves_the_registry_as_it_is() {
+        let table = KvCacheGroupResidency::new();
+        let worker = hybrid_worker(&table, 1);
+        let before = table.registry.load_full();
+        table.remove_worker(2);
+        table.remove_worker_rank(WorkerWithDpRank::new(1, 1));
+        assert!(Arc::ptr_eq(&before, &table.registry.load_full()));
+        assert!(table.is_active());
+
+        table.remove_worker_rank(worker);
+        assert!(!Arc::ptr_eq(&before, &table.registry.load_full()));
+        assert!(!table.is_active());
     }
 
     /// A registration that was retired takes no prediction, even from a

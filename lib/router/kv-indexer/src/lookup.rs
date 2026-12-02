@@ -280,6 +280,21 @@ impl<'a> LookupPipeline<'a> {
         }
     }
 
+    /// Merge the side indexer's scores while `evaluator` still holds its
+    /// view of the checkpoint table. A single-thread side indexer answers
+    /// from its own thread, so the view gives up its registry guard first.
+    async fn merge_side_before_caps(
+        &self,
+        raw: MatchDetails,
+        sequence: &[LocalBlockHash],
+        evaluator: &mut HybridPrefixEvaluator,
+    ) -> MatchDetails {
+        if matches!(self.side, Some(SideIndexer::KvIndexer(_))) {
+            evaluator.release_guard();
+        }
+        merge_side_or_warn(self.side, raw, HashInput::Borrowed(sequence)).await
+    }
+
     async fn find_match_details(
         &self,
         sequence: HashInput<'_>,
@@ -307,23 +322,24 @@ impl<'a> LookupPipeline<'a> {
         {
             return Ok(details);
         }
-        let blocks = sequence.as_slice().len();
-        // Only the side merge reads the hashes after the primary's walk.
-        // Without one the primary takes the caller's vector: a primary on
-        // another thread or host would copy a borrowed one.
-        let (walk, kept) = if merges_side {
-            (HashInput::Borrowed(sequence.as_slice()), Some(&sequence))
-        } else {
-            (sequence, None)
-        };
         let mut details = if let Some(residency) = residency {
             let mut evaluator = HybridPrefixEvaluator::new(residency, max_blocks);
-            evaluator.reserve_blocks(blocks);
+            evaluator.reserve_blocks(sequence.as_slice().len());
+            // After the walk the hashes are read by the side merge and, for
+            // predicted checkpoints, by the evaluator. Without a side merge
+            // the primary takes the caller's vector: a primary on another
+            // thread would copy a borrowed one.
+            let (walk, kept) = if merges_side {
+                (HashInput::Borrowed(sequence.as_slice()), Some(&sequence))
+            } else {
+                (sequence, None)
+            };
             let (mut raw, mut evaluator) =
                 self.primary.find_observed(walk, retain, evaluator).await?;
             evaluator.prepare_device(&raw);
             if let Some(sequence) = kept {
-                raw = merge_side_or_warn(self.side, raw, HashInput::Borrowed(sequence.as_slice()))
+                raw = self
+                    .merge_side_before_caps(raw, sequence.as_slice(), &mut evaluator)
                     .await;
             }
             evaluator.finish_with_request(
@@ -333,18 +349,22 @@ impl<'a> LookupPipeline<'a> {
                 kept.map(HashInput::as_slice),
             );
             raw
-        } else {
+        } else if merges_side {
+            // As on main: the primary borrows the hashes, and the side merge,
+            // their last reader, takes the vector.
             let raw = self
                 .primary
-                .find_match_details_retained_with_options(walk, retain, max_blocks)
+                .find_match_details_retained_with_options(
+                    HashInput::Borrowed(sequence.as_slice()),
+                    retain,
+                    max_blocks,
+                )
                 .await?;
-            match kept {
-                Some(sequence) => {
-                    self.merge_side(raw, HashInput::Borrowed(sequence.as_slice()))
-                        .await
-                }
-                None => raw,
-            }
+            self.merge_side(raw, sequence).await
+        } else {
+            self.primary
+                .find_match_details_retained_with_options(sequence, retain, max_blocks)
+                .await?
         };
         if !retain {
             details.kv_transfer_candidates = None;
@@ -364,7 +384,7 @@ impl<'a> LookupPipeline<'a> {
 
     async fn local_tiered(
         &self,
-        sequence: &HashInput<'_>,
+        sequence: HashInput<'_>,
         options: LowerTierQueryOptions,
         max_blocks: Option<usize>,
         with_side: bool,
@@ -379,7 +399,7 @@ impl<'a> LookupPipeline<'a> {
             if no_lower_tier
                 && (!with_side || self.side.is_none())
                 && let Some(device) = self.primary.find_forward_device(
-                    sequence,
+                    &sequence,
                     options.retain_kv_transfer_chain,
                     max_blocks,
                     residency,
@@ -418,14 +438,15 @@ impl<'a> LookupPipeline<'a> {
                 (lower, Some(snapshot))
             };
             if with_side {
-                raw = merge_side_or_warn(self.side, raw, HashInput::Borrowed(sequence.as_slice()))
+                raw = self
+                    .merge_side_before_caps(raw, sequence.as_slice(), &mut evaluator)
                     .await;
             }
             evaluator.finish_with_request(
                 &mut raw,
                 &mut lower,
                 snapshot.as_deref().unwrap_or(&Default::default()),
-                self.predicted_request(sequence, with_side),
+                self.predicted_request(&sequence, with_side),
             );
             (raw, lower)
         } else {
@@ -440,9 +461,8 @@ impl<'a> LookupPipeline<'a> {
             let lower =
                 query_lower_tiers_with_options(lower_tier, sequence.as_slice(), &raw, options);
             if with_side {
-                raw = self
-                    .merge_side(raw, HashInput::Borrowed(sequence.as_slice()))
-                    .await;
+                // The side merge is the last reader: it takes the vector.
+                raw = self.merge_side(raw, sequence).await;
             }
             (raw, lower)
         };
@@ -463,8 +483,7 @@ impl<'a> LookupPipeline<'a> {
     ) -> Result<TieredMatchDetails, KvRouterError> {
         match self.primary {
             PrimaryLookup::KvIndexer(_) | PrimaryLookup::Concurrent(_) => {
-                self.local_tiered(&sequence, options, max_blocks, true)
-                    .await
+                self.local_tiered(sequence, options, max_blocks, true).await
             }
             PrimaryLookup::Remote(primary) => {
                 // Only the side merge reads the hashes after the query.
@@ -497,7 +516,7 @@ impl<'a> LookupPipeline<'a> {
         match self.primary {
             PrimaryLookup::KvIndexer(_) | PrimaryLookup::Concurrent(_) => {
                 self.local_tiered(
-                    &sequence,
+                    sequence,
                     LowerTierQueryOptions::default(),
                     max_blocks,
                     false,
@@ -553,6 +572,8 @@ impl<'a> PrimaryLookup<'a> {
     ) -> Result<(MatchDetails, HybridPrefixEvaluator), KvRouterError> {
         match self {
             Self::KvIndexer(primary) => {
+                // The evaluator crosses to the indexer's thread and back.
+                evaluator.release_guard();
                 primary
                     .find_match_details_with_observer(
                         sequence.into_owned_at_boundary(),
@@ -2281,8 +2302,8 @@ mod tests {
             }
         }
 
-        // A declared layout puts the device-only lookups on the path that
-        // caps hybrid workers.
+        // With a declared layout the device-only lookups go through
+        // `primary_device`, not the plain path, which always moved the hashes.
         let layouts = Arc::new(KvCacheGroupResidency::new());
         layouts.declare_layout(ResidencyOwner::worker(WorkerWithDpRank::new(7, 0)));
         let remote = Arc::new(Received::default());
