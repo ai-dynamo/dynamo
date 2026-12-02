@@ -3,4 +3,4 @@
 
 # Published AISim wheel staged into all release wheelhouses through the PyPI stub.
 # Keep in sync with the aisim-core pins in Cargo.toml and lib/bindings/python/Cargo.toml.
-aisim==0.14.0b1
+aisim==0.14.0
