@@ -26,8 +26,8 @@ use std::{
 use anyhow::Result;
 use futures::stream::{Stream, StreamExt};
 
-use crate::model_card::ModelDeploymentCard;
-use dynamo_runtime::dynamo_nvtx_range;
+use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_runtime::dynamo_nvtx_keyed_range;
 use dynamo_runtime::{
     error::{DynamoError, ErrorClass},
     pipeline::{
@@ -37,19 +37,19 @@ use dynamo_runtime::{
     protocols::{annotated::Annotated, maybe_error::MaybeError},
 };
 
-use crate::protocols::{
+use crate::tokenizers::{DecodeStream, Tokenizer};
+use dynamo_frontend_protocols::{
     TokenIdType,
-    common::{
+    request_state::tracker::RequestTracker,
+    worker::{
         StopConditions,
         llm_backend::{
             BackendOutput, DecoderCheckpoint, EmbeddingsEngineOutput, FinishReason,
             LLMEngineOutput, PreprocessedRequest, TopLogprobs,
         },
         preprocessor::PreprocessedEmbeddingRequest,
-        timing::RequestTracker,
     },
 };
-use crate::tokenizers::{DecodeStream, Tokenizer};
 use dynamo_protocols::types::StopReason;
 
 /// Represents the output stream from the execution engine
@@ -178,6 +178,9 @@ struct DecoderParams {
     // this Backend emits can ever be reseeded into a retry, so there is no point snapshotting
     // the decoder's withheld state onto every chunk via `jailed_text`.
     migration_possible: bool,
+    // Request key for the per-token `detokenize` NVTX range; set by the caller, which
+    // holds the request context.
+    nvtx_key: Option<u64>,
 }
 
 impl DecoderParams {
@@ -204,6 +207,7 @@ impl DecoderParams {
             n: request.sampling_options.n.unwrap_or(1) as u32,
             jail_seed: request.jail_seed.clone(),
             migration_possible: request.migration_state.is_some(),
+            nvtx_key: None,
         }
     }
 }
@@ -239,7 +243,8 @@ impl Backend {
         let n = params.n.max(1);
         let mut decoders = HashMap::with_capacity(n as usize);
         for idx in 0..n {
-            let decoder = Decoder::new_with_checkpoint(tokenizer.clone(), &params)?;
+            let mut decoder = Decoder::new_with_checkpoint(tokenizer.clone(), &params)?;
+            decoder.nvtx_key = params.nvtx_key;
             decoders.insert(idx, decoder);
         }
 
@@ -275,7 +280,8 @@ impl
         request: SingleIn<PreprocessedRequest>,
         next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
     ) -> Result<ManyOut<Annotated<BackendOutput>>> {
-        let decoder_params = DecoderParams::from_request(&request);
+        let mut decoder_params = DecoderParams::from_request(&request);
+        decoder_params.nvtx_key = dynamo_runtime::nvtx::request_key(request.id());
 
         let next_stream = next.generate(request).await?;
 
@@ -799,6 +805,8 @@ pub struct Decoder {
     // would make a fresh incremental decoder treat them as already-consumed context.
     pending_token_ids: Vec<TokenIdType>,
     tracker: Option<Arc<RequestTracker>>,
+    // Request key for the `detokenize` NVTX range; `None` leaves it unkeyed.
+    nvtx_key: Option<u64>,
 
     // do not trigger stop conditions until at least this many tokens have been generated
     min_tokens: u32,
@@ -1058,6 +1066,7 @@ impl Decoder {
             skip_special_tokens,
             pending_token_ids,
             tracker,
+            nvtx_key: None,
             hidden_stop_ids,
             visible_stop_ids,
             user_stop_ids,
@@ -1124,7 +1133,7 @@ impl Decoder {
         let detokenize_start = self.tracker.as_ref().map(|_| Instant::now());
         self.pending_token_ids.push(token_id);
         let mut decoded_text = {
-            let _nvtx = dynamo_nvtx_range!("detokenize");
+            let _nvtx = dynamo_nvtx_keyed_range!("detokenize", self.nvtx_key);
             self.decode_stream.step(token_id)?
         };
         if decoded_text.is_some() {
@@ -1440,12 +1449,12 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocols::common::llm_backend::TopLogprob;
-    use crate::protocols::common::{OutputOptions, SamplingOptions};
-    use crate::protocols::openai::{
+    use crate::tokenizers::traits;
+    use dynamo_frontend_protocols::openai::{
         DeltaGeneratorExt, chat_completions::DeltaGenerator, delta_common::DeltaGeneratorOptions,
     };
-    use crate::tokenizers::traits;
+    use dynamo_frontend_protocols::worker::llm_backend::TopLogprob;
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions};
     use dynamo_runtime::pipeline::{AsyncEngine, Error, ResponseStream};
     use futures::StreamExt;
     use std::sync::Arc;
@@ -1995,7 +2004,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sglang_local_stop_discards_all_suffix_tokens() {
-        use crate::protocols::common::extensions::NvExt;
+        use dynamo_frontend_protocols::nvext::NvExt;
 
         let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
         let backend = Backend::from_tokenizer(Tokenizer::from(tokenizer));
@@ -2072,10 +2081,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_no_stop_trim_raw_completion_output() {
-        use crate::protocols::common::{
+        use dynamo_frontend_protocols::openai::completions::NvCreateCompletionRequest;
+        use dynamo_frontend_protocols::worker::{
             OutputOptionsProvider, SamplingOptionsProvider, StopConditionsProvider,
         };
-        use crate::protocols::openai::completions::NvCreateCompletionRequest;
 
         for no_stop_trim in [Some(false), Some(true)] {
             for user_stop in [false, true] {
@@ -3129,7 +3138,7 @@ mod tests {
             // `jailed_text` is only populated when migration is possible (see
             // `DecoderParams::migration_possible`); this test asserts on it.
             .migration_state(Some(
-                crate::protocols::common::preprocessor::MigrationState::default(),
+                dynamo_frontend_protocols::request_state::migration::MigrationState::default(),
             ))
             .build()
             .expect("valid preprocessed request");

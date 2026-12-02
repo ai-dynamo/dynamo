@@ -25,7 +25,8 @@ macro_rules! json_codec {
         use dynamo_backend_common::DynamoError;
         use prost_types::value::Kind;
 
-        use $crate::error::{invalid_argument, protocol_error};
+        use dynamo_backend_common::error::invalid_argument;
+        use $crate::error::protocol_error;
 
         /// A `Struct` number is an IEEE-754 double, so integers above 2^53
         /// cannot round-trip exactly. Reject them rather than silently

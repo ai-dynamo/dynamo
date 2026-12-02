@@ -768,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn test_worker_expiry_heap_rebuilds_under_churn() {
+    fn repeated_inserts_for_one_rank_keep_one_heap_entry() {
         let manager = WorkerPruneManager::new(PruneConfig {
             ttl: Duration::from_secs(60),
         });
