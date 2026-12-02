@@ -31,7 +31,7 @@ Different advertised router settings or absent versus explicit defaults may
 reject a newcomer even if its effective serving configuration would match. A
 `source_path` difference alone does not change the checksum; differences in
 other hashed fields, including `display_name`, still do. Preserve supported
-wire decoding and the N-2 compatibility shims in the parent instructions.
+wire decoding and the N-2 compatibility shims in [`lib/llm/AGENTS.md`](../../llm/AGENTS.md#n-2-worker--frontend-compatibility).
 Legacy cards join when existing boundary normalization yields matching MDC
 checksums; equivalent representations receive no additional same-set
 compatibility exemption.

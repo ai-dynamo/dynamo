@@ -60,12 +60,7 @@ use dynamo_scheduler::host::{
 use dynamo_slot_tracker::host::{PrefillLoadHint, SchedulerBookingDescriptor};
 use dynamo_worker_selection::host::SelectionConfig;
 
-// Re-export from dynamo-kv-router crate
-pub use dynamo_kv_router::scheduling;
 pub use dynamo_scheduler::host::OverlapScoresResponse;
-// The 1.7 path `dynamo_llm::kv_router::protocols`, through the composition crate's pre-split list
-// (removed with it in 1.10).
-pub use dynamo_kv_router::protocols;
 
 pub(crate) mod embedded;
 pub mod encoder_router;

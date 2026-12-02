@@ -31,7 +31,6 @@ dynamo-router-host = { workspace = true }
 dynamo-router-protocol = { workspace = true }
 dynamo-runtime = { workspace = true }
 dynamo-scheduler = { workspace = true }
-dynamo-slot-tracker = { workspace = true }
 dynamo-state-sync = { workspace = true }
 dynamo-worker-selection = { workspace = true }
 
@@ -61,6 +60,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+dynamo-slot-tracker = { workspace = true }
 dynamo-router-host = { workspace = true, features = ["testing"] }
 dynamo-router-policies = { workspace = true }
 dynamo-runtime = { workspace = true, features = ["testing"] }

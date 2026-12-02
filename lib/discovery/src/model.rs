@@ -3141,7 +3141,7 @@ mod tests {
 
     /// A KV-mode prefill target activates through the real `ModelManager` as the prefill hop's
     /// `PrefillEndpointProvider`, so the hop's `KvRouter` is the one the model manager builds
-    /// (shared cache, LoRA policy, membership subscription, scheduler-load publisher), not the
+    /// (shared cache, LoRA policy, membership subscription), not the
     /// router-host test provider's copy.
     #[tokio::test]
     async fn kv_prefill_target_activates_through_model_manager() {

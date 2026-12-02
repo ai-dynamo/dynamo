@@ -83,8 +83,7 @@ pub trait PrefillEndpointProvider: Send + Sync {
 }
 
 /// A provider for tests that knows no worker: every lookup answers as for an endpoint without
-/// runtime configs, and the `KvRouter` has no shared cache, no LoRA policy and no scheduler-load
-/// publisher.
+/// runtime configs, and the `KvRouter` has no shared cache and no LoRA policy.
 #[cfg(test)]
 pub(crate) struct TestEndpointProvider;
 
