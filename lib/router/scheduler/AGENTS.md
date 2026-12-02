@@ -5,8 +5,9 @@
 ## Queue actor: due times and controlled delay
 
 - `SchedulerQueueActor::admit_one` is the required admission path: compute projected load, reject a request whose due time has passed, select a worker, skip the capacity reservation if the response receiver is closed or the due time has passed, then reserve capacity before responding. Failed response delivery must release that capacity. `extract_next` hands the actor the DRR winner with its cost unpaid; `settle` charges it only for an admitted request, so expiry, cancellation, and failed selection, booking, or delivery spend no credit.
-- Each class queue has its own expiry timer (`ClassTimers`), armed at that class's earliest enforced due time; when it fires the actor rejects that class's overdue entries, spends no credit, and rearms. A due time is also checked before enqueue limits, before each insertion attempt, before each extraction, after an optional overlap refresh, right before worker selection, and right before booking or untracked delivery. A limit refusal stands only after due times are judged again at a fresh instant (`insert_arrival`). A rejection whose response receiver is already closed is dropped uncounted. All deadline math uses `tokio::time::Instant`.
+- The actor sleeps until the earliest enforced due time across the class queues, read from `PolicyQueue::next_expiry` each turn; when it passes, the actor rejects the overdue entries of each class that has one, in one pass over the classes, and spends no credit. Don't mirror a class's due time on the actor: a removal that forgets to update the copy leaves a stale timer. A due time is also checked before enqueue limits, before each insertion attempt, before each extraction, after an optional overlap refresh, right before worker selection, and right before booking or untracked delivery. A limit refusal stands only after due times are judged again at a fresh instant (`insert_arrival`). A rejection whose response receiver is already closed is dropped uncounted. All deadline math uses `tokio::time::Instant`.
 - The optional overlap refresh is the only await inside a drain. Scheduler traffic that arrives during it is handled at once, each event in a new actor turn, and never abandons it; rows prepared before such a turn are not used after it. Never hold a command reply across that await. The candidate has left its class queue, so class expiry does not cover it: the refresh races the candidate's own due time (`refresh_candidate`; `OverlapScoresRefresh` owns the refresh timeout).
+- The handle reads pending requests and tokens from `PolicyQueue::shared_stats()`. Don't count them on the actor as well: a removal path that misses the copy leaves the gauges wrong.
 - Tests that need a profile build it with `PolicyProfile::from_classes`; the YAML file is the composed router's, and its queue tests live in `lib/router/kv-router/src/scheduling/queue_yaml_tests.rs`.
 
 ## Exclusive affinity
@@ -17,13 +18,15 @@ work and capacity checks; an ineligible target permits fallback within the origi
 constraints. Exact pins remain exact. Prepared rows keep main's configuration,
 availability and overload freshness checks. Callers may project loads, count the
 ranks past configured reject thresholds in the same pass, and fill rows; the actor
-repairs and judges again the ranks it wrote since, or projects again. Record every
-actor-side write to a rank's load in `ActorWriteLog` after the write, or a prepared
-projection misses it. A write from another task after the caller's pass (a release,
+repairs and judges again the ranks it wrote since, or projects again. When the actor
+books or releases, call the method on `ActorSlots`, which records the rank in
+`ActorWriteLog` after the write; add a new kind of actor-side write there, or a
+prepared projection misses it. A write from another task after the caller's pass (a release,
 a prefill mark, a replica's booking) is not re-read: that selection keeps the
 caller's load and fullness for the rank. When adding an await between receiving a
 request and admitting it, drop its judged prepared load after the await, as the
-overlap refresh does.
+overlap refresh does with `TurnPrepared::drop_judged_load`. That call reaches only
+the rows the turn still holds, not rows already taken for admission.
 
 Affinity lanes wake on target capacity changes, matching arrivals, or a 100 ms
 `AFFINITY_RECHECK_INTERVAL` while affinity backlog exists. This is a recheck cadence,
@@ -42,7 +45,7 @@ PR numbers point to worked examples; open one only when you need to see how a ru
 
 One `SchedulerQueueActor` task per partition admits every request, so its time per admission caps that partition's request rate. Check a change against the cases below; the `dynamo-perf-best-practices` skill has the general rules and the evidence a PR needs.
 
-- **Adding work to an admission.** If it depends only on the request and worker configuration, do it on the caller's task in `prepare_candidates`. If it depends on load the actor books, the caller may compute it, but the actor must re-read the ranks it wrote since (`ActorWriteLog`, `adopt_prepared_load`). Either way keep the actor-side path: pinned requests and policies with filters get no prepared rows, a prepared load is dropped when the reject thresholds, a rank's capacity or the set of ranks changed since its pass, and prepared rows last only the actor turn that received the request (#17465, #18540).
+- **Adding work to an admission.** If it depends only on the request and worker configuration, do it on the caller's task in `prepare_candidates`. If it depends on load the actor books, the caller may compute it, but the actor must re-read the ranks it wrote since (`ActorWriteLog`, `adopt_prepared_load`). Either way keep the actor-side path: pinned requests and policies with filters get no prepared rows, a prepared load is dropped when the reject thresholds, a rank's capacity or the set of ranks changed since its pass, and prepared rows last only the actor turn that received the request. When preparation starts to read another input, compare it on the actor before the prepared work is used (`adopt_prepared_rows` for rows, `adopt_prepared_load` for the load) and add it to the table on `PreparedAdmission` (#17465, #18540).
 - **Adding anything inside a loop over ranks.** It runs once per rank per admission, thousands of times at fleet scale. Don't add an allocation, a lock, or a SipHash probe to it; use what the row already carries, its position, or an Fx map (#18008).
 - **Adding a check that can exclude workers.** Drop those rows from the prepared set with `PreparedRows::retain`. Rebuild every row only when the check changes what preparation itself would build (#18009).
 - **Adding a check that can stop early.** Read ranks one at a time through `worker_load_reader` and stop at the first answer. Don't project every rank first, and don't reuse load read for an earlier admission (#17480).

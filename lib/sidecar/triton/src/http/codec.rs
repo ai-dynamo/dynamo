@@ -10,9 +10,9 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use dynamo_backend_common::DynamoError;
+use dynamo_backend_common::error::invalid_argument;
 use dynamo_llm::grpc::service::kserve::inference;
 use dynamo_llm::grpc::service::kserve::inference::infer_parameter::ParameterChoice;
-use dynamo_sidecar_common::invalid_argument;
 use prost::Message;
 use prost_reflect::{DescriptorPool, DeserializeOptions, DynamicMessage};
 use serde::Deserialize;
@@ -542,7 +542,7 @@ mod tests {
         let dynamo = crate::convert::from_triton_response(response).unwrap();
         assert_eq!(
             dynamo.tensors[0].data,
-            dynamo_llm::protocols::tensor::FlattenTensor::Int32(vec![3, 4])
+            dynamo_frontend_protocols::tensor::FlattenTensor::Int32(vec![3, 4])
         );
     }
 
