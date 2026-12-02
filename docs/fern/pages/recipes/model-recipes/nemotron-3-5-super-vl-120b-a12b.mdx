@@ -43,7 +43,7 @@ body:not(:has(#recipe-framework-vllm:checked):has(#recipe-sku-b200-certified:che
 
 Each target below is a Dynamo + vLLM or TensorRT-LLM deployment of NVIDIA Nemotron 3.5 Super VL, a multimodal MoE model serving up to 1M-token context. Pick your framework, GPU architecture, and serving topology. Every command on this page updates to match.
 
-The **B200 Certified** targets use only [Dynamo Enterprise Support](../../enterprise/overview.mdx) images pinned to release 1.7.1. NIM Factory certified both of them on release 1.7.0, and the 1.7.1 results will follow. Commercial support covers the enterprise images, not the recipe or configurations derived from it; see [Scope Boundaries](../../enterprise/scope-boundaries.mdx).
+The **B200 Certified** targets use only [Dynamo Enterprise Support](../../enterprise/overview.mdx) images pinned to release 1.7.1. NIM Factory certified both of them on release 1.7.0, and the certification and performance results on this page come from that release. Commercial support covers the enterprise images, not the recipe or configurations derived from it; see [Scope Boundaries](../../enterprise/scope-boundaries.mdx).
 
 <div className="dynamo-target-picker">
 <p className="dynamo-target-picker-title">Choose your deployment target</p>
@@ -638,7 +638,7 @@ The benchmark replays the Weka-format agentic trace described in [perf/README.md
 
 The vLLM disaggregated results for B200, GB200, B300, and GB300 were measured before [PR #17977](https://github.com/ai-dynamo/dynamo/pull/17977) removed the decode CPU KV cache.
 
-The B200 Certified rows come from NIM Factory release candidate `01M7PXDSP2S8A2X2EPVD8Z200M` on the 1.7.0 enterprise images. They replay the text-only SWE-bench Pro trace with a synthetic MTP acceptance length of 4.06 and five draft tokens; the manifests default to natural acceptance, and the synthetic setting is a commented line. The runs did not set the multimodal options the manifests now enable, such as `--mm-ipc-gpu-memory-gb`; to reproduce the results, remove them as the [Reproducing the Benchmark Results](https://github.com/ai-dynamo/dynamo/blob/main/recipes/certified/nemotron-3.5-super-vl-120b-a12b/README.md#reproducing-the-benchmark-results) section describes. There are no performance results for image and video requests.
+The B200 Certified rows come from NIM Factory release candidate `01M7PXDSP2S8A2X2EPVD8Z200M` on the 1.7.0 enterprise images. They replay the text-only SWE-bench Pro trace with a synthetic MTP acceptance length of 4.06 and five draft tokens; the manifests default to natural acceptance, and the synthetic setting is a commented line. The runs did not set the multimodal options that the manifests enable, such as `--mm-ipc-gpu-memory-gb`; to reproduce the results, remove them as the [Reproducing the Benchmark Results](https://github.com/ai-dynamo/dynamo/blob/main/recipes/certified/nemotron-3.5-super-vl-120b-a12b/README.md#reproducing-the-benchmark-results) section describes. There are no performance results for image and video requests.
 
 The VR200 rows replay SWE-bench Pro agentic multi-turn traces. Throughput is raw output tokens.
 Each VR200 row is the highest output per GPU with at least 50 output tokens/s per user (P50) and TTFT P50 under 5 s.
