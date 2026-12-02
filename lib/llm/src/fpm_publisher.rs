@@ -723,7 +723,28 @@ mod tests {
                         if let Some(event) = event
                             && matches!(&event.data, ActiveSequenceEventData::PrefillProgress(_))
                         {
-                            return Ok::<_, anyhow::Error>(event);
+                            assert_eq!(event.worker, worker);
+
+                            let mut unavailable_page = event.clone();
+                            if let ActiveSequenceEventData::PrefillProgress(snapshot) = &mut unavailable_page.data {
+                                snapshot.pid = u32::MAX;
+                            }
+                            tracker.apply_replica_batch(vec![unavailable_page]);
+                            assert_eq!(charge(), 24);
+
+                            let mut wrong_attempt = event.clone();
+                            if let ActiveSequenceEventData::PrefillProgress(snapshot) = &mut wrong_attempt.data {
+                                snapshot.attempts[0].2 += 1;
+                            }
+                            tracker.apply_replica_batch(vec![wrong_attempt]);
+                            assert_eq!(charge(), 24);
+                            tracker.apply_replica_batch(vec![event.clone()]);
+                            match charge() {
+                                16 => return Ok::<_, anyhow::Error>(event),
+                                // A queued publication may expire. Wait for the next real worker update.
+                                24 => continue,
+                                unexpected => panic!("incorrect remaining prefill charge: {unexpected}"),
+                            }
                         }
                     }
                     _ = tokio::time::sleep(Duration::from_millis(20)) => {}
@@ -731,24 +752,6 @@ mod tests {
             }
         })
         .await??;
-        assert_eq!(received.worker, worker);
-
-        let mut unavailable_page = received.clone();
-        if let ActiveSequenceEventData::PrefillProgress(snapshot) = &mut unavailable_page.data {
-            snapshot.pid = u32::MAX;
-        }
-        tracker.apply_replica_batch(vec![unavailable_page]);
-        assert_eq!(charge(), 24);
-
-        let mut wrong_attempt = received.clone();
-        if let ActiveSequenceEventData::PrefillProgress(snapshot) = &mut wrong_attempt.data {
-            snapshot.attempts[0].2 += 1;
-        }
-        tracker.apply_replica_batch(vec![wrong_attempt]);
-        assert_eq!(charge(), 24);
-        tracker.apply_replica_batch(vec![received.clone()]);
-        assert_eq!(charge(), 16);
-
         page.write_all_at(&2u64.to_ne_bytes(), 0)?;
         assert_eq!(charge(), 24);
         book("new-arrival")?;
