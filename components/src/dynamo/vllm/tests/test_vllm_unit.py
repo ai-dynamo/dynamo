@@ -889,12 +889,11 @@ def test_recurrent_layout_is_advertised_only_after_publisher_setup(monkeypatch):
     )
     assert publishers is not None and len(publishers) == 1
     assert publisher.call_args.kwargs["recurrent_groups"] == [0, 1]
-    assert publisher.call_args.kwargs["recurrent_alignment_blocks"] == 1
 
     vllm_main.publish_recurrent_kv_layout(runtime_config, vllm_config)
     runtime_config.set_engine_specific.assert_called_once_with(
         "kv_cache_group_layout_v1",
-        json.dumps({"recurrent_groups": [0, 1], "alignment_blocks": 1}),
+        json.dumps({"recurrent_groups": [0, 1]}),
     )
 
 

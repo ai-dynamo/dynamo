@@ -1582,7 +1582,6 @@ mod tests {
         state.apply_event(stored(worker, 1, &[7]));
         let tag = KvCacheGroupTag {
             kind: KvCacheGroupKind::RecurrentCheckpoint,
-            alignment_blocks: Some(1),
         };
 
         // A recurrent checkpoint is published at the attention block's positional hash.

@@ -146,24 +146,21 @@ fn tier_bit(tier: StorageTier) -> u8 {
 struct OwnerPresence {
     /// The owner's complete checkpoints: hash to one bit per storage tier.
     complete_checkpoints: FxHashMap<u64, u8>,
-    /// Declared with a checkpoint alignment this table cannot use. The owner
-    /// stays known as hybrid; its checkpoint events are not recorded.
-    closed: bool,
-    retired: bool,
-    /// Mirror of `layout().complete_layout` that queries load without this lock.
+    is_retired: bool,
+    /// Mirror of `layout().is_complete` that queries load without this lock.
     published_layout: Arc<AtomicBool>,
 }
 
 impl OwnerPresence {
-    /// Call after any change to the declared alignment or retirement.
+    /// Call after retirement.
     fn publish_layout(&self) {
         self.published_layout
-            .store(self.layout().complete_layout, Ordering::Relaxed);
+            .store(self.layout().is_complete, Ordering::Relaxed);
     }
 
     fn layout(&self) -> CheckpointLayout {
         CheckpointLayout {
-            complete_layout: !self.retired && !self.closed,
+            is_complete: !self.is_retired,
         }
     }
 
@@ -198,10 +195,9 @@ impl OwnerPresence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointLayout {
     /// The owner's checkpoint events are recorded, so a missing checkpoint
-    /// means the engine cannot resume there. False for a retired owner and for
-    /// one that declared an unsupported alignment: it is known as hybrid and
-    /// gets no checkpoint credit.
-    pub complete_layout: bool,
+    /// means the engine cannot resume there. False for a retired owner: a
+    /// query that still sees it gives it no checkpoint credit.
+    pub is_complete: bool,
 }
 
 /// Only registration topology is shared as a snapshot. Checkpoint data lives in
@@ -215,7 +211,7 @@ struct OwnerRegistry {
 #[derive(Debug, Clone)]
 struct OwnerEntry {
     state: Arc<RwLock<OwnerPresence>>,
-    complete_layout: Arc<AtomicBool>,
+    is_complete: Arc<AtomicBool>,
 }
 
 /// Owner classification is captured once; checkpoint lookups read current
@@ -238,7 +234,7 @@ impl CheckpointReadView {
         // so absent checkpoints receive zero credit rather than dense KV credit.
         // The owner lock is not taken: writers hold it across republication.
         Some(CheckpointLayout {
-            complete_layout: entry.complete_layout.load(Ordering::Relaxed),
+            is_complete: entry.is_complete.load(Ordering::Relaxed),
         })
     }
 
@@ -277,8 +273,8 @@ impl CheckpointReadView {
         self.checkpoints.with_owners(hash, tier, visit)
     }
 
-    /// Compatibility enumeration for explicitly tracked owners. Unlike the old
-    /// implementation this does not retain checkpoint or shard snapshots.
+    /// The tracked owners that hold a complete checkpoint at `hash` on `tier`
+    /// now. Nothing is retained: a later call may see a newer state.
     pub fn owners_at(
         &self,
         hash: ExternalSequenceBlockHash,
@@ -371,13 +367,13 @@ impl KvCacheGroupResidency {
         let presence = OwnerPresence::default();
         // A new owner's checkpoint events are recorded from its first one.
         presence.publish_layout();
-        let complete_layout = presence.published_layout.clone();
+        let is_complete = presence.published_layout.clone();
         let state = Arc::new(RwLock::new(presence));
         next.owners.insert(
             owner,
             OwnerEntry {
                 state: state.clone(),
-                complete_layout,
+                is_complete,
             },
         );
         if matches!(owner, ResidencyOwner::CacheOwner(_)) {
@@ -388,34 +384,11 @@ impl KvCacheGroupResidency {
         state
     }
 
-    /// Declare whether an owner publishes recurrent checkpoints, and at which
-    /// alignment. A non-recurrent declaration retires a worker. Only an
-    /// alignment of one block is supported: any other value keeps the owner
-    /// known as hybrid with no usable checkpoint.
-    pub fn declare_layout(&self, owner: ResidencyOwner, recurrent: bool, alignment_blocks: u32) {
-        if !recurrent {
-            if let ResidencyOwner::Worker(worker) = owner {
-                self.remove_worker_rank(worker);
-            }
-            return;
-        }
-        let state = self.get_or_create(owner);
-        let mut state = state.write();
-        let closed = alignment_blocks > 1;
-        if state.retired || state.closed == closed {
-            return;
-        }
-        state.closed = closed;
-        state.publish_layout();
-        if closed {
-            tracing::warn!(
-                ?owner,
-                alignment_blocks,
-                "unsupported recurrent checkpoint alignment; the owner gets no checkpoint credit"
-            );
-            let previous = std::mem::take(&mut state.complete_checkpoints);
-            self.publish_reset(owner, previous, &state);
-        }
+    /// Declare that an owner publishes recurrent checkpoints, so that it is
+    /// known as hybrid before its first one arrives. It stops being hybrid
+    /// when it is removed.
+    pub fn declare_layout(&self, owner: ResidencyOwner) {
+        self.get_or_create(owner);
     }
 
     /// Tagged events are consumed even if unsupported; never send them to attention.
@@ -435,10 +408,7 @@ impl KvCacheGroupResidency {
                 // checkpoint, which is how a publisher announces itself.
                 let state = self.get_or_create(owner);
                 let mut state = state.write();
-                if state.retired
-                    || state.closed
-                    || tag.alignment_blocks.is_some_and(|alignment| alignment > 1)
-                {
+                if state.is_retired {
                     return true;
                 }
                 let updates = data
@@ -456,7 +426,7 @@ impl KvCacheGroupResidency {
             KvCacheEventData::Removed(data) => {
                 if let Some(state) = self.owner(owner) {
                     let mut state = state.write();
-                    if state.retired {
+                    if state.is_retired {
                         return true;
                     }
                     let updates = data
@@ -480,23 +450,26 @@ impl KvCacheGroupResidency {
         let Ok(Some(scope)) = event.reset_scope() else {
             return;
         };
-        let worker = WorkerWithDpRank::new(event.worker_id, event.event.dp_rank);
+        // The clear names at most one worker rank and one cache owner.
+        let worker = matches!(
+            scope,
+            ResetScope::All | ResetScope::Domain(ResidencyDomain::Worker)
+        )
+        .then(|| {
+            ResidencyOwner::worker(WorkerWithDpRank::new(event.worker_id, event.event.dp_rank))
+        });
+        let cache_owner = matches!(
+            scope,
+            ResetScope::All | ResetScope::Domain(ResidencyDomain::CacheOwner)
+        )
+        .then_some(event.state_source)
+        .flatten()
+        .map(ResidencyOwner::cache_owner);
         let registry = self.registry.load();
-        for (owner, entry) in &registry.owners {
-            let matches = match (scope, *owner) {
-                (
-                    ResetScope::All | ResetScope::Domain(ResidencyDomain::Worker),
-                    ResidencyOwner::Worker(w),
-                ) => w == worker,
-                (
-                    ResetScope::All | ResetScope::Domain(ResidencyDomain::CacheOwner),
-                    ResidencyOwner::CacheOwner(source),
-                ) => event.state_source == Some(source),
-                _ => false,
-            };
-            if matches {
+        for owner in [worker, cache_owner].into_iter().flatten() {
+            if let Some(entry) = registry.owners.get(&owner) {
                 // A cache clear preserves the declared layout; it only invalidates checkpoints.
-                self.clear_owner(*owner, &mut entry.state.write());
+                self.clear_owner(owner, &mut entry.state.write());
             }
         }
     }
@@ -522,7 +495,7 @@ impl KvCacheGroupResidency {
         next.owners.retain(|owner, entry| {
             if matches!(owner, ResidencyOwner::Worker(worker) if matches(*worker)) {
                 let mut state = entry.state.write();
-                state.retired = true;
+                state.is_retired = true;
                 state.publish_layout();
                 self.clear_owner(*owner, &mut state);
                 false
@@ -537,15 +510,12 @@ impl KvCacheGroupResidency {
 
     /// One store per owner and tier. An owner's home tier is dumped even when
     /// empty: that an owner is hybrid and holds no checkpoint must survive
-    /// recovery. An owner closed by its declaration is left to be declared again.
+    /// recovery.
     pub fn dump_events(&self) -> Vec<RouterEvent> {
         let registry = self.registry.load();
         let mut out = Vec::new();
         for (&owner, entry) in &registry.owners {
             let state = entry.state.read();
-            if state.closed {
-                continue;
-            }
             let home_tier = match owner {
                 ResidencyOwner::Worker(_) => StorageTier::Device,
                 ResidencyOwner::CacheOwner(_) => StorageTier::HostPinned,
@@ -594,7 +564,6 @@ impl KvCacheGroupResidency {
                 };
                 out.push(event.with_kv_cache_group(KvCacheGroupTag {
                     kind: KvCacheGroupKind::RecurrentCheckpoint,
-                    alignment_blocks: Some(1),
                 }));
             }
         }
@@ -634,7 +603,6 @@ mod tests {
         )
         .with_kv_cache_group(KvCacheGroupTag {
             kind: KvCacheGroupKind::RecurrentCheckpoint,
-            alignment_blocks: Some(1),
         })
     }
 
@@ -657,12 +625,8 @@ mod tests {
         let table = KvCacheGroupResidency::new();
         let worker = WorkerWithDpRank::new(7, 2);
         let owner = ResidencyOwner::worker(worker);
-        let complete_layout = |table: &KvCacheGroupResidency| {
-            table
-                .read_view()
-                .track_owner(owner)
-                .unwrap()
-                .complete_layout
+        let is_complete = |table: &KvCacheGroupResidency| {
+            table.read_view().track_owner(owner).unwrap().is_complete
         };
         let restore = |table: &KvCacheGroupResidency| {
             let restored = KvCacheGroupResidency::new();
@@ -679,11 +643,11 @@ mod tests {
             blocks: Vec::new(),
         });
         assert!(table.apply(&announce));
-        assert!(table.is_hybrid(worker) && complete_layout(&table));
+        assert!(table.is_hybrid(worker) && is_complete(&table));
 
         // A dump carries an owner that holds no checkpoint...
         let restored = restore(&table);
-        assert!(restored.is_hybrid(worker) && complete_layout(&restored));
+        assert!(restored.is_hybrid(worker) && is_complete(&restored));
         assert!(!has_checkpoint(&restored, owner, 11, StorageTier::Device));
 
         // ...and each checkpoint in its own tier.
@@ -710,7 +674,7 @@ mod tests {
         ));
         restored.clear_worker(worker);
         for cleared in [&table, &restored] {
-            assert!(cleared.is_hybrid(worker) && complete_layout(cleared));
+            assert!(cleared.is_hybrid(worker) && is_complete(cleared));
             assert!(!has_checkpoint(cleared, owner, 11, StorageTier::Device));
             assert!(!has_checkpoint(cleared, owner, 22, StorageTier::HostPinned));
         }
@@ -732,9 +696,9 @@ mod tests {
         let second = WorkerWithDpRank::new(7, 1);
         let owners = [first, second].map(ResidencyOwner::worker);
         let hash = ExternalSequenceBlockHash(11);
-        table.declare_layout(owners[0], true, 1);
+        table.declare_layout(owners[0]);
         let mut declared = table.read_view();
-        assert!(declared.track_owner(owners[0]).unwrap().complete_layout);
+        assert!(declared.track_owner(owners[0]).unwrap().is_complete);
         assert!(
             declared
                 .owners_at(hash, StorageTier::Device)
@@ -812,44 +776,23 @@ mod tests {
     }
 
     #[test]
-    fn declarations_close_reopen_and_retire_an_owner() {
+    fn a_declared_owner_keeps_its_checkpoints_until_it_is_removed() {
         let table = KvCacheGroupResidency::new();
         let worker = WorkerWithDpRank::new(7, 0);
         let owner = ResidencyOwner::worker(worker);
         let hash = ExternalSequenceBlockHash(11);
         // An owner known only from its events keeps them when it is declared.
         table.apply(&checkpoint(worker, StorageTier::Device, 11));
-        table.declare_layout(owner, true, 1);
-        table.declare_layout(owner, true, 1);
+        table.declare_layout(owner);
+        table.declare_layout(owner);
         assert!(has_checkpoint(&table, owner, 11, StorageTier::Device));
 
-        table.declare_layout(owner, true, 2);
-        let mut unsupported = table.read_view();
-        assert!(!unsupported.track_owner(owner).unwrap().complete_layout);
-        assert!(
-            unsupported
-                .owners_at(hash, StorageTier::Device)
-                .next()
-                .is_none()
-        );
-        table.apply(&checkpoint(worker, StorageTier::Device, 11));
-        assert!(!has_checkpoint(&table, owner, 11, StorageTier::Device));
-        assert!(table.is_hybrid(worker));
-        assert!(table.dump_events().is_empty());
+        let mut view = table.read_view();
+        assert!(view.track_owner(owner).unwrap().is_complete);
+        assert_eq!(view.owners_at(hash, StorageTier::Device).count(), 1);
 
-        table.declare_layout(owner, true, 1);
-        assert!(
-            table
-                .read_view()
-                .track_owner(owner)
-                .unwrap()
-                .complete_layout
-        );
-        assert!(!has_checkpoint(&table, owner, 11, StorageTier::Device));
-        table.apply(&checkpoint(worker, StorageTier::Device, 11));
-        assert!(has_checkpoint(&table, owner, 11, StorageTier::Device));
-
-        table.declare_layout(owner, false, 1);
+        // It stops being hybrid when it is removed.
+        table.remove_worker_rank(worker);
         assert!(!table.is_hybrid(worker));
         assert!(!table.is_active());
         assert!(table.checkpoints.entries.is_empty());
@@ -952,7 +895,7 @@ mod tests {
         let mut cleared = restored.read_view();
         cleared.track_cache_owner(cache_owner.compact_key());
         cleared.track_owner(worker_owner);
-        assert!(cleared.layout(cache_owner).unwrap().complete_layout);
+        assert!(cleared.layout(cache_owner).unwrap().is_complete);
         assert_eq!(
             cleared
                 .owners_at(ExternalSequenceBlockHash(11), StorageTier::HostPinned)
@@ -960,33 +903,6 @@ mod tests {
                 .as_slice(),
             &[worker_owner]
         );
-    }
-
-    #[test]
-    fn unsupported_alignment_keeps_the_owner_hybrid_without_checkpoints() {
-        let table = KvCacheGroupResidency::new();
-        let declared = WorkerWithDpRank::new(7, 0);
-        let tagged = WorkerWithDpRank::new(7, 1);
-        let owner = ResidencyOwner::worker(declared);
-        table.declare_layout(owner, true, 2);
-        table.apply(&checkpoint(declared, StorageTier::Device, 11));
-        let mut event = checkpoint(tagged, StorageTier::Device, 11);
-        event.kv_cache_group.as_mut().unwrap().alignment_blocks = Some(2);
-        assert!(table.apply(&event));
-        for worker in [declared, tagged] {
-            assert!(table.is_hybrid(worker));
-            assert!(!has_checkpoint(
-                &table,
-                ResidencyOwner::worker(worker),
-                11,
-                StorageTier::Device
-            ));
-        }
-        assert!(table.checkpoints.entries.is_empty());
-
-        table.declare_layout(owner, true, 1);
-        table.apply(&checkpoint(declared, StorageTier::Device, 11));
-        assert!(has_checkpoint(&table, owner, 11, StorageTier::Device));
     }
 
     #[test]
@@ -1017,7 +933,7 @@ mod tests {
         table.apply(&checkpoint(worker, StorageTier::Device, 11));
         let mut view = table.read_view();
         table.remove_worker_rank(worker);
-        assert!(!view.track_owner(owner).unwrap().complete_layout);
+        assert!(!view.track_owner(owner).unwrap().is_complete);
         assert!(
             view.owners_at(ExternalSequenceBlockHash(11), StorageTier::Device)
                 .next()
@@ -1040,7 +956,7 @@ mod tests {
             let layout = receiver
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .expect("layout capture waited for the owner lock");
-            assert!(layout.unwrap().complete_layout);
+            assert!(layout.unwrap().is_complete);
         });
     }
 
@@ -1053,7 +969,7 @@ mod tests {
         let old = table.owner(owner).unwrap();
         table.remove_worker_rank(worker);
         table.apply(&checkpoint(worker, StorageTier::Device, 22));
-        assert!(old.read().retired);
+        assert!(old.read().is_retired);
         assert!(!Arc::ptr_eq(&old, &table.owner(owner).unwrap()));
         assert!(!has_checkpoint(&table, owner, 11, StorageTier::Device));
         assert!(has_checkpoint(&table, owner, 22, StorageTier::Device));
@@ -1206,11 +1122,11 @@ mod tests {
         );
     }
 
-    /// Routers used to keep one residency per recurrent group and call a
-    /// checkpoint complete where every group was resident in one tier. Now the
-    /// worker joins the groups and this table only records its events. Drive
-    /// both with the same random stream of per-group engine events and require
-    /// the same complete checkpoints after every event.
+    /// The worker joins its recurrent groups and this table records one event
+    /// per checkpoint. Drive the join and a per-group reference, which calls a
+    /// checkpoint complete where every group is resident in one tier, with
+    /// the same random stream of engine events, and require the same complete
+    /// checkpoints after every event.
     #[test]
     fn joined_group_events_match_a_per_group_reference() {
         use dynamo_kv_events::zmq_wire::{

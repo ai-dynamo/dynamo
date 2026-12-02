@@ -315,17 +315,9 @@ impl LocalKvIndexer {
     }
 
     /// See [`KvCacheGroupResidency::declare_layout`].
-    pub fn declare_recurrent_layout(
-        &self,
-        worker: WorkerWithDpRank,
-        recurrent: bool,
-        alignment_blocks: u32,
-    ) {
-        self.group_residency.declare_layout(
-            ResidencyOwner::worker(worker),
-            recurrent,
-            alignment_blocks,
-        );
+    pub fn declare_recurrent_layout(&self, worker: WorkerWithDpRank) {
+        self.group_residency
+            .declare_layout(ResidencyOwner::worker(worker));
     }
 
     #[cfg(test)]
@@ -836,12 +828,11 @@ mod tests {
             16,
         );
         // A declared worker that holds no checkpoint must come back as hybrid.
-        local.declare_recurrent_layout(other, true, 1);
-        local.declare_recurrent_layout(worker, true, 1);
+        local.declare_recurrent_layout(other);
+        local.declare_recurrent_layout(worker);
         let mut event = lower_tier_store_event(7, 0, 1, 0, 0, 333, StorageTier::HostPinned)
             .with_kv_cache_group(KvCacheGroupTag {
                 kind: KvCacheGroupKind::RecurrentCheckpoint,
-                alignment_blocks: Some(1),
             });
         local.apply_event_with_buffer(event.clone()).await.unwrap();
         event.residency_domain =

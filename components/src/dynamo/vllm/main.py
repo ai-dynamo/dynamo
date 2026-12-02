@@ -592,8 +592,8 @@ def publish_recurrent_kv_layout(
 ) -> None:
     """Advertise the recurrent layout the KV event publisher was set up with.
 
-    Only ``setup_kv_event_publisher`` records one, so a worker that publishes
-    no checkpoint events is never advertised as hybrid.
+    Only ``setup_kv_event_publisher`` records one, so a worker that sets up no
+    KV event publisher is not advertised as hybrid.
     """
     layout = (vllm_config.additional_config or {}).get(DYNAMO_RECURRENT_KV_LAYOUT_KEY)
     if isinstance(layout, dict):
@@ -630,8 +630,10 @@ def setup_kv_event_publisher(
             )
         return None
     if recurrent_layout is not None:
-        # Registration advertises the layout from here, so a router never
-        # treats a worker as hybrid that sends it no checkpoint events.
+        # Registration advertises the layout from here, so only a worker that
+        # sets up KV event publishers is advertised as hybrid. A publisher that
+        # fails after it is constructed leaves the worker advertised with no
+        # events: it then gets no checkpoint credit, the safe side.
         metadata = recurrent_layout.runtime_metadata()
         vllm_config.additional_config[DYNAMO_RECURRENT_KV_LAYOUT_KEY] = metadata
 
@@ -671,9 +673,6 @@ def setup_kv_event_publisher(
                 recurrent_layout.recurrent_groups
                 if recurrent_layout is not None
                 else None
-            ),
-            recurrent_alignment_blocks=(
-                recurrent_layout.alignment_blocks if recurrent_layout is not None else 1
             ),
         )
         kv_publishers.append(kv_publisher)

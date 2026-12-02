@@ -32,14 +32,9 @@ class RecurrentKvLayout:
 
     # The engine's recurrent cache groups, which the publisher joins.
     recurrent_groups: list[int]
-    # Spacing of the positions the engine can resume from, in indexer blocks.
-    alignment_blocks: int
 
     def runtime_metadata(self) -> dict[str, Any]:
-        return {
-            "recurrent_groups": self.recurrent_groups,
-            "alignment_blocks": self.alignment_blocks,
-        }
+        return {"recurrent_groups": self.recurrent_groups}
 
 
 def get_configured_kv_event_block_size(vllm_config: VllmConfig) -> int:
@@ -207,4 +202,4 @@ def recurrent_kv_layout(
     # prefix-match override, vLLM's scheduler LCM, hash GCD and hit alignment
     # are all the indexer block, so the engine can resume at every block.
     # This is intentionally narrower than general HMA.
-    return RecurrentKvLayout(recurrent_groups=recurrent_groups, alignment_blocks=1)
+    return RecurrentKvLayout(recurrent_groups=recurrent_groups)

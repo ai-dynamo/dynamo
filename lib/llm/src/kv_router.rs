@@ -363,37 +363,22 @@ async fn reconcile_approximate_lru_snapshot(
 
 fn reconcile_recurrent_layouts(indexer: &Indexer, workers: &HashMap<WorkerId, ModelRuntimeConfig>) {
     for (&worker_id, config) in workers {
-        let Some(layout) = config.runtime_data.get("kv_cache_group_layout_v1") else {
-            continue;
-        };
-        let Some(groups) = layout
-            .get("recurrent_groups")
+        // The worker joins its recurrent groups and publishes one event per
+        // complete checkpoint, so the group list only says whether it has any.
+        let is_hybrid = config
+            .runtime_data
+            .get("kv_cache_group_layout_v1")
+            .and_then(|layout| layout.get("recurrent_groups"))
             .and_then(serde_json::Value::as_array)
-        else {
+            .is_some_and(|groups| !groups.is_empty());
+        if !is_hybrid {
             continue;
-        };
-        let Some(groups) = groups
-            .iter()
-            .map(|group| group.as_u64().and_then(|value| u32::try_from(value).ok()))
-            .collect::<Option<Vec<_>>>()
-        else {
-            continue;
-        };
+        }
         let Ok(ranks) = config.data_parallel_rank_range() else {
             continue;
         };
-        // The worker joins its recurrent groups and publishes one event per
-        // complete checkpoint, so the group list only says whether it has any.
         for rank in ranks {
-            indexer.declare_recurrent_layout(
-                WorkerWithDpRank::new(worker_id, rank),
-                !groups.is_empty(),
-                layout
-                    .get("alignment_blocks")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|value| u32::try_from(value).ok())
-                    .unwrap_or(1),
-            );
+            indexer.declare_recurrent_layout(WorkerWithDpRank::new(worker_id, rank));
         }
     }
 }
@@ -988,7 +973,8 @@ impl KvRouter {
         };
         // Without KV events no checkpoint can arrive, so declaring a worker
         // hybrid would only take away the credit its recorded prefixes earn.
-        if kv_router_config.use_kv_events {
+        // An indexer that keeps no layouts has nothing to reconcile.
+        if kv_router_config.use_kv_events && indexer.keeps_recurrent_layouts() {
             start_recurrent_layout_reconciler(
                 indexer.clone(),
                 workers_with_configs.clone(),
@@ -2545,7 +2531,7 @@ mod tests {
     /// tests pin the same JSON, and the Python binding parses it the same way.
     fn vllm_hybrid_worker(dp_size: u32) -> ModelRuntimeConfig {
         let layout: serde_json::Value =
-            serde_json::from_str(r#"{"recurrent_groups": [0, 1], "alignment_blocks": 1}"#).unwrap();
+            serde_json::from_str(r#"{"recurrent_groups": [0, 1]}"#).unwrap();
         let mut config = ModelRuntimeConfig {
             data_parallel_size: dp_size,
             ..Default::default()

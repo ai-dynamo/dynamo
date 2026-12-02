@@ -956,7 +956,6 @@ fn test_normalizer_keeps_map_serialized_mamba_kind() {
         placement.kv_cache_group,
         Some(KvCacheGroupTag {
             kind: KvCacheGroupKind::RecurrentCheckpoint,
-            alignment_blocks: Some(1),
         })
     );
 }
@@ -1014,7 +1013,6 @@ fn checkpoint_change(
         event.placement.kv_cache_group,
         Some(KvCacheGroupTag {
             kind: KvCacheGroupKind::RecurrentCheckpoint,
-            alignment_blocks: Some(1),
         })
     );
     let tier = event.placement.tier;
@@ -1132,6 +1130,60 @@ fn recurrent_join_keeps_only_the_hashes_whose_checkpoint_changed() {
         normalizer.recurrent_presence.is_empty() && normalizer.recurrent_copies.is_empty(),
         "a hash no group holds is forgotten"
     );
+}
+
+/// A declared recurrent group's store is judged by its own block size, apart
+/// from the worker's full-block history, which is about the routed attention
+/// group.
+#[test]
+fn recurrent_stores_have_their_own_size_checks_and_leave_the_block_history_alone() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![0, 1]));
+    let sized = |block_size: usize| {
+        let mut store = recurrent_store(0, &[11], None);
+        let RawKvEvent::BlockStored {
+            block_size: size, ..
+        } = &mut store
+        else {
+            unreachable!()
+        };
+        *size = block_size;
+        store
+    };
+
+    // No block geometry: the placeholder of a publisher without
+    // self-describing offload events.
+    assert_eq!(
+        normalizer.preprocess_with_reason(sized(0), worker).err(),
+        Some(ZmqEventFilterReason::RecurrentPlaceholder)
+    );
+    // Another size than the indexer's block names no checkpoint, whether or
+    // not the worker has stored a full attention block yet.
+    for block_size in [1, 4] {
+        assert_eq!(
+            normalizer
+                .preprocess_with_reason(sized(block_size), worker)
+                .err(),
+            Some(ZmqEventFilterReason::RecurrentBlockSize)
+        );
+    }
+    // A full recurrent store does not prove the worker's attention block
+    // size.
+    assert_eq!(
+        normalizer.preprocess_with_reason(sized(2), worker).err(),
+        Some(ZmqEventFilterReason::CheckpointUnchanged)
+    );
+    assert!(normalizer.full_block_workers.is_empty());
+    for label in ["recurrent_placeholder", "recurrent_block_size"] {
+        assert!(
+            [
+                ZmqEventFilterReason::RecurrentPlaceholder,
+                ZmqEventFilterReason::RecurrentBlockSize
+            ]
+            .iter()
+            .any(|reason| reason.as_label() == label)
+        );
+    }
 }
 
 /// vLLM can cache one hash in several physical blocks: two cold requests that
@@ -1629,7 +1681,6 @@ fn test_normalizer_tags_mamba_group_store_and_learned_removal() {
     let worker = WorkerWithDpRank::new(3, 0);
     let tag = Some(KvCacheGroupTag {
         kind: KvCacheGroupKind::RecurrentCheckpoint,
-        alignment_blocks: Some(1),
     });
 
     let stored = normalizer.preprocess(raw_event, worker).expect("kept");

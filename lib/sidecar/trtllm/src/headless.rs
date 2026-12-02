@@ -139,7 +139,6 @@ pub(crate) async fn relay(
                     engine_owned_mm_identity: false,
                     idempotent_stores,
                     recurrent_groups: None,
-                    recurrent_alignment_blocks: 1,
                     recovery: None,
                 }),
                 leader_config.enable_local_indexer,

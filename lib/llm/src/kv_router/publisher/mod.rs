@@ -108,7 +108,6 @@ pub enum KvEventSourceConfig {
         /// emits a remove per store.
         idempotent_stores: bool,
         recurrent_groups: Option<Vec<u32>>,
-        recurrent_alignment_blocks: u32,
         /// Opt-in replay recovery that gates readiness on verified continuity.
         /// Cannot be combined with `liveness`.
         recovery: Option<ZmqRecoveryConfig>,
@@ -175,7 +174,6 @@ impl KvEventSource {
                 engine_owned_mm_identity,
                 idempotent_stores,
                 recurrent_groups,
-                recurrent_alignment_blocks,
                 recovery,
             } => {
                 anyhow::ensure!(
@@ -202,7 +200,6 @@ impl KvEventSource {
                             engine_owned_mm_identity,
                             idempotent_stores,
                             recurrent_groups,
-                            recurrent_alignment_blocks,
                             recovery,
                         ));
                 let listener_abort_handle = listener_handle.abort_handle();
@@ -300,6 +297,70 @@ pub struct KvEventPublisher {
     startup: Option<oneshot::Receiver<()>>,
     /// Locked only because `stop_and_wait` runs through shared `Arc` handles.
     processor_handle: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// Whether the source publishes recurrent checkpoints, after checking that it
+/// can: a hybrid worker's checkpoints must survive a router restart, which
+/// takes the local indexer, and the normalizer joins at most 32 groups, one
+/// bit each. A group list it cannot join would announce a hybrid worker that
+/// never publishes a checkpoint.
+fn publishes_recurrent_checkpoints(
+    source_config: Option<&KvEventSourceConfig>,
+    enable_local_indexer: bool,
+) -> Result<bool> {
+    let Some(KvEventSourceConfig::Zmq {
+        recurrent_groups: Some(groups),
+        ..
+    }) = source_config
+    else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        enable_local_indexer,
+        "Recurrent KV events require the local recovery indexer"
+    );
+    anyhow::ensure!(
+        (1..=u32::BITS as usize).contains(&groups.len()),
+        "Recurrent KV events need between 1 and 32 recurrent groups; got {}",
+        groups.len()
+    );
+    Ok(true)
+}
+
+/// Make a worker known as hybrid before it holds any checkpoint. Its local
+/// indexer is told, so a dump of a worker with no checkpoint still carries
+/// it, and a tagged store that names no checkpoint is published. Until a
+/// router has seen one of the two it credits the worker's attention blocks as
+/// if no checkpoint were needed.
+fn announce_recurrent_worker(
+    tx: &mpsc::UnboundedSender<PublisherInput>,
+    local_indexer: &LocalKvIndexer,
+    worker: WorkerWithDpRank,
+    next_event_id: &AtomicU64,
+) -> Result<()> {
+    local_indexer.declare_recurrent_layout(worker);
+    let mut announce = PlacementEvent::new(
+        Placement::local_gpu(worker.worker_id, worker.dp_rank),
+        KvCacheEvent {
+            event_id: next_event_id.fetch_add(1, Ordering::SeqCst),
+            dp_rank: worker.dp_rank,
+            data: KvCacheEventData::Stored(KvCacheStoreData {
+                parent_hash: None,
+                start_position: None,
+                blocks: Vec::new(),
+            }),
+        },
+    );
+    announce.placement.kv_cache_group = Some(KvCacheGroupTag {
+        kind: KvCacheGroupKind::RecurrentCheckpoint,
+    });
+    tx.send(PublisherInput::Events(vec![announce]))
+        .map_err(|_| anyhow::anyhow!("publisher startup channel closed"))?;
+    // Flush the announcement even when event batching has a nonzero timeout.
+    let (reply, _receipt) = oneshot::channel();
+    tx.send(PublisherInput::Barrier(reply))
+        .map_err(|_| anyhow::anyhow!("publisher startup channel closed"))?;
+    Ok(())
 }
 
 impl KvEventPublisher {
@@ -437,54 +498,29 @@ impl KvEventPublisher {
                 ),
             "KV replay recovery requires the local indexer"
         );
-        let recurrent_alignment_blocks = source_config
-            .as_ref()
-            .map(|config| match config {
-                KvEventSourceConfig::Zmq {
-                    recurrent_alignment_blocks,
-                    ..
-                } => *recurrent_alignment_blocks,
-            })
-            .unwrap_or(1);
         // The source's normalizer joins the engine's recurrent groups; here it
         // only matters whether the source publishes checkpoints at all.
-        let recurrent_events_enabled = matches!(
-            &source_config,
-            Some(KvEventSourceConfig::Zmq {
-                recurrent_groups: Some(_),
-                ..
-            })
-        );
-        if recurrent_events_enabled {
-            anyhow::ensure!(
-                enable_local_indexer,
-                "Recurrent KV events require the local recovery indexer"
-            );
-            // Announce the worker as hybrid before it holds any checkpoint: a
-            // tagged store that names none. Until then a router would credit
-            // its attention blocks as if no checkpoint were needed.
-            let mut announce = PlacementEvent::new(
-                Placement::local_gpu(worker_id, dp_rank),
-                KvCacheEvent {
-                    event_id: next_event_id.fetch_add(1, Ordering::SeqCst),
-                    dp_rank,
-                    data: KvCacheEventData::Stored(KvCacheStoreData {
-                        parent_hash: None,
-                        start_position: None,
-                        blocks: Vec::new(),
-                    }),
-                },
-            );
-            announce.placement.kv_cache_group = Some(KvCacheGroupTag {
-                kind: KvCacheGroupKind::RecurrentCheckpoint,
-                alignment_blocks: Some(recurrent_alignment_blocks),
-            });
-            tx.send(PublisherInput::Events(vec![announce]))
-                .map_err(|_| anyhow::anyhow!("publisher startup channel closed"))?;
-            // Flush the announcement even when event batching has a nonzero timeout.
-            let (reply, _receipt) = oneshot::channel();
-            tx.send(PublisherInput::Barrier(reply))
-                .map_err(|_| anyhow::anyhow!("publisher startup channel closed"))?;
+        let recurrent_events_enabled =
+            publishes_recurrent_checkpoints(source_config.as_ref(), enable_local_indexer)?;
+        let local_indexer = if enable_local_indexer {
+            let metrics = Arc::new(KvIndexerMetrics::new_unregistered());
+            Some(Arc::new(LocalKvIndexer::new(
+                cancellation_token.clone(),
+                kv_block_size,
+                metrics,
+                WORKER_KV_INDEXER_BUFFER_SIZE,
+            )))
+        } else {
+            None
+        };
+        // Before the source starts, so the announcement takes the first event id.
+        if let (Some(indexer), true) = (&local_indexer, recurrent_events_enabled) {
+            announce_recurrent_worker(
+                &tx,
+                indexer,
+                WorkerWithDpRank::new(worker_id, dp_rank),
+                &next_event_id,
+            )?;
         }
         let worker_dedup_policy = if matches!(
             source_config,
@@ -510,26 +546,7 @@ impl KvEventPublisher {
             )?);
         }
 
-        let local_indexer = if enable_local_indexer {
-            let metrics = Arc::new(KvIndexerMetrics::new_unregistered());
-            Some(Arc::new(LocalKvIndexer::new(
-                cancellation_token.clone(),
-                kv_block_size,
-                metrics,
-                WORKER_KV_INDEXER_BUFFER_SIZE,
-            )))
-        } else {
-            None
-        };
-
         let cancellation_token_clone = cancellation_token.clone();
-        if let (Some(indexer), true) = (&local_indexer, recurrent_events_enabled) {
-            indexer.declare_recurrent_layout(
-                WorkerWithDpRank::new(worker_id, dp_rank),
-                true,
-                recurrent_alignment_blocks,
-            );
-        }
         let local_indexer_clone = local_indexer.clone();
 
         tracing::info!("Using event plane for KV event publishing");
@@ -565,10 +582,22 @@ impl KvEventPublisher {
                     Ok(endpoint) => Some(endpoint),
                     Err(error) => {
                         if recurrent_events_enabled {
-                            tracing::error!(%error, worker_id, dp_rank, publisher_id, "Recurrent KV events require a recovery endpoint; source startup failed");
+                            tracing::error!(
+                                %error,
+                                worker_id,
+                                dp_rank,
+                                publisher_id,
+                                "Recurrent KV events require a recovery endpoint; source startup failed"
+                            );
                             return;
                         }
-                        tracing::error!(%error, worker_id, dp_rank, publisher_id, "KV recovery endpoint failed; advertising a live-only KV source");
+                        tracing::error!(
+                            %error,
+                            worker_id,
+                            dp_rank,
+                            publisher_id,
+                            "KV recovery endpoint failed; advertising a live-only KV source"
+                        );
                         None
                     }
                 }

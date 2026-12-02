@@ -304,7 +304,6 @@ mod tests {
         let mut recurrent = stored(None, 1);
         recurrent.placement.kv_cache_group = Some(KvCacheGroupTag {
             kind: KvCacheGroupKind::RecurrentCheckpoint,
-            alignment_blocks: Some(1),
         });
         let mut output = Vec::new();
         for input in [

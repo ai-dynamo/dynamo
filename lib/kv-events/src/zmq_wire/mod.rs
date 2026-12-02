@@ -97,7 +97,6 @@ pub struct ZmqEventNormalizer {
     /// misconfiguration, and is filtered quietly instead of warned about.
     full_block_workers: FxHashSet<WorkerWithDpRank>,
     recurrent_groups: Option<Vec<u32>>,
-    recurrent_alignment_blocks: u32,
     /// Which recurrent groups hold their state at a checkpoint hash: one bit
     /// per group of `recurrent_groups`, per storage tier. The engine reports
     /// each group on its own; a checkpoint is published only while every
@@ -154,6 +153,14 @@ pub enum ZmqEventFilterReason {
     /// checkpoint nor broke a complete one. This is the normal fate of all but
     /// one group's event per checkpoint, not a fault.
     CheckpointUnchanged,
+    /// A declared recurrent group's store with no block geometry: the
+    /// placeholder payload of a publisher without self-describing offload
+    /// events. It names no checkpoint.
+    RecurrentPlaceholder,
+    /// A declared recurrent group's store whose block size is not the
+    /// indexer's. A checkpoint is named by an indexer block hash, so this
+    /// store names nothing a router can match.
+    RecurrentBlockSize,
 }
 
 impl ZmqEventFilterReason {
@@ -171,6 +178,8 @@ impl ZmqEventFilterReason {
             Self::UnlearnedGroupIdx => "unlearned_group_idx",
             Self::PartialBlock => "partial_block",
             Self::CheckpointUnchanged => "checkpoint_unchanged",
+            Self::RecurrentPlaceholder => "recurrent_placeholder",
+            Self::RecurrentBlockSize => "recurrent_block_size",
         }
     }
 }
@@ -187,7 +196,6 @@ impl ZmqEventNormalizer {
             engine_mm: mm_exclusion::EngineMmState::new(false),
             full_block_workers: FxHashSet::default(),
             recurrent_groups: None,
-            recurrent_alignment_blocks: 1,
             recurrent_presence: FxHashMap::default(),
             recurrent_copies: FxHashMap::default(),
             idempotent_stores: false,
@@ -205,7 +213,6 @@ impl ZmqEventNormalizer {
             engine_mm: mm_exclusion::EngineMmState::new(false),
             full_block_workers: FxHashSet::default(),
             recurrent_groups: None,
-            recurrent_alignment_blocks: 1,
             recurrent_presence: FxHashMap::default(),
             recurrent_copies: FxHashMap::default(),
             idempotent_stores: false,
@@ -235,11 +242,6 @@ impl ZmqEventNormalizer {
     pub fn with_idempotent_stores(mut self, idempotent: bool) -> Self {
         self.idempotent_stores = idempotent;
         self.recurrent_copies.clear();
-        self
-    }
-
-    pub fn with_recurrent_alignment_blocks(mut self, blocks: u32) -> Self {
-        self.recurrent_alignment_blocks = blocks.max(1);
         self
     }
 
@@ -341,11 +343,16 @@ impl ZmqEventNormalizer {
         {
             self.learn_metadata(recurrent_metadata, worker.dp_rank);
         }
-        let recurrent = matches!(
-            self.resolved_kind(recurrent_metadata, worker.dp_rank),
-            Some((_, KvCacheSpecKind::Mamba))
-        );
-        if recurrent && let Some(reason) = self.filter_reason(recurrent_metadata, worker.dp_rank) {
+        // Resolved once. A later store of another kind is learned below, and
+        // an event that names its kind does not resolve through what is
+        // learned, so this stays the event's kind for the rest of the call.
+        let kind = self.resolved_kind(recurrent_metadata, worker.dp_rank);
+        let recurrent_group = match kind {
+            Some((group_idx, KvCacheSpecKind::Mamba)) => group_idx,
+            _ => None,
+        };
+        let recurrent = matches!(kind, Some((_, KvCacheSpecKind::Mamba)));
+        if recurrent && let Some(reason) = self.filter_reason(kind, recurrent_metadata) {
             return Err(reason);
         }
         let mut is_lower_tier = false;
@@ -364,7 +371,7 @@ impl ZmqEventNormalizer {
         if matches!(raw, RawKvEvent::BlockStored { .. }) {
             self.learn_metadata(metadata, worker.dp_rank);
         }
-        match self.filter_reason(metadata, worker.dp_rank) {
+        match self.filter_reason(kind, metadata) {
             // A removal names only its group, which a normalizer attached
             // after the store never learned. KVCR residency outlives the
             // attachment, so the removal goes through: hash-only, it applies
@@ -375,15 +382,42 @@ impl ZmqEventNormalizer {
             Some(reason) => return Err(reason),
             None => {}
         }
-        // A recurrent-group store with no block geometry is the placeholder
-        // payload of a publisher without self-describing offload events
-        // (vLLM before vllm-project/vllm#62613): it is dropped as before the
-        // tag existed. Its group is still learned above, so a later removal
-        // is recognised as recurrent and changes no checkpoint.
-        if let RawKvEvent::BlockStored { block_size: 0, .. } = &raw
-            && self.recurrent_group(metadata, worker.dp_rank).is_some()
-        {
-            return Err(ZmqEventFilterReason::NonMainAttentionKind);
+        if let Some(group_idx) = recurrent_group {
+            if let RawKvEvent::BlockStored { block_size, .. } = &raw {
+                // A store with no block geometry is the placeholder payload
+                // of a publisher without self-describing offload events
+                // (vLLM before vllm-project/vllm#62613). Its group is still
+                // learned above, so a later removal is recognised as
+                // recurrent and changes no checkpoint.
+                if *block_size == 0 {
+                    return Err(ZmqEventFilterReason::RecurrentPlaceholder);
+                }
+                // Decided here, apart from the worker's full-block history:
+                // that history is about the routed attention group, and a
+                // recurrent store must neither prove it nor be judged by it.
+                if *block_size != self.kv_block_size as usize {
+                    return Err(ZmqEventFilterReason::RecurrentBlockSize);
+                }
+            }
+            // Recurrent-group events share positional hashes with the
+            // attention group but are not part of its namespace chain: a
+            // Mamba store or removal must not mark or delete attention
+            // namespace state. Only normalise the empty-string namespace.
+            if let RawKvEvent::BlockStored {
+                cache_namespace, ..
+            } = &mut raw
+                && cache_namespace.as_deref() == Some("")
+            {
+                *cache_namespace = None;
+            }
+            // Decided here, before the caller takes an event id: all but one
+            // group's event per checkpoint is filtered, and a filtered event
+            // must not leave an id gap.
+            return if self.join_recurrent_groups(&mut raw, group_idx, worker) {
+                Ok(raw)
+            } else {
+                Err(ZmqEventFilterReason::CheckpointUnchanged)
+            };
         }
         // Only blocks that survived group filtering count toward a worker's
         // full-block history, so a filtered (non-main-attention) group cannot
@@ -406,27 +440,6 @@ impl ZmqEventNormalizer {
                     .retain(|(known_worker, ..), _| *known_worker != worker);
             }
             _ => {}
-        }
-        if let Some(group_idx) = self.recurrent_group(metadata, worker.dp_rank) {
-            // Recurrent-group events share positional hashes with the
-            // attention group but are not part of its namespace chain: a
-            // Mamba store or removal must not mark or delete attention
-            // namespace state. Only normalise the empty-string namespace.
-            if let RawKvEvent::BlockStored {
-                cache_namespace, ..
-            } = &mut raw
-                && cache_namespace.as_deref() == Some("")
-            {
-                *cache_namespace = None;
-            }
-            // Decided here, before the caller takes an event id: all but one
-            // group's event per checkpoint is filtered, and a filtered event
-            // must not leave an id gap.
-            return if self.join_recurrent_groups(&mut raw, group_idx, worker) {
-                Ok(raw)
-            } else {
-                Err(ZmqEventFilterReason::CheckpointUnchanged)
-            };
         }
         if !is_lower_tier {
             self.propagate_cache_namespace(&mut raw, worker)?;
@@ -696,7 +709,10 @@ impl ZmqEventNormalizer {
         let group_idx = metadata.group_idx?;
         self.group_metadata
             .get(&(dp_rank, group_idx))
-            .map(|learned| (Some(group_idx), learned.kind))
+            .map(|learned| {
+                let _sliding_window = learned.sliding_window;
+                (Some(group_idx), learned.kind)
+            })
             .or_else(|| {
                 self.recurrent_groups
                     .as_ref()
@@ -724,7 +740,6 @@ impl ZmqEventNormalizer {
         self.recurrent_group(metadata, dp_rank)
             .map(|_| KvCacheGroupTag {
                 kind: KvCacheGroupKind::RecurrentCheckpoint,
-                alignment_blocks: Some(self.recurrent_alignment_blocks),
             })
     }
 
@@ -764,7 +779,7 @@ impl ZmqEventNormalizer {
         let slot = tier_slot(tier);
         let bit = 1u32 << position;
         let complete = u32::MAX >> (u32::BITS as usize - groups.len());
-        let counted = !self.idempotent_stores;
+        let is_counted = !self.idempotent_stores;
         let presence = &mut self.recurrent_presence;
         let copies = &mut self.recurrent_copies;
         // `position` is below 32 and `slot` below `STORAGE_TIERS`.
@@ -788,7 +803,7 @@ impl ZmqEventNormalizer {
                     if *resident & bit != 0 {
                         // Another physical block of a group that is already
                         // resident: no checkpoint changes.
-                        if counted {
+                        if is_counted {
                             *copies.entry(copy_key(hash)).or_default() += 1;
                         }
                         return false;
@@ -832,53 +847,42 @@ impl ZmqEventNormalizer {
 
     fn filter_reason(
         &self,
+        kind: Option<(Option<u32>, KvCacheSpecKind)>,
         metadata: KvCacheEventMetadata,
-        dp_rank: DpRank,
     ) -> Option<ZmqEventFilterReason> {
-        // A recurrent group's events are kept only when the worker declared
-        // the group: `join_recurrent_groups` then folds them into checkpoint
-        // events. Every other recurrent event is filtered like any group that
-        // is not main attention.
-        if let Some((_, KvCacheSpecKind::Mamba)) = self.resolved_kind(metadata, dp_rank) {
-            return if self.recurrent_groups.as_ref().is_some_and(|groups| {
-                metadata
-                    .group_idx
-                    .is_some_and(|group| groups.contains(&group))
-            }) {
-                None
-            } else if metadata.kv_cache_spec_kind.is_some() {
+        match kind {
+            // A recurrent group's events are kept only when the worker
+            // declared the group: `join_recurrent_groups` then folds them
+            // into checkpoint events. Every other recurrent event is filtered
+            // like any group that is not main attention.
+            Some((_, KvCacheSpecKind::Mamba)) => {
+                if self.recurrent_groups.as_ref().is_some_and(|groups| {
+                    metadata
+                        .group_idx
+                        .is_some_and(|group| groups.contains(&group))
+                }) {
+                    None
+                } else if metadata.kv_cache_spec_kind.is_some() {
+                    Some(ZmqEventFilterReason::NonMainAttentionKind)
+                } else {
+                    Some(ZmqEventFilterReason::NonMainAttentionGroup)
+                }
+            }
+            Some((_, kind)) if kind.is_main_attention() => None,
+            Some((_, KvCacheSpecKind::Unknown)) => Some(ZmqEventFilterReason::UnknownKind),
+            // Named by the event, or learned from an earlier store of its group.
+            Some(_) if metadata.kv_cache_spec_kind.is_some() => {
                 Some(ZmqEventFilterReason::NonMainAttentionKind)
-            } else {
-                Some(ZmqEventFilterReason::NonMainAttentionGroup)
-            };
-        }
-        if let Some(kind) = metadata.kv_cache_spec_kind {
-            if kind.is_main_attention() {
-                return None;
             }
-            if kind == KvCacheSpecKind::Unknown {
-                return Some(ZmqEventFilterReason::UnknownKind);
+            Some(_) => Some(ZmqEventFilterReason::NonMainAttentionGroup),
+            None => {
+                let group_idx = metadata.group_idx?;
+                if group_idx == 0 && self.recurrent_groups.is_none() {
+                    None
+                } else {
+                    Some(ZmqEventFilterReason::UnlearnedGroupIdx)
+                }
             }
-            return Some(ZmqEventFilterReason::NonMainAttentionKind);
-        }
-
-        let group_idx = metadata.group_idx?;
-
-        if let Some(metadata) = self.group_metadata.get(&(dp_rank, group_idx)) {
-            let _sliding_window = metadata.sliding_window;
-            if metadata.kind.is_main_attention() {
-                return None;
-            }
-            if metadata.kind == KvCacheSpecKind::Unknown {
-                return Some(ZmqEventFilterReason::UnknownKind);
-            }
-            return Some(ZmqEventFilterReason::NonMainAttentionGroup);
-        }
-
-        if group_idx == 0 && self.recurrent_groups.is_none() {
-            None
-        } else {
-            Some(ZmqEventFilterReason::UnlearnedGroupIdx)
         }
     }
 }

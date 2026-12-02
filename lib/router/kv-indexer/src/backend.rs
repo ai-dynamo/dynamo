@@ -427,19 +427,18 @@ impl Indexer {
         Ok(())
     }
 
+    /// Whether [`Self::declare_recurrent_layout`] has an effect on this
+    /// indexer.
+    pub fn keeps_recurrent_layouts(&self) -> bool {
+        matches!(self, Self::Single { .. } | Self::Concurrent { .. })
+    }
+
     /// See [`crate::KvCacheGroupResidency::declare_layout`].
-    pub fn declare_recurrent_layout(
-        &self,
-        worker: WorkerWithDpRank,
-        recurrent: bool,
-        alignment_blocks: u32,
-    ) {
+    pub fn declare_recurrent_layout(&self, worker: WorkerWithDpRank) {
         if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self {
-            lower_tier.group_residency().declare_layout(
-                crate::prelude::ResidencyOwner::worker(worker),
-                recurrent,
-                alignment_blocks,
-            );
+            lower_tier
+                .group_residency()
+                .declare_layout(crate::prelude::ResidencyOwner::worker(worker));
         }
     }
 
@@ -1109,7 +1108,6 @@ mod tests {
             )
             .with_kv_cache_group(KvCacheGroupTag {
                 kind: KvCacheGroupKind::RecurrentCheckpoint,
-                alignment_blocks: Some(1),
             })
         };
         let has_checkpoint = |indexer: &Indexer, hash: u64| {
@@ -1174,7 +1172,6 @@ mod tests {
         )
         .with_kv_cache_group(KvCacheGroupTag {
             kind: KvCacheGroupKind::RecurrentCheckpoint,
-            alignment_blocks: Some(1),
         });
         indexer.try_apply_event(tagged).await.unwrap();
         if let Indexer::Single {

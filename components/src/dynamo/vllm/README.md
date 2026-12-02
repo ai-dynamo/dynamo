@@ -26,18 +26,20 @@ Mamba groups that all use the same positive block size as the indexer, with
 prefix caching in `align` mode, no context parallelism, and no speculative
 decoding. `prefix_match_unit` must be unset or equal that common block size.
 Sliding-window, chunked-local, mixed-size, and finer-than-indexer layouts fail
-at startup when recurrent publication is enabled. So does a hybrid worker that
-publishes no KV events (no `--kv-events-config`, or
+at startup when recurrent publication is enabled. So does a hybrid worker whose
+role publishes KV events but has them off (no `--kv-events-config`, or
 `enable_kv_cache_events=false`): a router would wait for checkpoints that never
-arrive. Dense workers and publication with the option disabled keep the existing
+arrive. Roles that publish no KV events at all (realtime, embedding,
+transcription, classification) ignore the option and advertise nothing. Dense
+workers and publication with the option disabled keep the existing
 attention-only behavior.
 
 The engine group utility reports physical sizes, not the effective hash or hit
 granularity. Dynamo derives equal hash, scheduler, and hit units only after
 validating the fixed-common-unit restrictions above; it does not infer general
 hybrid resume behavior from a physical block-size LCM. A worker that publishes
-checkpoint events advertises its recurrent groups and the block alignment of
-its checkpoints in its runtime metadata (`kv_cache_group_layout_v1`). Engine
+checkpoint events advertises its recurrent groups in its runtime metadata
+(`kv_cache_group_layout_v1`). Engine
 versions without the required configuration capability fields cannot enable
 this mode.
 
@@ -53,7 +55,7 @@ State-agent publication does not yet negotiate this capability and rejects the
 option explicitly.
 
 The upstream vLLM checkpoint payload stays small: one checkpoint hash and no
-copied token range. Dynamo adds the block alignment to its internal event tag.
+copied token range.
 GPU reuse requires GPU checkpoints; offload reuse requires a checkpoint in the
 restoring tier, which the worker publishes only once all recurrent groups hold
 their state there.

@@ -103,8 +103,6 @@ pub enum KvCacheGroupKind {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct KvCacheGroupTag {
     pub kind: KvCacheGroupKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub alignment_blocks: Option<u32>,
 }
 
 /// Tolerant wire representation for the additive `residency_domain` field.
@@ -145,8 +143,12 @@ impl WireResidencyDomain {
         }
     }
 
+    /// A tagged event always names its domain on the wire. A missing one
+    /// means Worker and is written as such, so no tagged event is serialized
+    /// without the suffix that makes older consumers drop it.
     pub(crate) fn tagged(self) -> Self {
         match self {
+            Self::Missing => Self::KnownTagged(ResidencyDomain::default()),
             Self::Known(domain) => Self::KnownTagged(domain),
             other => other,
         }

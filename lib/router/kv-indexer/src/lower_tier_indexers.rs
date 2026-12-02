@@ -39,8 +39,7 @@ pub struct LowerTierIndexers {
     block_size: u32,
     routing_snapshot: Arc<ArcSwap<ResidencyRoutingSnapshot>>,
     indexers: Arc<RwLock<HashMap<StorageTier, Arc<ThreadPoolIndexer<LowerTierIndexer>>>>>,
-    /// Recurrent-group (Mamba) state presence across all tiers, used to cut
-    /// hybrid workers' matches to boundaries where every group has a state.
+    /// Recurrent checkpoint presence by owner and storage tier.
     group_residency: Arc<KvCacheGroupResidency>,
 }
 

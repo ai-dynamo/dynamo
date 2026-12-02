@@ -75,19 +75,14 @@ def test_recurrent_opt_in_requires_successfully_fetched_layout():
 
 @pytest.mark.parametrize("unit", [32, 64, 576])
 @pytest.mark.parametrize("explicit_prefix_unit", [False, True])
-def test_supported_geometry_publishes_its_groups_and_alignment(
-    unit, explicit_prefix_unit
-):
+def test_supported_geometry_publishes_its_groups(unit, explicit_prefix_unit):
     config = _config(unit)
     if explicit_prefix_unit:
         config.cache_config.prefix_match_unit = unit
     layout = recurrent_kv_layout(config, enabled=True)
     assert layout is not None
-    # The router reads exactly these two keys (reconcile_recurrent_layouts).
-    assert layout.runtime_metadata() == {
-        "recurrent_groups": [0, 1],
-        "alignment_blocks": 1,
-    }
+    # The router reads exactly this key (reconcile_recurrent_layouts).
+    assert layout.runtime_metadata() == {"recurrent_groups": [0, 1]}
 
 
 def test_known_cpu_offloading_geometry_is_supported():
