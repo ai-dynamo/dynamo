@@ -182,6 +182,7 @@ impl Drop for RequestEndTraceState {
     }
 }
 
+#[inline]
 pub fn finish_reason_metadata_handle(
     trace_state: &Option<RequestEndTraceState>,
 ) -> Option<SharedFinishReasonMetadata> {

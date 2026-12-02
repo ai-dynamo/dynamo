@@ -165,6 +165,7 @@ impl FinishReasonMetadataState {
 ///
 /// Callers should gate this once per request so the response path only pays a
 /// cheap boolean branch for untraced requests.
+#[inline]
 pub fn record_llm_metric_tokens(
     tracker: Option<&RequestTracker>,
     input_tokens: Option<usize>,
@@ -271,6 +272,7 @@ pub(crate) fn build_agent_context_trace_state(
     })
 }
 
+#[inline]
 pub fn record_backend_finish_reason_metadata(
     finish_reason_metadata: Option<&SharedFinishReasonMetadata>,
     choice_index: Option<u32>,
