@@ -9,7 +9,7 @@ use tracing::Instrument;
 
 use dynamo_runtime::{
     error::{ErrorClass, match_error_chain},
-    pipeline::{CleanupRoute, SingleIn},
+    pipeline::{PinnedRoute, SingleIn},
     protocols::{annotated::Annotated, maybe_error::MaybeError},
 };
 
@@ -22,7 +22,7 @@ use dynamo_frontend_protocols::worker::{
 /// Owns the producer allocation until downstream consumption finishes. The
 /// payload remains engine-opaque; cleanup is an idempotent producer operation.
 pub(super) struct EncoderResultCleanup {
-    pub(super) route: CleanupRoute<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+    pub(super) route: PinnedRoute<PreprocessedRequest, Annotated<LLMEngineOutput>>,
     pub(super) request: Option<PreprocessedRequest>,
 }
 
@@ -62,16 +62,21 @@ impl EncoderResultCleanup {
         Ok(())
     }
 
-    pub(super) async fn release(&mut self) {
-        if let Some(request) = &self.request {
-            // Retain ownership across the await so cancellation still schedules cleanup.
-            Self::release_request(self.route.clone(), request.clone()).await;
-            self.request = None;
+    pub(super) fn release(&mut self) {
+        let Some(request) = self.request.take() else {
+            return;
+        };
+        let route = self.route.clone();
+        let worker_id = route.worker_id();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(Self::release_request(route, request).in_current_span());
+        } else {
+            tracing::warn!(worker_id, "Runtime stopped before encoder result release");
         }
     }
 
     async fn release_request(
-        route: CleanupRoute<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+        route: PinnedRoute<PreprocessedRequest, Annotated<LLMEngineOutput>>,
         request: PreprocessedRequest,
     ) {
         let worker_id = route.worker_id();
@@ -116,7 +121,7 @@ impl EncoderResultCleanup {
     }
 
     pub(super) async fn release_once(
-        route: &CleanupRoute<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+        route: &PinnedRoute<PreprocessedRequest, Annotated<LLMEngineOutput>>,
         request: &PreprocessedRequest,
     ) -> Result<()> {
         // A fresh controller keeps cleanup independent of caller cancellation.
@@ -144,15 +149,6 @@ impl EncoderResultCleanup {
 
 impl Drop for EncoderResultCleanup {
     fn drop(&mut self) {
-        let Some(request) = self.request.take() else {
-            return;
-        };
-        let route = self.route.clone();
-        let worker_id = route.worker_id();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(Self::release_request(route, request).in_current_span());
-        } else {
-            tracing::warn!(worker_id, "Runtime stopped before encoder result release");
-        }
+        self.release();
     }
 }

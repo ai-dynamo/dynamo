@@ -3901,7 +3901,7 @@ mod handoff_and_lifecycle_tests {
                     .await
                     .unwrap();
                 let (cleanup, held) = router
-                    .select_and_dispatch_with_cleanup(SingleIn::new(request()))
+                    .select_and_dispatch_with_pinned_route(SingleIn::new(request()))
                     .await
                     .unwrap();
                 let refused = router.round_robin(SingleIn::new(request())).await;

@@ -264,7 +264,11 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             })
             .and_then(serde_json::Value::as_bool)
             == Some(true);
-        if is_release && (!self.mode.is_encode() || !self.engine.is_cleanup_request(&request)) {
+        if is_release
+            && (!self.mode.is_encode()
+                || !request.is_encoder_result_release()
+                || !self.engine.is_cleanup_request(&request))
+        {
             return Err(DynamoError::builder()
                 .error_type(ErrorType::Backend(BackendError::InvalidArgument))
                 .message("unsupported or malformed encoder result release")
@@ -346,8 +350,8 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             link
         };
 
-        // Decode must receive staged KV before it can be aborted.
         let is_encoder_control = self.mode.is_encode() && (request.is_probe || is_release);
+        // Decode must receive staged KV before it can be aborted.
         let (ft_tx, mut ft_rx) = if self.mode.is_decode() {
             let (tx, rx) = watch::channel(false);
             (Some(tx), Some(rx))
@@ -797,7 +801,12 @@ mod tests {
         }
 
         fn is_cleanup_request(&self, request: &PreprocessedRequest) -> bool {
-            request.is_encoder_result_release()
+            // The adapter must validate shape even when an engine only checks intent.
+            request
+                .extra_args
+                .as_ref()
+                .and_then(|args| args.get("release_encoder_result"))
+                == Some(&serde_json::Value::Bool(true))
         }
 
         async fn generate(

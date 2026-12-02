@@ -498,7 +498,7 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Timeout)
         ));
         *target = Some(replacement.target_id.clone());
-        router.required.store(
+        router.handoff_needs_prefill.store(
             replacement.encoder_result_requires_prefill,
             std::sync::atomic::Ordering::Release,
         );

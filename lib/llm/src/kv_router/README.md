@@ -145,22 +145,11 @@ inline fallback. Successful consumption adds no cleanup wait.
    admission and pinned to it), and `dispatch_kv_plan` sends the request with the bypass
    annotation. Otherwise the request takes the remote prefill path.
 
-An encoder handoff to a prefill set declaring `requires_encoder_result` always takes
-remote prefill. Raw media left after a failed optional Encode attempt follows the same restriction:
-the failed attempt does not establish that Decode can encode inline. A frontend-only context marker
-keeps this fallback on Prefill without changing ordinary P/D media bypass. Raw media also stays on
-Prefill when that stage requires an encoder result; text and compatible releasable handoffs can
-still bypass.
-When a Prefill pool is active, handoffs without producer release support always take remote
-Prefill, including cache-hot requests. Their independent consumption survives caller cancellation;
-paired KV cancellation support does not enable disposal of another producer's encoder allocation.
-In E/P/D, vLLM sidecar encoder outputs lack producer release support and use this consumption path.
-This routing change does not add a vLLM release protocol.
-If a binding change invalidates a conditional media plan, the router releases the decode
-booking, aborts its classifier lifecycle, and returns retryable `WorkerUnavailable`.
-A late untargeted fallback
-restores the request's prior phase before forwarding. Releasable handoffs can fail before Prefill
-on caller cancellation; staged-KV routing continues until dispatch or its cleanup budget expires.
+Encoder handoffs that require Prefill, or lack producer release support, cannot bypass
+an active Prefill pool. Raw media stays on Prefill after an optional Encode failure or when
+Prefill requires encoder output; ordinary P/D media bypass is unchanged. A changed binding
+invalidates a conditional media plan: release its decode booking and return retryable
+`WorkerUnavailable`. A late untargeted fallback restores the prior request phase.
 
 A failed decision falls back to remote prefill, except for `Cancelled` and `InvalidArgument`
 errors, which return to the client.
@@ -243,22 +232,16 @@ newer booking that reused the same request id and worker.
   that the staged blocks will sit until they expire.
 - A request that took the conditional bypass reached decode without staged KV, so it cancels
   normally.
-- Encoder handoffs retain the original downstream request context. When the producer advertises
-  `encoder_result_release` on its terminal output, the encoder hop owns a cleanup guard. It sends
-  a separate `release_encoder_result` request with the unchanged opaque payload back to that
-  exact producer after dispatch failure, an unsuccessful stream, or abandonment.
-  Tokens or successful completion (EOS, stop, or length) prove consumption and disarm release.
-  Error/cancelled terminals and uncertain failures retain cleanup. Error and fallback paths
-  await release for up to two seconds, including one retry for a transient transport failure;
-  dropping a pending request schedules release in the
-  background. Cleanup uses a fresh controller and never reselects another encoder
-  or carries generation sampling constraints or KV state. The resolved transport is retained at
-  Encode dispatch, so a live producer remains reachable after leaving admission or discovery;
-  an old allocation is never redirected to a replacement worker. Producer release is idempotent after
-  consumption. A failed or timed-out release logs the producer ID and an explicit unconfirmed
-  release warning: the producer must reclaim that output through its own expiry or shutdown.
-  Frontend retries do not prove physical reclamation. Backends that do not advertise this
-  extension retain their existing behavior.
+- Encoder handoffs retain the caller's context. For producers advertising
+  `encoder_result_release`, failures or abandonment schedule bounded background release
+  of the unchanged opaque result to the original producer, even after discovery removal.
+  Tokens or successful completion disarm release. Cleanup retries one transient failure
+  within two seconds; it does not delay errors, fallback, or migration retries.
+- Producer release is idempotent and atomic against consumption: it revokes an unclaimed
+  output but retains buffers used by a claimed transfer until settlement. Acknowledgement
+  does not prove immediate reclamation. Failed cleanup logs the producer ID; native expiry
+  or shutdown must reclaim an unused output. Producers without this contract do not
+  advertise release support.
 
 ## Prefill activation
 

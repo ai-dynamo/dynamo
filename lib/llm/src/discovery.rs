@@ -28,6 +28,7 @@ pub(crate) mod router_policy;
 pub use model_manager::{ModelManager, ModelManagerError, UNKNOWN_METRIC_MODEL};
 
 mod controller;
+pub(crate) use controller::EncoderPolicy;
 pub(crate) mod worker_inventory;
 
 mod allocator;

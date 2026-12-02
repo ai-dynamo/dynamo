@@ -18,7 +18,7 @@ use dynamo_runtime::{
 use super::{PrefillBinding, PrefillBuildContext, PrefillLifecycleState, PrefillRouter};
 
 use crate::{
-    discovery::{LoadThresholdHandle, ModelManager, WorkerSetTarget},
+    discovery::{EncoderPolicy, LoadThresholdHandle, ModelManager, WorkerSetTarget},
     kv_router::{
         RouterLoadSource, RoutingHost, RoutingLoadContext, SelectionPolicySource,
         role_routing::{self, DecodeRouting},
@@ -73,7 +73,9 @@ fn resolve_advertisement_from_cards(
     let advertisement = PrefillAdvertisement {
         router_config: first.router_config.clone(),
         is_eagle: first.runtime_config.enable_eagle,
-        encoder_result_requires_prefill: cards.iter().any(ModelManager::requires_encoder_result),
+        encoder_result_requires_prefill: cards
+            .iter()
+            .any(|card| EncoderPolicy::from_card(card) == EncoderPolicy::EncoderRequired),
         kv_cache_block_size: first.kv_cache_block_size,
     };
 
@@ -159,7 +161,7 @@ impl PrefillRouter {
     ) -> Arc<Self> {
         Arc::new(Self {
             binding: arc_swap::ArcSwapOption::empty(),
-            required: std::sync::atomic::AtomicBool::new(false),
+            handoff_needs_prefill: std::sync::atomic::AtomicBool::new(false),
             target: parking_lot::Mutex::new(None),
             target_tx: None,
             decode_routing_host: std::sync::OnceLock::new(),
@@ -219,7 +221,7 @@ impl PrefillRouter {
 
         let router = Arc::new(Self {
             binding: arc_swap::ArcSwapOption::empty(),
-            required: std::sync::atomic::AtomicBool::new(false),
+            handoff_needs_prefill: std::sync::atomic::AtomicBool::new(false),
             target: parking_lot::Mutex::new(None),
             target_tx: Some(target_tx),
             decode_routing_host: std::sync::OnceLock::new(),
@@ -560,7 +562,7 @@ impl PrefillRouter {
                         continue;
                     }
                     router_ref
-                        .required
+                        .handoff_needs_prefill
                         .store(binding.encoder_result_requires_prefill, Ordering::Release);
                     router_ref.binding.store(Some(Arc::new(binding)));
                     router_ref
@@ -611,8 +613,8 @@ impl PrefillRouter {
             return;
         }
         if let Some(WorkerSetTarget::Committed(target)) = &target {
-            self.required.store(
-                ModelManager::requires_encoder_result(&target.card),
+            self.handoff_needs_prefill.store(
+                EncoderPolicy::from_card(&target.card) == EncoderPolicy::EncoderRequired,
                 Ordering::Release,
             );
         }
@@ -674,12 +676,7 @@ impl PrefillRouter {
         &self,
         request: &PreprocessedRequest,
     ) -> Result<Option<Arc<PrefillBinding>>> {
-        if request.encoder_result.is_none()
-            && request
-                .multi_modal_data
-                .as_ref()
-                .is_none_or(|media| media.values().all(Vec::is_empty))
-            && self.lifecycle_state() == PrefillLifecycleState::Active
+        if self.lifecycle_state() == PrefillLifecycleState::Active
             && let Some(binding) = self.binding.load_full()
         {
             return Ok(Some(binding));
@@ -692,7 +689,10 @@ impl PrefillRouter {
                 &self.namespace,
             )),
             ActivationSnapshot::Untargeted => {
-                self.validate_passthrough(request, self.required.load(Ordering::Acquire))?;
+                self.validate_passthrough(
+                    request,
+                    self.handoff_needs_prefill.load(Ordering::Acquire),
+                )?;
                 Ok(None)
             }
         }
@@ -702,7 +702,7 @@ impl PrefillRouter {
     pub(super) fn set_test_binding(&self, binding: Option<Arc<PrefillBinding>>) {
         let _target = self.target.lock();
         if let Some(binding) = &binding {
-            self.required
+            self.handoff_needs_prefill
                 .store(binding.encoder_result_requires_prefill, Ordering::Release);
         }
         let state = if binding.is_some() {
@@ -776,47 +776,19 @@ mod tests {
     }
 
     #[test]
-    fn encoder_requirement_follows_the_committed_card() {
-        let mut selected = card(None);
-        assert!(
-            !resolve_advertisement_from_cards(std::slice::from_ref(&selected), RouterMode::KV)
-                .unwrap()
-                .encoder_result_requires_prefill
-        );
-        selected
-            .runtime_config
-            .runtime_data
-            .insert(REQUIRES_ENCODER_RESULT.into(), serde_json::json!(true));
-        assert!(
-            resolve_advertisement_from_cards(std::slice::from_ref(&selected), RouterMode::KV)
-                .unwrap()
-                .encoder_result_requires_prefill
-        );
-        selected
-            .runtime_config
-            .runtime_data
-            .insert(REQUIRES_ENCODER_RESULT.into(), serde_json::json!(false));
-        assert!(!ModelManager::requires_encoder_result(&selected));
-        assert!(
-            !resolve_advertisement_from_cards(std::slice::from_ref(&selected), RouterMode::KV)
-                .unwrap()
-                .encoder_result_requires_prefill
-        );
-        selected
-            .runtime_config
-            .runtime_data
-            .insert(REQUIRES_ENCODER_RESULT.into(), serde_json::json!(true));
-        assert!(ModelManager::requires_encoder_result(&selected));
-        assert!(
-            resolve_advertisement_from_cards(std::slice::from_ref(&selected), RouterMode::KV)
-                .unwrap()
-                .encoder_result_requires_prefill
-        );
+    fn prefill_handoff_policy_defaults_to_optional_and_uses_strictest_card() {
         let optional = card(None);
-        for cards in [
-            vec![selected.clone(), optional.clone()],
-            vec![optional, selected],
-        ] {
+        assert!(
+            !resolve_advertisement_from_cards(std::slice::from_ref(&optional), RouterMode::KV)
+                .unwrap()
+                .encoder_result_requires_prefill
+        );
+        let mut required = card(None);
+        required
+            .runtime_config
+            .runtime_data
+            .insert(REQUIRES_ENCODER_RESULT.into(), serde_json::json!(true));
+        for cards in [[optional.clone(), required.clone()], [required, optional]] {
             assert!(
                 resolve_advertisement_from_cards(&cards, RouterMode::KV)
                     .unwrap()

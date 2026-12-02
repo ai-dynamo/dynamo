@@ -270,7 +270,7 @@ pub(crate) const BYPASS_REMOTE_PREFILL_ANNOTATION: &str = "x-bypass-remote-prefi
 /// channel.
 pub struct PrefillRouter {
     binding: ArcSwapOption<PrefillBinding>,
-    required: AtomicBool,
+    handoff_needs_prefill: AtomicBool,
     target: Mutex<Option<WorkerSetTargetId>>,
     target_tx: Option<watch::Sender<Option<WorkerSetTarget>>>,
     /// Decode routing owns conditional-disagg planning and dispatch. This is
@@ -447,7 +447,7 @@ impl
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
         let handoff = EncoderHandoff::for_request(&request);
         let requires_prefill =
-            request.encoder_result.is_some() && self.required.load(Ordering::Acquire);
+            request.encoder_result.is_some() && self.handoff_needs_prefill.load(Ordering::Acquire);
         let (mut req, mut context) = request.into_parts();
         let request_id = context.id().to_string();
         let engine_ctx = context.context();

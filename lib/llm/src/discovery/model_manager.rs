@@ -2795,9 +2795,9 @@ impl ModelManager {
         let capable_prefill = (prefill_providers.len() == 1)
             && Self::supports_encoder_result_handoff(&prefill_providers[0].card);
         let required_prefill = (!prefill_providers.is_empty()).then(|| {
-            prefill_providers
-                .iter()
-                .any(|target| Self::requires_encoder_result(&target.card))
+            prefill_providers.iter().any(|target| {
+                EncoderPolicy::from_card(&target.card) == EncoderPolicy::EncoderRequired
+            })
         });
 
         for worker_set in &worker_sets {
@@ -2806,11 +2806,12 @@ impl ModelManager {
             };
             // Consumer policy remains authoritative even without an Encode
             // endpoint. Vision-disabled consumers cannot fall back inline.
-            router.set_required(
-                Self::requires_encoder_result(worker_set.card())
+            router.set_needs_encoder(
+                EncoderPolicy::from_card(worker_set.card()) == EncoderPolicy::EncoderRequired
                     || (worker_set.card().worker_type == Some(WorkerType::Decode)
-                        // A missing Prefill group does not revoke its policy.
-                        && required_prefill.unwrap_or_else(|| router.is_required())),
+                        // Losing P does not make local encoding safe. Retain its
+                        // requirement until a replacement P publishes its policy.
+                        && required_prefill.unwrap_or_else(|| router.needs_encoder())),
             );
             let routing_enabled = match worker_set.card().worker_type {
                 Some(WorkerType::Decode) => capable_prefill && decode_consumers.len() == 1,
@@ -2826,10 +2827,6 @@ impl ModelManager {
                     .map(super::WorkerSetTarget::Committed),
             );
         }
-    }
-
-    pub(crate) fn requires_encoder_result(card: &ModelDeploymentCard) -> bool {
-        EncoderPolicy::from_card(card) == EncoderPolicy::EncoderRequired
     }
 
     // -- Worker monitoring --
@@ -4715,10 +4712,10 @@ mod tests {
             )
             .unwrap();
         let encoder = encoder.unwrap();
-        assert!(encoder.is_required());
+        assert!(encoder.needs_encoder());
         assert_eq!(encoder.target_endpoint_id(), None);
         manager.remove_discovery_group("prefill").unwrap();
-        assert!(encoder.is_required());
+        assert!(encoder.needs_encoder());
         manager.remove_discovery_group("decode").unwrap();
         runtime.shutdown();
     }
@@ -4754,11 +4751,11 @@ mod tests {
                 Vec::new(),
             )
             .unwrap();
-        assert!(router.is_required());
+        assert!(router.needs_encoder());
         assert_eq!(router.target_endpoint_id(), None);
         manager.remove_discovery_group("required-consumer").unwrap();
         // An older pipeline snapshot must retain fail-closed policy after removal.
-        assert!(router.is_required());
+        assert!(router.needs_encoder());
     }
 
     #[tokio::test]
@@ -4814,7 +4811,7 @@ mod tests {
                     .unwrap();
                 if let Some(router) = &encoder_router {
                     assert_eq!(
-                        router.is_required(),
+                        router.needs_encoder(),
                         order[..=step].contains(&WorkerType::Prefill),
                         "Prefill consumer policy must be enforced even before Encode discovery"
                     );
@@ -4883,7 +4880,7 @@ mod tests {
                         .ready
                 );
                 assert_eq!(prefill_router.target_endpoint_id(), None);
-                assert!(encoder_router.is_required());
+                assert!(encoder_router.needs_encoder());
                 assert_eq!(encoder_router.target_endpoint_id(), None);
 
                 let removed_group = if index == 0 {
@@ -4905,7 +4902,7 @@ mod tests {
                         .ready
                 );
                 assert_eq!(prefill_router.target_endpoint_id(), Some(expected));
-                assert_eq!(encoder_router.is_required(), index == 0);
+                assert_eq!(encoder_router.needs_encoder(), index == 0);
 
                 let remaining = if index == 0 {
                     format!("{namespace}-Prefill")
@@ -4915,7 +4912,7 @@ mod tests {
                 manager.remove_discovery_group(&remaining).unwrap();
                 assert_eq!(prefill_router.target_endpoint_id(), None);
                 assert_eq!(encoder_router.target_endpoint_id(), None);
-                assert_eq!(encoder_router.is_required(), index == 0);
+                assert_eq!(encoder_router.needs_encoder(), index == 0);
             }
         }
         runtime.shutdown();

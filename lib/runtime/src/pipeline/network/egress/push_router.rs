@@ -196,8 +196,8 @@ pub trait MultimodalCacheIndex: Send + Sync {
 
 pub type MultimodalCacheKeyExtractor<T> = Arc<dyn Fn(&T) -> Vec<String> + Send + Sync>;
 
-mod cleanup;
-pub use cleanup::CleanupRoute;
+mod pinned_route;
+pub use pinned_route::PinnedRoute;
 
 #[derive(Clone)]
 pub struct PushRouter<T, U>
@@ -1371,13 +1371,13 @@ where
         .await
     }
 
-    /// Retain the resolved producer route for cleanup after discovery retirement.
-    pub async fn select_and_dispatch_with_cleanup(
+    /// Retain the resolved instance transport independently of discovery updates.
+    pub async fn select_and_dispatch_with_pinned_route(
         &self,
         request: SingleIn<T>,
-    ) -> anyhow::Result<(CleanupRoute<T, U>, ManyOut<U>)> {
+    ) -> anyhow::Result<(PinnedRoute<T, U>, ManyOut<U>)> {
         self.select_and_dispatch_instance(request, |_, instance| {
-            Ok(CleanupRoute::new(
+            Ok(PinnedRoute::new(
                 self.addressed.clone(),
                 instance,
                 self.establish_timeout

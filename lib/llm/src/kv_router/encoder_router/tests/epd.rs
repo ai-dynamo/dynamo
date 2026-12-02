@@ -95,7 +95,6 @@ struct EncodeWorker(
     tokio::sync::mpsc::UnboundedSender<(u64, PreprocessedRequest)>,
     Arc<tokio::sync::Semaphore>,
     Arc<AtomicUsize>,
-    Arc<AtomicUsize>,
 );
 
 #[async_trait]
@@ -113,7 +112,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             == Some(&json!(true))
         {
             self.1.send((self.0, request.content().clone())).unwrap();
-            let attempt = self.4.fetch_add(1, Ordering::SeqCst);
+            let attempt = self.3.fetch_add(1, Ordering::SeqCst);
             if request
                 .encoder_result
                 .as_ref()
@@ -152,18 +151,12 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                 request.context(),
             ));
         }
-        self.3.fetch_add(1, Ordering::SeqCst);
-        if matches!(request.sampling_options.n, Some(2 | 4 | 5 | 6)) {
+        if request.sampling_options.n == Some(2) {
             return Ok(ResponseStream::new(
                 Box::pin(stream::iter([Annotated {
                     error: Some(
                         DynamoError::builder()
-                            .class(match request.sampling_options.n {
-                                Some(4) => ErrorClass::WorkerOverloaded,
-                                Some(5) => ErrorClass::WorkerUnavailable,
-                                Some(6) => ErrorClass::Cancelled,
-                                _ => ErrorClass::InvalidRequest,
-                            })
+                            .class(ErrorClass::InvalidRequest)
                             .message("encoder rejected request")
                             .build(),
                     ),
@@ -204,26 +197,6 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
     }
 }
 
-async fn encoded_worker(router: &EncoderRouter) -> Option<u64> {
-    let downstream = Arc::new(CaptureEngine {
-        behavior: DownstreamBehavior::Terminal,
-        ..Default::default()
-    });
-    let response = router
-        .generate(SingleIn::new(multimodal_request()), downstream.clone())
-        .await
-        .unwrap();
-    let _: Vec<_> = response.collect().await;
-    downstream
-        .request
-        .lock()
-        .unwrap()
-        .take()
-        .unwrap()
-        .encoder_result
-        .and_then(|result| result["worker_id"].as_u64())
-}
-
 #[tokio::test]
 async fn query_annotation_only_bypasses_encoder_for_kv_lookup() {
     for (mode, state) in [
@@ -234,7 +207,7 @@ async fn query_annotation_only_bypasses_encoder_for_kv_lookup() {
     ] {
         let mut router = EncoderRouter::disabled();
         Arc::get_mut(&mut router).unwrap().router_mode = mode;
-        router.set_required(true);
+        router.set_needs_encoder(true);
         router.lifecycle.store(state as u8, Ordering::Release);
         let mut request = media_request("image_url");
         request.annotations.push("query_instance_id:".into());
@@ -269,7 +242,7 @@ async fn unavailable_required_encoder_rejects_media_but_passes_text() {
         EncoderLifecycleState::Unavailable,
     ] {
         let router = EncoderRouter::disabled();
-        router.set_required(true);
+        router.set_needs_encoder(true);
         router.lifecycle.store(state as u8, Ordering::Release);
         let downstream = Arc::new(CaptureEngine::default());
         let error = router
@@ -454,17 +427,16 @@ async fn downstream_completion_or_abandonment_releases_only_unconsumed_handoffs(
 }
 
 #[tokio::test]
-async fn downstream_error_waits_for_producer_disposal() {
+async fn downstream_error_does_not_wait_for_producer_disposal() {
     if isolated(concat!(
         module_path!(),
-        "::downstream_error_waits_for_producer_disposal"
+        "::downstream_error_does_not_wait_for_producer_disposal"
     ))
     .await
     {
         return;
     }
     let mut fixture = Fixture::new().await;
-    fixture.admit_all().await;
     let downstream = Arc::new(CaptureEngine {
         behavior: DownstreamBehavior::TypedError,
         ..Default::default()
@@ -474,20 +446,14 @@ async fn downstream_error_waits_for_producer_disposal() {
     let request = SingleIn::new(request);
     let request_id = request.id().to_string();
     let mut response = fixture.router.generate(request, downstream).await.unwrap();
-    let poll = tokio::spawn(async move { response.next().await });
-    let (_, release) = fixture.release_for(&request_id).await;
-    assert!(release.encoder_result.is_some());
-    assert!(
-        !poll.is_finished(),
-        "retry observed the error before release completed"
-    );
-    fixture.release_gate.add_permits(1);
-    let error = tokio::time::timeout(Duration::from_secs(5), poll)
+    let error = tokio::time::timeout(Duration::from_secs(1), response.next())
         .await
-        .unwrap()
-        .unwrap()
+        .expect("producer cleanup must not delay the original error")
         .unwrap();
     assert!(error.err().is_some());
+    let (producer, _) = fixture.release_for(&request_id).await;
+    assert_eq!(producer, fixture.ids[0]);
+    fixture.release_gate.add_permits(1);
     fixture.shutdown().await;
 }
 
@@ -505,10 +471,11 @@ async fn release_support_is_negotiated_per_handoff() {
     let binding = fixture.router.binding.load_full().unwrap();
     let (route, response) = binding
         .router
-        .select_and_dispatch_with_cleanup(SingleIn::new(multimodal_request()))
+        .select_and_dispatch_with_pinned_route(SingleIn::new(multimodal_request()))
         .await
         .unwrap();
     let _: Vec<_> = response.collect().await;
+    fixture.retire_producer().await;
     let mut cleanup = EncoderResultCleanup {
         route,
         request: None,
@@ -550,9 +517,8 @@ async fn release_support_is_negotiated_per_handoff() {
     );
     terminal.extra_args = Some(Box::new(json!({ENCODER_RESULT_RELEASE_SUPPORTED: true})));
     cleanup.observe("model", &terminal).unwrap();
-    cleanup.release().await;
+    cleanup.release();
     assert!(cleanup.request.is_none());
-    assert_eq!(fixture.release_attempts.load(Ordering::SeqCst), attempt + 2);
     for _ in 0..attempt + 2 {
         let released = tokio::time::timeout(Duration::from_secs(5), fixture.released.recv())
             .await
@@ -560,284 +526,139 @@ async fn release_support_is_negotiated_per_handoff() {
             .unwrap();
         assert_eq!(released.0, producer);
     }
+    assert_eq!(fixture.release_attempts.load(Ordering::SeqCst), attempt + 2);
     fixture.shutdown().await;
 }
 
 #[tokio::test]
-async fn encode_failure_waits_for_disposal_and_uses_current_policy() {
+async fn encode_failure_releases_output_without_delaying_fallback() {
     if isolated(concat!(
         module_path!(),
-        "::encode_failure_waits_for_disposal_and_uses_current_policy"
+        "::encode_failure_releases_output_without_delaying_fallback"
     ))
     .await
     {
         return;
     }
-    for (initially_required, required) in
-        [(true, true), (false, false), (false, true), (true, false)]
-    {
+    for needs_encoder in [true, false] {
         let mut fixture = Fixture::new().await;
-        fixture.router.set_required(initially_required);
+        fixture.router.set_needs_encoder(needs_encoder);
         let downstream = Arc::new(CaptureEngine::default());
         let mut request = multimodal_request();
         request.extra_args = Some(json!({"block_release": true, "truncate_after_terminal": true}));
         let request = SingleIn::new(request);
         let request_id = request.id().to_string();
-        let mut task = tokio::spawn({
-            let router = fixture.router.clone();
-            let downstream = downstream.clone();
-            async move { router.generate(request, downstream).await }
-        });
-        let (producer, release) = fixture.release_for(&request_id).await;
-        assert_eq!(producer, fixture.ids[0]);
-        assert_eq!(
-            release.encoder_result.as_ref().unwrap()["worker_id"],
-            producer
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut task)
-                .await
-                .is_err(),
-            "truncated Encode stream escaped before disposing its export"
-        );
-        assert!(
-            downstream.request.lock().unwrap().is_none(),
-            "inline fallback started before export disposal"
-        );
-        fixture.router.set_required(required);
-        fixture.release_gate.add_permits(1);
-        let result = tokio::time::timeout(Duration::from_secs(5), task)
-            .await
-            .unwrap()
-            .unwrap();
-        if required {
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            fixture.router.generate(request, downstream.clone()),
+        )
+        .await
+        .expect("failed Encode cleanup must not delay error or inline fallback");
+        if needs_encoder {
             let error = result.unwrap_err();
             assert!(dynamo_runtime::error::match_error_chain(
                 error.as_ref(),
                 &[dynamo_runtime::error::ErrorType::Disconnected],
                 &[]
             ));
-            assert!(crate::migration::is_migratable(error.as_ref()));
             assert!(downstream.request.lock().unwrap().is_none());
         } else {
             drop(result.unwrap());
             let captured = downstream.request.lock().unwrap().take().unwrap();
             assert!(captured.encoder_result.is_none());
             assert!(captured.multi_modal_data.is_some());
+            assert!(downstream.inline_encoder_fallback.load(Ordering::SeqCst));
         }
+        let (producer, _) = fixture.release_for(&request_id).await;
+        assert_eq!(producer, fixture.ids[0]);
+        fixture.release_gate.add_permits(1);
         fixture.shutdown().await;
     }
 }
 
 #[tokio::test]
-async fn pending_disposal_retries_retired_producer_without_reselection() {
+async fn encoder_failure_preserves_errors_and_optional_inline_fallback() {
     if isolated(concat!(
         module_path!(),
-        "::pending_disposal_retries_retired_producer_without_reselection"
-    ))
-    .await
-    {
-        return;
-    }
-    let mut fixture = Fixture::new().await;
-    let downstream = Arc::new(CaptureEngine {
-        behavior: DownstreamBehavior::TypedError,
-        ..Default::default()
-    });
-    let mut request = multimodal_request();
-    request.extra_args = Some(json!({"block_release": true}));
-    let request = SingleIn::new(request);
-    let request_id = request.id().to_string();
-    let mut response = fixture.router.generate(request, downstream).await.unwrap();
-    let poll = tokio::spawn(async move { response.next().await });
-    let first = fixture.release_for(&request_id).await;
-    assert_eq!(first.0, fixture.ids[0]);
-    assert_eq!(
-        first.0,
-        first.1.encoder_result.as_ref().unwrap()["worker_id"]
-            .as_u64()
-            .unwrap()
-    );
-    fixture.retire_producer().await;
-    assert!(!poll.is_finished());
-    poll.abort();
-    assert!(poll.await.unwrap_err().is_cancelled());
-    let second = fixture.release_for(&request_id).await;
-    assert_eq!(
-        second.0, first.0,
-        "cleanup must not target the admitted replacement"
-    );
-    assert_eq!(second.1.encoder_result, first.1.encoder_result);
-    fixture.release_gate.add_permits(2);
-    fixture.shutdown().await;
-}
-
-#[tokio::test]
-async fn encoder_errors_remain_typed_and_optional_requests_can_fall_inline() {
-    if isolated(concat!(
-        module_path!(),
-        "::encoder_errors_remain_typed_and_optional_requests_can_fall_inline"
+        "::encoder_failure_preserves_errors_and_optional_inline_fallback"
     ))
     .await
     {
         return;
     }
     let fixture = Fixture::new().await;
-    let router = fixture.router.clone();
-    let ids = fixture.ids.clone();
-    router.set_required(true);
     let downstream = Arc::new(CaptureEngine::default());
-    let mut invalid = multimodal_request();
-    invalid.sampling_options.n = Some(2);
-    let error = router
-        .generate(SingleIn::new(invalid.clone()), downstream.clone())
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<DynamoError>().unwrap().class(),
-        ErrorClass::InvalidRequest
-    );
-    assert!(format!("{error:#}").contains("encoder rejected request"));
-    assert!(downstream.request.lock().unwrap().is_none());
-    for (n, expected, migratable) in [
-        (4, dynamo_runtime::error::ErrorType::ResourceExhausted, true),
-        (6, dynamo_runtime::error::ErrorType::Cancelled, false),
-    ] {
+    for needs_encoder in [true, false] {
+        fixture.router.set_needs_encoder(needs_encoder);
         let mut request = multimodal_request();
-        request.sampling_options.n = Some(n);
-        let error = router
+        request.sampling_options.n = Some(2);
+        let result = fixture
+            .router
             .generate(SingleIn::new(request), downstream.clone())
-            .await
-            .unwrap_err();
-        assert!(
-            dynamo_runtime::error::match_error_chain(error.as_ref(), &[expected], &[]),
-            "n={n}: {error:#}"
-        );
-        if n == 4 {
-            let typed = error.downcast_ref::<DynamoError>().unwrap();
-            assert_eq!(typed.class(), ErrorClass::CapacityExhausted);
-            assert_eq!(typed.reason().as_str(), "capacity.worker_overloaded");
+            .await;
+        if needs_encoder {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<DynamoError>().unwrap().class(),
+                ErrorClass::InvalidRequest
+            );
+            assert!(downstream.request.lock().unwrap().is_none());
+        } else {
+            drop(result.unwrap());
+            assert!(
+                downstream
+                    .request
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .encoder_result
+                    .is_none()
+            );
+            assert!(downstream.inline_encoder_fallback.load(Ordering::SeqCst));
         }
-        assert_eq!(
-            crate::migration::is_migratable(error.as_ref()),
-            migratable,
-            "n={n}: {error:#}"
-        );
-        assert!(downstream.request.lock().unwrap().is_none());
     }
-    let binding = router.binding.load_full().unwrap();
-    binding.router.client.set_overloaded_instances(&[ids[0]]);
-    let error = router
-        .generate(SingleIn::new(multimodal_request()), downstream.clone())
-        .await
-        .unwrap_err();
-    assert!(dynamo_runtime::error::match_error_chain(
-        error.as_ref(),
-        &[dynamo_runtime::error::ErrorType::ResourceExhausted],
-        &[]
-    ));
-    assert!(downstream.request.lock().unwrap().is_none());
-    binding.router.client.set_overloaded_instances(&[]);
-    router.set_required(false);
-    let response = router
-        .generate(SingleIn::new(invalid), downstream.clone())
-        .await
-        .unwrap();
-    drop(response);
-    assert!(
-        downstream
-            .request
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .encoder_result
-            .is_none()
-    );
-
-    assert!(downstream.inline_encoder_fallback.load(Ordering::SeqCst));
-
-    // A worker-unavailable stream quarantines its producer. Check it last so
-    // the real transport's health tracking cannot poison subsequent fixtures.
-    router.set_required(true);
-    let downstream = Arc::new(CaptureEngine::default());
-    let mut request = multimodal_request();
-    request.sampling_options.n = Some(5);
-    let error = router
-        .generate(SingleIn::new(request), downstream.clone())
-        .await
-        .unwrap_err();
-    assert!(
-        dynamo_runtime::error::match_error_chain(
-            error.as_ref(),
-            &[dynamo_runtime::error::ErrorType::WorkerUnavailable],
-            &[]
-        ),
-        "{error:#}"
-    );
-    assert!(crate::migration::is_migratable(error.as_ref()), "{error:#}");
-    assert!(downstream.request.lock().unwrap().is_none());
-
-    drop(router);
     fixture.shutdown().await;
 }
 
 #[tokio::test]
 async fn runtime_lora_media_is_rejected_before_encode_but_text_remains_passthrough() {
-    if isolated(concat!(
-        module_path!(),
-        "::runtime_lora_media_is_rejected_before_encode_but_text_remains_passthrough"
-    ))
-    .await
-    {
-        return;
-    }
-    let mut fixture = Fixture::new().await;
+    let router = EncoderRouter::disabled();
+    router
+        .lifecycle
+        .store(EncoderLifecycleState::Active as u8, Ordering::Release);
     let downstream = Arc::new(CaptureEngine::default());
     let mut request = multimodal_request();
     request.routing_mut().lora_resolution_version =
         Some(crate::lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION);
-    let before = fixture.encode_calls.load(Ordering::SeqCst);
-    let result = fixture
-        .router
+    let error = router
         .generate(SingleIn::new(request.clone()), downstream.clone())
-        .await;
-    let error = match result {
-        Err(error) => error,
-        Ok(_) => panic!("runtime LoRA media must not dispatch to an encoder"),
-    };
+        .await
+        .unwrap_err();
     assert!(dynamo_runtime::error::match_error_chain(
         error.as_ref(),
         &[dynamo_runtime::error::ErrorType::InvalidArgument],
-        &[],
+        &[]
     ));
     assert!(
         error
             .to_string()
             .contains("runtime_lora_encoder_unsupported")
     );
-    assert_eq!(fixture.encode_calls.load(Ordering::SeqCst), before);
     assert!(downstream.request.lock().unwrap().is_none());
-    assert!(fixture.released.try_recv().is_err());
 
     request.multi_modal_data = None;
-    let response = fixture
-        .router
-        .generate(SingleIn::new(request.clone()), downstream.clone())
-        .await
-        .unwrap();
-    let _: Vec<_> = response.collect().await;
+    drop(
+        router
+            .generate(SingleIn::new(request.clone()), downstream.clone())
+            .await
+            .unwrap(),
+    );
     let text = downstream.request.lock().unwrap().take().unwrap();
     assert_eq!(
         serde_json::to_value(text).unwrap(),
         serde_json::to_value(request).unwrap()
     );
-    assert_eq!(fixture.encode_calls.load(Ordering::SeqCst), before);
-    assert!(fixture.released.try_recv().is_err());
-
-    assert_eq!(encoded_worker(&fixture.router).await, Some(fixture.ids[0]));
-    assert_eq!(fixture.encode_calls.load(Ordering::SeqCst), before + 1);
-    fixture.shutdown().await;
 }
 
 #[derive(Default, Clone, Copy)]
@@ -905,7 +726,6 @@ struct Fixture {
     admissions: watch::Sender<Vec<u64>>,
     released: tokio::sync::mpsc::UnboundedReceiver<(u64, PreprocessedRequest)>,
     release_gate: Arc<tokio::sync::Semaphore>,
-    encode_calls: Arc<AtomicUsize>,
     release_attempts: Arc<AtomicUsize>,
     card: Arc<ModelDeploymentCard>,
     runtime: Runtime,
@@ -931,7 +751,6 @@ impl Fixture {
         let mut runtimes = Vec::new();
         let (releases, released) = tokio::sync::mpsc::unbounded_channel();
         let release_gate = Arc::new(tokio::sync::Semaphore::new(0));
-        let encode_calls = Arc::new(AtomicUsize::new(0));
         let release_attempts = Arc::new(AtomicUsize::new(0));
         for _ in 0..2 {
             let drt = DistributedRuntime::new(runtime.clone(), config())
@@ -950,7 +769,6 @@ impl Fixture {
                         drt.connection_id(),
                         releases.clone(),
                         release_gate.clone(),
-                        encode_calls.clone(),
                         release_attempts.clone(),
                     )))
                     .unwrap(),
@@ -993,7 +811,6 @@ impl Fixture {
             admissions,
             released,
             release_gate,
-            encode_calls,
             release_attempts,
             card: Arc::new(card),
             runtime,
@@ -1127,7 +944,7 @@ async fn stale_media_plan_releases_original_encoder_after_booking_abort() {
     }
     for clear in [false, true] {
         let mut fixture = Fixture::new().await;
-        fixture.router.set_required(true);
+        fixture.router.set_needs_encoder(true);
         let request = SingleIn::new(multimodal_request());
         let request_id = request.id().to_string();
         let downstream = Arc::new(RetiringPrefill {

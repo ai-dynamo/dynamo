@@ -12,9 +12,9 @@ use crate::{
     protocols::maybe_error::MaybeError,
 };
 
-/// The exact producer transport retained by a successful dispatch. This route
-/// only releases existing resources; it must never admit new inference.
-pub struct CleanupRoute<T, U>
+/// An instance transport retained independently of discovery. Worker admission
+/// still applies to requests sent through this route.
+pub struct PinnedRoute<T, U>
 where
     T: Data + Serialize,
     U: Data + for<'de> Deserialize<'de> + MaybeError,
@@ -25,7 +25,7 @@ where
     establish_timeout: Option<Duration>,
 }
 
-impl<T, U> Clone for CleanupRoute<T, U>
+impl<T, U> Clone for PinnedRoute<T, U>
 where
     T: Data + Serialize,
     U: Data + for<'de> Deserialize<'de> + MaybeError,
@@ -40,7 +40,7 @@ where
     }
 }
 
-impl<T, U> CleanupRoute<T, U>
+impl<T, U> PinnedRoute<T, U>
 where
     T: Data + Serialize,
     U: Data + for<'de> Deserialize<'de> + MaybeError,
