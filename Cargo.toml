@@ -68,6 +68,7 @@ members = [
     "lib/sidecar/testkit",
     "lib/sidecar/vllm",
     "lib/sidecar/triton",
+    "lib/mocker/servers/triton",
     "lib/mocker/servers/vllm",
     "lib/sidecar/sglang",
     "lib/mocker/servers/sglang",
@@ -149,7 +150,7 @@ dynamo-parsers = { version = "=11.0.13" }
 # Published on crates.io. To see all available versions:
 #   web:          https://crates.io/crates/dynamo-parsers-v2/versions
 #   sparse index: curl https://index.crates.io/dy/na/dynamo-parsers-v2   (one JSON line per release; read the "vers" field)
-dynamo-parsers-v2 = { version = "=0.10.9", features = ["quote-aware-default"] }
+dynamo-parsers-v2 = { version = "=0.10.9" }
 dynamo-backend-common = { path = "lib/backend-common", version = "1.8.0" }
 dynamo-fpm = { path = "lib/fpm", version = "1.8.0" }
 dynamo-kv-state-agent = { path = "lib/kv-state-agent", version = "1.8.0" }
