@@ -67,6 +67,25 @@ class TrafficObservation:
 
 
 @dataclass
+class RequestFlowObservation:
+    """Requests that entered and left the deployment over one interval.
+
+    Kept apart from ``TrafficObservation`` because the load loop takes a
+    flow on any tick. A live planner reports one on its throughput ticks,
+    replay on every tick.
+    """
+
+    duration_s: float
+    arrivals: float
+    completions: float
+    # Mean end-to-end duration of the completed requests; None when unknown.
+    mean_request_duration_s: Optional[float] = None
+    # End of the interval on the planner clock; None when it ends with the
+    # tick that carries it.
+    end_s: Optional[float] = None
+
+
+@dataclass
 class WorkerCounts:
     """Current worker inventory as reported by the adapter."""
 
@@ -457,6 +476,7 @@ class TickInput:
     worker_counts: Optional[WorkerCounts] = None
     fpm_observations: Optional[FpmObservations] = None
     batch: Optional[BatchSchedulingObservation] = None
+    request_flow: Optional[RequestFlowObservation] = None
 
 
 @dataclass
@@ -617,7 +637,11 @@ class PlannerEffects:
 
 @dataclass
 class EngineCapabilities:
-    """Static capabilities for a single engine stage (prefill or decode)."""
+    """Static capabilities for a single engine stage (prefill or decode).
+
+    ``max_num_batched_tokens``, ``max_num_seqs`` and ``max_kv_tokens`` are the
+    limits of one attention-DP rank; ``num_gpu`` counts the whole replica.
+    """
 
     num_gpu: Optional[int] = None
     gpu_cost_per_replica: Optional[int] = None

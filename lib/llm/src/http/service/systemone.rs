@@ -29,21 +29,20 @@ use super::{
 use crate::{
     discovery::{SystemOneExecutionSelection, SystemOneSelectionError},
     generate_format::{Bound, ClientRequest, GenerateExchange, Worker},
-    protocols::{
-        Annotated,
-        common::{
-            FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest,
-            timing::RequestTracker,
-        },
-        response_merge::PREFILL_OUTPUT_ANNOTATION,
-        systemone::{
-            ScoringBackend, VllmScoreCollector, build_native_score_request, causal_scoring_request,
-            parse_candidate_scores,
-        },
+};
+use dynamo_frontend_protocols::{
+    Annotated,
+    request_state::tracker::RequestTracker,
+    response_merge::PREFILL_OUTPUT_ANNOTATION,
+    systemone::{
+        VllmScoreCollector, build_native_score_request, causal_scoring_request,
+        parse_candidate_scores,
     },
+    worker::{FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest},
 };
 use dynamo_http_server::disconnect::create_connection_monitor;
 use dynamo_metrics::request::{CancellationLabels, Endpoint, Metrics, SystemOnePhase};
+use dynamo_model_card::model_card::ScoringBackend;
 
 #[path = "systemone/abort.rs"]
 mod abort;
@@ -744,6 +743,7 @@ fn bind_native(
         .map_err(|error| anyhow::anyhow!(error.message))?;
     (opened.bind)(&Worker {
         model,
+        engine_info: &serde_json::Value::Null,
         kv_cache_block_size,
         lora_name: None,
         tower_connector_lora_enabled: false,

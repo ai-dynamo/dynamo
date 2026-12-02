@@ -130,7 +130,20 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
 )
 from vllm.v1.engine.core import EngineCore
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, SlidingWindowSpec
+
+try:
+    from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+except ImportError:  # vLLM without ring-buffer KV cache groups
+    CircularBufferManager = None
+
+try:
+    # vLLM <= 0.34.0rc1.dev5xx: one spec class per attention allocation policy.
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+except ImportError:
+    # Newer vLLM: the allocation policy moved from the spec class to the group's
+    # manager (KVCacheGroup.manager_cls / manager_config), and a group holds a
+    # per-layer spec dict instead of one kv_cache_spec.
+    FullAttentionSpec = SlidingWindowSpec = None
 from vllm.v1.request import Request, RequestStatus
 
 from dynamo.common.forward_pass_metrics import (
@@ -153,6 +166,9 @@ from dynamo.vllm.benchmark_points import (
     DecodePointCandidate,
     PrefillPointCandidate,
 )
+from dynamo.vllm.kv_groups import kv_group_is_state as _kv_group_is_state
+from dynamo.vllm.kv_groups import kv_group_specs as _kv_group_specs
+from dynamo.vllm.kv_groups import kv_spec_is_state as _kv_spec_is_state
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -307,6 +323,55 @@ def _bench_engine_attention(attention_config: Any, hf_config: Any) -> dict[str, 
     return block
 
 
+def _kv_group_policy(group: Any) -> str:
+    """'full', 'window' (a finite window), 'state' or 'other' for one group."""
+    if _kv_group_is_state(group):
+        return "state"
+    spec = getattr(group, "kv_cache_spec", None)
+    if spec is not None and FullAttentionSpec is not None:
+        if isinstance(spec, SlidingWindowSpec):
+            return "window" if spec.sliding_window > 0 else "other"
+        return "full" if isinstance(spec, FullAttentionSpec) else "other"
+    if getattr(group, "sliding_window_reach", 0) > 0:
+        # Only SlidingWindowManager and its subclasses report a reach.
+        return "window"
+    manager_cls = getattr(group, "manager_cls", None)
+    if isinstance(manager_cls, type) and issubclass(manager_cls, FullAttentionManager):
+        # Subclasses (RSWAManager, SinkFullAttentionManager) count as full, as
+        # their FullAttentionSpec subclasses did on older vLLM.
+        return "full"
+    return "other"
+
+
+def _kv_manager_group(manager: Any, kv_cache_config: Any) -> Any:
+    """The KV cache group a single-type manager allocates for (newer vLLM)."""
+    group_id = getattr(manager, "kv_cache_group_id", None)
+    groups = getattr(kv_cache_config, "kv_cache_groups", None) or []
+    if isinstance(group_id, int) and 0 <= group_id < len(groups):
+        return groups[group_id]
+    return None
+
+
+def _kv_manager_specs(manager: Any, kv_cache_config: Any) -> list[Any]:
+    """The layer specs a single-type manager allocates for, on either vLLM KV API:
+    older managers hold one kv_cache_spec, newer ones a kv_cache_group_id."""
+    spec = getattr(manager, "kv_cache_spec", None)
+    if spec is not None:
+        return [spec]
+    group = _kv_manager_group(manager, kv_cache_config)
+    return _kv_group_specs(group) if group is not None else []
+
+
+def _kv_manager_checkpoint_blocks(manager: Any) -> int:
+    """Mamba prefill checkpoint blocks: on the spec in older vLLM, in the manager's
+    policy params in newer vLLM."""
+    spec = getattr(manager, "kv_cache_spec", None)
+    if spec is not None:
+        return getattr(spec, "num_prefill_checkpoint_blocks", 0)
+    params = getattr(getattr(manager, "manager_config", None), "params", None)
+    return getattr(params, "num_prefill_checkpoint_blocks", 0)
+
+
 def _bench_engine_kv_cache_spec(spec: Any) -> dict[str, Any]:
     """One kv_cache_spec's identity, geometry and observed attention retention."""
     entry: dict[str, Any] = {
@@ -339,10 +404,34 @@ def _bench_engine_kv_cache(cache_config: Any, kv_cache_config: Any) -> dict[str,
     """
     groups: list[dict[str, Any]] = []
     for group in getattr(kv_cache_config, "kv_cache_groups", None) or []:
-        spec = getattr(group, "kv_cache_spec", None)
-        if spec is None:
+        specs = _kv_group_specs(group)
+        if not specs:
             continue
+        spec = (
+            specs[0]
+            if len(specs) == 1
+            else SimpleNamespace(
+                kv_cache_specs={str(i): s for i, s in enumerate(specs)}
+            )
+        )
         entry = _bench_engine_kv_cache_spec(spec)
+        if getattr(group, "kv_cache_spec", None) is None:
+            # Newer vLLM keeps retention on the group's manager policy, not the spec.
+            manager_cls = getattr(group, "manager_cls", None)
+            if manager_cls is not None:
+                entry["manager"] = manager_cls.__name__
+            params = getattr(getattr(group, "manager_config", None), "params", None)
+            if params is not None:
+                entry["manager_params"] = _json_safe(
+                    {
+                        name: getattr(params, name)
+                        for name in getattr(params, "__dataclass_fields__", {})
+                    }
+                )
+            try:
+                entry["sliding_window_reach"] = _json_safe(group.sliding_window_reach)
+            except Exception:  # noqa: BLE001 - not every policy defines a reach
+                pass
         # vLLM's UniformTypeKVCacheSpecs wraps several same-kind specs that
         # differ in per-layer attributes; its own dtype/head_size/
         # num_kv_heads are always None, so fan out the wrapped specs too.
@@ -3554,10 +3643,8 @@ class InstrumentedScheduler(AsyncScheduler):
                     "block_size": getattr(manager, "block_size", None),
                     "admission_cap": self._kvwarm_admission_cap(manager),
                     "mamba_cache_mode": getattr(manager, "mamba_cache_mode", None),
-                    "num_prefill_checkpoint_blocks": getattr(
-                        getattr(manager, "kv_cache_spec", None),
-                        "num_prefill_checkpoint_blocks",
-                        0,
+                    "num_prefill_checkpoint_blocks": _kv_manager_checkpoint_blocks(
+                        manager
                     ),
                     "num_speculative_blocks": getattr(
                         manager, "num_speculative_blocks", 0
@@ -4344,6 +4431,9 @@ class InstrumentedScheduler(AsyncScheduler):
 
             blocks = math.ceil(num_tokens / block_size)
             admission_cap = self._kvwarm_admission_cap(manager)
+            if admission_cap is None and self._kvwarm_circular_table_manager(manager):
+                # Newer vLLM's ring has no admission cap and holds one block.
+                admission_cap = self._kvwarm_ring_blocks(manager)
             if (
                 apply_admission_cap
                 and isinstance(admission_cap, int)
@@ -4362,11 +4452,7 @@ class InstrumentedScheduler(AsyncScheduler):
                 # Bound the full state transition, not just the steady state:
                 # old/new states can coexist, and FlashKDA reserves an extra
                 # prefill checkpoint even without speculative decoding.
-                checkpoint_blocks = getattr(
-                    getattr(manager, "kv_cache_spec", None),
-                    "num_prefill_checkpoint_blocks",
-                    0,
-                )
+                checkpoint_blocks = _kv_manager_checkpoint_blocks(manager)
                 blocks = 2 + speculative_blocks + checkpoint_blocks
                 if resident_chain and num_tokens < block_size:
                     # A parked kvwarm chain below one cache block has not crossed a
@@ -4519,7 +4605,7 @@ class InstrumentedScheduler(AsyncScheduler):
                 getattr(self, "kv_cache_manager", None), "kv_cache_config", None
             )
             return any(
-                self._kvwarm_is_state_spec(getattr(group, "kv_cache_spec", None))
+                _kv_group_is_state(group)
                 for group in getattr(config, "kv_cache_groups", None) or []
             )
         return False
@@ -6215,15 +6301,15 @@ class InstrumentedScheduler(AsyncScheduler):
         groups = getattr(config, "kv_cache_groups", None) or []
         names = []
         for group in groups:
-            spec_name = type(getattr(group, "kv_cache_spec", None)).__name__
-            if "Mamba" in spec_name:
-                names.append(spec_name)
+            if _kv_group_is_state(group):
+                names.append(
+                    next(
+                        type(spec).__name__
+                        for spec in _kv_group_specs(group)
+                        if _kv_spec_is_state(spec)
+                    )
+                )
         return names
-
-    @staticmethod
-    def _kvwarm_is_state_spec(spec) -> bool:
-        """Recurrent (Mamba/KDA) state group; same predicate as live-state mode."""
-        return isinstance(spec, MambaSpec) or "Mamba" in type(spec).__name__
 
     def _kvwarm_native_layout(self) -> bool:
         """Layouts whose decode state must come from each point's own prefill.
@@ -6234,26 +6320,14 @@ class InstrumentedScheduler(AsyncScheduler):
         Native allocation and forward execution build both exactly. Necessary,
         not sufficient: the gate also requires experts or state layers.
         """
-        specs = [
-            group.kv_cache_spec
+        policies = [
+            _kv_group_policy(group)
             for group in self.kv_cache_manager.kv_cache_config.kv_cache_groups
         ]
-
-        def finite_window(spec) -> bool:
-            return isinstance(spec, SlidingWindowSpec) and spec.sliding_window > 0
-
         return (
             not self._bench_random_kda
-            and any(
-                finite_window(spec) or self._kvwarm_is_state_spec(spec)
-                for spec in specs
-            )
-            and all(
-                isinstance(spec, FullAttentionSpec)
-                or finite_window(spec)
-                or self._kvwarm_is_state_spec(spec)
-                for spec in specs
-            )
+            and any(p in ("window", "state") for p in policies)
+            and all(p in ("full", "window", "state") for p in policies)
         )
 
     def _kvwarm_seed_regime(self, point) -> str:
@@ -6393,6 +6467,8 @@ class InstrumentedScheduler(AsyncScheduler):
                 and not self._bench_hybrid_live_state
             ):
                 reason = "hybrid_state_layers_unsupported"
+            elif self._bench_random_kda and not self._kvwarm_random_state_resolved():
+                reason = "random_state_manager_unresolved"
             else:
                 reason = self._kvwarm_probe_content()
                 eligible = reason is None
@@ -6880,37 +6956,77 @@ class InstrumentedScheduler(AsyncScheduler):
         return cap if isinstance(cap, int) and cap > 0 else None
 
     def _kvwarm_circular_table_manager(self, manager) -> bool:
-        """True for admission-capped groups whose block table is a fixed-length circular
-        buffer rather than a position-indexed table (GLM5-Next's k-pool tail: one block
-        per request, excluded from prefix caching). Sliding-window / chunked-local
-        groups are admission-capped too, but keep positional tables with null
-        placeholders for expired positions, so they take the positional path.
+        """True for groups whose block table is a fixed-length circular buffer rather
+        than a position-indexed table (GLM5-Next's k-pool tail: one block per request,
+        excluded from prefix caching). Sliding-window / chunked-local groups are
+        admission-capped too, but keep positional tables with null placeholders for
+        expired positions, so they take the positional path.
         """
+        spec = getattr(manager, "kv_cache_spec", None)
+        if spec is None:
+            # Newer vLLM: the group's manager class is the allocation policy. Its
+            # CircularBufferManager has no admission cap, and a bounded-replay
+            # window is also left out of prefix caching but stays positional.
+            config = getattr(
+                getattr(self, "kv_cache_manager", None), "kv_cache_config", None
+            )
+            group = _kv_manager_group(manager, config)
+            manager_cls = getattr(group, "manager_cls", None)
+            return (
+                CircularBufferManager is not None
+                and isinstance(manager_cls, type)
+                and issubclass(manager_cls, CircularBufferManager)
+            )
         if self._kvwarm_admission_cap(manager) is None:
             return False
-        spec = getattr(manager, "kv_cache_spec", None)
         return getattr(spec, "participates_in_prefix_caching", True) is False
+
+    def _kvwarm_ring_blocks(self, manager) -> int:
+        """Blocks a circular table holds per request: its admission cap, or the one
+        block that newer vLLM's CircularBufferManager claims."""
+        return self._kvwarm_admission_cap(manager) or 1
 
     def _kvwarm_live_state_manager(self, manager) -> bool:
         """Recurrent-state groups served by live-state borrowing (hybrid live-state mode,
         random mode off).
         """
         # Keyed on the KV-cache spec like the eligibility gate ("Mamba" in the spec
-        # name) and the random-state path (``isinstance(spec, MambaSpec)``), not on
+        # name) and the random-state path (``kv_spec_is_state``), not on
         # manager class names, so a vLLM rename or subclass cannot silently route a
         # recurrent group to the positional path. The k-pool tail is not a recurrent
         # state table; it is served by the circular-table predicate.
-        spec = getattr(manager, "kv_cache_spec", None)
+        specs = self._kvwarm_manager_specs(manager)
         return (
             self._bench_hybrid_live_state
             and not self._bench_random_kda
-            and (isinstance(spec, MambaSpec) or "Mamba" in type(spec).__name__)
+            and any(_kv_spec_is_state(spec) for spec in specs)
         )
 
     def _kvwarm_random_state_manager(self, manager) -> bool:
-        return self._bench_random_kda and isinstance(
-            getattr(manager, "kv_cache_spec", None), MambaSpec
+        """Recurrent-state managers served by private random-state blocks. The
+        manager's specs resolve through the same group binding (and predicate) that
+        ``_kv_group_is_state`` uses, on either vLLM KV API."""
+        return self._bench_random_kda and any(
+            _kv_spec_is_state(spec) for spec in self._kvwarm_manager_specs(manager)
         )
+
+    def _kvwarm_random_state_resolved(self) -> bool:
+        """Every recurrent-state group maps to a manager the random-state path
+        recognizes. Otherwise registration would share chain blocks positionally
+        for an unmatched state manager, which random mode exists to prevent."""
+        managers = getattr(
+            getattr(getattr(self, "kv_cache_manager", None), "coordinator", None),
+            "single_type_managers",
+            (),
+        )
+        matched = sum(1 for m in managers if self._kvwarm_random_state_manager(m))
+        return matched >= len(self._kvwarm_state_layer_groups())
+
+    def _kvwarm_manager_specs(self, manager) -> list:
+        config = getattr(
+            getattr(self, "kv_cache_manager", None), "kv_cache_config", None
+        )
+        return _kv_manager_specs(manager, config)
 
     def _kvwarm_shadow_tail_blocks_for(self, ctx_len: int, headroom: int) -> int:
         """Private tail blocks one shadow at ``ctx_len`` takes across the KV-cache groups
@@ -6937,9 +7053,8 @@ class InstrumentedScheduler(AsyncScheduler):
                 )
             )
             if self._kvwarm_circular_table_manager(manager):
-                need += (
-                    self._kvwarm_admission_cap(manager) or 0
-                )  # fixed ring, whatever the mode
+                # Fixed ring, whatever the mode.
+                need += self._kvwarm_ring_blocks(manager)
                 continue
             if self._kvwarm_random_state_manager(
                 manager
@@ -7499,7 +7614,7 @@ class InstrumentedScheduler(AsyncScheduler):
                 chain_blocks = list(mgr.req_to_blocks[chain_id])
                 is_circular = self._kvwarm_circular_table_manager(mgr) and len(
                     chain_blocks
-                ) <= (self._kvwarm_admission_cap(mgr) or 0)
+                ) <= self._kvwarm_ring_blocks(mgr)
                 # A circular table (k-pool tail) is a fixed ring, never a positional
                 # state table: it keeps its own geometry even when live-state mode is on
                 # (the manager matches both predicates).

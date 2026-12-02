@@ -39,17 +39,18 @@ use tokio::sync::{Notify, mpsc, watch};
 use super::*;
 use crate::lora::{LoadEstimator, LoraFilter};
 use crate::{
-    kv_router::{RoutingLoadContext, routing_host::request_guard::RouteObservation},
-    local_model::runtime_config::ModelRuntimeConfig,
+    kv_router::routing_host::request_guard::RouteObservation,
     lora::{LoraReplicaConfig, LoraRoutingTable, LoraStateTracker},
     migration::Migration,
-    protocols::common::{
-        extensions::{AgentContextBuilder, SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
-        preprocessor::{MmRoutingInfo, RoutingHints},
-        timing::RequestTracker,
-    },
+};
+use dynamo_frontend_protocols::{
+    nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
+    request_state::tracker::RequestTracker,
+    worker::preprocessor::{AgentContextBuilder, MmRoutingInfo, RoutingHints},
 };
 use dynamo_metrics::request::Metrics;
+use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+use dynamo_state_sync::load::RoutingLoadContext;
 
 fn request() -> PreprocessedRequest {
     PreprocessedRequest::builder()
@@ -65,8 +66,8 @@ fn request() -> PreprocessedRequest {
 async fn test_load_context(client: &Client) -> Arc<RoutingLoadContext> {
     RoutingLoadContext::start(
         client.clone(),
-        crate::kv_router::RouterLoadSource::Aggregated,
-        crate::discovery::LoadThresholdHandle::new(Default::default()),
+        dynamo_state_sync::load::RouterLoadSource::Aggregated,
+        dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
         &client.endpoint.drt().child_token(),
         None,
     )
@@ -5758,7 +5759,7 @@ async fn explicit_worker_validation_preserves_precedence_and_discovery_membershi
     ];
     host.inner.client.override_instance_avail(vec![]);
     for (value, phase) in cases {
-        let _: crate::protocols::common::extensions::NvExt =
+        let _: dynamo_frontend_protocols::nvext::NvExt =
             serde_json::from_value(value.clone()).unwrap();
         let mut content = request();
         content.routing = Some(serde_json::from_value(value).unwrap());
