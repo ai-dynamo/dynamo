@@ -92,6 +92,19 @@ impl NodeConfig {
 }
 
 impl Fixture {
+    pub fn enable_decision_profile(&self) {
+        self.override_discovery(
+            None,
+            vec![Box::new(|server| {
+                server.version = "0.5.23".into();
+                server
+                    .deployment_info
+                    .as_mut()
+                    .unwrap()
+                    .max_running_requests = Some(1);
+            })],
+        );
+    }
     pub async fn start_http(control: Controller<http::Adapter>, config: FixtureConfig) -> Self {
         let mut fixture = Self::start(Controller::default(), config).await;
         fixture.serve_http(control).await;
@@ -640,8 +653,8 @@ dynamo_sglang_mocker::impl_sglang_service! {
             request: Request<pb::GenerateRequest>,
         ) -> Result<Response<Self::GenerateStream>, Status> {
             let opened = self.control.open(request.get_ref()).await?;
-            let rid = Adapter::request_id(request.get_ref()).to_owned();
-            self.received.send_modify(|received| received.push(rid));
+            let request_id = Adapter::request_id(request.get_ref()).to_owned();
+            self.received.send_modify(|received| received.push(request_id));
             let scripted = self
                 .scripted
                 .lock()
@@ -651,6 +664,28 @@ dynamo_sglang_mocker::impl_sglang_service! {
                 return Ok(Response::new(
                     opened.wrap(Box::pin(futures::stream::iter(items.into_iter().map(Ok)))),
                 ));
+            }
+            if sampling(request.get_ref()).max_new_tokens == Some(0)
+                && let Some(pb::token_ids_or_list::Value::One(ids)) = request
+                    .get_ref().token_ids_logprob.as_ref().and_then(|ids| ids.value.as_ref())
+            {
+                // The fake engine supplies deterministic vocabulary scores, not model inference.
+                let rows: Vec<_> = ids.ids.iter().enumerate().map(|(index, id)| {
+                    serde_json::json!([-((index + 1) as f64), id, null])
+                }).collect();
+                let input: serde_json::Value = serde_json::to_value(request.get_ref()).unwrap();
+                let frame = serde_json::from_value(serde_json::json!({
+                    "output_ids": [], "meta_info": {
+                        "id": rid(request.get_ref()),
+                        "prompt_tokens": input["input_ids"].as_array().unwrap().len(),
+                        "completion_tokens": 0, "cached_tokens": 0,
+                        "finish_reason": {"type": "length", "length": 0},
+                        "output_token_ids_logprobs": [rows]
+                    }
+                })).unwrap();
+                return Ok(Response::new(opened.wrap(Box::pin(futures::stream::iter([
+                    Ok(pb::GenerateStreamItem { item: Some(Item::Frame(frame)) }),
+                ])))));
             }
             let response = self.inner.generate(request).await?;
             Ok(Response::new(opened.wrap(response.into_inner())))
@@ -784,7 +819,12 @@ impl Protocol for Adapter {
     type Error = Status;
 
     fn request_id(request: &Self::Request) -> &str {
-        logical_request_id(rid(request))
+        let rid = rid(request);
+        if rid.starts_with("dynamo-decision-probe-") {
+            rid
+        } else {
+            logical_request_id(rid)
+        }
     }
 
     fn record_tokens(response: &Self::Response, tokens: &mut Vec<u32>) -> bool {

@@ -39,6 +39,25 @@ If an output stream closes early without an error, the sidecar treats the closur
 
 ## SGLang
 
+### Experimental Text Decisions
+
+Set `DYN_SGLANG_SYSTEMONE_SERIAL=true` (or pass `--systemone-serial` to `dynamo-sglang-sidecar`) to opt in to causal scoring for OpenAI `POST /v1/decisions` and Jev `POST /v1/systemone`. Decision scoring uses the Rust server's native `sglang.api.v1.SglangService.Generate` RPC with `token_ids_logprob` and `max_new_tokens=0`. It does not proxy native Decisions HTTP routes or add SGLang-native public request and response schemas. The public [decision API contracts](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/use-cases/decision-model/apis.md) remain unchanged.
+
+The initial profile requires SGLang `0.5.23`, `SGLANG_RUST_SERVER=1`, incremental streaming, `--max-running-requests 1`, `--disable-overlap-schedule`, DP=1, aggregated serving, no speculative decoding or engine reasoning parser, and no automatic truncation. The sidecar checks the reported runtime profile and requires a successful native scoring probe before advertising the capability. Native gRPC metadata does not report the overlap-scheduling setting; the operator must supply the required launch flag. A startup probe is not numerical or model-quality qualification.
+
+Keep pipeline parallelism at one and disable text diffusion and priority preemption. These settings are also absent from native discovery and remain operator requirements. Extending discovery and completing live qualification are required before treating the sidecar profile as equivalent to the in-process qualified profile.
+
+With matching native-engine and Dynamo builds, the existing launcher accepts:
+
+```bash
+DYN_SGLANG_SYSTEMONE_SERIAL=true MAX_CONCURRENT_SEQS=1 \
+  bash lib/sidecar/sglang/launch/agg.sh --disable-overlap-schedule
+```
+
+Text-only causal scoring preserves candidate IDs, request-local cache salts, zero generated tokens, terminal requested-token logprobs and measured cache-read usage. The frontend's existing tokenizer and candidate limits still apply. Unknown native scoring controls are rejected rather than silently dropped. Ordinary native generation keeps its existing HTTP-forwarding behavior and endpoint availability requirements. Native decision heads, multimodal decisions, disaggregation, and relaxed scheduling are outside this profile. CPU protocol and lifecycle tests do not establish live GPU parity or physical cancellation settlement; qualify the exact engine, checkpoint, tokenizer and template before production use.
+
+### Standard Generation
+
 The standard gRPC generation path requires one completion per request (`n=1`). It accepts image, video, and audio input as `http://`, `https://`, or `data:` URLs. The sidecar does not accept per-request `mm_processor_kwargs` or separate encoder handoffs. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend.
 
 Multimodal disaggregated serving is untested. Media-aware KV routing on wide-token SGLang builds is not supported. See the [multimodal compatibility limits](../../docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/sglang/multimodal.md#wide-token-sglang-builds).

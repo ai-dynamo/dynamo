@@ -91,6 +91,7 @@ pub(crate) fn parse_discovery(
 /// discovery.
 #[derive(Clone, Debug)]
 pub(crate) struct EngineInfo {
+    pub version: String,
     pub model_path: String,
     pub tokenizer_path: String,
     pub served_model_name: Option<String>,
@@ -247,6 +248,7 @@ pub(crate) fn engine_info(discovery: Discovery) -> Result<EngineInfo, DynamoErro
     let non_empty = |value: &Option<String>| value.clone().filter(|entry| !entry.is_empty());
 
     Ok(EngineInfo {
+        version: server_info.version.clone(),
         model_path,
         tokenizer_path,
         served_model_name,

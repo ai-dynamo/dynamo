@@ -16,7 +16,8 @@ use dynamo_backend_common::{
     PreprocessedRequest, WorkerConfig, usage,
 };
 use dynamo_model_card::local_model::runtime_config::{
-    TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
+    SGLANG_SYSTEMONE_SERIAL_V1, TOKEN_BUDGET_RUNTIME_KEY,
+    TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
 };
 use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
 use futures::stream::BoxStream;
@@ -42,6 +43,7 @@ pub struct SglangEngine {
     /// bootstrap.
     table: NodeTable,
     native_http_max_event_bytes: usize,
+    systemone_serial: bool,
     state: OnceCell<StartedState>,
     cancel: CancellationToken,
     /// Cancelled once SGLang is lost after `start`, with the reason set first.
@@ -85,6 +87,9 @@ pub enum BootstrapHostFallback {
 /// What [`SglangEngine::connect`] needs beyond what SGLang reports about itself.
 #[derive(Clone, Debug)]
 pub struct SglangEngineOptions {
+    /// Opt in to the serialized text decision profile. The native runtime
+    /// must also be launched with overlap scheduling disabled.
+    pub systemone_serial: bool,
     /// A listener of the SGLang node this engine serves.
     pub endpoint: GrpcEndpoint,
     pub transport: GrpcTransportConfig,
@@ -112,6 +117,7 @@ impl SglangEngineOptions {
     /// and worker settings.
     pub fn new(endpoint: GrpcEndpoint) -> Self {
         Self {
+            systemone_serial: false,
             endpoint,
             transport: GrpcTransportConfig::default(),
             bootstrap_host: None,
@@ -125,6 +131,14 @@ impl SglangEngineOptions {
     /// Reject settings this engine cannot serve, before contacting SGLang.
     pub fn validate(&self) -> Result<(), DynamoError> {
         self.transport.validate()?;
+        if self.systemone_serial
+            && (self.worker.enable_rl
+                || self.worker.disaggregation_mode != DisaggregationMode::Aggregated)
+        {
+            return Err(client::invalid_argument(
+                "decision scoring requires aggregated, non-RL serving",
+            ));
+        }
         if self.worker.route_to_encoder {
             return Err(client::invalid_argument(
                 "route-to-encoder is not supported by the SGLang sidecar",
@@ -151,6 +165,7 @@ impl SglangEngine {
         discovery: EngineInfo,
     ) -> Result<(Self, WorkerConfig), DynamoError> {
         let SglangEngineOptions {
+            systemone_serial,
             endpoint,
             transport,
             bootstrap_host,
@@ -159,6 +174,9 @@ impl SglangEngine {
             structural_tag,
             worker,
         } = options;
+        if systemone_serial {
+            crate::decisions::qualify(&discovery)?;
+        }
         let disaggregation_mode = discovery.disaggregation_mode;
         let bootstrap_host = if disaggregation_mode.is_prefill() {
             resolve_bootstrap_host(
@@ -208,6 +226,7 @@ impl SglangEngine {
                 bootstrap_host,
                 table: discovery.table,
                 native_http_max_event_bytes: native_http_max_event_bytes.get(),
+                systemone_serial,
                 state: OnceCell::new(),
                 cancel: CancellationToken::new(),
                 lost: CancellationToken::new(),
@@ -349,6 +368,10 @@ impl LLMEngine for SglangEngine {
         .await?;
         let infos: Vec<_> = started.iter().map(|(_, info)| info).collect();
         let node = NodeInfo::from_listeners(table, &infos, mode)?;
+        if self.systemone_serial {
+            crate::decisions::qualify(&node.engine)?;
+            crate::decisions::probe(&mut started[0].0.stream_client(), deadline).await?;
+        }
 
         let mut config = build_engine_config(
             &node,
@@ -356,6 +379,14 @@ impl LLMEngine for SglangEngine {
             self.bootstrap_host.clone(),
             node.bootstrap_ports[0],
         )?;
+        if self.systemone_serial {
+            config
+                .runtime_data
+                .insert(SGLANG_SYSTEMONE_SERIAL_V1.into(), true.into());
+            config
+                .runtime_data
+                .insert(crate::generate_format::CAPABILITY.into(), true.into());
+        }
         // Before native HTTP readiness, which may spend the rest of the
         // startup deadline: the worker group's DNS lookup needs some of it.
         let kv_event_sources = discover_kv_event_sources(&node, &mut config, deadline).await?;
@@ -456,8 +487,14 @@ impl LLMEngine for SglangEngine {
             prefill_rank: dispatch.prefill_rank,
             global_dp_size: listeners.global_dp_size,
         };
-        if let Some(native_request) =
-            native_http::request(&request, dispatched.rid(), mode, target)?
+        let scoring = if self.systemone_serial {
+            crate::decisions::request(&request, dispatched.rid())?
+        } else {
+            None
+        };
+        if scoring.is_none()
+            && let Some(native_request) =
+                native_http::request(&request, dispatched.rid(), mode, target)?
         {
             let native_http = listener.native_http.clone().ok_or_else(|| {
                 client::invalid_argument(
@@ -481,8 +518,11 @@ impl LLMEngine for SglangEngine {
             .output_options
             .return_tokens_as_token_ids
             .unwrap_or(false);
-        let (grpc_request, rendezvous) =
-            build_generate_request(&request, dispatched.rid(), mode, target)?;
+        let is_scoring = scoring.is_some();
+        let (grpc_request, rendezvous) = match scoring {
+            Some(scoring) => (scoring, None),
+            None => build_generate_request(&request, dispatched.rid(), mode, target)?,
+        };
         let is_prefill = mode.is_prefill();
         let mut prefill_handoff = if is_prefill { rendezvous } else { None };
         let cancel = self.cancel.child_token();
@@ -491,7 +531,8 @@ impl LLMEngine for SglangEngine {
             return_tokens_as_ids,
             request.stop_conditions,
             prompt_tokens,
-        );
+        )
+        .retain_native_response(is_scoring);
 
         Ok(dispatched.attach(Box::pin(async_stream::stream! {
             if ctx.is_stopped() || cancel.is_cancelled() {
@@ -1004,6 +1045,28 @@ mod tests {
     /// The engine's view of discovery responses that `update` rewrites.
     fn discovery(update: impl FnOnce(&mut Reported)) -> EngineInfo {
         try_discovery(update).unwrap()
+    }
+
+    #[test]
+    fn decision_profile_rejects_unknown_or_nonserial_runtime() {
+        let good = discovery(|reported| {
+            reported.server.version = "0.5.23".into();
+            reported.server.max_context_length = 8192;
+            reported.deployment.max_running_requests = Some(1);
+        });
+        crate::decisions::qualify(&good).unwrap();
+        for update in [
+            |info: &mut EngineInfo| info.version.clear(),
+            |info: &mut EngineInfo| info.max_num_seqs = Some(2),
+            |info: &mut EngineInfo| info.max_num_seqs = None,
+            |info: &mut EngineInfo| info.dp_size = 2,
+            |info: &mut EngineInfo| info.allow_auto_truncate = true,
+            |info: &mut EngineInfo| info.speculative_algorithm = Some("EAGLE".into()),
+        ] {
+            let mut bad = good.clone();
+            update(&mut bad);
+            assert!(crate::decisions::qualify(&bad).is_err());
+        }
     }
 
     fn options() -> SglangEngineOptions {

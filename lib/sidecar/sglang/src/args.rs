@@ -17,6 +17,10 @@ use dynamo_sidecar_common::SidecarArgs;
     about = "Dynamo sidecar for an out-of-process SGLang native gRPC server."
 )]
 pub struct Args {
+    /// Enable experimental serialized text decisions. Also launch SGLang
+    /// with --max-running-requests 1 --disable-overlap-schedule.
+    #[arg(long, env = "DYN_SGLANG_SYSTEMONE_SERIAL")]
+    pub systemone_serial: bool,
     #[command(flatten)]
     pub sidecar: SidecarArgs,
 
@@ -43,6 +47,7 @@ impl Args {
     pub fn engine_options(self) -> SglangEngineOptions {
         let mut common = self.sidecar.common;
         SglangEngineOptions {
+            systemone_serial: self.systemone_serial,
             endpoint: self.sidecar.grpc_endpoint,
             transport: self.sidecar.grpc.config(),
             bootstrap_host: self.bootstrap_host,
@@ -64,6 +69,26 @@ mod tests {
     use dynamo_backend_common::args::StructuralTagFlag;
 
     use super::*;
+
+    #[test]
+    fn decisions_are_opt_in_and_reject_disaggregation() {
+        let arguments = ["sidecar", "--grpc-endpoint", "worker.example:30001"];
+        assert!(
+            !Args::try_parse_from(arguments)
+                .unwrap()
+                .engine_options()
+                .systemone_serial
+        );
+        let options = Args::try_parse_from(arguments.into_iter().chain([
+            "--systemone-serial",
+            "--disaggregation-mode",
+            "decode",
+        ]))
+        .unwrap()
+        .engine_options();
+        assert!(options.systemone_serial);
+        assert!(options.validate().is_err());
+    }
 
     #[test]
     fn engine_options_carry_every_argument() {
