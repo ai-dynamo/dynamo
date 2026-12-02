@@ -249,7 +249,7 @@ mod tests {
 
     use clap::Parser;
 
-    use super::{CommonArgs, SidecarArgs};
+    use super::{CommonArgs, GrpcTransportConfig, SidecarArgs};
 
     #[derive(Parser)]
     struct TestArgs {
@@ -272,6 +272,15 @@ mod tests {
         assert_eq!(config.connect_attempt_timeout, Duration::from_secs(30));
         assert_eq!(config.retry_interval, Duration::from_secs(1));
         assert_eq!(config.startup_deadline, Duration::from_secs(1800));
+        // The flags are whole seconds, so each default must survive `as_secs()`.
+        let expected = GrpcTransportConfig::default();
+        assert_eq!(config.connections, expected.connections);
+        assert_eq!(
+            config.connect_attempt_timeout,
+            expected.connect_attempt_timeout
+        );
+        assert_eq!(config.retry_interval, expected.retry_interval);
+        assert_eq!(config.startup_deadline, expected.startup_deadline);
 
         let overrides = TestArgs::try_parse_from([
             "test",
