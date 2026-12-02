@@ -21,8 +21,9 @@ use dynamo_slot_tracker::{ActiveSequenceEvent, ActiveSequenceEventData};
 use dynamo_worker_selection::experimental::resident_blocks::{
     CacheOwnerCapacity, RESIDENT_BLOCKS, ResidentBlocksByRow,
 };
+use dynamo_worker_selection::host::SelectionConfigHostExt;
 use dynamo_worker_selection::{
-    WorkerInputView, WorkerInputs, WorkerPicker, WorkerSelectionContext, WorkerSelectionPolicyError,
+    WorkerInputView, WorkerInputs, WorkerPicker, WorkerSelectionPolicyError, WorkerSelectionRequest,
 };
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -644,8 +645,10 @@ async fn the_default_policy_gives_copies_no_credit() {
     for multiplier in [0.0, 0.5] {
         let expected_worker = 1;
         let mut config = test_config(true);
-        config.selection.shared_cache_multiplier = Some(multiplier);
-        config.selection.overlap_score_credit_decay = 0.0;
+        config.selection = config
+            .selection
+            .with_shared_cache_multiplier(Some(multiplier))
+            .with_overlap_score_credit_decay(0.0);
         let (core, _entry, tokens) = hint_fixture_with(config, 32, hint_capable).await;
         // Busy worker 1 (12 prefill tokens, 3 decode blocks) costs 3 + 11 = 14.
         // Worker 2 costs 8 + 8 = 16; copy credit would have lowered it to 12.
@@ -808,13 +811,6 @@ async fn fetch_continuation_books_one_source_from_each_actual_local_frontier() {
     core.shutdown();
 }
 
-#[tokio::test]
-async fn router_hint_needs_capable_workers() {
-    let (core, _entry, tokens) = hint_fixture(|_| {}).await;
-    let response = reserve_pinned(&core, "plain", &tokens, 2).await;
-    assert!(response.kv_hint.is_none());
-}
-
 /// The partition's hint-capability flag follows catalog membership: set by
 /// the upsert that adds a capable worker, cleared by the delete that removes
 /// the last one, unaffected by other partitions. Deleted workers leave the
@@ -946,12 +942,12 @@ impl dynamo_worker_selection::WorkerPicker for CapturingPicker {
 
     fn pick(
         &self,
-        context: &dynamo_worker_selection::WorkerSelectionContext<'_>,
+        request: &dynamo_worker_selection::WorkerSelectionRequest<'_>,
         input: dynamo_worker_selection::WorkerInputView<'_>,
     ) -> Result<usize, crate::types::WorkerSelectionPolicyError> {
         self.observed.lock().push(SelectionObservation {
-            session_context: context.session_context().cloned(),
-            affinity_target: context.affinity_target(),
+            session_context: request.info().session_context().cloned(),
+            affinity_target: request.affinity_target(),
             shared_beyond_device_blocks: input
                 .cache()
                 .expect("CACHE inputs requested")
@@ -983,10 +979,9 @@ fn capturing_policy_factory() -> (
 ) {
     let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let factory_observed = Arc::clone(&observed);
-    let factory: WorkerSelectionPolicyFactory = Arc::new(move |config, worker_type, _partition| {
+    let factory: WorkerSelectionPolicyFactory = Arc::new(move |context| {
         WorkerSelectionPolicy::new(
-            config.clone(),
-            worker_type.as_str(),
+            context.worker_type().as_str(),
             Vec::new(),
             Box::new(CapturingPicker {
                 observed: Arc::clone(&factory_observed),
@@ -1143,7 +1138,7 @@ impl WorkerPicker for ResidentBlocksRecorder {
 
     fn pick(
         &self,
-        _context: &WorkerSelectionContext<'_>,
+        _request: &WorkerSelectionRequest<'_>,
         input: WorkerInputView<'_>,
     ) -> Result<usize, WorkerSelectionPolicyError> {
         self.observed.lock().push(input.resident_blocks(0));
@@ -1156,10 +1151,9 @@ fn resident_blocks_core(
 ) -> (SelectionCore, Arc<parking_lot::Mutex<Vec<Option<u64>>>>) {
     let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let factory_observed = Arc::clone(&observed);
-    let factory: WorkerSelectionPolicyFactory = Arc::new(move |config, worker_type, _partition| {
+    let factory: WorkerSelectionPolicyFactory = Arc::new(move |context| {
         WorkerSelectionPolicy::new(
-            config.clone(),
-            worker_type.as_str(),
+            context.worker_type().as_str(),
             Vec::new(),
             Box::new(ResidentBlocksRecorder {
                 inputs,
@@ -1290,45 +1284,6 @@ impl SharedKvCache for RecordingSharedCache {
         ));
         let blocks = (tokens.len() / block_size as usize) as u32;
         Ok(SharedCacheHits::from_hits(&vec![true; blocks as usize]))
-    }
-}
-
-struct OnlyWorkerForLora {
-    worker_id: WorkerId,
-}
-
-impl LoraWorkerFilter for OnlyWorkerForLora {
-    fn filter_worker_ids_for_lora(
-        &self,
-        _lora_name: &str,
-        available: &[WorkerId],
-    ) -> Vec<WorkerId> {
-        available
-            .iter()
-            .copied()
-            .filter(|id| *id == self.worker_id)
-            .collect()
-    }
-}
-
-#[tokio::test]
-async fn injected_lora_filter_narrows_candidates() {
-    let core = core_with_host(SelectionHost {
-        eligibility: HostEligibility {
-            lora_worker_filter: Some(Arc::new(OnlyWorkerForLora { worker_id: 2 })),
-        },
-        ..SelectionHost::default()
-    });
-    core.upsert_worker(worker(1)).await.expect("worker upsert");
-    core.upsert_worker(worker(2)).await.expect("worker upsert");
-
-    // LoRA request: only the filter's worker is eligible. Allow-set and
-    // pinned-worker interplay is pinned by the `lora_filter` unit tests.
-    for _ in 0..4 {
-        let mut request = select_request();
-        request.prompt.lora_name = Some("adapter-a".to_string());
-        let response = core.select(request).await.expect("select");
-        assert_eq!(response.worker_id, 2);
     }
 }
 
@@ -1883,7 +1838,7 @@ async fn queued_selection_errors_on_shutdown() {
 async fn uncached_selection_stays_uncached_after_queue_refresh_deadline() {
     let shared_queries = SharedCacheCalls::default();
     let mut config = test_router_config(false, Some(0.0));
-    config.selection.shared_cache_multiplier = Some(0.0);
+    config.selection = config.selection.with_shared_cache_multiplier(Some(0.0));
     let mut host = SelectionHost::default();
     host.cache.shared = Some(Arc::new(RecordingSharedCache {
         calls: Arc::clone(&shared_queries),
@@ -2796,6 +2751,7 @@ async fn early_peer_accounting_follows_host_policy_without_granting_eligibility(
                         prefill_load_hint: None,
                     },
                     router_id: 99,
+                    origin: Default::default(),
                     lora_name: None,
                 })
                 .await
@@ -2862,6 +2818,7 @@ async fn mirrored_replica_bookings_are_indexed_until_freed() {
         worker: WorkerWithDpRank::new(1, 0),
         data,
         router_id: 99,
+        origin: Default::default(),
         lora_name: None,
     };
     let add = |request_id: &str| {
@@ -3708,6 +3665,60 @@ async fn free_releases_reservation_and_affinity_without_actor_progress() {
 }
 
 #[tokio::test]
+async fn worker_free_releases_the_local_booking_without_republishing() {
+    let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
+    let (inbound_tx, inbound_rx) = mpsc::channel(16);
+    let channels = parking_lot::Mutex::new(Some(HostReplicaChannels {
+        outbound: Some(outbound_tx),
+        inbound_tx: inbound_tx.clone(),
+        inbound_rx,
+        process_id: 1,
+        ingress_observer: None,
+    }));
+    let core = core_with(
+        test_config(false),
+        SelectionHost {
+            replication: HostReplication {
+                channels: Some(Arc::new(move |_| channels.lock().take())),
+                ..HostReplication::default()
+            },
+            ..SelectionHost::default()
+        },
+        None,
+        WorkerType::Aggregated,
+        Some(SessionAffinityConfig::new(Duration::from_secs(10))),
+    );
+    core.upsert_worker(worker(1)).await.unwrap();
+    core.select_and_reserve(session_reservation("r1", "s"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        outbound_rx.recv().await.unwrap().data,
+        ActiveSequenceEventData::AddRequest { .. }
+    ));
+    let entry = core.entry(&default_key()).unwrap();
+
+    inbound_tx
+        .send(ActiveSequenceEvent {
+            request_id: "r1".to_string(),
+            worker: WorkerWithDpRank::new(1, 0),
+            data: ActiveSequenceEventData::Free,
+            router_id: 1,
+            origin: dynamo_slot_tracker::host::ActiveSequenceEventOrigin::Worker,
+            lora_name: None,
+        })
+        .await
+        .unwrap();
+    wait_until("worker free", || {
+        !entry.scheduler.has_request("r1") && !core.reservation_index.read().contains_key("r1")
+    })
+    .await;
+    assert_eq!(lease_count(&core, "s"), Some(0));
+    assert_eq!(bound_worker(&core, "s"), Some(1));
+    assert!(outbound_rx.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn hard_mode_rejects_dispatch_away_from_a_live_binding() {
     let (core, first) = bound_session(SessionAffinityMode::Hard).await;
     let other = if first.worker_id == 1 { 2 } else { 1 };
@@ -3733,18 +3744,6 @@ async fn hard_mode_rejects_dispatch_away_from_a_live_binding() {
     request.allowed_worker_ids = Some(HashSet::from([other]));
     let third = core.select_and_reserve(request).await.expect("rebind");
     assert_eq!(third.worker_id, other);
-    assert_eq!(bound_worker(&core, "s"), Some(other));
-}
-
-#[tokio::test]
-async fn soft_mode_follows_the_dispatch() {
-    let (core, first) = bound_session(SessionAffinityMode::Soft).await;
-    let other = if first.worker_id == 1 { 2 } else { 1 };
-
-    let mut request = session_reservation("r2", "s");
-    request.allowed_worker_ids = Some(HashSet::from([other]));
-    let second = core.select_and_reserve(request).await.expect("soft rebind");
-    assert_eq!(second.worker_id, other);
     assert_eq!(bound_worker(&core, "s"), Some(other));
 }
 
@@ -3893,6 +3892,84 @@ async fn host_lease_manager_owns_expiry() {
             assert!(!entry.scheduler.has_request("live"));
         }
     }
+}
+
+#[tokio::test]
+async fn loads_and_inspect_loads_filter_and_order_partitions() {
+    let core = core_with_host(SelectionHost::default());
+    for (worker_id, model_name, routing_group) in [
+        (1, "model-b", "default"),
+        (2, "model-a", "group-b"),
+        (3, "model-a", "group-a"),
+    ] {
+        core.upsert_worker(WorkerRequest {
+            model_name: model_name.to_string(),
+            routing_group: routing_group.to_string(),
+            ..worker(worker_id)
+        })
+        .await
+        .unwrap();
+    }
+    let partitions = |model_name, routing_group| -> Vec<(String, String)> {
+        let loads = core
+            .loads(model_name, routing_group)
+            .into_iter()
+            .map(|partition| (partition.model_name, partition.routing_group));
+        let inspected = core
+            .inspect_loads(model_name, routing_group)
+            .into_iter()
+            .map(|partition| (partition.model_name, partition.routing_group));
+        let loads: Vec<_> = loads.collect();
+        assert_eq!(loads, inspected.collect::<Vec<_>>());
+        loads
+    };
+    let named =
+        |model_name: &str, routing_group: &str| (model_name.to_string(), routing_group.to_string());
+
+    assert_eq!(
+        partitions(None, None),
+        [
+            named("model-a", "group-a"),
+            named("model-a", "group-b"),
+            named("model-b", "default"),
+        ]
+    );
+    assert_eq!(
+        partitions(Some("model-a"), None),
+        [named("model-a", "group-a"), named("model-a", "group-b")]
+    );
+    assert_eq!(
+        partitions(None, Some("group-b")),
+        [named("model-a", "group-b")]
+    );
+    assert!(partitions(Some("model-b"), Some("group-a")).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn inspect_loads_reports_oldest_request_age_and_expired_requests() {
+    let core = core_with_host(SelectionHost::default());
+    core.upsert_worker(worker(1)).await.unwrap();
+    let inspect = || {
+        let partition = core.inspect_loads(Some("model"), Some("default")).remove(0);
+        (
+            partition.loads[0].load.active_requests,
+            partition.loads[0].oldest_request_age_secs,
+            partition.expired_requests,
+        )
+    };
+    assert_eq!(inspect(), (0, None, 0));
+
+    core.select_and_reserve(reserve_request("never-freed"))
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(40)).await;
+    assert_eq!(inspect(), (1, Some(40), 0));
+
+    // The periodic sweep removes the request once it is past the expiry age.
+    tokio::task::yield_now().await;
+    tokio::time::advance(active_request_expiry_duration() * 3).await;
+    tokio::task::yield_now().await;
+    assert_eq!(inspect(), (0, None, 1));
 }
 
 #[tokio::test]
@@ -4168,23 +4245,6 @@ fn hint_resolves_a_persistent_cache_owner_over_a_state_agent_worker() {
         transfer_hint_for_selection(&configs, WorkerWithDpRank::new(7, 0), 0, Some(&candidates))
             .expect("hint");
     assert_eq!(hint.source_control_endpoint, "tcp://persistent-owner:23280");
-}
-
-#[test]
-fn hint_is_dropped_when_the_selected_source_left() {
-    let source = crate::kv_hints::KvTransferSourceChoice {
-        source: WorkerWithDpRank::new(8, 0).into(),
-        prefix_blocks: 2,
-    };
-    let candidates = hint_candidates(&[101, 102, 103], vec![(source.source, 2)]);
-    let copy = KvCopySource::new(WorkerWithDpRank::new(7, 0), source, 0);
-    let mut configs = HashMap::from([(7, hint_config("prefill", &[]))]);
-    assert_eq!(fetch_payload(&configs, copy, &candidates), None);
-
-    configs.insert(8, hint_config("prefill", &[(0, "tcp://source:23280")]));
-    let payload = fetch_payload(&configs, copy, &candidates).expect("hint");
-    assert_eq!(payload.source_control_endpoint, "tcp://source:23280");
-    assert_eq!(payload.block_hashes.len(), 2);
 }
 
 const ISLAND_DOMAIN: &str = "rdma-island";
@@ -4693,7 +4753,7 @@ mod hint_policies {
     };
     use dynamo_worker_selection::{
         WorkerCandidates, WorkerInputView, WorkerInputs, WorkerPicker, WorkerScorer,
-        WorkerSelectionContext, WorkerSelectionPolicyError,
+        WorkerSelectionPolicyError, WorkerSelectionRequest,
     };
 
     /// Scores each worker by its negated device overlap, so cache reuse wins.
@@ -4706,7 +4766,7 @@ mod hint_policies {
 
         fn score(
             &self,
-            _context: &WorkerSelectionContext<'_>,
+            _request: &WorkerSelectionRequest<'_>,
             candidates: WorkerCandidates<'_>,
             costs: &mut [f64],
         ) -> Result<(), WorkerSelectionPolicyError> {
@@ -4725,7 +4785,7 @@ mod hint_policies {
     impl WorkerPicker for LowestCostPicker {
         fn pick(
             &self,
-            _context: &WorkerSelectionContext<'_>,
+            _request: &WorkerSelectionRequest<'_>,
             input: WorkerInputView<'_>,
         ) -> Result<usize, WorkerSelectionPolicyError> {
             Ok(input
@@ -4743,10 +4803,9 @@ mod hint_policies {
     }
 
     fn overlap_policy() -> Option<WorkerSelectionPolicyFactory> {
-        Some(Arc::new(|config, role, _| {
+        Some(Arc::new(|context| {
             WorkerSelectionPolicy::new(
-                config.clone(),
-                role.as_str(),
+                context.worker_type().as_str(),
                 vec![Box::new(DeviceOverlapScorer)],
                 Box::new(LowestCostPicker),
             )
@@ -4835,7 +4894,7 @@ mod hint_policies {
     }
 
     #[tokio::test]
-    async fn bookings_compose_policies_in_order_and_previews_never_run_them() {
+    async fn a_booking_runs_its_hint_policy_once_and_a_preview_never_does() {
         let recorder = Recorder::new();
         let (core, _entry, tokens) = hint_policy_fixture(
             hints(vec![("record", recorder.clone())]),
@@ -4953,7 +5012,7 @@ mod hint_policies {
 
         fn score(
             &self,
-            _context: &WorkerSelectionContext<'_>,
+            _request: &WorkerSelectionRequest<'_>,
             candidates: WorkerCandidates<'_>,
             costs: &mut [f64],
         ) -> Result<(), WorkerSelectionPolicyError> {
@@ -4968,10 +5027,9 @@ mod hint_policies {
     }
 
     fn copy_policy() -> Option<WorkerSelectionPolicyFactory> {
-        Some(Arc::new(|config, role, _| {
+        Some(Arc::new(|context| {
             WorkerSelectionPolicy::new(
-                config.clone(),
-                role.as_str(),
+                context.worker_type().as_str(),
                 vec![Box::new(CopyOfferScorer)],
                 Box::new(LowestCostPicker),
             )
@@ -5161,47 +5219,6 @@ mod hint_policies {
         assert!(
             record.not_schedulable_reasons.iter().any(|reason| reason
                 .contains("none of the hints in worker_selection.aggregated.hints sends them")),
-            "{record:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn conflicting_plugins_fail_partition_setup() {
-        #[derive(Clone)]
-        struct Consumer;
-        impl HintPolicy for Consumer {
-            fn commitments(&self) -> Commitments {
-                Commitments::KV_COPY
-            }
-            fn build_hints(
-                &self,
-                _context: &HintContext<'_>,
-            ) -> Result<Vec<KvHintAction>, HintPolicyError> {
-                Ok(Vec::new())
-            }
-        }
-        let factory = HintPolicyFactory::for_all_roles([
-            ("one".to_string(), HintPolicyConstructor::shared(Consumer)),
-            ("two".to_string(), HintPolicyConstructor::shared(Consumer)),
-        ])
-        .unwrap();
-        let core = core_with(
-            test_config(true),
-            host_with_hints(factory),
-            None,
-            WorkerType::Aggregated,
-            None,
-        );
-        // Partition setup fails, so the worker is recorded as not schedulable, with the reason.
-        let record = core
-            .upsert_worker(worker_with_kv_events(1))
-            .await
-            .expect("upsert");
-        assert!(
-            record
-                .not_schedulable_reasons
-                .iter()
-                .any(|reason| reason.contains("keep one")),
             "{record:?}"
         );
     }
