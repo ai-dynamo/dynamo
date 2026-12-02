@@ -33,8 +33,8 @@
 //!
 //! The metrics of the code that keeps the router's view of workers up to date (worker load,
 //! worker status, direct-ZMQ KV and active-sequence ingress, the remote indexer) are in
-//! [`dynamo_state_sync::metrics`]. The worker-side KV event publisher keeps its own metrics next to
-//! it (`publisher/metrics.rs`).
+//! [`dynamo_state_sync::metrics`]. The worker-side KV event publisher keeps its own metrics in
+//! `dynamo-backend-common` (`kv_publisher/metrics.rs`).
 //!
 //! See also: `docs/fern/pages/reference/observability/metrics-catalog.mdx` (Router metrics section).
 
