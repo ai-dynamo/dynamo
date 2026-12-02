@@ -1038,7 +1038,8 @@ fn the_prompt_codec_writes_the_message_prost_writes() {
     use prost_v14::Message;
 
     let input_ids = |value| Some(pb::TokenIdsOrList { value: Some(value) });
-    // `stream` (field 4) follows `input_ids` (field 3); the codec writes the prompt last.
+    // `stream` (field 4) follows `input_ids` (field 3), so prost writes the prompt before it.
+    // The codec writes every other field, then the prompt, each as prost writes it.
     let token_ids = pb::GenerateRequest {
         input_ids: input_ids(Value::One(pb::TokenIds {
             ids: vec![1, 300, 70_000, -1],
@@ -1046,18 +1047,26 @@ fn the_prompt_codec_writes_the_message_prost_writes() {
         stream: Some(true),
         ..Default::default()
     };
+    let rest = pb::GenerateRequest {
+        input_ids: None,
+        ..token_ids.clone()
+    };
+    let prompt = pb::GenerateRequest {
+        input_ids: token_ids.input_ids.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        encode_prompt_request::<TokenIdsPrompt>(token_ids.clone()),
+        [rest.encode_to_vec(), prompt.encode_to_vec()].concat()
+    );
+
     // A batch of prompts is left to prost.
     let batch = pb::GenerateRequest {
         input_ids: input_ids(Value::Many(Default::default())),
-        ..token_ids.clone()
+        ..token_ids
     };
-    for request in [token_ids, batch] {
-        let mut bytes = Vec::new();
-        encode_prompt_request::<TokenIdsPrompt>(request.clone(), &mut bytes);
-        assert_eq!(bytes.len(), request.encoded_len());
-        assert_eq!(
-            pb::GenerateRequest::decode(bytes.as_slice()).unwrap(),
-            request
-        );
-    }
+    assert_eq!(
+        encode_prompt_request::<TokenIdsPrompt>(batch.clone()),
+        batch.encode_to_vec()
+    );
 }

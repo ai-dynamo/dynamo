@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
@@ -400,8 +401,8 @@ pub(crate) async fn generate(
 /// Fixed-size pool of independent HTTP/2 connections. Generation calls are
 /// round-robined so high concurrency does not funnel through one codec task.
 pub struct Pool {
-    streams: GrpcChannelPool,
-    control: Channel,
+    channels: Vec<Channel>,
+    next: AtomicUsize,
 }
 
 impl Pool {
@@ -410,32 +411,36 @@ impl Pool {
         cfg: &GrpcTransportConfig,
         deadline: Instant,
     ) -> Result<Self, DynamoError> {
-        let streams = connect_pool(uri, *cfg, deadline).await?;
-        let control = streams.next_channel();
-        Ok(Self { streams, control })
+        let pool = connect_pool(uri, *cfg, deadline).await?;
+        let channels = (0..pool.len()).map(|_| pool.next_channel()).collect();
+        Ok(Self {
+            channels,
+            next: AtomicUsize::new(0),
+        })
     }
 
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
-        self.streams.len()
+        self.channels.len()
     }
 
     pub fn stream_channel(&self) -> Channel {
-        self.streams.next_channel()
+        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.channels.len();
+        self.channels[index].clone()
     }
 
     pub fn control_client(&self) -> Client {
-        client_from_channel(self.control.clone())
+        client_from_channel(self.channels[0].clone())
     }
 
     #[cfg(test)]
     pub(crate) fn lazy(uri: &GrpcEndpoint) -> Self {
-        let control = tonic::transport::Endpoint::from_shared(uri.as_str().to_string())
+        let channel = tonic::transport::Endpoint::from_shared(uri.as_str().to_string())
             .expect("a validated endpoint")
             .connect_lazy();
         Self {
-            streams: GrpcChannelPool::from_channels(vec![control.clone()]),
-            control,
+            channels: vec![channel],
+            next: AtomicUsize::new(0),
         }
     }
 }

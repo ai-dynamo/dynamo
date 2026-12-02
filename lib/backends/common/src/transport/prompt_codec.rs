@@ -33,7 +33,7 @@ pub trait PromptField: 'static {
 ///
 /// The prompt is written last. A protobuf parser accepts fields in any order, so the message is
 /// the same; only the position of the prompt in the bytes differs from prost's.
-pub fn encode_prompt_request<F: PromptField>(mut request: F::Request, dst: &mut impl BufMut) {
+fn write_request<F: PromptField>(mut request: F::Request, dst: &mut impl BufMut) {
     let ids = F::take_ids(&mut request);
     request.encode_raw(dst);
     if let Some(ids) = ids {
@@ -41,8 +41,17 @@ pub fn encode_prompt_request<F: PromptField>(mut request: F::Request, dst: &mut 
     }
 }
 
-/// tonic codec for a generate call, and its own encoder and decoder: `encode_prompt_request`
-/// out, prost's decode in.
+/// The bytes the generate codec sends for `request`, for an engine crate's test of its
+/// `PromptField`.
+#[doc(hidden)]
+pub fn encode_prompt_request<F: PromptField>(request: F::Request) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write_request::<F>(request, &mut bytes);
+    bytes
+}
+
+/// tonic codec for a generate call, and its own encoder and decoder: `write_request` out,
+/// prost's decode in.
 struct PromptCodec<F, Resp>(PhantomData<fn(F) -> Resp>);
 
 impl<F, Resp> Codec for PromptCodec<F, Resp>
@@ -69,7 +78,7 @@ impl<F: PromptField, Resp> Encoder for PromptCodec<F, Resp> {
     type Error = Status;
 
     fn encode(&mut self, item: F::Request, dst: &mut EncodeBuf<'_>) -> Result<(), Status> {
-        encode_prompt_request::<F>(item, dst);
+        write_request::<F>(item, dst);
         Ok(())
     }
 }

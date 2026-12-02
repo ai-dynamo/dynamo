@@ -1391,7 +1391,8 @@ fn the_prompt_codec_writes_the_message_prost_writes() {
     use pb::generate_request::Prompt;
     use prost_v14::Message;
 
-    // `temperature` (field 5) follows the prompt (field 4); the codec writes the prompt last.
+    // `temperature` (field 5) follows the prompt (field 4), so prost writes the prompt before
+    // it. The codec writes every other field, then the prompt, each as prost writes it.
     let token_ids = pb::GenerateRequest {
         request_id: "request-1".to_string(),
         prompt: Some(Prompt::TokenIds(pb::TokenIds {
@@ -1400,17 +1401,26 @@ fn the_prompt_codec_writes_the_message_prost_writes() {
         temperature: Some(0.7),
         ..Default::default()
     };
-    let text = pb::GenerateRequest {
-        prompt: Some(Prompt::Text("hello".to_string())),
+    let rest = pb::GenerateRequest {
+        prompt: None,
         ..token_ids.clone()
     };
-    for request in [token_ids, text] {
-        let mut bytes = Vec::new();
-        encode_prompt_request::<TokenIdsPrompt>(request.clone(), &mut bytes);
-        assert_eq!(bytes.len(), request.encoded_len());
-        assert_eq!(
-            pb::GenerateRequest::decode(bytes.as_slice()).unwrap(),
-            request
-        );
-    }
+    let prompt = pb::GenerateRequest {
+        prompt: token_ids.prompt.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        encode_prompt_request::<TokenIdsPrompt>(token_ids.clone()),
+        [rest.encode_to_vec(), prompt.encode_to_vec()].concat()
+    );
+
+    // A text prompt is left to prost.
+    let text = pb::GenerateRequest {
+        prompt: Some(Prompt::Text("hello".to_string())),
+        ..token_ids
+    };
+    assert_eq!(
+        encode_prompt_request::<TokenIdsPrompt>(text.clone()),
+        text.encode_to_vec()
+    );
 }

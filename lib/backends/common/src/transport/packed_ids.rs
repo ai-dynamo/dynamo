@@ -46,7 +46,6 @@ pub fn put_packed_ids<T: PackedId>(path: &[u32], ids: &[T], dst: &mut impl BufMu
         field_len(ids_field, packed)
     };
     for (depth, &field) in messages.iter().enumerate() {
-        // A message holds the messages nested in it, around the ids.
         let content = messages[depth + 1..]
             .iter()
             .rev()
@@ -59,10 +58,11 @@ pub fn put_packed_ids<T: PackedId>(path: &[u32], ids: &[T], dst: &mut impl BufMu
     }
     encode_key(ids_field, WireType::LengthDelimited, dst);
     encode_varint(packed as u64, dst);
-    let mut bytes = vec![0u8; packed + PACK_SLACK];
-    let written = pack_varints(ids, &mut bytes);
-    debug_assert_eq!(written, packed);
-    dst.put_slice(&bytes[..packed]);
+    let mut block = [0u8; BLOCK_IDS * MAX_VARINT_LEN];
+    for ids in ids.chunks(BLOCK_IDS) {
+        let len = pack_varints(ids, &mut block);
+        dst.put_slice(&block[..len]);
+    }
 }
 
 /// Encoded length of length-delimited field `field` holding `content` bytes.
@@ -70,14 +70,17 @@ fn field_len(field: u32, content: usize) -> usize {
     key_len(field) + encoded_len_varint(content as u64) + content
 }
 
-/// Bytes past the packed length that `pack_varints` may write: it stores each id below 2^28 as a
-/// whole 4-byte word, of which a one-byte varint keeps only the first.
-const PACK_SLACK: usize = 3;
+/// Ids packed into the stack block before each append to the output.
+const BLOCK_IDS: usize = 512;
+
+/// Bytes in the longest varint, a 64-bit value.
+const MAX_VARINT_LEN: usize = 10;
 
 /// The continuation bits of a varint of `len` bytes, as the low bytes of a little-endian word.
 const CONTINUATION: [u32; 5] = [0, 0, 0x80, 0x8080, 0x80_8080];
 
-/// Write `ids` as varints into `out`, which must hold their packed length plus `PACK_SLACK`.
+/// Write `ids` as varints into `out`, which must hold `MAX_VARINT_LEN` bytes per id: an id below
+/// 2^28 is stored as a whole 4-byte word, of which a shorter varint keeps only the first bytes.
 /// Returns the packed length.
 fn pack_varints<T: PackedId>(ids: &[T], out: &mut [u8]) -> usize {
     let mut at = 0;

@@ -142,15 +142,6 @@ impl GrpcChannelPool {
         })
     }
 
-    /// A pool over channels the caller made; there must be at least one.
-    pub fn from_channels(channels: Vec<Channel>) -> Self {
-        assert!(!channels.is_empty(), "a pool needs a channel");
-        Self {
-            channels,
-            next: AtomicUsize::new(0),
-        }
-    }
-
     pub fn len(&self) -> usize {
         self.channels.len()
     }
