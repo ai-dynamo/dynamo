@@ -125,7 +125,7 @@ impl SidecarFixture for Fixture {
     }
 
     async fn engine(&self) -> Self::Engine {
-        let argv = vec![
+        let mut argv = vec![
             "dynamo-lpx-sidecar".into(),
             "--grpc-endpoint".into(),
             self.server.endpoint(),
@@ -133,8 +133,6 @@ impl SidecarFixture for Fixture {
             self.config.model.clone(),
             "--disaggregation-mode".into(),
             self.config.disaggregation_mode.to_string(),
-            "--grpc-connections".into(),
-            self.config.connections.to_string(),
             "--grpc-connect-attempt-timeout-secs".into(),
             "1".into(),
             "--grpc-retry-interval-secs".into(),
@@ -142,6 +140,7 @@ impl SidecarFixture for Fixture {
             "--grpc-startup-deadline-secs".into(),
             "5".into(),
         ];
+        argv.extend(self.config.grpc_args());
         let (_, bootstrap) = LpxSidecarEngine::try_from_args_async(argv).unwrap();
         bootstrap.await.unwrap().0
     }

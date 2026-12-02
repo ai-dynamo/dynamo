@@ -12,21 +12,19 @@ use dynamo_backend_common::error::{
 };
 use dynamo_backend_common::{BackendError, DynamoError};
 use dynamo_llm::grpc::service::kserve::inference;
-use dynamo_sidecar_common::{
-    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcTransportConfig, HttpEndpoint, format_error_chain,
-};
+use dynamo_sidecar_common::{GrpcTransportConfig, HttpEndpoint, format_error_chain};
 use reqwest::{RequestBuilder, Response, StatusCode, header};
 use serde::Deserialize;
 
 use crate::client::wait_until_ready;
 
-/// Largest request or response body, matching the gRPC message limit.
-const MAX_BODY_SIZE: usize = DEFAULT_MAX_GRPC_MESSAGE_SIZE;
-
 #[derive(Clone)]
 pub(crate) struct HttpClient {
     client: reqwest::Client,
     base: url::Url,
+    /// Largest request or response body: `transport.max_message_size`, so the
+    /// HTTP and gRPC transports accept the same payloads.
+    max_body_size: usize,
 }
 
 #[derive(Deserialize)]
@@ -52,7 +50,11 @@ impl HttpClient {
             .map_err(|error| {
                 invalid_argument(format!("could not configure Triton HTTP client: {error}"))
             })?;
-        let client = Self { client, base };
+        let client = Self {
+            client,
+            base,
+            max_body_size: transport.max_message_size,
+        };
         client.wait_until_ready(transport).await?;
         Ok(client)
     }
@@ -102,7 +104,7 @@ impl HttpClient {
         } else if status.is_client_error() && !is_auth_failure(status) {
             Ok(false)
         } else {
-            Err(response_error(OPERATION, response).await)
+            Err(response_error(OPERATION, response, self.max_body_size).await)
         }
     }
 
@@ -157,10 +159,11 @@ impl HttpClient {
         };
         let encoded = codec::encode_infer_request(&request)?;
         drop(request);
-        if encoded.body.len() > MAX_BODY_SIZE {
+        if encoded.body.len() > self.max_body_size {
             return Err(invalid_argument(format!(
-                "{OPERATION}: request body of {} bytes exceeds the {MAX_BODY_SIZE}-byte limit",
-                encoded.body.len()
+                "{OPERATION}: request body of {} bytes exceeds the {}-byte limit",
+                encoded.body.len(),
+                self.max_body_size
             )));
         }
 
@@ -186,7 +189,7 @@ impl HttpClient {
             .await
             .map_err(|error| request_error(operation, &error))?;
         if !response.status().is_success() {
-            return Err(response_error(operation, response).await);
+            return Err(response_error(operation, response, self.max_body_size).await);
         }
         let header_length = response
             .headers()
@@ -201,7 +204,7 @@ impl HttpClient {
                     })
             })
             .transpose()?;
-        let bytes = read_body(operation, response).await?;
+        let bytes = read_body(operation, response, self.max_body_size).await?;
         Ok(ResponseBody {
             bytes,
             header_length,
@@ -214,16 +217,20 @@ struct ResponseBody {
     header_length: Option<usize>,
 }
 
-/// Read at most [`MAX_BODY_SIZE`] bytes of `response`.
-async fn read_body(operation: &str, mut response: Response) -> Result<Vec<u8>, DynamoError> {
+/// Read at most `max_size` bytes of `response`.
+async fn read_body(
+    operation: &str,
+    mut response: Response,
+    max_size: usize,
+) -> Result<Vec<u8>, DynamoError> {
     let too_large = || {
         backend_error(
             BackendError::Unknown,
-            format!("{operation}: response body exceeds the {MAX_BODY_SIZE}-byte limit"),
+            format!("{operation}: response body exceeds the {max_size}-byte limit"),
         )
     };
     let expected = response.content_length().unwrap_or(0);
-    if expected > MAX_BODY_SIZE as u64 {
+    if expected > max_size as u64 {
         return Err(too_large());
     }
     let mut body = Vec::with_capacity(expected as usize);
@@ -232,7 +239,7 @@ async fn read_body(operation: &str, mut response: Response) -> Result<Vec<u8>, D
         .await
         .map_err(|error| request_error(operation, &error))?
     {
-        if body.len() + chunk.len() > MAX_BODY_SIZE {
+        if body.len() + chunk.len() > max_size {
             return Err(too_large());
         }
         body.extend_from_slice(&chunk);
@@ -264,9 +271,9 @@ fn is_auth_failure(status: StatusCode) -> bool {
 
 /// Map a non-success Triton response the way `status_to_dynamo` maps the
 /// equivalent gRPC status codes.
-async fn response_error(operation: &str, response: Response) -> DynamoError {
+async fn response_error(operation: &str, response: Response, max_size: usize) -> DynamoError {
     let status = response.status();
-    let detail = match read_body(operation, response).await {
+    let detail = match read_body(operation, response, max_size).await {
         Ok(body) => error_detail(&body),
         Err(error) => error.to_string(),
     };
@@ -436,6 +443,49 @@ pub(crate) mod tests {
             startup_deadline: Duration::from_secs(5),
             ..Default::default()
         }
+    }
+
+    /// HTTP bodies are capped at `transport.max_message_size`, like gRPC
+    /// messages, so the two transports accept the same payloads.
+    #[tokio::test]
+    async fn caps_bodies_at_the_transport_message_size() {
+        const CAP: usize = 1024;
+        let (endpoint, server) = serve(vec![
+            Reply::json("200 OK", serde_json::json!({})),
+            infer_reply("OUTPUT0", "UINT8", &[2 * CAP as i64], vec![0; 2 * CAP]),
+        ])
+        .await;
+        let endpoint = HttpEndpoint::parse(&endpoint, "--http").unwrap();
+        let transport = GrpcTransportConfig {
+            max_message_size: CAP,
+            ..transport()
+        };
+        let client = HttpClient::connect(&endpoint, transport).await.unwrap();
+        let request = |len: usize| inference::ModelInferRequest {
+            model_name: "model".to_string(),
+            inputs: vec![inference::model_infer_request::InferInputTensor {
+                name: "INPUT0".to_string(),
+                datatype: "UINT8".to_string(),
+                shape: vec![len as i64],
+                ..Default::default()
+            }],
+            raw_input_contents: vec![vec![0; len]],
+            ..Default::default()
+        };
+
+        let error = client.infer(request(2 * CAP)).await.unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds the 1024-byte limit"),
+            "{error}"
+        );
+        let error = client.infer(request(1)).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("response body exceeds the 1024-byte limit"),
+            "{error}"
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]

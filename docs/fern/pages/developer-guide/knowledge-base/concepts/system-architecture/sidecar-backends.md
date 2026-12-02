@@ -142,6 +142,31 @@ For deployment examples, see the
 the [vLLM guide](../../modular-components/backends/vllm/sidecar.md#deploy-on-kubernetes),
 and the [TensorRT-LLM guide](../../modular-components/backends/tensorrt-llm/sidecar.md#deploy-on-kubernetes).
 
+## Message Size Limits
+
+A request travels from the client to the engine in one HTTP body, then one
+request-plane message, then one gRPC message. Inline media, such as a base64
+video in a `data:` URL, stays base64 at every hop, so each message is about as
+large as the HTTP body. A request fails at the first hop whose limit it
+exceeds:
+
+| Hop | Setting | Default | Set on |
+|---|---|---|---|
+| Client to frontend | `DYN_HTTP_BODY_LIMIT_MB` (MiB) | 45 MiB | Frontend |
+| Frontend to sidecar (TCP request plane) | `DYN_TCP_MAX_MESSAGE_SIZE` (bytes) | 32 MiB | Frontend and sidecar |
+| Sidecar to engine | `--grpc-max-message-size-bytes` or `DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES` | The larger of 64 MiB and `DYN_TCP_MAX_MESSAGE_SIZE` | Sidecar |
+
+The sidecar limit applies to each serialized message in both directions,
+including streamed responses. The Triton sidecar applies it to HTTP request and
+response bodies as well. Because the sidecar limit follows
+`DYN_TCP_MAX_MESSAGE_SIZE`, raising the first two settings is usually enough.
+The engines' own gRPC servers have their own limits: vLLM's accepts messages
+of any size.
+
+An ingress or gateway in front of the frontend may enforce its own body limit.
+With `DYN_REQUEST_PLANE=nats`, the NATS server's `max_payload` replaces
+`DYN_TCP_MAX_MESSAGE_SIZE`.
+
 ## Topologies
 
 Each engine page shows its single-node TP, multi-node TP, and multi-node DP

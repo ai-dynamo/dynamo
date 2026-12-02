@@ -77,13 +77,12 @@ impl Fixture {
             self.config.model.clone(),
             "--disaggregation-mode".into(),
             self.config.disaggregation_mode.to_string(),
-            "--grpc-connections".into(),
-            self.config.connections.to_string(),
             "--grpc-startup-deadline-secs".into(),
             "5".into(),
             "--grpc-connect-attempt-timeout-secs".into(),
             "1".into(),
         ];
+        args.extend(self.config.grpc_args());
         if let Some(context_length) = context_length {
             args.extend(["--context-length".into(), context_length.to_string()]);
         }

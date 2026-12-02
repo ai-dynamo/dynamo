@@ -150,6 +150,11 @@ impl GrpcTransportConfig {
                 )));
             }
         }
+        if self.max_message_size == 0 {
+            return Err(invalid_argument(
+                "`transport.max_message_size` must be greater than zero",
+            ));
+        }
         crate::startup_deadline(self.startup_deadline)?;
         Ok(())
     }
@@ -182,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_duration_is_rejected() {
+    fn a_zero_value_is_rejected() {
         GrpcTransportConfig::default().validate().unwrap();
         let zero = Duration::ZERO;
         let defaults = GrpcTransportConfig::default();
@@ -205,6 +210,13 @@ mod tests {
                 "startup_deadline",
                 GrpcTransportConfig {
                     startup_deadline: zero,
+                    ..defaults
+                },
+            ),
+            (
+                "max_message_size",
+                GrpcTransportConfig {
+                    max_message_size: 0,
                     ..defaults
                 },
             ),

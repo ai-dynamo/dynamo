@@ -88,6 +88,7 @@ async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> SglangEngine {
         connect_attempt_timeout: std::time::Duration::from_secs(1),
         retry_interval: std::time::Duration::from_secs(1),
         startup_deadline: std::time::Duration::from_secs(5),
+        ..GrpcTransportConfig::default()
     };
     if mode.is_prefill() {
         options.bootstrap_host = Some("127.0.0.1".to_string());

@@ -560,6 +560,11 @@ macro_rules! enroll_baseline {
             }
 
             #[tokio::test]
+            async fn message_size_limit_applies_to_requests() {
+                bounded("message size limit", message_size_limit::<$fixture>()).await;
+            }
+
+            #[tokio::test]
             async fn request_fields_logprobs_and_usage() {
                 bounded("request fields and responses", request_fields::<$fixture>()).await;
             }
@@ -603,6 +608,61 @@ async fn request_fields<F: ProcessFixture>() {
     bounded("wire fields remote drop", handle.wait(Event::Dropped)).await;
     fixture.scheduler_idle().await;
     finish(&mut fixture, &engine).await;
+}
+
+/// A `--grpc-max-message-size-bytes` small enough to fail a large message but
+/// not the startup and health RPCs.
+const SMALL_MESSAGE_CAP: usize = 4 * 1024;
+
+/// A prompt that encodes to about three times [`SMALL_MESSAGE_CAP`]: token IDs of
+/// 2^14 and above take three bytes each in a packed varint field.
+fn oversized_prompt() -> Vec<u32> {
+    vec![100_000; SMALL_MESSAGE_CAP]
+}
+
+/// The sidecar applies its gRPC message cap to the requests it sends: a prompt
+/// over the cap never reaches the engine, and the same prompt succeeds at the
+/// default cap.
+async fn message_size_limit<F: SidecarFixture>() {
+    let prompt = oversized_prompt();
+    for max_message_size in [Some(SMALL_MESSAGE_CAP), None] {
+        let control = Controller::<F::Protocol>::default();
+        let config = FixtureConfig {
+            max_message_size,
+            ..Default::default()
+        };
+        let mut fixture = F::start(control.clone(), config).await;
+        let engine = fixture.engine().await;
+        engine.start(0).await.unwrap();
+        let ctx = mock_context();
+        let handle = control.request(ctx.id(), RequestPlan::default());
+        let outputs = collect(
+            &engine,
+            request("mocker-model", prompt.clone(), 1),
+            GenerateContext::new(ctx, None),
+        )
+        .await;
+        if max_message_size.is_some() {
+            // Tonic resets the stream when a request fails to encode, so the
+            // error reads as a broken stream rather than naming the cap.
+            let error = outputs
+                .last()
+                .expect("an output")
+                .as_ref()
+                .expect_err("a request over the cap must fail");
+            assert!(handle.native_request().is_none(), "{error}");
+        } else {
+            terminal(
+                outputs,
+                &handle.tokens(),
+                prompt.len() as u32,
+                FinishReason::Length,
+            );
+            bounded("large request drop", handle.wait(Event::Dropped)).await;
+        }
+        fixture.scheduler_idle().await;
+        finish(&mut fixture, &engine).await;
+    }
 }
 
 async fn native_rejection<F: WireFixture>(max_tokens: u32) -> DynamoError {
@@ -703,6 +763,62 @@ async fn lpx_teardown_terminates_handlers_with_clients_alive() {
     .await;
     let error = failure(outputs, &tokens, BackendError::Disconnected);
     assert!(error.to_string().contains("Generate"));
+}
+
+/// The vLLM client applies its gRPC message cap to the responses it reads.
+#[tokio::test]
+async fn vllm_message_size_limit_applies_to_responses() {
+    bounded("response message size limit", async {
+        use dynamo_vllm::proto as pb;
+        let tokens = oversized_prompt();
+        for max_message_size in [Some(SMALL_MESSAGE_CAP), None] {
+            let control = Controller::<vllm_fixture::Adapter>::default();
+            let config = FixtureConfig {
+                max_message_size,
+                ..Default::default()
+            };
+            let mut fixture = vllm_fixture::Fixture::start(control.clone(), config).await;
+            let engine = fixture.engine().await;
+            engine.start(0).await.unwrap();
+            let ctx = mock_context();
+            control.request(ctx.id(), RequestPlan::default());
+            fixture.respond(
+                ctx.id(),
+                vec![pb::GenerateResponse {
+                    outputs: Some(pb::SequenceOutput {
+                        token_ids: tokens.clone(),
+                        num_tokens: tokens.len() as u32,
+                        finish_info: Some(pb::FinishInfo {
+                            num_output_tokens: tokens.len() as u32,
+                            finish_reason: pb::finish_info::FinishReason::Length as i32,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            );
+            let outputs = collect(
+                &engine,
+                request("mocker-model", vec![1, 2, 3], tokens.len() as u32),
+                GenerateContext::new(ctx, None),
+            )
+            .await;
+            if max_message_size.is_some() {
+                let error = failure(outputs, &[], BackendError::InvalidArgument);
+                assert!(
+                    error
+                        .to_string()
+                        .contains("decoded message length too large"),
+                    "{error}"
+                );
+            } else {
+                terminal(outputs, &tokens, 3, FinishReason::Length);
+            }
+            finish(&mut fixture, &engine).await;
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
