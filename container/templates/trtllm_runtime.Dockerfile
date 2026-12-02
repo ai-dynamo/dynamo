@@ -38,9 +38,10 @@ ARG TARGETARCH
 
 # Setup that must precede the ENV below:
 #
-# - Purge upstream's git-lfs package and the nasm assembler without pruning
-#   shared dependencies. Nothing installed depends on nasm; the build fails if
-#   its purge would remove anything else.
+# - Purge the nasm assembler without pruning shared dependencies. Nothing
+#   installed depends on nasm; the build fails if its purge would remove
+#   anything else. Upstream dropped git-lfs in 1.4.0rc5; the build fails if it
+#   comes back.
 #
 # - Link system libstdc++ to a stable path for LD_PRELOAD. This keeps
 #   PyInstaller-bundled tools (e.g. NVIDIA's `jet` CI runner) from shadowing it
@@ -89,7 +90,7 @@ ARG TARGETARCH
 RUN --mount=type=bind,source=./container/deps/trtllm/_dynamo_pmix_hostname.py,target=/tmp/_dynamo_pmix_hostname.py \
     purged=$(apt-get -s purge nasm | awk '/^(Remv|Purg) /{print $2}') && \
     { [ "$purged" = nasm ] || { echo "ERROR: purging nasm would remove: ${purged:-nothing}" >&2; exit 1; }; } && \
-    apt-get purge -y git-lfs nasm && rm -rf /var/lib/apt/lists/* && \
+    apt-get purge -y nasm && rm -rf /var/lib/apt/lists/* && \
     test ! -e /usr/bin/git-lfs && \
     test ! -e /usr/local/bin/git-lfs && \
     ! command -v git-lfs && \

@@ -175,7 +175,7 @@ trtllm:
   cuda13.4:
     base_image: nvcr.io/nvidia/cuda-dl-base
     runtime_image: nvcr.io/nvidia/tensorrt-llm/release
-    # Keep on the cuda-dl-base release whose CUDA matches the runtime image (13.4.1 in 1.4.0rc4).
+    # Keep on the cuda-dl-base release whose CUDA matches the runtime image (13.4.1 in 1.4.0rc5).
     base_image_tag: 26.09-cuda13.4-devel-ubuntu24.04
     runtime_image_tag: 1.4.0rc5
     # Per-arch baseline stem (re-captured against tensorrt-llm/release, both arches).
