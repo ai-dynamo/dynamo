@@ -4,25 +4,21 @@
 //! PUB/SUB and PUSH/PULL socket constructors with the socket options Dynamo's raw ZMQ
 //! publishers and listeners share.
 
-use std::sync::Arc;
-
-use super::ipv6_option_for;
+use super::{MultipartMessage, ipv6_option_for};
 use anyhow::Result;
-use futures::SinkExt;
 use tmq::{
     Context, Multipart, SocketBuilder,
-    publish::{Publish, publish},
     pull::{Pull, pull},
     subscribe::{Subscribe, subscribe},
 };
-use tokio::sync::Mutex;
 
-pub type MultipartMessage = Vec<Vec<u8>>;
-pub type SharedPubSocket = Arc<Mutex<Publish>>;
+#[cfg(any(test, feature = "testing"))]
+pub type SharedPubSocket = std::sync::Arc<tokio::sync::Mutex<tmq::publish::Publish>>;
 pub type SubSocket = Subscribe;
 pub type PullSocket = Pull;
 
 const ZMQ_RCVTIMEOUT_MS: i32 = 100;
+#[cfg(any(test, feature = "testing"))]
 const ZMQ_SNDTIMEOUT_MS: i32 = 0;
 const ZMQ_RECONNECT_IVL_MS: i32 = 100;
 const ZMQ_RECONNECT_IVL_MAX_MS: i32 = 5000;
@@ -47,6 +43,7 @@ where
     configure_common_builder(builder).set_rcvtimeo(ZMQ_RCVTIMEOUT_MS)
 }
 
+#[cfg(any(test, feature = "testing"))]
 fn configure_send_builder<T>(builder: SocketBuilder<T>) -> SocketBuilder<T>
 where
     T: tmq::FromZmqSocket<T>,
@@ -83,12 +80,13 @@ pub async fn connect_sub_socket_with_monitor(
     Ok((socket, monitor))
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub async fn bind_pub_socket(endpoint: &str) -> Result<SharedPubSocket> {
     let ctx = Context::new();
-    let socket = configure_send_builder(publish(&ctx))
+    let socket = configure_send_builder(tmq::publish::publish(&ctx))
         .set_ipv6(ipv6_option_for(endpoint)?)
         .bind(endpoint)?;
-    Ok(Arc::new(Mutex::new(socket)))
+    Ok(std::sync::Arc::new(tokio::sync::Mutex::new(socket)))
 }
 
 pub async fn bind_pull_socket(endpoint: &str) -> Result<PullSocket> {
@@ -112,10 +110,15 @@ pub fn multipart_message(multipart: Multipart) -> MultipartMessage {
     multipart.into_iter().map(|frame| frame.to_vec()).collect()
 }
 
-pub async fn send_multipart<S>(socket: &Arc<Mutex<S>>, frames: MultipartMessage) -> Result<()>
+#[cfg(any(test, feature = "testing"))]
+pub async fn send_multipart<S>(
+    socket: &std::sync::Arc<tokio::sync::Mutex<S>>,
+    frames: MultipartMessage,
+) -> Result<()>
 where
     S: futures::Sink<Multipart, Error = tmq::TmqError> + Unpin,
 {
+    use futures::SinkExt as _;
     socket.lock().await.send(Multipart::from(frames)).await?;
     Ok(())
 }
@@ -125,6 +128,7 @@ pub async fn send_multipart_direct<S>(socket: &mut S, frames: MultipartMessage) 
 where
     S: futures::Sink<Multipart, Error = tmq::TmqError> + Unpin,
 {
+    use futures::SinkExt as _;
     socket.send(Multipart::from(frames)).await?;
     Ok(())
 }

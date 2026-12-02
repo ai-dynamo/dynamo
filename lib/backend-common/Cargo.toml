@@ -63,6 +63,7 @@ zmq = { workspace = true }
 
 [dev-dependencies]
 dynamo-kv-hashing = { workspace = true }
+dynamo-runtime = { workspace = true, features = ["testing"] }
 reqwest = { workspace = true }
 rstest = "0.18.2"
 serde_json = { workspace = true }
