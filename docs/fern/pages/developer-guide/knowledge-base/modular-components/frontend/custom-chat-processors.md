@@ -108,7 +108,7 @@ A parsed step is a dict tagged `_dynamo_parsed`:
 yield {
     "_dynamo_parsed": True,
     "index": 0,                      # the choice
-    "delta": {"content": "Hello"},   # content, reasoning_content, tool_calls
+    "delta": {"content": "Hello"},   # content, reasoning_content, refusal, tool_calls
     "token_ids": [9906],             # the generated tokens this step accounts for
     "finish_reason": "stop",         # only on the step that ends the choice
 }
@@ -116,7 +116,8 @@ yield {
 
 | Field | Meaning |
 |---|---|
-| `delta` | The content, `reasoning_content` and `tool_calls` parsed in this step. Omit it for a step that only accounts for tokens. |
+| `index` | The choice this step belongs to. A step without one belongs to choice `0`. |
+| `delta` | The `content`, `reasoning_content`, `refusal` and `tool_calls` parsed in this step. Omit it for a step that only accounts for tokens. |
 | `token_ids` | The generated tokens the step accounts for. Dynamo counts them as completion tokens, so report each token once, and leave out tokens that follow a stop the processor matched. |
 | `finish_reason` | The engine's `finish_reason` for the choice, or `"stop"` when the processor matched a stop itself. Dynamo reports `tool_calls` for a choice that called a tool and then stopped. |
 | `stop_reason` | The stop string or token ID that ended the choice. |
