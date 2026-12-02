@@ -1789,6 +1789,24 @@ def test_build_sampling_params_maps_max_thinking_tokens():
     assert sp.thinking_token_budget == 1024
 
 
+@pytest.mark.parametrize("watermarking", [None, False, True])
+def test_build_sampling_params_forwards_request_watermarking(watermarking):
+    from vllm.sampling_params import SamplingParams
+
+    from dynamo.vllm.handlers import build_sampling_params
+
+    request = {
+        "token_ids": [1, 2, 3],
+        "sampling_options": {"watermarking": watermarking},
+        "stop_conditions": {},
+        "output_options": {},
+    }
+    sp = build_sampling_params(request, default_sampling_params={})
+    # Null keeps vLLM's default, which defers to the engine's policy.
+    expected = SamplingParams().watermarking if watermarking is None else watermarking
+    assert sp.watermarking == expected
+
+
 def _token_request(**sampling_options):
     return {
         "token_ids": [1, 2, 3],

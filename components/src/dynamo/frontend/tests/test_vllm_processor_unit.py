@@ -1491,6 +1491,37 @@ async def test_generator_preserves_cache_salt(cache_salt_processor, fields, expe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields,expected",
+    [
+        pytest.param({}, None, id="omitted"),
+        pytest.param({"watermarking": None}, None, id="null"),
+        pytest.param({"watermarking": False}, False, id="false"),
+        pytest.param({"watermarking": True}, True, id="true"),
+    ],
+)
+async def test_generator_forwards_request_watermarking(
+    cache_salt_processor, fields, expected
+):
+    """Forward an explicit watermark policy; omission keeps the engine default."""
+    processor, routed_engine = cache_salt_processor()
+    request = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "max_completion_tokens": 1,
+        **fields,
+    }
+    assert [chunk async for chunk in processor._generator_inner(request)] == []
+
+    assert len(routed_engine.requests) == 1
+    sampling_options = routed_engine.requests[0]["sampling_options"]
+    if expected is None:
+        assert "watermarking" not in sampling_options
+    else:
+        assert sampling_options["watermarking"] is expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.multimodal
 async def test_generator_cache_salt_survives_multimodal_metadata(
     cache_salt_processor, vllm_processor_module, monkeypatch

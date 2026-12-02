@@ -1199,6 +1199,10 @@ class VllmProcessor:
             }
         if guided_decoding is not None:
             dynamo_preproc["sampling_options"]["guided_decoding"] = guided_decoding
+        # The frontend has validated `watermarking` as an optional boolean.
+        # Forward an explicit value; omission or null keeps the engine policy.
+        if (watermarking := request.get("watermarking")) is not None:
+            dynamo_preproc["sampling_options"]["watermarking"] = watermarking
         sampling_passthrough = {
             key: request[key]
             for key in _SAMPLING_PASSTHROUGH_FIELDS

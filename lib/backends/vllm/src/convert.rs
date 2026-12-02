@@ -291,7 +291,6 @@ pub(crate) fn build_generate_request(
         session_id: None,
         media,
         lora_name,
-        // Same tri-state as vLLM: omission keeps the engine's configured policy.
         watermarking: sampling.watermarking,
         engine_reasoning_gate,
         kv_hints: None,
