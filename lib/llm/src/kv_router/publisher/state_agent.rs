@@ -109,6 +109,7 @@ pub struct KvStateAgentVllmSource {
     pub image_token_id: Option<u32>,
     pub video_token_id: Option<u32>,
     pub engine_owned_mm_identity: bool,
+    pub mm_request_cache_scope: bool,
     pub ingress_protocol: KvStateIngressProtocol,
 }
 
@@ -118,6 +119,7 @@ impl KvStateAgentVllmSource {
             .with_image_token_id(self.image_token_id)
             .with_video_token_id(self.video_token_id)
             .with_engine_owned_mm_identity(self.engine_owned_mm_identity)
+            .with_mm_request_cache_scope(self.mm_request_cache_scope)
     }
 }
 
@@ -665,7 +667,10 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
         for placement_event in coalesced {
             let domain = placement_event.placement.residency_domain;
             let dedup_policy = match domain {
-                ResidencyDomain::Worker => worker_dedup_policy,
+                ResidencyDomain::Worker if placement_event.block_id_mapping.is_none() => {
+                    worker_dedup_policy
+                }
+                ResidencyDomain::Worker => EventDedupPolicy::SetLike,
                 // This state agent creates CacheOwner events only from KVCR ownership.
                 ResidencyDomain::CacheOwner => EventDedupPolicy::SetLike,
             };
@@ -2151,13 +2156,16 @@ mod tests {
     #[test]
     fn sglang_source_applies_mm_exclusion_to_framework_and_cache_owner() {
         let worker = WorkerWithDpRank::new(17, 0);
-        for engine_owned_mm_identity in [false, true] {
+        for (engine_owned_mm_identity, mm_request_cache_scope) in
+            [(false, false), (true, false), (true, true)]
+        {
             let source = KvStateAgentVllmSource {
                 endpoint: String::new(),
                 topic: String::new(),
                 image_token_id: None,
                 video_token_id: None,
                 engine_owned_mm_identity,
+                mm_request_cache_scope,
                 ingress_protocol: KvStateIngressProtocol::SglangHiCacheV1,
             };
             let mut events = vec![

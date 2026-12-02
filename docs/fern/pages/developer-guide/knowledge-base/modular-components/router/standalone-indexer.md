@@ -85,7 +85,7 @@ Native-ID sources retain a weakly consistent breadth-first snapshot of the radix
 - **Missing blocks** (partially added branches): live `Stored` events will add them.
 - The tree converges to the correct state after live events catch up.
 
-For sources with `engine_owned_mm_identity: true`, the service pauses ingestion between batches while it captures the index and normalization state. This keeps native aliases, namespace inheritance, and the raw-event cursor consistent with the recovered entries. Pause/resume also retains this state. A translated source discards entries from an older peer dump that lacks normalization state before processing live events.
+For sources with `mm_request_cache_scope: true`, the service pauses ingestion between batches while it captures the index and normalization state. This keeps native aliases, namespace inheritance, and the raw-event cursor consistent with the recovered entries. Pause/resume also retains this state. A translated source discards entries from an older peer dump that lacks normalization state before processing live events.
 
 A translated source registered without a compatible checkpoint clears that rank's existing entries before starting a fresh normalizer. Its registration can therefore wait for space in the partition's reset queue. Compatible checkpoints preserve recovered state; native sources retain their existing registration behavior. Complete deregistration before replacing a source: cancelling it while an old batch is still draining can leave late updates that require a full resynchronization.
 
@@ -131,7 +131,8 @@ python -m dynamo.indexer --port 8090 [--threads 4] [--block-size 16 --model-name
 | `--port` | `8090` | HTTP server listen port |
 | `--threads` | `4` | Number of indexer threads (1 = single-threaded, >1 = thread pool) |
 | `--workers` | (none) | Initial workers as `instance_id[:dp_rank]=zmq_address,...` pairs (dp_rank defaults to 0) |
-| `--engine-owned-mm-identity` | `false` | Enable [multimodal event normalization](#multimodal-event-sources) for every initial `--workers` entry. Later HTTP registrations use their own field. |
+| `--engine-owned-mm-identity` | `false` | Enable [wide-pad exclusion](#multimodal-event-sources) for every initial `--workers` entry. Later HTTP registrations use their own field. |
+| `--mm-request-cache-scope` | `false` | Enable canonical routing IDs and span translation for initial `--workers` that meet the [request-scope prerequisites](../backends/sglang/multimodal.md#routing-labels). Later HTTP registrations use their own field. |
 | `--idempotent-stores` | `false` | Do not count [repeated block stores](#repeated-block-stores) for every initial `--workers` entry. Set it for SGLang sources. Later HTTP registrations use their own field. |
 | `--model-name` | `default` | Model name for initial `--workers` |
 | `--routing-group` | `default` | Routing group for initial `--workers` |
@@ -245,7 +246,8 @@ curl -X POST http://localhost:8090/register \
 | `routing_group` | no | `"default"` | Worker routing group |
 | `dp_rank` | no | `0` | Data parallel rank |
 | `replay_endpoint` | no | — | ZMQ ROUTER address for gap replay (e.g. `tcp://host:5560`) |
-| `engine_owned_mm_identity` | no | `false` | Boolean: enable [multimodal event normalization](#multimodal-event-sources) for this source. |
+| `engine_owned_mm_identity` | no | `false` | Boolean: enable [wide-pad exclusion](#multimodal-event-sources) for this source. |
+| `mm_request_cache_scope` | no | `false` | Boolean: enable canonical IDs and routing-label translation for a source meeting the [request-scope prerequisites](../backends/sglang/multimodal.md#routing-labels). |
 | `idempotent_stores` | no | `false` | Boolean: do not count [repeated block stores](#repeated-block-stores) for this source. Set it to `true` for SGLang sources. |
 | `additional_salt` | no | — | Per-tenant salt (Mooncake RFC #1403 `additionalsalt`, alias accepted). Currently parsed for forward compatibility — engines apply their own salting today. |
 
@@ -274,7 +276,7 @@ For initial `--workers`, the indexer's `--idempotent-stores` flag applies to eve
 
 #### Multimodal Event Sources
 
-For direct sources using [wide-token SGLang builds](../backends/sglang/multimodal.md#wide-token-sglang-builds), set `engine_owned_mm_identity` to `true` in each source's registration. The indexer translates usable [routing labels](../backends/sglang/multimodal.md#routing-labels) and excludes unmapped media blocks and their descendants from predicted cache hits. Leave it `false` for legacy sources whose media tokens already match Dynamo's routing tokens. Like other SGLang sources, these also set [`idempotent_stores`](#repeated-block-stores).
+For direct sources using [wide-token SGLang builds](../backends/sglang/multimodal.md#wide-token-sglang-builds), set `engine_owned_mm_identity` to `true` in each source's registration. The indexer excludes media blocks and their descendants from predicted cache hits. For sources meeting the complete [routing-label and request-scope contract](../backends/sglang/multimodal.md#routing-labels), also set `mm_request_cache_scope: true` to enable span translation and canonical IDs. This independent boolean defaults to `false`; wide-pad exclusion alone preserves native text IDs. Leave it `false` for legacy sources whose media tokens already match Dynamo's routing tokens. Like other SGLang sources, these also set [`idempotent_stores`](#repeated-block-stores).
 
 ```bash
 curl -X POST http://localhost:8090/register \

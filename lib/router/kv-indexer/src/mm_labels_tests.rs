@@ -188,7 +188,9 @@ fn decode_one(wire: Wire) -> RawKvEvent {
 }
 
 fn labeled_normalizer() -> ZmqEventNormalizer {
-    ZmqEventNormalizer::new(BLOCK as u32).with_engine_owned_mm_identity(true)
+    ZmqEventNormalizer::new(BLOCK as u32)
+        .with_engine_owned_mm_identity(true)
+        .with_mm_request_cache_scope(true)
 }
 
 fn run(
@@ -1116,6 +1118,19 @@ async fn whole_request_media_scope_isolates_a_long_text_prefix() {
         normalizer.preprocess_with_reason(unscoped, worker(B)),
         Err(dynamo_kv_events::zmq_wire::ZmqEventFilterReason::UnscopedMultimodalRequest)
     ));
+    let mut exclusion_only =
+        ZmqEventNormalizer::new(BLOCK as u32).with_engine_owned_mm_identity(true);
+    for caller in [None, Some(SCOPE_U)] {
+        let raw = decode_one(with_sglang_salts(
+            stored(None, &blocks),
+            Some(ENGINE_SALT_Y),
+            caller,
+        ));
+        assert!(matches!(
+            exclusion_only.preprocess_with_reason(raw, worker(B)),
+            Err(dynamo_kv_events::zmq_wire::ZmqEventFilterReason::UnscopedMultimodalRequest)
+        ));
+    }
     let plain = run(&mut normalizer, B, 1, stored(None, &blocks));
     indexes.apply(B, &plain).await;
     assert_eq!(indexes.scores(&text_only, &[A, B]).await, vec![0, 8]);

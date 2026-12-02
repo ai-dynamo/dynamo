@@ -43,7 +43,6 @@ from dynamo.llm import (
 )
 from dynamo.sglang._compat import (
     filter_supported_async_generate_kwargs,
-    sglang_has_wide_mm_pad_values,
     sglang_request_token_limit,
     sglang_uses_mla_backend,
     supports_disagg_prefill_cancel_anytime,
@@ -349,7 +348,7 @@ async def _register_model_with_runtime_config(
         if (
             engine is not None
             and dynamo_args.use_kv_events
-            and sglang_has_wide_mm_pad_values()
+            and supports_mm_request_cache_scope(engine, server_args.kv_events_config)
         ):
             # Keep the model identity when replacing the default semantics.
             # Metadata downloads can give identical models different temp paths.
@@ -358,12 +357,9 @@ async def _register_model_with_runtime_config(
                     "model_source": dynamo_args.model_source_uri
                     or server_args.model_path,
                     "kv_event_block_id_scheme": "dynamo-canonical-v1",
+                    "kv_event_request_scope": "sglang-routing-labels-v1",
                 }
             }
-            if supports_mm_request_cache_scope(engine, server_args.kv_events_config):
-                indexer_identity["semantics"][
-                    "kv_event_request_scope"
-                ] = "sglang-routing-labels-v1"
         await register_model(
             input_type,
             output_type,

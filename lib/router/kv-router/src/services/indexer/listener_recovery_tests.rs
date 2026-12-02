@@ -40,6 +40,7 @@ async fn register_source(
             4,
             None,
             translated,
+            translated,
             true,
         )
         .await
@@ -612,10 +613,12 @@ async fn peer_snapshot_restores_native_aliases_before_live_events(#[case] regist
 }
 
 #[rstest::rstest]
-#[case::translated(true, None)]
-#[case::native(false, Some(1))]
+#[case::translated(true, true, None)]
+#[case::native(false, false, Some(1))]
+#[case::wide_exclusion_only(true, false, Some(1))]
 #[tokio::test]
 async fn legacy_peer_snapshot_keeps_only_native_sources(
+    #[case] engine_owned: bool,
     #[case] translated: bool,
     #[case] expected: Option<u32>,
 ) {
@@ -626,7 +629,21 @@ async fn legacy_peer_snapshot_keeps_only_native_sources(
         let endpoint = publisher.get_last_endpoint().unwrap().unwrap();
         let cancel = CancellationToken::new();
         let donor = WorkerRegistry::new_with_cancel_token(1, cancel.clone());
-        register(&donor, &endpoint, translated).await;
+        donor
+            .register(
+                1,
+                endpoint.clone(),
+                0,
+                "model".into(),
+                "default".into(),
+                4,
+                None,
+                engine_owned,
+                translated,
+                true,
+            )
+            .await
+            .unwrap();
         registered_listener(&donor, &endpoint)
             .apply_live_batch(
                 0,
@@ -667,7 +684,21 @@ async fn legacy_peer_snapshot_keeps_only_native_sources(
         )
         .await
         .unwrap();
-        register(&recovered, &endpoint, translated).await;
+        recovered
+            .register(
+                1,
+                endpoint.clone(),
+                0,
+                "model".into(),
+                "default".into(),
+                4,
+                None,
+                engine_owned,
+                translated,
+                true,
+            )
+            .await
+            .unwrap();
         let live = registered_listener(&recovered, &endpoint);
         assert_eq!(score(&live.indexer, &[1; 4]).await, expected);
         cancel.cancel();

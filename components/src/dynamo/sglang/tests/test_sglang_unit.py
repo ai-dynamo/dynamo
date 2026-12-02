@@ -2533,7 +2533,6 @@ async def test_systemone_serial_capability_published_only_when_isolated(
     monkeypatch.setattr(sglang_register, "get_runtime_config", fake_get_runtime_config)
     monkeypatch.setattr(sglang_register, "register_model", fake_register_model)
     monkeypatch.setattr(sglang_register, "version", lambda package: installed)
-    monkeypatch.setattr(sglang_register, "sglang_has_wide_mm_pad_values", lambda: True)
     server_args = SimpleNamespace(
         model_path="Qwen/Qwen3-0.6B",
         served_model_name="model",
@@ -2661,11 +2660,9 @@ def test_should_fetch_model_keeps_default_non_local_fetch():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_source", ["hf", "local", "ngc"])
 @pytest.mark.parametrize("worker_name", ["Aggregated", "Encode"])
-@pytest.mark.parametrize(
-    "wide_pads, request_scope", [(False, False), (True, False), (True, True)]
-)
+@pytest.mark.parametrize("request_scope", [False, True])
 async def test_register_model_preserves_source_with_sglang_modelexpress(
-    monkeypatch, tmp_path, model_source, worker_name, wide_pads, request_scope
+    monkeypatch, tmp_path, model_source, worker_name, request_scope
 ):
     if sglang_register is None:
         pytest.skip("dynamo.sglang.register is unavailable")
@@ -2681,9 +2678,6 @@ async def test_register_model_preserves_source_with_sglang_modelexpress(
 
     monkeypatch.setattr(sglang_register, "get_runtime_config", fake_get_runtime_config)
     monkeypatch.setattr(sglang_register, "register_model", fake_register_model)
-    monkeypatch.setattr(
-        sglang_register, "sglang_has_wide_mm_pad_values", lambda: wide_pads
-    )
     monkeypatch.setattr(
         sglang_register,
         "supports_mm_request_cache_scope",
@@ -2733,7 +2727,7 @@ async def test_register_model_preserves_source_with_sglang_modelexpress(
                 "kv_event_block_id_scheme": "dynamo-canonical-v1",
             }
         }
-        if wide_pads and worker_name == "Aggregated"
+        if request_scope and worker_name == "Aggregated"
         else None
     )
     if expected_identity is not None and request_scope:
@@ -2764,7 +2758,6 @@ async def test_register_model_uses_engine_managed_path_for_runai_object_storage(
 
     monkeypatch.setattr(sglang_register, "get_runtime_config", fake_get_runtime_config)
     monkeypatch.setattr(sglang_register, "register_model", fake_register_model)
-    monkeypatch.setattr(sglang_register, "sglang_has_wide_mm_pad_values", lambda: True)
 
     server_args = SimpleNamespace(
         model_path="s3://bucket/model",
@@ -2801,10 +2794,7 @@ async def test_register_model_uses_engine_managed_path_for_runai_object_storage(
 
     assert result is True
     assert captured["args"][3] == str(tmp_path / metadata_dir)
-    assert captured["kwargs"]["indexer_identity"]["semantics"] == {
-        "model_source": "s3://bucket/model",
-        "kv_event_block_id_scheme": "dynamo-canonical-v1",
-    }
+    assert captured["kwargs"]["indexer_identity"] is None
     assert "skip_model_path_fetch" not in captured["kwargs"]
     assert captured["kwargs"]["ignore_weights"] is False
 

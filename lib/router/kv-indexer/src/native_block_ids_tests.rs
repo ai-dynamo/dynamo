@@ -58,7 +58,9 @@ fn native(
 async fn native_aliases_follow_source_eviction_and_snapshot() {
     for threads in [1, 2] {
         let indexer = create_indexer(4, threads);
-        let mut normalizer = ZmqEventNormalizer::new(4).with_engine_owned_mm_identity(true);
+        let mut normalizer = ZmqEventNormalizer::new(4)
+            .with_engine_owned_mm_identity(true)
+            .with_mm_request_cache_scope(true);
         let a = WorkerWithDpRank::new(11, 0);
         let b = WorkerWithDpRank::new(11, 1);
         let ids_a = [(1 << 63) + 101, (1 << 63) + 102];
@@ -140,7 +142,9 @@ async fn native_aliases_follow_source_eviction_and_snapshot() {
 async fn native_aliases_survive_gpu_eviction_and_lower_tier_dump() {
     for threads in [1, 2] {
         let indexer = create_indexer(4, threads);
-        let mut normalizer = ZmqEventNormalizer::new(4).with_engine_owned_mm_identity(true);
+        let mut normalizer = ZmqEventNormalizer::new(4)
+            .with_engine_owned_mm_identity(true)
+            .with_mm_request_cache_scope(true);
         let worker = WorkerWithDpRank::new(13, 0);
         let ids = [501, 502];
         let first = normalize(&mut normalizer, worker, store(&ids, "GPU"));
@@ -197,7 +201,9 @@ async fn native_cache_owner_aliases_survive_worker_reset_and_dump() {
         KvTransferCandidateSource::CacheOwner(ResidencyOwner::CacheOwner(owner).compact_key());
     let indexer = create_indexer(4, 2);
     let worker = WorkerWithDpRank::new(13, 0);
-    let mut normalizer = ZmqEventNormalizer::new(4).with_engine_owned_mm_identity(true);
+    let mut normalizer = ZmqEventNormalizer::new(4)
+        .with_engine_owned_mm_identity(true)
+        .with_mm_request_cache_scope(true);
     let event = normalize(&mut normalizer, worker, store(&[501, 502], "CPU"));
     let KvCacheEventData::Stored(stored) = &event.event.data else {
         panic!("store")
@@ -239,6 +245,45 @@ async fn native_cache_owner_aliases_survive_worker_reset_and_dump() {
             ExternalSequenceBlockHash(1502)
         ]
     );
+
+    let remote = WorkerWithDpRank::new(14, 0);
+    apply(
+        &restored,
+        normalize(&mut normalizer, remote, store(&[901, 902], "CPU")),
+    )
+    .await;
+    apply(
+        &restored,
+        normalize(&mut normalizer, remote, remove(&[901], "CPU")),
+    )
+    .await;
+    assert_eq!(
+        restored
+            .transfer_block_hashes_with_local_prefix(remote.into(), &chain, 1, [source])
+            .unwrap()
+            .as_ref(),
+        [
+            ExternalSequenceBlockHash(1501),
+            ExternalSequenceBlockHash(902)
+        ]
+    );
+    assert!(
+        restored
+            .transfer_block_hashes_with_local_prefix(remote.into(), &chain, 3, [source])
+            .is_none()
+    );
+    apply(
+        &restored,
+        normalize(&mut normalizer, remote, remove(&[902], "CPU")),
+    )
+    .await;
+    // The target owner holds both blocks, but cannot substitute for a missing
+    // selected-source suffix.
+    assert!(
+        restored
+            .transfer_block_hashes_with_local_prefix(remote.into(), &chain, 1, [source])
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -250,7 +295,9 @@ async fn branch_dump_preserves_remaining_native_aliases_across_routing_prefix() 
             .collect();
         let branch = BranchShardedIndexer::new(shards, depth, 4);
         let worker = WorkerWithDpRank::new(17, 1);
-        let mut normalizer = ZmqEventNormalizer::new(4).with_engine_owned_mm_identity(true);
+        let mut normalizer = ZmqEventNormalizer::new(4)
+            .with_engine_owned_mm_identity(true)
+            .with_mm_request_cache_scope(true);
         let first = normalize(&mut normalizer, worker, store(&[701, 702], "GPU"));
         let KvCacheEventData::Stored(stored) = &first.event.data else {
             panic!("store")

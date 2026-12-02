@@ -80,7 +80,9 @@ fn decode_one(wire: Value) -> RawKvEvent {
 }
 
 fn engine_owned_normalizer() -> ZmqEventNormalizer {
-    ZmqEventNormalizer::new(BLOCK as u32).with_engine_owned_mm_identity(true)
+    ZmqEventNormalizer::new(BLOCK as u32)
+        .with_engine_owned_mm_identity(true)
+        .with_mm_request_cache_scope(true)
 }
 
 fn run(
@@ -151,14 +153,30 @@ fn request(label: u64) -> Vec<LocalBlockHash> {
 
 #[tokio::test]
 async fn image_is_excluded_with_its_descendants() {
-    for (engine_owned, pads, with_labels) in [
-        (true, IMAGE_X, false),
-        (false, IMAGE_X, false),
-        (false, IMAGE_X, true),
-        (true, [1_000_000, 1_000_001, 1_000_002, 1_000_003], false),
+    for (engine_owned, scoped, pads, with_labels) in [
+        (true, true, IMAGE_X, false),
+        (false, false, IMAGE_X, false),
+        (false, false, IMAGE_X, true),
+        (
+            true,
+            true,
+            [1_000_000, 1_000_001, 1_000_002, 1_000_003],
+            false,
+        ),
+        (true, false, IMAGE_X, false),
+        (
+            true,
+            false,
+            [1_000_000, 1_000_001, 1_000_002, 1_000_003],
+            true,
+        ),
     ] {
-        let mut normalizer =
-            ZmqEventNormalizer::new(BLOCK as u32).with_engine_owned_mm_identity(engine_owned);
+        let mut normalizer = ZmqEventNormalizer::new(BLOCK as u32)
+            .with_engine_owned_mm_identity(engine_owned)
+            .with_mm_request_cache_scope(scoped);
+        if !scoped {
+            normalizer = normalizer.with_engine_mm_id_capacity(0);
+        }
         let mut indexes = Indexes::new();
 
         let mut wire = stored(
@@ -176,7 +194,8 @@ async fn image_is_excluded_with_its_descendants() {
         let store = store_data(&event).expect("text prefix still published");
         assert_eq!(store.blocks.len(), 1);
         let text_id = store.blocks[0].block_hash.0;
-        if engine_owned {
+        assert_eq!(event.block_id_mapping.is_some(), scoped);
+        if scoped {
             assert_ne!(text_id, E_T);
         } else {
             assert_eq!(text_id, E_T);
@@ -428,9 +447,12 @@ fn unflagged_source_keeps_legacy_pads() {
 /// surviving block needs.
 #[test]
 fn eagle_overlap_token_is_classified_with_the_preceding_block() {
-    for engine_owned in [false, true] {
-        let normalizer =
-            || ZmqEventNormalizer::new(BLOCK as u32).with_engine_owned_mm_identity(engine_owned);
+    for (engine_owned, scoped) in [(false, false), (true, false), (true, true)] {
+        let normalizer = || {
+            ZmqEventNormalizer::new(BLOCK as u32)
+                .with_engine_owned_mm_identity(engine_owned)
+                .with_mm_request_cache_scope(scoped)
+        };
 
         // The image starts at the overlap token of block 0.
         let mut at_overlap: Vec<u64> = (100..100 + BLOCK as u64).collect();
@@ -454,7 +476,7 @@ fn eagle_overlap_token_is_classified_with_the_preceding_block() {
         );
         let store = store_data(&event).expect("text block published");
         assert_eq!(store.blocks.len(), 1, "engine_owned={engine_owned}");
-        if engine_owned {
+        if scoped {
             assert_ne!(store.blocks[0].block_hash.0, E_T);
         } else {
             assert_eq!(store.blocks[0].block_hash.0, E_T);

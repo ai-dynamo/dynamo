@@ -94,6 +94,7 @@ pub enum WorkerSource {
 pub struct ListenerInfo {
     endpoint: String,
     engine_owned_mm_identity: bool,
+    mm_request_cache_scope: bool,
     idempotent_stores: bool,
     status: ListenerStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -146,6 +147,7 @@ pub struct ListenerRecord {
     pub(super) endpoint: String,
     replay_endpoint: Option<String>,
     pub(super) engine_owned_mm_identity: bool,
+    pub(super) mm_request_cache_scope: bool,
     pub(super) idempotent_stores: bool,
     pub(super) block_size: u32,
     indexer: Indexer,
@@ -155,10 +157,12 @@ pub struct ListenerRecord {
 }
 
 impl ListenerRecord {
+    #[expect(clippy::too_many_arguments)]
     fn new(
         endpoint: String,
         replay_endpoint: Option<String>,
         engine_owned_mm_identity: bool,
+        mm_request_cache_scope: bool,
         idempotent_stores: bool,
         block_size: u32,
         indexer: Indexer,
@@ -168,6 +172,7 @@ impl ListenerRecord {
             endpoint,
             replay_endpoint,
             engine_owned_mm_identity,
+            mm_request_cache_scope,
             idempotent_stores,
             block_size,
             indexer,
@@ -175,6 +180,7 @@ impl ListenerRecord {
             ingest: Arc::new(tokio::sync::Mutex::new(ListenerIngestState::new(
                 block_size,
                 engine_owned_mm_identity,
+                mm_request_cache_scope,
             ))),
             runtime: Mutex::new(ListenerRuntime {
                 status: ListenerStatus::Pending,
@@ -309,6 +315,7 @@ impl ListenerRecord {
         ListenerInfo {
             endpoint: self.endpoint.clone(),
             engine_owned_mm_identity: self.engine_owned_mm_identity,
+            mm_request_cache_scope: self.mm_request_cache_scope,
             idempotent_stores: self.idempotent_stores,
             status: runtime.status,
             last_error: runtime.last_error.clone(),
@@ -477,6 +484,7 @@ impl WorkerRegistry {
         block_size: u32,
         replay_endpoint: Option<String>,
         engine_owned_mm_identity: bool,
+        mm_request_cache_scope: bool,
         idempotent_stores: bool,
     ) -> Result<()> {
         let _worker = self.lock_worker_operation(instance_id).await;
@@ -510,6 +518,7 @@ impl WorkerRegistry {
             endpoint,
             replay_endpoint,
             engine_owned_mm_identity,
+            mm_request_cache_scope,
             idempotent_stores,
             bs,
             indexer,
@@ -952,6 +961,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -998,6 +1008,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -1030,6 +1041,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -1044,6 +1056,7 @@ mod tests {
             "default".into(),
             1,
             None,
+            false,
             false,
             false,
         );
@@ -1110,7 +1123,9 @@ mod tests {
     #[tokio::test]
     async fn register_records_engine_owned_mm_identity_per_listener() {
         let registry = test_registry();
-        for (dp_rank, engine_owned) in [(0, false), (1, true)] {
+        for (dp_rank, engine_owned, scoped) in
+            [(0, false, false), (1, true, false), (2, true, true)]
+        {
             registry
                 .register(
                     1,
@@ -1121,6 +1136,7 @@ mod tests {
                     1,
                     None,
                     engine_owned,
+                    scoped,
                     false,
                 )
                 .await
@@ -1130,6 +1146,8 @@ mod tests {
         let entry = registry.workers.get(&1).unwrap();
         assert!(!entry.listeners[&0].engine_owned_mm_identity);
         assert!(entry.listeners[&1].engine_owned_mm_identity);
+        assert!(!entry.listeners[&1].mm_request_cache_scope);
+        assert!(entry.listeners[&2].mm_request_cache_scope);
         drop(entry);
         let listed = serde_json::to_value(registry.list()).unwrap();
         assert_eq!(
@@ -1152,6 +1170,7 @@ mod tests {
                     "default".to_string(),
                     1,
                     None,
+                    false,
                     false,
                     idempotent_stores,
                 )
@@ -1186,6 +1205,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -1199,6 +1219,7 @@ mod tests {
                 "default".to_string(),
                 1,
                 None,
+                false,
                 false,
                 false,
             )
@@ -1239,6 +1260,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -1262,6 +1284,7 @@ mod tests {
                 "default".to_string(),
                 1,
                 None,
+                false,
                 false,
                 false,
             )
@@ -1297,6 +1320,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -1330,6 +1354,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -1343,6 +1368,7 @@ mod tests {
                 "other-group".to_string(),
                 8,
                 None,
+                false,
                 false,
                 false,
             )

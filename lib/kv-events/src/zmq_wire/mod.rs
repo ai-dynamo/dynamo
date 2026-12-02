@@ -179,12 +179,18 @@ impl ZmqEventNormalizer {
     }
 
     /// Mark this source as deriving multimodal pad values from engine
-    /// identities (sgl-project/sglang#43043): labeled spans map to Dynamo routing
-    /// pads and all indexed chains get Dynamo-owned ids. Other multimodal values
-    /// and their following blocks are excluded. Unflagged sources exclude only
-    /// values that did not fit in `u32`.
+    /// identities (sgl-project/sglang#43043). Unmapped multimodal values and
+    /// their descendants are excluded. Unflagged sources exclude only values
+    /// that did not fit in `u32`.
     pub fn with_engine_owned_mm_identity(mut self, enabled: bool) -> Self {
-        self.engine_mm = mm_labels::EngineMmState::new(enabled);
+        self.engine_mm.engine_owned = enabled;
+        self
+    }
+
+    /// Enable canonical IDs and span rewriting for a source that echoes the
+    /// complete request cache scope and per-item routing labels.
+    pub fn with_mm_request_cache_scope(mut self, enabled: bool) -> Self {
+        self.engine_mm.request_cache_scope = enabled;
         self
     }
 
@@ -311,7 +317,9 @@ impl ZmqEventNormalizer {
             }
             _ => {}
         }
-        if self.engine_mm.engine_owned() && mm_labels::has_unscoped_media(&raw) {
+        if (self.engine_mm.engine_owned() || self.engine_mm.request_cache_scope)
+            && mm_labels::has_unscoped_media(&raw, self.engine_mm.request_cache_scope)
+        {
             return Err(ZmqEventFilterReason::UnscopedMultimodalRequest);
         }
         if !is_lower_tier {
@@ -340,11 +348,12 @@ impl ZmqEventNormalizer {
         };
         // Engine-owned pads replace the placeholder tokens that vLLM-style
         // normalization rewrites, so only legacy sources use those ids.
-        let (image_token_id, video_token_id) = if self.engine_mm.engine_owned() {
-            (None, None)
-        } else {
-            (self.image_token_id, self.video_token_id)
-        };
+        let (image_token_id, video_token_id) =
+            if self.engine_mm.engine_owned() || self.engine_mm.request_cache_scope {
+                (None, None)
+            } else {
+                (self.image_token_id, self.video_token_id)
+            };
         let convert = |raw| {
             convert_event(
                 raw,

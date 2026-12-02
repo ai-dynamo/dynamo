@@ -101,6 +101,8 @@ struct RegisterRequest {
     /// are excluded.
     #[serde(default)]
     engine_owned_mm_identity: bool,
+    #[serde(default)]
+    mm_request_cache_scope: bool,
     /// The source sends one remove per block however many times it stored the block
     /// (SGLang), so repeated stores are not counted. Otherwise each store needs its own
     /// remove before the block leaves the index (vLLM).
@@ -192,6 +194,7 @@ async fn register(
             req.block_size,
             req.replay_endpoint,
             req.engine_owned_mm_identity,
+            req.mm_request_cache_scope,
             req.idempotent_stores,
         )
         .await
@@ -755,6 +758,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -769,6 +773,7 @@ mod tests {
                 "other".to_string(),
                 8,
                 None,
+                false,
                 false,
                 false,
             )
@@ -990,6 +995,7 @@ mod tests {
                 "default".to_string(),
                 4,
                 None,
+                false,
                 false,
                 false,
             )

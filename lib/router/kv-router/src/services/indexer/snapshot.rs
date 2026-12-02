@@ -22,6 +22,8 @@ pub(super) struct ListenerSnapshot {
     endpoint: String,
     block_size: u32,
     engine_owned_mm_identity: bool,
+    #[serde(default)]
+    mm_request_cache_scope: bool,
     idempotent_stores: bool,
     watermark: u64,
     normalizer: ZmqNormalizerSnapshot,
@@ -42,6 +44,7 @@ impl ListenerSnapshot {
             endpoint: record.endpoint.clone(),
             block_size: record.block_size,
             engine_owned_mm_identity: record.engine_owned_mm_identity,
+            mm_request_cache_scope: record.mm_request_cache_scope,
             idempotent_stores: record.idempotent_stores,
             watermark: record.watermark.load(Ordering::Acquire),
             normalizer: state.normalizer.snapshot()?,
@@ -63,6 +66,7 @@ impl ListenerSnapshot {
                 &self.normalizer,
                 self.block_size,
                 self.engine_owned_mm_identity,
+                self.mm_request_cache_scope,
             )
             .map_err(anyhow::Error::msg)?,
             dedup: rmp_serde::from_slice(&self.dedup)
@@ -74,6 +78,7 @@ impl ListenerSnapshot {
         self.endpoint == record.endpoint
             && self.block_size == record.block_size
             && self.engine_owned_mm_identity == record.engine_owned_mm_identity
+            && self.mm_request_cache_scope == record.mm_request_cache_scope
             && self.idempotent_stores == record.idempotent_stores
     }
 }
@@ -121,7 +126,7 @@ impl WorkerRegistry {
             record
                 .watermark
                 .store(snapshot.watermark, Ordering::Release);
-        } else if record.engine_owned_mm_identity {
+        } else if record.mm_request_cache_scope {
             // A fresh normalizer cannot interpret canonical entries left by a
             // prior listener, including a cancelled source-removal operation.
             record
@@ -151,7 +156,7 @@ impl WorkerRegistry {
                 entry
                     .listeners
                     .values()
-                    .any(|record| record.engine_owned_mm_identity)
+                    .any(|record| record.mm_request_cache_scope)
             })
         {
             anyhow::bail!(
@@ -210,7 +215,7 @@ impl WorkerRegistry {
         let records: Vec<_> = self
             .listener_records()
             .into_iter()
-            .filter(|(_, _, _, record)| record.engine_owned_mm_identity)
+            .filter(|(_, _, _, record)| record.mm_request_cache_scope)
             .collect();
         let mut guards = Vec::with_capacity(records.len());
         for (_, _, _, record) in &records {

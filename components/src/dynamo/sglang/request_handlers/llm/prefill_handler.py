@@ -202,7 +202,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         reject_unconsumed_media(
             inner_request, consumes_media=engine_consumes_media(self.engine)
         )
-        mm_kwargs = build_disagg_mm_kwargs(inner_request)
+        mm_kwargs = build_disagg_mm_kwargs(inner_request, engine=self.engine)
 
         routing = inner_request.get("routing") or {}
         priority = routing.get("priority")

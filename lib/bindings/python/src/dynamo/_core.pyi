@@ -1364,6 +1364,7 @@ class KvEventPublisher:
         video_token_id: Optional[int] = None,
         engine_owned_mm_identity: bool = False,
         idempotent_stores: bool = False,
+        mm_request_cache_scope: bool = False,
     ) -> None:
         """
         Create a `KvEventPublisher` object.
@@ -1392,6 +1393,8 @@ class KvEventPublisher:
                 so every event token at or above 1,000,000 is excluded from the index.
                 Otherwise only values that do not fit in 32 bits are.
             idempotent_stores: Do not refcount repeated stores. Set for SGLang.
+            mm_request_cache_scope: Enable canonical IDs for sources echoing
+                the request cache salt and per-item multimodal routing labels.
         """
 
     def publish_stored(

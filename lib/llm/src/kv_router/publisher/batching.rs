@@ -232,7 +232,12 @@ impl BatchingState {
     ) {
         let tier = placement_event.placement.tier;
         let domain = placement_event.placement.residency_domain;
-        let policy = self.dedup_policy(domain);
+        // The normalizer owns canonical alias residency counts.
+        let policy = if placement_event.block_id_mapping.is_some() {
+            EventDedupPolicy::SetLike
+        } else {
+            self.dedup_policy(domain)
+        };
         let session_id = placement_event.session_id;
         let block_id_mapping = placement_event.block_id_mapping;
         let mut event = placement_event.event;

@@ -28,6 +28,7 @@ pub struct IndexerConfig {
     pub routing_group: String,
     /// Initial `workers` derive multimodal pad values from engine identities.
     pub engine_owned_mm_identity: bool,
+    pub mm_request_cache_scope: bool,
     /// Initial `workers` send one remove per block however many times they stored it.
     pub idempotent_stores: bool,
     pub peers: Option<String>,
@@ -167,6 +168,7 @@ async fn run_common(
                     block_size,
                     None,
                     config.engine_owned_mm_identity,
+                    config.mm_request_cache_scope,
                     config.idempotent_stores,
                 )
                 .await?;

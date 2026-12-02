@@ -6,9 +6,9 @@
 //! Since sgl-project/sglang#43043, SGLang fills each multimodal item with pad
 //! values derived from its own identity, so event tokens no longer equal
 //! Dynamo's routing pads. SGLang echoes the caller's per-item routing label as
-//! block-relative spans. This module rewrites those positions to
+//! block-relative spans. With request-cache scope enabled, this module rewrites those positions to
 //! `pad_value_for_mm_hash(label)` before hashing and gives every block from an
-//! engine-owned source a Dynamo-owned id, `compute_next_seq_hash(parent, local)`.
+//! request-scoped source a Dynamo-owned id, `compute_next_seq_hash(parent, local)`.
 //! This includes text-only chains: SGLang namespaces a whole multimodal request
 //! by its media, so even leading text can have several engine ids for one local
 //! routing hash.
@@ -26,8 +26,8 @@
 //!
 //! Every source excludes values that did not fit in `u32`: they all narrow to
 //! one sentinel, so indexing them would give different images one local hash.
-//! Only a source flagged as engine-owned multimodal identity maps labeled spans
-//! and excludes every other value at or above `MM_PAD_SHIFT_VALUE`. Legacy
+//! Engine-owned sources also exclude values at or above `MM_PAD_SHIFT_VALUE`;
+//! only request-scoped sources map labeled spans. Legacy
 //! sources keep those values, because their pads are Dynamo's own routing
 //! values.
 //!
@@ -80,7 +80,8 @@ fn tier_bit(tier: StorageTier) -> u8 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct EngineMmState {
-    engine_owned: bool,
+    pub(super) engine_owned: bool,
+    pub(super) request_cache_scope: bool,
     ids: FxHashMap<(WorkerWithDpRank, u64), MappedBlock>,
     #[serde(skip)]
     mapped_residencies: usize,
@@ -98,7 +99,7 @@ enum BlockIssue {
     InvalidSpan,
 }
 
-pub(super) fn has_unscoped_media(raw: &RawKvEvent) -> bool {
+pub(super) fn has_unscoped_media(raw: &RawKvEvent, request_cache_scope: bool) -> bool {
     let RawKvEvent::BlockStored {
         cache_namespace: Some(engine_namespace),
         request_cache_salt: Some(request_namespace),
@@ -109,19 +110,21 @@ pub(super) fn has_unscoped_media(raw: &RawKvEvent) -> bool {
     };
     engine_namespace.starts_with("sglang-mm-v1:")
         && request_namespace.as_ref() != Some(engine_namespace)
-        && !request_namespace.as_deref().is_some_and(|namespace| {
-            namespace
-                .strip_prefix(super::SGLANG_MM_REQUEST_SALT_PREFIX)
-                .is_some_and(|digest| {
-                    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-        })
+        && !(request_cache_scope
+            && request_namespace.as_deref().is_some_and(|namespace| {
+                namespace
+                    .strip_prefix(super::SGLANG_MM_REQUEST_SALT_PREFIX)
+                    .is_some_and(|digest| {
+                        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+            }))
 }
 
 impl EngineMmState {
     pub(super) fn new(engine_owned: bool) -> Self {
         Self {
             engine_owned,
+            request_cache_scope: false,
             ids: FxHashMap::default(),
             mapped_residencies: 0,
             refs: FxHashMap::default(),
@@ -175,7 +178,7 @@ impl EngineMmState {
     }
 
     fn is_multimodal(&self, token: u32) -> bool {
-        if self.engine_owned {
+        if self.engine_owned || self.request_cache_scope {
             u64::from(token) >= MM_PAD_SHIFT_VALUE
         } else {
             token == WIDE_TOKEN_SENTINEL
@@ -226,7 +229,7 @@ impl EngineMmState {
         // Spans are consumed here; leaving them would make conversion mix the
         // labels into the block hash, which the request side never does. Legacy
         // sources keep their multimodal infos.
-        let spans = if self.engine_owned {
+        let spans = if self.request_cache_scope {
             block_mm_infos.take()
         } else {
             None
@@ -245,7 +248,7 @@ impl EngineMmState {
                 // Conversion drops short blocks; nothing to classify here.
                 break;
             }
-            let result = if self.engine_owned && !eagle {
+            let result = if self.request_cache_scope && !eagle {
                 let block_spans = spans
                     .as_ref()
                     .and_then(|spans| spans.get(block_idx))
@@ -285,7 +288,7 @@ impl EngineMmState {
         !block_hashes.is_empty()
     }
 
-    /// Replace engine ids with Dynamo-owned ids for engine-owned sources.
+    /// Replace engine ids with Dynamo-owned ids for request-scoped sources.
     /// Leading blocks already indexed under the same Dynamo-owned id are
     /// dropped from the store. Returns `false` when nothing new remains.
     pub(super) fn translate_store(
@@ -294,7 +297,7 @@ impl EngineMmState {
         worker: WorkerWithDpRank,
         tier: StorageTier,
     ) -> bool {
-        if !self.engine_owned {
+        if !self.request_cache_scope {
             return true;
         }
         let update = event
@@ -316,7 +319,9 @@ impl EngineMmState {
         }
         let mut parent_effective = mapped_parent.map(|block| block.dynamo_id);
         let mut run_parent = parent_effective;
-        let mut publishing = false;
+        // Session reuse reports must retain their already-resident prefix so
+        // session tracking sees the complete stored lineage.
+        let mut publishing = event.session_id.is_some();
 
         let blocks = std::mem::take(&mut store.blocks);
         let mut published = Vec::with_capacity(blocks.len());
@@ -405,7 +410,7 @@ impl EngineMmState {
         worker: WorkerWithDpRank,
         tier: StorageTier,
     ) {
-        if self.engine_owned
+        if self.request_cache_scope
             && let KvCacheEventData::Removed(remove) = &event.event.data
         {
             event.block_id_mapping = Some(BlockIdMappingUpdate {

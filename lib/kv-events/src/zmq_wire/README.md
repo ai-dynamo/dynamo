@@ -88,8 +88,9 @@ with `block_hashes`; each block contains `[start, length, label]` spans with
 block-relative token offsets and lengths. The label echoes Dynamo's hexadecimal
 `u64` media hash. For example, `[[], [[0, 4, "0123456789abcdef"]]]` labels the
 first four tokens of the second block. The field adds no positional slot.
-For sources flagged with `engine_owned_mm_identity`, events without usable
-labels retain multimodal exclusion.
+The `engine_owned_mm_identity` flag enables conservative wide-pad exclusion.
+The independent, default-false `mm_request_cache_scope` flag enables span
+translation only for sources satisfying the complete request-scope contract.
 
 SGLang's `dynamo` format can also report `request_cache_salt`, the request
 namespace supplied to the engine, including one set by a proxy. Selection is by field
@@ -101,7 +102,7 @@ selects the unsalted namespace during decoding. An engine-owned media source
 without a compatible whole-request scope is then filtered as described below. This adds no
 positional slot. SGLang omits the field when it equals `cache_salt`.
 
-For `engine_owned_mm_identity` sources, all indexed blocks receive canonical
+For `mm_request_cache_scope` sources, all indexed blocks receive canonical
 routing IDs, including text-only requests and text before media. The internal
 media salt gives identical text prefixes different engine IDs; translating only
 media blocks would leave those prefixes aliased during eviction. A continuation
@@ -128,8 +129,8 @@ no media keep their original namespace.
 
 For engine-owned sources, an event whose `cache_salt` starts with
 `sglang-mm-v1:` and differs from its explicit `request_cache_salt` is accepted
-only when the request namespace has this prefix and a 64-digit hexadecimal
-digest. Otherwise the entire store is filtered as `unscoped_multimodal_request`.
+only when `mm_request_cache_scope` is enabled and the request namespace has
+this prefix and a 64-digit hexadecimal digest. Otherwise the entire store is filtered as `unscoped_multimodal_request`.
 An omitted `request_cache_salt` retains legacy decoding behavior.
 
 ## Normalized Native-ID Metadata

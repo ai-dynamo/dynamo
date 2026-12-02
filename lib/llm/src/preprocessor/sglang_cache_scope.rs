@@ -54,16 +54,23 @@ mod tests {
     use dynamo_model_card::model_card::{ModelDeploymentCard, ModelInfoType};
 
     use super::*;
-    use crate::preprocessor::{NvCreateChatCompletionRequest, OpenAIPreprocessor, mm_routing};
+    use crate::preprocessor::{NvCreateChatCompletionRequest, OpenAIPreprocessor};
 
     const BLOCK: usize = 16;
     const PREFIX_BLOCKS: usize = 64;
 
     fn preprocessor(scoped: bool) -> (Arc<OpenAIPreprocessor>, tempfile::TempDir) {
-        let model = mm_routing::glm5_next::tests::model_dir();
+        let model = tempfile::tempdir().unwrap();
         let config_path = model.path().join("config.json");
-        let mut config: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let mut config: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/data/glm5-next-routing/config.json"
+        ))
+        .unwrap();
+        std::fs::write(
+            model.path().join("processor_config.json"),
+            include_str!("../../tests/data/glm5-next-routing/processor_config.json"),
+        )
+        .unwrap();
         // The mock tokenizer lacks GLM's special tokens; model vocabulary
         // metadata admits the real placeholders supplied through token_data.
         config["vocab_size"] = 155_000.into();

@@ -924,7 +924,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
             # Decode re-extracts the media so its token layout matches prefill's
             # and the transferred KV lines up.
-            decode_mm_kwargs = build_disagg_mm_kwargs(request)
+            decode_mm_kwargs = build_disagg_mm_kwargs(request, engine=self.engine)
 
             decode = await self.engine.async_generate(
                 **input_param,

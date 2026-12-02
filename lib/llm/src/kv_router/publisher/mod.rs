@@ -44,6 +44,8 @@ mod attachment_owner;
 mod batching;
 mod event_processor;
 mod multimodal_embedding_cache;
+#[cfg(test)]
+mod session_alias_tests;
 mod sinks;
 mod state_agent;
 mod state_agent_host;
@@ -100,10 +102,12 @@ pub enum KvEventSourceConfig {
         /// Cannot be combined with `recovery`.
         liveness: Option<(u32, std::time::Duration)>,
         /// The source derives multimodal pad values from engine identities.
-        /// Valid routing labels translate media spans; unmapped tokens at or
-        /// above `MM_PAD_SHIFT_VALUE` are excluded. All indexed blocks use
-        /// canonical routing IDs while retaining native IDs for transfer hints.
+        /// Tokens at or above `MM_PAD_SHIFT_VALUE` are excluded unless the
+        /// separately enabled request-scope contract maps them.
         engine_owned_mm_identity: bool,
+        /// The source echoes request cache scope and routing labels, enabling
+        /// canonical IDs while retaining native aliases for transfer hints.
+        mm_request_cache_scope: bool,
         /// The source emits one remove per block however many times it stored
         /// it (SGLang), so the publisher does not count repeated Worker-domain
         /// stores on any tier. Otherwise stores are refcounted, because vLLM
@@ -173,6 +177,7 @@ impl KvEventSource {
                 expected_rank,
                 liveness,
                 engine_owned_mm_identity,
+                mm_request_cache_scope,
                 idempotent_stores: _,
                 recovery,
             } => {
@@ -198,6 +203,7 @@ impl KvEventSource {
                             expected_rank,
                             liveness,
                             engine_owned_mm_identity,
+                            mm_request_cache_scope,
                             recovery,
                         ));
                 let listener_abort_handle = listener_handle.abort_handle();

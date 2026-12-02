@@ -16,21 +16,23 @@ pub struct ZmqNormalizerSnapshot {
 
 impl ZmqEventNormalizer {
     pub fn snapshot(&self) -> Result<ZmqNormalizerSnapshot, rmp_serde::encode::Error> {
-        rmp_serde::to_vec_named(self).map(|state| ZmqNormalizerSnapshot { version: 1, state })
+        rmp_serde::to_vec_named(self).map(|state| ZmqNormalizerSnapshot { version: 2, state })
     }
 
     pub fn restore_snapshot(
         snapshot: &ZmqNormalizerSnapshot,
         block_size: u32,
         engine_owned_mm_identity: bool,
+        mm_request_cache_scope: bool,
     ) -> Result<Self, String> {
-        if snapshot.version != 1 {
+        if snapshot.version != 2 {
             return Err("unsupported normalizer snapshot version".to_string());
         }
         let mut restored: Self =
             rmp_serde::from_slice(&snapshot.state).map_err(|error| error.to_string())?;
         if restored.kv_block_size != block_size
             || restored.engine_mm.engine_owned() != engine_owned_mm_identity
+            || restored.engine_mm.request_cache_scope != mm_request_cache_scope
         {
             return Err("normalizer snapshot does not match the registered source".to_string());
         }
@@ -58,11 +60,13 @@ mod tests {
     fn snapshot_rejects_unknown_versions_and_source_changes() {
         let mut snapshot = ZmqEventNormalizer::new(4)
             .with_engine_owned_mm_identity(true)
+            .with_mm_request_cache_scope(true)
             .snapshot()
             .unwrap();
-        assert!(ZmqEventNormalizer::restore_snapshot(&snapshot, 8, true).is_err());
-        assert!(ZmqEventNormalizer::restore_snapshot(&snapshot, 4, false).is_err());
-        snapshot.version += 1;
-        assert!(ZmqEventNormalizer::restore_snapshot(&snapshot, 4, true).is_err());
+        assert!(ZmqEventNormalizer::restore_snapshot(&snapshot, 8, true, true).is_err());
+        assert!(ZmqEventNormalizer::restore_snapshot(&snapshot, 4, false, true).is_err());
+        assert!(ZmqEventNormalizer::restore_snapshot(&snapshot, 4, true, false).is_err());
+        snapshot.version = 1;
+        assert!(ZmqEventNormalizer::restore_snapshot(&snapshot, 4, true, true).is_err());
     }
 }

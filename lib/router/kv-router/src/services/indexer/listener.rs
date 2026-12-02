@@ -155,6 +155,12 @@ fn apply_block_refcounts(
     policy: EventDedupPolicy,
     mut placement_event: PlacementEvent,
 ) -> Option<PlacementEvent> {
+    // Canonical aliases are already reference-counted by the normalizer.
+    let policy = if placement_event.block_id_mapping.is_some() {
+        EventDedupPolicy::SetLike
+    } else {
+        policy
+    };
     // The ZMQ normalizer builds only `Placement::local_worker` placements (the `Worker`
     // domain), so the source's policy covers every event here. If it ever emits
     // `CacheOwner` events, pick the policy per domain, as the dynamo-llm publisher's
@@ -193,10 +199,15 @@ pub(super) struct ListenerIngestState {
 }
 
 impl ListenerIngestState {
-    pub(super) fn new(block_size: u32, engine_owned_mm_identity: bool) -> Self {
+    pub(super) fn new(
+        block_size: u32,
+        engine_owned_mm_identity: bool,
+        mm_request_cache_scope: bool,
+    ) -> Self {
         Self {
             normalizer: ZmqEventNormalizer::new(block_size)
-                .with_engine_owned_mm_identity(engine_owned_mm_identity),
+                .with_engine_owned_mm_identity(engine_owned_mm_identity)
+                .with_mm_request_cache_scope(mm_request_cache_scope),
             dedup: EventDedupFilter::new(),
         }
     }
@@ -701,7 +712,7 @@ mod tests {
         let mut listener = ListenerLoop::new(
             1,
             0,
-            Arc::new(Mutex::new(ListenerIngestState::new(4, false))),
+            Arc::new(Mutex::new(ListenerIngestState::new(4, false, false))),
             false,
             indexer.clone(),
             cancel.clone(),
@@ -737,7 +748,7 @@ mod tests {
         let listener = ListenerLoop::new(
             1,
             0,
-            Arc::new(Mutex::new(ListenerIngestState::new(4, false))),
+            Arc::new(Mutex::new(ListenerIngestState::new(4, false, false))),
             idempotent_stores,
             indexer,
             CancellationToken::new(),
