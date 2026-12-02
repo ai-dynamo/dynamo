@@ -147,10 +147,13 @@ func (r *reconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.
 			Type: "Ready", Status: metav1.ConditionUnknown, Reason: "RuntimeNamespacePending",
 			Message: "Waiting for published worker runtime namespaces", ObservedGeneration: relay.Generation,
 		})
+		var statusErr error
 		if !equality.Semantic.DeepEqual(before.Status, relay.Status) {
-			return ctrl.Result{}, r.Status().Update(ctx, &relay)
+			statusErr = r.Status().Update(ctx, &relay)
 		}
-		return ctrl.Result{}, nil
+
+		// Existing pool Services remain exportable while new worker bindings are pending.
+		return ctrl.Result{}, errors.Join(statusErr, r.reconcileExports(ctx, &relay, &dgd))
 	}
 
 	resources, desiredDeployment, err := render(&relay, namespaces)
