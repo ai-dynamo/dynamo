@@ -22,7 +22,7 @@ use tokio::time::Instant;
 
 use self::actor_slots::ActorSlots;
 use self::capacity::CapacityUpdates;
-use self::cleanup::{AdmissionCleanup, AdmissionLifecycleTransfer, DirectBookingRelease};
+use self::cleanup::{AdmissionCleanup, AdmissionLifecycleTransfer, DirectBookingRelease, Release};
 pub use self::cleanup::{
     BookingHandle, RequestLifecycleLease, SchedulerBookingCleanup, SchedulerCleanupAck,
 };
@@ -757,18 +757,26 @@ impl<
             let capacity_updates = capacity_updates.clone();
             let actor_wake = Arc::clone(&actor_wake);
             let dispatch_gate = Arc::clone(&dispatch_gate);
-            Arc::new(move |booking| {
-                let outcome = slots.free_if_booking(
-                    &booking.request_id,
-                    booking.worker,
-                    booking.attempt_id,
-                    Instant::now(),
-                )?;
+            Arc::new(move |booking, release| {
+                let SchedulerBookingDescriptor {
+                    request_id,
+                    worker,
+                    attempt_id,
+                } = booking;
+                let now = Instant::now();
+                let outcome = match release {
+                    Release::Free => {
+                        slots.free_if_booking(request_id, *worker, *attempt_id, now)?
+                    }
+                    Release::Expire => {
+                        slots.expire_if_booking(request_id, *worker, *attempt_id, now)?
+                    }
+                };
                 if outcome.is_applied()
                     && let Some(updates) =
                         capacity_wake(&capacity_updates, &actor_wake, &dispatch_gate)
                 {
-                    updates.record(Some(booking.worker));
+                    updates.record(Some(*worker));
                 }
                 Ok(())
             })
@@ -1316,7 +1324,7 @@ mod tests {
 
     use super::admit::non_max_overlap_selection;
     use super::capacity::Drained;
-    use super::cleanup::{AdmissionLifecycleState, SchedulerCleanupTarget};
+    use super::cleanup::AdmissionLifecycleState;
     use super::*;
 
     use crate::OverlapSignals;
@@ -1455,19 +1463,6 @@ mod tests {
             worker,
             attempt_id,
         }
-    }
-
-    async fn wait_freed(
-        slots: &ActiveSequencesMultiWorker<NoopSequencePublisher>,
-        booking: &SchedulerBookingDescriptor,
-    ) {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while slots.has_booking(booking) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("booking was freed");
     }
 
     struct DropResponseOnLoadPublisher {
@@ -2443,14 +2438,14 @@ mod tests {
     }
 
     /// The handle frees its booking exactly when it is dropped armed; `commit`
-    /// hands the booking over untouched and `release` frees it with an ack.
-    #[tokio::test(flavor = "multi_thread")]
+    /// hands the booking over untouched and `release` frees it and returns the result.
+    #[tokio::test]
     async fn booking_handle_frees_only_while_armed() {
         let (queue, slots) = make_queue(1, 16, 512, Some(0.0));
 
         let armed = book_directly(&slots, "armed");
         drop(queue.booking_handle(armed.clone()));
-        wait_freed(&slots, &armed).await;
+        assert!(!slots.has_booking(&armed), "a drop frees before it returns");
 
         let committed = book_directly(&slots, "committed");
         let handle = queue.booking_handle(committed.clone());
@@ -2459,15 +2454,12 @@ mod tests {
         assert_eq!(descriptor, committed);
         assert_eq!(descriptor.request_id.as_ptr(), request_id_ptr);
 
-        // Explicit release is immediate. The following actor barrier also
-        // proves commit did not enqueue deferred cleanup for its booking.
         let released = book_directly(&slots, "released");
         queue
             .booking_handle(released.clone())
             .release()
             .await
-            .expect("acknowledged release");
-        queue.update().await;
+            .expect("the release succeeds");
         assert!(
             !slots.has_booking(&released),
             "release frees before it returns"
@@ -2477,6 +2469,41 @@ mod tests {
             "a committed handle leaves the booking to its new owner"
         );
         slots.free(&committed.request_id, decay_now()).unwrap();
+        slots.assert_completely_drained(decay_now());
+    }
+
+    /// A release needs no actor, and neither a handle nor a cleanup keeps the actor running:
+    /// each still frees its booking once the queue is gone.
+    #[tokio::test]
+    async fn bookings_release_after_the_actor_has_stopped() {
+        let (queue, slots) = make_queue(1, 16, 512, Some(0.0));
+        let cleanup = queue.booking_cleanup();
+        let freed = book_directly(&slots, "freed");
+        let expired = book_directly(&slots, "expired");
+        let dropped = book_directly(&slots, "dropped");
+        let handle = queue.booking_handle(dropped.clone());
+        // One request fills the worker, so the next waits, and the stopping actor answers it.
+        let (active, active_rx) = make_request("active", 512);
+        queue.enqueue(active).await;
+        active_rx.await.unwrap().unwrap();
+        let (waiting, waiting_rx) = make_request("waiting", 512);
+        queue.enqueue(waiting).await;
+        assert_eq!(queue.pending_count(), 1);
+
+        drop(queue);
+        let stopped = tokio::time::timeout(Duration::from_secs(1), waiting_rx)
+            .await
+            .expect("the actor stops with a handle and a cleanup outstanding")
+            .unwrap();
+        assert!(matches!(stopped, Err(KvSchedulerError::SubscriberShutdown)));
+
+        cleanup.enqueue(freed.clone());
+        cleanup.enqueue_expired(expired.clone());
+        drop(handle);
+        for booking in [&freed, &expired, &dropped] {
+            assert!(!slots.has_booking(booking), "{}", booking.request_id);
+        }
+        slots.free(&"active".to_string(), decay_now()).unwrap();
         slots.assert_completely_drained(decay_now());
     }
 
@@ -3401,9 +3428,7 @@ mod tests {
         // Cancelling the head exposes `next`, which the gate now holds until a deadline.
         let until = Instant::now() + Duration::from_secs(5);
         *gate.0.lock() = Some(until);
-        actor
-            .cleanup
-            .enqueue(SchedulerCleanupTarget::AdmissionLifecycle(head_transfer));
+        actor.cleanup.enqueue(head_transfer);
         assert!(!actor.drain_cleanup());
         assert_eq!(actor.gate_recheck_at, Some(until));
     }
@@ -3543,47 +3568,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepared_rows_see_releases_the_actor_applied_after_preparation() {
-        for expired in [false, true] {
-            // 32 workers, so the actor re-reads only the rank it wrote since the caller's pass.
-            let prepared_queue = make_prepared_queue_with(32, 1, false, Box::new(LeastLoaded));
-            let mut actor = actor_with_selector_for_test(
-                &prepared_queue.queue,
-                &prepared_queue.slots,
-                counting_policy(
-                    &prepared_queue.prepared_selections,
-                    false,
-                    Box::new(LeastLoaded),
-                ),
-            );
-            // The caller reads worker 0 while it holds a booking.
-            let held = book_directly(&prepared_queue.slots, "held");
-            let (request, mut rx) = make_request("request", 64);
-            let prepared = prepared_queue.queue.prepare_candidates(&request);
-            assert!(prepared.is_some());
+    async fn prepared_rows_see_a_release_the_actor_applied_after_preparation() {
+        // 32 workers, so the actor re-reads only the rank it wrote since the caller's pass.
+        let prepared_queue = make_prepared_queue_with(32, 1, false, Box::new(LeastLoaded));
+        let mut actor = actor_with_selector_for_test(
+            &prepared_queue.queue,
+            &prepared_queue.slots,
+            counting_policy(
+                &prepared_queue.prepared_selections,
+                false,
+                Box::new(LeastLoaded),
+            ),
+        );
+        // The caller reads worker 0 while it holds a booking.
+        let held = book_directly(&prepared_queue.slots, "held");
+        let (request, mut rx) = make_request("request", 64);
+        let prepared = prepared_queue.queue.prepare_candidates(&request);
+        assert!(prepared.is_some());
 
-            let target = if expired {
-                SchedulerCleanupTarget::ExpiredBooking(held)
-            } else {
-                SchedulerCleanupTarget::Booking(held)
-            };
-            actor.cleanup.enqueue(target);
-            actor.drain_cleanup();
+        // A lease dropped after the actor booked its request is the release the actor applies.
+        let transfer = Arc::new(AdmissionLifecycleTransfer::new("held".to_string()));
+        transfer.arm_booking(held);
+        actor.cleanup.enqueue(transfer);
+        actor.drain_cleanup();
 
-            // The release makes worker 0 the least loaded again, though its load was read
-            // before it.
-            let context = AdmissionContext::untracked(0, None);
-            assert_eq!(
-                actor.admit_one(context, request, Instant::now(), prepared),
-                Admission::Booked
-            );
-            assert_eq!(
-                rx.try_recv().unwrap().unwrap().best_worker,
-                WorkerWithDpRank::new(0, 0),
-                "expired: {expired}"
-            );
-            assert_eq!(prepared_queue.prepared_selections(), 1);
-        }
+        // The release makes worker 0 the least loaded again, though its load was read
+        // before it.
+        let context = AdmissionContext::untracked(0, None);
+        assert_eq!(
+            actor.admit_one(context, request, Instant::now(), prepared),
+            Admission::Booked
+        );
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap().best_worker,
+            WorkerWithDpRank::new(0, 0)
+        );
+        assert_eq!(prepared_queue.prepared_selections(), 1);
     }
 
     #[tokio::test]
@@ -4059,26 +4079,39 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_progresses_with_admission_commands_and_capacity_wakes() {
-        let (queue, slots) = make_queue(1, 16, 64, Some(0.0));
-        let booking = book_directly(&slots, "abandoned");
+        let isl = 64;
+        let (queue, slots) = make_queue(1, 16, isl, Some(0.0));
+        let (first, first_rx) = make_request("first", isl);
+        queue.enqueue(first).await;
+        first_rx.await.unwrap().unwrap();
+        let (abandoned, abandoned_rx) = make_request("abandoned", isl);
+        let lease = queue
+            .new_request_lifecycle_lease(Some("abandoned"))
+            .unwrap();
+        let lease = queue
+            .enqueue_with_block_hashes_and_lease(abandoned, None, Some(lease))
+            .await
+            .unwrap();
+        assert_eq!(queue.pending_count(), 1);
         let mut permits = queue
             .admission_tx
             .reserve_many(queue.admission_tx.max_capacity())
             .await
             .unwrap();
-        // No permit is available for the destructor's explicit Cleanup command.
-        drop(queue.booking_handle(booking.clone()));
-        assert!(slots.has_booking(&booking));
+        // No permit is available for the dropped lease's Cleanup command.
+        drop(abandoned_rx);
+        drop(lease);
+        assert_eq!(queue.pending_count(), 1);
         let mut responses = Vec::new();
         for _ in 0..ADMISSION_CHANNEL_CAPACITY {
-            let (request, _rx) = make_request("probe", 64);
+            let (request, _rx) = make_request("probe", isl);
             let (resp_tx, resp_rx) = oneshot::channel();
             permits
                 .next()
                 .unwrap()
                 .send(AdmissionCommand::SelectWithoutAdmission { request, resp_tx });
             responses.push(resp_rx);
-            queue.capacity_changed(Some(booking.worker));
+            queue.capacity_changed(Some(WorkerWithDpRank::new(0, 0)));
         }
         tokio::time::timeout(Duration::from_secs(2), async {
             for response in responses {
@@ -4087,22 +4120,38 @@ mod tests {
         })
         .await
         .expect("admission commands must progress with capacity wakes");
-        assert!(!slots.has_booking(&booking));
+        assert_eq!(queue.pending_count(), 0);
         drop(permits);
-        slots.assert_completely_drained(Instant::now());
+        slots.free(&"first".to_owned(), decay_now()).unwrap();
+        slots.assert_completely_drained(decay_now());
     }
 
     #[tokio::test]
     async fn runtime_control_drains_cleanup_when_the_command_channel_was_full() {
-        let (queue, slots) = make_queue(1, 16, 64, Some(0.0));
-        let booking = book_directly(&slots, "abandoned");
+        let isl = 64;
+        let (queue, slots) = make_queue(1, 16, isl, Some(0.0));
+        let request_id = "abandoned";
+        let (mut request, response_rx) = make_request(request_id, isl);
+        request.mode = ScheduleMode::TrackedWithLifecycle {
+            request_id: request_id.to_string(),
+        };
+        let lease = queue.new_request_lifecycle_lease(Some(request_id)).unwrap();
+        let lease = queue
+            .enqueue_with_block_hashes_and_lease(request, None, Some(lease))
+            .await
+            .unwrap();
+        response_rx.await.unwrap().unwrap();
+        let booked =
+            || slots.any_worker_matches_active_tokens(Instant::now(), |_, tokens| tokens != 0);
         let mut permits = queue
             .admission_tx
             .reserve_many(queue.admission_tx.max_capacity())
             .await
             .unwrap();
-        drop(queue.booking_handle(booking.clone()));
-        assert!(slots.has_booking(&booking));
+        // The actor booked the request, so the dropped lease's release is the actor's, and no
+        // permit is available for its Cleanup command.
+        drop(lease);
+        assert!(booked());
         let (response, receiver) = oneshot::channel();
         permits
             .next()
@@ -4116,9 +4165,47 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(result, Err(RuntimePolicyError::Unsupported)));
-        assert!(!slots.has_booking(&booking));
+        assert!(!booked());
         drop(permits);
         slots.assert_completely_drained(Instant::now());
+    }
+
+    #[tokio::test]
+    async fn dropped_handle_frees_with_every_admission_permit_held() {
+        let isl = 64;
+        let (queue, slots) = make_queue(1, 16, isl, Some(0.0));
+        let (mut held, held_rx) = make_request("held", isl);
+        held.mode = ScheduleMode::TrackedWithLifecycle {
+            request_id: "held".to_string(),
+        };
+        let lease = queue.new_request_lifecycle_lease(Some("held")).unwrap();
+        let lease = queue
+            .enqueue_with_block_hashes_and_lease(held, None, Some(lease))
+            .await
+            .unwrap();
+        held_rx.await.unwrap().unwrap();
+        let booking = lease.commit().expect("the admitted request is booked");
+        let (waiting, waiting_rx) = make_request("waiting", isl);
+        queue.enqueue(waiting).await;
+        assert_eq!(queue.pending_count(), 1);
+        let permits = queue
+            .admission_tx
+            .reserve_many(queue.admission_tx.max_capacity())
+            .await
+            .unwrap();
+
+        // The drop releases on this task: it needs no command permit and is done on return.
+        drop(queue.booking_handle(booking.clone()));
+        assert!(!slots.has_booking(&booking));
+        // Its capacity wake reaches the actor without a permit and admits the waiting request.
+        tokio::time::timeout(Duration::from_secs(2), waiting_rx)
+            .await
+            .expect("the release must wake the capacity-blocked head")
+            .unwrap()
+            .unwrap();
+        drop(permits);
+        slots.free(&"waiting".to_owned(), decay_now()).unwrap();
+        slots.assert_completely_drained(decay_now());
     }
 
     #[tokio::test]
@@ -4687,7 +4774,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_frees_an_expired_booking_without_a_replica_free() {
+    async fn an_expired_release_publishes_no_replica_free() {
         for expired in [false, true] {
             let publisher = RecordingPublisher::default();
             let slots = Arc::new(ActiveSequencesMultiWorker::new(
@@ -4720,9 +4807,7 @@ mod tests {
             } else {
                 cleanup.enqueue(booking.clone());
             }
-            // The actor handles the cleanup command before the barrier's.
-            queue.admission_barrier().await.unwrap();
-
+            // The release is applied before the call returns.
             assert!(!slots.has_booking(&booking), "expired: {expired}");
             let frees = publisher
                 .0
@@ -6820,9 +6905,7 @@ mod tests {
         assert_eq!(actor.pending.next_due_at(0), at(100));
 
         // Cancelling the head moves the class's due time to its successor's.
-        actor
-            .cleanup
-            .enqueue(SchedulerCleanupTarget::AdmissionLifecycle(head_transfer));
+        actor.cleanup.enqueue(head_transfer);
         actor.drain_cleanup();
         assert!(matches!(
             head_rx.try_recv(),
@@ -7780,9 +7863,7 @@ mod tests {
         // A class reports a due time only when it enforces one.
         assert_eq!(actor.due_times(), [at(100), at(150), at(200)]);
 
-        actor
-            .cleanup
-            .enqueue(SchedulerCleanupTarget::AdmissionLifecycle(leaving_transfer));
+        actor.cleanup.enqueue(leaving_transfer);
         actor.drain_cleanup();
         assert!(matches!(
             leaving_rx.try_recv(),
@@ -8762,9 +8843,7 @@ mod tests {
             Some(Arc::clone(&transfer)),
             None
         ));
-        actor
-            .cleanup
-            .enqueue(SchedulerCleanupTarget::AdmissionLifecycle(transfer));
+        actor.cleanup.enqueue(transfer);
         let (queued, mut live_queued_rx) =
             enqueue_into_actor(&queue, &mut actor, "live-queued", None);
         assert!(queued);
