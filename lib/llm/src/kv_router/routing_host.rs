@@ -338,6 +338,7 @@ pub(crate) struct RoutePreview {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RoutePlanSignals {
     pub(crate) worker: WorkerWithDpRank,
+    pub(super) cache_prefix: Option<super::CachePrefix>,
     pub(crate) overlap_blocks: u32,
     pub(crate) cached_tokens: usize,
     pub(crate) potential_decode_blocks: u64,
@@ -361,6 +362,10 @@ impl RoutePlanSignals {
 }
 
 impl RoutePlan {
+    pub(super) fn cache_prefix(&self) -> Option<super::CachePrefix> {
+        self.selection.cache_prefix
+    }
+
     #[cfg(test)]
     pub(crate) fn cleanup_budget_remaining(&self) -> std::time::Duration {
         self.budget.remaining()

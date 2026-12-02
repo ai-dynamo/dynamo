@@ -194,6 +194,7 @@ impl RoutingHost {
         };
         RoutePlanSignals {
             worker: selection.worker,
+            cache_prefix: selection.cache_prefix,
             overlap_blocks: selection.overlap_amount,
             cached_tokens: selection.cached_tokens,
             potential_decode_blocks: selection.potential_decode_blocks,

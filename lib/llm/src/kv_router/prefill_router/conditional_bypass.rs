@@ -5,7 +5,7 @@ use anyhow::Result;
 use dynamo_runtime::pipeline::SingleIn;
 use dynamo_worker_selection::host::ConditionalDisaggDecisionInput;
 
-use super::PrefillRouter;
+use super::{PrefillRouter, media_coverage::MediaRequirement};
 use crate::kv_router::routing_host::{RoutePlan, RoutePlanSignals, is_cancelled};
 use dynamo_frontend_protocols::{
     request_state::tracker::RequestPhase, worker::llm_backend::PreprocessedRequest,
@@ -76,10 +76,22 @@ impl PrefillRouter {
             return Ok(None);
         }
 
+        let block_size = decode_host.kv_router().block_size() as usize;
+        let media = if self.conditional_disagg_media_requires_prefill {
+            MediaRequirement::from_request(request, block_size)
+        } else {
+            MediaRequirement::None
+        };
         let preview = decode_host
             .preview_kv_route(request, RequestPhase::Decode)
             .await?;
         let signals = preview.signals;
+        let coverage = media.coverage(signals.cache_prefix);
+        if !coverage.permits_bypass() {
+            tracing::debug!(request_id, worker = ?signals.worker, ?coverage,
+                "Keeping remote prefill for media");
+            return Ok(None);
+        }
         let mut input =
             ConditionalDisaggDecisionInput::new(routing_token_ids.len(), signals.cached_tokens);
         if self.conditional_disagg_policy.needs_prefill_worker_busy() {
@@ -103,8 +115,7 @@ impl PrefillRouter {
             input = input.with_prefill_chosen_worker_busy(busy);
         }
         let net_new_tokens = input.net_new_tokens();
-        let overlap_tokens =
-            (signals.overlap_blocks as usize) * (decode_host.kv_router().block_size() as usize);
+        let overlap_tokens = signals.overlap_blocks as usize * block_size;
 
         let policy_says_bypass = self
             .conditional_disagg_policy
@@ -149,6 +160,15 @@ impl PrefillRouter {
             let plan = decode_host
                 .plan_kv_route_from_preview(request, preview)
                 .await?;
+            if matches!(media, MediaRequirement::Blocks(_))
+                && (plan.worker() != signals.worker
+                    || !media.coverage(plan.cache_prefix()).permits_bypass())
+            {
+                tracing::debug!(request_id, worker = ?plan.worker(),
+                    "Media coverage changed during decode admission");
+                plan.abort(None).await;
+                return Ok(None);
+            }
             return Ok(Some(ConditionalDisaggDecodeDecision {
                 plan,
                 overlap_tokens,

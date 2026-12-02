@@ -46,6 +46,7 @@ mod admission;
 mod cancellation;
 mod conditional_bypass;
 mod handoff;
+mod media_coverage;
 mod query;
 use activation::ActivationSnapshot;
 use handoff::PrefillTask;
@@ -941,6 +942,7 @@ fn merge_decode_topology_constraints(
 
 #[cfg(test)]
 mod tests {
+    mod media_coverage;
     use super::*;
     use dynamo_kv_router::config::KvRouterConfig;
     use dynamo_runtime::{engine::AsyncEngine, pipeline::Error};
@@ -1530,7 +1532,10 @@ mod tests {
         }
     }
 
-    async fn conditional_test_host() -> (
+    async fn conditional_test_host(
+        use_kv_events: bool,
+        predicted_ttl_secs: Option<f64>,
+    ) -> (
         dynamo_runtime::Runtime,
         Arc<RoutingHost>,
         Arc<RecordingDecodeDispatch>,
@@ -1554,15 +1559,23 @@ mod tests {
         let client = endpoint.client().await.unwrap();
         endpoint.register_endpoint_instance().await.unwrap();
         let worker_id = client.wait_for_instances().await.unwrap()[0].id();
-        let (_workers_tx, workers) =
-            watch::channel(HashMap::from([(worker_id, ModelRuntimeConfig::default())]));
+        let (_workers_tx, workers) = watch::channel(HashMap::from([(
+            worker_id,
+            ModelRuntimeConfig {
+                data_parallel_size: if use_kv_events { 2 } else { 1 },
+                ..Default::default()
+            },
+        )]));
         let config = KvRouterConfig {
             skip_initial_worker_wait: true,
-            use_kv_events: false,
+            use_kv_events,
+            router_predicted_ttl_secs: predicted_ttl_secs,
+            router_event_threads: 1,
             router_track_active_blocks: false,
             ..Default::default()
         };
-        let chooser = KvRouter::new(
+        let parent_token = distributed.child_token();
+        let chooser = KvRouter::new_with_worker_role_and_scheduler_load(
             endpoint,
             client.clone(),
             workers,
@@ -1571,11 +1584,15 @@ mod tests {
             SelectionPolicySource::Registry,
             Some(config),
             None,
+            Some(crate::worker_type::WorkerType::Decode),
             "decode",
             None,
             false,
             None,
             None,
+            dynamo_state_sync::load::SchedulerLoadSender::disabled(parent_token.child_token()),
+            parent_token,
+            true,
         )
         .await
         .unwrap();
@@ -1593,12 +1610,13 @@ mod tests {
 
     #[tokio::test]
     async fn media_requires_prefill_controls_conditional_bypass() {
-        let (runtime, host, _dispatch) = conditional_test_host().await;
+        let (runtime, host, _dispatch) = conditional_test_host(false, None).await;
         for (enabled, has_media, metadata, expect_bypass) in [
             (false, true, false, true),
             (true, true, false, false),
             (true, false, false, true),
-            (true, true, true, true),
+            // This request supplies a block vector without any media positions.
+            (true, true, true, false),
         ] {
             let media_router = active_conditional_router_with(KvRouterConfig {
                 conditional_disagg_enabled: true,
@@ -1636,7 +1654,7 @@ mod tests {
 
     #[tokio::test]
     async fn generate_forwards_bypass_marker_only_to_opted_in_clients() {
-        let (runtime, host, dispatch) = conditional_test_host().await;
+        let (runtime, host, dispatch) = conditional_test_host(false, None).await;
         // No KV events in this test, so nothing is cached and the net-new ratio is
         // 1.0; a ratio threshold above 1.0 makes the ISL policy bypass every request.
         let router = active_conditional_router_with(KvRouterConfig {
