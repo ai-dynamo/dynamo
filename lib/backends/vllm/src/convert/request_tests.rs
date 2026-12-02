@@ -1384,3 +1384,33 @@ fn frontend_router_metadata_rejects_non_array_fields() {
         "InvalidRequest: extra_args.nvext.extra_fields must be an array"
     );
 }
+
+#[test]
+fn the_prompt_codec_writes_the_message_prost_writes() {
+    use dynamo_backend_common::transport::v14::encode_prompt_request;
+    use pb::generate_request::Prompt;
+    use prost_v14::Message;
+
+    // `temperature` (field 5) follows the prompt (field 4); the codec writes the prompt last.
+    let token_ids = pb::GenerateRequest {
+        request_id: "request-1".to_string(),
+        prompt: Some(Prompt::TokenIds(pb::TokenIds {
+            ids: vec![1, 300, 70_000],
+        })),
+        temperature: Some(0.7),
+        ..Default::default()
+    };
+    let text = pb::GenerateRequest {
+        prompt: Some(Prompt::Text("hello".to_string())),
+        ..token_ids.clone()
+    };
+    for request in [token_ids, text] {
+        let mut bytes = Vec::new();
+        encode_prompt_request::<TokenIdsPrompt>(request.clone(), &mut bytes);
+        assert_eq!(bytes.len(), request.encoded_len());
+        assert_eq!(
+            pb::GenerateRequest::decode(bytes.as_slice()).unwrap(),
+            request
+        );
+    }
+}

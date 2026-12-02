@@ -1030,3 +1030,34 @@ fn handoff_names_rank_only_when_prefill_named_it() {
         "disagg_prefill_dp_rank must be a DP rank",
     );
 }
+
+#[test]
+fn the_prompt_codec_writes_the_message_prost_writes() {
+    use dynamo_backend_common::transport::v14::encode_prompt_request;
+    use pb::token_ids_or_list::Value;
+    use prost_v14::Message;
+
+    let input_ids = |value| Some(pb::TokenIdsOrList { value: Some(value) });
+    // `stream` (field 4) follows `input_ids` (field 3); the codec writes the prompt last.
+    let token_ids = pb::GenerateRequest {
+        input_ids: input_ids(Value::One(pb::TokenIds {
+            ids: vec![1, 300, 70_000, -1],
+        })),
+        stream: Some(true),
+        ..Default::default()
+    };
+    // A batch of prompts is left to prost.
+    let batch = pb::GenerateRequest {
+        input_ids: input_ids(Value::Many(Default::default())),
+        ..token_ids.clone()
+    };
+    for request in [token_ids, batch] {
+        let mut bytes = Vec::new();
+        encode_prompt_request::<TokenIdsPrompt>(request.clone(), &mut bytes);
+        assert_eq!(bytes.len(), request.encoded_len());
+        assert_eq!(
+            pb::GenerateRequest::decode(bytes.as_slice()).unwrap(),
+            request
+        );
+    }
+}
