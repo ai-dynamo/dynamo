@@ -17,7 +17,11 @@ mod tracker;
 
 pub use cache::CachedAffinityStore;
 pub use memory::InMemoryAffinityStore;
-pub use selector::{AffinityConfig, AffinitySelector, BreakerConfig, StoreTimer};
+pub(crate) use selector::Breaker;
+pub use selector::{
+    AffinityConfig, AffinitySelector, BreakerConfig, Candidate, StoreTimer, headroom, place,
+    place_at,
+};
 pub use stats::{AffinityStats, CacheStats};
 pub use store::{
     AffinityBinding, AffinityError, AffinityKey, AffinityStore, Expected, WriteOutcome,
