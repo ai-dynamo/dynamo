@@ -557,7 +557,6 @@ class DisaggInferenceSession:
         all_configs_oom = True
 
         for parallel_config in parallel_config_list:
-            # 6-tuple (tp, pp, dp, moe_tp, moe_ep, cp); tolerate legacy 5-tuples.
             (
                 tp_size,
                 pp_size,
@@ -954,7 +953,6 @@ class DisaggInferenceSession:
                 .reset_index(drop=True)
             )
             return disagg_summary_df
-            # _find_best_result_under_constraints() ends here
 
         # start, get all possible p/d servers
         if decode_max_num_tokens < 1:
@@ -988,7 +986,6 @@ class DisaggInferenceSession:
         max_prefill_batch_size = prefill_max_num_tokens // prefill_effective_isl
         prefill_batch_size_range = range(1, max_prefill_batch_size + 1)
 
-        # initialize disagg summary
         disagg_summary = InferenceSummary(runtime_config=runtime_config)
         disagg_summary_df = pd.DataFrame(columns=common.ColumnsDisagg)
         disagg_summary.set_summary_df(disagg_summary_df)
@@ -1083,6 +1080,5 @@ class DisaggInferenceSession:
 
         disagg_summary_df = disagg_summary_df.drop_duplicates(ignore_index=True)
 
-        # set final disagg summary
         disagg_summary.set_summary_df(disagg_summary_df)
         return disagg_summary

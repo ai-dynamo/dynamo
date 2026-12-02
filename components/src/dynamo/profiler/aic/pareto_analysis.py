@@ -661,15 +661,14 @@ def get_best_configs_for_target_load(
 
     candidates["replicas_needed"] = candidates["replicas_needed"].clip(lower=1)
 
-    # 3. Total GPUs needed
     candidates["total_gpus_needed"] = (
         candidates["replicas_needed"] * candidates["num_total_gpus"]
     )
 
-    # 4. tokens/s/gpu_cluster = per-replica efficiency (no cluster-wide scaling)
+    # 3. tokens/s/gpu_cluster = per-replica efficiency (no cluster-wide scaling)
     candidates["tokens/s/gpu_cluster"] = candidates["tokens/s/gpu"]
 
-    # 5. GPU ceiling: prefer configs that fit; if none do, warn and cap to max_total_gpus
+    # 4. GPU ceiling: prefer configs that fit; if none do, warn and cap to max_total_gpus
     gpu_capped = False
     if max_total_gpus is not None and not candidates["_sla_exceeded"].all():
         fits = candidates[candidates["total_gpus_needed"] <= max_total_gpus]
@@ -708,7 +707,7 @@ def get_best_configs_for_target_load(
         else:
             candidates = fits
 
-    # 6. Group-by (take best per group)
+    # 5. Group-by (take best per group)
     if group_by is not None and group_by in candidates.columns:
         if candidates["_sla_exceeded"].all():
             top_indexes = candidates.groupby(group_by)[constraint_col].idxmin()
@@ -718,7 +717,7 @@ def get_best_configs_for_target_load(
             top_indexes = candidates.groupby(group_by)["total_gpus_needed"].idxmin()
         candidates = candidates.loc[top_indexes]
 
-    # 7. Rank
+    # 6. Rank
     if candidates["_sla_exceeded"].all():
         # Sort by closest to SLA target
         sort_cols = [constraint_col]
