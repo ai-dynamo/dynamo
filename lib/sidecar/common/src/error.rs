@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use dynamo_backend_common::error::{backend_error, invalid_argument, stream_incomplete};
 use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
 
 #[derive(Debug)]
@@ -50,38 +51,11 @@ impl From<DynamoError> for SidecarStartupError {
     }
 }
 
-fn backend(kind: BackendError, message: impl Into<String>) -> DynamoError {
-    DynamoError::builder()
-        .error_type(ErrorType::Backend(kind))
-        .message(message)
-        .build()
-}
-
-pub fn invalid_argument(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::InvalidArgument, message)
-}
-
 pub fn protocol_error(peer: &str, message: impl Into<String>) -> DynamoError {
-    backend(
+    backend_error(
         BackendError::Unknown,
         format!("invalid {peer} gRPC response: {}", message.into()),
     )
-}
-
-pub fn engine_shutdown(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::EngineShutdown, message)
-}
-
-pub fn stream_incomplete(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::StreamIncomplete, message)
-}
-
-pub fn cannot_connect(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::CannotConnect, message)
-}
-
-pub fn connection_timeout(message: impl Into<String>) -> DynamoError {
-    backend(BackendError::ConnectionTimeout, message)
 }
 
 fn typed(kind: ErrorType, message: impl Into<String>) -> DynamoError {
@@ -149,7 +123,7 @@ pub fn stream_status_to_dynamo_v14(rpc: &str, status: tonic_v14::Status) -> Dyna
 }
 
 fn disconnected(rpc: &str, message: &str, code: tonic::Code) -> DynamoError {
-    backend(
+    backend_error(
         BackendError::Disconnected,
         format!("{rpc}: stream broke: {message} ({code:?})"),
     )
@@ -172,7 +146,7 @@ fn status_to_dynamo_parts(rpc: &str, message: &str, code: tonic::Code) -> Dynamo
         tonic::Code::DeadlineExceeded => BackendError::ConnectionTimeout,
         _ => BackendError::Unknown,
     };
-    backend(kind, message)
+    backend_error(kind, message)
 }
 
 #[cfg(test)]

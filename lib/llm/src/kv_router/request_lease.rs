@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use dynamo_kv_indexer::host::ApproximateRequestLease;
 use dynamo_router_protocol::attempt::AttemptId;
 use dynamo_scheduler::host::SchedulerBookingCleanup;
 use dynamo_slot_tracker::host::{
@@ -18,7 +19,6 @@ use dynamo_slot_tracker::host::{
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::indexer::ApproximateRequestLease;
 use dynamo_frontend_protocols::request_state::migration::PrefillBookingRelease;
 
 const LEASE_QUIET: u8 = 0;
@@ -290,8 +290,8 @@ impl RequestLeaseManager {
     }
 
     pub(crate) fn replica_observer(&self) -> Arc<dyn ReplicaRequestLeaseObserver> {
-        // The scheduler actor owns slots and their observer. A strong manager reference
-        // here would keep the actor's own command sender alive through booking cleanup.
+        // The slot tracker owns its observer, and the manager's booking cleanup holds the
+        // tracker. A strong manager reference here would close that cycle.
         Arc::new(WeakRequestLeaseObserver {
             manager: Arc::downgrade(&self.inner),
         })
@@ -589,7 +589,8 @@ mod tests {
     async fn replica_observer_forwards_live_callbacks_without_retaining_manager() {
         use dynamo_router_protocol::worker::WorkerWithDpRank;
 
-        use crate::kv_router::{sequence::SequenceRequest, tests::tracked_router};
+        use crate::kv_router::tests::tracked_router;
+        use dynamo_state_sync::sequence::SequenceRequest;
 
         let router = tracked_router("replica-lease-observer").await;
         let request_id = "replica-lease-callbacks".to_string();
@@ -660,7 +661,8 @@ mod tests {
     async fn attempt_release_frees_booking_when_another_path_owns_cleanup() {
         use dynamo_router_protocol::worker::WorkerWithDpRank;
 
-        use crate::kv_router::{sequence::SequenceRequest, tests::tracked_router};
+        use crate::kv_router::tests::tracked_router;
+        use dynamo_state_sync::sequence::SequenceRequest;
 
         let router = tracked_router("attempt-release-lost-claim").await;
         let request_id = "attempt-release-lost-claim".to_string();
