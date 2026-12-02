@@ -91,7 +91,9 @@ pub fn hash_vllm_blocks(
     }
 
     let cache_salt = cache_salt.filter(|salt| !salt.is_empty());
-    // CPython may intern and memo-reference a salt that matches the tag literal.
+    // CPython's pickle memoizes by object identity (`id()`), so literal `"cache_salt"`
+    // emits `BINGET` while a deserialized JSON/msgpack string emits two `SHORT_BINUNICODE`
+    // opcodes with a different SHA-256 digest; fail closed instead of guessing.
     if algo == VllmHashAlgo::Sha256 && cache_salt == Some("cache_salt") {
         return None;
     }
@@ -335,17 +337,8 @@ fn write_cbor_head(out: &mut Vec<u8>, major: u8, value: u64) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::shared_cache::hex_encode;
     use super::*;
-
-    fn hex_encode(bytes: &[u8]) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-        out
-    }
 
     const EDGE_TOKENS: [u32; 10] = [0, 1, 23, 24, 255, 256, 65535, 65536, 151_645, 0x7fff_ffff];
 
@@ -470,7 +463,6 @@ mod tests {
     fn test_cache_salt_and_lookahead_match_vllm_golden_vectors() {
         let prompt = repeated_edge_prompt();
 
-        // Salt only, sha256.
         let salted_sha256: Vec<String> =
             hash_vllm_blocks(&prompt, 5, VllmHashAlgo::Sha256, None, Some("tenant-1"), 0)
                 .unwrap()
@@ -489,7 +481,6 @@ mod tests {
             ]
         );
 
-        // Salt + lookahead=3, sha256_cbor.
         let salted_lookahead_cbor: Vec<String> = hash_vllm_blocks(
             &prompt,
             5,
@@ -513,7 +504,6 @@ mod tests {
             ]
         );
 
-        // Plain lookahead=1, sha256 and sha256_cbor.
         let lookahead_1_sha256: Vec<String> =
             hash_vllm_blocks(&prompt, 5, VllmHashAlgo::Sha256, None, None, 1)
                 .unwrap()
@@ -591,7 +581,6 @@ mod tests {
             hash_vllm_blocks(&[1, 2, 3, 4], 4, VllmHashAlgo::Sha256, None, None, 1),
             Some(vec![])
         );
-        // Empty salt equals no salt.
         assert_eq!(
             hash_vllm_blocks(&[1, 2, 3, 4], 4, VllmHashAlgo::Sha256, None, Some(""), 0),
             hash_vllm_blocks(&[1, 2, 3, 4], 4, VllmHashAlgo::Sha256, None, None, 0)
