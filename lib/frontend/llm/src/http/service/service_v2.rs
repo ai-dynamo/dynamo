@@ -48,7 +48,7 @@ use std::net::SocketAddr;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tower_http::trace::TraceLayer;
+use tower_http::{decompression::RequestDecompressionLayer, trace::TraceLayer};
 
 use dynamo_frontend_protocols::openai::validate::DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION;
 use dynamo_model_card::frontend_config::{
@@ -1495,6 +1495,20 @@ impl HttpServiceConfigBuilder {
             append_route_docs(&mut all_docs, &mut seen_route_docs, route_docs)?;
             inference_router = inference_router.merge(route);
         }
+        inference_router = inference_router
+            .layer(RequestDecompressionLayer::new().pass_through_unaccepted(true))
+            .layer(axum::middleware::map_request(
+                |mut request: axum::extract::Request| async move {
+                    // tower-http matches lowercase bytes. HTTP content codings are case insensitive.
+                    if let Some(encoding) = request.headers_mut().get_mut(header::CONTENT_ENCODING)
+                        && encoding.as_bytes() != b"zstd"
+                        && encoding.as_bytes().eq_ignore_ascii_case(b"zstd")
+                    {
+                        *encoding = header::HeaderValue::from_static("zstd");
+                    }
+                    request
+                },
+            ));
         inference_router = inference_router.layer(
             TraceLayer::new_for_http()
                 .make_span_with(make_inference_request_span)
