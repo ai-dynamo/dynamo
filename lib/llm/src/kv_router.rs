@@ -936,6 +936,7 @@ impl KvRouter {
 
         let request_leases =
             request_lease::RequestLeaseManager::new(cancellation_token.child_token());
+        let router_id = rand::random();
         let (selection, replica_ingress) = embedded::EmbeddedSelection::start(
             embedded::EmbeddedSelectionArgs {
                 kv_router_config: kv_router_config.clone(),
@@ -957,7 +958,7 @@ impl KvRouter {
                 endpoint: endpoint.clone(),
                 // One process may host several routers for the same endpoint, and peers
                 // tell their mirrored bookings apart by this id, so it is per router.
-                router_id: rand::random(),
+                router_id,
                 policy_factory,
                 hint_policies,
             },
@@ -981,7 +982,7 @@ impl KvRouter {
         tracing::info!("KV Routing initialized");
         let cancellation_token = cancellation_guard.disarm();
         Ok(Self {
-            booking_router_id: endpoint.drt().discovery().instance_id(),
+            booking_router_id: router_id,
             admission_policy,
             indexer,
             selection,

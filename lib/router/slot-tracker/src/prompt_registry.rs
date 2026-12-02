@@ -10,7 +10,8 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use seqlock::SeqLock;
 use std::collections::HashMap;
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::Instant;
 
 use super::PrefillTokenDeltas;
@@ -111,6 +112,7 @@ struct WorkerLoadSlot {
     // In practice this is the same seqlock/READ_ONCE pattern the crate is
     // designed for, while avoiding the per-worker RwLock read on every request.
     load: SeqLock<WorkerLoadSnapshot>,
+    progress_epoch: AtomicU64,
     progress: parking_lot::RwLock<Option<super::confirmed_progress::ValidatedSnapshot>>,
 }
 
@@ -118,14 +120,16 @@ impl WorkerLoadSlot {
     fn new(load: WorkerLoadSnapshot) -> Self {
         Self {
             load: SeqLock::new(load),
+            progress_epoch: AtomicU64::new(u64::MAX),
             progress: Default::default(),
         }
     }
 
     fn snapshot(&self) -> WorkerLoadSnapshot {
         let mut load = self.load.read();
-        // Publication can be skipped for this decision if the update is busy.
-        if let Some(guard) = self.progress.try_read()
+        // Only try the progress lock for a published matching generation.
+        if self.progress_epoch.load(Ordering::Acquire) == load.membership_epoch
+            && let Some(guard) = self.progress.try_read()
             && let Some(snapshot) = guard.as_ref()
         {
             load.remaining_bound = snapshot.bound(load.membership_epoch);
@@ -283,10 +287,10 @@ impl PromptRegistry {
         registry
     }
 
-    pub(super) fn booked_membership(&self, worker: WorkerWithDpRank) -> Option<(u64, usize)> {
+    pub(super) fn membership_epoch(&self, worker: WorkerWithDpRank) -> Option<u64> {
         let table = self.loads.read();
         let load = table.entries.get(&worker)?.load.read();
-        Some((load.membership_epoch, load.active_requests))
+        Some(load.membership_epoch)
     }
 
     pub(super) fn record_progress(
@@ -296,7 +300,9 @@ impl PromptRegistry {
     ) {
         let table = self.loads.read();
         if let Some(slot) = table.entries.get(&worker) {
+            let membership = snapshot.membership;
             *slot.progress.write() = Some(snapshot);
+            slot.progress_epoch.store(membership, Ordering::Release);
         }
     }
 
@@ -689,6 +695,8 @@ mod tests {
     fn worker_load_read_does_not_wait_for_progress_publication() {
         let slot = std::sync::Arc::new(WorkerLoadSlot::new(worker_load_snapshot(3)));
         let (done, read) = std::sync::mpsc::channel();
+        slot.progress_epoch
+            .store(slot.load.read().membership_epoch, Ordering::Release);
         let publishing = slot.progress.write();
         let reader = std::sync::Arc::clone(&slot);
         let handle = std::thread::spawn(move || {

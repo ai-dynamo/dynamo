@@ -106,7 +106,6 @@ from dynamo.vllm.kv_connector_protocols import (
 from dynamo.vllm.kv_hints import publish_kv_hint_capabilities
 
 from .args import Config
-from .prefill_progress import attach_booking
 from .backend_args import _configured_artifact_router_profile
 from .cache_info import get_configured_kv_event_block_size
 from .capacity import publish_vllm_token_budget
@@ -143,6 +142,7 @@ from .multimodal_utils.request_processor import (
     MultimodalTransferError,
     VllmMultimodalRequestProcessor,
 )
+from .prefill_progress import attach_booking
 from .state_agent import state_agent_settings
 
 configure_dynamo_logging()

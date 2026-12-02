@@ -396,30 +396,55 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                 {
                     return;
                 }
-                let Some((membership, count)) =
-                    self.prompt_registry.booked_membership(event_worker)
-                else {
+                let Some(membership) = self.prompt_registry.membership_epoch(event_worker) else {
                     return;
                 };
-                if count == 0 || snapshot.attempts.len() != count {
+                let mut matched = FxHashMap::default();
+                for (id, owner, attempt, remaining) in &snapshot.attempts {
+                    if *owner != self.router_id {
+                        continue;
+                    }
+                    let Some((booking, None)) = self.request_index.booking_and_replica_router(id)
+                    else {
+                        continue;
+                    };
+                    if booking.worker != event_worker || booking.attempt_id.wire_value() != *attempt
+                    {
+                        continue;
+                    }
+                    if matched.insert(id, *remaining).is_some() {
+                        return;
+                    }
+                }
+                if matched.is_empty() {
                     return;
                 }
-                let mut seen = rustc_hash::FxHashSet::default();
-                if !snapshot.attempts.iter().all(|(id, owner, attempt)| {
-                    *owner == self.router_id
-                        && seen.insert(id)
-                        && self.request_index.booking_for(id).is_some_and(|booking| {
-                            booking.worker == event_worker
-                                && booking.attempt_id.wire_value() == *attempt
-                        })
-                }) || self.prompt_registry.booked_membership(event_worker)
-                    != Some((membership, count))
-                {
-                    return;
-                }
-                if let Some(view) =
-                    crate::confirmed_progress::ValidatedSnapshot::from_worker(&snapshot, membership)
-                {
+                // Start with the whole ledger. Unreported, unbooked and peer attempts
+                // cannot reduce any charge. Double-check the epoch across index reads.
+                let bound = {
+                    let table = self.workers.read();
+                    let Some(&idx) = table.index.get(&event_worker) else {
+                        return;
+                    };
+                    let Some(seq) = table.slots[idx].sequences.try_read() else {
+                        return;
+                    };
+                    let load = seq.worker_load_snapshot();
+                    if load.membership_epoch != membership {
+                        return;
+                    }
+                    let credit: usize = matched
+                        .iter()
+                        .map(|(id, remaining)| seq.booked_tokens(id).saturating_sub(*remaining))
+                        .sum();
+                    if credit == 0 {
+                        return;
+                    }
+                    load.prefill.prefill_full_tokens_sum.saturating_sub(credit)
+                };
+                if let Some(view) = crate::confirmed_progress::ValidatedSnapshot::from_worker(
+                    &snapshot, membership, bound,
+                ) {
                     self.prompt_registry.record_progress(event_worker, view);
                 }
             }

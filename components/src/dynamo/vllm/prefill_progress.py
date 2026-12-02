@@ -9,6 +9,10 @@ import time
 from dataclasses import dataclass
 from itertools import chain
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 BOOKING_KEY = "dynamo_prefill_booking"
 ATOMIC_SEQ_CST = 5
@@ -40,9 +44,9 @@ class ConfirmedPrefill:
         self.pending = {}
         self.positions = {}
         self.page = None
+        if fcntl is None:
+            return
         try:
-            import fcntl
-
             store = getattr(ctypes.CDLL("libatomic.so.1"), "__atomic_store_8")
             store.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int]
             store.restype = None
@@ -108,31 +112,28 @@ class ConfirmedPrefill:
 
     @staticmethod
     def booking(req):
-        args = getattr(getattr(req, "sampling_params", None), "extra_args", None)
+        args = (
+            req.sampling_params.extra_args if req.sampling_params is not None else None
+        )
         return args.get(BOOKING_KEY) if args else None
 
     def confirmed(self, output, result, requests, rank):
         chunks = self.pending.pop(id(output), {})
         if self.page is None:
             return None
-        invalid = getattr(
-            getattr(result, "kv_connector_output", None), "invalid_block_ids", None
-        )
-        if invalid:
+        connector = result.kv_connector_output
+        if connector is not None and connector.invalid_block_ids:
             self.positions.clear()
             self.pending.clear()
             return None
-        executed = getattr(result, "req_id_to_index", {}) or {}
+        executed = result.req_id_to_index
         for rid, chunk in chunks.items():
             if (
                 rid in executed
                 and requests.get(rid) is chunk.request
                 and chunk.request.num_preemptions == chunk.generation
             ):
-                if chunk.remaining:
-                    self.positions[rid] = chunk
-                else:
-                    self.positions.pop(rid, None)
+                self.positions[rid] = chunk
         self.positions = {
             rid: chunk
             for rid, chunk in self.positions.items()
@@ -141,15 +142,10 @@ class ConfirmedPrefill:
         }
         if not self.positions:
             return None
-        attempts = []
-        remaining = 0
-        for rid, req in requests.items():
-            booking = self.booking(req)
-            if not booking:
-                return None
-            attempts.append(booking)
-            chunk = self.positions.get(rid)
-            remaining += chunk.remaining if chunk else req.num_prompt_tokens
+        attempts = [
+            (*self.booking(chunk.request), chunk.remaining)
+            for chunk in self.positions.values()
+        ]
         return {
             "pid": os.getpid(),
             "fd": self.fd,
@@ -158,5 +154,4 @@ class ConfirmedPrefill:
             "sampled_ns": time.monotonic_ns(),
             "dp_rank": rank,
             "attempts": attempts,
-            "remaining": remaining,
         }

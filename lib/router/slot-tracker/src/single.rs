@@ -418,6 +418,10 @@ impl ActiveSequences {
         self.requests.values().map(|state| state.started_at).min()
     }
 
+    pub(super) fn booked_tokens(&self, request_id: &str) -> usize {
+        self.prefill.booked_tokens(request_id)
+    }
+
     pub(super) fn worker_load_snapshot(&self) -> WorkerLoadSnapshot {
         WorkerLoadSnapshot {
             active_blocks: self.active_blocks(),

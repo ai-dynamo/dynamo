@@ -45,8 +45,8 @@ pub struct PrefillProgressSnapshot {
     pub version: u64,
     pub sampled_ns: u64,
     pub dp_rank: u32,
-    pub attempts: Vec<(String, u64, u64)>,
-    pub remaining: usize,
+    /// Request id, owning router, booking attempt and confirmed remaining prompt tokens.
+    pub attempts: Vec<(String, u64, u64, usize)>,
 }
 
 /// Active-sequence lifecycle events carried in publisher-queue arrival order.

@@ -261,6 +261,23 @@ async fn collect_replica_batch(
     (events, false)
 }
 
+fn compatible_batches(events: Vec<ActiveSequenceEvent>) -> [Option<Vec<ActiveSequenceEvent>>; 2] {
+    // A legacy reader rejects the whole message on an unknown enum variant.
+    // Keep progress out of lifecycle batches, preserving lifecycle FIFO order.
+    let is_progress = |event: &ActiveSequenceEvent| {
+        matches!(
+            event.data,
+            dynamo_slot_tracker::host::ActiveSequenceEventData::PrefillProgress(_)
+        )
+    };
+    if events.iter().any(is_progress) && events.iter().any(|event| !is_progress(event)) {
+        let (progress, lifecycle): (Vec<_>, Vec<_>) = events.into_iter().partition(is_progress);
+        [Some(lifecycle), Some(progress)]
+    } else {
+        [Some(events), None]
+    }
+}
+
 async fn run_replica_batch_publisher(
     publisher: EventPublisher,
     mut event_rx: mpsc::Receiver<ActiveSequenceEvent>,
@@ -276,7 +293,9 @@ async fn run_replica_batch_publisher(
         };
         let (events, stop_after_flush) =
             collect_replica_batch(first_event, &mut event_rx, &cancellation_token).await;
-        publish_replica_batch(&publisher, events).await;
+        for batch in compatible_batches(events).into_iter().flatten() {
+            publish_replica_batch(&publisher, batch).await;
+        }
         if stop_after_flush {
             break;
         }
@@ -512,6 +531,33 @@ mod tests {
             origin: Default::default(),
             lora_name: None,
         }
+    }
+
+    #[test]
+    fn mixed_progress_keeps_lifecycle_in_a_separate_ordered_batch() {
+        let mut update = free_event("progress");
+        update.data = ActiveSequenceEventData::PrefillProgress(
+            dynamo_slot_tracker::host::PrefillProgressSnapshot {
+                pid: 1,
+                fd: 2,
+                cookie: 0,
+                version: 1,
+                sampled_ns: 0,
+                dp_rank: 0,
+                attempts: vec![],
+            },
+        );
+        let [lifecycle, progress] =
+            compatible_batches(vec![add_event("one"), update, free_event("two")]);
+        let ids = |batch: Option<Vec<ActiveSequenceEvent>>| {
+            batch
+                .unwrap()
+                .into_iter()
+                .map(|event| event.request_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(lifecycle), ["one", "two"]);
+        assert_eq!(ids(progress), ["progress"]);
     }
 
     fn add_event(request_id: impl Into<String>) -> ActiveSequenceEvent {

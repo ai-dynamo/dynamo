@@ -7,7 +7,7 @@ use crate::PrefillProgressSnapshot;
 pub(super) struct ValidatedSnapshot {
     #[cfg(target_os = "linux")]
     page: memmap2::Mmap,
-    membership: u64,
+    pub(super) membership: u64,
     version: u64,
     remaining: usize,
     expires: std::time::Instant,
@@ -15,21 +15,34 @@ pub(super) struct ValidatedSnapshot {
 
 impl ValidatedSnapshot {
     #[cfg(target_os = "linux")]
-    pub(super) fn from_worker(row: &PrefillProgressSnapshot, membership: u64) -> Option<Self> {
+    pub(super) fn from_worker(
+        row: &PrefillProgressSnapshot,
+        membership: u64,
+        remaining: usize,
+    ) -> Option<Self> {
         use std::fs::OpenOptions;
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
         use std::sync::atomic::{AtomicU64, Ordering};
 
         let path = format!("/proc/{}/fd/{}", row.pid, row.fd);
-        // Check the descriptor type before opening a worker-provided fd number.
-        if std::fs::read_link(&path).ok()?.to_str()? != "/memfd:dynamo-prefill (deleted)" {
+        // Sharing progress requires visibility of the worker PID and its memfd in
+        // the router PID namespace. A separate host or inaccessible page falls
+        // back to the native charge; this check runs on the subscriber only.
+        let unavailable = || {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::info!("Worker prefill page inaccessible in router PID namespace; using native load for affected workers"));
+        };
+        let target = std::fs::read_link(&path).ok();
+        if target.as_deref() != Some(std::path::Path::new("/memfd:dynamo-prefill (deleted)")) {
+            unavailable();
             return None;
         }
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(path)
+            .inspect_err(|_| unavailable())
             .ok()?;
         let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
         let required = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
@@ -55,13 +68,13 @@ impl ValidatedSnapshot {
             page,
             membership,
             version: row.version,
-            remaining: row.remaining,
+            remaining,
             expires: std::time::Instant::now() + std::time::Duration::from_nanos(ttl),
         })
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn from_worker(_: &PrefillProgressSnapshot, _: u64) -> Option<Self> {
+    pub(super) fn from_worker(_: &PrefillProgressSnapshot, _: u64, _: usize) -> Option<Self> {
         None
     }
 

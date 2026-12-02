@@ -658,6 +658,7 @@ mod tests {
             )
         };
         let attempt = book("partial")?;
+        book("unreported")?;
         let charge = || {
             tracker
                 .worker_load_reader(Instant::now())
@@ -666,7 +667,7 @@ mod tests {
                 .active_prefill_tokens
         };
         // Routing reads the native charge even while the publisher is silent.
-        assert_eq!(charge(), 12);
+        assert_eq!(charge(), 24);
 
         let fd = unsafe {
             libc::syscall(
@@ -703,8 +704,10 @@ mod tests {
                     version: 1,
                     sampled_ns: now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64,
                     dp_rank: 0,
-                    attempts: vec![("partial".into(), 99, attempt.wire_value())],
-                    remaining: 4,
+                    attempts: vec![
+                        ("partial".into(), 99, attempt.wire_value(), 4),
+                        ("foreign".into(), 123, 1, 0),
+                    ],
                 };
                 crate::utils::zmq::send_multipart(
                     &socket,
@@ -735,22 +738,22 @@ mod tests {
             snapshot.pid = u32::MAX;
         }
         tracker.apply_replica_batch(vec![unavailable_page]);
-        assert_eq!(charge(), 12);
+        assert_eq!(charge(), 24);
 
         let mut wrong_attempt = received.clone();
         if let ActiveSequenceEventData::PrefillProgress(snapshot) = &mut wrong_attempt.data {
             snapshot.attempts[0].2 += 1;
         }
         tracker.apply_replica_batch(vec![wrong_attempt]);
-        assert_eq!(charge(), 12);
+        assert_eq!(charge(), 24);
         tracker.apply_replica_batch(vec![received.clone()]);
-        assert_eq!(charge(), 4);
+        assert_eq!(charge(), 16);
 
         page.write_all_at(&2u64.to_ne_bytes(), 0)?;
-        assert_eq!(charge(), 12);
+        assert_eq!(charge(), 24);
         book("new-arrival")?;
         tracker.apply_replica_batch(vec![received]);
-        assert_eq!(charge(), 24);
+        assert_eq!(charge(), 36);
         relay.shutdown();
         cancel.cancel();
         distributed.shutdown();
