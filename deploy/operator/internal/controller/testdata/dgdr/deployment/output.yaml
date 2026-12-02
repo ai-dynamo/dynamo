@@ -113,7 +113,7 @@ spec:
   podTemplate:
     metadata:
       annotations:
-        nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+        nvidia.com/dynamo-operator-origin-version: $var:operator-version
       labels:
         nvidia.com/dynamo-worker-hash: "$var:worker-hash"
     spec:
@@ -612,7 +612,7 @@ spec:
   podTemplate:
     metadata:
       annotations:
-        nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+        nvidia.com/dynamo-operator-origin-version: $var:operator-version
     spec:
       containers:
         - args:
@@ -638,7 +638,7 @@ spec:
   podTemplate:
     metadata:
       annotations:
-        nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+        nvidia.com/dynamo-operator-origin-version: $var:operator-version
       labels:
         nvidia.com/dynamo-worker-hash: "$var:worker-hash"
     spec:
