@@ -3928,7 +3928,7 @@ mod tests {
                 let _ = release_rx.recv();
             })
         };
-        held_rx.recv().unwrap();
+        held_rx.recv_timeout(WATCHDOG).expect("read guard taken");
         let active_before = sequences.active_request_counts()[&worker];
         let (tx, rx) = mpsc::channel(CAPACITY);
         let drained = Arc::new(AtomicUsize::new(0));
@@ -3996,7 +3996,10 @@ mod tests {
         assert_eq!(active_during_sweep, active_before + 1 + EVENTS);
         assert!(sweep_still_waiting);
         assert!(
-            wait_until(Instant::now() + WATCHDOG, || !shared.read().has_child(4)).await,
+            wait_until(Instant::now() + WATCHDOG, || {
+                shared.try_read().is_some_and(|node| !node.has_child(4))
+            })
+            .await,
             "the sweep did not unlink the stale child"
         );
         cancel_token.cancel();
