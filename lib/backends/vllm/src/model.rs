@@ -119,6 +119,11 @@ impl DiscoveredModel {
                 self.server.proto_version, observed.server.proto_version
             )));
         }
+        if self.reports_proto_0_7() != observed.reports_proto_0_7() {
+            return Err(client::protocol_error(
+                "vllm-proto media_io_kwargs support changed between bootstrap and startup",
+            ));
+        }
         Ok(())
     }
 
@@ -134,6 +139,10 @@ impl DiscoveredModel {
     /// Whether vLLM confirms it reads the vllm-proto 0.5 generation controls.
     pub(crate) fn reports_proto_0_6(&self) -> bool {
         parse_proto_version(&self.server.proto_version).is_some_and(|version| version >= PROTO_0_6)
+    }
+
+    pub(crate) fn reports_proto_0_7(&self) -> bool {
+        parse_proto_version(&self.server.proto_version).is_some_and(|version| version >= (0, 7, 0))
     }
 
     /// Whether vLLM reports version 0.33 or later, including its pre-releases and
@@ -475,7 +484,7 @@ mod tests {
     #[test]
     fn startup_compatibility_tracks_proto_0_6_support() {
         let bootstrap = DiscoveredModel::from_proto(model_info(), server_info()).unwrap();
-        for (version, compatible) in [("0.6.1", true), ("", false)] {
+        for (version, compatible) in [("0.7.1", true), ("0.6.1", false), ("", false)] {
             let mut server = server_info();
             server.proto_version = version.to_string();
             let observed = DiscoveredModel::from_proto(model_info(), server).unwrap();

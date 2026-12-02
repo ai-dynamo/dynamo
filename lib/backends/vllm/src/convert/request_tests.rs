@@ -412,8 +412,8 @@ fn vllm_extensions_preserve_native_fields() {
     assert_eq!(sampling.seed, Some(123));
     let decoding = sent.decoding.as_ref().unwrap();
     assert!(matches!(
-        decoding.structured_output,
-        Some(pb::decoding_parameters::StructuredOutput::Json(_))
+        decoding.legacy_structured_output,
+        Some(pb::decoding_parameters::LegacyStructuredOutput::Json(_))
     ));
     let kv = sent.kv.as_ref().unwrap();
     assert!(kv.bypass_prefix_cache);
@@ -592,7 +592,7 @@ fn sampling_passthrough_reaches_decoding_parameters() {
 
 #[test]
 fn guide_variants_preserve_type_and_payload() {
-    use pb::decoding_parameters::StructuredOutput;
+    use pb::decoding_parameters::LegacyStructuredOutput as StructuredOutput;
     for (guide, expected) in [
         (
             GuidedDecodingOptions {
@@ -625,7 +625,7 @@ fn guide_variants_preserve_type_and_payload() {
                 choice: Some(vec!["yes".into(), "no".into()]),
                 ..Default::default()
             },
-            StructuredOutput::Choice(pb::decoding_parameters::StringChoices {
+            StructuredOutput::Choice(pb::structured_output::StringChoices {
                 choices: vec!["yes".into(), "no".into()],
             }),
         ),
@@ -648,7 +648,10 @@ fn guide_variants_preserve_type_and_payload() {
         request.sampling_options.guided_decoding = Some(guide);
         let wire = build_generate_request(request, "guide".into(), DisaggregationMode::Aggregated)
             .unwrap();
-        assert_eq!(wire.decoding.unwrap().structured_output, Some(expected));
+        assert_eq!(
+            wire.decoding.unwrap().legacy_structured_output,
+            Some(expected)
+        );
     }
 }
 
@@ -1383,4 +1386,84 @@ fn frontend_router_metadata_rejects_non_array_fields() {
         error.to_string(),
         "InvalidRequest: extra_args.nvext.extra_fields must be an array"
     );
+}
+
+#[test]
+fn media_io_kwargs_reach_the_grpc_request_without_changing_values() {
+    let options = json!({"video": {"fps": 2, "num_frames": 256}});
+    let mut request = epd_request(vec![(
+        "video_url",
+        vec![MultimodalData::RawUrl(
+            "https://example.com/clip.mp4".into(),
+        )],
+    )]);
+    request.media_io_kwargs = Some(options.clone());
+    let wire = build_generate_request(
+        request,
+        "video-options".into(),
+        DisaggregationMode::Aggregated,
+    )
+    .unwrap();
+    assert_eq!(
+        struct_to_json_v14(wire.media_io_kwargs.unwrap(), PEER, "media_io_kwargs").unwrap(),
+        options
+    );
+    assert!(
+        build_generate_request(
+            minimal_request(),
+            "default".into(),
+            DisaggregationMode::Aggregated
+        )
+        .unwrap()
+        .media_io_kwargs
+        .is_none()
+    );
+}
+
+#[test]
+fn media_io_kwargs_must_be_a_json_object() {
+    let mut request = epd_image_request();
+    request.media_io_kwargs = Some(json!([1, 2]));
+    assert_invalid(
+        build_generate_request(
+            request,
+            "invalid-options".into(),
+            DisaggregationMode::Aggregated,
+        )
+        .unwrap_err(),
+    );
+}
+
+#[test]
+fn preprocessed_features_do_not_repeat_encoder_media_settings() {
+    let mut request = request_with_preprocessed_features(json!({
+        "mm_hashes": {"image": ["producer-image"]},
+        "mm_placeholders": {"image": [{"offset": 1, "length": 1}]},
+        "kwargs_data": {"image": [VALID_MM_KWARGS_BASE64]}
+    }));
+    request.media_io_kwargs = Some(json!({"video":{"fps":2,"num_frames":256}}));
+    let wire = build_generate_request(
+        request,
+        "preprocessed-options".into(),
+        DisaggregationMode::Aggregated,
+    )
+    .unwrap();
+    assert!(wire.media_io_kwargs.is_none());
+}
+
+#[test]
+fn proto_upgrade_keeps_structured_output_readable_by_older_servers() {
+    use prost_v14::Message as _;
+    let wire = build_generate_request(
+        request(),
+        "legacy-wire".into(),
+        DisaggregationMode::Aggregated,
+    )
+    .unwrap();
+    let decoded =
+        vllm_proto_legacy::GenerateRequest::decode(wire.encode_to_vec().as_slice()).unwrap();
+    assert!(matches!(
+        decoded.decoding.unwrap().structured_output,
+        Some(vllm_proto_legacy::decoding_parameters::StructuredOutput::Json(_))
+    ));
 }

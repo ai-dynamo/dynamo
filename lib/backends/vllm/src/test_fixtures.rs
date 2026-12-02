@@ -106,6 +106,7 @@ pub(crate) fn sequence_response(
                 }])
                 .unwrap_or_default(),
             finish_info: terminal.then_some(pb::FinishInfo {
+                weight_versions: Default::default(),
                 num_output_tokens: 1,
                 finish_reason: pb::finish_info::FinishReason::Stop as i32,
                 stop_reason: Some(pb::finish_info::StopReason::StopTokenId(2)),
@@ -157,6 +158,7 @@ pub(crate) fn encode_response(
             ranks: Vec::new(),
             candidate_tokens: Vec::new(),
             finish_info: Some(pb::FinishInfo {
+                weight_versions: Default::default(),
                 num_output_tokens: 0,
                 finish_reason: pb::finish_info::FinishReason::Stop as i32,
                 stop_reason: None,

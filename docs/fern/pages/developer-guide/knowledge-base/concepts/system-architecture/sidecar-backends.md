@@ -53,6 +53,21 @@ native gRPC API.
 
 For engine-version requirements and launch examples, see [vLLM](../../modular-components/backends/vllm/sidecar.md), [SGLang](../../modular-components/backends/sglang/sidecar.md), and [TensorRT-LLM](../../modular-components/backends/tensorrt-llm/sidecar.md).
 
+## vLLM Media Settings
+
+When the vLLM sidecar owns media decoding, Dynamo forwards request
+`media_io_kwargs` through the native gRPC request. This requires a server
+reporting `vllm-proto` 0.7.0 or later; Dynamo rejects raw-media requests containing the
+field when an older server would silently discard it. Text-only requests
+omit the field, so shared client defaults do not change text-only compatibility.
+Image-only raw-media requests carrying client-level video defaults still require
+the field-aware schema, even when the newer server would ignore those defaults.
+
+The server validates the supported options. The schema version alone does
+not establish support for every video option or decoder backend. In an
+encode/prefill/decode deployment, the encode worker consumes these settings;
+requests carrying preprocessed features do not apply them again.
+
 ## Design Goals
 
 - Keep the upstream engine's native serve path and argument surface.
