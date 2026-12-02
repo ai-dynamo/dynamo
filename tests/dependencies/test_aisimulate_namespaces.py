@@ -26,12 +26,19 @@ pytestmark = [
 ]
 
 ROOT = Path(__file__).resolve().parents[2]
-LEGACY_DISTRIBUTIONS = {
-    "aiconfigurator",
-    "aiconfigurator-core",
+# The DGDR v1beta1 profiler runs this frozen AIConfigurator release. Only the
+# manifests that serve the profiler may install it, and only at this pin.
+AIC_REQUIREMENT = "aiconfigurator==0.12.0"
+AIC_DISTRIBUTIONS = {"aiconfigurator", "aiconfigurator-core"}
+RETIRED_DISTRIBUTIONS = {
     # Installed next to aisim, the former distribution breaks the import.
     "aisimulate",
     "aisimulate-core",
+}
+LEGACY_DISTRIBUTIONS = AIC_DISTRIBUTIONS | RETIRED_DISTRIBUTIONS
+PROFILER_MANIFESTS = {
+    "pyproject.toml project.dependencies",
+    "container/deps/requirements.planner.txt",
 }
 CARGO_LOCKFILES = (
     ROOT / "Cargo.lock",
@@ -123,7 +130,15 @@ def _requirements_file_names(path: Path) -> set[str]:
     return _requirement_names(requirements)
 
 
-def test_no_manifest_installs_retired_aic_distributions() -> None:
+def _aic_pins(requirements: list[str]) -> list[str]:
+    return [
+        str(requirement.specifier)
+        for requirement in map(Requirement, requirements)
+        if canonicalize_name(requirement.name) in AIC_DISTRIBUTIONS
+    ]
+
+
+def test_manifests_install_aiconfigurator_only_for_the_profiler() -> None:
     with (ROOT / "pyproject.toml").open("rb") as handle:
         root_project = tomllib.load(handle)["project"]
     with (ROOT / "benchmarks/pyproject.toml").open("rb") as handle:
@@ -156,8 +171,23 @@ def test_no_manifest_installs_retired_aic_distributions() -> None:
         ),
     ]
     for label, names in requirement_sets:
-        retired = names & LEGACY_DISTRIBUTIONS
+        allowed = {"aiconfigurator"} if label in PROFILER_MANIFESTS else set()
+        retired = (names & LEGACY_DISTRIBUTIONS) - allowed
         assert not retired, f"{label} installs retired distributions: {sorted(retired)}"
+        assert allowed <= names, f"{label} must install AIConfigurator for the profiler"
+
+    # Both profiler manifests pin the same frozen release, and neither names the
+    # core distribution: it arrives as AIConfigurator's own exact dependency.
+    expected = [str(Requirement(AIC_REQUIREMENT).specifier)]
+    planner_requirements = [
+        line.split("#", 1)[0].strip()
+        for line in (ROOT / "container/deps/requirements.planner.txt")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.split("#", 1)[0].strip()
+    ]
+    assert _aic_pins(root_project["dependencies"]) == expected
+    assert _aic_pins(planner_requirements) == expected
 
     features = bindings_cargo["features"]
     dependencies = bindings_cargo["dependencies"]
@@ -208,18 +238,12 @@ def test_aisimulate_wheel_uses_canonical_import_namespaces() -> None:
         for path in release_files
     )
 
-    from aisim.sdk.task_v2 import Task
     from aisim_core.sdk import RustForwardPassPerfModel
 
-    assert Task is not None
     assert callable(RustForwardPassPerfModel.best_available)
     core_root = resources.files("aisim_core")
     assert core_root.joinpath("model_configs/Qwen--Qwen3-32B_config.json").is_file()
     assert core_root.joinpath("systems/h200_sxm.yaml").is_file()
-    legacy_cli = next(
-        entry for entry in release.entry_points if entry.name == "aiconfigurator"
-    )
-    assert legacy_cli.value == "aisim.legacy_cli.entrypoint:main"
     # The operator's Run Job starts the simulator through this command name.
     assert any(
         entry.group == "console_scripts" and entry.name == "aisimulate"
@@ -269,3 +293,26 @@ def test_pinned_aisimulate_materializes_shared_host_offload() -> None:
         "block_size": engine["block_size"],
         "bytes_per_token": 1024,
     }
+
+
+def test_profiler_task_api_comes_from_the_aiconfigurator_distribution() -> None:
+    if sys.version_info < (3, 11) or sys.version_info >= (3, 14):
+        pytest.skip("AIConfigurator supports Python 3.11 through 3.13")
+
+    release = metadata.distribution("aiconfigurator")
+    assert f"aiconfigurator=={release.version}" == AIC_REQUIREMENT
+    assert metadata.version("aiconfigurator-core") == release.version
+
+    # The profiler's Task API and the documented command are AIConfigurator's own.
+    # The AISimulate wheel is not required to carry a copy of either.
+    from aiconfigurator.cli.main import _execute_tasks, build_default_tasks
+    from aiconfigurator.sdk.task_v2 import Task
+
+    assert Task is not None
+    assert callable(build_default_tasks) and callable(_execute_tasks)
+    command = next(
+        entry
+        for entry in release.entry_points
+        if entry.group == "console_scripts" and entry.name == "aiconfigurator"
+    )
+    assert command.value == "aiconfigurator.main:main"

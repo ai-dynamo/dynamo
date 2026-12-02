@@ -6,23 +6,28 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+from dynamo.profiler.utils.aic_data_roots import aic_data_roots
 
-def _load_aisimulate_modules() -> tuple[Any, Any, Any]:
+
+def _load_aic_modules() -> tuple[Any, Any, Any]:
+    # The three modules come from one package: the task builder takes the
+    # BackendName of its own core, not the AISimulate one.
     try:
-        common = importlib.import_module("aisim_core.sdk.common")
-        task = importlib.import_module("aisim.sdk.task_v2")
-        utils = importlib.import_module("aisim_core.sdk.utils")
+        common = importlib.import_module("aiconfigurator_core.sdk.common")
+        task = importlib.import_module("aiconfigurator.sdk.task_v2")
+        utils = importlib.import_module("aiconfigurator_core.sdk.utils")
     except ModuleNotFoundError as exc:
         raise RuntimeError(
-            "AISimulate is required to enumerate dense TP candidates for replay optimization"
+            "AIConfigurator is required to enumerate dense TP candidates for replay optimization"
         ) from exc
     return common, task, utils
 
 
+@aic_data_roots()
 def _enumerate_dense_tp_candidates(
     backend: str, system: str
 ) -> tuple[list[int], list[int]]:
-    common, task, utils = _load_aisimulate_modules()
+    common, task, utils = _load_aic_modules()
     backend_enum = getattr(common.BackendName, backend)
     prefill_cfg, decode_cfg = task.build_disagg_parallel_lists(
         backend_name=backend,

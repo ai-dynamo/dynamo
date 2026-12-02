@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import pytest
-from aisim.legacy_cli.main import _execute_tasks, build_default_tasks
-from aisim.sdk.task_v2 import Task
+from aiconfigurator.cli.main import _execute_tasks, build_default_tasks
+from aiconfigurator.sdk.task_v2 import Task
+
+from dynamo.profiler.utils.aic_data_roots import aic_data_roots
 
 pytestmark = [
     pytest.mark.aiconfigurator,
@@ -25,6 +27,9 @@ def _offline_aic(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
 
 
+# Rapid calls this API under the same guard: without it the run would leave
+# AIConfigurator's data roots set for every AISimulate query that follows.
+@aic_data_roots()
 def test_rapid_task_v2_build_and_execute_contract() -> None:
     tasks = build_default_tasks(
         model_path="Qwen/Qwen3-32B",

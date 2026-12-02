@@ -20,13 +20,14 @@ import os
 from typing import Any
 
 import yaml
-from aisim.generator.enumerate import check_model_hardware_support
+from aiconfigurator.generator.enumerate import check_model_hardware_support
 from aisim_core.sdk.utils import get_model_config_from_model_path
 
 from deploy.utils.dynamo_deployment import cleanup_remaining_deployments
 from dynamo.profiler.interpolation import run_interpolation
 from dynamo.profiler.rapid import run_rapid
 from dynamo.profiler.thorough import run_thorough
+from dynamo.profiler.utils.aic_data_roots import aic_data_roots
 from dynamo.profiler.utils.config_modifiers.parallelization_mapping import (
     PickedParallelConfig,
 )
@@ -72,9 +73,10 @@ def _check_auto_backend_support(model: str, system: str) -> bool:
     Return True if *any* concrete backend is AIC-supported for this model/system.
     TODO: move this function to AIC and handle partially supported model x backend x hardware
     """
-    return any(
-        check_model_hardware_support(model, system, b) for b in _CONCRETE_BACKENDS
-    )
+    with aic_data_roots():
+        return any(
+            check_model_hardware_support(model, system, b) for b in _CONCRETE_BACKENDS
+        )
 
 
 def _check_dgdr_aic_support(
@@ -84,7 +86,8 @@ def _check_dgdr_aic_support(
     model_path = resolve_model_path(dgdr)
     if backend == "auto":
         return _check_auto_backend_support(model_path, system)
-    return check_model_hardware_support(model_path, system, backend)
+    with aic_data_roots():
+        return check_model_hardware_support(model_path, system, backend)
 
 
 def _extract_profiler_params(dgdr: DynamoGraphDeploymentRequestSpec) -> tuple:

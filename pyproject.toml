@@ -15,6 +15,9 @@ requires-python = ">=3.11"
 dependencies = [
     "ai-dynamo-runtime==1.8.0",
     "aisim==0.15.0.dev202611230000000114 ; python_version >= '3.11' and python_version < '3.14'",
+    # The DGDR v1beta1 profiler runs the frozen AIConfigurator release. AISimulate's own copy of
+    # that code is being removed.
+    "aiconfigurator==0.12.0 ; python_version >= '3.11' and python_version < '3.14'",
     "aiohttp>=3.14.3,<4.0",
     # Set the CA bundle floor for transitive HTTP clients outside containers too.
     "certifi>=2026.10.23",
@@ -228,7 +231,7 @@ known_first_party = ["dynamo", "deploy"]
 # failure. To mitigate 1) one can install 3rd party lib so that isort is aware of it,
 # 2) hardcode 3rd party lib here, 3) add "# isort: skip_file" to problematic files
 # as the last resort.
-known_third_party = ["vllm", "tensorrt_llm", "sglang", "tokenspeed", "aisim", "aisim_core"]
+known_third_party = ["vllm", "tensorrt_llm", "sglang", "tokenspeed", "aisim", "aisim_core", "aiconfigurator", "aiconfigurator_core"]
 
 [tool.pytest.ini_options]
 minversion = "8.0"
@@ -269,9 +272,9 @@ filterwarnings = [
     # without aborting deploy tests. Remove when the pinned release supports 1.36.
     # Upstream coverage: https://github.com/kr8s-org/kr8s/pull/744
     'default:^Kubernetes version v1\.36\.\d+ is not supported\. Supported versions for kr8s 0\.20\.13 are 1\.28 to 1\.34\.$:UserWarning:kr8s\._api$',
-    # DGDR still uses AISimulate's supported legacy sweep API until its
-    # migration to the new Sweeper API is implemented.
-    'ignore:`aisim\.sdk\.sweep\.sweep_(agg|disagg)\(\)` is a deprecated sweep API:DeprecationWarning',
+    # DGDR v1beta1 still uses AIConfigurator's sweep API, from the frozen 0.12.0
+    # release, until its migration to the AISimulate Sweeper API is implemented.
+    'ignore:`aiconfigurator\.sdk\.sweep\.sweep_(agg|disagg)\(\)` is deprecated and will be removed in AIConfigurator 0\.13\.0:DeprecationWarning',
     # chardet 6.x is pulled in transitively but requests 2.32.x only supports chardet <6;
     # charset_normalizer is used at runtime so the warning is benign.
     "ignore:.*doesn't match a supported version",
@@ -335,11 +338,12 @@ filterwarnings = [
     "ignore:The behavior of DataFrame concatenation with empty or all-NA entries is deprecated.*:FutureWarning",
     # pandas 2.3 emits this from AISimulate pareto filtering under filterwarnings=error.
     "ignore:Downcasting behavior in `replace` is deprecated.*:FutureWarning",
-    # pandas 2.3 emits this from the bundled compatibility report path on fillna.
-    "ignore:Downcasting object dtype arrays on .fillna.*:FutureWarning:aisim.legacy_cli.report_and_save",
+    # pandas 2.3 emits this from AIConfigurator's report path on fillna.
+    "ignore:Downcasting object dtype arrays on .fillna.*:FutureWarning:aiconfigurator.cli.report_and_save",
     # pandas 3.1 deprecates DataFrame.drop(inplace=...) with Pandas4Warning, a DeprecationWarning
-    # subclass; AISimulate still passes it in aisim.sdk.pareto_analysis, which picking calls.
-    "ignore:The inplace keyword in DataFrame.drop is deprecated.*:DeprecationWarning:aisim",
+    # subclass; AIConfigurator 0.12.0 passes it in aiconfigurator.sdk.pareto_analysis, which picking
+    # calls. The release is frozen, so this breaks when pandas removes the keyword.
+    "ignore:The inplace keyword in DataFrame.drop is deprecated.*:DeprecationWarning:aiconfigurator",
 ]
 
 

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Keep replay benchmark imports usable without the optional AISimulate runtime."""
+"""Keep replay benchmark imports usable without the optional AIConfigurator package."""
 
 import builtins
 import importlib.util
@@ -21,22 +21,22 @@ pytestmark = [
 
 
 @pytest.fixture
-def bench_without_aisimulate(monkeypatch):
-    """Load the real benchmark with AISimulate blocked and replay siblings stubbed."""
+def bench_without_aiconfigurator(monkeypatch):
+    """Load the real benchmark with AIConfigurator blocked and replay siblings stubbed."""
     original_import = builtins.__import__
     attempts = []
 
-    def without_aisimulate(name, *args, **kwargs):
-        if name.split(".")[0] in {"aisim", "aisim_core"}:
+    def without_aiconfigurator(name, *args, **kwargs):
+        if name.split(".")[0] in {"aiconfigurator", "aiconfigurator_core"}:
             attempts.append(name)
-            raise ModuleNotFoundError("AISimulate is unavailable", name=name)
+            raise ModuleNotFoundError("AIConfigurator is unavailable", name=name)
         return original_import(name, *args, **kwargs)
 
-    # Block imports even when another test has already loaded AISimulate.
-    monkeypatch.setattr(builtins, "__import__", without_aisimulate)
+    # Block imports even when another test has already loaded AIConfigurator.
+    monkeypatch.setattr(builtins, "__import__", without_aiconfigurator)
 
     # Isolate bench.py from sibling modules that require Dynamo's native runtime.
-    # Its source and AISimulate import remain real; no package initializer runs.
+    # Its source and AIConfigurator import remain real; no package initializer runs.
     package = "_replay_bench_import_test"
     dependencies = {
         "scoring": ("_pick_best_record",),
@@ -60,16 +60,20 @@ def bench_without_aisimulate(monkeypatch):
     return bench, attempts
 
 
-def test_aic_comparison_requires_aisimulate_at_call_time(bench_without_aisimulate):
-    bench, attempts = bench_without_aisimulate
+def test_aic_comparison_requires_aiconfigurator_at_call_time(
+    bench_without_aiconfigurator,
+):
+    bench, attempts = bench_without_aiconfigurator
     assert attempts == []
     spec = SimpleNamespace(
         workload=SimpleNamespace(isTraceBased=False, requestCount=1, concurrency=1)
     )
 
-    with pytest.raises(ModuleNotFoundError, match="AISimulate is unavailable") as exc:
+    with pytest.raises(
+        ModuleNotFoundError, match="AIConfigurator is unavailable"
+    ) as exc:
         bench.compare_aic_and_replay_disagg(spec)
 
     assert exc.value.name is not None
-    assert exc.value.name.split(".")[0] == "aisim"
+    assert exc.value.name.split(".")[0] == "aiconfigurator"
     assert attempts == [exc.value.name]

@@ -375,7 +375,7 @@ def test_enumerate_dense_tp_candidates_filters_to_tp_only(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         replay_optimize.aic,
-        "_load_aisimulate_modules",
+        "_load_aic_modules",
         lambda: (common, task, utils),
     )
 

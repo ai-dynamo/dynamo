@@ -19,12 +19,13 @@ import logging
 
 import pandas as pd
 import yaml
-from aisim.generator.api import generate_backend_artifacts
-from aisim.generator.module_bridge import task_config_to_generator_config
-from aisim.generator.naive import build_naive_generator_params
-from aisim.legacy_cli.main import _execute_tasks, build_default_tasks
-from aisim.sdk.task_v2 import Task
+from aiconfigurator.cli.main import _execute_tasks, build_default_tasks
+from aiconfigurator.generator.api import generate_backend_artifacts
+from aiconfigurator.generator.module_bridge import task_config_to_generator_config
+from aiconfigurator.generator.naive import build_naive_generator_params
+from aiconfigurator.sdk.task_v2 import Task
 
+from dynamo.profiler.utils.aic_data_roots import aic_data_roots
 from dynamo.profiler.utils.config import clamp_total_gpus_to_budget
 from dynamo.profiler.utils.dgdr_v1beta1_types import DynamoGraphDeploymentRequestSpec
 from dynamo.profiler.utils.model_cache_paths import model_cache_path_in_pvc
@@ -59,6 +60,7 @@ def _build_k8s_overrides(
     return overrides
 
 
+@aic_data_roots()
 def _generate_dgd_from_pick(
     dgdr: DynamoGraphDeploymentRequestSpec,
     best_config_df: pd.DataFrame,
@@ -145,6 +147,7 @@ _NAIVE_GENERATOR_DEFAULT_ISL = 4000
 _NAIVE_GENERATOR_DEFAULT_OSL = 1000
 
 
+@aic_data_roots()
 def _run_naive_fallback(
     dgdr: DynamoGraphDeploymentRequestSpec,
     model: str,
@@ -229,6 +232,7 @@ def _run_naive_fallback(
     }
 
 
+@aic_data_roots()
 def _run_autoscale_sim(
     dgdr: DynamoGraphDeploymentRequestSpec,
     model: str,
@@ -293,6 +297,7 @@ def _run_autoscale_sim(
     }
 
 
+@aic_data_roots()
 def _run_default_sim(
     dgdr: DynamoGraphDeploymentRequestSpec,
     model: str,

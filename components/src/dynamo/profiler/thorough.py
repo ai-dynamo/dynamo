@@ -21,12 +21,13 @@ from itertools import chain
 
 import pandas as pd
 import yaml
-from aisim.generator.enumerate import enumerate_profiling_configs
-from aisim.sdk.picking import pick_autoscale, pick_default, pick_load_match
-from aisim.sdk.task_v2 import Task
+from aiconfigurator.generator.enumerate import enumerate_profiling_configs
+from aiconfigurator.sdk.picking import pick_autoscale, pick_default, pick_load_match
+from aiconfigurator.sdk.task_v2 import Task
 
 from deploy.utils.dynamo_deployment import DeploymentFailedError, DynamoDeploymentClient
 from dynamo.profiler.rapid import _generate_dgd_from_pick
+from dynamo.profiler.utils.aic_data_roots import aic_data_roots
 from dynamo.profiler.utils.aic_dataframe import (
     build_decode_row,
     build_disagg_df_from_static,
@@ -406,22 +407,23 @@ async def run_thorough(
     # --- Stage 1: Enumeration ---
     model_cache = dgdr.modelCache or ModelCacheSpec()
     local_or_hf_model = resolve_model_path(dgdr)
-    enumerated = enumerate_profiling_configs(
-        model_path=local_or_hf_model,
-        system=system,
-        backend=backend,
-        image=derive_backend_image(dgdr.image, backend),
-        isl=isl,
-        osl=osl,
-        num_gpus_per_node=dgdr.hardware.numGpusPerNode,
-        total_gpus=total_gpus,
-        k8s_pvc_name=model_cache.pvcName,
-        k8s_pvc_mount_path=model_cache.pvcMountPath,
-        k8s_model_path_in_pvc=model_cache_path_in_pvc(
-            model_cache.pvcMountPath,
-            model_cache.pvcModelPath,
-        ),
-    )
+    with aic_data_roots():
+        enumerated = enumerate_profiling_configs(
+            model_path=local_or_hf_model,
+            system=system,
+            backend=backend,
+            image=derive_backend_image(dgdr.image, backend),
+            isl=isl,
+            osl=osl,
+            num_gpus_per_node=dgdr.hardware.numGpusPerNode,
+            total_gpus=total_gpus,
+            k8s_pvc_name=model_cache.pvcName,
+            k8s_pvc_mount_path=model_cache.pvcMountPath,
+            k8s_model_path_in_pvc=model_cache_path_in_pvc(
+                model_cache.pvcMountPath,
+                model_cache.pvcModelPath,
+            ),
+        )
     prefill_candidates, decode_candidates = enumerated[:2]
 
     logger.info(
@@ -534,21 +536,22 @@ async def run_thorough(
     best_config_df = result.get("best_config_df", pd.DataFrame())
 
     # --- Stage 4: DGD generation ---
-    task = Task(
-        serving_mode="disagg",
-        prefill_model_path=local_or_hf_model,
-        decode_model_path=local_or_hf_model,
-        prefill_system_name=system,
-        decode_system_name=system,
-        prefill_backend_name=backend,
-        decode_backend_name=backend,
-        total_gpus=total_gpus,
-        isl=isl,
-        osl=osl,
-        ttft=target_ttft,
-        tpot=target_tpot,
-        request_latency=request_latency,
-    )
+    with aic_data_roots():
+        task = Task(
+            serving_mode="disagg",
+            prefill_model_path=local_or_hf_model,
+            decode_model_path=local_or_hf_model,
+            prefill_system_name=system,
+            decode_system_name=system,
+            prefill_backend_name=backend,
+            decode_backend_name=backend,
+            total_gpus=total_gpus,
+            isl=isl,
+            osl=osl,
+            ttft=target_ttft,
+            tpot=target_tpot,
+            request_latency=request_latency,
+        )
     dgd_config = _generate_dgd_from_pick(
         dgdr, best_config_df, "disagg", {"disagg": task}, picking_mode
     )
