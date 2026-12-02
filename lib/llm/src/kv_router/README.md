@@ -108,8 +108,8 @@ that serve no model type of their own, build no pipeline: they are reached only 
 hops.
 
 Native Encode validates media against the configured E/P pairing. Failed Encode or
-downstream attempts try bounded disposal of unconsumed exports before retry or
-inline fallback. Successful consumption adds no cleanup wait.
+downstream attempts schedule bounded background disposal of unconsumed exports.
+Successful consumption adds no cleanup wait.
 
 ## Per-stage roles
 
