@@ -67,9 +67,11 @@ def _run_with_blocked_imports(
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
 
 
+@pytest.mark.timeout(30)
 def test_offline_planner_imports_and_constant_predictor_without_optional_deps():
     proc = _run_with_blocked_imports(
         _OPTIONAL_MODULES,
@@ -139,6 +141,7 @@ def test_offline_planner_imports_and_constant_predictor_without_optional_deps():
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
+@pytest.mark.timeout(30)
 def test_offline_replay_adapter_instantiates_and_finalizes_without_optional_deps():
     proc = _run_with_blocked_imports(
         _OPTIONAL_MODULES,

@@ -192,6 +192,14 @@ const AIS_FORWARD_PASS_REQUIRED_MSG: &str = concat!(
     "or `aisimulate --stack engine`."
 );
 
+#[cfg(not(feature = "ais-forward-pass"))]
+const AIS_PREFILL_ESTIMATOR_REQUIRED_MSG: &str = concat!(
+    "AIS perf model requires the ais-forward-pass feature; ",
+    "rebuild dynamo._core with `--features ais-forward-pass` ",
+    "(e.g. `maturin develop --release --features ais-forward-pass -m lib/bindings/python/Cargo.toml`), ",
+    "or select a non-AIS `router.prefill_load_model.type` such as `none`."
+);
+
 #[cfg_attr(not(feature = "ais-forward-pass"), allow(unused_variables))]
 pub(super) fn create_ais_callback(
     _py: Python<'_>,
@@ -218,7 +226,7 @@ pub(super) fn create_ais_prefill_load_estimator(
     }
     #[cfg(not(feature = "ais-forward-pass"))]
     Err(pyo3::exceptions::PyRuntimeError::new_err(
-        AIS_FORWARD_PASS_REQUIRED_MSG,
+        AIS_PREFILL_ESTIMATOR_REQUIRED_MSG,
     ))
 }
 
