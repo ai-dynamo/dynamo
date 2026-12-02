@@ -33,7 +33,6 @@ use dynamo_kv_router::plugins::host::RoleHintStage;
 use dynamo_kv_router::plugins::worker_selection::WorkerCapacity;
 use dynamo_kv_router::scheduling::BusyThresholdsExt;
 use dynamo_kv_router::tracking_hash::tracking_hash_context;
-use dynamo_router_policies::kv_fetch::KV_FETCH_ACTION_TYPE;
 use dynamo_router_protocol::WorkerType;
 use dynamo_router_protocol::identity::RoutingPartitionRef;
 use dynamo_router_protocol::session::SessionContext;
@@ -1790,7 +1789,7 @@ impl OfflineReplayRouter {
         let fetches = hint.is_some_and(|hint| {
             hint.actions
                 .iter()
-                .any(|action| action.action_type == KV_FETCH_ACTION_TYPE)
+                .any(|action| action.action_type == "kv.fetch")
         });
         Ok(source.filter(|_| fetches))
     }
