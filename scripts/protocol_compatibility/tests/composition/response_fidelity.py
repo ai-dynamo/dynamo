@@ -75,7 +75,8 @@ def check(spec: dict) -> int:
 
     cases = json.loads(
         (
-            Path(__file__).parents[4] / "lib/frontend/llm/tests/fixtures/openapi/responses.json"
+            Path(__file__).parents[4]
+            / "lib/frontend/llm/tests/fixtures/openapi/responses.json"
         ).read_text()
     )["cases"]
     for case in cases:

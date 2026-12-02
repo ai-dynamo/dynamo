@@ -265,7 +265,9 @@ class ApplyTest(unittest.TestCase):
     def test_workspace_and_path_dependency_move(self):
         text = self.repo.read("Cargo.toml")
         self.assertIn('[workspace.package]\nversion = "1.7.0"', text)
-        self.assertIn('dynamo-llm = { path = "lib/frontend/llm", version = "1.7.0" }', text)
+        self.assertIn(
+            'dynamo-llm = { path = "lib/frontend/llm", version = "1.7.0" }', text
+        )
 
     def test_registry_dependencies_at_the_same_version_stay(self):
         text = self.repo.read("Cargo.toml")

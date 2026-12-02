@@ -55,7 +55,8 @@ def check(spec: dict) -> tuple[int, int]:
         )
     cases = json.loads(
         (
-            Path(__file__).parents[4] / "lib/frontend/llm/tests/fixtures/openapi/requests.json"
+            Path(__file__).parents[4]
+            / "lib/frontend/llm/tests/fixtures/openapi/requests.json"
         ).read_text()
     )["cases"]
     failures = []
