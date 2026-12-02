@@ -860,6 +860,7 @@ mod tests {
                 prompt_logprobs: None,
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
+                unified_parser_processed: false,
                 model_eos: Vec::new(),
             };
             let annotated = dynamo_runtime::protocols::annotated::Annotated::from_data(data);
@@ -908,6 +909,7 @@ mod tests {
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            unified_parser_processed: false,
             model_eos: Vec::new(),
         };
         let event = process_chat_response_using_event_converter_and_observe_metrics(
