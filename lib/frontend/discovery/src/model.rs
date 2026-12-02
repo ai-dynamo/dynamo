@@ -3313,7 +3313,7 @@ mod tests {
             crate::session_affinity::SessionAffinityMode::Hard,
             "test".to_string(),
             "text".to_string(),
-            crate::discovery::LoadThresholdHandle::new(Default::default()),
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
             tokio_util::sync::CancellationToken::new(),
         );
         let encoder = EncoderRouter::new("test".into(), "text".into());
