@@ -285,17 +285,29 @@ async def _endpoint_fpm_reaches_planner_and_drives_scale_up():
         assert stale.decode is None
         assert stale.unavailable_reasons == {"decode": "stale_fpm"}
 
-        # An engine that reports its own idle state stops the publisher's idle
-        # heartbeat: past the 1 s heartbeat interval, the rank's latest frame
-        # is still the forward pass, not an idle frame.
+        # An engine that reports its own idle state takes over the heartbeat.
+        # Rank 0 gets none: past the 1 s heartbeat interval its latest frame is
+        # still the forward pass. Rank 1, which gets no frame while rank 0
+        # does, keeps the publisher's heartbeat.
         complete.disable_idle_heartbeat()
         _publish_pass(complete, 0, iteration_id=7)
-        await asyncio.sleep(1.2)
         subscriber = provider._decode_fpm_sub
-        snapshot = subscriber.get_recent_stats_with_health().snapshot
-        latest = decode_fpm(snapshot[(missing_worker_id, 0)])
-        assert latest.iteration_id == 7
-        assert not latest.is_idle()
+
+        def latest_frame(rank):
+            snapshot = subscriber.get_recent_stats_with_health().snapshot
+            return decode_fpm(snapshot[(missing_worker_id, rank)])
+
+        for _ in range(300):
+            await asyncio.sleep(0.01)
+            if latest_frame(0).iteration_id == 7:
+                break
+        assert latest_frame(0).iteration_id == 7
+        rank1_frames = latest_frame(1).counter_id
+        await asyncio.sleep(1.2)
+        assert latest_frame(0).iteration_id == 7
+        assert not latest_frame(0).is_idle()
+        assert latest_frame(1).is_idle()
+        assert latest_frame(1).counter_id > rank1_frames
 
         # Rank 0 reports iteration 9 before rank 1 does, so the latest frames
         # of the two ranks mix two iterations. The health snapshot, which is

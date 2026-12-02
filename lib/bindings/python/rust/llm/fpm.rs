@@ -3,9 +3,9 @@
 
 //! Python bindings for Forward Pass Metrics (FPM = ForwardPassMetrics) event plane integration.
 //!
-//! - `FpmEventRelay`: thin wrapper around `dynamo_llm::fpm_publisher::FpmEventRelay`
+//! - `FpmEventRelay`: thin wrapper around `dynamo_fpm::FpmEventRelay`
 //!   (used by the vLLM adapter — ZMQ bridge from EngineCore child process).
-//! - `FpmDirectPublisher`: thin wrapper around `dynamo_llm::fpm_publisher::FpmDirectPublisher`
+//! - `FpmDirectPublisher`: thin wrapper around `dynamo_fpm::FpmDirectPublisher`
 //!   (used by the TRT-LLM adapter — direct event-plane publish, no ZMQ hop).
 //! - `FpmEventSubscriber`: wraps `EventSubscriber::for_endpoint` for the consumer side.
 //!   Supports two mutually exclusive modes:
@@ -25,7 +25,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::*;
 use crate::Endpoint;
 use crate::to_pyerr;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
@@ -320,7 +319,7 @@ fn common_iteration(
 /// plane with automatic discovery registration.
 #[pyclass]
 pub(crate) struct FpmEventRelay {
-    inner: llm_rs::fpm_publisher::FpmEventRelay,
+    inner: dynamo_fpm::FpmEventRelay,
 }
 
 #[pymethods]
@@ -336,7 +335,7 @@ impl FpmEventRelay {
     fn new(py: Python<'_>, endpoint: Endpoint, zmq_endpoint: String) -> PyResult<Self> {
         // Don't hold the GIL while blocking on the runtime; its tasks may need it.
         let inner = py
-            .detach(move || llm_rs::fpm_publisher::FpmEventRelay::new(endpoint.inner, zmq_endpoint))
+            .detach(move || dynamo_fpm::FpmEventRelay::new(endpoint.inner, zmq_endpoint))
             .map_err(to_pyerr)?;
         Ok(Self { inner })
     }
@@ -364,7 +363,7 @@ pub(crate) struct FpmDirectPublisher {
     // per-rank serialization tasks and the event-plane publisher task. Held
     // by reference only — keep the field non-underscored so a future cleanup
     // pass does not delete it as "dead", which would leak every spawned task.
-    inner: llm_rs::fpm_publisher::FpmDirectPublisher,
+    inner: dynamo_fpm::FpmDirectPublisher,
     publishers: Vec<FpmPublisher>,
 }
 
@@ -384,7 +383,7 @@ impl FpmDirectPublisher {
         // Don't hold the GIL while blocking on the runtime; its tasks may need it.
         let (inner, publishers) = py
             .detach(move || {
-                rt.block_on(llm_rs::fpm_publisher::FpmDirectPublisher::new(
+                rt.block_on(dynamo_fpm::FpmDirectPublisher::new(
                     endpoint.inner,
                     worker_id,
                     dp_size,
@@ -471,8 +470,9 @@ impl FpmDirectPublisher {
             .map_err(to_pyerr)
     }
 
-    /// Stop the 1s idle heartbeats, for an engine that reports its own idle
-    /// state. The publisher then sends only what `publish` is given.
+    /// Leave the 1s idle heartbeats to an engine that reports its own idle
+    /// state. A rank keeps them while `publish` is called for its peers and
+    /// not for it.
     fn disable_idle_heartbeat(&self) {
         self.inner.disable_idle_heartbeat();
     }

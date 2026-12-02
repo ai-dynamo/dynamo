@@ -318,7 +318,7 @@ The vLLM scheduler suppresses empty heartbeats while requests remain in its runn
 
 This is a partial fix for scheduler-visible work. It does not establish EngineCore idleness across input-queue work, data-parallel dummy execution, or independent timing and result lifecycles. Suppressing a new empty heartbeat does not invalidate an idle frame already cached by Planner. Those lifecycles, cached-frame handling, and the Rust publisher's own heartbeat need follow-up work. Heartbeats do not prove end-to-end autoscaling correctness.
 
-The Rust publisher, which the mocker and TensorRT-LLM workers use, sends an empty heartbeat after one second without a pass, also during a pass that takes longer. TensorRT-LLM 1.4.0rc5 and later exports its own heartbeat once per second, only while every attention-DP rank is idle. When a TensorRT-LLM worker receives the first one, it turns the Rust publisher's heartbeat off.
+The Rust publisher, which the mocker and TensorRT-LLM workers use, sends an empty heartbeat after one second without a pass, also during a pass that takes longer. TensorRT-LLM 1.4.0rc5 and later exports its own heartbeat once per second, only while every attention-DP rank is idle. When a TensorRT-LLM worker receives the first one, the Rust publisher stops its own heartbeat. One case remains: while the engine reports queued work for some ranks and sends nothing for a rank without work, the Rust publisher keeps that rank's heartbeat.
 
 ### Diagnostics
 
