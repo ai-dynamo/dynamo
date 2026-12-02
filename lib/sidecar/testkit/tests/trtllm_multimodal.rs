@@ -14,8 +14,8 @@ use dynamo_sidecar_common::EngineBootstrapResult;
 use dynamo_sidecar_testkit::bounded;
 use dynamo_sidecar_testkit::control::{Controller, RequestPlan};
 use dynamo_sidecar_testkit::fixtures::{collect, request};
-use dynamo_trtllm_sidecar::TrtllmSidecarEngine;
-use dynamo_trtllm_sidecar::proto as pb;
+use dynamo_trtllm::TrtllmEngine;
+use dynamo_trtllm::proto as pb;
 
 #[allow(dead_code)]
 mod support;
@@ -149,9 +149,9 @@ async fn images_preserve_order_uuids_and_engine_expanded_usage() {
 #[tokio::test]
 async fn formatter_regrouped_tool_media_reaches_openengine_in_rendered_order() {
     use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
-    use dynamo_llm::preprocessor::OpenAIPreprocessor;
     use dynamo_model_card::checked_file::CheckedFile;
     use dynamo_model_card::model_card::{ModelDeploymentCard, ModelInfoType, TokenizerKind};
+    use dynamo_preprocessor::OpenAIPreprocessor;
 
     let model_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
@@ -378,7 +378,7 @@ fn bootstrap(
     fixture: &Fixture,
     context_length: Option<u32>,
     deadline_secs: u32,
-) -> impl std::future::Future<Output = EngineBootstrapResult<TrtllmSidecarEngine>> + use<> {
+) -> impl std::future::Future<Output = EngineBootstrapResult<TrtllmEngine>> + use<> {
     let mut args = vec![
         "dynamo-trtllm-sidecar".into(),
         "--grpc-endpoint".into(),
@@ -391,7 +391,8 @@ fn bootstrap(
     if let Some(context_length) = context_length {
         args.extend(["--context-length".into(), context_length.to_string()]);
     }
-    TrtllmSidecarEngine::try_from_args_async(args).unwrap().1
+    let args = <dynamo_trtllm_sidecar::args::Args as clap::Parser>::try_parse_from(args);
+    TrtllmEngine::connect(args.unwrap().engine_options().unwrap())
 }
 
 #[tokio::test]
@@ -545,7 +546,7 @@ async fn media_window_override_is_rejected_before_dispatch() {
     let control = Controller::<Adapter>::default();
     let mut fixture = Fixture::start(control.clone(), FixtureConfig::default()).await;
     advertise_media(&fixture, &["image", "video"]);
-    let engine = fixture.engine_with_context_length(4096);
+    let engine = fixture.engine_with_context_length(4096).await;
     engine.start(0).await.unwrap();
     for (video, max_tokens) in [
         (false, None),
