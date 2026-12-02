@@ -140,8 +140,8 @@ impl<'a> ForwardDeviceEvaluator<'a> {
         }
     }
 
-    /// Device checkpoint count and filter bit; `None` for a worker that was
-    /// unknown when the walk started.
+    /// Device checkpoint count and filter bit; `None` for a worker that is
+    /// not registered as hybrid now.
     fn device_summary(&self, worker: WorkerWithDpRank) -> Option<(usize, u64)> {
         self.view
             .as_ref()

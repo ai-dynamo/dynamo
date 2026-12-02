@@ -1201,15 +1201,16 @@ mod tests {
         let residency = KvCacheGroupResidency::new();
         let mut evaluator = HybridPrefixEvaluator::new(&residency, None);
         evaluator.observe_worker(worker);
+        let mut raw = MatchDetails::default();
+        raw.overlap_scores.scores.insert(worker, 3);
+        // The query reads the worker here, before it registers.
+        evaluator.prepare_device(&raw);
         residency.declare_layout(ResidencyOwner::worker(worker));
         residency.apply(&crate::testing::recurrent_store(
             worker,
             StorageTier::HostPinned,
             2,
         ));
-        let mut raw = MatchDetails::default();
-        raw.overlap_scores.scores.insert(worker, 3);
-        evaluator.prepare_device(&raw);
         evaluator.on_tier(StorageTier::HostPinned);
         evaluator.observe_worker(worker);
         evaluator.observe_block(2, ExternalSequenceBlockHash(2));
