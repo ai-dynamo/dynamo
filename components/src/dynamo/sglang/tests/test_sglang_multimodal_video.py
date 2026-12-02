@@ -522,7 +522,7 @@ async def test_multimodal_prefill_rejects_invalid_request_before_bootstrap():
     handler._cancellation_monitor = _never_cancels
 
     stream = handler.generate(
-        SimpleNamespace(sampling_params={}), _FakeContext("request-id")
+        SimpleNamespace(sampling_params={}, score_rid=None), _FakeContext("request-id")
     )
     with pytest.raises(InvalidArgument, match=re.escape(_SGLANG_VALIDATION_ERROR)):
         await anext(stream)
