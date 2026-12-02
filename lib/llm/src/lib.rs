@@ -26,6 +26,7 @@ pub mod lora;
 mod lora_routing;
 pub mod migration;
 pub mod mocker;
+mod monitor_scores;
 pub mod namespace;
 pub mod perf;
 pub mod pool_relay;

@@ -152,7 +152,7 @@ impl NvExt {
         NvExtBuilder::default()
     }
 
-    pub(crate) fn requests_extra_field(&self, name: &str) -> bool {
+    pub fn requests_extra_field(&self, name: &str) -> bool {
         self.extra_fields
             .iter()
             .flatten()
@@ -882,7 +882,7 @@ pub(crate) fn validate_single_choice_delivery(
     nvext: Option<&NvExt>,
 ) -> anyhow::Result<()> {
     if total_choices > 1 && NvExtResponseFieldSelection::from_nvext(nvext).monitor_scores_handle {
-        return Err(crate::protocols::common::invalid_argument_error(
+        return Err(crate::worker::invalid_argument_error(
             "monitor_scores_handle requires a single prompt and n = best_of = 1",
         ));
     }

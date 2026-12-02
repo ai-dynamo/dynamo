@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::chat_completions::NvCreateChatCompletionStreamResponse;
-use super::completions::NvCreateCompletionResponse;
-use crate::types::Annotated;
+use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+use dynamo_frontend_protocols::openai::completions::NvCreateCompletionResponse;
+use dynamo_frontend_protocols::types::Annotated;
 use dynamo_runtime::error::{DynamoError, ErrorType};
 use futures::{Stream, StreamExt};
 
@@ -49,12 +49,12 @@ fn require_handle<S, T>(
     source: S,
     required: bool,
     fields: fn(&T) -> (&Option<serde_json::Value>, bool),
-) -> impl futures::Stream<Item = crate::types::Annotated<T>> + Send
+) -> impl futures::Stream<Item = dynamo_frontend_protocols::types::Annotated<T>> + Send
 where
-    S: futures::Stream<Item = crate::types::Annotated<T>> + Send,
+    S: futures::Stream<Item = dynamo_frontend_protocols::types::Annotated<T>> + Send,
     T: Send,
 {
-    use crate::types::Annotated;
+    use dynamo_frontend_protocols::types::Annotated;
     if !required {
         return futures::future::Either::Left(source);
     }
@@ -91,7 +91,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn explicit_handle_allows_late_delivery_and_rejects_legacy_workers() {
-        use crate::types::Annotated;
+        use dynamo_frontend_protocols::types::Annotated;
         use serde_json::{Value, json};
         let source = |values: Vec<(Option<Value>, bool)>| {
             futures::stream::iter(values.into_iter().map(Annotated::from_data))

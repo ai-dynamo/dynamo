@@ -1539,7 +1539,7 @@ async fn completions_single(
 
     // capture the context to cancel the stream if the client disconnects
     let ctx = stream.context();
-    let stream = crate::protocols::openai::monitor_scores::text(stream, require_handle);
+    let stream = crate::monitor_scores::text(stream, require_handle);
 
     let annotations = annotations.map_or(Vec::new(), |annotations| {
         annotations
@@ -4499,7 +4499,7 @@ async fn chat_completions(
 
     // capture the context to cancel the stream if the client disconnects
     let ctx = stream.context();
-    let stream = crate::protocols::openai::monitor_scores::chat(stream, require_handle);
+    let stream = crate::monitor_scores::chat(stream, require_handle);
 
     // prepare any requested annotations
     let annotations = annotations.map_or(Vec::new(), |annotations| {

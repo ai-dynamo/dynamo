@@ -213,14 +213,14 @@ where
 pub(crate) fn wrap_chat_request_end_stream(
     stream: Pin<Box<dyn Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send>>,
     trace_state: Option<RequestEndTraceState>,
-    nvext: Option<&crate::protocols::common::extensions::NvExt>,
+    nvext: Option<&dynamo_frontend_protocols::nvext::NvExt>,
 ) -> Pin<Box<dyn Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send>> {
     let Some(finish_reason_metadata) = finish_reason_metadata_handle(&trace_state) else {
         return wrap_request_end_stream(stream, trace_state);
     };
 
     // The native preprocessor records finish metadata before the HTTP boundary.
-    let stream = crate::protocols::openai::monitor_scores::chat(
+    let stream = crate::monitor_scores::chat(
         stream,
         nvext.is_some_and(|ext| ext.requests_extra_field("monitor_scores_handle")),
     );
@@ -234,14 +234,14 @@ pub(crate) fn wrap_chat_request_end_stream(
 pub(crate) fn wrap_completion_request_end_stream(
     stream: Pin<Box<dyn Stream<Item = Annotated<NvCreateCompletionResponse>> + Send>>,
     trace_state: Option<RequestEndTraceState>,
-    nvext: Option<&crate::protocols::common::extensions::NvExt>,
+    nvext: Option<&dynamo_frontend_protocols::nvext::NvExt>,
 ) -> Pin<Box<dyn Stream<Item = Annotated<NvCreateCompletionResponse>> + Send>> {
     let Some(finish_reason_metadata) = finish_reason_metadata_handle(&trace_state) else {
         return wrap_request_end_stream(stream, trace_state);
     };
 
     // The native preprocessor records finish metadata before the HTTP boundary.
-    let stream = crate::protocols::openai::monitor_scores::text(
+    let stream = crate::monitor_scores::text(
         stream,
         nvext.is_some_and(|ext| ext.requests_extra_field("monitor_scores_handle")),
     );
@@ -544,7 +544,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_score_handle_preserves_only_the_backend_finish_reason() {
-        use crate::protocols::common::{FinishReason, extensions::NvExt};
+        use dynamo_frontend_protocols::{nvext::NvExt, worker::FinishReason};
         use serde_json::json;
 
         BUS.init(64);
