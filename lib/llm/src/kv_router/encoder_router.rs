@@ -490,20 +490,12 @@ impl
                 request: None,
             };
             let (result, link) =
-                match Self::consume_encode_stream(response, Some((&mut cleanup, &request.model)))
-                    .await
-                {
-                    Ok(result) => result,
-                    Err(error) => {
-                        cleanup.release();
-                        return Err(error);
-                    }
-                };
+                Self::consume_encode_stream(response, Some((&mut cleanup, &request.model))).await?;
             Ok::<_, anyhow::Error>((result, link, cleanup))
         }
         .await;
 
-        let mut cleanup = match encode_result {
+        let cleanup = match encode_result {
             Ok((encoder_result, worker_link, cleanup)) => {
                 context.insert(
                     ENCODER_RESULT_RELEASE_SUPPORTED,
@@ -527,13 +519,7 @@ impl
                 return next.generate(context.map(|_| request)).await;
             }
         };
-        let mut response = match next.generate(context.map(|_| request)).await {
-            Ok(response) => response,
-            Err(error) => {
-                cleanup.release();
-                return Err(error);
-            }
-        };
+        let mut response = next.generate(context.map(|_| request)).await?;
         let response_context = response.context();
         let stream = async_stream::stream! {
             let mut cleanup = cleanup;
