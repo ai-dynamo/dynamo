@@ -665,6 +665,7 @@ pub(crate) struct ResponseConverter {
     prompt_tokens: u32,
     generated: u32,
     prompt_logprobs: PromptLogprobs,
+    retain_native_response: bool,
 }
 
 impl ResponseConverter {
@@ -681,7 +682,13 @@ impl ResponseConverter {
             prompt_tokens,
             generated: 0,
             prompt_logprobs: PromptLogprobs::default(),
+            retain_native_response: false,
         }
+    }
+
+    pub(crate) fn retain_native_response(mut self, enabled: bool) -> Self {
+        self.retain_native_response = enabled;
+        self
     }
 
     /// Usage observed so far, for an early cancellation.
@@ -693,6 +700,14 @@ impl ResponseConverter {
         &mut self,
         frame: pb::GenerateResponse,
     ) -> Result<FrameOutput, DynamoError> {
+        let native = if self.retain_native_response {
+            Some(
+                serde_json::to_value(&frame)
+                    .map_err(|error| client::protocol_error(error.to_string()))?,
+            )
+        } else {
+            None
+        };
         let mut meta = frame.meta_info.unwrap_or_default();
         // SGLang reports the prompt length on every frame; zero means it was
         // not reported, since an empty prompt is rejected before submission.
@@ -727,9 +742,12 @@ impl ResponseConverter {
             terminal.token_ids = token_ids;
             terminal.log_probs = log_probs;
             terminal.top_logprobs = top_logprobs;
-            terminal.engine_data = self.prompt_logprobs.to_value()?.map(|prompt_logprobs| {
-                Box::new(serde_json::json!({"prompt_logprobs": prompt_logprobs}))
-            });
+            terminal.engine_data = match native {
+                Some(native) => Some(Box::new(serde_json::json!({"sglang_response": native}))),
+                None => self.prompt_logprobs.to_value()?.map(|prompt_logprobs| {
+                    Box::new(serde_json::json!({"prompt_logprobs": prompt_logprobs}))
+                }),
+            };
             return Ok(FrameOutput::Terminal(terminal));
         }
         if token_ids.is_empty() {

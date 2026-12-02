@@ -19,8 +19,8 @@ use std::sync::{Arc, OnceLock};
 use crate::checked_file::CheckedFile;
 use crate::json::canonicalize_json_object_keys;
 use crate::local_model::runtime_config::{
-    ModelRuntimeConfig, SGLANG_GENERATE_CAPABILITY, SGLANG_SYSTEMONE_SERIAL_V1,
-    SPEC_DECODE_RUNTIME_KEY, TokenizerBackend, VLLM_NEMOTRON_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
+    ModelRuntimeConfig, SGLANG_SYSTEMONE_SERIAL_V1, SPEC_DECODE_RUNTIME_KEY, TokenizerBackend,
+    VLLM_NEMOTRON_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
 };
 use crate::model_type::{ModelInput, ModelType};
 use crate::router_config::RouterConfig;
@@ -1407,10 +1407,7 @@ impl ModelDeploymentCard {
         };
         let sglang = self
             .runtime_config
-            .supports_runtime_capability(SGLANG_GENERATE_CAPABILITY)
-            && self
-                .runtime_config
-                .supports_runtime_capability(SGLANG_SYSTEMONE_SERIAL_V1);
+            .supports_runtime_capability(SGLANG_SYSTEMONE_SERIAL_V1);
         let vllm = self
             .runtime_config
             .supports_runtime_capability(VLLM_INFERENCE_V1_GENERATE_CAPABILITY)
@@ -4254,6 +4251,28 @@ mod ownership_tests {
     }
 
     #[test]
+    fn sglang_decision_eligibility_is_independent_of_native_http() {
+        use crate::local_model::runtime_config::SGLANG_GENERATE_CAPABILITY;
+
+        for (decisions, native_http) in [(true, false), (true, true), (false, true)] {
+            let mut card = ModelDeploymentCard::with_name_only("model");
+            card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+            card.runtime_config.max_num_seqs = Some(1);
+            if decisions {
+                card.runtime_config
+                    .runtime_data
+                    .insert(SGLANG_SYSTEMONE_SERIAL_V1.into(), true.into());
+            }
+            if native_http {
+                card.runtime_config
+                    .runtime_data
+                    .insert(SGLANG_GENERATE_CAPABILITY.into(), true.into());
+            }
+            assert_eq!(card.is_systemone_serial_eligible(), decisions);
+        }
+    }
+
+    #[test]
     fn systemone_serial_contract_isolates_worker_sets() {
         use crate::local_model::runtime_config::{
             SGLANG_GENERATE_CAPABILITY, SGLANG_SYSTEMONE_SERIAL_V1,
@@ -4276,7 +4295,7 @@ mod ownership_tests {
         let enabled = card(|_| {});
         assert!(enabled.is_systemone_serial_eligible());
         assert!(card(|card| card.migration_limit = 1).is_systemone_serial_eligible());
-        let unsupported: [fn(&mut ModelDeploymentCard); 10] = [
+        let unsupported: [fn(&mut ModelDeploymentCard); 9] = [
             |card| {
                 card.runtime_config
                     .runtime_data
@@ -4286,11 +4305,6 @@ mod ownership_tests {
             |card| card.runtime_config.max_num_seqs = Some(2),
             |card| card.runtime_config.data_parallel_size = 0,
             |card| card.runtime_config.data_parallel_size = 2,
-            |card| {
-                card.runtime_config
-                    .runtime_data
-                    .remove(SGLANG_GENERATE_CAPABILITY);
-            },
             |card| {
                 card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Prefill)
             },

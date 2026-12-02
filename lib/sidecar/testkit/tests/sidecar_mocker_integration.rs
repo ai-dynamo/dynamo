@@ -128,6 +128,142 @@ async fn vllm_decisions_do_not_register_when_the_native_probe_fails() {
     finish(&mut fixture, &engine).await;
 }
 
+#[tokio::test]
+async fn sglang_decisions_register_and_preserve_terminal_scores_over_grpc() {
+    use dynamo_frontend_protocols::systemone::{
+        build_native_score_request, parse_candidate_scores,
+    };
+    use dynamo_llm::generate_format::{ClientRequest, GenerateFormat, Worker};
+    use dynamo_sglang::generate_format::SglangFormat;
+
+    let control = Controller::<sglang_fixture::Adapter>::default();
+    let mut fixture =
+        sglang_fixture::Fixture::start(control.clone(), FixtureConfig::default()).await;
+    fixture.enable_decision_profile();
+    let mut options = dynamo_sglang::SglangEngineOptions::new(
+        dynamo_sglang::GrpcEndpoint::parse(&fixture.server.endpoint(), "test").unwrap(),
+    );
+    options.enable_decisions = true;
+    let engine = bounded(
+        "connect decision sidecar",
+        dynamo_sglang::SglangEngine::connect(options),
+    )
+    .await
+    .unwrap()
+    .0;
+    let metadata = bounded("qualify decision sidecar", engine.start(0))
+        .await
+        .unwrap();
+    assert_eq!(metadata.runtime_data["sglang_systemone_serial_v1"], true);
+    assert!(!metadata.runtime_data.contains_key("sglang_generate"));
+    let ctx = mock_context();
+    let body = serde_json::to_vec(
+        &build_native_score_request(&[11, 22], &[43, 42], "request-scope").unwrap(),
+    )
+    .unwrap();
+    let headers = [(
+        "content-type".parse().unwrap(),
+        "application/json".parse().unwrap(),
+    )]
+    .into_iter()
+    .collect();
+    let opened = SglangFormat::native()
+        .open(ClientRequest {
+            body: &body,
+            headers: &headers,
+            default_request_id: ctx.id(),
+        })
+        .unwrap();
+    opened.validation.unwrap();
+    let mut bound = (opened.bind)(&Worker {
+        model: &metadata.model,
+        engine_info: &serde_json::Value::Null,
+        kv_cache_block_size: 16,
+        lora_name: None,
+        tower_connector_lora_enabled: false,
+        supports_content_parts: false,
+    })
+    .unwrap();
+    let handle = control.request(ctx.id(), RequestPlan::default());
+    let outputs = collect(&engine, bound.request, GenerateContext::new(ctx, None)).await;
+    let mut frames = Vec::new();
+    for output in outputs {
+        bound
+            .exchange
+            .chunk(output.unwrap(), false, &mut |frame| {
+                frames.push(frame.clone())
+            })
+            .unwrap();
+    }
+    if let Some(frame) = bound.exchange.finish().unwrap() {
+        frames.push(frame);
+    }
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        parse_candidate_scores(&frames[0], &[43, 42]).unwrap(),
+        [-1.0, -2.0]
+    );
+    assert_eq!(frames[0]["meta_info"]["cached_tokens"], 0);
+    let native = serde_json::to_value(handle.native_request().unwrap()).unwrap();
+    assert_eq!(native["cache_salt"], "request-scope");
+    assert_eq!(native["token_ids_logprob"], json!([43, 42]));
+    assert_eq!(native["sampling_params"]["max_new_tokens"], 0);
+    finish(&mut fixture, &engine).await;
+}
+
+#[tokio::test]
+async fn sglang_decisions_preserve_ready_native_http_capability() {
+    let control = Controller::<http::Adapter>::default();
+    let mut fixture = sglang_fixture::Fixture::start_http(control, FixtureConfig::default()).await;
+    fixture.enable_decision_profile();
+    let mut options = dynamo_sglang::SglangEngineOptions::new(
+        dynamo_sglang::GrpcEndpoint::parse(&fixture.server.endpoint(), "test").unwrap(),
+    );
+    options.enable_decisions = true;
+    let engine = bounded(
+        "connect HTTP-ready decision sidecar",
+        dynamo_sglang::SglangEngine::connect(options),
+    )
+    .await
+    .unwrap()
+    .0;
+    let metadata = bounded("qualify HTTP-ready decision sidecar", engine.start(0))
+        .await
+        .unwrap();
+    assert_eq!(metadata.runtime_data["sglang_systemone_serial_v1"], true);
+    assert_eq!(metadata.runtime_data["sglang_generate"], true);
+    finish(&mut fixture, &engine).await;
+}
+
+#[tokio::test]
+async fn sglang_decisions_do_not_register_when_the_native_probe_fails() {
+    let control = Controller::<sglang_fixture::Adapter>::default();
+    let mut fixture =
+        sglang_fixture::Fixture::start(control.clone(), FixtureConfig::default()).await;
+    fixture.enable_decision_profile();
+    let mut options = dynamo_sglang::SglangEngineOptions::new(
+        dynamo_sglang::GrpcEndpoint::parse(&fixture.server.endpoint(), "test").unwrap(),
+    );
+    options.enable_decisions = true;
+    let engine = bounded(
+        "connect decision sidecar",
+        dynamo_sglang::SglangEngine::connect(options),
+    )
+    .await
+    .unwrap()
+    .0;
+    control.next_request(RequestPlan {
+        open: OpenAction::Reject,
+        ..Default::default()
+    });
+    assert!(
+        bounded("reject failed scoring probe", engine.start(0))
+            .await
+            .is_err()
+    );
+    finish(&mut fixture, &engine).await;
+}
+
 fn after_token_responses(count: usize, action: StreamAction) -> RequestPlan {
     RequestPlan {
         stream: Some(StreamFault {
@@ -1326,6 +1462,11 @@ async fn start_http_engine(fixture: &sglang_fixture::Fixture) -> dynamo_sglang::
     assert_eq!(
         config.runtime_data.get("sglang_generate"),
         Some(&json!(true))
+    );
+    assert!(
+        !config
+            .runtime_data
+            .contains_key("sglang_systemone_serial_v1")
     );
     engine
 }
