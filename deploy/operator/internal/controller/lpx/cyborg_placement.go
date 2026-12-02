@@ -13,7 +13,6 @@ import (
 	"strconv"
 
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
-	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
 	grovecommon "github.com/ai-dynamo/grove/operator/api/common"
@@ -134,7 +133,7 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 						continue
 					}
 				}
-				if err := r.placeCyborgPods(ctx, clique, fabricPods, template.Spec.Replicas, dynamo.GroveScalingBlocked(pcs)); err != nil {
+				if err := r.placeCyborgPods(ctx, clique, fabricPods, template.Spec.Replicas); err != nil {
 					errs = append(errs, err)
 				}
 			}
@@ -204,7 +203,6 @@ func (r *graphReconciler) placeCyborgPods(
 	clique *grovev1alpha1.PodClique,
 	fabricPods []string,
 	replicas int32,
-	scalingBlocked bool,
 ) error {
 	logger := log.FromContext(ctx).WithValues("podClique", clique.Name)
 	capacity := replicas * int32(len(fabricPods))
@@ -279,28 +277,31 @@ func (r *graphReconciler) placeCyborgPods(
 
 	// The removals come before the pins, because a Pod without a position runs with
 	// its rank and its replica index until it is gone, and the pins give those
-	// numbers to new Pods. The removals wait while Grove defers scaling.
+	// numbers to new Pods.
 	//
 	// The removal is only for the Pod version that this pass classified. A conflict
 	// or a missing Pod is not an error, because the next version of the Pod starts a
 	// new pass: a pass can observe a Pod before the cache has its deletion mark.
-	var errs []error
-	retained := scalingBlocked && len(surplus) > 0
+	//
+	// unknown reports a Pod whose numbers this pass does not know: a Pod without a
+	// position that stays, or a Pod with a version that this pass did not observe.
+	// The pass then pins no more Pods and does not change the capacity.
+	var (
+		errs    []error
+		unknown bool
+	)
 	for _, pod := range surplus {
-		if scalingBlocked {
-			break
-		}
 		err := r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion})
 		switch {
+		case err == nil:
+			logger.Info("Deleted surplus Cyborg Pod", "pod", pod.Name, "fabricPod", pod.Labels[cyborgFabricPodLabel], "node", pod.Spec.NodeName, "fabricPods", fabricPods)
+		case apierrors.IsNotFound(err):
 		case apierrors.IsConflict(err):
-			retained = true
-			continue
-		case err != nil && !apierrors.IsNotFound(err):
-			retained = true
+			unknown = true
+		default:
+			unknown = true
 			errs = append(errs, fmt.Errorf("delete Cyborg Pod %q outside its placement: %w", pod.Name, err))
-			continue
 		}
-		logger.Info("Deleted surplus Cyborg Pod", "pod", pod.Name, "fabricPod", pod.Labels[cyborgFabricPodLabel], "node", pod.Spec.NodeName, "fabricPods", fabricPods)
 	}
 
 	for _, pod := range unplaced {
@@ -316,9 +317,9 @@ func (r *graphReconciler) placeCyborgPods(
 		// refuses that write when a listed gate is gone. The placement gate leaves last.
 		case slices.Contains(pod.Spec.SchedulingGates, corev1.PodSchedulingGate{Name: grovePodGangGate}):
 			continue
-		// A gate cannot go back on a Pod, so no Pod takes a position in a pass that
-		// did not remove each Pod without a position.
-		case retained:
+		// A gate cannot go back on a Pod, so no Pod takes a position that a Pod with
+		// unknown numbers can hold.
+		case unknown:
 			continue
 		}
 
@@ -349,17 +350,20 @@ func (r *graphReconciler) placeCyborgPods(
 			index = candidate
 		}
 
-		// A refused pin keeps its position in this pass: the Pod has a version that
-		// this pass did not observe, and that version can already hold the position.
-		if err := r.pinCyborgPod(ctx, pod, fabricPod, rank, index); err != nil {
+		// A Pod with a version conflict can have a position from an earlier pass, which
+		// this pass does not know. A missing Pod holds nothing. Each other refusal keeps
+		// the position in this pass, and the pins of the other Pods continue.
+		err := r.pinCyborgPod(ctx, pod, fabricPod, rank, index)
+		switch {
+		case apierrors.IsNotFound(err):
+			continue
+		case apierrors.IsConflict(err):
+			unknown = true
+			continue
+		case err != nil:
 			errs = append(errs, err)
 		}
 		hold(fabricPod, rank, index)
-	}
-
-	// Replica writes wait while Grove defers scaling.
-	if scalingBlocked {
-		return errors.Join(errs...)
 	}
 
 	// Grove reads Pods and PodCliques through different watches. When it observes a
@@ -369,17 +373,21 @@ func (r *graphReconciler) placeCyborgPods(
 	// that removes no Pod and finds the capacity of live Pods; Grove's scale-in then
 	// removes the Pods that it created, which have no Node.
 	//
-	// A pass with an error does not change the capacity. A lower capacity can
-	// remove a Pod that the next pass places, and a higher capacity for a Grove
-	// that does not keep the placement gate makes more Pods that nothing can place.
-	if len(errs) > 0 || clique.Spec.Replicas == capacity || (clique.Spec.Replicas > capacity && (len(surplus) > 0 || live != clique.Spec.Replicas)) {
+	// A pass with an error or with unknown numbers does not change the capacity. A
+	// lower capacity can remove a Pod that the next pass places, and a higher capacity
+	// for a Grove that does not keep the placement gate makes more Pods that nothing
+	// can place.
+	if len(errs) > 0 || unknown || clique.Spec.Replicas == capacity || (clique.Spec.Replicas > capacity && (len(surplus) > 0 || live != clique.Spec.Replicas)) {
 		return errors.Join(errs...)
 	}
 
 	// Grove can replace this PodClique with one of the same name that the placement
 	// does not own. The resource version refuses a write from an old observation.
 	// A conflict is an error: not every new version of a PodClique starts a pass.
-	if err := client.IgnoreNotFound(updateScale(ctx, r.Client, clique, capacity)); err != nil {
+	switch err := updateScale(ctx, r.Client, clique, capacity); {
+	case apierrors.IsNotFound(err):
+		return nil
+	case err != nil:
 		return fmt.Errorf("scale Cyborg PodClique %q: %w", clique.Name, err)
 	}
 	logger.Info("Scaled Cyborg PodClique for its placement", "replicas", capacity, "fabricPods", fabricPods)
@@ -389,8 +397,8 @@ func (r *graphReconciler) placeCyborgPods(
 // pinCyborgPod records fabricPod, rank and index on the cached Pod that the
 // placement gate holds. The same write sets the node selector and removes the
 // placement gate: the Pod is never schedulable without its pin, and its
-// containers never start without the labels. A conflict or a missing Pod is not an error, because the
-// next version of the Pod starts a new pass. Every other refusal is permanent.
+// containers never start without the labels. A conflict or a missing Pod is the
+// wrapped error of the API server, for the caller to select.
 func (r *graphReconciler) pinCyborgPod(ctx context.Context, pod *corev1.Pod, fabricPod string, rank, index int) error {
 	pinned := pod.DeepCopy()
 	if pinned.Labels == nil {
@@ -410,14 +418,9 @@ func (r *graphReconciler) pinCyborgPod(ctx context.Context, pod *corev1.Pod, fab
 	// The cached Pod is a projection, so the write is a patch. A strategic merge
 	// patch removes one gate by name and keeps the gates of other owners, and the
 	// resource version refuses a pin from an old observation.
-	err := r.Patch(ctx, pinned, client.StrategicMergeFrom(pod, client.MergeFromWithOptimisticLock{}))
-	switch {
-	case err == nil:
-		log.FromContext(ctx).Info("Placed Cyborg Pod in fabric pod", "pod", pod.Name, "fabricPod", fabricPod, "rank", rank, "replicaIndex", index)
-		return nil
-	case apierrors.IsConflict(err), apierrors.IsNotFound(err):
-		return nil
-	default:
+	if err := r.Patch(ctx, pinned, client.StrategicMergeFrom(pod, client.MergeFromWithOptimisticLock{})); err != nil {
 		return fmt.Errorf("place Cyborg Pod %q in fabric pod %q: %w", pod.Name, fabricPod, err)
 	}
+	log.FromContext(ctx).Info("Placed Cyborg Pod in fabric pod", "pod", pod.Name, "fabricPod", fabricPod, "rank", rank, "replicaIndex", index)
+	return nil
 }

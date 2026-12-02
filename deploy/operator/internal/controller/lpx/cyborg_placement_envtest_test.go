@@ -62,7 +62,7 @@ func TestLPXCyborgPlacementGateOnAPIServer(t *testing.T) {
 	current := stale.DeepCopy()
 	current.Annotations = map[string]string{"changed": "after-the-observation"}
 	require.NoError(t, r.Patch(ctx, current, client.MergeFrom(stale)))
-	require.NoError(t, r.pinCyborgPod(ctx, stale, "a", 0, 0), "a conflict is not an error: the next Pod version starts a new pass")
+	require.True(t, apierrors.IsConflict(r.pinCyborgPod(ctx, stale, "a", 0, 0)), "the caller selects the conflict: the next Pod version starts a new pass")
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(current), current))
 	require.Empty(t, current.Spec.NodeSelector)
 	require.Equal(t, []string{"/"}, testCyborgRanks([]*corev1.Pod{current}))

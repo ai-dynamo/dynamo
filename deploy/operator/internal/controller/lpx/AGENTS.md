@@ -233,8 +233,10 @@ SPDX-License-Identifier: Apache-2.0
   new version does not always start a pass. Delete a surplus Pod with its
   observed UID and resource version.
 - Delete surplus Pods before the pins. A surplus Pod runs with its rank and its
-  replica index until it is gone. When a removal fails, has a conflict, or
-  waits for a Coherent update, pin no Pod of the PodClique in that pass.
+  replica index until it is gone. When a removal fails or has a conflict, pin
+  no Pod of the PodClique in that pass. When a pin has a conflict, pin no more
+  Pods in that pass: that Pod can have a position from an earlier pass. Such a
+  pass does not change the capacity.
 - A pin that fails for one Pod does not stop the pins of the other Pods, and a
   removal that fails does not stop the other removals. Return the collected
   errors after the pass.

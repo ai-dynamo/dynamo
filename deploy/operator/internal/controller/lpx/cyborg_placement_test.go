@@ -394,12 +394,11 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 		// replicas is the Cyborg count of the PodCliqueSet template: the count for each fabric pod.
 		replicas int32
 		// capacity is the replica count of the PodClique before the pass.
-		capacity       int32
-		nodes          []*corev1.Node
-		nodeSelector   map[string]string
-		requests       []*lpxv1alpha1.LPUPipelineRequest
-		coherentUpdate bool
-		pods           []*corev1.Pod
+		capacity     int32
+		nodes        []*corev1.Node
+		nodeSelector map[string]string
+		requests     []*lpxv1alpha1.LPUPipelineRequest
+		pods         []*corev1.Pod
 		// want describes each Pod that stays, in Grove index order (see describeTestCyborgPods).
 		want []string
 		// wantGates are the scheduling gates of the first Pod that stays, when not nil.
@@ -407,6 +406,8 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 		wantCapacity int32
 		// denied are the Pods, as positions in pods, whose pin or removal the API server refuses.
 		denied []int
+		// changed are the Pods, as positions in pods, whose pin or removal has a version conflict.
+		changed []int
 		// wantErr is a part of the error of the pass, when not empty.
 		wantErr string
 		// wantErrPods are the Pods, as positions in pods, that the error names.
@@ -526,23 +527,23 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			wantErr: "delete Cyborg Pod", wantErrPods: []int{1},
 		},
 		{
+			name:     "a removal with a version conflict stops the pins of the pass and is not an error: the next version of the Pod starts a new pass",
+			replicas: 2, capacity: 2, nodes: nodes("a", "b"),
+			requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "b")},
+			pods:     []*corev1.Pod{gated(0, placement), placed(1, "b", 0)}, changed: []int{1},
+			want: []string{"0 -", "1 b 0/1"}, wantCapacity: 2,
+		},
+		{
+			name:     "a pin with a version conflict stops the next pins and holds the capacity: that Pod can have a position from an earlier pass",
+			replicas: 1, capacity: 1, nodes: nodes("a", "b"),
+			pods: []*corev1.Pod{gated(0, placement), gated(1, placement)}, changed: []int{0},
+			want: []string{"0 -", "1 -"}, wantCapacity: 1,
+		},
+		{
 			name:     "a placed Pod without its own rank and replica index has no position",
 			replicas: 2, capacity: 2, nodes: nodes("a"),
 			pods: []*corev1.Pod{placed(0, "a", 0), placed(1, "a", 0), unranked},
 			want: []string{"0 a 0/0"}, wantCapacity: 2,
-		},
-		{
-			name:     "during a Coherent update the removals and the capacity wait, and thus also the pins: the Pod that stays runs with its rank and replica index",
-			replicas: 1, capacity: 2, nodes: nodes("a", "b"), coherentUpdate: true,
-			requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "a")},
-			pods:     []*corev1.Pod{gated(0, placement), placed(1, "b", 0)},
-			want:     []string{"0 -", "1 b 0/1"}, wantCapacity: 2,
-		},
-		{
-			name:     "during a Coherent update the pin continues when each placed Pod has a position",
-			replicas: 1, capacity: 2, nodes: nodes("a", "b"), coherentUpdate: true,
-			pods: []*corev1.Pod{gated(0, placement), placed(1, "b", 0)},
-			want: []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 2,
 		},
 		{
 			name:     "the plan of an earlier generation of a request selects no fabric pods",
@@ -559,9 +560,6 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			pcs := &grovev1alpha1.PodCliqueSet{Name: "pcs", Namespace: "default", Generation: 1}
 			pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Spec: grovev1alpha1.PodCliqueSpec{Replicas: tc.replicas}}}
 			pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grovev1alpha1.PodCliqueScalingGroupConfig{{Name: "lpx", CliqueNames: []string{"cond"}}}
-			if tc.coherentUpdate {
-				pcs.Spec.UpdateStrategy = &grovev1alpha1.PodCliqueSetUpdateStrategy{Type: grovev1alpha1.CoherentStrategy}
-			}
 			pcsg := &grovev1alpha1.PodCliqueScalingGroup{Name: "pcs-0-lpx", Namespace: "default"}
 			pcsg.Spec.Replicas = 1
 			observed := clique.DeepCopy()
@@ -580,6 +578,9 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			refuse := func(object client.Object) error {
 				if slices.ContainsFunc(tc.denied, func(position int) bool { return tc.pods[position].Name == object.GetName() }) {
 					return apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, object.GetName(), fmt.Errorf("denied"))
+				}
+				if slices.ContainsFunc(tc.changed, func(position int) bool { return tc.pods[position].Name == object.GetName() }) {
+					return apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, object.GetName(), fmt.Errorf("changed"))
 				}
 				return nil
 			}
