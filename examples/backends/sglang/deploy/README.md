@@ -64,10 +64,13 @@ python3 "$DEPLOY/render_scorer_pool.py" --model "$MODEL" "$DEPLOY/scorers.yaml" 
   source ./scorer-pool.env &&
   examples/backends/sglang/launch/agg.sh --model-path "$MODEL" \
     --activation-monitor-sidecar-probes '[{"name":"cyber","checkpoint":"/models/probe"}]' \
-    --activation-monitor-sidecar-owners "$SGLANG_SCORER_OWNERS"
+    --activation-monitor-sidecar-owners "$SGLANG_SCORER_OWNERS" \
+    --activation-monitor-sidecar-default-owner "$SGLANG_SCORER_DEFAULT_OWNER"
 ```
 
-For Kubernetes, set the generated `DYN_SGLANG_SCORER_POOLS` on every frontend. It lists the scorer HTTP addresses for each model. Pass `--activation-monitor-sidecar-owners "$SGLANG_SCORER_OWNERS"` to every participating worker, including both prefill and decode. This maps each scorer’s HTTP address to its feature socket. Rerender and roll out the settings when addresses change.
+Mark one entry `default: true` in a multi-scorer inventory. SGLang uses it for worker-local requests such as health checks. Dynamo assigns normal requests independently. Set `DYN_SGLANG_SCORER_POOLS` on every frontend and pass both worker flags to prefill and decode. The in-process Dynamo worker can select an owner without an HTTP credential.
+
+To add a scorer, deploy its destination to every eligible worker before adding it to frontend pools. Keep the default stable during the rollout. To retire a scorer, route new generations to the reduced pool. During the drain, send score reads to frontends that still have the full pool. Keep the retiring scorer available until active requests finish and their retained scores expire. Then remove the destination from the workers.
 
 ## CRD Structure
 

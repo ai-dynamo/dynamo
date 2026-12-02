@@ -41,6 +41,7 @@ def test_worker_and_frontend_get_matching_addresses(tmp_path):
         {
             "score_http": "[fd00:0:0:0:0:0:0:9]:8001",
             "feature_endpoint": "tcp://10.0.0.9:6000",
+            "default": True,
         },
     ]
     result = render(tmp_path, entries, model)
@@ -52,7 +53,7 @@ def test_worker_and_frontend_get_matching_addresses(tmp_path):
         [
             "sh",
             "-ec",
-            '. "$1"; printenv DYN_SGLANG_SCORER_POOLS SGLANG_SCORER_OWNERS',
+            '. "$1"; printenv DYN_SGLANG_SCORER_POOLS SGLANG_SCORER_OWNERS SGLANG_SCORER_DEFAULT_OWNER',
             "sh",
             str(fragment),
         ],
@@ -60,7 +61,9 @@ def test_worker_and_frontend_get_matching_addresses(tmp_path):
         text=True,
         check=True,
     )
-    pools, features = map(json.loads, shell.stdout.splitlines())
+    pools, features, default = shell.stdout.splitlines()
+    pools, features = json.loads(pools), json.loads(features)
+    assert default == "[fd00::9]:8001"
     assert pools == {model: ["10.0.0.7:8001", "[fd00::9]:8001"]}
     assert features == {
         "10.0.0.7:8001": "tcp://10.0.0.7:5557",
@@ -97,3 +100,19 @@ def test_invalid_pool_emits_no_config(tmp_path, pairs):
     assert result.returncode != 0
     assert result.stderr
     assert not result.stdout
+
+
+def test_only_singleton_has_implicit_default(tmp_path):
+    a = {"score_http": "10.0.0.7:8001", "feature_endpoint": "ipc:///a"}
+    b = {"score_http": "10.0.0.8:8001", "feature_endpoint": "ipc:///b"}
+    assert (
+        "export SGLANG_SCORER_DEFAULT_OWNER=10.0.0.7:8001"
+        in render(tmp_path, [a]).stdout
+    )
+    for entries in (
+        [a, b],
+        [a | {"default": True}, b | {"default": True}],
+        [a | {"default": "false"}],
+    ):
+        result = render(tmp_path, entries)
+        assert result.returncode and "default" in result.stderr and not result.stdout

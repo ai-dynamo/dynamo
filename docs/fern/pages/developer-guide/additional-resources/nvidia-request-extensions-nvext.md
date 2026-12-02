@@ -299,6 +299,7 @@ without credentials, a path, a query, or a fragment. Dynamo appends `/v1/monitor
 scorers:
   - score_http: 10.0.0.7:8001
     feature_endpoint: tcp://10.0.0.7:5557
+    default: true
   - score_http: 10.0.0.8:8001
     feature_endpoint: tcp://10.0.0.8:5557
 ```
@@ -309,9 +310,9 @@ From the Dynamo repository root, render the settings for the worker's `--served-
 python3 examples/backends/sglang/deploy/render_scorer_pool.py --model my-model scorers.yaml > scorer-pool.env
 ```
 
-Source the generated file before starting each frontend and worker. Each frontend reads the model’s scorer addresses from `DYN_SGLANG_SCORER_POOLS` and uses them for both assignment and score reads. The public score handle contains an opaque owner ID. On each aggregate, prefill, or decode worker, pass `--activation-monitor-sidecar-owners "$SGLANG_SCORER_OWNERS"` and the same probe settings as the single-scorer setup.
+Source the generated file before starting each frontend and worker. Each frontend reads the model’s scorer addresses from `DYN_SGLANG_SCORER_POOLS` and uses them for both assignment and score reads. The public score handle contains an opaque owner ID. On each aggregate, prefill, or decode worker, pass `--activation-monitor-sidecar-owners "$SGLANG_SCORER_OWNERS"` and `--activation-monitor-sidecar-default-owner "$SGLANG_SCORER_DEFAULT_OWNER"` along with the single-scorer probe settings. The default handles worker-local traffic such as health checks.
 
-Dynamo selects an owner before prefix lookup and keeps it through prefill and decode. A separately admitted continuation may select a different owner and start with a cold prefix. Use frontend-tokenized LLM workers. Signed remote re-prefill requires a compatible prefill ingress. A scorer restart can invalidate retained history.
+Dynamo selects an owner before prefix lookup and keeps it through prefill and decode. A separately admitted continuation may select a different owner and start with a cold prefix. Use frontend-tokenized LLM workers. For native HTTP re-prefill after retraction, both workers need the same `SGLANG_SCORER_ROUTING_KEY` and, if enabled, the same SGLang API key. The prefill ingress must accept the signed retry. A scorer restart can invalidate retained history.
 
 Render after individual addresses have been assigned. Processes can then start together. If addresses or membership change, regenerate the file and roll it out to workers and frontends. Add new owners to eligible workers before frontends can select them. Drain retiring scorers before removing their routes. Removing a read route also makes outstanding handles for that owner unreachable through Dynamo.
 

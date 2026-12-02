@@ -31,14 +31,23 @@ def pool_settings(config, model):
         raise ValueError("Specify a served model and a nonempty scorers list")
 
     features = {}
+    default = None
     for index, scorer in enumerate(scorers):
-        if not isinstance(scorer, dict) or scorer.keys() != {
+        if not isinstance(scorer, dict) or scorer.keys() - {"default"} != {
             "score_http",
             "feature_endpoint",
         }:
-            raise ValueError(f"scorers[{index}] needs score_http and feature_endpoint")
+            raise ValueError(
+                f"scorers[{index}] needs score_http, feature_endpoint and optionally default"
+            )
         endpoint = scorer["feature_endpoint"]
         address = advertised_address(scorer["score_http"])
+        if not isinstance(scorer.get("default", False), bool):
+            raise ValueError(f"scorers[{index}].default must be a boolean")
+        if scorer.get("default"):
+            if default is not None:
+                raise ValueError("Mark only one scorer as default")
+            default = address
         if not isinstance(endpoint, str) or not re.fullmatch(
             r"(?:tcp|ipc)://.+", endpoint
         ):
@@ -51,9 +60,12 @@ def pool_settings(config, model):
             )
         features[address] = endpoint
 
+    if len(features) > 1 and default is None:
+        raise ValueError("Mark one scorer as default for worker-local requests")
     return {
         "DYN_SGLANG_SCORER_POOLS": {model: list(features)},
         "SGLANG_SCORER_OWNERS": features,
+        "SGLANG_SCORER_DEFAULT_OWNER": default or next(iter(features)),
     }
 
 
@@ -67,7 +79,9 @@ def main():
     except (OSError, ValueError, yaml.YAMLError) as error:
         parser.error(str(error))
     for name, value in settings.items():
-        print(f"export {name}={shlex.quote(json.dumps(value, separators=(',', ':')))}")
+        if not isinstance(value, str):
+            value = json.dumps(value, separators=(",", ":"))
+        print(f"export {name}={shlex.quote(value)}")
 
 
 if __name__ == "__main__":
