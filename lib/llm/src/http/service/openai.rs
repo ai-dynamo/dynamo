@@ -1445,7 +1445,7 @@ async fn completions(
     validate_completion_stream_options(&request)?;
 
     let max_logprobs = request_max_logprobs(&state, &request.inner.model, request.inner.logprobs);
-    validate_completion_fields_generic(&request, max_logprobs).map_err(|response| {
+    validate_completion_fields_generic(&request, max_logprobs).inspect_err(|response| {
         let canonical = state.manager().resolve_canonical_name(&request.inner.model);
         let metric_model = state.manager().metric_model_for(&canonical);
         let mut inflight_guard = state.metrics_clone().create_inflight_guard(
@@ -1454,8 +1454,7 @@ async fn completions(
             request.inner.stream.unwrap_or(false),
             request.id(),
         );
-        inflight_guard.mark_error(extract_error_type_from_response(&response));
-        response
+        inflight_guard.mark_error(extract_error_type_from_response(response));
     })?;
 
     // Detect batch prompts

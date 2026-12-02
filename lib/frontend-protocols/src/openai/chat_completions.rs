@@ -745,6 +745,8 @@ impl OpenAIStopConditionsProvider for NvCreateChatCompletionRequest {
         match (explicit, stop_ids) {
             (Some(mut ids), Some(stop_ids)) => {
                 ids.extend(stop_ids);
+                let mut seen = std::collections::HashSet::with_capacity(ids.len());
+                ids.retain(|id| seen.insert(*id));
                 Some(ids)
             }
             (ids, None) | (None, ids) => ids,
@@ -1266,6 +1268,20 @@ mod tests {
             .extract_stop_conditions()
             .expect("extract stop conditions");
         assert_eq!(stop_conditions.stop_token_ids, Some(vec![7, 576]));
+
+        let mirrored_stop_token_ids = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop": (0..20).collect::<Vec<u32>>(),
+            "stop_token_ids": (0..20).collect::<Vec<u32>>()
+        });
+        let request: NvCreateChatCompletionRequest =
+            serde_json::from_value(mirrored_stop_token_ids).expect("Failed to deserialize request");
+        assert!(ValidateRequest::validate(&request).is_ok());
+        assert_eq!(
+            request.extract_stop_conditions().unwrap().stop_token_ids,
+            Some((0..20).collect())
+        );
 
         // Each list is within the limit, but the combined list is not.
         let combined_over_limit = json!({
