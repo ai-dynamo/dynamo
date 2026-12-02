@@ -5,6 +5,10 @@ title: Installation
 subtitle: Install Dynamo on one machine, or set up a local Kubernetes cluster
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 This section installs Dynamo for local use. Start with Install Dynamo to run Dynamo directly on a machine with GPUs. Use Minikube Setup when you want to try the Kubernetes platform on one machine.
 
 | Page | Use it to |

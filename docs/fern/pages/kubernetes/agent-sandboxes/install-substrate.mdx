@@ -5,6 +5,10 @@ title: Install Substrate
 subtitle: Prepare a Kubernetes cluster to run agent sandboxes with Agent Substrate.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 Install Agent Substrate's control plane and node runtime on Kubernetes, with an
 in-cluster RustFS object store for snapshots by default. When you finish, your
 cluster is ready for you to configure and run agent workloads.

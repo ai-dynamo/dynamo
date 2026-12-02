@@ -5,6 +5,10 @@ title: Model Deployment
 subtitle: Create and configure a DynamoGraphDeployment to serve a model on Kubernetes.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 A **DynamoGraphDeployment (DGD)** is the Kubernetes entry point for serving a model
 with Dynamo. It defines the frontend and model workers, their images and resources,
 and how requests flow through the inference graph. When you apply a DGD, the Dynamo

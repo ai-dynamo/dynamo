@@ -5,6 +5,10 @@ title: Deploy with a Sidecar Engine
 subtitle: Serve a model on one machine with a stock vLLM, SGLang, or TensorRT-LLM server and a Dynamo sidecar, aggregated, with KV routing, or disaggregated
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 **Experimental.** This guide runs the engine's own server with a Dynamo sidecar beside it, plus the Dynamo frontend, on one GPU machine. Each launch script starts all the processes for one topology. For how sidecars work and what they support, see [Sidecar Engines](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx). To deploy the same topologies on Kubernetes, see [Deploy with a Sidecar Engine on Kubernetes](../../kubernetes/model-deployment/deploy-with-a-sidecar-engine.mdx).
 
 ## Before You Begin

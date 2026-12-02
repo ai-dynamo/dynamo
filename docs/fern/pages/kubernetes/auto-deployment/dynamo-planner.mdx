@@ -5,6 +5,10 @@ title: Tune the Planner
 subtitle: Pick the right Planner optimization target and scaling knobs for your workload, and validate the choice before it scales GPUs.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 The [Auto Deploy with DGDR](auto-deploy-with-dgdr.md) guide shows how to turn the Planner on with a few lines under `features.planner`. This page picks up where that leaves off: which Planner knobs actually change behavior, and when to reach for each one.
 
 The Planner exposes a long list of fields. Most workloads only need a handful. This guide covers the ones that matter — the optimization target, the two SLA scaling modes, and the guardrails that keep scaling safe — and points to the [PlannerConfig reference](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md#plannerconfig-reference) for the rest. Set every field under `spec.features.planner` in the DGDR; DGDR passes the object through to the Planner service.

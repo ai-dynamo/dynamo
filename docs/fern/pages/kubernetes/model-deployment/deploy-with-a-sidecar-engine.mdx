@@ -5,6 +5,10 @@ title: Deploy with a Sidecar Engine
 subtitle: Serve a model on Kubernetes with a stock vLLM, SGLang, or TensorRT-LLM server and a Dynamo sidecar, aggregated, with KV routing, or disaggregated
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 **Experimental.** This guide deploys a DynamoGraphDeployment (DGD) whose workers run the engine's own server image, with a CPU-only Dynamo sidecar in the same pod. The frontend, routing, and disaggregated serving work as with an in-process worker. For how sidecars work and what they support, see [Sidecar Engines](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx). To run the same topologies on one machine, see [Deploy with a Sidecar Engine locally](../../cli/model-deployment/deploy-with-a-sidecar-engine.mdx).
 
 The manifests are in the repository under `lib/sidecar/<engine>/deploy/`. Each worker pod has two containers: the engine as `main`, and the sidecar as an init container named `runtime` with `restartPolicy: Always`.

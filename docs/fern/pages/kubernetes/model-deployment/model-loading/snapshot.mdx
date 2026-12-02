@@ -5,6 +5,10 @@ title: Restore Workers with Dynamo Snapshot
 subtitle: Capture an initialized TensorRT-LLM worker and verify that a restored worker serves requests
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 NVIDIA Dynamo Snapshot restores initialized workers so new replicas can skip model
 initialization. This walkthrough captures a TensorRT-LLM worker, restores it, and
 sends a request through the Dynamo frontend. Choose a single-GPU Qwen3 example

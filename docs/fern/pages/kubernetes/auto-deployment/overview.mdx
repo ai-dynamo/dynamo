@@ -5,6 +5,10 @@ title: Auto Deployment
 subtitle: Generate a DynamoGraphDeployment from model, hardware, workload, and latency requirements.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 Dynamo auto deployment starts with a `DynamoGraphDeploymentRequest` (DGDR). Instead of specifying
 every worker, parallelism setting, and replica count, you describe the model and deployment intent.
 Dynamo profiles the available options and generates the `DynamoGraphDeployment` (DGD) that serves

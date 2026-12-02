@@ -5,6 +5,10 @@ title: Offload KV Cache Locally
 subtitle: Extend KV cache capacity beyond GPU memory when running Dynamo from a container or Python environment
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 KV cache offloading moves reusable KV blocks from GPU memory to host memory or storage, so a later request that repeats a prefix reuses them instead of recomputing prefill. Dynamo's recommended way to do this is **KV Cache Runner (KVCR)**. Dynamo release images do not include KVCR yet, so you build your own image; KVCR with SGLang is a preview. LMCache, SGLang HiCache, and FlexKV remain available as [other integrations](#other-integrations).
 
 ## Why KVCR

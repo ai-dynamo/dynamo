@@ -5,6 +5,10 @@ title: Set up KV Cache Offloading
 subtitle: Keep more KV cache than fits in GPU memory, and let workers reuse each other's cached prefixes.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 KV cache offloading lets a worker keep KV blocks after they leave GPU memory, so a later request that repeats a prefix reuses it instead of recomputing prefill. Dynamo's recommended way to do this on Kubernetes is **KV Cache Runner (KVCR)**. Dynamo release images do not include KVCR yet, so you build your own image; KVCR with SGLang is a preview. LMCache, FlexKV, and SGLang HiCache remain available as [other integrations](#other-integrations).
 
 This is a how-to for a DynamoGraphDeployment (DGD). If you have not authored one yet, start with the [DGD Guide](../model-deployment/deploy-with-dgd.md).

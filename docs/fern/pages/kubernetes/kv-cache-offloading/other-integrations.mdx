@@ -5,6 +5,10 @@ title: Offload KV Cache with LMCache, FlexKV, or HiCache
 subtitle: Add a KV cache offloading connector to a worker in a DynamoGraphDeployment so KV blocks spill to host memory or disk.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 Dynamo's recommended path for KV cache offloading is [KVCR](./overview.mdx). Use this page when you already run LMCache, FlexKV, or SGLang HiCache, or need a feature only they provide. For how each one plugs into Dynamo and what the KV router can see, see [KV Cache Integrations](../../developer-guide/knowledge-base/kv-offload/integrations/overview.md).
 
 KV cache offloading lets a worker keep more KV cache than fits in GPU memory by spilling blocks to host (CPU) memory or local disk. This serves longer contexts and reuses cached prefixes across requests. This page shows how to turn it on **inside a DynamoGraphDeployment (DGD)** - the engine-internals and local-CLI details live in the per-backend pages linked at the end.

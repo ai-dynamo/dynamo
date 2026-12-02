@@ -5,6 +5,10 @@ title: Search Deployment Configurations with DGDR v1beta2
 subtitle: Run an AISimulate-backed deployment search, inspect immutable runs and candidates, and create a DynamoGraphDeployment from a result
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 `DynamoGraphDeploymentRequest` (DGDR) `v1beta2` uses AISimulate to evaluate deployment
 configurations without creating one Kubernetes resource per optimizer trial. A mutable Request
 creates immutable `DynamoGraphDeploymentRun` resources. Each Run publishes a bounded set of

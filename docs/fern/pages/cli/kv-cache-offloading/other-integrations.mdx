@@ -5,6 +5,10 @@ title: Offload KV Cache Locally with LMCache, HiCache, or FlexKV
 subtitle: Extend KV cache capacity beyond GPU memory when running Dynamo from a container or Python environment
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 Dynamo's recommended path for KV cache offloading is [KVCR](./overview.mdx). Use this page when you already run LMCache, SGLang HiCache, or FlexKV, or need a feature only they provide. For how each one plugs into Dynamo and what the KV router can see, see [KV Cache Integrations](../../developer-guide/knowledge-base/kv-offload/integrations/overview.md).
 
 KV cache offloading moves reusable KV blocks from GPU memory to host memory or storage. This tutorial

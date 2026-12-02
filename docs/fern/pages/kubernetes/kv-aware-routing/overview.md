@@ -5,6 +5,10 @@ title: KV-Aware Routing on Kubernetes
 subtitle: Choose where Dynamo makes cache-aware worker-selection decisions in a Kubernetes deployment.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 Dynamo supports two KV-aware request-routing topologies on Kubernetes: the Dynamo Frontend selects the
 worker, or a Kubernetes Gateway selects it through the Gateway API Inference Extension (GAIE) and a
 Dynamo Endpoint Picker Plugin (EPP). The Gateway topology works with Dynamo workers or with vanilla vLLM

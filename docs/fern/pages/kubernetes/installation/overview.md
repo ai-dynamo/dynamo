@@ -5,6 +5,10 @@ title: Installation
 subtitle: Install the Dynamo Platform and the add-ons a deployment needs on a Kubernetes cluster
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 This section installs the Dynamo Platform on a Kubernetes cluster that already has GPU nodes, plus the optional add-ons some features need. Start with Install Dynamo; add the others when a feature you deploy calls for them.
 
 | Page | Use it to |

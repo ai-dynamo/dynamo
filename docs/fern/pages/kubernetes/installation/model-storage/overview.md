@@ -5,6 +5,10 @@ title: Model Storage
 subtitle: Choose Kubernetes storage for model weights, compilation artifacts, and shared caches
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 Dynamo deployments often need shared storage before the first model pod starts. Use this page to choose the right storage path for model weights, backend compilation artifacts, and cache data, then follow the provider-specific setup guide for your cluster.
 
 ## What Needs Storage

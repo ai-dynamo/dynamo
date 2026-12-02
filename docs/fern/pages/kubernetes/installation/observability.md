@@ -5,6 +5,10 @@ title: Install the Observability Stack
 subtitle: Install the monitoring stack and enable metrics, logging, and tracing for Dynamo deployments
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 Dynamo emits three signals — **metrics** (Prometheus), **logs** (structured text or JSONL, exportable to Loki), and **traces** (OpenTelemetry, exportable to Tempo). This page installs the backends that collect them. Enabling each signal is a matter of setting a few environment variables per process or deployment.
 
 ## Signals at a glance

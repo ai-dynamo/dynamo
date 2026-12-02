@@ -5,6 +5,10 @@ title: Managed Kubernetes
 subtitle: Create a GPU cluster on a cloud provider and install Dynamo on it
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 These pages create a Kubernetes cluster with GPU nodes on a managed cloud service and prepare it for the Dynamo Platform. After the cluster is ready, continue with [Install Dynamo](../install-dynamo.md).
 
 | Provider | Page | Covers |
