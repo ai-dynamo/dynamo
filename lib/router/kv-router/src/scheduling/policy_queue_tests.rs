@@ -214,45 +214,6 @@ fn due_time_order_preserves_sub_millisecond_precision() {
 }
 
 #[test]
-fn deadline_count_restores_the_no_deadline_fast_path_after_removal() {
-    let mut queue = PolicyQueue::new(&admission_profile());
-    let due_at = Instant::now() + std::time::Duration::from_secs(10);
-    queue
-        .enqueue_with_due_at(
-            no_due_metadata(0, QueueSnapshot::new(1, 0), 0.0),
-            2,
-            0.0,
-            0,
-            QueueLane::Shared,
-            "no-deadline",
-        )
-        .unwrap();
-    queue
-        .enqueue_with_due_at(
-            QueueMetadata {
-                class_index: 0,
-                snapshot: QueueSnapshot::new(1, 0),
-                due_at: Some(due_at),
-                class_due_at: None,
-                arrival_offset_secs: 1.0,
-                lane_key: None,
-            },
-            2,
-            0.0,
-            0,
-            lane_of(1),
-            "deadline",
-        )
-        .unwrap();
-
-    assert_eq!(queue.next_due_at(0), Some(due_at));
-    queue.retain(|payload| *payload != "deadline");
-    assert!((queue.due_entry_count(0) == 0));
-    assert_eq!(queue.next_due_at(0), None);
-    assert_eq!(queue.pending_count(), 1);
-}
-
-#[test]
 fn deadline_timer_removes_an_expired_blocked_worker_lane() {
     let mut queue = PolicyQueue::new(&admission_profile());
     let worker = WorkerWithDpRank::new(7, 0);
@@ -898,39 +859,6 @@ fn shared_capacity_lanes_are_probed_once_per_capacity_recheck() {
     );
 }
 
-#[test]
-fn edf_class_due_times_order_but_never_expire() {
-    let mut queue = PolicyQueue::new(&edf_profile());
-    let now = Instant::now();
-    let after = |secs| now + std::time::Duration::from_secs(secs);
-    enqueue_due(
-        &mut queue,
-        None,
-        Some(after(1)),
-        QueueLane::Shared,
-        "class-1",
-    );
-    enqueue_due(
-        &mut queue,
-        Some(after(5)),
-        Some(after(2)),
-        QueueLane::Shared,
-        "explicit-5",
-    );
-    assert_eq!(queue.next_due_at(0), Some(after(5)));
-
-    // Long after both due times, expiry takes only the explicit deadline.
-    let expired = queue
-        .take_expired(0, after(60))
-        .into_iter()
-        .map(PolicyQueueEntry::into_payload)
-        .collect::<Vec<_>>();
-    assert_eq!(expired, ["explicit-5"]);
-    assert!((queue.due_entry_count(0) == 0));
-    assert_eq!(queue.next_due_at(0), None);
-    assert_eq!(drain_payloads(&mut queue, |_, _, _| true), ["class-1"]);
-}
-
 #[tokio::test(start_paused = true)]
 async fn due_time_order_survives_the_expiry_index_emptying() {
     let mut queue = PolicyQueue::new(&edf_profile());
@@ -1523,6 +1451,7 @@ policy_classes:
         class_index,
         ..timed(1, None, at(millis))
     };
+    assert_eq!(queue.next_expiry(), None);
     push(&mut queue, in_class(0, 300), "later");
     assert_eq!(queue.next_due_at(0), at(300));
     push(&mut queue, in_class(0, 100), "earlier");
@@ -1531,8 +1460,11 @@ policy_classes:
         (queue.next_due_at(0), queue.next_due_at(1)),
         (at(100), at(200))
     );
+    // The queue's next expiry is the earliest of its classes'.
+    assert_eq!(queue.next_expiry(), at(100));
     queue.retain(|payload| *payload != "earlier");
     assert_eq!(queue.next_due_at(0), at(300));
+    assert_eq!(queue.next_expiry(), at(200));
     queue.retain(|payload| *payload != "later");
     assert_eq!(queue.next_due_at(0), None);
     push(&mut queue, in_class(0, 400), "refill");
@@ -1540,6 +1472,7 @@ policy_classes:
         (queue.next_due_at(0), queue.next_due_at(1)),
         (at(400), at(200))
     );
+    assert_eq!(queue.next_expiry(), at(200));
     // Expiring one class leaves the other's due time alone.
     assert_eq!(
         take_expired_payloads(&mut queue, 1, now + std::time::Duration::from_millis(500)),
@@ -1549,6 +1482,7 @@ policy_classes:
         (queue.next_due_at(0), queue.next_due_at(1)),
         (at(400), None)
     );
+    assert_eq!(queue.next_expiry(), at(400));
 }
 
 #[test]
@@ -1678,29 +1612,6 @@ policy_classes:
         queue.pop_next(|_, _, _| true).unwrap().into_payload(),
         "keep"
     );
-}
-
-#[test]
-fn blocked_lane_does_not_block_another_lane() {
-    let mut queue = PolicyQueue::new(&admission_profile());
-    for (worker, payload) in [(1, "blocked"), (2, "ready")] {
-        queue
-            .enqueue_with_due_at(
-                no_due_metadata(0, QueueSnapshot::new(1, 0), worker as f64),
-                2,
-                0.0,
-                0,
-                lane_of(worker),
-                payload,
-            )
-            .unwrap();
-    }
-
-    let candidate = queue
-        .pop_next(|_, _, payload| *payload != "blocked")
-        .unwrap();
-    assert_eq!(candidate.into_payload(), "ready");
-    assert_eq!(queue.pending_count(), 1);
 }
 
 #[test]

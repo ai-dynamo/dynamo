@@ -395,9 +395,9 @@ the router's queue-deadline error, spends none of its class's
 scheduling credit, and is counted in
 `dynamo_frontend_router_admission_rejected_total` with
 `reason="due_time_passed"`. A request whose client has already disconnected
-when the router checks it is dropped uncounted. Each class queue keeps its own
-expiry timer, so a request expires on time even when no request arrives and no
-capacity frees. Without `controlled_delay`, the budget only orders the class.
+when the router checks it is dropped uncounted. The router wakes at the earliest
+due time across the class queues, so a request expires on time even when no
+request arrives and no capacity frees. Without `controlled_delay`, the budget only orders the class.
 `fcfs` and `wspt` classes neither order by the budget nor expire on it. In
 every class, a classifier's explicit deadline expires a waiting request,
 including one waiting behind an `edf` head whose class due time only orders
