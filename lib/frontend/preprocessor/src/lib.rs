@@ -69,10 +69,12 @@ use tracing::{self, Instrument};
 use crate::media::MediaFetcherPolicy;
 use crate::media::{MediaLoader, max_data_url_bytes};
 use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
+use dynamo_frontend_protocols::worker::lora::RuntimeLoraHints;
 use dynamo_frontend_protocols::worker::preprocessor::{
     MultimodalData, MultimodalDataMap, MultimodalItemRef, MultimodalUuidMap,
     PreprocessedRequestBuilder,
 };
+use dynamo_lora::runtime::RuntimeLoraSelection;
 #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
 use dynamo_model_card::local_model::runtime_config::{
     ModelRuntimeConfig, SGLANG_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
@@ -2174,6 +2176,7 @@ pub struct OpenAIPreprocessor {
 }
 
 pub const LORA_NAME_CONTEXT_KEY: &str = "discovery.lora_name";
+pub const RUNTIME_LORA_CONTEXT_KEY: &str = "runtime_lora.selection";
 
 /// Exclusive bound for client token ids: the larger of the model's vocab size
 /// and the tokenizer's largest id plus one, so ids that only the model or only
@@ -3623,6 +3626,7 @@ impl OpenAIPreprocessor {
                 PreprocessRequestOptions::default(),
                 None,
                 None,
+                None,
             )
             .await?;
         Ok((request, annotations, prompt_injected_reasoning))
@@ -3644,6 +3648,7 @@ impl OpenAIPreprocessor {
         options: PreprocessRequestOptions,
         lora_name: Option<String>,
         tool_result_indices: Option<&ToolResultIndices>,
+        runtime_lora: Option<&RuntimeLoraSelection>,
     ) -> Result<(
         PreprocessedRequest,
         HashMap<String, String>,
@@ -3652,7 +3657,7 @@ impl OpenAIPreprocessor {
     )> {
         let _stage_guard = StageGuard::new(STAGE_PREPROCESS, "");
         let preprocess_start = Instant::now();
-        let mut builder = self.builder_with_lora(request, lora_name)?;
+        let mut builder = self.builder_with_lora(request, lora_name, runtime_lora)?;
 
         let template_start = Instant::now();
         let (formatted_prompt, prompt_injected_reasoning) = {
@@ -3804,7 +3809,7 @@ impl OpenAIPreprocessor {
         &self,
         request: &R,
     ) -> Result<PreprocessedRequestBuilder> {
-        self.builder_with_lora(request, None)
+        self.builder_with_lora(request, None, None)
     }
 
     fn validate_model_request<R: OAIChatLikeRequest>(&self, request: &R) -> Result<()> {
@@ -3838,9 +3843,14 @@ impl OpenAIPreprocessor {
         &self,
         request: &R,
         lora_name_override: Option<String>,
+        runtime_lora: Option<&RuntimeLoraSelection>,
     ) -> Result<PreprocessedRequestBuilder> {
         let mut builder = PreprocessedRequest::builder();
-        builder.model(request.model());
+        builder.model(
+            runtime_lora
+                .map(|selection| selection.base_model_name.clone())
+                .unwrap_or_else(|| request.model()),
+        );
         self.validate_model_request(request)?;
 
         let mut stop_conditions = request.extract_stop_conditions()?;
@@ -3941,8 +3951,25 @@ impl OpenAIPreprocessor {
         builder.output_options(output_options);
         builder.annotations(request.annotations().unwrap_or_default());
         builder.mdc_sum(Some(self.envelope.mdcsum.clone()));
-        let lora_name = self.envelope.lora_name.clone().or(lora_name_override);
-        builder.routing(routing_hints(request, lora_name));
+        let lora_name = runtime_lora
+            .map(|selection| selection.adapter_key.clone())
+            .or_else(|| self.envelope.lora_name.clone())
+            .or(lora_name_override);
+        let mut routing = routing_hints(request, lora_name);
+        if let Some(selection) = runtime_lora {
+            let hints = routing.get_or_insert_default();
+            hints.runtime_lora = RuntimeLoraHints {
+                base_model_name: Some(selection.base_model_name.clone()),
+                lora_source_uri: Some(selection.source_uri.clone()),
+                lora_resolution_version: Some(selection.protocol_version),
+            };
+            hints
+                .routing_constraints
+                .get_or_insert_default()
+                .required_taints
+                .insert(selection.capability_taint());
+        }
+        builder.routing(routing);
         builder.request_timestamp_ms(request.nvext().and_then(|nvext| nvext.request_timestamp_ms));
 
         if let Some(extra_args) = Self::backend_extra_args(
@@ -6505,6 +6532,7 @@ impl OpenAIPreprocessor {
             mm_counts,
             None,
             None,
+            false,
         )
     }
 
@@ -6522,6 +6550,7 @@ impl OpenAIPreprocessor {
         mm_counts: MultimodalCounts,
         image_tokens: Option<usize>,
         think_opener_id: Option<TokenIdType>,
+        runtime_lora: bool,
     ) -> impl Stream<Item = Annotated<Resp>> + Send
     where
         S: Stream<Item = Annotated<BackendOutput>> + Send + Unpin + 'static,
@@ -6573,6 +6602,7 @@ impl OpenAIPreprocessor {
             mm_counts: MultimodalCounts,
             image_tokens: Option<usize>,
             think_opener_id: Option<TokenIdType>,
+            runtime_lora: bool,
         }
 
         let tracker = generator.tracker();
@@ -6593,6 +6623,7 @@ impl OpenAIPreprocessor {
             mm_counts,
             image_tokens,
             think_opener_id,
+            runtime_lora,
         };
 
         /// The response stream. `state` is `None` once the stream has ended, so the state,
@@ -6663,6 +6694,11 @@ impl OpenAIPreprocessor {
                 }
 
                 if let Some(mut response) = ready!(self.response_stream.poll_next_unpin(cx)) {
+                    if self.runtime_lora {
+                        dynamo_frontend_protocols::worker::lora_errors::project_backend_output(
+                            &mut response,
+                        );
+                    }
                     // Split topology: overlay a standalone router's forwarded routing_data
                     // (timing, query-only token_ids) onto this request's tracker so the
                     // frontend's nvext/timing surfaces populate.
@@ -6678,12 +6714,6 @@ impl OpenAIPreprocessor {
                         );
                         return Poll::Ready(None);
                     }
-
-                    tracing::trace!(
-                        request_id = self.context.id(),
-                        "Processing common response: {:?}",
-                        response
-                    );
 
                     // Check if this response has a finish_reason
                     let has_finish_reason = response
@@ -6767,12 +6797,6 @@ impl OpenAIPreprocessor {
                     if has_finish_reason {
                         self.finish_reason_sent = true;
                     }
-
-                    tracing::trace!(
-                        request_id = self.context.id(),
-                        "OpenAI NvCreateChatCompletionStreamResponse: {:?}",
-                        response
-                    );
 
                     Poll::Ready(Some(response))
                 } else {
@@ -8927,11 +8951,19 @@ impl
             } else {
                 None
             };
-        let payload_handle = dynamo_telemetry::request_trace::payload::create_handle(
-            &request,
-            &request_id,
-            payload_http_headers,
-        );
+        let runtime_lora = context
+            .get_optional::<RuntimeLoraSelection>(RUNTIME_LORA_CONTEXT_KEY)
+            .ok()
+            .flatten();
+        let payload_handle =
+            dynamo_telemetry::request_trace::payload::create_handle_with_model_override(
+                &request,
+                &request_id,
+                payload_http_headers,
+                runtime_lora
+                    .as_deref()
+                    .map(|selection| selection.base_model_name.as_str()),
+            );
 
         // For non-streaming requests (stream=false), enable usage by default
         // This ensures compliance with OpenAI API spec where non-streaming responses
@@ -8980,6 +9012,7 @@ impl
                 preprocess_options,
                 scope.lora_name(),
                 Some(&tool_result_indices),
+                runtime_lora.as_deref(),
             )
             .instrument(preprocessing.clone())
             .await?;
@@ -9086,6 +9119,7 @@ impl
             mm_counts,
             image_tokens,
             self.think_opener_id,
+            runtime_lora.is_some(),
         );
 
         let transformed_stream = self.postprocessor_parsing_stream_with_constraint(
@@ -9150,6 +9184,7 @@ impl
             &self.formatter,
             &self.tokenizer,
             &self.speculative_prefill_tasks,
+            runtime_lora.is_some(),
         );
 
         let final_stream = dynamo_telemetry::request_trace::wrap_chat_request_end_stream(
@@ -9203,8 +9238,13 @@ impl
         let scope = RequestScope::from_context(&context);
         let tracker = Some(response_generator.tracker());
         scope.apply_upstream_elapsed(tracker.as_deref());
-        // convert the chat completion request to a common completion request
-        let mut builder = self.builder_with_lora(&request, scope.lora_name())?;
+        let runtime_lora = context
+            .get_optional::<RuntimeLoraSelection>(RUNTIME_LORA_CONTEXT_KEY)
+            .ok()
+            .flatten();
+        // convert the completion request to a common request
+        let mut builder =
+            self.builder_with_lora(&request, scope.lora_name(), runtime_lora.as_deref())?;
 
         // Check if embeddings are provided - skip tokenization path
         let annotations = if let Some(ref prompt_embeds) = request.inner.prompt_embeds {
@@ -9317,6 +9357,7 @@ impl
             MultimodalCounts::default(),
             None,
             None,
+            runtime_lora.is_some(),
         );
 
         let stream = dynamo_telemetry::request_trace::wrap_completion_request_end_stream(
@@ -9891,7 +9932,7 @@ mod token_data_tests {
                     let request: NvCreateCompletionRequest =
                         serde_json::from_value(request).unwrap();
                     let output = preprocessor
-                        .builder_with_lora(&request, None)
+                        .builder_with_lora(&request, None, None)
                         .unwrap()
                         .token_ids(vec![])
                         .build()
@@ -15007,6 +15048,209 @@ mod tests {
     }
 
     #[test]
+    fn runtime_lora_preprocessor_preserves_wire_identity_and_constraints() {
+        let card = ModelDeploymentCard::load_from_disk(
+            "tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        let mut preprocessor = Arc::try_unwrap(OpenAIPreprocessor::new(card).unwrap())
+            .unwrap_or_else(|_| panic!("unshared test preprocessor"));
+        preprocessor.envelope.lora_name = Some("preloaded".to_string());
+        let source = "provider-value?token=private";
+        let selection = dynamo_lora::runtime::resolve_runtime_lora_model(
+            &format!("base|{source}"),
+            &dynamo_lora::runtime::RuntimeLoraConfig { enabled: true },
+            |_| false,
+            |_| Some("base".to_string()),
+            || unreachable!(),
+        )
+        .unwrap()
+        .unwrap();
+        for with_nvext in [false, true] {
+            let mut value = serde_json::json!({"model": selection.requested_model, "messages": [{"role": "user", "content": "hello"}]});
+            if with_nvext {
+                value["nvext"] = serde_json::json!({"routing_constraints": {"required_taints": ["caller"], "preferred_taints": {"zone-a": 0.5}}});
+            }
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(value).unwrap();
+            let output = preprocessor
+                .builder_with_lora(&request, Some("override".to_string()), Some(&selection))
+                .unwrap()
+                .token_ids(vec![1])
+                .build()
+                .unwrap();
+            assert_eq!(output.model, "base");
+            let routing = output.routing.as_ref().unwrap();
+            assert_eq!(
+                routing.lora_name.as_deref(),
+                Some(selection.adapter_key.as_str())
+            );
+            assert_eq!(
+                routing.runtime_lora.base_model_name.as_deref(),
+                Some("base")
+            );
+            assert_eq!(
+                routing
+                    .runtime_lora
+                    .lora_source_uri
+                    .as_ref()
+                    .unwrap()
+                    .as_str(),
+                source
+            );
+            assert_eq!(
+                routing.runtime_lora.lora_resolution_version,
+                Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION)
+            );
+            let constraints = routing.routing_constraints.as_ref().unwrap();
+            assert!(
+                constraints
+                    .required_taints
+                    .contains("dynamo.runtime-lora/v2")
+            );
+            assert_eq!(constraints.required_taints.contains("caller"), with_nvext);
+            assert_eq!(
+                constraints.preferred_taints.get("zone-a"),
+                with_nvext.then_some(&0.5)
+            );
+            assert!(!format!("{routing:?}").contains(source));
+            let wire = serde_json::to_value(&output).unwrap();
+            assert_eq!(wire["routing"]["lora_source_uri"], source);
+            let roundtrip: PreprocessedRequest = serde_json::from_value(wire).unwrap();
+            assert_eq!(
+                roundtrip
+                    .routing
+                    .unwrap()
+                    .runtime_lora
+                    .lora_source_uri
+                    .as_ref()
+                    .unwrap()
+                    .as_str(),
+                source
+            );
+        }
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({"model": "base", "messages": [{"role": "user", "content": "hello"}], "nvext": {"agent_hints": {"speculative_prefill": true}}})).unwrap();
+        assert!(
+            preprocessor
+                .builder_with_lora(&request, None, Some(&selection))
+                .is_ok()
+        );
+    }
+
+    fn runtime_lora_test_selection() -> RuntimeLoraSelection {
+        dynamo_lora::runtime::resolve_runtime_lora_model(
+            "base|opaque:///private?token=secret|段",
+            &dynamo_lora::runtime::RuntimeLoraConfig { enabled: true },
+            |_| false,
+            |_| Some("base".into()),
+            || unreachable!(),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    fn runtime_lora_test_output() -> BackendOutput {
+        serde_json::from_value(serde_json::json!({
+            "token_ids": [], "tokens": [], "text": "hello", "cum_log_probs": null,
+            "log_probs": null, "top_logprobs": null, "finish_reason": "stop", "index": 0
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn runtime_lora_postprocessing_projects_errors_before_finish_metadata() {
+        let selection = runtime_lora_test_selection();
+        let mut context = PipelineContext::new(());
+        context.insert(RUNTIME_LORA_CONTEXT_KEY, selection.clone());
+        let metadata = dynamo_telemetry::request_trace::SharedFinishReasonMetadata::default();
+        let mut output = runtime_lora_test_output();
+        output.finish_reason = Some(dynamo_frontend_protocols::worker::FinishReason::Error(
+            selection.requested_model.clone(),
+        ));
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": selection.requested_model, "messages": [{"role":"user", "content":"hi"}]
+        }))
+        .unwrap();
+        let responses = OpenAIPreprocessor::transform_postprocessor_stream_with_image_tokens(
+            stream::iter(vec![Annotated::from_data(output)]),
+            Box::new(request.response_generator("runtime-error".into())),
+            context.context(),
+            false,
+            false,
+            Some(metadata.clone()),
+            MultimodalCounts::default(),
+            None,
+            None,
+            true,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert_eq!(responses.len(), 2);
+        assert!(responses[0].is_error());
+        assert!(
+            !serde_json::to_string(&responses)
+                .unwrap()
+                .contains("secret")
+        );
+        assert!(!format!("{metadata:?}").contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn runtime_lora_operators_preserve_requested_model_and_accept_warmup_hint() {
+        struct Reply;
+        #[async_trait]
+        impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>
+            for Reply
+        {
+            async fn generate(
+                &self,
+                request: SingleIn<PreprocessedRequest>,
+            ) -> Result<ManyOut<Annotated<BackendOutput>>, Error> {
+                assert_eq!(request.model, "base");
+                let (_, context) = request.transfer(());
+                Ok(ResponseStream::new(
+                    Box::pin(stream::iter(vec![Annotated::from_data(
+                        runtime_lora_test_output(),
+                    )])),
+                    context.context(),
+                ))
+            }
+        }
+        let selection = runtime_lora_test_selection();
+        let preprocessor = mock_llama_preprocessor();
+        let chat: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": selection.requested_model, "messages": [{"role":"user", "content":"hi"}],
+            "nvext": {"agent_hints":{"speculative_prefill":true}}
+        }))
+        .unwrap();
+        let mut context = PipelineContext::new(chat);
+        context.insert(RUNTIME_LORA_CONTEXT_KEY, selection.clone());
+        let responses = Operator::generate(preprocessor.as_ref(), context, Arc::new(Reply))
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(responses.iter().any(|item| item.data.is_some()));
+        for output in responses.iter().filter_map(|item| item.data.as_ref()) {
+            assert_eq!(output.inner.model, selection.requested_model);
+        }
+        let completion: NvCreateCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": selection.requested_model, "prompt": "hi", "nvext": {"agent_hints":{"speculative_prefill":true}}
+        })).unwrap();
+        let mut context = PipelineContext::new(completion);
+        context.insert(RUNTIME_LORA_CONTEXT_KEY, selection.clone());
+        let responses = Operator::generate(preprocessor.as_ref(), context, Arc::new(Reply))
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(responses.iter().any(|item| item.data.is_some()));
+        for output in responses.iter().filter_map(|item| item.data.as_ref()) {
+            assert_eq!(output.inner.model, selection.requested_model);
+        }
+    }
+
+    #[test]
     fn special_token_requirements_are_resolved_once_per_model() {
         if crate::test_utils::run_isolated(
             concat!(
@@ -15037,7 +15281,7 @@ mod tests {
             request.common.skip_special_tokens = skip;
             for lora in [None, Some("adapter".to_string())] {
                 let output = preprocessor
-                    .builder_with_lora(&request, lora)
+                    .builder_with_lora(&request, lora, None)
                     .unwrap()
                     .token_ids(vec![])
                     .build()
@@ -22221,7 +22465,7 @@ mod beam_route_tests {
         assert!(preprocessor.beam_route);
         let request = weather_request();
         let output = preprocessor
-            .builder_with_lora(&request, None)
+            .builder_with_lora(&request, None, None)
             .unwrap()
             .token_ids(vec![])
             .build()
@@ -22245,7 +22489,7 @@ mod beam_route_tests {
                 .clone()
                 .map(|choice| serde_json::from_value(choice).unwrap());
             let output = preprocessor
-                .builder_with_lora(&structured, None)
+                .builder_with_lora(&structured, None, None)
                 .unwrap()
                 .token_ids(vec![])
                 .build()
@@ -22263,7 +22507,7 @@ mod beam_route_tests {
         bare.inner.response_format = Some(json_object);
         bare.common.guided_json = Some(serde_json::json!({"type": "object"}));
         let output = preprocessor
-            .builder_with_lora(&bare, None)
+            .builder_with_lora(&bare, None, None)
             .unwrap()
             .token_ids(vec![])
             .build()
@@ -22273,7 +22517,7 @@ mod beam_route_tests {
         let plain = OpenAIPreprocessor::new(mock_card(None)).unwrap();
         assert!(!plain.beam_route);
         let output = plain
-            .builder_with_lora(&request, None)
+            .builder_with_lora(&request, None, None)
             .unwrap()
             .token_ids(vec![])
             .build()
