@@ -200,9 +200,10 @@ remote connection, and changes no saved files. Omit `--check` to regenerate
 them with a new generation timestamp.
 
 The versioned `leaderboards/60traces/inputs/` holds scores, trace fingerprints,
-request counts, configurations, resident-GPU audit evidence and diagnostics.
-Every topology includes all 30 shared cases. Exact rankings are reproducible
-from these inputs independently of the ignored local transfer bundles.
+request counts, configurations, engine settings, resident-GPU audit evidence
+and diagnostics. Every topology includes all 30 shared cases. Exact rankings
+are reproducible from these inputs independently of the ignored local transfer
+bundles.
 
 ## Repeat the experiment
 

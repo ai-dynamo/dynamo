@@ -24,6 +24,10 @@ The Overview tab:
 4. **Mean rank** of every planner; lower is better.
 5. **Opens the full leaderboard** of that topology.
 
+Below the two cards the Overview plots
+[goodput per GPU against goodput](#goodput-per-gpu-against-goodput) for each
+topology.
+
 † Dynamo's configuration was selected per trace, on that trace (in-sample); see
 [Current standings](#current-standings).
 
@@ -44,10 +48,10 @@ result import, analysis and the page builder.
 
 | Tab | Question it answers | What you can do there |
 | --- | --- | --- |
-| Overview (above) | Who leads each serving topology? | Compare mean ranks; read the GPU policy and the scoring rules |
-| [Aggregated, Disaggregated](#aggregated-and-disaggregated) | How do the planners rank on one topology, and on each trace? | Switch between all, throughput and latency traces; search traces; open any trace's details |
+| Overview (above) | Who leads each serving topology? | Compare mean ranks; see [goodput per GPU against goodput](#goodput-per-gpu-against-goodput) for both topologies; read the scoring rules |
+| [Aggregated, Disaggregated](#aggregated-and-disaggregated) | How do the planners rank on one topology, and on each trace? | Switch between all, throughput and latency traces; see [goodput per GPU against goodput](#goodput-per-gpu-against-goodput) for the view or for one trace; search traces; open any trace's details |
 | [Latency & SLO](#latency--slo) | Did a planner serve within the latency objectives? | Scan 360 color-flagged cells; open the diagnosis of a failed result |
-| [SLO Rankings](#slo-rankings) | Does the ranking hold if failed results are penalised? | Compare with the Overview ranking |
+| [Datasets](#datasets) | What is each trace, and what serves it? | See every trace's load over time, target SLA, engine configuration and GPU limits; filter by topology, regime or name; read the GPU policy |
 | [Traces](#traces) | What happened on one trace, and when? | Read every metric of the six planners; zoom into their queue, latency, workers and GPUs over time |
 
 ## The ranking rules
@@ -82,7 +86,9 @@ regime sets the latency objectives:
 | LC · latency | S08–S10, L04–L05 | 1,500 ms | 15 ms |
 
 TTFT is time to first token and ITL is the request-mean inter-token latency.
-The [trace inventory](docs/traces-60.md) lists the dataset behind each trace.
+The [trace inventory](docs/traces-60.md) lists the dataset behind each trace,
+and the [Datasets tab](#datasets) shows each trace's load, engines and GPU
+limits.
 
 ## Reading each tab
 
@@ -104,6 +110,10 @@ prefill and decode; disaggregated serving has a prefill pool and a decode pool.
    here Static meets the objectives second most often and is fourth, as it
    uses the most GPU hours.
 
+Below the core leaderboard the tab plots
+[goodput per GPU against goodput](#goodput-per-gpu-against-goodput). The table
+of every trace follows it.
+
 ![Aggregated tab: goodput per GPU of every planner on every trace](docs/images/leaderboard/topology-cases.png)
 
 1. **Search** by trace ID or dataset, or show only traces with pending or failed runs.
@@ -114,6 +124,43 @@ prefill and decode; disaggregated serving has a prefill pool and a decode pool.
    fingerprints of the source results, and a link to the trace in the Traces tab.
 4. **Score.** Goodput per GPU; the best of the row is highlighted. Hover a cell
    for that run's SLO success.
+
+### Goodput per GPU against goodput
+
+The rank compares goodput per GPU only, and a planner can raise that score by
+serving fewer requests within the objectives. This chart sets one against the
+other. It is on the Aggregated and Disaggregated tabs, below the core
+leaderboard, and follows the regime switch. The Overview has it for each
+topology over all 30 traces, without the trace selector.
+
+![Aggregated tab: goodput per GPU against goodput of the six planners on 30 traces, with the Pareto front of their means and the means in a table](docs/images/leaderboard/pareto.png)
+
+1. **Trace selector.** All traces of the view, or one of them.
+2. **Planners.** One color per planner, as in the Traces tab. A button takes
+   its planner out of the chart, the front and the table, and puts it back.
+3. **Vertical axis.** Goodput per GPU as a percentage of the best planner on
+   the same trace: the planner that is first on a trace is at 100% on it.
+4. **Horizontal axis.** Goodput as the share of the trace's requests that were
+   served within both objectives, which is the good rate.
+5. **Planner mean.** A small dot is one planner on one trace. A large, named
+   dot is a planner's mean over the traces shown. Up and right is better.
+6. **Pareto front.** The line runs through the ringed means: no other planner
+   shown is at least as good on both axes and better on one. A mean below and
+   to the left of the line is matched or beaten on both axes by one on it.
+7. **Table.** The means in numbers, and whether each is on the front. It is
+   beside the chart in a wide window and below it in a narrow one.
+
+With one trace selected, the large dots are the planners on that trace, the
+front is taken over them, and the table adds goodput in requests per second and
+goodput per GPU. Hover a dot for its planner, its trace and its values. The
+means cover the traces that all six planners completed, as the ranks do, so a
+planner's mean on the horizontal axis is its SLO success in the core
+leaderboard.
+
+On aggregated serving only Dynamo's mean is on the front: 66.5% of the requests
+at 98.5% of the best goodput per GPU. On disaggregated serving the Cognitive
+Agent's mean joins it: 79.8% of the requests against Dynamo's 77.9%, at 85.7% of
+the best goodput per GPU against 99.1%.
 
 ### Latency & SLO
 
@@ -142,22 +189,37 @@ rules, followed by one matrix per topology.
 
 <img src="docs/images/leaderboard/diagnosis.png" width="620" alt="Diagnosis of KEDA on A-HT-S03: good rate, queue peak and the fleet it kept">
 
-### SLO Rankings
+### Datasets
 
-The main ranking rewards efficiency. This tab repeats it with a penalty for
-results that failed their objectives, to show whether a planner's place depends
-on them.
+What every planner is given. The 60 traces are grouped by their 11 datasets,
+with one card per trace: its load over time, its target SLA, the engines that
+serve it and the GPUs a planner may use. The tab opens with a guide to the
+trace IDs, the load chart and the GPU policy, and states once what all 60
+traces share: the model, the router, the system, the backend, the engine
+arguments and the runtime settings.
 
-![SLO Rankings tab: mean rank of every planner when red results rank last](docs/images/leaderboard/slo-rankings.png)
+![Datasets tab: the filters and two traces of Azure 2024 Conversation, each with its load over time, target SLA, engine and GPUs](docs/images/leaderboard/datasets.png)
 
-1. **The rule.** Every red result gets rank 6 on its trace, even when several
-   planners are red on it.
-2. **Mean rank** with that penalty. The other planners rank from 1 by goodput
-   per GPU as before; yellow results are not penalised.
-3. **Red results** that received rank 6 in this topology.
+1. **Filters.** Topology, regime, and a search by trace ID or dataset; here
+   `S03` leaves four traces of one dataset. The line below counts the traces
+   and datasets shown.
+2. **Trace.** The trace ID opens the trace in the Traces tab. The badges name
+   its topology, regime and initial deployment.
+3. **Load over time.** Arriving requests per second, the series of the first
+   chart in the Traces tab, with a dot at the peak. Below it: requests, length,
+   mean rate and peak rate.
+4. **Target SLA.** The TTFT and request-mean ITL objectives of the trace.
+5. **Engine.** For each worker pool, the settings that differ between traces
+   or pools: GPUs per worker, TP, Attention DP and MoE TP / EP. A disaggregated
+   trace has one line for prefill and one for decode.
+6. **GPUs.** Static's fleet, the ceiling worked out from it (`40 = 16 + 3 × 8`),
+   the minimum, and the worker bounds of each pool.
 
-Compared with the Overview, Static and cloudAI-MPC swap third and fourth place
-on aggregated serving, and the leaders stay.
+The peak rate is the highest full time bucket of the chart; a shorter last
+bucket is drawn and not counted. The engine settings are those of each trace's
+base config, `configs/60traces/<trace>.yaml`, saved as `inputs/engines.json`
+and checked by the build against the saved Static replays
+([report details](leaderboards/60traces/README.md#datasets-tab)).
 
 ### Traces
 
@@ -266,7 +328,8 @@ six pages are in one folder.
 
 Python 3.11 or 3.12 is sufficient; replay and GPU inference are unnecessary.
 The versioned `leaderboards/60traces/inputs/` contains the complete current
-scores, GPU audits, configurations, reduced diagnostic evidence and time series.
+scores, GPU audits, configurations, engine settings, reduced diagnostic
+evidence and time series.
 
 ```bash
 python leaderboards/60traces/build_leaderboards.py
