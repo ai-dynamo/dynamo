@@ -320,6 +320,12 @@ def _sampling_option_params(values: Dict[str, Any]) -> Dict[str, Any]:
         }
     if values.get("seed") is not None:
         params["sampling_seed"] = values.get("seed")
+    # SGLang takes a per-request `watermark` object (enabled, key,
+    # context_window). Only the on/off policy is mapped: omitted or null keeps
+    # the server's --watermark-config default, an explicit bool is forwarded
+    # and SGLang decides whether the request may opt out (enforce_all).
+    if (watermarking := values.get("watermarking")) is not None:
+        params["watermark"] = {"enabled": watermarking}
     return params
 
 

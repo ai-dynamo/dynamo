@@ -1047,10 +1047,12 @@ Worker support:
 | TensorRT-LLM (`dynamo.trtllm`) | Sets `SamplingParams.watermarking`; requires a TensorRT-LLM release that has it (1.4.0rc4 or later). On older releases, a request with `true` or `false` fails with an invalid-argument error. See the [TensorRT-LLM watermarking docs](https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/features/watermarking.md). |
 | vLLM Python worker (`dynamo.vllm`) | Sets vLLM's `SamplingParams.watermarking` through the existing sampling-options passthrough. An explicit `false` opts out only if the engine permits request opt-out. |
 | vLLM native gRPC sidecar | Sets the `watermarking` field of vLLM's gRPC `GenerateRequest`, which has the same omitted/`false`/`true` meaning. |
-| Other workers (SGLang, TensorRT-LLM gRPC sidecar) | Not wired or tested by Dynamo. Rely on the engine's configured policy. |
+| SGLang Python worker (`dynamo.sglang`) | Sets SGLang's per-request `watermark` sampling param to `{"enabled": <value>}`, which the pinned SGLang 0.5.23 accepts; the key and context window come from the server's `--watermark-config`. SGLang validates the request: `false` fails when the server config sets `enforce_all`, and `true` fails unless the server runs with `--enable-watermark` and a default key. With `--enable-watermark`, `true` also watermarks a request when the config leaves `default_enabled` off. Applies to the text decode and prefill handlers. |
+| Other workers (SGLang multimodal worker, SGLang and TensorRT-LLM gRPC sidecars) | Not wired or tested by Dynamo. Rely on the engine's configured policy. |
 
-With `--dyn-chat-processor vllm`, the frontend's vLLM chat processor forwards
-an explicit `watermarking` value to the worker in the same way.
+With `--dyn-chat-processor vllm` or `--dyn-chat-processor sglang`, the
+frontend's chat processor forwards an explicit `watermarking` value to the
+worker in the same way.
 
 Requests that omit the field keep the worker payload unchanged, so rolling
 upgrades are unaffected until clients start sending it.

@@ -704,6 +704,10 @@ def _build_dynamo_preproc(
         "annotations": [],
         "routing": routing,
     }
+    # The frontend has validated `watermarking` as an optional boolean.
+    # Forward an explicit value; omission or null keeps the engine policy.
+    if (watermarking := request.get("watermarking")) is not None:
+        preproc["sampling_options"]["watermarking"] = watermarking
 
     try:
         # Forward multimodal URLs so the backend handler can load the media.
