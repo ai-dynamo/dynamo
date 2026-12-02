@@ -291,7 +291,7 @@ fn completion_logprobs_match_typed_wire_shape() {
     let mut content = Vec::new();
 
     assert!(
-        append_completion_logprobs_from_output(&output, &mut content)
+        append_completion_logprobs_from_output(&output, &mut content, false)
             .expect("build completion logprobs")
     );
 
@@ -357,7 +357,7 @@ fn completion_logprobs_reject_malformed_output() {
             json!({"token": "existing", "logprob": 0.0, "bytes": null, "top_logprobs": []});
         let mut content = vec![serde_json::from_value(existing.clone()).unwrap()];
 
-        let error = append_completion_logprobs_from_output(&output, &mut content)
+        let error = append_completion_logprobs_from_output(&output, &mut content, false)
             .expect_err("malformed output must fail");
 
         assert!(
@@ -379,7 +379,7 @@ fn empty_completion_logprobs_do_not_modify_content() {
     let mut content = vec![serde_json::from_value(existing.clone()).unwrap()];
 
     assert!(
-        !append_completion_logprobs_from_output(&output, &mut content)
+        !append_completion_logprobs_from_output(&output, &mut content, false)
             .expect("empty output is valid")
     );
     assert_eq!(serde_json::to_value(content).unwrap(), json!([existing]));
@@ -455,6 +455,7 @@ fn generate_response_accumulates_engine_deltas() {
             include_logprobs: true,
             include_prompt_logprobs: true,
             include_prompt_token_ids: false,
+            ..Default::default()
         },
     )
     .expect("aggregate engine deltas");
@@ -949,6 +950,7 @@ fn generate_response_clamps_logprobs_to_vllm_floor() {
             include_logprobs: true,
             include_prompt_logprobs: true,
             include_prompt_token_ids: false,
+            ..Default::default()
         },
     )
     .expect("aggregate clamped logprobs");

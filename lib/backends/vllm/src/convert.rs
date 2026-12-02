@@ -1491,7 +1491,9 @@ impl ResponseState {
                 .candidate_tokens
                 .iter()
                 .flat_map(|row| &row.tokens)
-                .any(|token| !token.logprob.is_finite() || token.logprob > 0.0)
+                .map(|token| &token.logprob)
+                .chain(&output.logprobs)
+                .any(|logprob| !logprob.is_finite() || *logprob > 0.0)
         {
             return Err(client::protocol_error(
                 "candidate scores must be finite raw logprobs",
@@ -1501,7 +1503,11 @@ impl ResponseState {
             && !self.mode.is_prefill()
             && !self.mode.is_encode()
         {
-            Some(map_output_logprobs(&output, count > 0)?)
+            Some(map_output_logprobs(
+                &output,
+                count > 0,
+                self.requires_raw_candidate_scores,
+            )?)
         } else {
             None
         };
@@ -1757,6 +1763,7 @@ struct OutputLogprobs {
 fn map_output_logprobs(
     output: &pb::SequenceOutput,
     include_top_logprobs: bool,
+    raw_candidate_logprobs: bool,
 ) -> Result<OutputLogprobs, DynamoError> {
     let count = output.token_ids.len();
     if output.logprobs.len() != count
@@ -1771,12 +1778,14 @@ fn map_output_logprobs(
             output.candidate_tokens.len(),
         )));
     }
-    let log_probs = output
-        .logprobs
-        .iter()
-        .copied()
-        .map(normalize_logprob)
-        .collect();
+    let normalize = |logprob| {
+        if raw_candidate_logprobs {
+            f64::from(logprob)
+        } else {
+            normalize_logprob(logprob)
+        }
+    };
+    let log_probs = output.logprobs.iter().copied().map(normalize).collect();
     // vLLM sends the true top N, including the sampled token when it ranks there.
     let top_logprobs = include_top_logprobs.then(|| {
         output
@@ -1790,7 +1799,7 @@ fn map_output_logprobs(
                         rank: candidate.rank,
                         token_id: candidate.id,
                         token: None,
-                        logprob: normalize_logprob(candidate.logprob),
+                        logprob: normalize(candidate.logprob),
                         bytes: None,
                     })
                     .collect()
