@@ -1921,9 +1921,9 @@ mod tests {
         // Let the client's first reconciliation run before the test sets the instances.
         tokio::task::yield_now().await;
         client.override_discovered_instances_with_unready(vec![UNREADY, INHIBITED], vec![]);
-        let _load_context = crate::kv_router::RoutingLoadContext::start(
+        let _load_context = crate::load::RoutingLoadContext::start(
             client.clone(),
-            crate::kv_router::RouterLoadSource::Aggregated,
+            crate::load::RouterLoadSource::Aggregated,
             LoadThresholdHandle::new(Default::default()),
             &drt.child_token(),
             None,
