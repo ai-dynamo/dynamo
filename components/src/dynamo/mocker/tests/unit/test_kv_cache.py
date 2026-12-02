@@ -70,3 +70,36 @@ def test_compute_kv_bytes_uses_explicit_head_dim_from_autoconfig(
     )
 
     assert kv_cache.compute_kv_bytes_per_token("org/model") == 344_064
+
+
+@pytest.mark.parametrize(
+    "invalid_head_dim",
+    [
+        pytest.param("256", id="str"),
+        pytest.param(128.5, id="float"),
+        pytest.param(True, id="bool"),
+        pytest.param(0, id="zero"),
+        pytest.param(-64, id="negative"),
+    ],
+)
+def test_compute_kv_bytes_rejects_invalid_head_dim(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    invalid_head_dim: object,
+) -> None:
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "num_hidden_layers": 42,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "hidden_size": 3584,
+                "head_dim": invalid_head_dim,
+                "torch_dtype": "bfloat16",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setitem(sys.modules, "transformers", None)
+
+    assert kv_cache.compute_kv_bytes_per_token(str(tmp_path)) is None
