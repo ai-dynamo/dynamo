@@ -1558,9 +1558,11 @@ class FpmDirectPublisher:
 
     def disable_idle_heartbeat(self) -> None:
         """
-        Stop the 1s idle heartbeats of every rank, for an engine that reports
-        its own idle state. The publisher then sends only what ``publish`` is
-        given. The heartbeats cannot be turned back on.
+        Leave the 1s idle heartbeats to an engine that reports its own idle
+        state. The publisher then sends what ``publish`` is given, and a
+        heartbeat only for a rank that gets no frame while its peers do: the
+        engine left that rank out because it has no work. This cannot be
+        turned back.
         """
         ...
 

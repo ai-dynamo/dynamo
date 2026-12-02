@@ -381,8 +381,9 @@ impl FpmDirectPublisher {
             .map_err(to_pyerr)
     }
 
-    /// Stop the 1s idle heartbeats, for an engine that reports its own idle
-    /// state. The publisher then sends only what `publish` is given.
+    /// Leave the 1s idle heartbeats to an engine that reports its own idle
+    /// state. A rank keeps them while `publish` is called for its peers and
+    /// not for it.
     fn disable_idle_heartbeat(&self) {
         self.inner.disable_idle_heartbeat();
     }

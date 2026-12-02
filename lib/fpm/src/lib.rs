@@ -12,7 +12,7 @@
 //! no event transformation, no batching, no local indexer — just raw byte relay.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -33,6 +33,10 @@ const FPM_TOPIC: &str = "forward-pass-metrics";
 const FPM_VERSION: i32 = 1;
 /// Matches Python `_FpmPublisherThread.HEARTBEAT_INTERVAL`.
 const IDLE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// After [`FpmDirectPublisher::disable_idle_heartbeat`], a rank counts as left
+/// out by the engine when a peer's newest frame is this much later than its own.
+const LEFT_OUT_AFTER: Duration = Duration::from_millis(500);
 
 fn report_fpm_trace_init(
     result: anyhow::Result<Option<dynamo_telemetry::fpm_trace::FpmTrace>>,
@@ -491,9 +495,13 @@ impl FpmDirectPublisher {
         //
         // Each task forwards active-pass snapshots and emits periodic idle
         // heartbeats (zeroed snapshot, wall_time=0.0) when the scheduler is
-        // idle, matching the Python `_FpmPublisherThread` contract, until
-        // `disable_idle_heartbeat` is called.
+        // idle, matching the Python `_FpmPublisherThread` contract. After
+        // `disable_idle_heartbeat` only a rank that the engine leaves out gets
+        // them.
         let idle_heartbeat_enabled = Arc::new(AtomicBool::new(true));
+        let started = tokio::time::Instant::now();
+        // When the newest frame of any rank was forwarded, in ms since `started`.
+        let newest_frame_ms = Arc::new(AtomicU64::new(0));
         let mut fpm_publishers = Vec::with_capacity(dp_size as usize);
         for dp_rank in 0..dp_size {
             let (fpm_tx, mut fpm_rx) = mpsc::unbounded_channel();
@@ -503,9 +511,11 @@ impl FpmDirectPublisher {
             let pub_tx = pub_tx.clone();
             let cancel_ser = cancel.clone();
             let idle_heartbeat_enabled = idle_heartbeat_enabled.clone();
+            let newest_frame_ms = newest_frame_ms.clone();
 
             rt.spawn(async move {
                 let mut counter: i64 = 0;
+                let mut own_frame_ms: u64 = 0;
                 let heartbeat_sleep = tokio::time::sleep(IDLE_HEARTBEAT_INTERVAL);
                 tokio::pin!(heartbeat_sleep);
 
@@ -520,19 +530,28 @@ impl FpmDirectPublisher {
                                     heartbeat_sleep
                                         .as_mut()
                                         .reset(tokio::time::Instant::now() + IDLE_HEARTBEAT_INTERVAL);
+                                    own_frame_ms = started.elapsed().as_millis() as u64;
+                                    newest_frame_ms.fetch_max(own_frame_ms, Ordering::Relaxed);
                                     frame
                                 }
                                 None => break,
                             }
                         }
                         _ = &mut heartbeat_sleep => {
-                            // No snapshot for IDLE_HEARTBEAT_INTERVAL — reset
-                            // for the next interval, then emit zeroed idle
-                            // heartbeat unless heartbeats are disabled.
                             heartbeat_sleep
                                 .as_mut()
                                 .reset(tokio::time::Instant::now() + IDLE_HEARTBEAT_INTERVAL);
-                            if !idle_heartbeat_enabled.load(Ordering::Relaxed) {
+                            // An engine that reports its own idle state sends
+                            // no frame for a rank without work while a peer has
+                            // some. Peers that reported well after this rank
+                            // show that case. During a long pass, or when the
+                            // engine stalls, no rank reports and this one
+                            // stays silent too.
+                            let left_out = newest_frame_ms
+                                .load(Ordering::Relaxed)
+                                .saturating_sub(own_frame_ms)
+                                >= LEFT_OUT_AFTER.as_millis() as u64;
+                            if !idle_heartbeat_enabled.load(Ordering::Relaxed) && !left_out {
                                 continue;
                             }
                             (ForwardPassSnapshot::default(), None)
@@ -564,7 +583,9 @@ impl FpmDirectPublisher {
         ))
     }
 
-    /// Stop the idle heartbeats, for an engine that reports its own idle state.
+    /// Leave the idle heartbeats to an engine that reports its own idle state.
+    /// A rank keeps them while the engine sends frames for its peers and none
+    /// for it.
     pub fn disable_idle_heartbeat(&self) {
         if self.idle_heartbeat_enabled.swap(false, Ordering::Relaxed) {
             tracing::info!("FPM direct publisher: idle heartbeat disabled");
