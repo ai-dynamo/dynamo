@@ -577,7 +577,7 @@ mod tests {
         );
         let (worker_tx, worker_rx) = tokio::sync::watch::channel(Vec::new());
         worker_set.set_instance_watcher(worker_rx);
-        worker_set.chat_engine = Some(Arc::new(
+        worker_set.set_chat_engine(Arc::new(
             dynamo_discovery::engines::StreamingEngineAdapter::new(
                 dynamo_discovery::engines::make_echo_engine(),
             ),
@@ -665,7 +665,7 @@ mod tests {
         );
         let (worker_tx, worker_rx) = tokio::sync::watch::channel(Vec::new());
         worker_set.set_instance_watcher(worker_rx);
-        worker_set.chat_engine = Some(Arc::new(
+        worker_set.set_chat_engine(Arc::new(
             dynamo_discovery::engines::StreamingEngineAdapter::new(
                 dynamo_discovery::engines::make_echo_engine(),
             ),

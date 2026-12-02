@@ -11,6 +11,10 @@ license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 
+[features]
+# Test-only setters on `WorkerSet` for crates that build frontends without discovery.
+testing = []
+
 [dependencies]
 # repo
 dynamo-frontend-protocols = { workspace = true }

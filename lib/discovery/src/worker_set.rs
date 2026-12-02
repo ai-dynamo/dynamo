@@ -203,7 +203,7 @@ pub struct WorkerSet {
     excludes_images: bool,
 
     // Engines — each WorkerSet owns its own pipelines
-    pub chat_engine: Option<OpenAIChatCompletionsStreamingEngine>,
+    pub(crate) chat_engine: Option<OpenAIChatCompletionsStreamingEngine>,
     pub(crate) completions_engine: Option<OpenAICompletionsStreamingEngine>,
     pub(crate) embeddings_engine: Option<OpenAIEmbeddingsStreamingEngine>,
     pub(crate) classify_engine: Option<OpenAIClassifyStreamingEngine>,
@@ -216,16 +216,16 @@ pub struct WorkerSet {
     pub(crate) transcriptions_engine: Option<OpenAITranscriptionsStreamingEngine>,
     pub(crate) tensor_engine: Option<TensorStreamingEngine>,
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
-    pub generate_engine: Option<GenerateStreamingEngine>,
+    pub(crate) generate_engine: Option<GenerateStreamingEngine>,
 
     /// Cached tokenizer and prompt formatter for the System One API.
-    pub systemone_preprocessor: Option<Arc<OpenAIPreprocessor>>,
+    pub(crate) systemone_preprocessor: Option<Arc<OpenAIPreprocessor>>,
 
     /// Owns load monitoring for routed surfaces that do not use `RoutingHost`.
     load_context: Option<Arc<RoutingLoadContext>>,
 
     /// Shared configuration handle for this routing load context.
-    pub load_thresholds: Option<LoadThresholdHandle>,
+    pub(crate) load_thresholds: Option<LoadThresholdHandle>,
 
     /// Prefill router for disaggregated serving. Stored here so the watcher can
     /// deactivate it when all prefill workers die, and reactivate when they rejoin.
@@ -541,6 +541,30 @@ impl WorkerSet {
             Some(rx) => rx.borrow().len(),
             None => 1,
         }
+    }
+
+    /// Install the chat pipeline directly, for frontend tests that skip discovery.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_chat_engine(&mut self, engine: OpenAIChatCompletionsStreamingEngine) {
+        self.chat_engine = Some(engine);
+    }
+
+    /// Install the System One generate pipeline directly, for frontend tests that skip discovery.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_generate_engine(&mut self, engine: GenerateStreamingEngine) {
+        self.generate_engine = Some(engine);
+    }
+
+    /// Install the System One preprocessor directly, for frontend tests that skip discovery.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_systemone_preprocessor(&mut self, preprocessor: Arc<OpenAIPreprocessor>) {
+        self.systemone_preprocessor = Some(preprocessor);
+    }
+
+    /// Install the load-threshold handle directly, for frontend tests that skip discovery.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_load_thresholds(&mut self, thresholds: LoadThresholdHandle) {
+        self.load_thresholds = Some(thresholds);
     }
 
     /// Store the instance watcher from the Client's discovery system.
