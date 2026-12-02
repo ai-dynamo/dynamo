@@ -93,6 +93,22 @@ fn inherit_agent_context(
     }
 }
 
+/// The routed request's context: a child of `parent_context` when one is given, carrying its
+/// agent context and session affinity, else a new context.
+fn routed_request_context(
+    mut request: PreprocessedRequest,
+    parent_context: &Option<crate::context::Context>,
+) -> SingleIn<PreprocessedRequest> {
+    if let Some(parent_context) = parent_context.as_ref() {
+        inherit_agent_context(parent_context, &mut request);
+    }
+    let mut request_context = crate::create_request_context(request, parent_context);
+    if let Some(parent_context) = parent_context.as_ref() {
+        copy_session_affinity(parent_context, &mut request_context);
+    }
+    request_context
+}
+
 #[pymethods]
 impl RoutedEngine {
     /// Send a preprocessed request through the Rust prefill-routed pipeline.
@@ -112,27 +128,7 @@ impl RoutedEngine {
         if request.tracker.is_none() {
             request.tracker = Some(Arc::new(RequestTracker::new()));
         }
-        let request_context = if let Some(parent_context) = context.as_ref() {
-            inherit_agent_context(parent_context, &mut request);
-            let parent_metadata = parent_context.metadata_snapshot();
-            let parent_controller = parent_context.inner();
-            let mut child_context = SingleIn::with_id_and_metadata(
-                request,
-                parent_controller.id().to_string(),
-                parent_metadata,
-            );
-            copy_session_affinity(parent_context, &mut child_context);
-            let child_controller = child_context.context();
-            parent_controller.link_child(child_controller.clone());
-            if parent_controller.is_killed() {
-                child_controller.kill();
-            } else if parent_controller.is_stopped() {
-                child_controller.stop_generating();
-            }
-            child_context
-        } else {
-            SingleIn::new(request)
-        };
+        let request_context = routed_request_context(request, &context);
         let inner = self.inner.clone();
 
         // Re-parent onto the caller's trace: this future runs on a fresh
@@ -243,13 +239,15 @@ mod tests {
             crate::context::Context::new(source.context(), None, None, Default::default())
                 .with_session_affinity_from(&source)
                 .expect("pipeline context converts to Python binding context");
-        let mut routed_context = SingleIn::new(preprocessed_request());
-        copy_session_affinity(&python_context, &mut routed_context);
+        source.context().kill();
+        let routed_context = routed_request_context(preprocessed_request(), &Some(python_context));
 
         let session_affinity = routed_context
             .get::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
             .expect("session affinity restored after Python boundary");
         assert_eq!(session_affinity.as_str(), "session-123");
+        assert_eq!(routed_context.id(), source.id());
+        assert!(routed_context.context().is_killed());
     }
 
     #[test]

@@ -49,13 +49,7 @@ impl KvDemandStream {
             tracker.record_finish();
             inject_timing_from_tracker(data, tracker);
         }
-        let response = response.map_data(|data| {
-            Python::attach(|py| {
-                pythonize(py, &data)
-                    .map(|obj| obj.unbind())
-                    .map_err(|error| error.to_string())
-            })
-        });
+        let response = crate::pythonize_annotated(response);
 
         if terminal || response.is_error() {
             self.finished = true;
