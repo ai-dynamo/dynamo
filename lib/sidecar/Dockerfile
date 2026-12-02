@@ -226,6 +226,7 @@ ARG TARGETARCH
 
 USER root
 COPY container/compliance/ /src/container/compliance/
+COPY pyproject.toml /src/pyproject.toml
 
 # Scan the filesystem that actually ships, rather than the build-tool packages
 # present in this helper stage. The Rust SBOM contains only dependencies linked
@@ -237,13 +238,16 @@ RUN --mount=type=bind,from=runtime-base,target=/tmp/runtime-root \
     --mount=type=bind,from=sidecar-builder,source=/out/rust-licenses,target=/tmp/rust-licenses \
     mkdir -p /legal \
     && python3 -m compliance.generators \
-        --ecosystem rust,dpkg \
+        --ecosystem rust,dpkg,native \
         --site-packages /tmp/sidecar-site \
         --dpkg-root /tmp/runtime-root \
         --rust-licenses-dir /tmp/rust-licenses \
+        --native-yaml /src/container/compliance/native_packages.yaml \
+        --native-image dynamo-sidecar \
         --output-dir /legal \
         --policy /src/container/compliance/policy/licenses.toml \
         --subtract-sbom /src/container/compliance/base_sboms/ubuntu@7291df36-${TARGETARCH}.cdx.json \
+        --source-version "$(sed -nE 's/^version *= *"([^"]+)".*/\1/p' /src/pyproject.toml | head -n1)" \
         --verbose \
     && python3 -m compliance.policy.validate \
         --policy /src/container/compliance/policy/licenses.toml \
