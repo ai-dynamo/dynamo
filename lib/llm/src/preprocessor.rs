@@ -9160,7 +9160,10 @@ impl OpenAIPreprocessor {
             .as_object_mut()
             .context("preprocessed extra_args must be an object")?;
         extra_args.insert("request_type".to_string(), "completions".into());
-        Self::validate_preprocessed_token_budget(&common_request, self.token_budget.as_ref())?;
+        Self::validate_preprocessed_token_budget(
+            &common_request,
+            self.envelope.token_budget.as_ref(),
+        )?;
         Ok((common_request, annotations))
     }
 }
@@ -9202,17 +9205,9 @@ impl
         let mut response_generator = Box::new(response_generator);
         let scope = RequestScope::from_context(&context);
         let tracker = Some(response_generator.tracker());
-        apply_upstream_elapsed(&context, tracker.as_deref());
+        scope.apply_upstream_elapsed(tracker.as_deref());
         let (mut common_request, annotations) = self
-            .preprocess_completion_request(
-                &request,
-                tracker.as_deref(),
-                context
-                    .get_optional::<String>(LORA_NAME_CONTEXT_KEY)
-                    .ok()
-                    .flatten()
-                    .map(|name| name.as_ref().clone()),
-            )
+            .preprocess_completion_request(&request, tracker.as_deref(), scope.lora_name())
             .await?;
         if let Some(tracked) = request_metrics::from_context(&context) {
             tracked.add_input_tokens(common_request.token_ids.len());
