@@ -8,9 +8,9 @@ use anyhow::{Context, bail};
 use clap::Parser;
 use dynamo_mocker::common::protocols::EngineType;
 use dynamo_mocker::common::protocols::MockerConfig;
+use dynamo_trtllm::proto::control_server::ControlServer;
+use dynamo_trtllm::proto::inference_server::InferenceServer;
 use dynamo_trtllm_mocker::{MockerServerConfig, ServerMode, TrtllmMockerService};
-use dynamo_trtllm_sidecar::proto::control_server::ControlServer;
-use dynamo_trtllm_sidecar::proto::inference_server::InferenceServer;
 use serde_json::{Map, Value};
 
 #[derive(Parser, Debug)]

@@ -22,10 +22,9 @@ use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use crate::{
     backend::Backend,
-    discovery::{LoadThresholdHandle, RuntimeConfigWatch, WorkerSet},
+    discovery::WorkerSet,
     entrypoint::{self, ChatEngineFactoryCallback},
-    kv_router::plugins::RouterPluginBuilder,
-    kv_router::{EncoderRouter, PrefillRouter, RouterLoadSource, RoutingLoadContext, role_routing},
+    kv_router::{EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, role_routing},
     preprocessor::OpenAIPreprocessor,
     worker_type::WorkerType,
 };
@@ -61,6 +60,10 @@ use dynamo_model_card::{
     model_card::ModelDeploymentCard,
     model_type::{ModelInput, ModelType},
     router_config::RouterConfig,
+};
+use dynamo_state_sync::{
+    load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext},
+    runtime_configs::RuntimeConfigWatch,
 };
 
 use super::readiness::normalize_legacy_prefill_topology;
@@ -808,6 +811,7 @@ impl ModelWatcher {
                     anyhow::anyhow!("chat pipeline requires preprocessed routing")
                 })?;
                 let chat_engine = if let Some(ref factory) = self.chat_engine_factory {
+                    worker_set.chat_engine_parses_output = true;
                     let routed_engine = routing
                         .build_preprocessed_pipeline(
                             card,
@@ -4461,6 +4465,8 @@ request_classifier:
                 assert!(model.has_chat_engine());
                 assert_eq!(model.has_completions_engine(), completions);
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
+                let (_, parsing_options) = model.get_chat_engine_with_parsing().unwrap();
+                assert!(parsing_options.output_parsed_by_chat_processor);
             } else {
                 let error = prepared
                     .err()

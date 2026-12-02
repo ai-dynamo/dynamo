@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
-use dynamo_lpx_sidecar::LpxSidecarEngine;
+use dynamo_lpx::LpxEngine;
 use dynamo_mocker::common::protocols::EngineType;
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_sidecar_common::{
@@ -24,12 +24,12 @@ use dynamo_sidecar_common::{
 use dynamo_sidecar_testkit::control::{Controller, RequestHandle};
 use dynamo_sidecar_testkit::fixtures::Outputs;
 use dynamo_sidecar_testkit::server::TestServer;
-use dynamo_trtllm_mocker::{MockerServerConfig, ServerMode, TrtllmMockerService};
-use dynamo_trtllm_sidecar::proto::{
+use dynamo_trtllm::proto::{
     self as pb,
     control_server::{Control, ControlServer},
     inference_server::{Inference, InferenceServer},
 };
+use dynamo_trtllm_mocker::{MockerServerConfig, ServerMode, TrtllmMockerService};
 use futures::stream::BoxStream;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
@@ -66,7 +66,7 @@ impl Fixture {
 }
 
 impl SidecarFixture for Fixture {
-    type Engine = LpxSidecarEngine;
+    type Engine = LpxEngine;
     type Protocol = Adapter;
     const GENERATE_OPENING: GenerateOpening = GenerateOpening::WaitsForHeaders;
     // A refusal is deterministic, so the sidecar delivers it as the stream's
@@ -145,8 +145,8 @@ impl SidecarFixture for Fixture {
             TEST_STARTUP_TIMEOUT.as_secs().to_string(),
         ];
         let started = Instant::now();
-        let (_, bootstrap) = LpxSidecarEngine::try_from_args_async(argv).unwrap();
-        bootstrap
+        let args = <dynamo_lpx_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
+        LpxEngine::connect(args.unwrap().engine_options())
             .await
             .unwrap_or_else(|error| {
                 panic!(
