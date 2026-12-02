@@ -2416,7 +2416,6 @@ impl Client {
     }
 }
 
-/// The routing operation of one `Client` request method, with its client span label.
 #[derive(Clone, Copy)]
 enum ClientRoute {
     RoundRobin,
