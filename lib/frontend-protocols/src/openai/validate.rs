@@ -151,13 +151,7 @@ fn validate_no_unsupported_fields_with_ignore(
     if let Some(value) = unsupported_fields.get("stop_token_ids") {
         let token_ids: Vec<crate::types::TokenIdType> = serde_json::from_value(value.clone())
             .map_err(|_| anyhow::anyhow!("`stop_token_ids` must be an array of token IDs"))?;
-        if token_ids.len() > MAX_STOP_SEQUENCES {
-            return Err(crate::worker::invalid_argument_error(format!(
-                "Maximum of {} stop token IDs allowed, got {}",
-                MAX_STOP_SEQUENCES,
-                token_ids.len()
-            )));
-        }
+        validate_stop_token_id_count(&token_ids)?;
     }
     if let Some(value) = unsupported_fields.get("detokenize")
         && !value.is_boolean()
@@ -466,27 +460,20 @@ pub fn validate_stop(stop: &Option<dynamo_protocols::types::Stop>) -> Result<(),
                 if token_ids.is_empty() {
                     anyhow::bail!("Stop token IDs array cannot be empty");
                 }
-                if token_ids.len() > MAX_STOP_SEQUENCES {
-                    return Err(crate::worker::invalid_argument_error(format!(
-                        "Maximum of {} stop token IDs allowed, got {}",
-                        MAX_STOP_SEQUENCES,
-                        token_ids.len()
-                    )));
-                }
+                validate_stop_token_id_count(token_ids)?;
             }
         }
     }
     Ok(())
 }
 
-/// Validates the stop token IDs from `stop` and `stop_token_ids` taken together, so a
-/// request whose lists are each within the limit is still rejected when their sum is not.
-pub fn validate_merged_stop_token_ids(
-    token_ids: Option<&[crate::types::TokenIdType]>,
+/// Validates the number of stop token IDs. Request validation also applies it to the
+/// combined `stop` and `stop_token_ids` list, which can exceed the limit when each list
+/// alone does not.
+pub fn validate_stop_token_id_count(
+    token_ids: &[crate::types::TokenIdType],
 ) -> Result<(), anyhow::Error> {
-    if let Some(token_ids) = token_ids
-        && token_ids.len() > MAX_STOP_SEQUENCES
-    {
+    if token_ids.len() > MAX_STOP_SEQUENCES {
         return Err(crate::worker::invalid_argument_error(format!(
             "Maximum of {} stop token IDs allowed, got {}",
             MAX_STOP_SEQUENCES,

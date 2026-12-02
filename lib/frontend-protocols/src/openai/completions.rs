@@ -648,7 +648,9 @@ impl NvCreateCompletionRequest {
         validate::validate_max_logprobs("Logprobs", self.inner.logprobs, max_logprobs)?;
         // none for echo
         validate::validate_stop(&self.inner.stop)?;
-        validate::validate_merged_stop_token_ids(self.get_stop_token_ids().as_deref())?;
+        if let Some(stop_token_ids) = self.get_stop_token_ids() {
+            validate::validate_stop_token_id_count(&stop_token_ids)?;
+        }
         validate::validate_presence_penalty(self.inner.presence_penalty)?;
         validate::validate_frequency_penalty(self.inner.frequency_penalty)?;
         validate::validate_best_of(self.inner.best_of, self.inner.n)?;

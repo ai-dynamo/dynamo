@@ -863,7 +863,9 @@ impl NvCreateChatCompletionRequest {
         // none for seed
         validate::validate_service_tier(&self.inner.service_tier)?;
         validate::validate_stop(&self.inner.stop)?;
-        validate::validate_merged_stop_token_ids(self.get_stop_token_ids().as_deref())?;
+        if let Some(stop_token_ids) = self.get_stop_token_ids() {
+            validate::validate_stop_token_id_count(&stop_token_ids)?;
+        }
         // none for stream
         // none for stream_options
         validate::validate_temperature(self.inner.temperature)?;
