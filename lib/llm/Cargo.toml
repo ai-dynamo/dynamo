@@ -61,7 +61,6 @@ dynamo-scheduler = { workspace = true }
 dynamo-slot-tracker = { workspace = true }
 dynamo-telemetry = { workspace = true }
 dynamo-state-sync = { workspace = true }
-dynamo-mocker = { workspace = true, features = ["zmq-events"] }
 dynamo-rl = { workspace = true }
 dynamo-runtime = { workspace = true }
 dynamo-tokenizers = { workspace = true }
@@ -179,6 +178,8 @@ mockito = "1.7.0"
 dynamo-bench = { path = "../bench", default-features = false, features = [
   "kv-router-stress-support",
 ] }
+# kv_router_bench replays the mocker's load sequences.
+dynamo-mocker = { workspace = true }
 tokio-tungstenite = "0.26"
 
 [[bin]]
