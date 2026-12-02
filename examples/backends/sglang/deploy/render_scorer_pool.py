@@ -4,7 +4,6 @@
 """Render frontend and worker shell settings for one served model's scorer pool."""
 
 import argparse
-import hashlib
 import ipaddress
 import json
 import re
@@ -14,8 +13,7 @@ from pathlib import Path
 import yaml
 
 
-def score_route(address: str) -> tuple[str, str]:
-    # The scorer identifies itself by its advertised IP and HTTP port.
+def advertised_address(address: str) -> str:
     match = re.fullmatch(r"(?:\[([0-9a-fA-F:.]+)\]|([0-9.]+)):([0-9]+)", str(address))
     if not match:
         raise ValueError(f"Expected IP:port or [IPv6]:port for score_http: {address}")
@@ -24,11 +22,7 @@ def score_route(address: str) -> tuple[str, str]:
     port = int(port_text)
     if ip.is_unspecified or not 0 < port <= 65535:
         raise ValueError(f"Expected a concrete scorer IP and port: {address}")
-    owner = hashlib.blake2s(
-        ip.packed + port.to_bytes(2, "big"), digest_size=16
-    ).hexdigest()
-    advertised_address = f"[{ip}]:{port}" if ipv6 else f"{ip}:{port}"
-    return owner, advertised_address
+    return f"[{ip}]:{port}" if ipv6 else f"{ip}:{port}"
 
 
 def pool_settings(config, model):
@@ -36,7 +30,7 @@ def pool_settings(config, model):
     if not isinstance(scorers, list) or not scorers or not model.strip():
         raise ValueError("Specify a served model and a nonempty scorers list")
 
-    origins, features = {}, {}
+    features = {}
     for index, scorer in enumerate(scorers):
         if not isinstance(scorer, dict) or scorer.keys() != {
             "score_http",
@@ -44,23 +38,21 @@ def pool_settings(config, model):
         }:
             raise ValueError(f"scorers[{index}] needs score_http and feature_endpoint")
         endpoint = scorer["feature_endpoint"]
-        owner, address = score_route(scorer["score_http"])
+        address = advertised_address(scorer["score_http"])
         if not isinstance(endpoint, str) or not re.fullmatch(
             r"(?:tcp|ipc)://.+", endpoint
         ):
             raise ValueError(
                 f"Expected a tcp:// or ipc:// feature_endpoint: {endpoint}"
             )
-        if owner in origins or endpoint in features.values():
+        if address in features or endpoint in features.values():
             raise ValueError(
                 f"Duplicate score_http or feature_endpoint in scorers[{index}]"
             )
-        origins[owner] = f"http://{address}"
         features[address] = endpoint
 
     return {
-        "DYN_MONITOR_SCORES_ENDPOINTS": origins,
-        "DYN_SGLANG_SCORER_POOLS": {model: list(origins)},
+        "DYN_SGLANG_SCORER_POOLS": {model: list(features)},
         "SGLANG_SCORER_OWNERS": features,
     }
 

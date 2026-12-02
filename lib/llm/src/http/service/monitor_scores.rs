@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use anyhow::{Context, ensure};
+use anyhow::ensure;
 use axum::{
     Router,
     body::Body,
@@ -28,15 +28,9 @@ struct Scorers {
 }
 
 pub(super) fn router(
-    origins: &str,
+    mut endpoints: HashMap<String, Url>,
     shutdown: CancellationToken,
 ) -> anyhow::Result<(Vec<RouteDoc>, Router)> {
-    let mut endpoints: HashMap<String, Url> =
-        serde_json::from_str(origins).context("invalid DYN_MONITOR_SCORES_ENDPOINTS")?;
-    ensure!(
-        !endpoints.is_empty(),
-        "at least one monitor scorer is required"
-    );
     for (owner, url) in &mut endpoints {
         ensure!(
             !owner.is_empty()
@@ -119,7 +113,9 @@ async fn scores(State(state): State<Arc<Scorers>>, Query(query): Query<ScoreQuer
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::monitor_scores::admission::Pools;
     use axum::http::HeaderMap;
+    use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
     use std::convert::Infallible;
     use tokio::{net::TcpListener, sync::mpsc, task::JoinSet};
     use tokio_stream::wrappers::ReceiverStream;
@@ -138,8 +134,8 @@ mod tests {
             "http://user@scorer",
             "http://scorer/private",
         ] {
-            let origins = serde_json::json!({"a":origin}).to_string();
-            assert!(router(&origins, CancellationToken::new()).is_err());
+            let origins = HashMap::from([("a".to_string(), origin.parse().unwrap())]);
+            assert!(router(origins, CancellationToken::new()).is_err());
         }
     }
 
@@ -172,8 +168,25 @@ mod tests {
             }
         });
         let second = serve(&mut servers, Router::new().route(PATH, stream)).await;
-        let origins = serde_json::json!({"a":first,"b":second}).to_string();
-        let (_, proxy) = router(&origins, CancellationToken::new()).unwrap();
+        let first_addr = first.strip_prefix("http://").unwrap();
+        let second_addr = second.strip_prefix("http://").unwrap();
+        let config = serde_json::json!({"model-a":[first_addr], "model-b":[second_addr]});
+        let pools = Pools::parse(Some(&config.to_string()), None).unwrap();
+        let assigned_owner = |model: &str| {
+            let mut req = PreprocessedRequest::builder()
+                .model(model.to_string())
+                .token_ids(vec![1])
+                .sampling_options(Default::default())
+                .stop_conditions(Default::default())
+                .output_options(Default::default())
+                .build()
+                .unwrap();
+            pools.admit(model, &mut req);
+            req.scorer_assignment.unwrap().owner
+        };
+        let a = assigned_owner("model-a");
+        let b = assigned_owner("model-b");
+        let (_, proxy) = router(pools.origins, CancellationToken::new()).unwrap();
         let url = format!("{}{PATH}", serve(&mut servers, proxy).await);
         let client = Client::builder()
             .no_proxy()
@@ -186,7 +199,7 @@ mod tests {
                 .query(&[("owner", owner), ("rid", "sample/1")])
         };
 
-        let snapshot = get("a")
+        let snapshot = get(&a)
             .query(&[
                 ("scope", "input"),
                 ("since", "uuid:input:17"),
@@ -204,7 +217,7 @@ mod tests {
             serde_json::json!({"rid":"sample/1","scope":"input","since":"uuid:input:17","limit":"2"})
         );
 
-        let mut events = get("b").query(&[("stream", "true")]).send().await.unwrap();
+        let mut events = get(&b).query(&[("stream", "true")]).send().await.unwrap();
         assert_eq!(events.headers()[header::CONTENT_TYPE], "text/event-stream");
         assert_eq!(events.chunk().await.unwrap().unwrap(), EVENT);
         let writer = rx.recv().await.unwrap();
@@ -214,7 +227,7 @@ mod tests {
             .expect("dropping the client must release the upstream SSE stream");
 
         assert_eq!(
-            get(&first).send().await.unwrap().status(),
+            get(first_addr).send().await.unwrap().status(),
             StatusCode::NOT_FOUND
         );
     }

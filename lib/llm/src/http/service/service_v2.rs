@@ -1429,7 +1429,6 @@ impl HttpServiceConfigBuilder {
         };
 
         // System routes (health, metrics, models) — debug-level spans
-        crate::monitor_scores::admission::configured_pools()?;
         let mut system_routes = vec![
             metrics::router(
                 registry.clone(),
@@ -1461,11 +1460,10 @@ impl HttpServiceConfigBuilder {
                 state.cancel_token().clone(),
             )?);
         }
-        if let Some(endpoints) = std::env::var_os(env_llm::DYN_MONITOR_SCORES_ENDPOINTS) {
+        let pools = crate::monitor_scores::admission::configured_pools()?;
+        if !pools.origins.is_empty() {
             system_routes.push(super::monitor_scores::router(
-                endpoints
-                    .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("DYN_MONITOR_SCORES_ENDPOINTS must be UTF-8"))?,
+                pools.origins.clone(),
                 state.cancel_token().clone(),
             )?);
         }

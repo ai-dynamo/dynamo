@@ -135,6 +135,7 @@ xxhash-rust = { workspace = true }
 zmq = { workspace = true }
 
 
+blake2 = "0.10"
 blake3 = { version = "1.8", features = ["mmap", "rayon"] }
 bytemuck = "1.22"
 rayon = "1"

@@ -293,7 +293,7 @@ Set the same owner map on every frontend, for example `DYN_MONITOR_SCORES_ENDPOI
 Setting this variable enables `GET /v1/monitor_scores`. Each value must be a bare HTTP(S) origin
 without credentials, a path, a query, or a fragment. Dynamo appends `/v1/monitor_scores`.
 
-**SGLang per-request scorer pool.** With a named-owner-capable SGLang build, list each scorer once in `scorers.yaml`. Use its advertised HTTP **IP and port** (bracket IPv6) and the feature socket reachable by every participating worker. For example:
+**SGLang per-request scorer pool.** To let Dynamo choose a scorer for each request, use an SGLang build with per-request scorer routing. List each scorer’s advertised HTTP **IP and port** (bracket IPv6) and its worker-facing feature socket in `scorers.yaml`.
 
 ```yaml
 scorers:
@@ -303,13 +303,13 @@ scorers:
     feature_endpoint: tcp://10.0.0.8:5557
 ```
 
-From the Dynamo repository root, render the settings once for the worker's `--served-model-name`. The worker setting maps each advertised HTTP address to its feature endpoint. SGLang derives the same owner ID from that address that Dynamo uses for request routing and score lookups.
+From the Dynamo repository root, render the settings for the worker's `--served-model-name`.
 
 ```bash
 python3 examples/backends/sglang/deploy/render_scorer_pool.py --model my-model scorers.yaml > scorer-pool.env
 ```
 
-Source the generated file before starting each frontend and worker. Frontends read `DYN_SGLANG_SCORER_POOLS` and `DYN_MONITOR_SCORES_ENDPOINTS` from the environment. On each aggregate, prefill, or decode worker, use `--activation-monitor-sidecar-owners "$SGLANG_SCORER_OWNERS"` in place of the fixed endpoint. Keep the probe settings from the single-scorer setup.
+Source the generated file before starting each frontend and worker. Each frontend reads the model’s scorer addresses from `DYN_SGLANG_SCORER_POOLS` and uses them for both assignment and score reads. The public score handle contains an opaque owner ID. On each aggregate, prefill, or decode worker, pass `--activation-monitor-sidecar-owners "$SGLANG_SCORER_OWNERS"` and the same probe settings as the single-scorer setup.
 
 Dynamo selects an owner before prefix lookup and keeps it through prefill and decode. A separately admitted continuation may select a different owner and start with a cold prefix. Use frontend-tokenized LLM workers. Signed remote re-prefill requires a compatible prefill ingress. A scorer restart can invalidate retained history.
 

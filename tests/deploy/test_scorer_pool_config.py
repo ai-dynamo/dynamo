@@ -22,8 +22,6 @@ RENDERER = (
     Path(__file__).resolve().parents[2]
     / "examples/backends/sglang/deploy/render_scorer_pool.py"
 )
-IPV4_OWNER = "489c8830ffcaf9b267f8e8036966e212"
-IPV6_OWNER = "b728347217963954a1120776cfb2f56d"
 
 
 def render(tmp_path, entries, model="my-model"):
@@ -36,7 +34,7 @@ def render(tmp_path, entries, model="my-model"):
     )
 
 
-def test_worker_and_frontend_get_matching_owners(tmp_path):
+def test_worker_and_frontend_get_matching_addresses(tmp_path):
     model = "team's/model-$(printf expanded)"
     entries = [
         {"score_http": "10.0.0.7:8001", "feature_endpoint": "tcp://10.0.0.7:5557"},
@@ -47,14 +45,14 @@ def test_worker_and_frontend_get_matching_owners(tmp_path):
     ]
     result = render(tmp_path, entries, model)
     assert result.returncode == 0, result.stderr
+    assert "DYN_MONITOR_SCORES_ENDPOINTS" not in result.stdout
     fragment = tmp_path / "pool.env"
     fragment.write_text(result.stdout)
     shell = subprocess.run(
         [
             "sh",
             "-ec",
-            '. "$1"; printenv DYN_SGLANG_SCORER_POOLS DYN_MONITOR_SCORES_ENDPOINTS; '
-            'printf "%s\n" "$SGLANG_SCORER_OWNERS"',
+            '. "$1"; printenv DYN_SGLANG_SCORER_POOLS SGLANG_SCORER_OWNERS',
             "sh",
             str(fragment),
         ],
@@ -62,13 +60,8 @@ def test_worker_and_frontend_get_matching_owners(tmp_path):
         text=True,
         check=True,
     )
-    pools, origins, features = map(json.loads, shell.stdout.splitlines())
-    assert set(pools) == {model}
-    assert sorted(pools[model]) == sorted([IPV4_OWNER, IPV6_OWNER])
-    assert origins == {
-        IPV4_OWNER: "http://10.0.0.7:8001",
-        IPV6_OWNER: "http://[fd00::9]:8001",
-    }
+    pools, features = map(json.loads, shell.stdout.splitlines())
+    assert pools == {model: ["10.0.0.7:8001", "[fd00::9]:8001"]}
     assert features == {
         "10.0.0.7:8001": "tcp://10.0.0.7:5557",
         "[fd00::9]:8001": "tcp://10.0.0.9:6000",

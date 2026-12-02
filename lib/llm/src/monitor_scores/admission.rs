@@ -1,66 +1,97 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::HashMap, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    sync::LazyLock,
+};
 
 use anyhow::{Context, Result, ensure};
+use blake2::{Blake2s, Digest, digest::consts::U16};
 use dynamo_frontend_protocols::worker::preprocessor::{PreprocessedRequest, ScorerAssignment};
 use dynamo_runtime::config::environment_names::llm as env;
 use rand::prelude::IndexedRandom;
+use url::Url;
 
-pub(crate) struct Pools(HashMap<String, Vec<String>>);
+pub(crate) struct Pools {
+    by_model: HashMap<String, Vec<String>>,
+    pub(crate) origins: HashMap<String, Url>,
+}
 
 pub(crate) fn configured_pools() -> Result<&'static Pools> {
     static POOLS: LazyLock<Result<Pools>> = LazyLock::new(|| {
-        let Some(value) = std::env::var_os(env::DYN_SGLANG_SCORER_POOLS) else {
-            return Ok(Pools(HashMap::new()));
+        let read = |name| {
+            std::env::var_os(name)
+                .map(|s| {
+                    s.into_string()
+                        .map_err(|_| anyhow::anyhow!("{name} must be UTF-8"))
+                })
+                .transpose()
         };
-        parse_pools(
-            value
-                .to_str()
-                .context("DYN_SGLANG_SCORER_POOLS must be UTF-8")?,
-            &std::env::var(env::DYN_MONITOR_SCORES_ENDPOINTS)
-                .context("named SGLang scorers require DYN_MONITOR_SCORES_ENDPOINTS")?,
+        Pools::parse(
+            read(env::DYN_SGLANG_SCORER_POOLS)?.as_deref(),
+            read(env::DYN_MONITOR_SCORES_ENDPOINTS)?.as_deref(),
         )
     });
     POOLS.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))
 }
 
-fn parse_pools(config: &str, endpoints: &str) -> Result<Pools> {
-    let mut pools: HashMap<String, Vec<String>> =
-        serde_json::from_str(config).context("invalid DYN_SGLANG_SCORER_POOLS")?;
-    let origins: HashMap<String, String> =
-        serde_json::from_str(endpoints).context("invalid DYN_MONITOR_SCORES_ENDPOINTS")?;
-    for (model, owners) in &mut pools {
-        ensure!(
-            !model.is_empty() && !owners.is_empty(),
-            "scorer pools need a model and at least one owner"
-        );
-        owners.sort_unstable();
-        ensure!(
-            owners.windows(2).all(|w| w[0] != w[1]),
-            "duplicate scorer in pool for {model}"
-        );
-        for owner in owners {
-            ensure!(
-                owner.len() == 32
-                    && owner
-                        .bytes()
-                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
-                "invalid SGLang scorer ID {owner} for {model}"
-            );
-            ensure!(
-                origins.contains_key(owner),
-                "missing HTTP origin for scorer {owner} in {model}"
-            );
-        }
+fn scorer_id(addr: SocketAddr) -> String {
+    // Match SGLang: BLAKE2s-128 over packed IP bytes and the HTTP port in network order.
+    let mut hash = Blake2s::<U16>::new();
+    match addr.ip() {
+        IpAddr::V4(ip) => hash.update(ip.octets()),
+        IpAddr::V6(ip) => hash.update(ip.octets()),
     }
-    Ok(Pools(pools))
+    hash.update(addr.port().to_be_bytes());
+    format!("{:x}", hash.finalize())
 }
 
 impl Pools {
+    pub(crate) fn parse(config: Option<&str>, fixed: Option<&str>) -> Result<Self> {
+        let mut by_model: HashMap<String, Vec<String>> =
+            serde_json::from_str(config.unwrap_or("{}"))
+                .context("invalid DYN_SGLANG_SCORER_POOLS")?;
+        let mut origins: HashMap<String, Url> = serde_json::from_str(fixed.unwrap_or("{}"))
+            .context("invalid DYN_MONITOR_SCORES_ENDPOINTS")?;
+        ensure!(
+            fixed.is_none() || !origins.is_empty(),
+            "at least one monitor scorer is required"
+        );
+        for (model, owners) in &mut by_model {
+            ensure!(
+                !model.is_empty() && !owners.is_empty(),
+                "scorer pools need a model and at least one scorer address"
+            );
+            for owner in owners.iter_mut() {
+                let addr: SocketAddr = owner
+                    .parse()
+                    .with_context(|| format!("invalid scorer address {owner} for {model}"))?;
+                ensure!(
+                    !addr.ip().is_unspecified() && addr.port() != 0 && !owner.contains('%'),
+                    "expected a concrete scorer IP and HTTP port for {model}: {owner}"
+                );
+                *owner = scorer_id(addr);
+                let url = Url::parse(&format!("http://{addr}"))?;
+                if let Some(previous) = origins.insert(owner.clone(), url.clone()) {
+                    ensure!(
+                        previous == url,
+                        "conflicting monitor scorer origins for {owner}"
+                    );
+                }
+            }
+            owners.sort_unstable();
+            ensure!(
+                owners.windows(2).all(|w| w[0] != w[1]),
+                "duplicate scorer in pool for {model}"
+            );
+        }
+        Ok(Self { by_model, origins })
+    }
+
     pub(crate) fn admit(&self, model: &str, request: &mut PreprocessedRequest) {
-        if let Some(owners) = self.0.get(model) {
+        if let Some(owners) = self.by_model.get(model) {
             // Choose at admission, before the retry manager clones the request for either PD leg.
             let owner = owners
                 .choose(&mut rand::rng())
@@ -86,30 +117,46 @@ mod tests {
     use serde_json::json;
 
     const A: &str = "489c8830ffcaf9b267f8e8036966e212";
-    const B: &str = "00001111222233334444555566667777";
+    const B: &str = "b728347217963954a1120776cfb2f56d";
+    const IPV4: &str = "10.0.0.7:8001";
+    const IPV6: &str = "[fd00::9]:8001";
 
     #[test]
-    fn each_owner_must_have_a_trusted_read_target() {
-        let endpoints = json!({ A: "http://10.0.0.7:8001", "beam": "http://legacy" }).to_string();
+    fn addresses_resolve_to_sglang_ids_and_trusted_origins() {
+        let config = json!({"beam": [IPV4, IPV6], "other-model": [IPV4]}).to_string();
+        let fixed = json!({"zone-a": "https://legacy"}).to_string();
+        let pools = Pools::parse(Some(&config), Some(&fixed)).unwrap();
+        assert_eq!(pools.by_model["beam"], [A, B]);
+        assert_eq!(pools.by_model["other-model"], [A]);
+        assert_eq!(pools.origins[A].as_str(), "http://10.0.0.7:8001/");
+        assert_eq!(pools.origins[B].as_str(), "http://[fd00::9]:8001/");
+        assert_eq!(pools.origins["zone-a"].as_str(), "https://legacy/");
+        let conflict = json!({A: "http://another-scorer"}).to_string();
+        assert!(Pools::parse(Some(&config), Some(&conflict)).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_or_duplicate_scorer_addresses() {
         for owners in [
             json!([]),
-            json!(["beam"]),
-            json!([B]),
-            json!([A, A]),
-            json!([A.to_uppercase()]),
+            json!([A]),
+            json!(["scorer:8001"]),
+            json!(["0.0.0.0:8001"]),
+            json!(["[::]:8001"]),
+            json!(["10.0.0.7:0"]),
+            json!(["[fd00::9%2]:8001"]),
+            json!(["http://10.0.0.7:8001"]),
+            json!([IPV6, "[fd00:0:0:0:0:0:0:9]:8001"]),
         ] {
-            assert!(parse_pools(&json!({"model": owners}).to_string(), &endpoints).is_err());
+            let config = json!({"model": owners}).to_string();
+            assert!(Pools::parse(Some(&config), None).is_err(), "{config}");
         }
-        assert!(parse_pools(&json!({"model": [A]}).to_string(), &endpoints).is_ok());
     }
 
     #[test]
     fn admission_preserves_compute_targets_and_original_tenant_salt() {
-        let pools = parse_pools(
-            &json!({"tiny": [A,B]}).to_string(),
-            &json!({ A: "http://scorer-a", B: "http://scorer-b" }).to_string(),
-        )
-        .unwrap();
+        let config = json!({"tiny": [IPV4, IPV6]}).to_string();
+        let pools = Pools::parse(Some(&config), None).unwrap();
         for salt in [None, Some("tenant:with:colons")] {
             let mut request = PreprocessedRequest::builder()
                 .model("tiny".into())
