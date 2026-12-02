@@ -24,10 +24,7 @@ from dynamo.sglang.protocol import (
     DisaggSglangMultimodalRequest,
     SglangMultimodalRequest,
 )
-from dynamo.sglang.request_handlers.handler_base import (
-    BaseWorkerHandler,
-    native_default_max_new_tokens,
-)
+from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
 from dynamo.sglang.thinking_budget import (
     apply_thinking_budget,
     thinking_budget_requested,
@@ -129,11 +126,7 @@ class SglangUtils:
         )
 
         logger.debug(f"Sampling params: {sampling_params}")
-        return cap_sglang_output_tokens(
-            sampling_params,
-            max_output_tokens,
-            default_max_new_tokens=native_default_max_new_tokens(engine),
-        )
+        return cap_sglang_output_tokens(sampling_params, max_output_tokens)
 
 
 class EmbeddingsProcessor:
@@ -1002,9 +995,7 @@ class MultimodalPrefillWorkerHandler(
             engine=self.engine,
         )
         sampling_params = cap_sglang_output_tokens(
-            sampling_params,
-            self.max_output_tokens,
-            default_max_new_tokens=native_default_max_new_tokens(self.engine),
+            sampling_params, self.max_output_tokens
         )
         tensor_id: int | None = None
 

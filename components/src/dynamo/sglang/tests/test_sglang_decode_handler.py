@@ -1899,8 +1899,9 @@ def test_worker_output_ceiling(use_sglang_tokenizer, requested):
         {"max_tokens": requested} if use_sglang_tokenizer else {"stop_conditions": stop}
     )
     params = handler._build_sampling_params(request)
+    # SGLang's scheduler bounds an omitted budget via SGLANG_MAX_NEW_TOKENS_LIMIT.
     assert params["max_new_tokens"] == (
-        131072 if requested is None else min(requested, 131072)
+        None if requested is None else min(requested, 131072)
     )
     if not use_sglang_tokenizer:
         assert params["ignore_eos"] is True
@@ -1925,30 +1926,10 @@ def test_multimodal_output_ceiling(requested):
         )
     )
     params = SglangUtils.build_sampling_params(request, max_output_tokens=131072)
-    # An omitted multimodal budget keeps SGLang's native default.
-    assert params["max_new_tokens"] == (
-        128 if requested is None else min(requested, 131072)
+    assert params.get("max_new_tokens") == (
+        None if requested is None else min(requested, 131072)
     )
     assert params["ignore_eos"] is True
-
-
-@pytest.mark.parametrize("use_sglang_tokenizer", [False, True])
-def test_worker_ceiling_keeps_remaining_context(use_sglang_tokenizer):
-    handler = _new_decode_handler(use_sglang_tokenizer=use_sglang_tokenizer)
-    handler.max_output_tokens = 32
-    handler.engine = SimpleNamespace(
-        tokenizer_manager=SimpleNamespace(context_len=256, num_reserved_tokens=0)
-    )
-    handler.input_param_manager = SimpleNamespace(
-        tokenizer=SimpleNamespace(encode=lambda prompt: [0] * len(prompt))
-    )
-    stop = {"max_tokens": None}
-    request = stop if use_sglang_tokenizer else {"stop_conditions": stop}
-    input_param = (
-        {"prompt": "x" * 240} if use_sglang_tokenizer else {"input_ids": [0] * 240}
-    )
-    params = handler._build_sampling_params(request, input_param)
-    assert params["max_new_tokens"] == 16
 
 
 @pytest.mark.parametrize("value", [True, "32", 1.0, -1, 2**32])

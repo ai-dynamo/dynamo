@@ -413,6 +413,8 @@ For image edits, these limits apply alongside the
   Environment variable: `DYN_OUTPUT_TOKEN_LIMIT`. Disabled when unset. Frontend-only
   `DYN_MAX_OUTPUT_TOKENS` model metadata does not enforce this worker limit. For
   vLLM, an explicit generation-config ceiling also applies; the smaller ceiling wins.
+  SGLang workers also export the ceiling as `SGLANG_MAX_NEW_TOKENS_LIMIT`, so SGLang's
+  scheduler bounds omitted budgets after tokenization; an existing smaller value wins.
 </ParamField>
 
 <ParamField path="DYN_SYSTEM_HOST" type="string" default="0.0.0.0">
