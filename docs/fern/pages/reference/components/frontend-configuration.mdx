@@ -895,20 +895,23 @@ The `dynamo` chat processor runs Rust parsing in the frontend; workers publish p
   a name registered in the `dynamo.frontend.chat_processors` entry-point group, or a `module:function` path.
 
   The `sglang` processor can use SGLang's native recipe output parser for DeepSeek V4 and V4.1.
-  This requires the [DeepSeek recipe prompt encoder](../../developer-guide/knowledge-base/modular-components/backends/sglang/chat-processor.md#deepseek-prompt-encoding) and an SGLang build that includes the native output parser.
+  This requires the [DeepSeek recipe prompt encoder](../../developer-guide/knowledge-base/modular-components/backends/sglang/chat-processor.md#deepseek-prompt-encoding) and an SGLang build that provides `sglang.srt.parser.deepseek_recipe_output`.
+  If either is unavailable, the processor uses its generic output parsers.
   For V4, set `--reasoning-parser deepseek-v4` or `--tool-call-parser deepseekv4`.
   For V4.1, set `--reasoning-parser deepseek-v41` or `--tool-call-parser deepseekv41`.
   Set at least one of these flags. Each configured parser must match the checkpoint.
 
-  Native recipe parsing preserves tool argument whitespace and numeric literals.
-  Required and named tool choices use the recipe output parser when their effective
-  guidance is a structural tag.
-  JSON guidance that generates content directly initializes recipe parsing in
-  content mode, even when prompt thinking is enabled. Structural-tag selection
-  and schema policies remain unchanged. When structural tags are disabled or
-  unavailable, forced choices retain their JSON tool-call fallback and parser.
-  Tool-call arguments stream incrementally. Cancellation leaves previously streamed
-  fragments visible and skips flushing or completing pending calls.
+  Recipe parsing preserves whitespace and numeric literals in tool arguments.
+  When Dynamo can apply a [structural tag](../../use-cases/tool-calling-and-reasoning/structural-tag.md)
+  to an eligible request, `tool_choice: "required"` and named tool choices use the recipe parser.
+  These tool choices use the JSON tool-call fallback when a tag is unavailable or when you set
+  `--dyn-structural-tag false` on the worker.
+
+  When JSON guided decoding does not require a reasoning phase first, the processor returns
+  the JSON in `content`, even when thinking is enabled.
+  Tool-call arguments stream incrementally. If the request is cancelled mid-call, fragments already
+  sent remain visible, and the response ends without completing the pending call or reporting
+  `tool_calls` as the finish reason.
 
   Environment variable: `DYN_CHAT_PROCESSOR`
 </ParamField>
