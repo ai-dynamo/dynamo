@@ -11,20 +11,18 @@ use std::time::Instant;
 use anyhow::{Error, Result};
 use futures::{Stream, stream::StreamExt};
 
-use crate::{
-    model_card::ModelDeploymentCard,
-    protocols::{
-        TokenIdType,
-        common::{
-            extensions::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
-            llm_backend::{BackendOutput, DecoderCheckpoint, LLMEngineOutput, PreprocessedRequest},
-            preprocessor::{MigrationState, MultimodalData},
-            timing::RequestPhase,
-        },
+use crate::session_affinity::explicit_target;
+use dynamo_frontend_protocols::{
+    TokenIdType,
+    nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
+    request_state::{migration::MigrationState, tracker::RequestPhase},
+    worker::{
+        llm_backend::{BackendOutput, DecoderCheckpoint, LLMEngineOutput, PreprocessedRequest},
+        preprocessor::MultimodalData,
     },
-    session_affinity::explicit_target,
 };
-use dynamo_http_server::metrics::Metrics;
+use dynamo_metrics::request::Metrics;
+use dynamo_model_card::model_card::ModelDeploymentCard;
 
 use dynamo_admission::host::AbortCause;
 use dynamo_protocols::types::CompletionUsage;
@@ -49,7 +47,9 @@ pub(crate) mod realtime;
 /// attempt's reported prompt.
 pub(crate) trait HasTokenIds {
     fn token_ids(&self) -> &[TokenIdType];
-    fn worker_trace_link(&self) -> Option<&crate::protocols::common::preprocessor::TraceLink>;
+    fn worker_trace_link(
+        &self,
+    ) -> Option<&dynamo_frontend_protocols::worker::preprocessor::TraceLink>;
     fn decoder_checkpoint(&self) -> Option<&DecoderCheckpoint>;
     fn completion_usage_mut(&mut self) -> Option<&mut CompletionUsage>;
 }
@@ -58,7 +58,9 @@ impl HasTokenIds for BackendOutput {
     fn token_ids(&self) -> &[TokenIdType] {
         &self.token_ids
     }
-    fn worker_trace_link(&self) -> Option<&crate::protocols::common::preprocessor::TraceLink> {
+    fn worker_trace_link(
+        &self,
+    ) -> Option<&dynamo_frontend_protocols::worker::preprocessor::TraceLink> {
         self.worker_trace_link.as_deref()
     }
     fn decoder_checkpoint(&self) -> Option<&DecoderCheckpoint> {
@@ -73,7 +75,9 @@ impl HasTokenIds for LLMEngineOutput {
     fn token_ids(&self) -> &[TokenIdType] {
         &self.token_ids
     }
-    fn worker_trace_link(&self) -> Option<&crate::protocols::common::preprocessor::TraceLink> {
+    fn worker_trace_link(
+        &self,
+    ) -> Option<&dynamo_frontend_protocols::worker::preprocessor::TraceLink> {
         self.worker_trace_link.as_deref()
     }
     fn decoder_checkpoint(&self) -> Option<&DecoderCheckpoint> {
@@ -245,6 +249,8 @@ pub struct Migration {
     max_seq_len: Option<u32>,
     model_name: Arc<String>,
     metrics: Arc<Metrics>,
+    /// A request migrates only when it carries a [`RequestContinuation`](dynamo_frontend_protocols::request_state::migration::RequestContinuation).
+    requires_continuation: bool,
 }
 
 impl Migration {
@@ -265,7 +271,35 @@ impl Migration {
             max_seq_len,
             model_name: Arc::new(model_name),
             metrics,
+            requires_continuation: false,
         })
+    }
+
+    /// For a pipeline whose requests carry engine-native state that canonical
+    /// replay does not rebuild: a request migrates only when its format
+    /// supplies a [`RequestContinuation`](dynamo_frontend_protocols::request_state::migration::RequestContinuation).
+    pub fn requiring_continuation(
+        mdc: &ModelDeploymentCard,
+        migration_limit: u32,
+        max_seq_len: Option<u32>,
+        metrics: Arc<Metrics>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            migration_limit,
+            max_seq_len,
+            model_name: Arc::new(mdc.display_name.clone()),
+            metrics,
+            requires_continuation: true,
+        })
+    }
+
+    /// The retries `request` may make on this pipeline.
+    fn retry_limit(&self, request: &PreprocessedRequest) -> u32 {
+        if self.requires_continuation && request.continuation.is_none() {
+            0
+        } else {
+            self.migration_limit
+        }
     }
 
     pub fn from_mdc(
@@ -328,12 +362,13 @@ where
             .get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
             .map_err(Error::msg)?
             .map(|session_id| session_id.as_ref().clone());
+        let retries = self.retry_limit(&preprocessed_request);
         let retry_manager = RetryManager::build(
             engine_ctx,
             context.metadata().clone(),
             preprocessed_request,
             next,
-            self.migration_limit,
+            retries,
             self.max_seq_len,
             self.model_name.clone(),
             self.metrics.clone(),
@@ -465,7 +500,7 @@ where
     metrics: Arc<Metrics>,
     /// Latest worker span pointer seen on the active stream; stamped as
     /// `migration_link` on the next retry. Populated by `track_response`.
-    last_worker_link: Option<crate::protocols::common::preprocessor::TraceLink>,
+    last_worker_link: Option<dynamo_frontend_protocols::worker::preprocessor::TraceLink>,
     /// Router-owned metadata for the active attempt. The router fills in its
     /// selected worker ID so a later migration can identify the failed worker.
     active_route_trace: Option<Arc<RouteTraceContext>>,
@@ -579,7 +614,9 @@ where
             replayed_tokens: 0,
         };
         slf.new_stream(None).await?;
-        slf.exceed_max_seq_len(0); // disable migration if prompt len > max_seq_len
+        if slf.attempts.has_remaining() {
+            slf.exceed_max_seq_len(0); // disable migration if prompt len > max_seq_len
+        }
         slf.release_replay_prompt_if_final();
         Ok(slf)
     }
@@ -702,6 +739,29 @@ where
             return Err(error);
         }
         while let Some(attempt) = self.attempts.take() {
+            // A cancelled request skips the hook and takes the cancel path below.
+            if attempt > 0
+                && !(self.context.is_stopped() || self.context.is_killed())
+                && let Some(continuation) = self.request.continuation.clone()
+                && let Err(reason) =
+                    continuation.next_attempt(self.completed_tokens, &mut self.request)
+            {
+                // Fail with the queued cause's type, as the client sees it.
+                let error_type = self
+                    .pending_migration
+                    .take()
+                    .map_or(ErrorType::Internal, |cause| cause.reason);
+                self.record_migration_outcome(
+                    migration_event.as_ref(),
+                    frontend_service::migration_outcome::FAILURE,
+                );
+                let error = DynamoError::builder()
+                    .error_type(error_type)
+                    .message(format!("request cannot migrate: {reason}"))
+                    .build();
+                self.abort_request_lifecycle(&error);
+                return Err(error.into());
+            }
             let migration = self.pending_migration.take();
             if let Some(cause) = migration {
                 self.metrics
@@ -1057,11 +1117,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocols::common::{
-        GuidedDecodingOptions, OutputOptions, SamplingOptions, StopConditions,
-        preprocessor::RoutingHints, timing::RequestTracker,
+    use dynamo_frontend_protocols::{
+        request_state::tracker::RequestTracker,
+        worker::{
+            GuidedDecodingOptions, OutputOptions, SamplingOptions, StopConditions,
+            preprocessor::RoutingHints,
+        },
     };
-    use dynamo_http_server::metrics::Metrics;
+    use dynamo_metrics::request::Metrics;
     use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
     use dynamo_runtime::pipeline::AsyncEngine;
     use dynamo_runtime::pipeline::context::Controller;
@@ -1395,6 +1458,62 @@ mod tests {
             .annotations(vec![])
             .build()
             .unwrap()
+    }
+
+    struct RefusingContinuation;
+
+    impl dynamo_frontend_protocols::request_state::migration::RequestContinuation
+        for RefusingContinuation
+    {
+        fn next_attempt(&self, _: usize, _: &mut PreprocessedRequest) -> Result<(), String> {
+            Err("the test format refuses".to_string())
+        }
+    }
+
+    #[test]
+    fn continuation_required_without_one_disables_migration() {
+        let migration = Migration {
+            migration_limit: 3,
+            max_seq_len: None,
+            model_name: Arc::new(TEST_MODEL.to_string()),
+            metrics: Arc::new(Metrics::new()),
+            requires_continuation: true,
+        };
+        let mut request = create_mock_request(1);
+        assert_eq!(migration.retry_limit(&request), 0);
+        request.continuation = Some(Arc::new(RefusingContinuation));
+        assert_eq!(migration.retry_limit(&request), 3);
+    }
+
+    #[tokio::test]
+    async fn refused_continuation_fails_with_the_queued_cause() {
+        let context_id = uuid::Uuid::new_v4().to_string();
+        let mut request = create_mock_request(1);
+        request.continuation = Some(Arc::new(RefusingContinuation));
+        let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<BackendOutput>> = Arc::new(
+            MockEngine::new(MockBehavior::FailThenSuccess, 1, 100, context_id.clone()),
+        );
+        let Err(error) = RetryManager::build(
+            Arc::new(Controller::new(context_id)),
+            BTreeMap::new(),
+            request,
+            engine,
+            3,
+            None,
+            Arc::new(TEST_MODEL.to_string()),
+            Arc::new(Metrics::new()),
+            None,
+        )
+        .await
+        else {
+            panic!("a refused continuation must fail the request");
+        };
+        let error = error.downcast_ref::<DynamoError>().unwrap();
+        assert!(
+            error.to_string().contains("request cannot migrate"),
+            "{error}"
+        );
+        assert_ne!(error.error_type(), ErrorType::Internal);
     }
 
     #[tokio::test]
@@ -3946,7 +4065,7 @@ mod tests {
     /// original.
     #[tokio::test]
     async fn test_retry_manager_propagates_migration_link_over_two_hops() {
-        use crate::protocols::common::preprocessor::TraceLink;
+        use dynamo_frontend_protocols::worker::preprocessor::TraceLink;
         use dynamo_runtime::pipeline::network::egress::route_span::get_route_trace_context;
         use std::sync::Mutex;
 

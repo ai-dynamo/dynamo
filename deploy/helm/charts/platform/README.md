@@ -254,6 +254,54 @@ when that value is empty. v1beta1 Requests that set `spec.image` keep that image
 
 #### Operator behavior breaking changes
 
+##### Live Retune uses explicit component wiring
+
+**Change:** Live Retune consumes a versioned semantic launch contract instead of recognizing manually
+authored trace environment variables, PVC mounts, router arguments, and admin-port declarations. The
+deployment setting belongs to a `planner` component, not the DGD root or `experimental`:
+
+```yaml
+spec:
+  components:
+    - name: optimizer
+      type: planner
+      retune:
+        enabled: true
+        traceStorage:
+          claimName: request-traces
+        router: # Optional startup values, not Planner search domains.
+          overlapScoreCredit: 1.0
+          prefillLoadScale: 1.0
+          temperature: 0.0
+```
+
+**Required action for Live Retune users:** First finish router rollback and Retune cleanup with
+the old Planner, including removal of its Retune Leases. Old deployed state does not record its
+historical frontend binding; the new Planner retains that state rather than guessing from the
+current target. After upgrading the operator, enable the setting before starting the new Planner
+and reference an existing writable ReadWriteMany trace PVC in the DGD namespace.
+The graph must contain exactly one component of type `frontend` and exactly one Planner component
+while Retune is enabled. The operator mounts the claim at `/trace` in both components, owns the trace bindings and
+frontend admin listener, sets existing frontend router environment variables, and supplies the
+semantic contract to the Planner. Status publishes only the acknowledged target `configHash`;
+role-PodSpec status is not needed. The frontend uses its existing configuration API. Other router
+settings must remain at ordinary SDK defaults; contradictory command-line or policy-file overrides
+are not validated by this wiring. Existing explicit Planner trace-storage settings must agree
+with the launch binding. Restrict access to frontend admin
+port `8002`; the current listener is unauthenticated and no NetworkPolicy is created automatically.
+
+Retune state now checkpoints the previous wiring and router process identities in Lease format v2.
+The new Planner reads v1 state, but older Planners cannot read v2 state. Before downgrading,
+use the new Planner to finish rollback and cleanup, then remove its Retune Leases.
+
+**Existing deployments:** An absent or disabled component setting leaves workload templates
+unchanged. Ordinary replica autoscaling needs no Retune setting. A new Planner image cannot activate
+Live Retune from a manual trace recipe alone. Enabling, disabling, or changing the setting updates
+the affected frontend and Planner templates and follows their normal rollout behavior. The operator
+does not change search domains, scaling flags, or optimization strategy in the Planner configuration.
+Replica-only scaling leaves the semantic binding unchanged. A configuration change fences old
+Planner processes from launching new windows; cleanup retains the prior binding and process IDs.
+
 ##### Environment variable order in newly created DGDs
 
 **Change:** For DGDs whose `nvidia.com/dynamo-operator-origin-version` annotation is 1.8.0 or later,
@@ -1020,6 +1068,7 @@ Kubernetes: `>=1.30.0-0`
 | dynamo-operator.dynamo.serviceMesh.istio.clientCertificate | string | `""` | Path (in the istio-proxy sidecar's filesystem) to the client TLS certificate used for mTLS. REQUIRED when tlsMode is "MUTUAL"; ignored for other modes. |
 | dynamo-operator.dynamo.serviceMesh.istio.privateKey | string | `""` | Path (in the istio-proxy sidecar's filesystem) to the client TLS private key used for mTLS. REQUIRED when tlsMode is "MUTUAL"; ignored for other modes. |
 | dynamo-operator.dynamo.serviceMesh.istio.caCertificates | string | `""` | Optional path (in the istio-proxy sidecar's filesystem) to CA certificates used to verify the EPP server certificate. Used only when tlsMode is "MUTUAL". |
+| dynamo-operator.dynamo.multiCluster.mcsImplementation | string | `""` | MCS implementation that imports the exports: "mcs" for the SIG Multicluster API or "karmada". For each DGD with a DynamoPoolRelay of the same name, the operator then creates a ServiceExport for `<DGD name>-pool-relay` and for each frontend component's Service. Needs the multicluster.x-k8s.io/v1alpha1 ServiceExport API in this cluster. Empty exports nothing; clearing it leaves earlier exports in place until their DynamoPoolRelays are deleted. |
 | dynamo-operator.dynamo.metrics.prometheusEndpoint | string | `""` | Endpoint that services can use to retrieve metrics. If set, dynamo operator will automatically inject the PROMETHEUS_ENDPOINT environment variable into services it manages. Users can override the value of the PROMETHEUS_ENDPOINT environment variable by modifying the corresponding deployment's environment variables |
 | dynamo-operator.dynamo.mpiRun.secretName | string | `"mpi-run-ssh-secret"` | Name of the secret containing the SSH key for MPI Run |
 | dynamo-operator.webhook.certificateSecret.name | string | `"webhook-server-cert"` | Name of the Kubernetes secret containing webhook TLS certificates. The secret must contain three keys: tls.crt (server certificate), tls.key (server private key), and ca.crt (Certificate Authority certificate). |

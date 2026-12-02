@@ -8,25 +8,28 @@ use prometheus::IntCounter;
 use crate::{
     kv_router::{
         KvRouter,
-        indexer::ApproximateRequestLease,
         metrics::RouterRequestMetrics,
         prefill_router::BYPASS_REMOTE_PREFILL_ANNOTATION,
         request_lease::{RequestAttemptLease, RequestAttemptRelease},
     },
-    preprocessor::PreprocessedRequest,
-    protocols::common::{
-        llm_backend::LLMEngineOutput,
-        preprocessor::MigrationState,
-        timing::{RequestPhase, RequestTracker},
-    },
     routing_policy::AttemptLease,
 };
 use dynamo_admission::host::AbortCause;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_frontend_protocols::{
+    request_state::{
+        migration::MigrationState,
+        tracker::{RequestPhase, RequestTracker},
+    },
+    worker::llm_backend::LLMEngineOutput,
+};
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_kv_hashing::routing::{
     BlockHashOptions, compute_block_hash_for_seq, compute_next_seq_hash,
 };
-use dynamo_kv_indexer::host::{ApproximateAcquireMode, ApproximateLruBlock, RoutingDecisionHashes};
+use dynamo_kv_indexer::host::{
+    ApproximateAcquireMode, ApproximateLruBlock, ApproximateRequestLease, RoutingDecisionHashes,
+};
 use dynamo_kv_router::plugins::experimental::decode_progress::DECODE_PROGRESS;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_runtime::{
@@ -976,7 +979,9 @@ impl RequestGuard {
     /// release the booking.
     pub(super) async fn abort(&mut self, cause: Option<&AbortCause>) {
         if let Some(lifecycle) = self.cleanup.request_lifecycle_mut() {
-            lifecycle.abort(cause.map(crate::protocols::common::preprocessor::owned_abort_error));
+            lifecycle.abort(
+                cause.map(dynamo_frontend_protocols::request_state::migration::owned_abort_error),
+            );
         }
         self.cleanup.finish().await;
     }
