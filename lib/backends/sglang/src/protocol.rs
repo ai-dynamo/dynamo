@@ -111,6 +111,12 @@ pub(crate) fn build_generate_request(
         }),
         ignore_eos: request.stop_conditions.ignore_eos,
         n: sampling_options.n.map(i64::from),
+        logit_bias: sampling_options
+            .logit_bias
+            .iter()
+            .flatten()
+            .map(|(token_id, bias)| (token_id.to_string(), f64::from(*bias)))
+            .collect(),
         sampling_seed: sampling_options.seed,
         ..Default::default()
     };
@@ -544,16 +550,6 @@ fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
     if request.sampling_options.use_beam_search.unwrap_or(false) {
         return Err(client::invalid_request(
             "beam search is not represented by SGLang's native gRPC proto",
-        ));
-    }
-    if request
-        .sampling_options
-        .logit_bias
-        .as_ref()
-        .is_some_and(|bias| !bias.is_empty())
-    {
-        return Err(client::invalid_request(
-            "logit_bias is not supported by the SGLang sidecar",
         ));
     }
     if let Some(penalty) = request.sampling_options.length_penalty
