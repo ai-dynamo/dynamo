@@ -1972,6 +1972,32 @@ def test_vllm_validation_error_is_public_invalid_argument():
     assert str(public_error) == message
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message",
+    [
+        "The decoder prompt is longer than the maximum model length.",
+        # A JSON-schema keyword the structured-output grammar backend rejects.
+        'Grammar error: Unimplemented keys: ["uniqueItems"]',
+    ],
+)
+async def test_worker_translates_vllm_validation_error_to_invalid_argument(message):
+    from vllm.exceptions import VLLMValidationError
+
+    from dynamo.vllm.handlers import _translate_vllm_client_errors
+
+    async def generator():
+        yield "first"
+        raise VLLMValidationError(message)
+
+    translated = _translate_vllm_client_errors(generator(), {}, "test-request")
+    assert await anext(translated) == "first"
+    with pytest.raises(InvalidArgument) as error:
+        await anext(translated)
+
+    assert str(error.value) == message
+
+
 def test_vllm_validation_error_public_message_is_truncated():
     from vllm.exceptions import VLLMValidationError
 
