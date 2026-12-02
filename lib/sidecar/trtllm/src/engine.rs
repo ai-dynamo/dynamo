@@ -327,7 +327,7 @@ impl TrtllmSidecarEngine {
                     "encoder routing requires a nonempty OpenEngine instance_id",
                 ));
             }
-            if server.schema_release != include_str!("../proto/REVISION").trim() {
+            if server.schema_release != include_str!("../proto/SCHEMA_RELEASE").trim() {
                 return Err(client::invalid_argument(
                     "encoder routing requires the pinned OpenEngine schema release",
                 ));

@@ -87,13 +87,13 @@ if [[ "$EPD_MODE" == e_p_d ]]; then
     DECODE_SYSTEM_PORT=$(dyn_port DYN_SYSTEM_PORT 3 8083)
 fi
 TRTLLM_PYTHON="${TRTLLM_PYTHON:-python3}"
-TRTLLM_EPD_SCHEMA_REVISION_FILE="$SCRIPT_DIR/../proto/REVISION" "$TRTLLM_PYTHON" -c '
+TRTLLM_EPD_SCHEMA_RELEASE_FILE="$SCRIPT_DIR/../proto/SCHEMA_RELEASE" "$TRTLLM_PYTHON" -c '
 from pathlib import Path
 import os
 from tensorrt_llm.grpc.openengine.bindings import (
     SCHEMA_RELEASE, encoding_pb2, openengine_pb2
 )
-expected = Path(os.environ["TRTLLM_EPD_SCHEMA_REVISION_FILE"]).read_text().strip()
+expected = Path(os.environ["TRTLLM_EPD_SCHEMA_RELEASE_FILE"]).read_text().strip()
 service = openengine_pb2.DESCRIPTOR.services_by_name.get("Encoder")
 if (
     SCHEMA_RELEASE != expected
@@ -109,12 +109,17 @@ if (
 # frontend-discovered templates must read the same immutable snapshot.
 MODEL_PATH=$("$TRTLLM_PYTHON" - "$MODEL" "$MODEL_REVISION" <<'PY'
 import sys
+from pathlib import Path
 
 from huggingface_hub import constants, snapshot_download
 
-print(snapshot_download(
-    repo_id=sys.argv[1], revision=sys.argv[2], local_files_only=constants.HF_HUB_OFFLINE
-))
+model = Path(sys.argv[1])
+if model.is_dir():
+    print(model.resolve())
+else:
+    print(snapshot_download(
+        repo_id=sys.argv[1], revision=sys.argv[2], local_files_only=constants.HF_HUB_OFFLINE
+    ))
 PY
 )
 resolve_sidecar trtllm SIDECAR_CMD

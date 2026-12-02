@@ -46,7 +46,7 @@ pub(crate) async fn relay(
         );
         if is_encoder || args.sidecar.common.route_to_encoder {
             ensure!(
-                info.schema_release == include_str!("../proto/REVISION").trim(),
+                info.schema_release == include_str!("../proto/SCHEMA_RELEASE").trim(),
                 "encoder routing requires the pinned OpenEngine schema release"
             );
         }

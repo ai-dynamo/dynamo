@@ -352,7 +352,7 @@ impl Control for ControlledControl {
         if self.is_encoder {
             response.get_mut().engine_role = pb::EngineRole::Encoder as i32;
             response.get_mut().schema_release =
-                include_str!("../../../trtllm/proto/REVISION").trim().into();
+                include_str!("../../../trtllm/proto/SCHEMA_RELEASE").trim().into();
         }
         Ok(response)
     }

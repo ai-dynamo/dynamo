@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 
 These experimental examples require matching TensorRT-LLM OpenEngine and
 Dynamo sidecar builds implementing unary Encode, encoded-media references and
-explicit release. The engine schema release must match `../proto/REVISION`; older
+explicit release. The engine schema release must match `../proto/SCHEMA_RELEASE`; older
 runtimes cannot run these topologies. Image handoffs support TP/PP/CP=1; video and audio
 encoder handoffs are not supported.
 

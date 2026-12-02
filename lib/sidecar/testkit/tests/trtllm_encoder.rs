@@ -97,7 +97,7 @@ fn server_info(encoder: bool) -> pb::ServerInfo {
             max_batched_tokens: Some(4096),
             ..Default::default()
         }),
-        schema_release: include_str!("../../trtllm/proto/REVISION").trim().into(),
+        schema_release: include_str!("../../trtllm/proto/SCHEMA_RELEASE").trim().into(),
         ..Default::default()
     }
 }
@@ -217,7 +217,7 @@ async fn encoder_rejects_wrong_schema_or_role_before_dispatch() {
         ),
         (
             false,
-            include_str!("../../trtllm/proto/REVISION").trim(),
+            include_str!("../../trtllm/proto/SCHEMA_RELEASE").trim(),
             "sidecar role",
         ),
     ] {
