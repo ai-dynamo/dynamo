@@ -60,9 +60,8 @@ use dynamo_model_card::frontend_config::ChatTemplateDefaults;
 use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
 
 // Re-use helpers from the openai module (sibling under service/)
-use super::error::{
-    Protocol, anthropic_context_length_message, invalid_argument, public_message_for,
-};
+use super::error::invalid_argument;
+use dynamo_error::http::{Protocol, anthropic_context_length_message, public_message_for};
 use super::metadata::{attach_x_request_id, extract_metadata_from_http};
 use super::openai::{get_or_create_request_id, warn_nvext_disabled};
 use dynamo_error::http::{

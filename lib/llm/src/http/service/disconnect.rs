@@ -23,7 +23,7 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-use crate::http::service::error::{Protocol, public_message_for};
+use dynamo_error::http::{Protocol, public_message_for};
 use dynamo_error::http::{ClientErrorAction, SanitizedError, http_action_for_error};
 use dynamo_http_server::disconnect::ConnectionHandle;
 #[cfg(test)]
