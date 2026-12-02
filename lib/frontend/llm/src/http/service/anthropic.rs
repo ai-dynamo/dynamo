@@ -1743,6 +1743,50 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(failure_metrics)]
+    async fn anthropic_backend_error_rewrap_distinguishes_rate_limit_and_overload() {
+        for (class, status, error_type) in [
+            (
+                ErrorClass::RateLimited,
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+            ),
+            (
+                ErrorClass::CapacityExhausted,
+                dynamo_error::http::overload_status_code(),
+                "overloaded_error",
+            ),
+        ] {
+            let event = Annotated::<NvCreateChatCompletionStreamResponse> {
+                data: None,
+                id: None,
+                event: Some("error".into()),
+                comment: None,
+                error: Some(DynamoError::builder().class(class).build()),
+            };
+            let response = super::super::openai::check_for_backend_error(
+                futures::stream::iter([event]),
+                BackendErrorCheck::UntilFirstEvent,
+            )
+            .await
+            .err()
+            .expect("typed backend failure must fail preflight");
+
+            assert_eq!(
+                super::super::openai::extract_error_type_from_response(&response),
+                ErrorType::Overload
+            );
+            let response = anthropic_backend_error_response(response);
+            assert_eq!(response.status(), status);
+            let body = axum::body::to_bytes(response.into_body(), get_body_limit())
+                .await
+                .unwrap();
+            let body: AnthropicErrorResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body.error.error_type, error_type);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(failure_metrics)]
     async fn anthropic_backend_error_rewrap_preserves_safe_public_message() {
         use dynamo_runtime::error::{DynamoError, ErrorClass, ErrorReason};
 

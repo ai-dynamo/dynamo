@@ -256,6 +256,8 @@ fn terminal_outcome_for_error_type(error_type: ErrorType) -> TerminalOutcome {
     }
 }
 
+const OVERLOADED_ERROR_TYPE: &str = "Overloaded";
+
 #[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
 pub(crate) struct ErrorMessage {
     message: String,
@@ -283,7 +285,8 @@ impl ErrorMessage {
     }
 
     pub(crate) fn is_overload(&self) -> bool {
-        self.metric_error_type == Some(ErrorType::Overload)
+        // The metrics bucket also includes rate limits.
+        self.error_type == OVERLOADED_ERROR_TYPE
     }
 }
 
@@ -295,7 +298,7 @@ fn map_error_code_to_error_type(code: StatusCode) -> String {
     // 529 never showed that, because IANA does not register it and
     // `canonical_reason()` returns `None`.
     if code == overload_status_code() {
-        return "Overloaded".to_string();
+        return OVERLOADED_ERROR_TYPE.to_string();
     }
     match code.canonical_reason() {
         Some(reason) => reason.to_string(),
@@ -308,7 +311,7 @@ fn map_error_code_to_error_type(code: StatusCode) -> String {
 
 fn semantic_error_type(class: ErrorClass, status: StatusCode) -> String {
     if class.normalized() == ErrorClass::CapacityExhausted {
-        "Overloaded".to_string()
+        OVERLOADED_ERROR_TYPE.to_string()
     } else {
         status
             .canonical_reason()
