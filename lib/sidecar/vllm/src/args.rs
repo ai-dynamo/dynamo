@@ -32,7 +32,7 @@ pub struct Args {
     #[command(flatten)]
     grpc: GrpcTransportArgs,
 
-    /// Served model ID for realtime. Omit when vLLM advertises exactly one ID.
+    /// Publish only this realtime model ID. By default, discover the base model and its aliases.
     #[arg(long)]
     model: Option<String>,
 

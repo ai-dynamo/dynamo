@@ -17,15 +17,17 @@ use std::{
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use dynamo_frontend_protocols::types::generic::realtime::RealtimeServerEvent;
+use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_runtime::{
+    discovery::DiscoveryQuery,
     engine::AsyncEngine,
     pipeline::{RequestStream, context::Context},
 };
 use futures::StreamExt;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio_stream::wrappers::ReceiverStream;
 
-use common::{DEADLINE, Finish, MODEL};
+use common::{ALIAS, DEADLINE, Finish, MODEL};
 
 struct Sidecar(std::process::Child);
 
@@ -101,7 +103,7 @@ async fn wait_for_exit(child: &mut Sidecar) -> ExitStatus {
 
 #[tokio::test]
 async fn wrong_model_fails_before_registration() {
-    let upstream = common::start_upstream(&[MODEL]).await;
+    let upstream = common::start_upstream(json!([{"id": MODEL}])).await;
     let discovery = tempfile::tempdir().unwrap();
     let wrong_model = "Qwen/Qwen3-ASR-0.6";
     let (mut child, logs) = start_sidecar(&upstream.url, Some(wrong_model), discovery.path());
@@ -116,10 +118,10 @@ async fn wrong_model_fails_before_registration() {
 #[tokio::test]
 async fn omitted_model_reports_empty_or_ambiguous_upstream_catalog() {
     for (models, expected) in [
-        (&[][..], &["/v1/models", "no model IDs"][..]),
+        (json!([]), &["/v1/models", "no model IDs"][..]),
         (
-            &["asr-alias", MODEL][..],
-            &["--model", "asr-alias", MODEL][..],
+            json!([{"id": ALIAS}, {"id": MODEL}]),
+            &["--model", ALIAS, MODEL][..],
         ),
     ] {
         let upstream = common::start_upstream(models).await;
@@ -137,24 +139,64 @@ async fn omitted_model_reports_empty_or_ambiguous_upstream_catalog() {
 }
 
 #[tokio::test]
-async fn duplicate_commit_preserves_accepted_transcript() {
-    exercise_committed_turn(Finish::Complete, &[MODEL], None).await;
+async fn duplicate_commit_preserves_accepted_transcript_for_both_served_names() {
+    exercise_sidecar(None, MODEL, &[ALIAS], Finish::Complete).await;
 }
 
 #[tokio::test]
 async fn disconnected_upstream_fails_the_committed_item() {
-    exercise_committed_turn(Finish::Disconnect, &["another-id", MODEL], Some(MODEL)).await;
+    exercise_sidecar(Some(ALIAS), ALIAS, &[], Finish::Disconnect).await;
 }
 
-async fn exercise_committed_turn(outcome: Finish, models: &[&str], selected: Option<&str>) {
-    let mut upstream = common::start_upstream(models).await;
+async fn exercise_sidecar(
+    selected: Option<&str>,
+    primary: &str,
+    aliases: &[&str],
+    outcome: Finish,
+) {
+    let mut upstream = common::start_upstream(json!([
+        {"id": MODEL, "root": "/weights/qwen", "parent": null},
+        {"id": ALIAS, "root": "/weights/qwen", "parent": null},
+        {"id": "adapter", "root": "/weights/adapter", "parent": MODEL}
+    ]))
+    .await;
     let discovery = tempfile::tempdir().unwrap();
     let (mut child, _logs) = start_sidecar(&upstream.url, selected, discovery.path());
     let (runtime, drt) = common::runtime(discovery.path()).await;
     let endpoint = common::endpoint(&drt);
     let router = common::router(&endpoint).await;
+    let cards = drt
+        .discovery()
+        .list(DiscoveryQuery::AllModels)
+        .await
+        .unwrap();
+    assert_eq!(cards.len(), 1);
+    let card: ModelDeploymentCard = cards[0].deserialize_model().unwrap();
+    assert_eq!(card.display_name, primary);
+    assert_eq!(card.aliases, aliases);
+    for model in std::iter::once(primary).chain(aliases.iter().copied()) {
+        exercise_committed_turn(&router, &mut upstream, model, outcome).await;
+    }
+
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(wait_for_exit(&mut child).await.success());
+    runtime.shutdown();
+}
+
+async fn exercise_committed_turn(
+    router: &common::RealtimeRouter,
+    upstream: &mut common::Upstream,
+    model: &str,
+    outcome: Finish,
+) {
     let (input, receiver) = tokio::sync::mpsc::channel(4);
-    input.send(common::session_update()).await.unwrap();
+    input.send(common::session_update(model)).await.unwrap();
     let mut output = tokio::time::timeout(
         DEADLINE,
         router.generate(Context::new(RequestStream::new(
@@ -168,10 +210,16 @@ async fn exercise_committed_turn(outcome: Finish, models: &[&str], selected: Opt
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        updated.data.unwrap(),
-        RealtimeServerEvent::SessionUpdated(_)
-    ));
+    let RealtimeServerEvent::SessionUpdated(updated) = updated.data.unwrap() else {
+        panic!("expected session.updated");
+    };
+    assert_eq!(
+        serde_json::to_value(updated)
+            .unwrap()
+            .pointer("/session/audio/input/transcription/model")
+            .and_then(Value::as_str),
+        Some(model)
+    );
     input
         .send(json!({"type": "input_audio_buffer.append",
             "audio": BASE64_STANDARD.encode(vec![0u8; 9600])}))
@@ -207,7 +255,8 @@ async fn exercise_committed_turn(outcome: Finish, models: &[&str], selected: Opt
             panic!("expected commit acknowledgement");
         };
         assert_eq!(ack.item_id, item_id);
-        let finish = upstream.commits.recv().await.unwrap();
+        let (upstream_model, finish) = upstream.commits.recv().await.unwrap();
+        assert_eq!(upstream_model, model);
         match outcome {
             Finish::Complete => {
                 input
@@ -258,16 +307,4 @@ async fn exercise_committed_turn(outcome: Finish, models: &[&str], selected: Opt
     assert!(
         matches!(response.data, Some(RealtimeServerEvent::Error(e)) if e.error.event_id.as_deref() == Some("after-terminal"))
     );
-    drop(input);
-    drop(output);
-
-    assert!(
-        Command::new("kill")
-            .args(["-TERM", &child.0.id().to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(wait_for_exit(&mut child).await.success());
-    runtime.shutdown();
 }

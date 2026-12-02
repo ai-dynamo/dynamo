@@ -26,23 +26,25 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::task::AbortOnDropHandle;
 
 pub const MODEL: &str = "Qwen/Qwen3-ASR-0.6B";
+pub const ALIAS: &str = "asr-local-alias";
 pub const DEADLINE: Duration = Duration::from_secs(30);
+
+type Committed = (String, oneshot::Sender<Finish>);
 
 pub struct Upstream {
     pub url: String,
-    pub commits: mpsc::Receiver<oneshot::Sender<Finish>>,
+    pub commits: mpsc::Receiver<Committed>,
     _task: AbortOnDropHandle<()>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum Finish {
     Complete,
     Disconnect,
 }
 
-pub async fn start_upstream(model_ids: &[&str]) -> Upstream {
+pub async fn start_upstream(models: Value) -> Upstream {
     let (tx, commits) = mpsc::channel(1);
-    let models: Vec<_> = model_ids.iter().map(|id| json!({"id": id})).collect();
     let app = Router::new()
         .route(
             "/v1/models",
@@ -63,11 +65,11 @@ pub async fn start_upstream(model_ids: &[&str]) -> Upstream {
 }
 
 async fn upstream(
-    State(commits): State<mpsc::Sender<oneshot::Sender<Finish>>>,
+    State(commits): State<mpsc::Sender<Committed>>,
     Query(query): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> axum::response::Response {
-    assert_eq!(query.get("model").map(String::as_str), Some(MODEL));
+    let model = query["model"].clone();
     ws.on_upgrade(move |mut socket| async move {
         socket
             .send(Message::Text(
@@ -80,7 +82,7 @@ async fn upstream(
         // vLLM starts generation on a non-final commit after model selection.
         // It cannot produce a delta from an append alone.
         for (index, expected) in [
-            json!({"type": "session.update", "model": MODEL}),
+            json!({"type": "session.update", "model": model}),
             json!({"type": "input_audio_buffer.commit", "final": false}),
         ]
         .into_iter()
@@ -109,7 +111,7 @@ async fn upstream(
                 Some("input_audio_buffer.commit") if request["final"] == true => {
                     assert_eq!(pcm_bytes, 6_400, "200 ms of 16 kHz PCM16");
                     let (finish, outcome) = oneshot::channel();
-                    commits.send(finish).await.unwrap();
+                    commits.send((model.clone(), finish)).await.unwrap();
                     if !matches!(outcome.await, Ok(Finish::Complete)) {
                         return;
                     }
@@ -144,7 +146,9 @@ pub fn endpoint(drt: &DistributedRuntime) -> Endpoint {
         .endpoint("generate")
 }
 
-pub async fn router(endpoint: &Endpoint) -> PushRouter<Value, Annotated<RealtimeServerEvent>> {
+pub type RealtimeRouter = PushRouter<Value, Annotated<RealtimeServerEvent>>;
+
+pub async fn router(endpoint: &Endpoint) -> RealtimeRouter {
     let client = endpoint.client().await.unwrap();
     tokio::time::timeout(DEADLINE, client.wait_for_instances())
         .await
@@ -159,11 +163,11 @@ pub async fn router(endpoint: &Endpoint) -> PushRouter<Value, Annotated<Realtime
     .unwrap()
 }
 
-pub fn session_update() -> Value {
+pub fn session_update(model: &str) -> Value {
     json!({"type": "session.update", "session": {
         "type": "transcription", "audio": {"input": {
             "format": {"type": "audio/pcm", "rate": 24000},
-            "transcription": {"model": MODEL, "language": "en"}, "turn_detection": null
+            "transcription": {"model": model, "language": "en"}, "turn_detection": null
         }}
     }})
 }

@@ -47,7 +47,7 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Clone, Debug)]
 pub struct AsrOptions {
     pub http_endpoint: HttpEndpoint,
-    /// Select a served model when the catalog advertises multiple IDs.
+    /// Restrict discovery to this served model ID. By default, publish the base model and aliases.
     pub model: Option<String>,
 }
 
@@ -61,7 +61,7 @@ impl AsrOptions {
 }
 
 pub struct AsrEngine {
-    model: String,
+    model_config: Arc<EngineConfig>,
     websocket_url: Url,
     connector: Connector,
     shutdown: CancellationToken,
@@ -85,17 +85,16 @@ impl AsrEngine {
         } else {
             Connector::Plain
         };
-        let model = catalog::resolve_model(
+        let model_config = catalog::resolve_model(
             &format!("{base_url}/v1/models"),
             options.model.as_deref(),
             &connector,
         )
         .await?;
-        url.query_pairs_mut().append_pair("model", &model);
-        let mut probe = open_socket(&url, connector.clone()).await?;
+        let mut probe = open_socket(url.clone(), &model_config.model, connector.clone()).await?;
         let _ = tokio::time::timeout(Duration::from_secs(1), probe.close(None)).await;
         Ok(Self {
-            model,
+            model_config: Arc::new(model_config),
             websocket_url: url,
             connector,
             shutdown: CancellationToken::new(),
@@ -107,11 +106,7 @@ impl AsrEngine {
 #[async_trait::async_trait]
 impl BidirectionalEngine for AsrEngine {
     async fn start(&self, _: u64) -> Result<EngineConfig, DynamoError> {
-        Ok(EngineConfig {
-            model: self.model.clone(),
-            served_model_name: Some(self.model.clone()),
-            ..Default::default()
-        })
+        Ok((*self.model_config).clone())
     }
 
     async fn generate(
@@ -121,9 +116,9 @@ impl BidirectionalEngine for AsrEngine {
     ) -> Result<BoxStream<'static, Result<Value, DynamoError>>, DynamoError> {
         let shutdown = self.shutdown.clone();
         let (output, mut responses) = mpsc::channel(OUTPUT_EVENTS);
-        let (url, model, connector) = (
+        let (url, model_config, connector) = (
             self.websocket_url.clone(),
-            self.model.clone(),
+            self.model_config.clone(),
             self.connector.clone(),
         );
         let task = self.tasks.spawn(async move {
@@ -132,7 +127,7 @@ impl BidirectionalEngine for AsrEngine {
                 _ = ctx.stopped() => Ok(()),
                 _ = ctx.killed() => Ok(()),
                 _ = output.closed() => Ok(()),
-                result = session(url, model, connector, requests, &output) => result,
+                result = session(url, &model_config, connector, requests, &output) => result,
             }
         });
         Ok(Box::pin(async_stream::try_stream! {
@@ -169,7 +164,7 @@ struct Input {
 
 async fn session(
     url: Url,
-    model: String,
+    model_config: &EngineConfig,
     connector: Connector,
     mut requests: BoxStream<'static, Value>,
     output: &mpsc::Sender<Value>,
@@ -178,10 +173,13 @@ async fn session(
         .await
         .map_err(|_| connection_timeout("waiting for ASR session.update"))?
         .ok_or_else(|| invalid_argument("ASR requires session.update before audio"))?;
-    if let Err(error) = validate_session(&first, &model) {
-        emit(output, error_event(error, first["event_id"].as_str())).await?;
-        return reject_remaining(&mut requests, output).await;
-    }
+    let model = match validate_session(&first, model_config) {
+        Ok(model) => model,
+        Err(error) => {
+            emit(output, error_event(error, first["event_id"].as_str())).await?;
+            return reject_remaining(&mut requests, output).await;
+        }
+    };
     // Echo only supported configuration, never arbitrary null-valued fields
     // or other payload supplied by a raw caller.
     emit(output, event("session.updated", json!({"session": {
@@ -314,7 +312,7 @@ fn accept_input(request: &Value, input: &Input) -> Result<(), DynamoError> {
 
 async fn upstream(
     url: Url,
-    model: String,
+    model: &str,
     connector: Connector,
     input: Arc<Input>,
     output: &mpsc::Sender<Value>,
@@ -328,7 +326,7 @@ async fn upstream(
         }
         changed.await;
     }
-    let mut socket = open_socket(&url, connector).await?;
+    let mut socket = open_socket(url, model, connector).await?;
     send(
         &mut socket,
         json!({"type": "session.update", "model": model}),
@@ -348,9 +346,11 @@ async fn upstream(
 }
 
 async fn open_socket(
-    url: &Url,
+    mut url: Url,
+    model: &str,
     connector: Connector,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, DynamoError> {
+    url.query_pairs_mut().append_pair("model", model);
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_EVENT_BYTES))
         .max_frame_size(Some(MAX_EVENT_BYTES));
@@ -557,7 +557,7 @@ fn allowed(value: &Value, fields: &[&str]) -> Result<(), DynamoError> {
     Ok(())
 }
 
-fn validate_session(request: &Value, model: &str) -> Result<(), DynamoError> {
+fn validate_session<'a>(request: &Value, models: &'a EngineConfig) -> Result<&'a str, DynamoError> {
     allowed(request, &["type", "event_id", "session"])?;
     let session = &request["session"];
     allowed(session, &["type", "audio"])?;
@@ -577,7 +577,6 @@ fn validate_session(request: &Value, model: &str) -> Result<(), DynamoError> {
     allowed(transcription, &["model", "language", "prompt"])?;
     if request["type"] != "session.update"
         || session["type"] != "transcription"
-        || transcription["model"] != model
         || input["format"]["type"] != "audio/pcm"
         || input["format"]["rate"] != OPENAI_PCM_RATE
     {
@@ -596,7 +595,11 @@ fn validate_session(request: &Value, model: &str) -> Result<(), DynamoError> {
             "ASR supports only the default language hint, no prompt/noise reduction, and manual turn detection",
         ));
     }
-    Ok(())
+    std::iter::once(&models.model)
+        .chain(&models.model_aliases)
+        .map(String::as_str)
+        .find(|name| Some(*name) == transcription["model"].as_str())
+        .ok_or_else(|| invalid_argument("ASR requires a transcription model served by this worker"))
 }
 
 fn tls_connector() -> Result<Connector, DynamoError> {
@@ -679,7 +682,15 @@ mod tests {
                 "turn_detection": null, "noise_reduction": null
             }}
         }});
-        validate_session(&session, "model").unwrap();
+        let models = EngineConfig {
+            model: "model".into(),
+            model_aliases: vec!["alias".into()],
+            ..Default::default()
+        };
+        assert_eq!(validate_session(&session, &models).unwrap(), "model");
+        let mut aliased = session.clone();
+        aliased["session"]["audio"]["input"]["transcription"]["model"] = json!("alias");
+        assert_eq!(validate_session(&aliased, &models).unwrap(), "alias");
         for (path, value) in [
             ("/session/audio/input/format/rate", json!(16000)),
             ("/session/audio/input/transcription/model", json!("other")),
@@ -691,11 +702,11 @@ mod tests {
         ] {
             let mut invalid = session.clone();
             *invalid.pointer_mut(path).unwrap() = value;
-            assert!(validate_session(&invalid, "model").is_err(), "{path}");
+            assert!(validate_session(&invalid, &models).is_err(), "{path}");
         }
         let mut invalid = session;
         invalid["session"]["include"] = json!(["item.input_audio_transcription.logprobs"]);
-        assert!(validate_session(&invalid, "model").is_err());
+        assert!(validate_session(&invalid, &models).is_err());
     }
 
     #[test]

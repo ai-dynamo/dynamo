@@ -29,7 +29,7 @@ vllm serve Qwen/Qwen3-ASR-0.6B --port 8001 \
 dynamo-vllm-sidecar --endpoint-types realtime --vllm-http-endpoint http://127.0.0.1:8001
 ```
 
-The sidecar discovers the model from vLLM. If vLLM advertises multiple IDs, select one with `--model <id>`.
+The sidecar registers a base model and its vLLM aliases. Use `--model <id>` to expose just one name or to select a model when the catalog is ambiguous.
 Each connection accepts one manually committed utterance of up to 60 seconds of mono 24 kHz PCM16 audio. See the [transcription client](../../examples/backends/vllm/launch/realtime_audio_client.py).
 
 ## SGLang
