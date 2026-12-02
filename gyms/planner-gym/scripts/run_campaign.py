@@ -20,6 +20,7 @@ import yaml
 
 GYM = Path(__file__).resolve().parents[1]
 CPU_PLANNERS = ("mpc", "planner", "keda", "reactive", "static")
+PLANNER_CONFIG_COPY = "dynamo-planner-config.json"
 
 
 def invoke(script, *arguments):
@@ -98,8 +99,21 @@ def run_cpu(workspace, policy_path):
     directory = workspace / "cpu"
     plan = directory / "plan.json"
     if not plan.exists():
+        from prepare_comparison import load_planner_configs, planner_config_path
+
         policy = yaml.safe_load(policy_path.read_text())
         policy["planners"] = list(CPU_PLANNERS)
+        # Checked before anything is written to the workspace, so that an
+        # error names the file the user wrote and not the workspace copy.
+        load_planner_configs(policy, policy_path.parent)
+        source = planner_config_path(policy, policy_path.parent)
+        if source is not None:
+            # The policy copy names the per-case file relative to itself, so
+            # the file is copied next to it, under one fixed name.
+            target = workspace / PLANNER_CONFIG_COPY
+            if not (target.exists() and source.samefile(target)):
+                shutil.copyfile(source, target)
+            policy["dynamo_planner_config"] = PLANNER_CONFIG_COPY
         selected = workspace / "cpu-policy.yaml"
         selected.write_text(yaml.safe_dump(policy, sort_keys=False))
         invoke(

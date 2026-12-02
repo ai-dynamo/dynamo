@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check dispatch without building a runtime, submitting jobs or running replay."""
 
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import run_campaign as campaign
@@ -67,3 +69,166 @@ def test_status_does_not_initialize_runtime(entrypoint):
     invoke, runtime, _ = entrypoint
     invoke("status")
     runtime.assert_not_called()
+
+
+def fake_prepare(monkeypatch):
+    """Replace the child scripts; return the policy paths given to preparation."""
+    prepared = []
+
+    def invoke(script, *arguments):
+        if script != "scripts/prepare_comparison.py":
+            return
+        _, policy_path, _, output = arguments
+        prepared.append(policy_path)
+        jobs = [{"planner": p} for p in campaign.CPU_PLANNERS for _ in range(60)]
+        output.mkdir()
+        (output / "plan.json").write_text(json.dumps({"jobs": jobs}))
+
+    monkeypatch.setattr(campaign, "invoke", invoke)
+    return prepared
+
+
+def test_cpu_policy_copy_resolves_the_per_case_file(monkeypatch, tmp_path):
+    import prepare_comparison as prepare
+
+    source = campaign.GYM / "configs/60traces/comparison.yaml"
+    prepared = fake_prepare(monkeypatch)
+    campaign.run_cpu(tmp_path, source)
+
+    (policy_path,) = prepared
+    assert policy_path == tmp_path / "cpu-policy.yaml"
+    policy = yaml.safe_load(policy_path.read_text())
+    original = yaml.safe_load(source.read_text())
+    assert policy["dynamo_planner_config"] == campaign.PLANNER_CONFIG_COPY
+    cases = prepare.load_planner_configs(policy, policy_path.parent)
+    assert len(cases) == 60
+    assert cases == prepare.load_planner_configs(original, source.parent)
+
+
+PER_CASE = '{"schema_version": 1, "cases": {}}'
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["by-case.json", "cases/by-case.json", "cpu-policy.yaml"],
+    ids=["other_name", "subdirectory", "name_of_the_policy_copy"],
+)
+def test_cpu_policy_copies_the_per_case_file_under_one_name(
+    monkeypatch, tmp_path, name
+):
+    policy_path = tmp_path / "policy/policy.yaml"
+    (policy_path.parent / name).parent.mkdir(parents=True, exist_ok=True)
+    (policy_path.parent / name).write_text(PER_CASE)
+    policy_path.write_text(yaml.safe_dump({"dynamo_planner_config": name}))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    fake_prepare(monkeypatch)
+
+    campaign.run_cpu(workspace, policy_path)
+
+    policy = yaml.safe_load((workspace / "cpu-policy.yaml").read_text())
+    assert policy["dynamo_planner_config"] == campaign.PLANNER_CONFIG_COPY
+    assert policy["planners"] == list(campaign.CPU_PLANNERS)
+    assert (workspace / campaign.PLANNER_CONFIG_COPY).read_text() == PER_CASE
+    assert sorted(path.name for path in workspace.iterdir()) == [
+        "cpu",
+        "cpu-policy.yaml",
+        campaign.PLANNER_CONFIG_COPY,
+    ]
+
+
+def test_cpu_policy_in_the_workspace_keeps_its_per_case_file(monkeypatch, tmp_path):
+    per_case = tmp_path / campaign.PLANNER_CONFIG_COPY
+    per_case.write_text(PER_CASE)
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(
+        yaml.safe_dump({"dynamo_planner_config": campaign.PLANNER_CONFIG_COPY})
+    )
+    fake_prepare(monkeypatch)
+
+    campaign.run_cpu(tmp_path, policy_path)
+
+    assert per_case.read_text() == PER_CASE
+    policy = yaml.safe_load((tmp_path / "cpu-policy.yaml").read_text())
+    assert policy["dynamo_planner_config"] == campaign.PLANNER_CONFIG_COPY
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory"])
+def test_cpu_policy_needs_a_regular_per_case_file(monkeypatch, tmp_path, kind):
+    policy_path = tmp_path / "policy/policy.yaml"
+    policy_path.parent.mkdir()
+    policy_path.write_text(yaml.safe_dump({"dynamo_planner_config": "by-case.json"}))
+    if kind == "directory":
+        (policy_path.parent / "by-case.json").mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    invoke = Mock()
+    monkeypatch.setattr(campaign, "invoke", invoke)
+
+    with pytest.raises(ValueError, match="dynamo_planner_config: not a file: .*by-"):
+        campaign.run_cpu(workspace, policy_path)
+
+    invoke.assert_not_called()
+    assert list(workspace.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["{outside}", "../by-case.json", "cases/../../by-case.json", 3, ""],
+    ids=["absolute", "parent", "parent_inside", "number", "empty"],
+)
+def test_cpu_policy_rejects_a_per_case_file_outside_its_directory(
+    monkeypatch, tmp_path, name
+):
+    outside = tmp_path / "by-case.json"
+    outside.write_text('{"schema_version": 1, "cases": {}}')
+    if name == "{outside}":
+        name = str(outside)
+    policy_path = tmp_path / "policy/policy.yaml"
+    policy_path.parent.mkdir()
+    policy_path.write_text(yaml.safe_dump({"dynamo_planner_config": name}))
+    workspace = tmp_path / "policy/workspace"
+    workspace.mkdir()
+    invoke = Mock()
+    monkeypatch.setattr(campaign, "invoke", invoke)
+
+    with pytest.raises(ValueError, match="dynamo_planner_config must be a file path"):
+        campaign.run_cpu(workspace, policy_path)
+
+    invoke.assert_not_called()
+    assert list(workspace.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("{", "not valid JSON"),
+        ('{"schema_version": 2, "cases": {}}', "schema_version must be 1"),
+        ('{"schema_version": 1, "cases": []}', 'expected a mapping "cases"'),
+        (
+            '{"schema_version": 1, "cases": {"A-HT-S01": {"min_endpoint": 2}}}',
+            "A-HT-S01: keys set by the runner or the resource policy",
+        ),
+    ],
+    ids=["not_json", "schema_version", "cases_not_a_mapping", "reserved_key"],
+)
+def test_cpu_policy_error_names_the_per_case_file_the_user_wrote(
+    monkeypatch, tmp_path, text, message
+):
+    policy_path = tmp_path / "policy/policy.yaml"
+    policy_path.parent.mkdir()
+    per_case = policy_path.parent / "by-case.json"
+    per_case.write_text(text)
+    policy_path.write_text(yaml.safe_dump({"dynamo_planner_config": "by-case.json"}))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    invoke = Mock()
+    monkeypatch.setattr(campaign, "invoke", invoke)
+
+    with pytest.raises(ValueError) as caught:
+        campaign.run_cpu(workspace, policy_path)
+
+    assert str(caught.value).startswith(f"{per_case}: ")
+    assert message in str(caught.value)
+    invoke.assert_not_called()
+    assert list(workspace.iterdir()) == []

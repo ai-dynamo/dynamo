@@ -2,7 +2,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise the four engine layouts on a tiny synthetic trace, outside benchmark results."""
+"""Exercise the four engine layouts on a tiny synthetic trace, outside benchmark results.
+
+Dynamo runs with the gym's defaults for Dynamo (match_runner._sim_planner_config):
+the per-case planner_config of the comparison is not applied.
+"""
 
 from __future__ import annotations
 
