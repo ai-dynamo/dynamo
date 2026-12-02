@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Test-only dependencies — installed in test and dev containers, NOT in runtime.
-# A cap that only one framework needs goes in container/deps/<framework>/test-constraints.txt.
+# The test and dev installs keep the base image's huggingface-hub and protobuf versions.
 
 # For deploy/utils async file IO used by deploy tests and profiler deployment helpers
 aiofiles<=25.1.0
