@@ -692,6 +692,11 @@ fn resolve_tracking_model_name(
 }
 
 impl KvRouter {
+    /// Builds a router that publishes no scheduler load. It starts no scheduler-load publisher,
+    /// so `DYN_SERVING_LOAD_PUBLISH` has no effect on it and the Pool Relay sees no load from it.
+    /// The model manager in `dynamo-discovery` owns that publisher and passes it to
+    /// [`Self::new_with_worker_role_and_scheduler_load`]; a host that needs the load published
+    /// builds its routers through the model manager.
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
         endpoint: Endpoint,
@@ -727,6 +732,7 @@ impl KvRouter {
         .await
     }
 
+    /// [`Self::new`] for a worker role. Like it, this starts no scheduler-load publisher.
     #[allow(clippy::too_many_arguments)]
     pub async fn new_with_worker_role(
         endpoint: Endpoint,
