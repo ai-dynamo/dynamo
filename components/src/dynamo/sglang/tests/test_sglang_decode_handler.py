@@ -12,8 +12,6 @@ from unittest.mock import AsyncMock, Mock, create_autospec
 import pytest
 from pydantic import ValidationError
 from sglang.srt.managers.io_struct import GenerateReqInput
-from sglang.srt.sampling.sampling_params import SamplingParams as SglangSamplingParams
-from sglang.srt.sampling.watermarking.core import resolve_watermark_request
 
 from dynamo.common.constants import DisaggregationMode
 from dynamo.common.http.url_validator import UrlValidationError
@@ -1945,6 +1943,11 @@ def test_build_sampling_params_forwards_request_watermarking(
             "stop_conditions": {"max_tokens": 8},
         }
 
+    # Imported here: marker-only collection stubs just part of sglang.
+    from sglang.srt.sampling.sampling_params import (
+        SamplingParams as SglangSamplingParams,
+    )
+
     sampling_params = handler._build_sampling_params(request)
 
     assert "watermarking" not in sampling_params
@@ -2015,6 +2018,12 @@ def test_sglang_resolves_request_watermark_policy(
     default_enabled, enforce_all, watermarking, expected
 ):
     """Pin the SGLang policy the mapped `watermark` object relies on."""
+    # Imported here: marker-only collection stubs just part of sglang.
+    from sglang.srt.sampling.sampling_params import (
+        SamplingParams as SglangSamplingParams,
+    )
+    from sglang.srt.sampling.watermarking.core import resolve_watermark_request
+
     params = _sampling_option_params({"watermarking": watermarking})
     request = SglangSamplingParams(watermark=params.get("watermark")).watermark
     resolve = functools.partial(

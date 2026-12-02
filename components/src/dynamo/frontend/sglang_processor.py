@@ -658,6 +658,25 @@ def _build_dynamo_preproc(
         {int(k): float(v) for k, v in logit_bias.items()} if logit_bias else None
     )
 
+    sampling_options: dict[str, Any] = {
+        "n": request.get("n", 1),
+        "presence_penalty": request.get("presence_penalty", 0.0),
+        "frequency_penalty": request.get("frequency_penalty", 0.0),
+        "repetition_penalty": request.get("repetition_penalty", 1.0),
+        "temperature": request.get("temperature", 1.0),
+        "top_p": request.get("top_p", 1.0),
+        # SGLang uses -1 for "disabled", OpenAI/vLLM use 0
+        "top_k": request.get("top_k", 0) or -1,
+        "min_p": request.get("min_p", 0.0),
+        "seed": request.get("seed"),
+        "logit_bias": logit_bias,
+        "guided_decoding": guided_decoding,
+    }
+    # The frontend has validated `watermarking` as an optional boolean.
+    # Forward an explicit value; omission or null keeps the engine policy.
+    if (watermarking := request.get("watermarking")) is not None:
+        sampling_options["watermarking"] = watermarking
+
     preproc = {
         "model": model_name,
         "token_ids": prompt_token_ids,
@@ -670,20 +689,7 @@ def _build_dynamo_preproc(
             "ignore_eos": request.get("ignore_eos", False),
             "max_thinking_tokens": thinking_token_budget,
         },
-        "sampling_options": {
-            "n": request.get("n", 1),
-            "presence_penalty": request.get("presence_penalty", 0.0),
-            "frequency_penalty": request.get("frequency_penalty", 0.0),
-            "repetition_penalty": request.get("repetition_penalty", 1.0),
-            "temperature": request.get("temperature", 1.0),
-            "top_p": request.get("top_p", 1.0),
-            # SGLang uses -1 for "disabled", OpenAI/vLLM use 0
-            "top_k": request.get("top_k", 0) or -1,
-            "min_p": request.get("min_p", 0.0),
-            "seed": request.get("seed"),
-            "logit_bias": logit_bias,
-            "guided_decoding": guided_decoding,
-        },
+        "sampling_options": sampling_options,
         "output_options": {
             "logprobs": _request_logprobs_count(request),
             "prompt_logprobs": (
@@ -704,10 +710,6 @@ def _build_dynamo_preproc(
         "annotations": [],
         "routing": routing,
     }
-    # The frontend has validated `watermarking` as an optional boolean.
-    # Forward an explicit value; omission or null keeps the engine policy.
-    if (watermarking := request.get("watermarking")) is not None:
-        preproc["sampling_options"]["watermarking"] = watermarking
 
     try:
         # Forward multimodal URLs so the backend handler can load the media.
