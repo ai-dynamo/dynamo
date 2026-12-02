@@ -353,9 +353,8 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
 {% endif %}
 
 {% if device == "xpu" %}
-# The vllm-openai-xpu base already ships every package below. --no-upgrade keeps
-# them at the base versions that the licenses stage subtracts by exact
-# (name, version); an upgrade (e.g. LGPL libsndfile1) would fail the policy gate.
+# --no-upgrade keeps these base-image packages at the versions the licenses stage
+# subtracts by exact version; an upgrade (e.g. LGPL libsndfile1) fails the policy gate.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends --no-upgrade --fix-missing \
     #ffmpeg \
