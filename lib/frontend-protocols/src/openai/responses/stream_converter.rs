@@ -8,6 +8,12 @@
 //! `response.content_part.added` -> N x `response.output_text.delta` ->
 //! `response.output_text.done` -> `response.content_part.done` ->
 //! `response.output_item.done` -> `response.completed`
+//!
+//! The `reasoning.summary` request option enables raw `reasoning_text` events and
+//! reasoning items with an empty summary. A parser can supply message phases.
+//! Otherwise text closed by a tool call or by resumed reasoning with callable
+//! tools is commentary. Text open at the end is the final answer. Inferred
+//! phases first appear on the completed message.
 
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,14 +40,14 @@ use serde::{
 };
 use uuid::Uuid;
 
-use dynamo_protocols::types::{ChatChoiceStream, ChatCompletionMessageContent, FinishReason};
+use dynamo_protocols::types::{ChatChoiceStream, FinishReason};
 
 use super::{
     ResponseParams, chat_logprobs_to_output_text, output_text_logprobs_to_events,
     responses_incomplete_reason, tool_call_item_id,
 };
 use crate::anthropic::types::backend_id_occurrence;
-use crate::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+use crate::openai::chat_completions::{DeltaContent, NvCreateChatCompletionStreamResponse};
 use crate::unified::ResponsesContext;
 
 /// State machine that converts a chat completion stream into Responses API events.
@@ -65,6 +71,7 @@ pub struct ResponseStreamConverter {
     message_output_index: u32,
     message_output_status: Option<OutputStatus>,
     accumulated_text: String,
+    // Set by a parser's message boundary, or when an undelimited message closes.
     message_phase: Option<MessagePhase>,
     closed_messages: Vec<(u32, OutputMessage)>,
     custom_tool_error: Option<String>,
@@ -90,13 +97,18 @@ pub struct ResponseStreamConverter {
     // The message as published in `output_item.done`, reused for the closed
     // list and the terminal response instead of rebuilding its scores.
     finished_message: Option<OutputMessage>,
-    // Ordered reasoning spans separated by visible output or tool calls.
+    // Ordered reasoning spans; a new item opens when reasoning resumes after
+    // a tool call or text.
     reasoning_items: Vec<ReasoningState>,
     active_reasoning_index: Option<usize>,
+    // The terminal interruption belongs to this item even though it is omitted.
+    omitted_terminal_item: Option<OmittedTerminalItem>,
     // Function call tracking
     function_call_items: Vec<FunctionCallState>,
     keep_parser_confirmed: bool,
     parser_confirmed: HashSet<usize>,
+    // Filtered calls keep their identity across continuation deltas.
+    filtered_tool_call_indexes: HashSet<u32>,
     // Hold custom calls and following tool headers until a completion boundary,
     // so dropping a partial custom input cannot leave an item or an index gap.
     deferred_tool_calls: Vec<usize>,
@@ -107,6 +119,11 @@ pub struct ResponseStreamConverter {
     // The backend ended with a terminal reason that is not success-like.
     incomplete_reason: Option<&'static str>,
     terminal_failure_emitted: bool,
+}
+
+enum OmittedTerminalItem {
+    Reasoning,
+    ParallelToolCall,
 }
 
 struct ReasoningState {
@@ -205,9 +222,11 @@ impl ResponseStreamConverter {
             finished_message: None,
             reasoning_items: Vec::new(),
             active_reasoning_index: None,
+            omitted_terminal_item: None,
             function_call_items: Vec::new(),
             keep_parser_confirmed: false,
             parser_confirmed: HashSet::new(),
+            filtered_tool_call_indexes: HashSet::new(),
             deferred_tool_calls: Vec::new(),
             next_output_index: 0,
             usage: None,
@@ -233,15 +252,11 @@ impl ResponseStreamConverter {
     }
 
     fn start_message(&mut self, events: &mut Vec<Result<Event, anyhow::Error>>) {
+        self.omitted_terminal_item = None;
         self.append_active_reasoning_done_events(events, OutputStatus::Completed);
         if !self.message_started {
-            if !self.deferred_tool_calls.is_empty() {
-                self.append_pending_function_call_done_events(
-                    events,
-                    OutputStatus::Completed,
-                    false,
-                );
-            }
+            // Text or a refusal after tool calls proves those calls completed.
+            self.append_pending_function_call_done_events(events, OutputStatus::Completed, false);
             self.message_started = true;
             self.message_output_index = self.next_output_index;
             self.next_output_index += 1;
@@ -267,26 +282,17 @@ impl ResponseStreamConverter {
     /// content (buffered parser output, the hidden EOS) takes the class of the
     /// next content chunk, or of the last one when the stream ends, except on a
     /// message-end chunk, whose scores belong to the message that ends.
-    fn queue_choice_logprobs(&mut self, choice: &ChatChoiceStream, end_boundary: bool) {
+    fn queue_choice_logprobs(
+        &mut self,
+        choice: &ChatChoiceStream,
+        content: DeltaContent<'_>,
+        end_boundary: bool,
+    ) {
         if !self.params.logprobs_requested() {
             return;
         }
-        let delta = &choice.delta;
-        let has_text = matches!(
-            delta.content.as_ref(),
-            Some(ChatCompletionMessageContent::Text(text)) if !text.is_empty()
-        );
-        let hidden = !has_text
-            && (delta
-                .reasoning_content
-                .as_deref()
-                .is_some_and(|text| !text.is_empty())
-                || delta
-                    .tool_calls
-                    .as_ref()
-                    .is_some_and(|calls| !calls.is_empty()));
         // Known-hidden scores are dropped before any projection is built.
-        if hidden {
+        if content.scores_hidden() {
             self.resolve_unclassified_logprobs(true);
             return;
         }
@@ -296,7 +302,7 @@ impl ResponseStreamConverter {
             .and_then(|lp| lp.content.as_deref())
             .map(chat_logprobs_to_output_text)
             .unwrap_or_default();
-        if has_text {
+        if content.text.is_some() {
             self.resolve_unclassified_logprobs(false);
             self.pending_logprobs.extend(own);
         } else if end_boundary {
@@ -344,16 +350,35 @@ impl ResponseStreamConverter {
         reasoning: &str,
         events: &mut Vec<Result<Event, anyhow::Error>>,
     ) {
+        if matches!(
+            self.omitted_terminal_item,
+            Some(OmittedTerminalItem::Reasoning)
+        ) {
+            return;
+        }
+        self.omitted_terminal_item = None;
         let state_index = match self.active_reasoning_index {
             Some(state_index) => state_index,
             None => {
-                // Resumed reasoning proves pending tool calls completed, even if
-                // this chunk reports that the new reasoning exhausted the budget.
+                // Resumed reasoning proves the open message and pending tool calls
+                // reached a boundary. Keep undelimited text together if there
+                // will be no intervening reasoning item or distinct phase.
+                if let Some(phase) = self
+                    .params
+                    .phase_on_reasoning_boundary(self.message_phase, &self.tool_names)
+                {
+                    self.close_current_message_as(events, phase);
+                }
                 self.append_pending_function_call_done_events(
                     events,
                     OutputStatus::Completed,
                     false,
                 );
+
+                if !self.reasoning_output_enabled {
+                    self.omitted_terminal_item = Some(OmittedTerminalItem::Reasoning);
+                    return;
+                }
 
                 let output_index = self.next_output_index;
                 self.next_output_index += 1;
@@ -648,18 +673,23 @@ impl ResponseStreamConverter {
         {
             self.incomplete_reason = Some(reason);
         }
-        // A visible boundary may arrive with the last argument fragment. Merge
-        // buffered bytes first, so a completed call is not mistaken for a cut tail.
+        let contents = || {
+            chunk
+                .inner
+                .choices
+                .iter()
+                .map(|choice| DeltaContent::new(&choice.delta))
+        };
+        // A boundary may arrive with the last fragment of an existing call.
+        // Flush that fragment before publishing the call's completion.
         let boundary_can_flush = matches!(
             &chunk.message_boundary,
             Some(super::super::chat_completions::MessageBoundary::Start(_))
-        ) || chunk.inner.choices.iter().any(|choice| {
-            matches!(choice.delta.content.as_ref(), Some(ChatCompletionMessageContent::Text(text)) if !text.is_empty())
-                || choice.delta.refusal.as_deref().is_some_and(|text| !text.is_empty())
-                || choice.delta.reasoning_content.as_deref().is_some_and(|text| !text.is_empty())
+        ) || contents().any(|content| {
+            content.text.is_some() || content.refusal.is_some() || content.reasoning.is_some()
         });
         let mut merged_arguments = HashSet::new();
-        if boundary_can_flush && !self.deferred_tool_calls.is_empty() {
+        if boundary_can_flush && !self.function_call_items.is_empty() {
             for choice in &chunk.inner.choices {
                 for call in choice.delta.tool_calls.iter().flatten() {
                     if self.params.parallel_tool_calls == Some(false) && call.index > 0 {
@@ -672,41 +702,30 @@ impl ResponseStreamConverter {
                     {
                         state.call_id.clone_from(id);
                     }
-                    if let Some(state) = self.function_call_items.get_mut(call.index as usize)
-                        && state.deferred
+                    let call_index = call.index as usize;
+                    if let Some(state) = self.function_call_items.get_mut(call_index)
+                        && state.output_status.is_none()
+                        && (state.started || state.deferred)
                         && let Some(arguments) =
                             call.function.as_ref().and_then(|f| f.arguments.as_ref())
                     {
                         state.accumulated_args.push_str(arguments);
                         state.pending_arg_deltas.push(arguments.clone());
                         merged_arguments.insert((choice.index, call.index));
+                        if state.started {
+                            self.append_function_call_delta_events(call_index, events);
+                        }
                     }
                 }
             }
         }
         // A message whose close was deferred for trailing scores closes before
         // anything that belongs to the next item arrives.
-        let chunk_has_text = chunk.inner.choices.iter().any(|choice| {
-            matches!(choice.delta.content.as_ref(), Some(ChatCompletionMessageContent::Text(text)) if !text.is_empty())
-        });
+        let chunk_has_text = contents().any(|content| content.text.is_some());
+        let chunk_has_reasoning = contents().any(|content| content.reasoning.is_some());
         let chunk_has_content = chunk_has_text
-            || chunk.inner.choices.iter().any(|choice| {
-                choice
-                    .delta
-                    .refusal
-                    .as_deref()
-                    .is_some_and(|text| !text.is_empty())
-                    || choice
-                        .delta
-                        .reasoning_content
-                        .as_deref()
-                        .is_some_and(|text| !text.is_empty())
-                    || choice
-                        .delta
-                        .tool_calls
-                        .as_ref()
-                        .is_some_and(|calls| !calls.is_empty())
-            });
+            || chunk_has_reasoning
+            || contents().any(|content| content.refusal.is_some() || content.has_tool_calls);
         let end_boundary = matches!(
             &chunk.message_boundary,
             Some(super::super::chat_completions::MessageBoundary::End)
@@ -721,7 +740,7 @@ impl ResponseStreamConverter {
             // Content-less scores since the boundary take this chunk's class
             // before the close drains them into the ending message.
             if chunk_has_content {
-                self.resolve_unclassified_logprobs(!chunk_has_text);
+                self.resolve_unclassified_logprobs(!chunk_has_text || chunk_has_reasoning);
             }
             self.close_current_message(events);
         }
@@ -750,39 +769,34 @@ impl ResponseStreamConverter {
             }
             None => {}
         }
-        for choice in &chunk.inner.choices {
+        for (choice, content) in chunk.inner.choices.iter().zip(contents()) {
             let delta = &choice.delta;
 
-            let reasoning = delta
-                .reasoning_content
-                .as_deref()
-                .filter(|text| !text.is_empty() && self.reasoning_output_enabled);
-            if reasoning.is_some() && self.message_started {
-                // Close the visible item before publishing the next reasoning
-                // span. Scores on this choice belong to the new span.
-                let phase = self.message_phase;
-                self.resolve_unclassified_logprobs(true);
-                self.close_current_message(events);
-                self.message_phase = phase;
-            }
-            self.queue_choice_logprobs(choice, end_boundary);
+            self.queue_choice_logprobs(choice, content, end_boundary);
 
-            if let Some(reasoning) = reasoning {
+            // Multimodal streaming is not yet supported, so content parts emit no text.
+            let DeltaContent {
+                text: content_text,
+                reasoning,
+                refusal,
+                ..
+            } = content;
+            // Mixed legacy deltas have no intra-delta order. Without an active
+            // reasoning span, continue an open message before processing reasoning.
+            let reasoning_after_text = (content_text.is_some() || refusal.is_some())
+                && self.message_started
+                && self.active_reasoning_index.is_none()
+                && !matches!(
+                    self.omitted_terminal_item,
+                    Some(OmittedTerminalItem::Reasoning)
+                );
+
+            if !reasoning_after_text && let Some(reasoning) = reasoning {
                 self.append_reasoning_delta(reasoning, events);
             }
 
-            // Handle text content deltas — extract text from the enum
-            let content_text = match &delta.content {
-                Some(ChatCompletionMessageContent::Text(text)) => Some(text.as_str()),
-                Some(ChatCompletionMessageContent::Parts(_)) => {
-                    // Multimodal streaming not yet supported
-                    None
-                }
-                None => None,
-            };
-            if let Some(content) = content_text
-                && !content.is_empty()
-            {
+            if let Some(content) = content_text {
+                self.omitted_terminal_item = None;
                 // Starting the answer is an explicit reasoning phase boundary.
                 // The reasoning item completed even when this same chunk also
                 // reports that the answer exhausted the output budget.
@@ -820,7 +834,8 @@ impl ResponseStreamConverter {
                 events.push(self.make_sse_event(&text_delta));
             }
 
-            if let Some(refusal) = delta.refusal.as_deref().filter(|text| !text.is_empty()) {
+            if let Some(refusal) = refusal {
+                self.omitted_terminal_item = None;
                 self.append_active_reasoning_done_events(events, OutputStatus::Completed);
                 let content_index = match self.refusal_content_index {
                     Some(index) => index,
@@ -846,18 +861,32 @@ impl ResponseStreamConverter {
                 events.push(self.make_sse_event(&delta));
             }
 
+            if reasoning_after_text && let Some(reasoning) = reasoning {
+                self.append_reasoning_delta(reasoning, events);
+            }
+
             // Handle tool call deltas
             if let Some(tool_calls) = &delta.tool_calls {
                 // Match the chat-completions post-parse fallback: when the
                 // caller disables parallel tool calls, retain only tool-call
-                // index 0. Filter before starting the reasoning boundary or
-                // allocating converter state so suppressed calls cannot emit
-                // any Responses API events at finish or EOF.
+                // index 0. Remember a filtered item for terminal status without
+                // allocating an output item or closing the current message.
                 let enforce_single_tool_call = self.params.parallel_tool_calls == Some(false);
-                let tool_calls = tool_calls
-                    .iter()
-                    .filter(|tc| !enforce_single_tool_call || tc.index == 0);
                 for tc in tool_calls {
+                    if enforce_single_tool_call && tc.index > 0 {
+                        let new_filtered_call = tc.id.as_deref().is_some_and(|id| !id.is_empty())
+                            && self.filtered_tool_call_indexes.insert(tc.index);
+                        if new_filtered_call
+                            && content_text.is_none()
+                            && reasoning.is_none()
+                            && refusal.is_none()
+                            && !content.has_parts
+                        {
+                            self.omitted_terminal_item =
+                                Some(OmittedTerminalItem::ParallelToolCall);
+                        }
+                        continue;
+                    }
                     let tc_index = tc.index as usize;
 
                     // Start a new function call if we haven't seen this index
@@ -878,6 +907,10 @@ impl ResponseStreamConverter {
                             deferred: false,
                             output_status: None,
                         });
+                    }
+
+                    if self.function_call_items[tc_index].output_status.is_some() {
+                        continue;
                     }
 
                     // Update call_id and name if provided
@@ -946,6 +979,10 @@ impl ResponseStreamConverter {
                                 "Backend returned function '{name}' outside allowed_tools"
                             ),
                         };
+                        // Open text preceded this call, so it is commentary.
+                        if self.message_started {
+                            self.message_phase.get_or_insert(MessagePhase::Commentary);
+                        }
                         let terminal_event = self.append_error_events(error, events);
                         events.push(terminal_event);
                         self.terminal_failure_emitted = true;
@@ -956,9 +993,12 @@ impl ResponseStreamConverter {
                         self.deferred_tool_calls.push(tc_index);
                     }
                     if should_start || should_defer {
+                        self.omitted_terminal_item = None;
                         // Starting an allowed tool call is an explicit reasoning
-                        // phase boundary, independent of the finish reason.
+                        // phase boundary, independent of the finish reason. Text
+                        // before the call is commentary and closes before it.
                         self.append_active_reasoning_done_events(events, OutputStatus::Completed);
+                        self.close_current_message_as(events, MessagePhase::Commentary);
                     }
                     if should_start || self.function_call_items[tc_index].started {
                         self.append_function_call_delta_events(tc_index, events);
@@ -1217,7 +1257,7 @@ impl ResponseStreamConverter {
     }
 
     fn output_status(&self) -> OutputStatus {
-        if self.incomplete_reason.is_some() {
+        if self.incomplete_reason.is_some() && self.omitted_terminal_item.is_none() {
             OutputStatus::Incomplete
         } else {
             OutputStatus::Completed
@@ -1238,7 +1278,9 @@ impl ResponseStreamConverter {
     }
 
     fn item_output_status(&self, output_index: u32) -> OutputStatus {
-        if self.incomplete_reason.is_some() && Some(output_index) == self.terminal_output_index() {
+        if self.output_status() == OutputStatus::Incomplete
+            && Some(output_index) == self.terminal_output_index()
+        {
             OutputStatus::Incomplete
         } else {
             OutputStatus::Completed
@@ -1391,6 +1433,8 @@ impl ResponseStreamConverter {
         if !self.message_started {
             return;
         }
+        // Text still open when its message closes undelimited is the final answer.
+        self.message_phase.get_or_insert(MessagePhase::FinalAnswer);
         // Final reconstruction must retain the status sent in output_item.done.
         self.message_output_status.get_or_insert(output_status);
         if self.text_content_index.is_none() && self.refusal_content_index.is_none() {
@@ -1512,6 +1556,19 @@ impl ResponseStreamConverter {
         self.close_deferred = false;
     }
 
+    /// Close the open message, labelling it `phase` unless a parser boundary
+    /// already set its phase.
+    fn close_current_message_as(
+        &mut self,
+        events: &mut Vec<Result<Event, anyhow::Error>>,
+        phase: MessagePhase,
+    ) {
+        if self.message_started {
+            self.message_phase.get_or_insert(phase);
+            self.close_current_message(events);
+        }
+    }
+
     /// Emit remaining output completion events and `response.completed` at stream end.
     pub fn emit_end_events(&mut self) -> Vec<Result<Event, anyhow::Error>> {
         let mut events = Vec::new();
@@ -1587,16 +1644,19 @@ impl ResponseStreamConverter {
         error: ResponseError,
         events: &mut Vec<Result<Event, anyhow::Error>>,
     ) -> Result<Event, anyhow::Error> {
-        let output_status = OutputStatus::Incomplete;
-        self.append_active_reasoning_done_events(events, output_status);
+        let item_status = if self.omitted_terminal_item.is_some() {
+            OutputStatus::Completed
+        } else {
+            OutputStatus::Incomplete
+        };
+        self.append_active_reasoning_done_events(events, item_status);
         if self.close_deferred {
             self.close_current_message(events);
         }
-        self.close_open_message_item(events, output_status);
-        self.append_pending_function_call_done_events(events, output_status, false);
+        self.close_open_message_item(events, item_status);
+        self.append_pending_function_call_done_events(events, item_status, false);
 
-        let mut response =
-            self.make_response(Status::Failed, self.output_with_status(output_status));
+        let mut response = self.make_response(Status::Failed, self.output_with_status(item_status));
         response.error = Some(error);
         let failed = ResponseStreamEvent::ResponseFailed(ResponseFailedEvent {
             sequence_number: self.next_seq(),
@@ -2084,6 +2144,16 @@ mod tests {
         assert!(item.encrypted_content.is_some());
     }
 
+    fn tool_params() -> ResponseParams {
+        ResponseParams {
+            tools: Some(
+                serde_json::from_value(serde_json::json!([{"type": "function", "name": "search"}]))
+                    .unwrap(),
+            ),
+            ..default_params()
+        }
+    }
+
     fn reasoning_text(item: &ReasoningItem) -> &str {
         let Some(ReasoningItemContent::ReasoningText(content)) =
             item.content.as_ref().and_then(|content| content.first())
@@ -2242,6 +2312,25 @@ mod tests {
         events.iter().map(event_type).collect()
     }
 
+    /// Render one event through the SSE encoder and parse its JSON data.
+    fn event_json(event: &Result<Event, anyhow::Error>) -> serde_json::Value {
+        use axum::response::{IntoResponse, Sse};
+
+        let event = event.as_ref().unwrap().clone();
+        let body = Sse::new(futures::stream::iter([Ok::<_, std::convert::Infallible>(
+            event,
+        )]))
+        .into_response()
+        .into_body();
+        let bytes = futures::executor::block_on(axum::body::to_bytes(body, usize::MAX)).unwrap();
+        let data = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        serde_json::from_str(data).unwrap()
+    }
+
     fn legacy_event_json(
         event: &ResponseStreamEvent,
         params: &ResponseParams,
@@ -2320,35 +2409,6 @@ mod tests {
                 {"type":"output_text", "text":"Explanation.", "annotations":[], "logprobs":[]},
             ])
         );
-    }
-
-    /// Decode the JSON body of one SSE event. `Event` exposes only its `Debug`
-    /// form, which prints the wire buffer as a Rust byte-string literal.
-    fn event_json(event: &Result<Event, anyhow::Error>) -> serde_json::Value {
-        let debug = format!("{:?}", event.as_ref().unwrap());
-        let start = debug.find("data: ").expect("event has a data line") + 6;
-        let literal = &debug[start..];
-        let mut json = String::new();
-        let mut chars = literal.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => match chars.next() {
-                    Some('n') => break,
-                    Some('"') => json.push('"'),
-                    Some('\\') => json.push('\\'),
-                    Some('t') => json.push('\t'),
-                    Some('r') => json.push('\r'),
-                    Some('\'') => json.push('\''),
-                    Some('x') => {
-                        let hex: String = chars.by_ref().take(2).collect();
-                        json.push(u8::from_str_radix(&hex, 16).unwrap() as char);
-                    }
-                    other => panic!("unexpected escape {other:?}"),
-                },
-                _ => json.push(c),
-            }
-        }
-        serde_json::from_str(&json).expect("event data is JSON")
     }
 
     fn logprob_tokens(logprobs: &serde_json::Value) -> Vec<&str> {
@@ -2696,6 +2756,78 @@ mod tests {
         assert_eq!(conv.completed_output().len(), 1);
     }
 
+    /// A tool call closes text and refusal parts together as commentary, and a
+    /// later refusal finishes the call and opens a new final-answer message.
+    #[test]
+    fn test_refusal_parts_close_with_the_message_phase() {
+        let refusal_chunk = |refusal: &str| {
+            let mut chunk = text_chunk("");
+            chunk.inner.choices[0].delta.refusal = Some(refusal.into());
+            chunk
+        };
+        let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
+        let _ = conv.process_chunk(&text_chunk("Checking."));
+        let _ = conv.process_chunk(&refusal_chunk("Partly denied."));
+
+        let call = conv.process_chunk(&tool_call_chunk(
+            0,
+            Some("call-1"),
+            Some("search"),
+            Some("{}"),
+        ));
+        assert_eq!(
+            event_types(&call),
+            [
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.refusal.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.output_item.added",
+                "response.function_call_arguments.delta",
+            ]
+        );
+        assert_eq!(event_json(&call[4])["item"]["phase"], "commentary");
+
+        let resumed = conv.process_chunk(&refusal_chunk("Denied."));
+        assert_eq!(
+            event_types(&resumed),
+            [
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.refusal.delta",
+            ]
+        );
+        assert_eq!(event_json(&resumed[4])["content_index"], 0);
+        let end = conv.emit_end_events();
+        assert_eq!(event_json(&end[2])["item"]["phase"], "final_answer");
+
+        let output = conv.completed_output();
+        let [
+            OutputItem::Message(commentary),
+            OutputItem::FunctionCall(_),
+            OutputItem::Message(answer),
+        ] = output.as_slice()
+        else {
+            panic!("expected commentary, call, final answer: {output:?}");
+        };
+        assert_eq!(commentary.phase, Some(MessagePhase::Commentary));
+        assert_eq!(
+            serde_json::to_value(&commentary.content).unwrap(),
+            serde_json::json!([
+                {"type":"output_text", "text":"Checking.", "annotations":[], "logprobs":[]},
+                {"type":"refusal", "refusal":"Partly denied."},
+            ])
+        );
+        assert_eq!(answer.phase, Some(MessagePhase::FinalAnswer));
+        assert_eq!(
+            serde_json::to_value(&answer.content).unwrap(),
+            serde_json::json!([{"type":"refusal", "refusal":"Denied."}])
+        );
+    }
+
     /// Parseable arguments remain open until an explicit tool-call finish reason.
     #[test]
     fn test_complete_tool_call_closes_on_finish_reason() {
@@ -2783,6 +2915,11 @@ mod tests {
             ]
         );
         assert_eq!(
+            event_json(&tool_events[2])["item"]["status"],
+            "incomplete",
+            "interrupted reasoning item must report incomplete"
+        );
+        assert_eq!(
             conv.reasoning_items[0].output_status,
             Some(OutputStatus::Incomplete)
         );
@@ -2821,11 +2958,15 @@ mod tests {
         assert_eq!(call.status, Some(OutputStatus::Completed));
     }
 
-    #[test]
-    fn test_backend_error_preserves_completed_message_status() {
+    #[rstest::rstest]
+    #[case::finished(finish_chunk(FinishReason::Stop))]
+    #[case::hidden_reasoning(reasoning_chunk("Private."))]
+    fn test_backend_error_preserves_completed_message_status(
+        #[case] ending: NvCreateChatCompletionStreamResponse,
+    ) {
         let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
         let _ = conv.process_chunk(&text_chunk("complete answer"));
-        let _ = conv.process_chunk(&finish_chunk(FinishReason::Stop));
+        assert!(conv.process_chunk(&ending).is_empty());
 
         let events = conv.emit_error_events(ResponseError {
             misalignment: None,
@@ -2842,11 +2983,55 @@ mod tests {
             ]
         );
 
-        let output = conv.output_with_status(OutputStatus::Incomplete);
-        let OutputItem::Message(message) = &output[0] else {
-            panic!("expected message output");
+        let done = event_json(&events[2]);
+        let failed = event_json(&events[3]);
+        assert_eq!(done["item"]["status"], "completed");
+        assert_eq!(done["item"]["phase"], "final_answer");
+        assert_eq!(failed["response"]["status"], "failed");
+        assert_eq!(
+            failed["response"]["output"],
+            serde_json::json!([done["item"]])
+        );
+    }
+
+    #[test]
+    fn disallowed_function_call_closes_text_as_commentary() {
+        let params = ResponseParams {
+            tool_choice: Some(
+                serde_json::from_value(serde_json::json!({
+                    "type": "allowed_tools",
+                    "mode": "auto",
+                    "tools": [{"type": "function", "name": "read_file"}]
+                }))
+                .unwrap(),
+            ),
+            ..default_params()
         };
-        assert_eq!(message.status, OutputStatus::Completed);
+        let mut conv = ResponseStreamConverter::new("test-model".into(), params);
+        let _ = conv.process_chunk(&text_chunk("Deleting it."));
+        let events = conv.process_chunk(&tool_call_chunk(
+            0,
+            Some("call-1"),
+            Some("delete_file"),
+            Some("{}"),
+        ));
+        assert_eq!(
+            event_types(&events),
+            vec![
+                "response.output_text.done".to_string(),
+                "response.content_part.done".to_string(),
+                "response.output_item.done".to_string(),
+                "response.failed".to_string(),
+            ]
+        );
+        assert_eq!(event_json(&events[2])["item"]["phase"], "commentary");
+
+        let output = conv.completed_output();
+        let [OutputItem::Message(message)] = output.as_slice() else {
+            panic!("expected only the message output");
+        };
+        assert_eq!(message.phase, Some(MessagePhase::Commentary));
+        assert_eq!(message.status, OutputStatus::Incomplete);
     }
 
     #[test]
@@ -3242,8 +3427,8 @@ mod tests {
     }
 
     /// The message item is not the terminal item here, so the terminal response reports
-    /// it completed. `append_end_events` now closes it with this same per-item status,
-    /// so the `output_item.done` event cannot disagree with the final response.
+    /// it completed. The tool call closes it as completed commentary, so the
+    /// `output_item.done` event cannot disagree with the final response.
     #[test]
     fn test_length_leaves_a_non_terminal_message_item_completed() {
         let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
@@ -3256,18 +3441,21 @@ mod tests {
         ));
         let _ = conv.process_chunk(&finish_chunk(FinishReason::Length));
 
-        assert_eq!(
-            conv.item_output_status(conv.message_output_index),
-            OutputStatus::Completed,
-            "only the terminal item was cut short"
+        let end_types = event_types(&conv.emit_end_events());
+        assert!(
+            !end_types.contains(&"response.output_text.done".to_string()),
+            "the tool call already closed the message: {end_types:?}"
         );
-
-        let _ = conv.emit_end_events();
         let response = conv.make_response(conv.terminal_status(), conv.completed_output());
         let OutputItem::Message(message) = &response.output[0] else {
             panic!("expected message output");
         };
         assert_eq!(message.status, OutputStatus::Completed);
+        assert_eq!(message.phase, Some(MessagePhase::Commentary));
+        let OutputItem::FunctionCall(call) = &response.output[1] else {
+            panic!("expected function call output");
+        };
+        assert_eq!(call.status, Some(OutputStatus::Incomplete));
     }
 
     #[test]
@@ -3398,7 +3586,7 @@ mod tests {
     }
 
     #[test]
-    fn test_requested_reasoning_text_streams_complete_event_sequence() {
+    fn test_requested_summary_streams_raw_reasoning_without_fabricating_a_summary() {
         use dynamo_protocols::types::responses::{Reasoning, ReasoningSummary};
 
         let params = ResponseParams {
@@ -3432,6 +3620,12 @@ mod tests {
                 "response.content_part.added".to_string(),
                 "response.output_text.delta".to_string(),
             ]
+        );
+        let reasoning_done = event_json(&text_events[2]);
+        assert_eq!(reasoning_done["item"]["summary"], serde_json::json!([]));
+        assert_eq!(
+            reasoning_done["item"]["content"],
+            serde_json::json!([{"type": "reasoning_text", "text": "thinking"}])
         );
 
         let response = conv.make_response(Status::Completed, conv.completed_output());
@@ -3522,6 +3716,78 @@ mod tests {
     }
 
     #[test]
+    fn test_reasoning_only_without_opt_in_leaves_an_empty_streamed_output() {
+        let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
+
+        let events = conv.process_chunk(&reasoning_chunk("raw reasoning"));
+        assert!(events.is_empty());
+        let events = conv.emit_end_events();
+        assert_eq!(event_types(&events), ["response.completed"]);
+        assert_eq!(
+            event_json(&events[0])["response"]["output"],
+            serde_json::json!([])
+        );
+    }
+
+    /// Reasoning that resumes after text closes the text and opens a new reasoning
+    /// item; the next text span is a new final-answer message. The closed text is
+    /// commentary only when the request can call tools.
+    #[rstest::rstest]
+    #[case::no_tools(default_params(), MessagePhase::FinalAnswer)]
+    #[case::tools(tool_params(), MessagePhase::Commentary)]
+    #[case::tool_choice_none(
+        ResponseParams {
+            tool_choice: Some(RequestToolChoiceParam::Option(ToolChoiceOptions::None)),
+            ..tool_params()
+        },
+        MessagePhase::FinalAnswer
+    )]
+    fn test_reasoning_after_text_is_emitted_and_splits_messages(
+        #[case] mut params: ResponseParams,
+        #[case] closed_phase: MessagePhase,
+    ) {
+        params.reasoning = reasoning_params().reasoning;
+        let mut conv = ResponseStreamConverter::new("test-model".into(), params);
+
+        let _ = conv.process_chunk(&reasoning_chunk("plan"));
+        let _ = conv.process_chunk(&text_chunk("Let me think again."));
+        let late_events = conv.process_chunk(&reasoning_chunk("second thought"));
+        assert_eq!(
+            event_types(&late_events),
+            vec![
+                "response.output_text.done".to_string(),
+                "response.content_part.done".to_string(),
+                "response.output_item.done".to_string(),
+                "response.output_item.added".to_string(),
+                "response.content_part.added".to_string(),
+                "response.reasoning_text.delta".to_string(),
+            ]
+        );
+        assert_eq!(
+            event_json(&late_events[2])["item"]["phase"],
+            serde_json::to_value(closed_phase).unwrap()
+        );
+        let _ = conv.process_chunk(&text_chunk("Answer."));
+        let _ = conv.emit_end_events();
+
+        let output = conv.completed_output();
+        let [
+            OutputItem::Reasoning(first),
+            OutputItem::Message(closed),
+            OutputItem::Reasoning(second),
+            OutputItem::Message(answer),
+        ] = output.as_slice()
+        else {
+            panic!("expected reasoning, message, reasoning, answer: {output:?}");
+        };
+        assert_eq!(reasoning_text(first), "plan");
+        assert_eq!(reasoning_text(second), "second thought");
+        assert_eq!(closed.phase, Some(closed_phase));
+        assert_eq!(answer.phase, Some(MessagePhase::FinalAnswer));
+        assert_ne!(closed.id, answer.id);
+    }
+
+    #[test]
     fn test_reasoning_text_finishes_before_tool_call() {
         use dynamo_protocols::types::responses::{Reasoning, ReasoningSummary};
 
@@ -3562,6 +3828,92 @@ mod tests {
                 .iter()
                 .all(|item| !matches!(item, OutputItem::Reasoning(_)))
         );
+    }
+
+    /// One delta can end open text and start reasoning; the text is appended
+    /// to the open message before the reasoning closes it.
+    #[test]
+    fn test_delta_with_text_and_reasoning_continues_open_text_first() {
+        let params = ResponseParams {
+            reasoning: reasoning_params().reasoning,
+            ..tool_params()
+        };
+        let mut conv = ResponseStreamConverter::new("test-model".into(), params);
+        let _ = conv.process_chunk(&text_chunk("Let me"));
+
+        let mut both = text_chunk(" check.");
+        both.inner.choices[0].delta.reasoning_content = Some("second thought".into());
+        let events = conv.process_chunk(&both);
+        assert_eq!(
+            event_types(&events),
+            vec![
+                "response.output_text.delta".to_string(),
+                "response.output_text.done".to_string(),
+                "response.content_part.done".to_string(),
+                "response.output_item.done".to_string(),
+                "response.output_item.added".to_string(),
+                "response.content_part.added".to_string(),
+                "response.reasoning_text.delta".to_string(),
+            ]
+        );
+        assert_eq!(event_json(&events[1])["text"], "Let me check.");
+
+        let output = conv.completed_output();
+        let [
+            OutputItem::Message(message),
+            OutputItem::Reasoning(reasoning),
+        ] = output.as_slice()
+        else {
+            panic!("expected commentary before the reasoning: {output:?}");
+        };
+        assert_eq!(message.phase, Some(MessagePhase::Commentary));
+        assert_eq!(reasoning_text(reasoning), "second thought");
+    }
+
+    /// A refusal in a delta that also starts reasoning joins the open message
+    /// as its second part before the reasoning closes the message.
+    #[test]
+    fn test_delta_with_refusal_and_reasoning_continues_open_message_first() {
+        let mut conv = ResponseStreamConverter::new("test-model".into(), reasoning_params());
+        let _ = conv.process_chunk(&text_chunk("Let me check."));
+
+        let mut both = text_chunk("");
+        both.inner.choices[0].delta.refusal = Some("Denied.".into());
+        both.inner.choices[0].delta.reasoning_content = Some("second thought".into());
+        let events = conv.process_chunk(&both);
+        assert_eq!(
+            event_types(&events),
+            [
+                "response.content_part.added",
+                "response.refusal.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.refusal.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.reasoning_text.delta",
+            ]
+        );
+        let content_indices: Vec<_> = events[..6]
+            .iter()
+            .map(|event| event_json(event)["content_index"].clone())
+            .collect();
+        assert_eq!(
+            content_indices,
+            [1, 1, 0, 0, 1, 1].map(serde_json::Value::from)
+        );
+        let message_done = event_json(&events[6]);
+        assert_eq!(message_done["item"]["phase"], "final_answer");
+        assert_eq!(
+            message_done["item"]["content"],
+            serde_json::json!([
+                {"type":"output_text", "text":"Let me check.", "annotations":[], "logprobs":[]},
+                {"type":"refusal", "refusal":"Denied."},
+            ])
+        );
+        assert_eq!(event_json(&events[7])["item"]["type"], "reasoning");
     }
 
     #[test]
@@ -4024,34 +4376,178 @@ mod tests {
             end_types.contains(&"response.completed".to_string()),
             "completed in end events: {end_types:?}"
         );
+        let output = conv.completed_output();
+        let [OutputItem::Message(message)] = output.as_slice() else {
+            panic!("expected only the message output");
+        };
+        assert_eq!(message.phase, Some(MessagePhase::FinalAnswer));
     }
 
-    /// Text followed by tool call: both handled correctly.
+    /// Text before tool calls is commentary: its message closes once, before the
+    /// first call is added. Text after the calls finishes them and opens a new
+    /// final-answer message.
     #[test]
-    fn test_text_then_tool_call() {
+    fn test_text_then_tool_calls_then_text() {
         let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
-        let _ = conv.emit_start_events();
+        let mut events = conv.emit_start_events();
+        events.extend(conv.process_chunk(&text_chunk("Checking.")));
 
-        let text_events = conv.process_chunk(&text_chunk("Let me check that."));
-        let text_types = event_types(&text_events);
-        assert!(
-            text_types.contains(&"response.output_item.added".to_string()),
-            "text message started: {text_types:?}"
-        );
-
-        let tool_events = conv.process_chunk(&tool_call_chunk(
+        let first_call = conv.process_chunk(&tool_call_chunk(
             0,
             Some("call-1"),
             Some("search"),
-            Some("{\"q\":\"rust\"}"),
+            Some("{}"),
         ));
-        let tool_types = event_types(&tool_events);
-        assert!(!tool_types.contains(&"response.function_call_arguments.done".to_string()));
-        assert!(!tool_types.contains(&"response.output_item.done".to_string()));
+        assert_eq!(
+            event_types(&first_call),
+            vec![
+                "response.output_text.done".to_string(),
+                "response.content_part.done".to_string(),
+                "response.output_item.done".to_string(),
+                "response.output_item.added".to_string(),
+                "response.function_call_arguments.delta".to_string(),
+            ]
+        );
+        assert_eq!(event_json(&first_call[2])["item"]["phase"], "commentary");
+        events.extend(first_call);
 
-        let end_types = event_types(&conv.emit_end_events());
-        assert!(end_types.contains(&"response.function_call_arguments.done".to_string()));
-        assert!(end_types.contains(&"response.output_item.done".to_string()));
+        let second_call = conv.process_chunk(&tool_call_chunk(
+            1,
+            Some("call-2"),
+            Some("search"),
+            Some("{}"),
+        ));
+        assert_eq!(
+            event_types(&second_call),
+            vec![
+                "response.output_item.added".to_string(),
+                "response.function_call_arguments.delta".to_string(),
+            ]
+        );
+        events.extend(second_call);
+
+        let resumed = conv.process_chunk(&text_chunk("Done."));
+        assert_eq!(
+            event_types(&resumed),
+            vec![
+                "response.function_call_arguments.done".to_string(),
+                "response.output_item.done".to_string(),
+                "response.function_call_arguments.done".to_string(),
+                "response.output_item.done".to_string(),
+                "response.output_item.added".to_string(),
+                "response.content_part.added".to_string(),
+                "response.output_text.delta".to_string(),
+            ]
+        );
+        events.extend(resumed);
+        let end = conv.emit_end_events();
+        assert_eq!(event_json(&end[2])["item"]["phase"], "final_answer");
+        events.extend(end);
+
+        let jsons: Vec<_> = events.iter().map(event_json).collect();
+        let sequence: Vec<_> = jsons
+            .iter()
+            .map(|json| json["sequence_number"].as_u64().unwrap())
+            .collect();
+        assert_eq!(sequence, (0..events.len() as u64).collect::<Vec<_>>());
+        let added_indices: Vec<_> = jsons
+            .iter()
+            .filter(|json| json["type"] == "response.output_item.added")
+            .map(|json| json["output_index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(added_indices, vec![0, 1, 2, 3]);
+
+        let output = conv.completed_output();
+        let [
+            OutputItem::Message(commentary),
+            OutputItem::FunctionCall(_),
+            OutputItem::FunctionCall(_),
+            OutputItem::Message(answer),
+        ] = output.as_slice()
+        else {
+            panic!("expected commentary, two calls, final answer: {output:?}");
+        };
+        assert_eq!(commentary.phase, Some(MessagePhase::Commentary));
+        assert_eq!(commentary.status, OutputStatus::Completed);
+        assert_eq!(answer.phase, Some(MessagePhase::FinalAnswer));
+        assert_ne!(commentary.id, answer.id);
+        let texts: Vec<_> = [commentary, answer]
+            .iter()
+            .map(|message| match &message.content[0] {
+                OutputMessageContent::OutputText(text) => text.text.as_str(),
+                other => panic!("expected output text, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(texts, vec!["Checking.", "Done."]);
+    }
+
+    #[test]
+    fn test_every_added_output_item_is_done_once() {
+        for fail in [false, true] {
+            let mut conv = ResponseStreamConverter::new("test-model".into(), reasoning_params());
+            let mut events = Vec::new();
+            for chunk in [
+                reasoning_chunk("plan"),
+                text_chunk("Checking."),
+                tool_call_chunk(0, Some("call-1"), Some("search"), Some("{}")),
+                tool_call_chunk(1, Some("call-2"), Some("search"), Some("{}")),
+                reasoning_chunk("results"),
+                text_chunk("Done."),
+            ] {
+                events.extend(conv.process_chunk(&chunk));
+            }
+            events.extend(if fail {
+                conv.emit_error_events(ResponseError {
+                    misalignment: None,
+                    code: ResponseErrorCode::ServerError,
+                    message: "backend error".to_string(),
+                })
+            } else {
+                conv.emit_end_events()
+            });
+
+            let indices = |kind: &str| {
+                let mut indices: Vec<_> = events
+                    .iter()
+                    .map(event_json)
+                    .filter(|json| json["type"] == kind)
+                    .map(|json| json["output_index"].as_u64().unwrap())
+                    .collect();
+                indices.sort_unstable();
+                indices
+            };
+            let expected: Vec<u64> = (0..6).collect();
+            assert_eq!(indices("response.output_item.added"), expected);
+            assert_eq!(indices("response.output_item.done"), expected);
+        }
+    }
+
+    #[test]
+    fn test_filtered_parallel_tool_call_does_not_close_text() {
+        let params = ResponseParams {
+            parallel_tool_calls: Some(false),
+            ..default_params()
+        };
+        let mut conv = ResponseStreamConverter::new("test-model".into(), params);
+        let _ = conv.process_chunk(&text_chunk("Answer."));
+
+        let filtered = conv.process_chunk(&tool_call_chunk(
+            1,
+            Some("call-2"),
+            Some("get_time"),
+            Some("{}"),
+        ));
+        assert!(filtered.is_empty());
+        let _ = conv.process_chunk(&text_chunk(" More text."));
+        let _ = conv.process_chunk(&finish_chunk(FinishReason::Length));
+        let _ = conv.emit_end_events();
+
+        let output = conv.completed_output();
+        let [OutputItem::Message(message)] = output.as_slice() else {
+            panic!("expected only the message output");
+        };
+        assert_eq!(message.phase, Some(MessagePhase::FinalAnswer));
+        assert_eq!(message.status, OutputStatus::Incomplete);
     }
 
     #[test]
@@ -4206,19 +4702,40 @@ mod tests {
     }
 
     #[test]
-    fn test_completed_output_keeps_tool_before_later_text() {
+    fn test_later_text_closes_tool_after_coalesced_argument_delta() {
         let mut conv = ResponseStreamConverter::new("test-model".into(), default_params());
         let _ = conv.emit_start_events();
         let _ = conv.process_chunk(&tool_call_chunk(
             0,
             Some("call-1"),
             Some("search"),
-            Some("{}"),
+            Some(r#"{"q":"#),
         ));
-        let _ = conv.process_chunk(&text_chunk("Searching."));
+        let mut both = tool_call_chunk(0, None, None, Some("1}"));
+        both.inner.choices[0].delta.content =
+            Some(ChatCompletionMessageContent::Text("Searching.".into()));
+        let events = conv.process_chunk(&both);
+        assert_eq!(
+            &event_types(&events)[..4],
+            &[
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.done",
+                "response.output_item.done",
+                "response.output_item.added",
+            ]
+        );
+        assert_eq!(event_json(&events[0])["delta"], "1}");
+        assert_eq!(event_json(&events[1])["arguments"], r#"{"q":1}"#);
+        assert!(
+            conv.process_chunk(&tool_call_chunk(0, None, None, Some("late")))
+                .is_empty()
+        );
 
         let output = conv.completed_output();
-        assert!(matches!(output[0], OutputItem::FunctionCall(_)));
+        let OutputItem::FunctionCall(call) = &output[0] else {
+            panic!("expected the completed call before the message")
+        };
+        assert_eq!(call.arguments, r#"{"q":1}"#);
         assert!(matches!(output[1], OutputItem::Message(_)));
     }
 
@@ -4293,6 +4810,9 @@ mod tests {
         assert_eq!(
             event_types(&events),
             vec![
+                "response.output_text.done".to_string(),
+                "response.content_part.done".to_string(),
+                "response.output_item.done".to_string(),
                 "response.output_item.added".to_string(),
                 "response.function_call_arguments.delta".to_string(),
             ]
