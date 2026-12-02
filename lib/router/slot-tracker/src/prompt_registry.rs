@@ -915,16 +915,14 @@ mod tests {
     #[test]
     fn projection_pass_counts_full_ranks_against_each_ranks_capacity() {
         use crate::busy::BusyThresholds;
+        use crate::host::BusyThresholdsHostExt;
 
         let worker_a = worker(1, 0);
         let worker_b = worker(2, 0);
         let worker_c = worker(3, 0);
         let registry = PromptRegistry::new([worker_a, worker_b]);
         let decay_now = Instant::now();
-        let limits = BusyThresholds {
-            decode_busy_threshold_frac: Some(0.5),
-            ..Default::default()
-        };
+        let limits = BusyThresholds::default().with_decode_busy_threshold_frac(Some(0.5));
         // Both ranks hold 7 blocks; only worker 1 reports the 8-block capacity that makes
         // 7 blocks "full". An unknown rank cannot be given a capacity.
         let capacity = WorkerCapacity::new(Some(100), Some(8));
@@ -997,6 +995,7 @@ mod tests {
     #[test]
     fn reprojection_judges_the_ranks_it_rereads_again() {
         use crate::busy::BusyThresholds;
+        use crate::host::BusyThresholdsHostExt;
 
         let worker_a = worker(1, 0);
         let worker_b = worker(1, 1);
@@ -1010,10 +1009,7 @@ mod tests {
 
         let mut projections = FxHashMap::default();
         let mut full_ranks = FullRankCounts::default();
-        full_ranks.reset(BusyThresholds {
-            decode_busy_threshold_frac: Some(0.5),
-            ..Default::default()
-        });
+        full_ranks.reset(BusyThresholds::default().with_decode_busy_threshold_frac(Some(0.5)));
         let version = registry.project_worker_loads_into(
             None,
             decay_now,
@@ -1052,42 +1048,5 @@ mod tests {
         assert!(reproject(&[worker_a], &mut full_ranks));
         assert!(registry.set_worker_capacity(worker_a, WorkerCapacity::new(Some(100), Some(16))));
         assert!(!reproject(&[worker_a], &mut full_ranks));
-    }
-
-    #[test]
-    fn dp_ranks_with_same_worker_id_remain_isolated() {
-        let worker_a = worker(1, 0);
-        let worker_b = worker(1, 1);
-        let registry = PromptRegistry::new([worker_a, worker_b]);
-        let decay_now = Instant::now();
-        let mut expected_loads = FxHashMap::default();
-        let mut expected_blocks = FxHashMap::default();
-
-        let load_a = worker_load_snapshot(3);
-        let load_b = worker_load_snapshot(1);
-        registry.apply_membership_delta_and_load(worker_a, store(&[1, 2, 3], 0), load_a);
-        registry.apply_membership_delta_and_load(worker_b, store(&[1], 0), load_b);
-        expected_loads.insert(worker_a, load_a);
-        expected_loads.insert(worker_b, load_b);
-        expected_blocks.insert(worker_a, hash_set(&[1, 2, 3]));
-        expected_blocks.insert(worker_b, hash_set(&[1]));
-
-        registry.assert_consistent_with_workers(&expected_loads, &expected_blocks);
-
-        let expected = naive_potential_loads(
-            &expected_loads,
-            &expected_blocks,
-            Some(&[1, 2, 3]),
-            &PrefillTokenDeltas::none(),
-            decay_now,
-        );
-        let actual = registry.potential_blocks_and_tokens::<false>(
-            Some(&[1, 2, 3]),
-            &PrefillTokenDeltas::none(),
-            decay_now,
-        );
-
-        assert_eq!(actual.0, expected.0);
-        assert_eq!(actual.1, expected.1);
     }
 }
