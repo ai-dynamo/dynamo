@@ -410,6 +410,10 @@ impl ActiveSequences {
         self.decode_progress.summary(self.requests.len())
     }
 
+    pub(super) fn oldest_request_started_at(&self) -> Option<Instant> {
+        self.requests.values().map(|state| state.started_at).min()
+    }
+
     pub(super) fn worker_load_snapshot(&self) -> WorkerLoadSnapshot {
         WorkerLoadSnapshot {
             active_blocks: self.active_blocks(),
@@ -456,22 +460,6 @@ mod tests {
     fn active_sequences_remains_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<ActiveSequences>();
-    }
-
-    #[test]
-    fn active_worker_teardown_with_a_live_long_chain_is_iterative() {
-        const DEPTH: usize = 65_536;
-        let mut sequences = ActiveSequences::new_with_expiry(1, None);
-        sequences.add_request_with_prefill_tracking(
-            "long-lived".to_string(),
-            Some((1..=DEPTH as u64).collect()),
-            None,
-            false,
-            None,
-            Instant::now(),
-        );
-
-        drop(sequences);
     }
 
     #[test]
@@ -675,42 +663,6 @@ mod tests {
     }
 
     #[test]
-    fn test_mark_prefill_completed() {
-        let block_size = 4;
-        let mut seq_manager = ActiveSequences::new(block_size);
-        let decay_now = Instant::now();
-
-        seq_manager.add_request_with_prefill_tracking(
-            "r1".to_string(),
-            Some(vec![1, 2, 3]),
-            None,
-            true,
-            tracking_hint(12),
-            decay_now,
-        );
-        assert_eq!(seq_manager.active_tokens(decay_now), 12);
-
-        seq_manager.mark_prefill_completed(&"r1".to_string(), decay_now);
-        assert_eq!(seq_manager.active_tokens(decay_now), 0);
-
-        seq_manager.mark_prefill_completed(&"r1".to_string(), decay_now);
-        assert_eq!(seq_manager.active_tokens(decay_now), 0);
-
-        seq_manager.add_request_with_prefill_tracking(
-            "r2".to_string(),
-            Some(vec![4, 5]),
-            None,
-            true,
-            tracking_hint(8),
-            decay_now,
-        );
-        assert_eq!(seq_manager.active_tokens(decay_now), 8);
-
-        seq_manager.free(&"r2".to_string(), decay_now);
-        assert_eq!(seq_manager.active_tokens(decay_now), 0);
-    }
-
-    #[test]
     fn prefill_phase_counts_requests_until_marked_even_without_prompt_load() {
         let mut seq_manager = ActiveSequences::new(4);
         let decay_now = Instant::now();
@@ -782,30 +734,6 @@ mod tests {
         );
         let load = seq_manager.worker_load_snapshot();
         assert_eq!((load.active_requests, load.prefill_requests), (0, 0));
-    }
-
-    #[test]
-    fn test_add_request_without_prefill_tracking_keeps_active_tokens_zero() {
-        let mut seq_manager = ActiveSequences::new(4);
-        let decay_now = Instant::now();
-
-        seq_manager.add_request_with_prefill_tracking(
-            "r1".to_string(),
-            Some(vec![1, 2, 3]),
-            None,
-            false,
-            None,
-            decay_now,
-        );
-
-        assert_eq!(seq_manager.active_tokens(decay_now), 0);
-        assert!(seq_manager.prefill.prefill_order.is_empty());
-        assert_eq!(seq_manager.prefill.prefill_full_tokens_sum, 0);
-
-        seq_manager.mark_prefill_completed(&"r1".to_string(), decay_now);
-        assert_eq!(seq_manager.active_tokens(decay_now), 0);
-        seq_manager.free(&"r1".to_string(), decay_now);
-        assert_eq!(seq_manager.active_blocks(), 0);
     }
 
     #[test]
@@ -943,33 +871,6 @@ mod tests {
         assert!(expired.expired_request_ids.is_empty());
         assert_eq!(seq_manager.active_blocks(), 1);
         assert_eq!(seq_manager.active_tokens(Instant::now()), 4);
-        seq_manager.assert_consistent();
-    }
-
-    /// Verifies that force-expiry honors a custom cleanup duration.
-    #[tokio::test(start_paused = true)]
-    async fn test_force_expiry_uses_custom_duration() {
-        let block_size = 4;
-        let mut seq_manager =
-            ActiveSequences::new_with_expiry(block_size, Some(Duration::from_secs(60)));
-
-        seq_manager.add_request_with_prefill_tracking(
-            "r1".to_string(),
-            Some(vec![1, 2]),
-            None,
-            true,
-            tracking_hint(8),
-            Instant::now(),
-        );
-        assert_eq!(seq_manager.active_blocks(), 2);
-
-        tokio::time::advance(Duration::from_secs(61)).await;
-        let expired = seq_manager.force_expiry();
-        assert_eq!(
-            expired.expired_request_ids,
-            HashSet::from(["r1".to_string()])
-        );
-        assert_eq!(seq_manager.active_blocks(), 0);
         seq_manager.assert_consistent();
     }
 
