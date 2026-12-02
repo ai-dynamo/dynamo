@@ -951,7 +951,6 @@ mod tests {
         assert_eq!(loads[0].routing_group, "b");
         assert_eq!(loads[0].oldest_request_age_secs, None);
 
-        // A free is not an expiry: the age goes away and the count stays at 0.
         registry.free(&key("a"), "req-1").unwrap();
         let loads = registry.list_loads(None, Some("a"));
         assert_eq!(loads[0].oldest_request_age_secs, None);
