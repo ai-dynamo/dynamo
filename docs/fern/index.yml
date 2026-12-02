@@ -67,34 +67,6 @@ navigation:
   # ==================== Deployment ====================
   - tab: deployment
     layout:
-      - page: Choose How to Deploy
-        path: pages/deployment/overview.mdx
-        slug: deployment
-        icon: signs-post
-      - page: Compatibility
-        icon: shield-halved
-        path: pages/reference/general/compatibility.mdx
-        slug: reference/compatibility
-      - section: Agent Skills
-        slug: agent-skills
-        icon: robot
-        collapsed: true
-        contents:
-          - page: Overview
-            path: pages/agent-skills/overview.mdx
-            icon: robot
-          - page: Deployment and Operations
-            path: pages/agent-skills/deployment.mdx
-            slug: deployment
-            icon: screwdriver-wrench
-          - page: Performance Optimization
-            path: pages/agent-skills/optimization.mdx
-            slug: optimization
-            icon: gauge-high
-          - page: Development and Documentation
-            path: pages/agent-skills/development.mdx
-            slug: development
-            icon: code
       - section: Kubernetes
         slug: kubernetes
         icon: fa-brands fa-kubernetes
@@ -337,6 +309,31 @@ navigation:
                   - page: LMCache, HiCache, or FlexKV
                     path: pages/cli/kv-cache-offloading/other-integrations.mdx
                     slug: other-integrations
+
+      - page: Compatibility
+        icon: shield-halved
+        path: pages/reference/general/compatibility.mdx
+        slug: reference/compatibility
+      - section: Agent Skills
+        slug: agent-skills
+        icon: robot
+        collapsed: true
+        contents:
+          - page: Overview
+            path: pages/agent-skills/overview.mdx
+            icon: robot
+          - page: Deployment and Operations
+            path: pages/agent-skills/deployment.mdx
+            slug: deployment
+            icon: screwdriver-wrench
+          - page: Performance Optimization
+            path: pages/agent-skills/optimization.mdx
+            slug: optimization
+            icon: gauge-high
+          - page: Development and Documentation
+            path: pages/agent-skills/development.mdx
+            slug: development
+            icon: code
 
   - tab: recipes
     layout:

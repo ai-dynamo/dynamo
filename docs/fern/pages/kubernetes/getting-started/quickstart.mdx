@@ -6,6 +6,9 @@ subtitle: Get a model running on Kubernetes and send your first request.
 ---
 
 import { KubernetesContainerSelector } from "@/components/KubernetesContainerSelector";
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch current="kubernetes" kubernetes="quickstart" local="../../cli/getting-started/quickstart" />
 
 Select **NVIDIA GPU** or **Intel GPU** based on the accelerator hardware in your cluster, and
 follow that tab throughout the guide. The Intel GPU path uses the XPU runtime and tooling.
