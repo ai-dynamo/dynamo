@@ -7,12 +7,11 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any
 
 # Tunables and contract values (kept here to avoid magic numbers in the body).
@@ -37,37 +36,40 @@ def request_json(
     payload: dict[str, Any] | None = None,
     timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
 ) -> tuple[int, Any]:
-    # Only talk to real HTTP(S) endpoints; urlopen otherwise happily opens
-    # file:// and other local schemes if a bad --base-url is passed.
-    scheme = urllib.parse.urlparse(url).scheme
-    if scheme not in ("http", "https"):
-        return 0, {"error": f"unsupported URL scheme: {scheme!r}"}
+    # Only talk to real HTTP(S) endpoints using explicit http.client connections.
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return 0, {"error": f"unsupported or incomplete URL: {url!r}"}
     data = None
     headers = {"Accept": "application/json"}
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    conn_cls = (
+        http.client.HTTPSConnection
+        if parsed.scheme == "https"
+        else http.client.HTTPConnection
+    )
+    conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-            raw = resp.read().decode("utf-8", errors="replace")
-            if not raw:
-                return resp.status, None
-            try:
-                return resp.status, json.loads(raw)
-            except json.JSONDecodeError:
-                # A 200 with a non-JSON body should surface as a structured
-                # failure, not crash the smoke test.
-                return resp.status, raw
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
+        conn.request(method, path, body=data, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        if not raw:
+            return resp.status, None
         try:
-            body = json.loads(raw)
+            return resp.status, json.loads(raw)
         except json.JSONDecodeError:
-            body = raw
-        return exc.code, body
-    except urllib.error.URLError as exc:
-        return 0, {"error": str(exc.reason)}
+            # A 200 with a non-JSON body should surface as a structured
+            # failure, not crash the smoke test.
+            return resp.status, raw
+    except (OSError, http.client.HTTPException) as exc:
+        return 0, {"error": str(exc)}
+    finally:
+        conn.close()
 
 
 def choose_model(models_body: Any) -> str | None:

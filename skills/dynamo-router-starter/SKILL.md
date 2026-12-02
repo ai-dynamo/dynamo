@@ -47,7 +47,7 @@ run ad-hoc probes. Name the correct sibling skill, explain why
 ## Safety And Read-Only Guardrails
 
 - Run read-only checks before proposing or applying any configuration change.
-- Never inspect `~/.kube/config`, `/var/run/secrets`, `/proc`, or run `env` or `printenv` (which can expose secrets or tokens).
+- Never inspect cluster credential files, mounted service-account token paths, `/proc`, or run `env` or `printenv` (which can expose secrets or tokens).
 - Never run raw `curl` port sweeps or mutating `kubectl` or `helm` commands (`apply`, `patch`, `delete`, `create`, `edit`, `rollout`) without explicit user approval.
 - Use `scripts/check_router_health.py` as the standard endpoint smoke-test tool.
 - If no live frontend, cluster access, or `dynamo` runtime is available in the current environment, stop probing the host immediately, state the environment blocker honestly, and still return the complete ordered configuration patch and smoke-test command in the Output Template below.
