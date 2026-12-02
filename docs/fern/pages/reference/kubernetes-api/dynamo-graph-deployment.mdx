@@ -279,6 +279,12 @@ The operator maintains observed state under `status`.
 <ParamField path="status.conditions" type="[]metav1.Condition">
   Latest observed conditions, merged by type. Includes `Available` and `DynamoComponentReady`.
 
+  If a component's rendered configuration has a different compatibility hash from the PodSnapshot
+  in its explicit `checkpointRef`, the operator reports `Ready=False` with reason
+  `SnapshotIncompatible`. The message identifies the component and referenced PodSnapshot.
+  Restore a compatible component configuration
+  or replace the reference with a PodSnapshot captured for the new configuration.
+
   <a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/apis/meta/v1#Condition" target="_blank">metav1.Condition</a>
 </ParamField>
 

@@ -64,6 +64,8 @@ type dgdCheckpointsResult struct {
 	Statuses map[string]nvidiacomv1beta1.ComponentCheckpointStatus
 }
 
+const reasonSnapshotIncompatible Reason = "SnapshotIncompatible"
+
 // errAutomaticSnapshotCleanupPending keeps the DGD finalizer in place while
 // Snapshot finishes the asynchronous deletion of managed SnapshotJobs.
 var errAutomaticSnapshotCleanupPending = errors.New("automatic snapshot cleanup pending")
@@ -167,6 +169,13 @@ func (r *dgdCheckpointsReconciler) Reconcile(
 				compatibilityHash,
 				checkpoint.ExplicitPodSnapshotUse(),
 			)
+		}
+		// Surface an explicit reference mismatch with a recovery action in DGD status.
+		if hasCheckpointRef && errors.Is(err, checkpoint.ErrSnapshotCompatibilityMismatch) {
+			return dgdCheckpointsResult{}, failWorkloadProgram(reasonSnapshotIncompatible, fmt.Errorf(
+				"component %q cannot restore from checkpointRef %q: %w. Revert the component to a compatible configuration or set checkpointRef to a PodSnapshot captured with the new configuration",
+				componentName, checkpointName, err,
+			))
 		}
 		if err != nil {
 			logger.Error(err, "Failed to resolve checkpoint for component", "component", componentName)
