@@ -33,6 +33,7 @@ HOT_PATH_RULES = (
     ("lib/frontend-protocols/src", 7, "protocol conversion"),
     ("lib/llm/src/migration.rs", 7, "request retry/migration"),
     ("lib/llm/src/kv_router", 8, "llm kv routing"),
+    ("lib/state-sync/src", 8, "router state sync"),
     ("lib/router/scheduler/src", 9, "router scheduling kernel"),
     ("lib/router/worker-selection/src", 8, "router worker selection"),
     ("lib/router/admission/src", 8, "router admission"),

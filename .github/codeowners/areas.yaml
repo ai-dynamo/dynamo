@@ -79,7 +79,15 @@ areas:
   - lib/llm/src/kv_router.rs
   - lib/llm/src/kv_router/
   - lib/llm/src/routing_policy.rs
-  - lib/llm/src/kv_router/indexer/
+  - lib/llm/src/scheduler_load.rs
+  - lib/state-sync/src/indexer/
+  - lib/state-sync/src/sequence.rs
+  - lib/state-sync/src/sequence/
+  - lib/state-sync/src/load/active_load.rs
+  - lib/state-sync/src/load/metrics_subscriber.rs
+  - lib/state-sync/src/load/routing_load.rs
+  - lib/state-sync/src/metrics.rs
+  - lib/state-sync/src/metrics/
   - lib/llm/src/kv_router/prefill_router/
   - lib/llm/src/kv_router/publisher/
   - tests/router/
@@ -128,6 +136,7 @@ areas:
   - examples/backends/trtllm/
   - lib/mocker/servers/trtllm/
   - lib/sidecar/trtllm/
+  - lib/backends/trtllm/
 - label: backend-sglang
   github_team: '@ai-dynamo/dynamo-backend-sglang-codeowners'
   path_globs:
@@ -144,6 +153,7 @@ areas:
   - components/src/dynamo/triton/**
   - docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/triton/
   - lib/sidecar/triton/
+  - lib/backends/triton/
 - label: sidecar
   github_team: '@ai-dynamo/dynamo-sidecar-codeowners'
   path_globs:
@@ -236,6 +246,7 @@ areas:
   - lib/bindings/python/
   - lib/error/
   - lib/llm/
+  - lib/state-sync/
   - lib/llm/benches/
   - lib/llm/examples/
   - lib/llm/src/bin/
@@ -425,6 +436,7 @@ areas:
   - deploy/operator/internal/controller/lpx/
   - deploy/operator/internal/dynamo/lpx/
   - lib/sidecar/lpx/
+  - lib/backends/lpx/
 - label: gms
   github_team: '@ai-dynamo/dynamo-gms-codeowners'
   path_globs:
@@ -478,6 +490,8 @@ areas:
   - benchmarks/request_trace/README.md
   - benchmarks/request_trace/__init__.py
   - benchmarks/request_trace/convert_to_perfetto.py
+  - benchmarks/request_trace/nsys_request_timeline.py
+  - benchmarks/request_trace/tests/
   - benchmarks/request_trace/validate_convert_to_perfetto.py
   - benchmarks/router/
   - benchmarks/sin_load_generator/
@@ -1086,10 +1100,14 @@ shared:
   - router
   - multimodal
   - kv-memory
-- glob: lib/llm/src/discovery/worker_monitor.rs
+- glob: lib/state-sync/src/load/worker_monitor.rs
   owners:
   - runtime
   - epp
+- glob: lib/state-sync/AGENTS.md
+  owners:
+  - runtime
+  - router
 - glob: lib/llm/src/entrypoint.rs
   owners:
   - frontend
@@ -1131,7 +1149,7 @@ shared:
   owners:
   - router
   - epp
-- glob: lib/llm/src/kv_router/routing_load.rs
+- glob: lib/state-sync/src/load/routing_load.rs
   owners:
   - router
   - epp
@@ -1274,6 +1292,18 @@ shared:
 - glob: lib/backends/vllm/
   owners:
   - backend-vllm
+  - sidecar
+- glob: lib/backends/trtllm/
+  owners:
+  - backend-trtllm
+  - sidecar
+- glob: lib/backends/lpx/
+  owners:
+  - lpx
+  - sidecar
+- glob: lib/backends/triton/
+  owners:
+  - backend-triton
   - sidecar
 - glob: tests/serve/test_sidecar.py
   owners:
