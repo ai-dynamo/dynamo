@@ -425,7 +425,7 @@ impl RoutingHost {
         candidates.into_iter().any(|id| {
             dispatchable.contains(&id)
                 && match &self.policy {
-                    RoutingPolicy::Kv(chooser) => chooser.has_prepared_worker(id),
+                    RoutingPolicy::Kv(chooser) => chooser.has_registered_worker(id),
                     _ => true,
                 }
         })

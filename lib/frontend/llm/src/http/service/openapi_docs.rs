@@ -490,8 +490,9 @@ fn create_operation_for_route(route: &RouteDoc) -> utoipa::openapi::path::Operat
                  Reads committed routing state, including candidates held out of automatic routing. \
                  Kubernetes admission requires pod-mode discovery and distinct Pod names across \
                  the rollout. Before releasing a candidate, the controller must verify Kubernetes \
-                 ContainersReady and absence of a deletion timestamp on the candidate and its \
-                 required peers in the same revision.",
+                 ContainersReady and absence of a deletion timestamp for the instance it probes. \
+                 For prefill/decode, also require a 204 from this frontend for a specific locally \
+                 ready, nonterminating worker in the opposite role of the same revision.",
             ))
             .parameter(
                 ParameterBuilder::new()

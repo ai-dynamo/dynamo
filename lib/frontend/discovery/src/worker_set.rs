@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     chat_input::ChatInputPolicy,
     discovery::allocator::AllocatorTrimOnDrop,
-    kv_router::{EncoderRouter, RoutingHost, prefill_router::PrefillRouterLifecycle},
+    kv_router::{EncoderRouter, KvRouter, prefill_router::PrefillRouterLifecycle},
     preprocessor::OpenAIPreprocessor,
 };
 use dynamo_frontend_protocols::types::{
@@ -224,7 +224,8 @@ pub struct WorkerSet {
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
 
-    pub(crate) routing_host: Option<Arc<RoutingHost>>,
+    /// The serving chooser whose scheduler must also recognize a dispatchable worker.
+    pub(crate) kv_chooser: Option<Arc<KvRouter>>,
 
     /// Cached tokenizer and prompt formatter for the System One API.
     pub(crate) systemone_preprocessor: Option<Arc<OpenAIPreprocessor>>,
@@ -295,7 +296,7 @@ impl WorkerSet {
             tensor_engine: None,
             realtime_engine: None,
             generate_engine: None,
-            routing_host: None,
+            kv_chooser: None,
             systemone_preprocessor: None,
             load_context: None,
             load_thresholds: None,
@@ -616,7 +617,7 @@ impl WorkerSet {
     }
 
     pub(super) fn has_prepared_worker(&self, worker_id: Option<u64>) -> bool {
-        let Some(target) = &self.topology_target else {
+        let (Some(target), Some(dispatch)) = (&self.topology_target, &self.dispatch_rx) else {
             return false;
         };
         if self
@@ -624,24 +625,20 @@ impl WorkerSet {
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
             || target.admitted_ids.has_changed().is_err()
+            || dispatch.has_changed().is_err()
         {
             return false;
         }
         let admitted = target.admitted_ids.borrow();
-        let mut candidates = admitted
-            .iter()
-            .copied()
-            .filter(|&id| worker_id.is_none_or(|worker_id| id == worker_id));
-        match &self.routing_host {
-            Some(host) => host.has_prepared_worker(candidates),
-            None => self.dispatch_rx.as_ref().is_some_and(|dispatch| {
-                if dispatch.has_changed().is_err() {
-                    return false;
-                }
-                let dispatch = dispatch.borrow();
-                candidates.any(|id| dispatch.contains(id))
-            }),
-        }
+        let dispatch = dispatch.borrow();
+        admitted.iter().copied().any(|id| {
+            worker_id.is_none_or(|worker_id| id == worker_id)
+                && dispatch.contains(id)
+                && self
+                    .kv_chooser
+                    .as_ref()
+                    .is_none_or(|chooser| chooser.has_registered_worker(id))
+        })
     }
 
     /// Whether this set follows discovered workers. Its engines then go through a routing
@@ -788,7 +785,7 @@ impl WorkerSet {
             // inject the adapter identity. Fail closed instead of serving the base weights.
             realtime_engine: None,
             generate_engine,
-            routing_host: self.routing_host.clone(),
+            kv_chooser: self.kv_chooser.clone(),
             systemone_preprocessor: None,
             load_context: self.load_context.clone(),
             load_thresholds: self.load_thresholds.clone(),
