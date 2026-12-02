@@ -938,18 +938,13 @@ impl KvRouter {
         let workers_for_availability = workers_with_configs.clone();
         let policy_for_availability = admission_policy.clone();
         let available_worker_provider: WorkerAvailabilityProvider = Arc::new(move |request| {
-            // An unready worker is available only to the request whose caller names it. A pin
-            // is no evidence of that: a route preview and a session binding pin workers the
+            // An unready worker is available only to the request whose caller names it, and
+            // it alone is added: its unready peers stay out. A pin is no evidence that the
+            // caller named a worker: a route preview and a session binding pin workers the
             // caller never named, and a caller's worker-only choice can reach here unpinned.
             // Every other request shares the routable set.
-            let names_unready_worker = request
-                .named_worker
-                .is_some_and(|worker_id| client_for_availability.is_instance_unready(worker_id));
-            let available = if names_unready_worker {
-                client_for_availability.dispatchable_instance_ids()
-            } else {
-                client_for_availability.available_instance_ids()
-            };
+            let available =
+                client_for_availability.available_instance_ids_for(request.named_worker);
             match policy_for_availability.as_ref() {
                 Some(policy) => {
                     policy.refresh_admission(request, available, &workers_for_availability)
