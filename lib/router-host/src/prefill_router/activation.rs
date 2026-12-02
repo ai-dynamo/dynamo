@@ -295,7 +295,7 @@ impl PrefillRouter {
         let endpoint_id = endpoint.id();
         let client = target.client(context.parent_token.clone()).await?;
 
-        // Start runtime config watcher for this endpoint (needed for get_disaggregated_endpoint)
+        // Start runtime config watcher for this endpoint (needed for prefill_worker_info)
         // This must be done before creating the router so bootstrap info is available
         context
             .endpoints

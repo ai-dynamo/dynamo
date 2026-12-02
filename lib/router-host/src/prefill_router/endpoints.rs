@@ -19,6 +19,21 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{KvRouter, SelectionPolicySource};
 
+/// What the prefill hop reads from the runtime config of the prefill worker it selected. The
+/// default is the answer for an unknown worker.
+#[derive(Debug, Default)]
+pub struct PrefillWorkerInfo {
+    /// The bootstrap endpoint this worker publishes for the prefill-to-decode handoff.
+    pub disaggregated_endpoint: Option<DisaggregatedEndpoint>,
+    /// The worker's `data_parallel_size`, which encodes the prefill DP rank into the bootstrap
+    /// room.
+    pub data_parallel_size: Option<u32>,
+    /// Whether this worker advertises `DISAGG_PREFILL_CANCEL_ANYTIME_V1`.
+    pub cancel_anytime: bool,
+    /// The topology constraints decode must satisfy to receive this prefill worker's KV.
+    pub kv_transfer_constraints: Option<RoutingConstraints>,
+}
+
 /// The per-endpoint state a prefill worker set shares with every other router of its endpoint,
 /// as far as [`PrefillRouter`](super::PrefillRouter) needs it: the runtime configs its workers
 /// publish, and the `KvRouter` built on them.
@@ -29,37 +44,20 @@ use crate::{KvRouter, SelectionPolicySource};
 #[async_trait]
 pub trait PrefillEndpointProvider: Send + Sync {
     /// Start, or reuse, the watch of the endpoint's per-worker runtime configs. The per-worker
-    /// lookups below answer only for endpoints that have one.
+    /// lookup below answers only for endpoints that have one.
     async fn get_or_create_runtime_config_watcher(
         &self,
         endpoint: &Endpoint,
     ) -> anyhow::Result<RuntimeConfigWatch>;
 
-    /// Whether this worker advertises the runtime capability. False for an unknown worker.
-    fn worker_supports_runtime_capability(
+    /// What the prefill hop needs from this worker's runtime config, in one read of the
+    /// endpoint's configs: the hop asks once per request. Fails when the worker's KV transfer
+    /// topology is required and cannot be derived.
+    fn prefill_worker_info(
         &self,
         endpoint_id: &EndpointId,
         worker_id: WorkerId,
-        capability: &str,
-    ) -> bool;
-
-    /// The bootstrap endpoint this worker publishes for the prefill-to-decode handoff.
-    fn get_disaggregated_endpoint(
-        &self,
-        endpoint_id: &EndpointId,
-        worker_id: WorkerId,
-    ) -> Option<DisaggregatedEndpoint>;
-
-    /// The worker's `data_parallel_size`, which encodes the prefill DP rank into the bootstrap
-    /// room.
-    fn get_data_parallel_size(&self, endpoint_id: &EndpointId, worker_id: WorkerId) -> Option<u32>;
-
-    /// The topology constraints decode must satisfy to receive this prefill worker's KV.
-    fn get_kv_transfer_routing_constraints(
-        &self,
-        endpoint_id: &EndpointId,
-        worker_id: WorkerId,
-    ) -> anyhow::Result<Option<RoutingConstraints>>;
+    ) -> anyhow::Result<PrefillWorkerInfo>;
 
     /// Build the `KvRouter` of the worker set behind `client`.
     #[allow(clippy::too_many_arguments)]
@@ -100,28 +98,12 @@ impl PrefillEndpointProvider for TestEndpointProvider {
         .await
     }
 
-    fn worker_supports_runtime_capability(&self, _: &EndpointId, _: WorkerId, _: &str) -> bool {
-        false
-    }
-
-    fn get_disaggregated_endpoint(
+    fn prefill_worker_info(
         &self,
         _: &EndpointId,
         _: WorkerId,
-    ) -> Option<DisaggregatedEndpoint> {
-        None
-    }
-
-    fn get_data_parallel_size(&self, _: &EndpointId, _: WorkerId) -> Option<u32> {
-        None
-    }
-
-    fn get_kv_transfer_routing_constraints(
-        &self,
-        _: &EndpointId,
-        _: WorkerId,
-    ) -> anyhow::Result<Option<RoutingConstraints>> {
-        Ok(None)
+    ) -> anyhow::Result<PrefillWorkerInfo> {
+        Ok(PrefillWorkerInfo::default())
     }
 
     async fn kv_chooser_for_with_policy_and_client(

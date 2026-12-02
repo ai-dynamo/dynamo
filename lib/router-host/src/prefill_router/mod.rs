@@ -40,7 +40,6 @@ use dynamo_frontend_protocols::{
         preprocessor::{BootstrapInfo, PrefillResult, TraceLink},
     },
 };
-use dynamo_model_card::local_model::runtime_config::DISAGG_PREFILL_CANCEL_ANYTIME_V1;
 
 mod activation;
 mod admission;
@@ -50,7 +49,7 @@ mod endpoints;
 mod handoff;
 mod query;
 use activation::ActivationSnapshot;
-pub use endpoints::PrefillEndpointProvider;
+pub use endpoints::{PrefillEndpointProvider, PrefillWorkerInfo};
 use handoff::PrefillTask;
 pub use query::PrefillReservation;
 
@@ -640,13 +639,8 @@ impl
                 booking,
             } = router
                 .select_and_dispatch_prefill(prefill_context, |request, target| {
-                    let prepared = self.prepare_prefill_dispatch(request, target, endpoint_id)?;
-                    let prefill_supports_cancellation =
-                        self.endpoints.worker_supports_runtime_capability(
-                            endpoint_id,
-                            prepared.worker_id,
-                            DISAGG_PREFILL_CANCEL_ANYTIME_V1,
-                        );
+                    let (prepared, prefill_supports_cancellation) =
+                        self.prepare_prefill_dispatch(request, target, endpoint_id)?;
                     if let Some(guard) = cancellation::arm_for(
                         prefill_supports_cancellation,
                         self.decode_supports_prefill_cancellation,
@@ -837,54 +831,41 @@ impl PrefillRouter {
         request: &mut PreprocessedRequest,
         target: AffinityTarget,
         endpoint_id: &EndpointId,
-    ) -> anyhow::Result<PreparedPrefill> {
+    ) -> anyhow::Result<(PreparedPrefill, bool)> {
         let AffinityTarget { worker_id, dp_rank } = target;
-        let topology_constraints =
-            self.preflight_kv_transfer_constraints(Some(endpoint_id), worker_id)?;
+        let PrefillWorkerInfo {
+            disaggregated_endpoint,
+            data_parallel_size,
+            cancel_anytime,
+            kv_transfer_constraints,
+        } = self.endpoints.prefill_worker_info(endpoint_id, worker_id)?;
 
-        let bootstrap_info = self
-            .endpoints
-            .get_disaggregated_endpoint(endpoint_id, worker_id)
-            .map(|endpoint| (endpoint_id, endpoint))
-            .and_then(|(endpoint_id, endpoint)| {
-                let host = endpoint.bootstrap_host?;
-                let port = endpoint.bootstrap_port?;
-                let dp_size = self
-                    .endpoints
-                    .get_data_parallel_size(endpoint_id, worker_id);
-                let random_room = rand::random_range(0..=i64::MAX.cast_unsigned());
-                let bootstrap_room = compute_bootstrap_room(dp_rank, dp_size, random_room);
-                Some(BootstrapInfo {
-                    bootstrap_host: host,
-                    bootstrap_port: port,
-                    bootstrap_room,
-                    handoff_id: Some(Uuid::new_v4()),
-                })
-            });
+        let bootstrap_info = disaggregated_endpoint.and_then(|endpoint| {
+            let host = endpoint.bootstrap_host?;
+            let port = endpoint.bootstrap_port?;
+            let random_room = rand::random_range(0..=i64::MAX.cast_unsigned());
+            let bootstrap_room = compute_bootstrap_room(dp_rank, data_parallel_size, random_room);
+            Some(BootstrapInfo {
+                bootstrap_host: host,
+                bootstrap_port: port,
+                bootstrap_room,
+                handoff_id: Some(Uuid::new_v4()),
+            })
+        });
         let routing = request.routing_mut();
         routing.prefill_worker_id = Some(worker_id);
         routing.prefill_dp_rank = dp_rank;
         request.bootstrap_info = bootstrap_info.clone();
 
-        Ok(PreparedPrefill {
-            worker_id,
-            prefill_dp_rank: dp_rank,
-            bootstrap_info,
-            topology_constraints,
-        })
-    }
-
-    fn preflight_kv_transfer_constraints(
-        &self,
-        endpoint_id: Option<&EndpointId>,
-        worker_id: u64,
-    ) -> anyhow::Result<Option<RoutingConstraints>> {
-        let Some(endpoint_id) = endpoint_id else {
-            return Ok(None);
-        };
-
-        self.endpoints
-            .get_kv_transfer_routing_constraints(endpoint_id, worker_id)
+        Ok((
+            PreparedPrefill {
+                worker_id,
+                prefill_dp_rank: dp_rank,
+                bootstrap_info,
+                topology_constraints: kv_transfer_constraints,
+            },
+            cancel_anytime,
+        ))
     }
 }
 

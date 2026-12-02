@@ -60,14 +60,15 @@ use dynamo_lora::{
 };
 use dynamo_model_card::{
     local_model::runtime_config::{
-        DisaggregatedEndpoint, ModelRuntimeConfig, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
-        topology_taint,
+        DISAGG_PREFILL_CANCEL_ANYTIME_V1, ModelRuntimeConfig,
+        VLLM_INFERENCE_V1_GENERATE_CAPABILITY, topology_taint,
     },
     model_card::ModelDeploymentCard,
     model_type::ModelType,
 };
 use dynamo_router_host::{
-    KvRouter, SelectionPolicySource, prefill_router::PrefillEndpointProvider,
+    KvRouter, SelectionPolicySource,
+    prefill_router::{PrefillEndpointProvider, PrefillWorkerInfo},
     worker_set_target::WorkerSetTarget,
 };
 use dynamo_router_protocol::worker_type::WorkerType;
@@ -2939,46 +2940,6 @@ impl ModelManager {
         coordinator.subscribe()
     }
 
-    /// Get disaggregated endpoint for a specific worker.
-    pub fn get_disaggregated_endpoint(
-        &self,
-        endpoint_id: &EndpointId,
-        worker_id: WorkerId,
-    ) -> Option<DisaggregatedEndpoint> {
-        let rx = self.runtime_configs.get(endpoint_id)?;
-        let configs = rx.borrow();
-        configs.get(&worker_id)?.disaggregated_endpoint.clone()
-    }
-
-    /// Get the registered `data_parallel_size` for a specific worker.
-    /// Used by PD prefill routing so the chosen prefill DP rank can be
-    /// encoded into `bootstrap_room` (`bootstrap_room % dp_size == dp_rank`)
-    /// and recovered modulo-style on the decode side.
-    pub fn get_data_parallel_size(
-        &self,
-        endpoint_id: &EndpointId,
-        worker_id: WorkerId,
-    ) -> Option<u32> {
-        let rx = self.runtime_configs.get(endpoint_id)?;
-        let configs = rx.borrow();
-        Some(configs.get(&worker_id)?.data_parallel_size)
-    }
-
-    pub fn worker_supports_runtime_capability(
-        &self,
-        endpoint_id: &EndpointId,
-        worker_id: WorkerId,
-        capability: &str,
-    ) -> bool {
-        let Some(rx) = self.runtime_configs.get(endpoint_id) else {
-            return false;
-        };
-        let configs = rx.borrow();
-        configs
-            .get(&worker_id)
-            .is_some_and(|config| config.supports_runtime_capability(capability))
-    }
-
     /// Whether any worker on this endpoint advertises a required KV-transfer topology policy.
     pub fn has_kv_transfer_required_routing_policy(&self, endpoint_id: &EndpointId) -> bool {
         let Some(rx) = self.runtime_configs.get(endpoint_id) else {
@@ -2988,74 +2949,106 @@ impl ModelManager {
         has_required_kv_transfer_policy(&configs)
     }
 
-    /// Build topology routing constraints from a selected prefill worker's metadata.
-    pub fn get_kv_transfer_routing_constraints(
+    /// What the prefill hop needs from a selected prefill worker's runtime config, in one read
+    /// of the endpoint's configs: one map probe and one watch borrow per request.
+    ///
+    /// `data_parallel_size` lets PD prefill routing encode the chosen prefill DP rank into
+    /// `bootstrap_room` (`bootstrap_room % dp_size == dp_rank`), recovered modulo-style on the
+    /// decode side.
+    pub fn prefill_worker_info(
         &self,
         endpoint_id: &EndpointId,
         worker_id: WorkerId,
-    ) -> anyhow::Result<Option<RoutingConstraints>> {
+    ) -> anyhow::Result<PrefillWorkerInfo> {
         let Some(rx) = self.runtime_configs.get(endpoint_id) else {
             tracing::debug!(%endpoint_id, worker_id, "no runtime configs for topology routing");
-            return Ok(None);
+            return Ok(PrefillWorkerInfo::default());
         };
         let configs = rx.borrow();
         let Some(config) = configs.get(&worker_id) else {
-            tracing::debug!(
-                %endpoint_id,
-                worker_id,
-                num_workers = configs.len(),
-                worker_ids = ?configs.keys().collect::<Vec<_>>(),
-                "selected prefill worker missing from runtime configs for topology routing"
-            );
-            if has_required_kv_transfer_policy(&configs) {
+            kv_transfer_constraints_for_missing_worker(endpoint_id, worker_id, &configs)?;
+            return Ok(PrefillWorkerInfo::default());
+        };
+        let kv_transfer_constraints =
+            kv_transfer_routing_constraints(endpoint_id, worker_id, config)?;
+        Ok(PrefillWorkerInfo {
+            disaggregated_endpoint: config.disaggregated_endpoint.clone(),
+            data_parallel_size: Some(config.data_parallel_size),
+            cancel_anytime: config.supports_runtime_capability(DISAGG_PREFILL_CANCEL_ANYTIME_V1),
+            kv_transfer_constraints,
+        })
+    }
+}
+
+/// A selected prefill worker that is missing from the runtime configs has no KV transfer
+/// topology. That fails the request only when some worker requires one.
+fn kv_transfer_constraints_for_missing_worker(
+    endpoint_id: &EndpointId,
+    worker_id: WorkerId,
+    configs: &HashMap<WorkerId, ModelRuntimeConfig>,
+) -> anyhow::Result<()> {
+    tracing::debug!(
+        %endpoint_id,
+        worker_id,
+        num_workers = configs.len(),
+        worker_ids = ?configs.keys().collect::<Vec<_>>(),
+        "selected prefill worker missing from runtime configs for topology routing"
+    );
+    if has_required_kv_transfer_policy(configs) {
+        anyhow::bail!(
+            "selected prefill worker {worker_id} missing from runtime configs for endpoint {endpoint_id}; \
+             cannot derive KV transfer topology constraints for required policy"
+        );
+    }
+    Ok(())
+}
+
+/// Build topology routing constraints from a selected prefill worker's metadata.
+fn kv_transfer_routing_constraints(
+    endpoint_id: &EndpointId,
+    worker_id: WorkerId,
+    config: &ModelRuntimeConfig,
+) -> anyhow::Result<Option<RoutingConstraints>> {
+    let Some(domain) = config.kv_transfer_domain.as_deref() else {
+        tracing::debug!(
+            %endpoint_id,
+            worker_id,
+            topology_domains = ?config.topology_domains,
+            "selected prefill worker has no kv_transfer_domain"
+        );
+        return Ok(None);
+    };
+    let Some(value) = config.topology_domains.get(domain) else {
+        anyhow::bail!(
+            "selected prefill worker {worker_id} configured kv_transfer_domain={domain:?}, \
+             but topology_domains does not contain that domain"
+        );
+    };
+
+    let taint = topology_taint(domain, value);
+    let mut constraints = RoutingConstraints::default();
+    match config.kv_transfer_enforcement {
+        Some(KvTransferEnforcement::Required) => {
+            constraints.required_taints.insert(taint);
+        }
+        Some(KvTransferEnforcement::Preferred) => {
+            let Some(weight) = config.kv_transfer_preferred_weight else {
                 anyhow::bail!(
-                    "selected prefill worker {worker_id} missing from runtime configs for endpoint {endpoint_id}; \
-                     cannot derive KV transfer topology constraints for required policy"
+                    "selected prefill worker {worker_id} configured preferred KV transfer \
+                     enforcement for domain {domain:?}, but kv_transfer_preferred_weight is missing"
                 );
-            }
-            return Ok(None);
-        };
-        let Some(domain) = config.kv_transfer_domain.as_deref() else {
-            tracing::debug!(
-                %endpoint_id,
-                worker_id,
-                topology_domains = ?config.topology_domains,
-                "selected prefill worker has no kv_transfer_domain"
-            );
-            return Ok(None);
-        };
-        let Some(value) = config.topology_domains.get(domain) else {
+            };
+            constraints.preferred_taints.insert(taint, weight);
+        }
+        None => {
             anyhow::bail!(
                 "selected prefill worker {worker_id} configured kv_transfer_domain={domain:?}, \
-                 but topology_domains does not contain that domain"
+                 but kv_transfer_enforcement is missing"
             );
-        };
+        }
+    };
 
-        let taint = topology_taint(domain, value);
-        let mut constraints = RoutingConstraints::default();
-        match config.kv_transfer_enforcement {
-            Some(KvTransferEnforcement::Required) => {
-                constraints.required_taints.insert(taint);
-            }
-            Some(KvTransferEnforcement::Preferred) => {
-                let Some(weight) = config.kv_transfer_preferred_weight else {
-                    anyhow::bail!(
-                        "selected prefill worker {worker_id} configured preferred KV transfer \
-                         enforcement for domain {domain:?}, but kv_transfer_preferred_weight is missing"
-                    );
-                };
-                constraints.preferred_taints.insert(taint, weight);
-            }
-            None => {
-                anyhow::bail!(
-                    "selected prefill worker {worker_id} configured kv_transfer_domain={domain:?}, \
-                     but kv_transfer_enforcement is missing"
-                );
-            }
-        };
-
-        Ok(Some(constraints))
-    }
+    Ok(Some(constraints))
 }
 
 /// The prefill hop reads its endpoint's shared state, and builds its `KvRouter`, through this
@@ -3069,33 +3062,12 @@ impl PrefillEndpointProvider for ModelManager {
         ModelManager::get_or_create_runtime_config_watcher(self, endpoint).await
     }
 
-    fn worker_supports_runtime_capability(
+    fn prefill_worker_info(
         &self,
         endpoint_id: &EndpointId,
         worker_id: WorkerId,
-        capability: &str,
-    ) -> bool {
-        ModelManager::worker_supports_runtime_capability(self, endpoint_id, worker_id, capability)
-    }
-
-    fn get_disaggregated_endpoint(
-        &self,
-        endpoint_id: &EndpointId,
-        worker_id: WorkerId,
-    ) -> Option<DisaggregatedEndpoint> {
-        ModelManager::get_disaggregated_endpoint(self, endpoint_id, worker_id)
-    }
-
-    fn get_data_parallel_size(&self, endpoint_id: &EndpointId, worker_id: WorkerId) -> Option<u32> {
-        ModelManager::get_data_parallel_size(self, endpoint_id, worker_id)
-    }
-
-    fn get_kv_transfer_routing_constraints(
-        &self,
-        endpoint_id: &EndpointId,
-        worker_id: WorkerId,
-    ) -> anyhow::Result<Option<RoutingConstraints>> {
-        ModelManager::get_kv_transfer_routing_constraints(self, endpoint_id, worker_id)
+    ) -> anyhow::Result<PrefillWorkerInfo> {
+        ModelManager::prefill_worker_info(self, endpoint_id, worker_id)
     }
 
     async fn kv_chooser_for_with_policy_and_client(
@@ -3157,9 +3129,6 @@ mod tests {
     use dynamo_frontend_protocols::{
         Annotated,
         worker::{llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest},
-    };
-    use dynamo_model_card::local_model::runtime_config::{
-        DISAGG_PREFILL_CANCEL_ANYTIME_V1, ModelRuntimeConfig,
     };
     use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_state_sync::membership::{KvEventSource, KvSourceStatus};
@@ -3549,6 +3518,39 @@ mod tests {
     }
 
     #[test]
+    fn prefill_worker_info_reads_the_selected_worker_and_defaults_for_an_unknown_one() {
+        use dynamo_model_card::local_model::runtime_config::DisaggregatedEndpoint;
+
+        let manager = ModelManager::new();
+        let endpoint_id = EndpointId::from("test.prefill.generate");
+        let config = ModelRuntimeConfig {
+            data_parallel_size: 4,
+            disaggregated_endpoint: Some(DisaggregatedEndpoint {
+                bootstrap_host: Some("10.0.0.7".to_string()),
+                bootstrap_port: Some(9001),
+            }),
+            ..Default::default()
+        };
+        insert_runtime_configs(&manager, &endpoint_id, HashMap::from([(7, config)]));
+
+        let info = manager.prefill_worker_info(&endpoint_id, 7).unwrap();
+        assert_eq!(info.data_parallel_size, Some(4));
+        assert_eq!(
+            info.disaggregated_endpoint,
+            Some(DisaggregatedEndpoint {
+                bootstrap_host: Some("10.0.0.7".to_string()),
+                bootstrap_port: Some(9001),
+            })
+        );
+        assert!(!info.cancel_anytime);
+        assert!(info.kv_transfer_constraints.is_none());
+
+        let unknown = manager.prefill_worker_info(&endpoint_id, 8).unwrap();
+        assert_eq!(unknown.data_parallel_size, None);
+        assert_eq!(unknown.disaggregated_endpoint, None);
+    }
+
+    #[test]
     fn runtime_capability_lookup_is_worker_specific_and_fail_closed() {
         let manager = ModelManager::new();
         let endpoint_id = EndpointId::from("test.prefill.generate");
@@ -3569,18 +3571,20 @@ mod tests {
             HashMap::from([(7, enabled), (8, disabled)]),
         );
 
-        assert!(manager.worker_supports_runtime_capability(
-            &endpoint_id,
-            7,
-            DISAGG_PREFILL_CANCEL_ANYTIME_V1,
-        ));
+        assert!(
+            manager
+                .prefill_worker_info(&endpoint_id, 7)
+                .unwrap()
+                .cancel_anytime
+        );
         for (endpoint, worker_id) in [(&endpoint_id, 8), (&endpoint_id, 9), (&missing_endpoint, 7)]
         {
-            assert!(!manager.worker_supports_runtime_capability(
-                endpoint,
-                worker_id,
-                DISAGG_PREFILL_CANCEL_ANYTIME_V1,
-            ));
+            assert!(
+                !manager
+                    .prefill_worker_info(endpoint, worker_id)
+                    .unwrap()
+                    .cancel_anytime
+            );
         }
     }
 
@@ -3657,8 +3661,9 @@ mod tests {
             insert_runtime_configs(&mm, &endpoint_id, HashMap::from([(worker_id, config)]));
 
             let constraints = mm
-                .get_kv_transfer_routing_constraints(&endpoint_id, worker_id)
+                .prefill_worker_info(&endpoint_id, worker_id)
                 .unwrap()
+                .kv_transfer_constraints
                 .unwrap();
 
             match worker_id {
@@ -3723,8 +3728,9 @@ mod tests {
             )]),
         );
         assert!(
-            mm.get_kv_transfer_routing_constraints(&endpoint_id, missing_worker_id)
+            mm.prefill_worker_info(&endpoint_id, missing_worker_id)
                 .unwrap()
+                .kv_transfer_constraints
                 .is_none()
         );
 
@@ -3737,7 +3743,7 @@ mod tests {
             )]),
         );
         let err = mm
-            .get_kv_transfer_routing_constraints(&endpoint_id, missing_worker_id)
+            .prefill_worker_info(&endpoint_id, missing_worker_id)
             .unwrap_err()
             .to_string();
         assert!(err.contains("selected prefill worker 99 missing from runtime configs"));

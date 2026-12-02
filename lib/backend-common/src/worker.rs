@@ -2240,7 +2240,7 @@ pub(crate) async fn build_local_model(
     // Publish the disaggregated bootstrap endpoint when the engine
     // returned one. Only meaningful for prefill workers — decode/agg
     // engines leave both fields `None`. The frontend's `PrefillRouter`
-    // reads this from `model_manager.get_disaggregated_endpoint(...)` to
+    // reads this from `model_manager.prefill_worker_info(...)` to
     // take its optimised "Bootstrap path" (route decode concurrent with
     // prefill instead of waiting for prefill to drain).
     let disaggregated_endpoint = match (&llm.bootstrap_host, llm.bootstrap_port) {

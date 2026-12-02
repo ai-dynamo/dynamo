@@ -36,7 +36,8 @@ depend on is in [`../AGENTS.md`](../AGENTS.md).
   - `conditional_bypass.rs`: conditional disaggregation's decision to skip remote prefill.
   - `query.rs`: `reserve_prefill_worker`, the prefill-only booking used by the Runtime EPP.
   - `endpoints.rs`: `PrefillEndpointProvider`, the only way the prefill hop reaches the model
-    manager: per-worker runtime-config lookups and the `KvRouter` of the prefill worker set.
+    manager: one per-worker runtime-config lookup per request (`prefill_worker_info`) and the
+    `KvRouter` of the prefill worker set.
 - `encoder_router.rs`: `EncoderRouter`, the optional encode hop for multimodal inputs.
 - `worker_set_target.rs`: the worker set an encode or prefill hop targets, and the id its
   binding is keyed on. Discovery chooses the target.
