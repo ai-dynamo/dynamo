@@ -195,10 +195,10 @@ func eligibleFabricPods(nodes []metav1.PartialObjectMetadata, clique *grovev1alp
 
 // placeCyborgPods converges one owned Cyborg PodClique on replicas Pods in each of
 // the sorted fabricPods: it pins each new Pod to a fabric pod with an open
-// position, removes the Pods that have no position, and then sets the capacity.
+// position, after it removes the Pods that have no position, and then sets the capacity.
 // A step that fails for one Pod does not stop the steps for the other Pods.
 //
-//nolint:gocyclo // Keep the steps of one placement in order: positions, pins, removals, capacity.
+//nolint:gocyclo // Keep the steps of one placement in order: positions, removals, pins, capacity.
 func (r *graphReconciler) placeCyborgPods(
 	ctx context.Context,
 	clique *grovev1alpha1.PodClique,
@@ -277,7 +277,32 @@ func (r *graphReconciler) placeCyborgPods(
 		hold(fabricPod, rank, index)
 	}
 
+	// The removals come before the pins, because a Pod without a position runs with
+	// its rank and its replica index until it is gone, and the pins give those
+	// numbers to new Pods. The removals wait while Grove defers scaling.
+	//
+	// The removal is only for the Pod version that this pass classified. A conflict
+	// or a missing Pod is not an error, because the next version of the Pod starts a
+	// new pass: a pass can observe a Pod before the cache has its deletion mark.
 	var errs []error
+	retained := scalingBlocked && len(surplus) > 0
+	for _, pod := range surplus {
+		if scalingBlocked {
+			break
+		}
+		err := r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion})
+		switch {
+		case apierrors.IsConflict(err):
+			retained = true
+			continue
+		case err != nil && !apierrors.IsNotFound(err):
+			retained = true
+			errs = append(errs, fmt.Errorf("delete Cyborg Pod %q outside its placement: %w", pod.Name, err))
+			continue
+		}
+		logger.Info("Deleted surplus Cyborg Pod", "pod", pod.Name, "fabricPod", pod.Labels[cyborgFabricPodLabel], "node", pod.Spec.NodeName, "fabricPods", fabricPods)
+	}
+
 	for _, pod := range unplaced {
 		switch {
 		// Kubernetes accepts a gate only at Pod creation, and a node selector only on a
@@ -290,6 +315,10 @@ func (r *graphReconciler) placeCyborgPods(
 		// Grove removes its gate with a list of the gates that stay, and Kubernetes
 		// refuses that write when a listed gate is gone. The placement gate leaves last.
 		case slices.Contains(pod.Spec.SchedulingGates, corev1.PodSchedulingGate{Name: grovePodGangGate}):
+			continue
+		// A gate cannot go back on a Pod, so no Pod takes a position in a pass that
+		// did not remove each Pod without a position.
+		case retained:
 			continue
 		}
 
@@ -328,21 +357,9 @@ func (r *graphReconciler) placeCyborgPods(
 		hold(fabricPod, rank, index)
 	}
 
-	// Replica writes, and the removals that come before them, wait while Grove defers scaling.
+	// Replica writes wait while Grove defers scaling.
 	if scalingBlocked {
 		return errors.Join(errs...)
-	}
-
-	// The removal is only for the Pod version that this pass classified. A conflict
-	// or a missing Pod is not an error, because the next version of the Pod starts a
-	// new pass: a pass can observe a Pod before the cache has its deletion mark.
-	for _, pod := range surplus {
-		err := r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion})
-		if err != nil && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
-			errs = append(errs, fmt.Errorf("delete Cyborg Pod %q outside its placement: %w", pod.Name, err))
-			continue
-		}
-		logger.Info("Deleted surplus Cyborg Pod", "pod", pod.Name, "fabricPod", pod.Labels[cyborgFabricPodLabel], "node", pod.Spec.NodeName, "fabricPods", fabricPods)
 	}
 
 	// Grove reads Pods and PodCliques through different watches. When it observes a

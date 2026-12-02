@@ -232,8 +232,12 @@ SPDX-License-Identifier: Apache-2.0
   Return a conflict as an error: the PodClique watch drops some updates, so a
   new version does not always start a pass. Delete a surplus Pod with its
   observed UID and resource version.
-- A pin or a removal that fails for one Pod does not stop the other Pods of the
-  PodClique. Return the collected errors after the pass.
+- Delete surplus Pods before the pins. A surplus Pod runs with its rank and its
+  replica index until it is gone. When a removal fails, has a conflict, or
+  waits for a Coherent update, pin no Pod of the PodClique in that pass.
+- A pin that fails for one Pod does not stop the pins of the other Pods, and a
+  removal that fails does not stop the other removals. Return the collected
+  errors after the pass.
 - The placement needs a scheduler that places each pinned Pod by itself, such
   as the default scheduler. KAI schedules the PodClique as one gang and stops
   at a member that cannot run.

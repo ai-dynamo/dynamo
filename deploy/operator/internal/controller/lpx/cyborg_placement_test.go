@@ -518,17 +518,31 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			want:     []string{"0 b 0/0"}, wantCapacity: 2,
 		},
 		{
+			name:     "a refused removal stops the pins of the pass: the Pod that stays runs with the rank that a new Pod would take",
+			replicas: 2, capacity: 2, nodes: nodes("a", "b"),
+			requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "b")},
+			pods:     []*corev1.Pod{gated(0, placement), placed(1, "b", 0)}, denied: []int{1},
+			want: []string{"0 -", "1 b 0/1"}, wantCapacity: 2,
+			wantErr: "delete Cyborg Pod", wantErrPods: []int{1},
+		},
+		{
 			name:     "a placed Pod without its own rank and replica index has no position",
 			replicas: 2, capacity: 2, nodes: nodes("a"),
 			pods: []*corev1.Pod{placed(0, "a", 0), placed(1, "a", 0), unranked},
 			want: []string{"0 a 0/0"}, wantCapacity: 2,
 		},
 		{
-			name:     "during a Coherent update the pin continues, and the removals and the capacity wait",
+			name:     "during a Coherent update the removals and the capacity wait, and thus also the pins: the Pod that stays runs with its rank and replica index",
 			replicas: 1, capacity: 2, nodes: nodes("a", "b"), coherentUpdate: true,
 			requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "a")},
 			pods:     []*corev1.Pod{gated(0, placement), placed(1, "b", 0)},
-			want:     []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 2,
+			want:     []string{"0 -", "1 b 0/1"}, wantCapacity: 2,
+		},
+		{
+			name:     "during a Coherent update the pin continues when each placed Pod has a position",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), coherentUpdate: true,
+			pods: []*corev1.Pod{gated(0, placement), placed(1, "b", 0)},
+			want: []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 2,
 		},
 		{
 			name:     "the plan of an earlier generation of a request selects no fabric pods",
