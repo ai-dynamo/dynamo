@@ -163,11 +163,8 @@
 /lib/memory/                                                                                            @ai-dynamo/dynamo-kv-memory-codeowners
 /lib/tokens/                                                                                            @ai-dynamo/dynamo-kv-memory-codeowners
 /lib/kv-hashing/                                                                                        @ai-dynamo/dynamo-kv-memory-codeowners
-/lib/memory/bin/                                                                                        @ai-dynamo/dynamo-kv-memory-codeowners
 /lib/tokens/docs/                                                                                       @ai-dynamo/dynamo-kv-memory-codeowners
 /lib/memory/src/nixl/                                                                                   @ai-dynamo/dynamo-kv-memory-codeowners
-/lib/memory/src/numa/                                                                                   @ai-dynamo/dynamo-kv-memory-codeowners
-/lib/memory/src/pool/                                                                                   @ai-dynamo/dynamo-kv-memory-codeowners
 /lib/memory/src/nixl.rs                                                                                 @ai-dynamo/dynamo-kv-memory-codeowners
 
 # === multimodal  (@ai-dynamo/dynamo-multimodal-codeowners) ===
