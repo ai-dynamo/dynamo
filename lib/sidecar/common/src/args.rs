@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Common CLI flags every Rust backend needs.
+//! Command-line flags: [`CommonArgs`], which every Rust backend needs, and
+//! [`GrpcTransportArgs`] and [`SidecarArgs`], which a gRPC sidecar adds.
 //!
-//! Flag names match the Python runtime's `WorkerConfig` knobs so operators see
-//! the same CLI surface across Rust and Python backends. Engines extend this
-//! with their own `clap` `Args` using `#[command(flatten)]`.
+//! `CommonArgs` flag names match the Python runtime's `WorkerConfig` knobs so
+//! operators see the same CLI surface across Rust and Python backends. A
+//! binary extends these with its own `clap` `Args` using `#[command(flatten)]`.
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -248,12 +249,18 @@ mod tests {
 
     use clap::Parser;
 
-    use super::SidecarArgs;
+    use super::{CommonArgs, SidecarArgs};
 
     #[derive(Parser)]
     struct TestArgs {
         #[command(flatten)]
         sidecar: SidecarArgs,
+    }
+
+    #[derive(Parser)]
+    struct CommonTestArgs {
+        #[command(flatten)]
+        common: CommonArgs,
     }
 
     #[test]
@@ -303,19 +310,6 @@ mod tests {
             );
         }
     }
-}
-
-#[cfg(test)]
-mod common_args_tests {
-    use clap::Parser;
-
-    use super::CommonArgs;
-
-    #[derive(Parser)]
-    struct TestArgs {
-        #[command(flatten)]
-        common: CommonArgs,
-    }
 
     #[test]
     #[serial_test::serial]
@@ -328,7 +322,7 @@ mod common_args_tests {
                 ("DYN_EVENT_PLANE", Some("")),
             ],
             || {
-                let args = TestArgs::try_parse_from(["test"]).unwrap();
+                let args = CommonTestArgs::try_parse_from(["test"]).unwrap();
                 let config = args.common.runtime.to_distributed_config().unwrap();
                 assert_eq!(
                     config.request_plane,
@@ -348,7 +342,7 @@ mod common_args_tests {
         // Every flag that `worker_config` maps, at a value that is not its default.
         // The suffix would append to the namespace while the flags are parsed.
         let args = temp_env::with_vars([("DYN_NAMESPACE_WORKER_SUFFIX", None::<&str>)], || {
-            TestArgs::try_parse_from([
+            CommonTestArgs::try_parse_from([
                 "test",
                 "--request-plane",
                 "tcp",
@@ -422,7 +416,7 @@ mod common_args_tests {
                     ("DYN_NAMESPACE_WORKER_SUFFIX", suffix),
                 ],
                 || {
-                    let args = TestArgs::try_parse_from(argv).unwrap();
+                    let args = CommonTestArgs::try_parse_from(argv).unwrap();
                     assert_eq!(args.common.namespace, expected);
                 },
             );
