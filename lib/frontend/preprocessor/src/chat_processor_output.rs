@@ -35,7 +35,7 @@ type Chunk = NvCreateChatCompletionStreamResponse;
 pub struct ParsedOutput {
     /// The choice this step belongs to.
     pub index: Option<u32>,
-    /// The content, reasoning and tool calls parsed in this step. The role is set here.
+    /// The content, reasoning, refusal and tool calls parsed in this step. The role is set here.
     pub delta: Option<ChatCompletionStreamResponseDelta>,
     /// Log probabilities of the tokens behind `delta`, with the processor's token text.
     pub logprobs: Option<ChatChoiceLogprobs>,
