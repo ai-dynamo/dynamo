@@ -26,24 +26,21 @@ use super::{
     decision_lifecycle::{self, run_until_killed, spawn_blocking_with_permit},
     service_v2,
 };
-use crate::{
-    discovery::{SystemOneExecutionSelection, SystemOneSelectionError},
-    generate_format::{Bound, ClientRequest, GenerateExchange, Worker},
-    protocols::{
-        Annotated,
-        common::{
-            FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest,
-            timing::RequestTracker,
-        },
-        response_merge::PREFILL_OUTPUT_ANNOTATION,
-        systemone::{
-            ScoringBackend, VllmScoreCollector, build_native_score_request, causal_scoring_request,
-            parse_candidate_scores,
-        },
+use dynamo_discovery::{SystemOneExecutionSelection, SystemOneSelectionError};
+use dynamo_frontend_protocols::{
+    Annotated,
+    request_state::tracker::RequestTracker,
+    response_merge::PREFILL_OUTPUT_ANNOTATION,
+    systemone::{
+        VllmScoreCollector, build_native_score_request, causal_scoring_request,
+        parse_candidate_scores,
     },
+    worker::{FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest},
 };
+use dynamo_generate_format::{Bound, ClientRequest, GenerateExchange, Worker};
 use dynamo_http_server::disconnect::create_connection_monitor;
 use dynamo_metrics::request::{CancellationLabels, Endpoint, Metrics, SystemOnePhase};
+use dynamo_model_card::model_card::ScoringBackend;
 
 #[path = "systemone/abort.rs"]
 mod abort;
@@ -425,7 +422,7 @@ fn prepare_branches(
             )
             .map_err(|cause| {
                 if let Some(oversized) =
-                    cause.downcast_ref::<crate::preprocessor::SystemOnePromptTooLong>()
+                    cause.downcast_ref::<dynamo_preprocessor::SystemOnePromptTooLong>()
                 {
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
@@ -433,7 +430,7 @@ fn prepare_branches(
                     );
                 }
                 if let Some(oversized) =
-                    cause.downcast_ref::<crate::preprocessor::SystemOneEncodingTooLarge>()
+                    cause.downcast_ref::<dynamo_preprocessor::SystemOneEncodingTooLarge>()
                 {
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
@@ -441,7 +438,7 @@ fn prepare_branches(
                     );
                 }
                 if let Some(incompatible) = cause
-                    .downcast_ref::<crate::preprocessor::SystemOneCandidateLabelsIncompatible>()
+                    .downcast_ref::<dynamo_preprocessor::SystemOneCandidateLabelsIncompatible>()
                 {
                     return (
                         StatusCode::UNPROCESSABLE_ENTITY,
@@ -449,7 +446,7 @@ fn prepare_branches(
                     );
                 }
                 let reason = if let Some(incompatible) =
-                    cause.downcast_ref::<crate::preprocessor::SystemOneModelIncompatible>()
+                    cause.downcast_ref::<dynamo_preprocessor::SystemOneModelIncompatible>()
                 {
                     incompatible.0
                 } else if dynamo_error::http::find_canonical_error_in_chain(cause.as_ref())
@@ -726,7 +723,7 @@ fn bind_native(
     native: &serde_json::Value,
     request_id: &str,
 ) -> anyhow::Result<Bound> {
-    let format = crate::generate_format::named(backend.format())?;
+    let format = dynamo_generate_format::named(backend.format())?;
     let body = serde_json::to_vec(native)?;
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
@@ -745,6 +742,7 @@ fn bind_native(
         .map_err(|error| anyhow::anyhow!(error.message))?;
     (opened.bind)(&Worker {
         model,
+        engine_info: &serde_json::Value::Null,
         kv_cache_block_size,
         lora_name: None,
         tower_connector_lora_enabled: false,

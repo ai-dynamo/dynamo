@@ -23,7 +23,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::RouteDoc;
-use crate::discovery::{ModelManager, router_policy::RouterPolicyTarget};
+use dynamo_discovery::{ModelManager, router_policy::RouterPolicyTarget};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -246,7 +246,9 @@ mod tests {
 
     #[tokio::test]
     async fn busy_threshold_subresource_and_legacy_route_share_model_state() {
-        use crate::discovery::{LoadThresholdConfig, LoadThresholdHandle, WorkerSet};
+        use dynamo_discovery::WorkerSet;
+        use dynamo_model_card::router_config::LoadThresholdConfig;
+        use dynamo_state_sync::load::LoadThresholdHandle;
 
         let manager = Arc::new(ModelManager::new());
         let mut first_handles = Vec::new();
@@ -254,7 +256,7 @@ mod tests {
             let thresholds = LoadThresholdHandle::new(LoadThresholdConfig::default());
             let mut workers =
                 WorkerSet::new(namespace.into(), "checksum".into(), Default::default());
-            workers.load_thresholds = Some(thresholds.clone());
+            workers.set_load_thresholds(thresholds.clone());
             manager
                 .get_or_create_model(model)
                 .add_worker_set(namespace.into(), Arc::new(workers));
@@ -354,13 +356,15 @@ mod tests {
     /// to the other WorkerSets and reports their thresholds.
     #[tokio::test]
     async fn busy_threshold_writes_skip_direct_routing_worker_sets() {
-        use crate::discovery::{LoadThresholdConfig, LoadThresholdHandle, WorkerSet};
+        use dynamo_discovery::WorkerSet;
+        use dynamo_model_card::router_config::LoadThresholdConfig;
+        use dynamo_state_sync::load::LoadThresholdHandle;
 
         let manager = Arc::new(ModelManager::new());
         let add = |model: &str, namespace: &str, thresholds: LoadThresholdHandle| {
             let mut workers =
                 WorkerSet::new(namespace.into(), "checksum".into(), Default::default());
-            workers.load_thresholds = Some(thresholds.clone());
+            workers.set_load_thresholds(thresholds.clone());
             manager
                 .get_or_create_model(model)
                 .add_worker_set(namespace.into(), Arc::new(workers));

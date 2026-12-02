@@ -8,16 +8,17 @@ use crate::load::{
 use crate::prometheus_names::{
     clamp_u64_to_i64, frontend_service, name_prefix, sanitize_frontend_prometheus_prefix,
 };
-use dynamo_error::{DynamoError, ErrorType as DynamoErrorType};
+use dynamo_error::DynamoError;
 use prometheus::{
     GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts,
     core::{Collector, Desc},
     proto::{Metric, MetricFamily},
 };
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::{
-        Arc, LazyLock, OnceLock,
+        Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -57,24 +58,12 @@ pub fn record_failure(error: &DynamoError) {
     record_failure_into(&DYNAM_FAILURES_TOTAL, error);
 }
 
-/// Check whether an error chain indicates the request was rejected.
-pub fn request_was_rejected(err: &(dyn std::error::Error + 'static)) -> bool {
-    // Both overload flavors are client-visible rejections (HTTP 529). They differ
-    // only in whether migration may retry elsewhere.
-    const REJECTION: &[DynamoErrorType] = &[
-        DynamoErrorType::ResourceExhausted,
-        DynamoErrorType::WorkerOverloaded,
-    ];
-    const NON_REJECTION: &[DynamoErrorType] = &[];
-    dynamo_error::match_error_chain(err, REJECTION, NON_REJECTION)
-}
-
 /// Count legacy and canonical dispatch rejections without changing status selection.
 pub fn request_rejection_is_counted(err: &(dyn std::error::Error + 'static)) -> bool {
-    if request_was_rejected(err) {
+    if dynamo_error::request_was_rejected(err) {
         return true;
     }
-    if request_deadline_exceeded(err) || request_was_cancelled(err) {
+    if dynamo_error::request_deadline_exceeded(err) || dynamo_error::request_was_cancelled(err) {
         return false;
     }
     dynamo_error::http::find_canonical_error_in_chain(err).is_some_and(|error| {
@@ -83,65 +72,6 @@ pub fn request_rejection_is_counted(err: &(dyn std::error::Error + 'static)) -> 
             dynamo_error::ErrorClass::RateLimited | dynamo_error::ErrorClass::CapacityExhausted
         )
     })
-}
-
-/// User-facing body for a request whose caller-supplied deadline elapsed
-/// before dispatch; shared by every HTTP surface so the wording stays uniform.
-pub const REQUEST_DEADLINE_EXCEEDED_MESSAGE: &str = "request deadline exceeded";
-
-/// Identify a deadline that expired while waiting in the router's queue.
-pub fn request_deadline_exceeded(err: &(dyn std::error::Error + 'static)) -> bool {
-    queue_deadline_error(err).is_some()
-}
-
-pub fn queue_deadline_error<'a>(
-    err: &'a (dyn std::error::Error + 'static),
-) -> Option<&'a DynamoError> {
-    let mut current = Some(err);
-    while let Some(error) = current {
-        if let Some(error) = error.downcast_ref::<DynamoError>()
-            && error.reason().as_str() == "router.queue_deadline_exceeded"
-        {
-            return Some(error);
-        }
-        current = error.source();
-    }
-    None
-}
-
-/// Check whether an error chain indicates that no backend worker is available
-/// to this request. Both flavors are HTTP 503; they differ only in whether
-/// migration may retry elsewhere.
-pub fn request_was_unavailable(err: &(dyn std::error::Error + 'static)) -> bool {
-    const UNAVAILABLE: &[DynamoErrorType] = &[
-        DynamoErrorType::Unavailable,
-        DynamoErrorType::WorkerUnavailable,
-    ];
-    const AVAILABLE: &[DynamoErrorType] = &[];
-    dynamo_error::match_error_chain(err, UNAVAILABLE, AVAILABLE)
-}
-
-/// Check whether an error chain indicates the request was cancelled.
-pub fn request_was_cancelled(err: &(dyn std::error::Error + 'static)) -> bool {
-    const CANCELLATION: &[DynamoErrorType] = &[
-        DynamoErrorType::Cancelled,
-        DynamoErrorType::Backend(dynamo_error::BackendError::Cancelled),
-    ];
-    const NON_CANCELLATION: &[DynamoErrorType] = &[];
-    dynamo_error::match_error_chain(err, CANCELLATION, NON_CANCELLATION)
-}
-
-pub fn request_was_timed_out(err: &(dyn std::error::Error + 'static)) -> bool {
-    use dynamo_error::BackendError;
-
-    const TIMEOUT: &[DynamoErrorType] = &[
-        DynamoErrorType::ResponseTimeout,
-        DynamoErrorType::ConnectionTimeout,
-        DynamoErrorType::Backend(BackendError::ResponseTimeout),
-        DynamoErrorType::Backend(BackendError::ConnectionTimeout),
-    ];
-    const NON_TIMEOUT: &[DynamoErrorType] = &[];
-    dynamo_error::match_error_chain(err, TIMEOUT, NON_TIMEOUT)
 }
 
 pub use prometheus::Registry;
@@ -636,6 +566,7 @@ pub struct RequestMetrics {
     generating_input_tokens: prometheus::IntGauge,
     input_tokens: prometheus::IntCounter,
     output_tokens: prometheus::IntCounter,
+    finish_reason: Mutex<Option<Cow<'static, str>>>,
 }
 
 const STATE_AWAITING_FIRST_TOKEN: &str = "awaiting_first_token";
@@ -664,7 +595,25 @@ impl RequestMetrics {
                 .with_label_values(&[model, STATE_GENERATING]),
             input_tokens: metrics.input_tokens_counter.with_label_values(labels),
             output_tokens: metrics.output_tokens_counter.with_label_values(labels),
+            finish_reason: Mutex::new(None),
         }
+    }
+
+    /// Record the terminal finish reason observed for this request (e.g. `"stop"`,
+    /// `"length"`, `"tool_calls"`). Logged on request completion; adds no Prometheus
+    /// series.
+    pub fn observe_finish_reason(&self, finish_reason: impl Into<Cow<'static, str>>) {
+        if let Ok(mut guard) = self.finish_reason.lock() {
+            *guard = Some(finish_reason.into());
+        }
+    }
+
+    /// Terminal finish reason recorded for this request, if any.
+    pub fn finish_reason(&self) -> Option<Cow<'static, str>> {
+        self.finish_reason
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     /// Count a prompt of `tokens` tokens as soon as it is tokenized. A batched
@@ -2133,6 +2082,7 @@ impl Drop for InflightGuard {
 
         let elapsed_ms = (duration * 1000.0) as u64;
         let status_str = self.status.as_str();
+        let finish_reason = self.request.finish_reason();
         match completion {
             RequestCompletion::Error => {
                 let detail = match self.error_type {
@@ -2158,6 +2108,7 @@ impl Drop for InflightGuard {
                     status = %status_str,
                     error_type = %self.error_type,
                     error_detail = %detail,
+                    finish_reason = finish_reason.as_deref(),
                     elapsed_ms = %elapsed_ms,
                     "request completed"
                 );
@@ -2171,6 +2122,7 @@ impl Drop for InflightGuard {
                     status = %completion.as_str(),
                     error_type = %self.error_type,
                     error_detail = "cancelled before completion",
+                    finish_reason = finish_reason.as_deref(),
                     elapsed_ms = %elapsed_ms,
                     "request completed"
                 );
@@ -2182,6 +2134,7 @@ impl Drop for InflightGuard {
                     endpoint = %self.endpoint,
                     request_type = %self.request_type,
                     status = %status_str,
+                    finish_reason = finish_reason.as_deref(),
                     elapsed_ms = %elapsed_ms,
                     "request completed"
                 );
@@ -2495,6 +2448,11 @@ impl ResponseMetricCollector {
         }
     }
 
+    /// Record the terminal finish reason for request-completion logging.
+    pub fn observe_finish_reason(&mut self, finish_reason: impl Into<Cow<'static, str>>) {
+        self.request.observe_finish_reason(finish_reason);
+    }
+
     /// Observe a response with input sequence length and number of new tokens
     pub fn observe_response(&mut self, isl: usize, num_tokens: usize) {
         self.request.observe_input_tokens(isl);
@@ -2666,7 +2624,7 @@ mod tests {
 
     #[test]
     fn dispatch_rejection_accounting_preserves_legacy_status_selection() {
-        use dynamo_error::BackendError;
+        use dynamo_error::{BackendError, ErrorType as DynamoErrorType, request_was_rejected};
 
         for kind in [
             DynamoErrorType::RateLimited,

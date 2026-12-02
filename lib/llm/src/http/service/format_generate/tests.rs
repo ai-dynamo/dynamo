@@ -5,7 +5,7 @@ use super::*;
 
 #[test]
 fn model_aliases_are_deduplicated_before_implicit_selection() {
-    let manager = crate::discovery::ModelManager::new();
+    let manager = dynamo_discovery::ModelManager::new();
     assert!(manager.register_alias("alias", "primary"));
     let models = ["primary", "alias", "other"].map(String::from).to_vec();
     assert_eq!(
@@ -78,7 +78,7 @@ async fn streaming_events_preserve_native_json() {
         engine_data: Some(Box::new(native.clone())),
         ..Default::default()
     })]);
-    let exchange: Box<dyn GenerateExchange> = Box::new(Passthrough);
+    let exchange: SharedExchange = Arc::new(ExchangeCell(Mutex::new(Box::new(Passthrough))));
     let response = Sse::new(events(stream, exchange)).into_response();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
