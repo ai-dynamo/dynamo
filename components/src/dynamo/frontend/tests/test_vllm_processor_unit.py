@@ -7199,7 +7199,7 @@ async def test_response_format_backend_support(tokenizer, backend, schema, defer
         structural_tag_backend=backend,
         backend_defers_grammar=defers,
     )
-    if not defers and backend not in ("auto", "xgrammar"):
+    if not defers and backend in ("guidance", "outlines", "lm-format-enforcer"):
         with pytest.raises(InvalidArgument, match="backend.*structural tag"):
             await TestResponseFormatReasoningStart._guided(tokenizer, **kwargs)
     else:
@@ -7275,7 +7275,7 @@ class _BackendDifferentJsonToolParser(_BackendTestToolParser):
         ("guidance", "Answer:", False, _BackendNativeToolParser, True),
         ("outlines", "Answer:", False, _BackendTestToolParser, True),
         ("lm-format-enforcer", "Answer:", False, _BackendTestToolParser, True),
-        (None, "Answer:", False, _BackendTestToolParser, True),
+        (None, "Answer:", False, _BackendTestToolParser, False),
     ],
 )
 @pytest.mark.asyncio
@@ -7317,6 +7317,14 @@ async def test_forced_tool_backend_fallback_preserves_boundary(
             await prepost_module.preprocess_chat_request(request, **kwargs)
     else:
         result = await prepost_module.preprocess_chat_request(request, **kwargs)
+        if backend is None:
+            assert set(result.guided_decoding) == {"structural_tag"}
+            assert not result.uses_dynamo_json_tool_call_fallback
+            known = await prepost_module.preprocess_chat_request(
+                request, **(kwargs | {"structural_tag_backend": "auto"})
+            )
+            assert result.guided_decoding == known.guided_decoding
+            return
         assert set(result.guided_decoding) == {"json"}
         assert result.uses_dynamo_json_tool_call_fallback is True
         assert result.guided_decoding[
@@ -7376,10 +7384,11 @@ async def test_backend_check_after_tool_guidance_precedence(
             await prepost_module.preprocess_chat_request(request, **kwargs)
 
 
+@pytest.mark.parametrize("backend", ["guidance", None])
 @pytest.mark.parametrize("parser_generated", [False, True])
 @pytest.mark.asyncio
-async def test_backend_rejects_surviving_caller_and_parser_tags(
-    tokenizer, parser_generated
+async def test_backend_checks_surviving_caller_and_parser_tags(
+    tokenizer, parser_generated, backend
 ):
     request = TestReasoningParserGuidanceForwarding._request()
     if not parser_generated:
@@ -7395,14 +7404,22 @@ async def test_backend_rejects_surviving_caller_and_parser_tags(
                 }
             )
         }
-    with pytest.raises(InvalidArgument, match="backend.*structural tag"):
-        await prepost_module.preprocess_chat_request(
-            request,
-            tokenizer=tokenizer,
-            renderer=TestPreprocessRawRequestControls._renderer(),
-            tool_parser_class=None,
-            reasoning_parser_class=_FakeStructuralTagReasoningParser
-            if parser_generated
-            else None,
-            structural_tag_backend="guidance",
+    kwargs = dict(
+        tokenizer=tokenizer,
+        renderer=TestPreprocessRawRequestControls._renderer(),
+        tool_parser_class=None,
+        reasoning_parser_class=_FakeStructuralTagReasoningParser
+        if parser_generated
+        else None,
+        structural_tag_backend=backend,
+    )
+    if backend == "guidance":
+        with pytest.raises(InvalidArgument, match="backend.*structural tag"):
+            await prepost_module.preprocess_chat_request(request, **kwargs)
+    else:
+        result = await prepost_module.preprocess_chat_request(request, **kwargs)
+        assert set(result.guided_decoding) == {"structural_tag"}
+        known = await prepost_module.preprocess_chat_request(
+            request, **(kwargs | {"structural_tag_backend": "auto"})
         )
+        assert result.guided_decoding == known.guided_decoding

@@ -81,7 +81,7 @@ def structural_tag_backend_error(backend: str | None) -> str:
         f"vLLM structured-output backend {backend!r} does not support this "
         "structural tag, or its support is unknown. This request needs a tag "
         "to enforce the output format and reasoning boundary. Configure the "
-        "worker to use 'auto' or 'xgrammar' and upgrade workers before the frontend."
+        "worker to use 'auto' or 'xgrammar'."
     )
 
 

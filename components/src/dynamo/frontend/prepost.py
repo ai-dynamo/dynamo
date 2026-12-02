@@ -52,6 +52,7 @@ from dynamo.common.utils.guided_json import (
 from dynamo.common.utils.structural_tag import (
     structural_tag_backend_compatible,
     structural_tag_backend_error,
+    supports_structural_tag_format,
 )
 from dynamo.llm.exceptions import InvalidArgument
 
@@ -1201,9 +1202,12 @@ async def preprocess_chat_request(
             )
     else:
         guided_decoding = tool_guided_decoding
+    # Discovery may omit backend metadata during a rolling upgrade. In that
+    # case, leave the constraint unchanged for the selected worker to validate.
     if (
         guided_decoding is not None
         and "structural_tag" in guided_decoding
+        and supports_structural_tag_format(structural_tag_backend) is False
         and not structural_tag_backend_compatible(
             guided_decoding["structural_tag"], structural_tag_backend
         )
