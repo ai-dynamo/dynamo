@@ -1,5 +1,5 @@
 ---
-source: lib/llm/tests/preprocessor.rs
+source: lib/preprocessor/tests/preprocessor.rs
 expression: formatted_prompt
 info:
   messages:
