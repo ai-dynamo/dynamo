@@ -14,8 +14,7 @@ data:
     served-model-name: zai-org/GLM-5.3
     trust-remote-code: true
     tensor-parallel-size: 4
-    data-parallel-size: 4
-    enable-dp-attention: true
+    attn-dp-size: 4
     moe-runner-backend: flashinfer_trtllm
     moe-a2a-backend: none
     fp4-gemm-backend: flashinfer_trtllm
@@ -28,14 +27,14 @@ data:
     speculative-eagle-topk: 1
     speculative-num-draft-tokens: 4
     max-running-requests: 128
-    cuda-graph-max-bs: 128
+    cuda-graph-max-bs-decode: 128
     watchdog-timeout: 3600
     mem-fraction-static: 0.88
     enable-dp-lm-head: true
     enable-metrics: true
     speculative-moe-runner-backend: flashinfer_cutlass
     speculative-moe-a2a-backend: none
-    enable-flashinfer-allreduce-fusion: true
+    flashinfer-allreduce-fusion-backend: auto
     hicache-size: 200
     enable-hierarchical-cache: true
     kv-events-config:
