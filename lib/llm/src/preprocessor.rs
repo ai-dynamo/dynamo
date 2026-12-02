@@ -9146,6 +9146,7 @@ impl
             Some(ergo::ErgoStreamConfig::prepare(
                 self.tokenizer.clone(),
                 &request,
+                original_stream_flag,
                 &mut common_request,
                 tracker.clone(),
             )?)

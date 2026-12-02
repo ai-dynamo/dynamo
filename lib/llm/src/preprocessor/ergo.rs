@@ -76,6 +76,7 @@ impl ErgoStreamConfig {
     pub(super) fn prepare(
         tokenizer: Arc<dyn TokenizerTrait>,
         request: &NvCreateChatCompletionRequest,
+        original_stream_flag: bool,
         common: &mut PreprocessedRequest,
         tracker: Option<Arc<RequestTracker>>,
     ) -> Result<Self> {
@@ -125,7 +126,7 @@ impl ErgoStreamConfig {
                         Some(dynamo_protocols::types::ChatCompletionRequestMessage::Assistant(_))
                     )),
             parse_tools: super::OpenAIPreprocessor::tool_call_parsing_enabled(request),
-            streaming: request.inner.stream.unwrap_or(false),
+            streaming: original_stream_flag,
             separate_reasoning: request
                 .chat_template_args
                 .as_ref()
@@ -455,9 +456,14 @@ mod tests {
             .output_options(OutputOptions::default())
             .build()
             .unwrap();
-        let config =
-            ErgoStreamConfig::prepare(Arc::new(TestTokenizer), &request, &mut common, None)
-                .unwrap();
+        let config = ErgoStreamConfig::prepare(
+            Arc::new(TestTokenizer),
+            &request,
+            request.inner.stream.unwrap_or(false),
+            &mut common,
+            None,
+        )
+        .unwrap();
         (config, common)
     }
     fn process(

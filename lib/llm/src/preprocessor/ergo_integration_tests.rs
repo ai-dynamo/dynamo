@@ -9,7 +9,9 @@ use std::sync::Arc;
 use dynamo_parsers::tool_calling::StructuralTagSchemaMode;
 use dynamo_parsers_v2::UnifiedParserEvent;
 use dynamo_runtime::{
-    engine::AsyncEngineContextProvider, pipeline::Context, protocols::annotated::Annotated,
+    engine::AsyncEngineContextProvider,
+    pipeline::{AsyncEngine, Context, Error, ManyOut, Operator, ResponseStream, SingleIn},
+    protocols::annotated::Annotated,
 };
 use futures::{StreamExt, stream};
 use serde::Deserialize;
@@ -18,9 +20,13 @@ use serde_json::{Value, json};
 use super::{OpenAIPreprocessor, ergo::ErgoStreamConfig};
 use crate::local_model::runtime_config::StructuralTagConfig;
 use crate::model_card::{ModelDeploymentCard, TokenizerKind};
-use crate::protocols::common::{FinishReason, llm_backend::BackendOutput};
+use crate::protocols::common::{
+    FinishReason,
+    llm_backend::{BackendOutput, PreprocessedRequest},
+};
 use crate::protocols::openai::{
-    GuidedToolConstraint, chat_completions::NvCreateChatCompletionRequest,
+    GuidedToolConstraint, ParsingOptions,
+    chat_completions::{NvCreateChatCompletionRequest, aggregator::DeltaAggregator},
 };
 
 const MODEL: &[u8] = include_bytes!("../../tests/data/ergo.model");
@@ -83,6 +89,131 @@ fn preprocessor(strict: bool) -> (Arc<OpenAIPreprocessor>, tempfile::TempDir) {
     (preprocessor, dir)
 }
 
+struct TokenReplayBackend {
+    token_ids: Vec<u32>,
+}
+
+#[async_trait::async_trait]
+impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>
+    for TokenReplayBackend
+{
+    async fn generate(
+        &self,
+        request: SingleIn<PreprocessedRequest>,
+    ) -> Result<ManyOut<Annotated<BackendOutput>>, Error> {
+        assert!(request.token_id_parsing);
+        let (_, context) = request.into_parts();
+        let chunks = self
+            .token_ids
+            .clone()
+            .into_iter()
+            .map(|id| {
+                Annotated::from_data(BackendOutput {
+                    token_ids: vec![id],
+                    ..Default::default()
+                })
+            })
+            .chain(std::iter::once(Annotated::from_data(BackendOutput {
+                finish_reason: Some(FinishReason::Length),
+                ..Default::default()
+            })));
+        Ok(ResponseStream::new(
+            Box::pin(stream::iter(chunks)),
+            context.context(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn ergo_generate_preserves_client_streaming_for_length_cutoffs() {
+    let (preprocessor, _dir) = preprocessor(false);
+    let protocol = super::ergo::protocol(preprocessor.tokenizer.as_ref()).unwrap();
+    let ids = |text: &str| {
+        text.bytes()
+            .map(|byte| {
+                preprocessor
+                    .tokenizer
+                    .token_to_id(&format!("<0x{byte:02X}>"))
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let incomplete = r#"{"name":"f","arguments":{"x":"cut"#;
+    let complete = r#"{"name":"f","arguments":{"x":1}}"#;
+    for streaming in [None, Some(false), Some(true)] {
+        for framed in [false, true] {
+            let mut value = json!({
+                "model":"ergo-fixture", "messages":[{"role":"user", "content":"go"}],
+                "tools":[{"type":"function", "function":{"name":"f"}}],
+                "tool_choice":"required", "chat_template_kwargs":{"thinking":false},
+                "max_tokens":256
+            });
+            if let Some(streaming) = streaming {
+                value["stream"] = json!(streaming);
+            }
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(value).unwrap();
+            let token_ids = if framed {
+                [
+                    ids("before"),
+                    vec![protocol.tool_call_open],
+                    ids(complete),
+                    vec![protocol.tool_call_close],
+                    ids("after"),
+                    vec![protocol.tool_call_open],
+                    ids(incomplete),
+                ]
+                .concat()
+            } else {
+                ids(incomplete)
+            };
+            // Exercise generate's internal stream=true override before config
+            // creation; calling ErgoStreamConfig::prepare directly misses it.
+            let output = Operator::generate(
+                preprocessor.as_ref(),
+                Context::new(request),
+                Arc::new(TokenReplayBackend { token_ids }),
+            )
+            .await
+            .unwrap();
+            let response = DeltaAggregator::apply(
+                output,
+                ParsingOptions::new(Some("ergo".into()), Some("ergo".into())),
+            )
+            .await
+            .unwrap();
+            let choice = &response.inner.choices[0];
+            let content = match &choice.message.content {
+                Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(text)) => {
+                    text.as_str()
+                }
+                None => "",
+                Some(_) => panic!("text-only Ergo returned non-text content"),
+            };
+            let expected = if framed {
+                if streaming == Some(true) {
+                    format!("beforeafter{incomplete}")
+                } else {
+                    "beforeafter".into()
+                }
+            } else {
+                incomplete.into()
+            };
+            assert_eq!(content, expected, "stream={streaming:?}, framed={framed}");
+            assert_eq!(
+                choice.finish_reason,
+                Some(dynamo_protocols::types::FinishReason::Length)
+            );
+            let calls = choice.message.tool_calls.as_deref().unwrap_or_default();
+            assert_eq!(calls.len(), usize::from(framed));
+            if framed {
+                assert_eq!(calls[0].function.name, "f");
+                assert_eq!(calls[0].function.arguments, r#"{"x":1}"#);
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn ergo_allowed_tools_keeps_the_catalog_in_prompt_and_limits_the_grammar() {
     use crate::protocols::openai::chat_completions::allowed_tools::AllowedToolsRequest;
@@ -114,9 +245,14 @@ async fn ergo_allowed_tools_keeps_the_catalog_in_prompt_and_limits_the_grammar()
             .preprocess_request(&request, None)
             .await
             .unwrap();
-        let _config =
-            ErgoStreamConfig::prepare(preprocessor.tokenizer.clone(), &request, &mut common, None)
-                .unwrap();
+        let _config = ErgoStreamConfig::prepare(
+            preprocessor.tokenizer.clone(),
+            &request,
+            request.inner.stream.unwrap_or(false),
+            &mut common,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             preprocessor
                 .apply_tool_choice_guided_decoding(&request, &mut common, prompt_prefill)
@@ -157,9 +293,14 @@ async fn ergo_model_config_wires_native_prompt_ids_worker_gate_and_tool_grammar(
             "{}",
             case.name
         );
-        let config =
-            ErgoStreamConfig::prepare(preprocessor.tokenizer.clone(), &request, &mut common, None)
-                .unwrap();
+        let config = ErgoStreamConfig::prepare(
+            preprocessor.tokenizer.clone(),
+            &request,
+            request.inner.stream.unwrap_or(false),
+            &mut common,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             common.require_reasoning, case.require_reasoning,
             "{}",
@@ -280,8 +421,14 @@ async fn ergo_frontend_strict_config_promotes_the_original_full_schema() {
             .preprocess_request(&request, None)
             .await
             .unwrap();
-        ErgoStreamConfig::prepare(preprocessor.tokenizer.clone(), &request, &mut common, None)
-            .unwrap();
+        ErgoStreamConfig::prepare(
+            preprocessor.tokenizer.clone(),
+            &request,
+            request.inner.stream.unwrap_or(false),
+            &mut common,
+            None,
+        )
+        .unwrap();
         preprocessor
             .apply_tool_choice_guided_decoding(&request, &mut common, prompt_prefill)
             .unwrap();
@@ -317,7 +464,14 @@ async fn ergo_tool_choice_none_keeps_standalone_json_guidance() {
         .preprocess_request(&request, None)
         .await
         .unwrap();
-    ErgoStreamConfig::prepare(preprocessor.tokenizer.clone(), &request, &mut common, None).unwrap();
+    ErgoStreamConfig::prepare(
+        preprocessor.tokenizer.clone(),
+        &request,
+        request.inner.stream.unwrap_or(false),
+        &mut common,
+        None,
+    )
+    .unwrap();
     assert_eq!(
         preprocessor
             .apply_tool_choice_guided_decoding(&request, &mut common, prompt_prefill)
