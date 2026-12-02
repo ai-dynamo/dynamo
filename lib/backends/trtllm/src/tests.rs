@@ -1033,6 +1033,36 @@ async fn start_waits_for_a_server_that_is_not_serving_yet() {
     }
 }
 
+/// `--grpc-retry-interval-secs` takes any positive `u64`; a retry the clock
+/// cannot represent ends the wait with the deadline error instead of panicking.
+#[tokio::test]
+async fn a_retry_interval_past_the_clocks_range_ends_the_wait() {
+    let service = FakeTrtllm::default();
+    service.unavailable_model_info.store(true, Ordering::SeqCst);
+    let server = FakeServer::start(service).await;
+    let transport = GrpcTransportConfig {
+        retry_interval: Duration::from_secs(u64::MAX),
+        startup_deadline: Duration::from_secs(5),
+        ..impatient_transport()
+    };
+    let engine = engine_with(&server.endpoint, transport, None, AGG);
+
+    let error = engine
+        .start(0)
+        .await
+        .expect_err("an unrepresentable retry must end the wait");
+    assert_eq!(
+        error.error_type(),
+        ErrorType::Backend(dynamo_backend_common::BackendError::ConnectionTimeout),
+        "unexpected error: {error}"
+    );
+    assert!(
+        error.to_string().contains("--grpc-startup-deadline-secs"),
+        "{error}"
+    );
+    assert_eq!(server.service.model_info_calls.load(Ordering::SeqCst), 1);
+}
+
 /// The public model name must not replace the path used to load artifacts.
 #[tokio::test]
 async fn engine_registers_reported_name_separately_from_model_path() {
