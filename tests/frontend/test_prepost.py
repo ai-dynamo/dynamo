@@ -2212,6 +2212,29 @@ def recording_reasoning_parser():
     return _RecordingReasoningParser, instances
 
 
+def test_prepare_request_forwards_renderer_options(tokenizer):
+    """Renderers receive the validated media and tool options."""
+    request = ChatCompletionRequest.model_validate(
+        {
+            "model": "test",
+            "messages": [{"role": "user", "content": "Check the weather."}],
+            "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+            "tool_choice": "required",
+            "parallel_tool_calls": False,
+            "media_io_kwargs": {"image": {"timeout": 7}},
+            "mm_processor_kwargs": {"max_pixels": 4096},
+        }
+    )
+    _, _, _, _, params = _prepare_request(
+        request, tokenizer=tokenizer, tool_parser_class=None
+    )
+    assert params.media_io_kwargs == {"image": {"timeout": 7}}
+    assert params.mm_processor_kwargs == {"max_pixels": 4096}
+    assert params.tool_choice == "required"
+    if "parallel_tool_calls" in type(params).__dataclass_fields__:
+        assert params.parallel_tool_calls is False
+
+
 def _prep(tokenizer, *, reasoning_parser_class=None, chat_template_kwargs=None):
     request = ChatCompletionRequest.model_construct(
         messages=[{"role": "user", "content": "hi"}],

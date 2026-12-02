@@ -11,7 +11,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, cast
 
@@ -67,6 +67,11 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig
 
 logger = logging.getLogger(__name__)
+
+# vLLM 0.34.0 predates the parallel tool-call field on ChatParams.
+_CHAT_PARAMS_SUPPORT_PARALLEL_TOOL_CALLS = any(
+    field.name == "parallel_tool_calls" for field in fields(ChatParams)
+)
 
 
 class _Renderer(Protocol):
@@ -943,6 +948,11 @@ def _prepare_request(
             model_config=model_config,
         ),
     )
+    parallel_tool_options = (
+        {"parallel_tool_calls": request_for_sampling.parallel_tool_calls is not False}
+        if _CHAT_PARAMS_SUPPORT_PARALLEL_TOOL_CALLS
+        else {}
+    )
     chat_params = ChatParams(
         chat_template=chat_template,
         chat_template_content_format="auto",
@@ -956,6 +966,12 @@ def _prepare_request(
             "tokenize": tokenize_in_template,
         },
         response_format=render_response_format,
+        media_io_kwargs=request_for_sampling.media_io_kwargs,
+        mm_processor_kwargs=request_for_sampling.mm_processor_kwargs,
+        tool_choice=(
+            request_for_sampling.tool_choice if request_for_sampling.tools else None
+        ),
+        **parallel_tool_options,
     )
 
     return (
