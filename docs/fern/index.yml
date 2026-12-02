@@ -138,15 +138,6 @@ navigation:
                 - page: GKE Setup
                   path: pages/kubernetes/installation/managed-kubernetes/gcp/gke-setup.mdx
 
-      - section: Agent Sandboxes
-        icon: cube
-        collapsed: true
-        contents:
-          - page: Install Substrate
-            path: pages/kubernetes/agent-sandboxes/install-substrate.mdx
-          - page: Monitor Substrate
-            path: pages/kubernetes/agent-sandboxes/monitor-substrate.mdx
-
       # ==================== Usage ====================
       - section: Model Deployment
         icon: microchip
@@ -263,6 +254,15 @@ navigation:
             path: pages/kubernetes/operations/performance-tuning.md
           - page: LoRA Adapters
             path: pages/kubernetes/operations/lora-adapters.md
+
+      - section: Agent Sandboxes
+        icon: cube
+        collapsed: true
+        contents:
+          - page: Install Substrate
+            path: pages/kubernetes/agent-sandboxes/install-substrate.mdx
+          - page: Monitor Substrate
+            path: pages/kubernetes/agent-sandboxes/monitor-substrate.mdx
 
   # ==================== Local Guide ====================
   - tab: cli-guide
