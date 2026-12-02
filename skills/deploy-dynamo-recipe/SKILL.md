@@ -1,9 +1,9 @@
 ---
 name: deploy-dynamo-recipe
-description: Deploys one assigned DynamoGraphDeployment and proves it with an OpenAI-compatible smoke test. Use when user-interviewer has captured the user-provided baseline DGD or hypothesis-challenger has approved a later DGD.
+description: Deploy one DynamoGraphDeployment (DGD) manifest on Kubernetes and prove it with a gated OpenAI-compatible smoke test. Supports standalone deployment from a DGD YAML or recipe path as well as optimization-loop handoffs from user-interviewer or hypothesis-challenger; do not use to search or select recipes (find-serving-recipe), configure router modes (dynamo-router-starter), validate NIXL/RDMA transport (dynamo-interconnect-check), or diagnose already-failed clusters (troubleshoot-dynamo).
 license: Apache-2.0
 metadata:
-  author: NVIDIA
+  author: NVIDIA Dynamo Team <dynamo@nvidia.com>
   tags:
     - dynamo
     - kubernetes
@@ -20,19 +20,43 @@ SPDX-License-Identifier: Apache-2.0
 
 ## Purpose
 
-Deploy exactly one assigned Dynamo Kubernetes DGD and return a small smoke-test artifact. This skill does not search
-the recipe catalog, choose or substitute a DGD, tune knobs, benchmark performance, or create new recipes.
+Deploy exactly one assigned Dynamo Kubernetes `DynamoGraphDeployment` (DGD) and prove it with a gated OpenAI-compatible
+smoke test. This skill does not search the recipe catalog, choose or substitute a DGD, tune knobs, benchmark
+performance, or create new recipes.
 
-Input ownership:
+## Execution Modes
 
-- First Optimization Iteration: `user-interviewer` provides the canonical user-provided DGD path and SHA256.
-- Subsequent Optimization Iterations: `hypothesis-challenger` provides the candidate `deploy.yaml` or DGD.
-- The synthesized `user_workload.yaml` supplies the Kubernetes context, namespace, optional storage class, and
-  baseline DGD path-and-hash record.
+- **Standalone Mode (direct user invocation):** The user supplies a DGD YAML or recipe directory, Kubernetes context
+  (`KUBE_CONTEXT`), and target namespace (`NAMESPACE`) with no experiment root. Compute the source DGD SHA256, create
+  `./deploy-runs/<dgd-name>-<UTC-timestamp>/` as `DEPLOY_ROOT`, run steps 1 through 7 (skipping step 3), and write
+  `smoke_test_artifact.json` and `deployment_ledger.json`. Ask before mutating a live cluster if the user only asked for
+  a plan or dry-run.
+- **Optimization-Loop Mode (loop handoff):**
+  - First optimization iteration (`0`): `user-interviewer` provides the canonical user-provided DGD path and SHA256.
+  - Subsequent optimization iterations (`> 0`): `hypothesis-challenger` provides the candidate `deploy.yaml` or DGD.
+  - `<EXP_ROOT>/user_workload.yaml` supplies the Kubernetes context, namespace, optional storage class, pinned knobs,
+    GPU ceiling, and baseline DGD path-and-hash record. `DEPLOY_ROOT` is `<EXP_ROOT>/artifacts/deploy-iter-<NNN>/`.
+
+## When Not To Use
+
+| Request | Correct Skill | Why |
+| --- | --- | --- |
+| Search catalogs or choose the best serving recipe for a model and GPU budget | `find-serving-recipe` | Recipe discovery happens before deployment |
+| Change or compare router modes (`round-robin`, `kv`, `least-loaded`) on a running frontend | `dynamo-router-starter` | Router tuning runs on an existing deployment |
+| Confirm NIXL/UCX/RDMA/NVLink transport health after a disaggregated deploy | `dynamo-interconnect-check` | Fabric validation runs after pods are up |
+| Diagnose an already-broken deployment, CrashLoopBackOff, or stuck PVC | `troubleshoot-dynamo` | Failure bundle triage comes before redeploy |
+
+When a request matches any row above, do not invoke `deploy-dynamo-recipe`. Name the correct sibling skill, explain why
+`deploy-dynamo-recipe` does not apply, and stop.
 
 ## Inputs
 
-Required:
+Standalone mode required:
+
+- DGD YAML path or recipe directory (`recipes/<model>/<framework>/<mode>`)
+- target `kubectl` context (`KUBE_CONTEXT`) and namespace (`NAMESPACE`)
+
+Optimization-loop mode required:
 
 - assigned DGD manifest path and SHA256
 - handoff provenance: `user-interviewer` for iteration 0 or `hypothesis-challenger` for iteration > 0
@@ -47,25 +71,33 @@ Optional:
 - storage class, only when model-cache PVCs need one
 - smoke prompt; default to `Simply output the phrase: NVIDIA Dynamo`
 
-Secrets:
+Secrets and safety guardrails:
 
 - Never ask the user to paste token values into the agent conversation.
+- Never inspect cluster credential files, mounted service-account token paths, `/proc`, or run `env` or `printenv`.
 - Treat Kubernetes secrets referenced by the selected manifests as pre-existing cluster prerequisites.
 - Check referenced secrets only by name. If one is missing, record a blocker; do not ask for its value or create it.
 - Current recipes commonly expect `hf-token-secret` with key `HF_TOKEN` for gated Hugging Face model access.
+- If `kubectl` or cluster access is unavailable in the current environment, stop probing the host immediately, state
+  the environment blocker honestly, compute the local manifest SHA256 and preflight inventory from the provided YAML,
+  and output the exact preflight, dry-run, apply, and gated smoke-test commands without fabricating live cluster state.
 
-## Workflow
+## Instructions
 
-Recompute the supplied `user_workload.yaml` SHA256 before using its Kubernetes and workload context. Recompute the
-assigned DGD SHA256 and require it to match the handoff before creating run-scoped copies. At iteration 0, also
-require the assigned path and SHA256 to equal `deployment.dgd_path` and `deployment.dgd_sha256` in
-`user_workload.yaml`.
+In optimization-loop mode, recompute the supplied `user_workload.yaml` SHA256 before using its Kubernetes and workload
+context, recompute the assigned DGD SHA256 and require it to match the handoff before creating run-scoped copies, and
+at iteration 0 require the assigned path and SHA256 to equal `deployment.dgd_path` and `deployment.dgd_sha256` in
+`user_workload.yaml`. In standalone mode, compute and record the source DGD SHA256 directly.
 
 ### 1. Create The Deployment Directory
 
-Create exactly one directory for the assigned candidate:
+Create exactly one directory for the deployment:
 
 ```text
+# Standalone mode:
+./deploy-runs/<dgd-name>-<UTC-timestamp>/
+
+# Optimization-loop mode:
 <EXP_ROOT>/artifacts/deploy-iter-<NNN>/
 ```
 
@@ -316,9 +348,29 @@ path, so a stale body from a previous run can never satisfy the checks.
 Set `success` to `1` only when both captured HTTP codes are 2xx AND both structural checks pass; record both codes in `smoke_test_artifact.json`.
 
 After a successful smoke test, record durable config-engagement evidence in `deployment_ledger.json` per
-`agent-docs/rules/verification/config-engagement.md`: the Kubernetes pod-spec fields or startup-log lines proving
+`references/config-engagement.md`: the Kubernetes pod-spec fields or startup-log lines proving
 the candidate's changed knob is live (applied YAML plus a passing smoke request are not sufficient by themselves). Preserve the full chat
 response before validation and write it unchanged to `api_response`; on failure, preserve the full API error body.
+
+## Examples
+
+Standalone preflight, dry-run, and deploy of a DGD manifest in namespace `dynamo-demo`:
+
+```bash
+export KUBE_CONTEXT="prod-gpu"
+export NAMESPACE="dynamo-demo"
+export DEPLOY_ROOT="./deploy-runs/qwen-vllm-agg-$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "${DEPLOY_ROOT}/applied_manifests"
+cp recipes/qwen3-32b-fp8/vllm/agg/deploy.yaml "${DEPLOY_ROOT}/applied_manifests/deploy.yaml"
+kubectl --context "${KUBE_CONTEXT}" apply --dry-run=server -n "${NAMESPACE}" \
+  -f "${DEPLOY_ROOT}/applied_manifests/deploy.yaml"
+kubectl --context "${KUBE_CONTEXT}" apply -n "${NAMESPACE}" \
+  -f "${DEPLOY_ROOT}/applied_manifests/deploy.yaml"
+```
+
+Negative-case handoff (recipe search):
+
+> Choosing a serving recipe belongs to `find-serving-recipe`, not `deploy-dynamo-recipe`. Run `find-serving-recipe` first to produce a verified recipe dossier, then pass the selected DGD to `deploy-dynamo-recipe`.
 
 ## Required Output
 
@@ -338,15 +390,18 @@ Write `${DEPLOY_ROOT}/smoke_test_artifact.json`:
 
 Also write `deployment_ledger.json`, including the DGD name, Kubernetes context and namespace, assigned source DGD
 path and SHA256, final applied-manifest paths, compatibility patches and their reasons, readiness state, concise
-diagnostics, blockers, cleanup commands, and the budget-accounting fields per `run-artifacts.md`:
+diagnostics, blockers, cleanup commands, and the budget-accounting fields per `references/run-artifacts.md`:
 `gpus_requested`, `allocated_at` (first GPU pod scheduled), `torn_down_at` (write into the RETIRED iteration's
 ledger at teardown time; null while live), and `failed_attempts` (one entry per scheduling-impossible or crashed
-attempt, recorded BEFORE the fix-and-redeploy — these count against the failed-deploy budget even when the
+attempt, recorded BEFORE the fix-and-redeploy - these count against the failed-deploy budget even when the
 iteration eventually succeeds).
 
 ## Out Of Scope
 
-- catalog search, DGD selection, or DGD substitution
+- catalog search, DGD selection, or DGD substitution (`find-serving-recipe`)
+- router mode setup or comparisons (`dynamo-router-starter`)
+- disaggregated NIXL/RDMA transport verification (`dynamo-interconnect-check`)
+- active failure bundle diagnosis (`troubleshoot-dynamo`)
 - benchmark execution or AIPerf result parsing
 - optimization hypotheses or challenger reviews
 - authoring new recipes from scratch
@@ -355,5 +410,6 @@ iteration eventually succeeds).
 
 ## References
 
-- `../../../agent-docs/guides/deployment/kubernetes-recipe-workflow.md`
-- `../../../agent-docs/rules/execution/run-artifacts.md`
+- `references/kubernetes-recipe-workflow.md`
+- `references/run-artifacts.md`
+- `references/config-engagement.md`

@@ -1,0 +1,59 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
+# Kubernetes Recipe Deployment Workflow
+
+Reference sequence after a Dynamo `deploy.yaml` or `DynamoGraphDeployment` (DGD) manifest has been selected.
+
+## Artifact Setup
+
+Create `<DEPLOY_ROOT>/applied_manifests/` (`./deploy-runs/<dgd-name>-<timestamp>/` in standalone mode, or
+`<EXP_ROOT>/artifacts/deploy-iter-<NNN>/` in optimization-loop mode). Copy every manifest used into `applied_manifests/`
+with stable names (`deploy.yaml`, `model-cache.yaml`, `model-download.yaml`, `model-validate.yaml`) and apply only
+those run-scoped copies. Never modify the source manifest.
+
+## Read-Only Preflight
+
+```bash
+kubectl --context "${KUBE_CONTEXT}" get namespace "${NAMESPACE}"
+# CRD presence gate: a Forbidden here is tolerated because server dry-run re-checks it authoritatively.
+crds="$(kubectl --context "${KUBE_CONTEXT}" get crd 2>&1 || true)"
+case "${crds}" in
+  *Forbidden*) echo "WARN: cluster-scope CRD list forbidden; deferring to server dry-run" ;;
+  *dynamographdeployment*) : ;;
+  *) echo "Dynamo CRDs missing"; exit 1 ;;
+esac
+kubectl --context "${KUBE_CONTEXT}" get storageclass || echo "WARN: storageclass list forbidden; record as limitation"
+kubectl --context "${KUBE_CONTEXT}" get nodes -o wide || echo "WARN: node list forbidden; record as limitation"
+```
+
+Check referenced secrets by name only (`kubectl --context "${KUBE_CONTEXT}" get secret <name> -n "${NAMESPACE}"`).
+Never print, decode, or persist secret values, and never inspect cluster credential files or mounted service-account token paths.
+
+## Apply Sequence
+
+1. In optimization-loop mode for iteration `> 0`, retire only the previous DGD by exact name, namespace, and context,
+   and wait for its pods to terminate while preserving shared PVCs, namespaces, and secrets.
+2. Apply `model-cache.yaml` if the recipe uses one and verify the PVC binds.
+3. Apply `model-download.yaml` (and `model-validate.yaml` if shipped), reading each Job's `metadata.name` from the
+   manifest (never infer from filename) and polling with a bounded loop that exits immediately on `Failed` and proceeds
+   on `Complete`.
+4. Apply `applied_manifests/deploy.yaml` and verify `DynamoGraphDeployment`, pod, and service readiness.
+
+## Readiness Signals
+
+- Model-cache PVCs are `Bound`.
+- Required model download and validation jobs are `Complete`.
+- DGD reports no unresolved reconciliation errors.
+- Every component and replica declared by the DGD is `Running` and Ready.
+- Frontend service exists (or worker pods are Ready for gateway-integrated `gaie` sidecar variants).
+
+## Common Blockers
+
+- Missing namespace, Dynamo CRD, storage class, PVC, or referenced secret.
+- Unaccepted gated model access on Hugging Face or image pull authentication failure.
+- Insufficient GPUs or untolerated node taints / selector mismatch (triage via `kubectl describe pod` events; never
+  label an untolerated taint as capacity contention).
+- Missing `x-dynamo-worker-instance-id` header on direct-routing `gaie` sidecar smoke requests (returns HTTP 400).
