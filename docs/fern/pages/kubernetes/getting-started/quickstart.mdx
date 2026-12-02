@@ -10,10 +10,12 @@ import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
 
 <DeploymentPathSwitch current="kubernetes" kubernetes="quickstart" local="../../cli/getting-started/quickstart" />
 
+This page installs Dynamo with Helm and deploys one model. For every install option, see [Install Dynamo](../installation/install-dynamo.md).
+
+## Run Dynamo on Kubernetes
+
 Select **NVIDIA GPU** or **Intel GPU** based on the accelerator hardware in your cluster, and
 follow that tab throughout the guide. The Intel GPU path uses the XPU runtime and tooling.
-
-<KubernetesContainerSelector />
 
 <Steps>
   <Step title="Check the prerequisites">
@@ -35,6 +37,12 @@ follow that tab throughout the guide. The Intel GPU path uses the XPU runtime an
         - A local clone of the Dynamo repository
       </Tab>
     </Tabs>
+  </Step>
+
+  <Step title="Choose a build">
+    Pick your hardware, backend, and Dynamo release, then run the commands the selector shows. They set the version and image variables that the later steps use.
+
+    <KubernetesContainerSelector />
   </Step>
 
   <Step title="Install accelerator support">
