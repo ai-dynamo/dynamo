@@ -11,10 +11,10 @@ use dynamo_runtime::engine::AsyncEngineContext;
 use futures::{Stream, StreamExt};
 use tonic::Status;
 
-use dynamo_error::http::SanitizedError;
+use dynamo_error::{http::SanitizedError, request_was_unavailable};
 use dynamo_frontend_protocols::types::Annotated;
 use dynamo_http_server::disconnect::ConnectionHandle;
-use dynamo_metrics::request::{InflightGuard, request_was_unavailable};
+use dynamo_metrics::request::InflightGuard;
 
 /// Map a dispatch error that is not a client-visible rejection onto its gRPC status.
 ///

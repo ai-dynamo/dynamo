@@ -4,9 +4,9 @@
 use dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::{
     parser_registry_json, unified_family_names,
 };
-use dynamo_llm::preprocessor::structural_tag_parser_names;
 use dynamo_parsers::reasoning::get_available_reasoning_parsers;
 use dynamo_parsers::tool_calling::parsers::get_available_tool_parsers;
+use dynamo_preprocessor::structural_tag_parser_names;
 use pyo3::prelude::*;
 
 /// Expose unified families and aliases in both selector lists, including families
