@@ -4,18 +4,20 @@
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use crate::protocols::common::extensions::AgentContext;
-use crate::protocols::common::timing::RequestTracker;
 use crate::request_trace::RequestReplayMetrics;
 use crate::request_trace::RequestTraceEventSource;
 use crate::request_trace::RequestTracePayload;
+use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
+use dynamo_frontend_protocols::worker::preprocessor::AgentContext;
 
 use super::RequestTraceEventType;
 use super::RequestTraceMetrics;
 use super::RequestTraceRecord;
+use super::RequestTraceRouterSelection;
 use super::RequestTraceSchema;
 use super::RequestTraceWorkerInfo;
 use super::publish;
+use dynamo_worker_selection::host::SelectionTrace;
 
 fn unix_time_ms() -> u64 {
     SystemTime::now()
@@ -52,6 +54,8 @@ fn event_time_unix_ms_from_request(request: &RequestTraceMetrics) -> u64 {
 
 pub(crate) fn emit_request_end(
     request_id: String,
+    x_request_id: Option<String>,
+    model: String,
     tracker: &RequestTracker,
     replay: RequestReplayMetrics,
 ) {
@@ -72,8 +76,8 @@ pub(crate) fn emit_request_end(
 
     let mut request = RequestTraceMetrics {
         request_id,
-        x_request_id: None,
-        model: None,
+        x_request_id,
+        model: Some(model),
         input_tokens: tracker.isl_tokens().map(|v| v as u64),
         output_tokens: Some(tracker.osl_tokens()),
         cached_tokens: tracker.cached_tokens().map(|v| v as u64),
@@ -100,6 +104,7 @@ pub(crate) fn emit_request_end(
         agent_context: None,
         request: Some(request),
         tool: None,
+        selection: None,
         payload: None,
     });
 }
@@ -117,6 +122,7 @@ pub(crate) fn emit_agent_request_end(
         agent_context: Some(agent_context),
         request: Some(request),
         tool: None,
+        selection: None,
         payload: None,
     });
 }
@@ -130,7 +136,45 @@ pub(crate) fn emit_request_payload(payload: RequestTracePayload, event_time_unix
         agent_context: None,
         request: None,
         tool: None,
+        selection: None,
         payload: Some(payload),
+    });
+}
+
+/// Publish one `router_selection` row. Runs on the routing task, never on the
+/// scheduler actor; building the candidate list is O(retained rows).
+pub(crate) fn emit_router_selection(
+    request_id: &str,
+    worker_type: &'static str,
+    trace: SelectionTrace,
+) {
+    let SelectionTrace {
+        candidate_count,
+        pinned,
+        mut rows,
+    } = trace;
+    // Sort on the routing task; the scheduler actor hands the rows over unordered.
+    rows.sort_unstable_by(|a, b| a.cost.total_cmp(&b.cost));
+    let candidates = rows
+        .into_iter()
+        .map(|row| (row.worker.worker_id, row.worker.dp_rank, row.cost))
+        .collect();
+    publish(RequestTraceRecord {
+        schema: RequestTraceSchema::V1,
+        event_type: RequestTraceEventType::RouterSelection,
+        event_time_unix_ms: unix_time_ms(),
+        event_source: Some(RequestTraceEventSource::Dynamo),
+        agent_context: None,
+        request: None,
+        tool: None,
+        payload: None,
+        selection: Some(RequestTraceRouterSelection {
+            request_id: request_id.to_string(),
+            worker_type: worker_type.to_string(),
+            pinned,
+            candidate_count: candidate_count as u64,
+            candidates,
+        }),
     });
 }
 
@@ -200,6 +244,8 @@ mod tests {
 
         emit_request_end(
             "req-1".to_string(),
+            Some("client-1".to_string()),
+            "test-model".to_string(),
             &tracker,
             RequestReplayMetrics {
                 trace_block_size: 2,
@@ -220,6 +266,8 @@ mod tests {
         };
         let request = record.request.as_ref().expect("request payload");
         assert_eq!(request.request_id, "req-1");
+        assert_eq!(request.x_request_id.as_deref(), Some("client-1"));
+        assert_eq!(request.model.as_deref(), Some("test-model"));
         assert_eq!(request.input_tokens, Some(8));
         assert_eq!(request.output_tokens, Some(7));
         assert_eq!(request.cached_tokens, Some(4));
@@ -272,6 +320,7 @@ mod tests {
                 error_type: None,
             }),
             payload: None,
+            selection: None,
         };
 
         let err = validate_tool_record(&record).expect_err("NaN duration should fail validation");

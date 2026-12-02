@@ -3,10 +3,10 @@
 
 use crate::entrypoint::EngineConfig;
 use crate::entrypoint::input::common;
-use crate::request_template::RequestTemplate;
-use crate::types::openai::chat_completions::{
+use dynamo_frontend_protocols::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
 };
+use dynamo_model_card::request_template::RequestTemplate;
 use dynamo_protocols::types::ChatCompletionMessageContent;
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::pipeline::Context;
@@ -110,6 +110,8 @@ async fn main_loop(
             .build()?;
 
         let req = NvCreateChatCompletionRequest {
+            responses_tools: None,
+            chat_template_tools: None,
             inner,
             common: Default::default(),
             nvext: None,
@@ -118,6 +120,7 @@ async fn main_loop(
             media_io_kwargs: None,
             return_tokens_as_token_ids: None,
             thinking_token_budget: None,
+            preserve_thinking: None,
             unsupported_fields: Default::default(),
         };
 

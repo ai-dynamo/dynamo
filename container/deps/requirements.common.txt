@@ -12,6 +12,7 @@
 --no-binary imageio-ffmpeg
 
 aiohttp>=3.14.3,<4.0
+certifi==2026.10.23
 grpcio-tools<=1.76.0  # May have platform-specific builds; pins grpcio ecosystem version
 httpx==0.28.1
 
@@ -27,8 +28,10 @@ nvtx==0.2.14
 opentelemetry-api<=1.38.0  # Pinned for tracing support
 opentelemetry-exporter-otlp<=1.38.0
 opentelemetry-sdk<=1.38.0
-# Transitive via imageio/matplotlib; floor keeps images on the current patch line.
-pillow>=12.3.0
+# Transitive via imageio/matplotlib; floor keeps images on the current release line.
+# aiperf caps pillow below this floor; overrides.{frontend,planner}.txt lift the cap.
+pillow>=13.0.0,<14
+pip==26.2.2
 prometheus_client==0.23.1
 protobuf==6.33.6
 pydantic>=2.11.4,<=2.13.5
@@ -40,6 +43,9 @@ tensorboardX==2.6.2.2
 # inherit mutually incompatible framework-specific requirements instead:
 # vLLM 0.28.0 requires >=5.5.3, TensorRT-LLM 1.3.0rc24 pins 5.5.4, and
 # SGLang 0.5.16 pins 5.12.1.
-transformers>=4.56.0
+# The ceiling: Transformers 5.25.0 requires huggingface-hub>=2.4, and
+# requirements.test.txt keeps the hub below 2.0 for the TensorRT-LLM test image.
+# Lift both together.
+transformers>=4.56.0,<5.25.0
 uvicorn==0.38.0
 zstandard==0.25.0

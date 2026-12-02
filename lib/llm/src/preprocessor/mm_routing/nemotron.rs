@@ -13,7 +13,8 @@ use super::{
     config::read_model_config,
     image::{ImagePromptKind, ImageRoutingBackend, ImageRoutingRuntime},
 };
-use crate::{protocols::TokenIdType, tokenizers::traits::Tokenizer};
+use crate::tokenizers::traits::Tokenizer;
+use dynamo_frontend_protocols::TokenIdType;
 
 pub(in crate::preprocessor) const MODEL_TYPE: &str = "NemotronH_Nano_Omni_Reasoning_V3";
 pub(in crate::preprocessor) const IMAGE_START: &str = "<img>";
@@ -233,8 +234,8 @@ impl NemotronImageTokenCounter {
 }
 
 impl ImageRoutingBackend for NemotronImageTokenCounter {
-    fn count_tokens(&self, width: u32, height: u32) -> usize {
-        NemotronImageTokenCounter::count_tokens(self, width, height)
+    fn count_tokens(&self, width: u32, height: u32) -> Result<usize> {
+        Ok(NemotronImageTokenCounter::count_tokens(self, width, height))
     }
 
     fn count_tokens_for_images(

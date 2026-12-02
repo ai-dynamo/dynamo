@@ -6,7 +6,6 @@
 //! The reusable chat-template / prompt-formatting engine lives in the
 //! standalone, runtime-free [`dynamo_renderer`] crate. This module holds only the
 //! lib/llm-local glue that can't live there:
-//!   * implements [`OAIChatLikeRequest`] for Dynamo's `Nv*` request wrappers,
 //!   * keeps media-IO config off the rendering trait via [`MediaRequestExt`]
 //!     (so `dynamo_renderer` need not depend on the media module),
 //!   * adapts a [`ModelDeploymentCard`] into a [`PromptFormatter`]
@@ -14,22 +13,31 @@
 //!
 //! Everything else imports from `dynamo_renderer` directly.
 
+use std::sync::LazyLock;
+
 use anyhow::{Context, Result};
-use minijinja::value::Value;
+use dynamo_runtime::config::{environment_names::llm as env_llm, parse_bool_opt};
 
 use dynamo_renderer::{
-    ChatTemplate, ChatTemplateValue, ContextMixins, OAIChatLikeRequest, PromptFormatter,
-    PromptInput, RenderedPrompt, RenderedSegment, TextInput, TokenInput, deepseek_formatter_for,
-    kimi_k3_formatter_for, may_be_fix_tool_schema,
+    ChatTemplate, ChatTemplateValue, ContextMixins, PromptFormatter, RenderedPrompt,
+    RenderedSegment, kimi_k3_formatter_for, native_formatter_for,
 };
 
-use crate::model_card::{ModelDeploymentCard, PromptFormatterArtifact};
-use crate::protocols::openai::{
+use dynamo_frontend_protocols::openai::{
     chat_completions::NvCreateChatCompletionRequest, completions::NvCreateCompletionRequest,
+};
+use dynamo_frontend_protocols::unified::UnifiedRequest;
+use dynamo_model_card::model_card::{
+    ModelDeploymentCard, PromptFormatterArtifact, TekkenMetadata, TokenizerKind,
+};
+
+pub use dynamo_frontend_protocols::openai::responses::is_kimi_k3_prompt_hint;
+pub(crate) use dynamo_frontend_protocols::openai::responses::{
+    PromptToolHistory, ToolResultIndices,
 };
 
 /// lib/llm-local extension carrying multimodal media-IO config. Kept off
-/// [`OAIChatLikeRequest`] so `dynamo_renderer` stays free of the media module;
+/// [`dynamo_renderer::OAIChatLikeRequest`] so `dynamo_renderer` stays free of the media module;
 /// the multimodal preprocessing path bounds on `OAIChatLikeRequest + MediaRequestExt`.
 ///
 /// Opaque JSON: the frontend only interprets it when it owns decoding, so options
@@ -233,136 +241,9 @@ pub(crate) fn normalize_tool_call_arguments(
     Ok(())
 }
 
-impl OAIChatLikeRequest for NvCreateChatCompletionRequest {
-    fn model(&self) -> String {
-        self.inner.model.clone()
-    }
-
-    fn messages(&self) -> Value {
-        let messages_json = serde_json::to_value(&self.inner.messages).unwrap();
-        Value::from_serialize(&messages_json)
-    }
-
-    fn typed_messages(&self) -> Option<&[dynamo_protocols::types::ChatCompletionRequestMessage]> {
-        Some(self.inner.messages.as_slice())
-    }
-
-    fn tools(&self) -> Option<Value> {
-        if self.inner.tools.is_none() {
-            None
-        } else {
-            // Try to fix the tool schema if it is missing type and properties
-            Some(may_be_fix_tool_schema(
-                serde_json::to_value(&self.inner.tools).unwrap(),
-            )?)
-        }
-    }
-
-    fn tool_choice(&self) -> Option<Value> {
-        if self.inner.tool_choice.is_none() {
-            None
-        } else {
-            Some(Value::from_serialize(&self.inner.tool_choice))
-        }
-    }
-
-    fn response_format(&self) -> Option<Value> {
-        self.inner
-            .response_format
-            .as_ref()
-            .map(Value::from_serialize)
-    }
-
-    fn should_add_generation_prompt(&self) -> bool {
-        // vLLM / HF: continue_final_message leaves the last turn open, which is
-        // incompatible with appending a new generation prompt. Validation already
-        // rejects the omitted/true add_generation_prompt combination; keep this
-        // guard so internal callers that skip ValidateRequest still match HF.
-        if self.common.continue_final_message == Some(true) {
-            return false;
-        }
-        self.common.add_generation_prompt.unwrap_or(true)
-    }
-
-    fn extract_text(&self) -> Option<TextInput> {
-        Some(TextInput::Single(String::new()))
-    }
-
-    fn chat_template_args(&self) -> Option<&std::collections::HashMap<String, serde_json::Value>> {
-        self.chat_template_args.as_ref()
-    }
-
-    fn mm_processor_kwargs(&self) -> Option<&serde_json::Value> {
-        self.inner.mm_processor_kwargs.as_ref()
-    }
-}
-
 impl MediaRequestExt for NvCreateChatCompletionRequest {
     fn media_io_kwargs(&self) -> Option<&serde_json::Value> {
         self.media_io_kwargs.as_ref()
-    }
-}
-
-impl OAIChatLikeRequest for NvCreateCompletionRequest {
-    fn model(&self) -> String {
-        self.inner.model.clone()
-    }
-    fn messages(&self) -> minijinja::value::Value {
-        let message = dynamo_protocols::types::ChatCompletionRequestMessage::User(
-            dynamo_protocols::types::ChatCompletionRequestUserMessage {
-                content: dynamo_protocols::types::ChatCompletionRequestUserMessageContent::Text(
-                    crate::protocols::openai::completions::prompt_to_string(&self.inner.prompt),
-                ),
-                name: None,
-            },
-        );
-
-        minijinja::value::Value::from_serialize(vec![message])
-    }
-
-    fn should_add_generation_prompt(&self) -> bool {
-        true
-    }
-
-    fn prompt_input_type(&self) -> PromptInput {
-        match &self.inner.prompt {
-            dynamo_protocols::types::Prompt::IntegerArray(_) => {
-                PromptInput::Tokens(TokenInput::Single(vec![]))
-            }
-            dynamo_protocols::types::Prompt::ArrayOfIntegerArray(_) => {
-                PromptInput::Tokens(TokenInput::Batch(vec![]))
-            }
-            dynamo_protocols::types::Prompt::String(_) => {
-                PromptInput::Text(TextInput::Single(String::new()))
-            }
-            dynamo_protocols::types::Prompt::StringArray(_) => {
-                PromptInput::Text(TextInput::Batch(vec![]))
-            }
-        }
-    }
-
-    fn extract_tokens(&self) -> Option<TokenInput> {
-        match &self.inner.prompt {
-            dynamo_protocols::types::Prompt::IntegerArray(tokens) => {
-                Some(TokenInput::Single(tokens.clone()))
-            }
-            dynamo_protocols::types::Prompt::ArrayOfIntegerArray(arrays) => {
-                Some(TokenInput::Batch(arrays.clone()))
-            }
-            _ => None,
-        }
-    }
-
-    fn extract_text(&self) -> Option<TextInput> {
-        match &self.inner.prompt {
-            dynamo_protocols::types::Prompt::String(text) => {
-                Some(TextInput::Single(text.to_string()))
-            }
-            dynamo_protocols::types::Prompt::StringArray(texts) => {
-                Some(TextInput::Batch(texts.to_vec()))
-            }
-            _ => None,
-        }
     }
 }
 
@@ -372,13 +253,84 @@ impl MediaRequestExt for NvCreateCompletionRequest {
     }
 }
 
+impl MediaRequestExt for UnifiedRequest {
+    fn media_io_kwargs(&self) -> Option<&serde_json::Value> {
+        self.inner.media_io_kwargs.as_ref()
+    }
+}
+
+/// Process-wide Jinja control-token handling. Enabled unless explicitly
+/// disabled. Read when the first prompt formatter is built.
+static REQUEST_CONTROL_TOKENS_AS_TEXT: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var(env_llm::DYN_REQUEST_CONTROL_TOKENS_AS_TEXT)
+        .ok()
+        .as_deref()
+        .and_then(parse_bool_opt)
+        .unwrap_or(true)
+});
+
 /// Build a [`PromptFormatter`] from a [`ModelDeploymentCard`].
 ///
-/// Model families whose HF repos ship no Jinja `chat_template` get a native
-/// Rust formatter; everything else loads the
+/// Mistral checkpoints with a `tekken.json` tokenizer, and model families whose
+/// HF repos ship no Jinja `chat_template`, get a native Rust formatter;
+/// everything else loads the
 /// HF `tokenizer_config.json` template (and any separate chat-template file)
 /// and builds via [`PromptFormatter::from_parts`].
 pub fn prompt_formatter_from_mdc(mdc: &ModelDeploymentCard) -> Result<PromptFormatter> {
+    prompt_formatter_from_mdc_with(mdc, *REQUEST_CONTROL_TOKENS_AS_TEXT)
+}
+
+/// [`prompt_formatter_from_mdc`] with `DYN_REQUEST_CONTROL_TOKENS_AS_TEXT` given, not read.
+pub(crate) fn prompt_formatter_from_mdc_with(
+    mdc: &ModelDeploymentCard,
+    request_control_tokens_as_text: bool,
+) -> Result<PromptFormatter> {
+    prompt_formatter_with_history_from_mdc_with(mdc, request_control_tokens_as_text)
+        .map(|(formatter, _)| formatter)
+}
+
+pub(super) fn prompt_formatter_with_history_from_mdc(
+    mdc: &ModelDeploymentCard,
+) -> Result<(PromptFormatter, PromptToolHistory)> {
+    prompt_formatter_with_history_from_mdc_with(mdc, *REQUEST_CONTROL_TOKENS_AS_TEXT)
+}
+
+fn prompt_formatter_with_history_from_mdc_with(
+    mdc: &ModelDeploymentCard,
+    request_control_tokens_as_text: bool,
+) -> Result<(PromptFormatter, PromptToolHistory)> {
+    // Mistral checkpoints with a tekken.json tokenizer get Mistral's own renderer.
+    // It builds each prompt exactly the way the mistral-common library does, which
+    // is also what stock vLLM uses for these checkpoints by default.
+    //
+    // The public mistralai/Mistral-Large-4-1T-A52B and
+    // mistralai/Mistral-Large-4-1T-A52B-NVFP4 also ship a Hugging Face
+    // chat_template.jinja and tokenizer.json. We don't use them, for two reasons:
+    // - The NVFP4 checkpoint has no config.json, so its card has no Hugging Face
+    //   tokenizer or template to use.
+    // - Their prompts can differ from mistral-common's. The template copies each
+    //   tool exactly as the client sent it, while mistral-common rewrites every
+    //   tool into one fixed shape, so a tool with `"strict": true`, no description,
+    //   or its keys in another order gives different tokens. And tokenizer.json
+    //   reads `[INST]` typed by a user as the real `[INST]` marker, while
+    //   mistral-common keeps it as plain text.
+    //
+    // A checkpoint that has config.json can still use its template: pass it as a
+    // custom chat template, and the card then skips tekken.json.
+    if let Some(checked_file) = mdc.tokenizer.as_ref().and_then(TokenizerKind::tekken_file) {
+        let metadata = TekkenMetadata::from_checked_file(checked_file)?;
+        let version = metadata
+            .version()
+            .context("tekken.json has no numeric version")?;
+        let formatter = dynamo_renderer::mistral::MistralFormatter::new(
+            version,
+            metadata.model_settings_builder(),
+        )?;
+        return Ok((
+            PromptFormatter::OAI(std::sync::Arc::new(formatter)),
+            PromptToolHistory::AsProvided,
+        ));
+    }
     // Prefer the authoritative `model_type` from config.json — it's set by the
     // model author and survives any `--served-model-name` rename. An empty
     // `model_type` carries no signal — normalize to `None` so the display-name
@@ -396,14 +348,14 @@ pub fn prompt_formatter_from_mdc(mdc: &ModelDeploymentCard) -> Result<PromptForm
         &display_name_lower,
         mdc.runtime_config.exclude_tools_when_tool_choice_none,
     ) {
-        return Ok(formatter);
+        return Ok((formatter, PromptToolHistory::Positional));
     }
 
-    if let Some(formatter) = deepseek_formatter_for(&model_type_lower, &display_name_lower) {
-        return Ok(formatter);
+    if let Some(formatter) = native_formatter_for(&model_type_lower, &display_name_lower) {
+        return Ok((formatter, PromptToolHistory::AsProvided));
     }
 
-    match mdc
+    let formatter = match mdc
         .prompt_formatter
         .as_ref()
         .ok_or(anyhow::anyhow!("MDC does not contain a prompt formatter"))?
@@ -424,6 +376,19 @@ pub fn prompt_formatter_from_mdc(mdc: &ModelDeploymentCard) -> Result<PromptForm
             let mut config: ChatTemplate = serde_json::from_str(&contents).inspect_err(|err| {
                 crate::log_json_err(&file.display().to_string(), &contents, err)
             })?;
+
+            // Some HF models (e.g. DeepSeek-R1) list their chat markers only in
+            // tokenizer.json, so pass its added tokens to the renderer as well.
+            if let Some(TokenizerKind::HfTokenizerJson(tokenizer_file)) = &mdc.tokenizer
+                && let Some(path) = tokenizer_file.path()
+            {
+                let tokenizer_json = std::fs::read_to_string(path)
+                    .with_context(|| format!("fs:read_to_string '{}'", path.display()))?;
+                config = config
+                    .with_tokenizer_json(&tokenizer_json)
+                    .with_context(|| format!("added_tokens in '{}'", path.display()))?;
+            }
+            config = config.with_request_control_tokens_as_text(request_control_tokens_as_text);
 
             // Some HF models (e.g. Llama-4-Maverick) store the chat template in a
             // separate file, or it may be a custom template provided via CLI flag.
@@ -483,7 +448,8 @@ pub fn prompt_formatter_from_mdc(mdc: &ModelDeploymentCard) -> Result<PromptForm
         | PromptFormatterArtifact::HfChatTemplateJson { .. } => Err(anyhow::anyhow!(
             "prompt_formatter should not have type HfChatTemplate*"
         )),
-    }
+    }?;
+    Ok((formatter, PromptToolHistory::AsProvided))
 }
 
 const CONTINUE_FINAL_MESSAGE_NOT_FOUND: &str =
@@ -494,22 +460,57 @@ const CONTINUE_FINAL_MESSAGE_NOT_FOUND: &str =
 /// template rewrites or repeats earlier text.
 pub(crate) const CONTINUE_FINAL_MESSAGE_TAG: &str = "CONTINUE_FINAL_MESSAGE_TAG ";
 
+pub(crate) struct FinalMessageTags {
+    pub start: String,
+    pub end: String,
+}
+
+impl FinalMessageTags {
+    pub fn new() -> Self {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        Self {
+            start: format!("DYNAMO_FINAL_MESSAGE_{id}_BEGIN"),
+            end: format!("DYNAMO_FINAL_MESSAGE_{id}_END"),
+        }
+    }
+}
+
 /// Append [`CONTINUE_FINAL_MESSAGE_TAG`] to the last message's text content.
 /// Array content uses the last non-empty `text` part, matching Transformers.
-pub(crate) fn append_continue_final_message_tag(messages: &mut serde_json::Value) -> Result<()> {
+pub(crate) fn append_continue_final_message_tag(
+    messages: &mut serde_json::Value,
+    tags: Option<&FinalMessageTags>,
+) -> Result<()> {
     let Some(last) = messages.as_array_mut().and_then(|arr| arr.last_mut()) else {
         anyhow::bail!(CONTINUE_FINAL_MESSAGE_NOT_FOUND);
     };
     match last.get_mut("content") {
         Some(serde_json::Value::String(text)) if !text.is_empty() => {
+            if let Some(tags) = tags {
+                text.insert_str(text.len() - text.trim_start().len(), &tags.start);
+                text.push_str(&tags.end);
+            }
             text.push_str(CONTINUE_FINAL_MESSAGE_TAG);
             Ok(())
         }
         Some(serde_json::Value::Array(parts)) => {
+            if let Some(tags) = tags {
+                for part in parts.iter_mut() {
+                    if let Some(serde_json::Value::String(text)) = part.get_mut("text")
+                        && !text.is_empty()
+                    {
+                        text.insert_str(text.len() - text.trim_start().len(), &tags.start);
+                        break;
+                    }
+                }
+            }
             for part in parts.iter_mut().rev() {
                 if let Some(serde_json::Value::String(text)) = part.get_mut("text") {
                     if text.is_empty() {
                         continue;
+                    }
+                    if let Some(tags) = tags {
+                        text.push_str(&tags.end);
                     }
                     text.push_str(CONTINUE_FINAL_MESSAGE_TAG);
                     return Ok(());
@@ -548,6 +549,84 @@ pub(crate) fn apply_continue_final_message(prompt: RenderedPrompt) -> Result<Ren
         rendered[..tag_loc].trim_end().len()
     };
     Ok(truncate_rendered_prompt(prompt, end))
+}
+
+/// Recover the rendered content boundary without interpreting marker-looking body data.
+/// Preserve tokenization trust segments when removing the temporary render marker.
+pub(crate) fn resolve_final_message_boundary(
+    prompt: RenderedPrompt,
+    tags: &FinalMessageTags,
+    header_marker: &str,
+) -> Result<(RenderedPrompt, usize)> {
+    let rendered = prompt.as_str();
+    let mut bodies = Vec::new();
+    let mut removals = Vec::new();
+    for (start, _) in rendered.match_indices(&tags.start) {
+        let body_start = start + tags.start.len();
+        let end = body_start
+            + rendered[body_start..]
+                .find(&tags.end)
+                .ok_or_else(|| anyhow::anyhow!(CONTINUE_FINAL_MESSAGE_NOT_FOUND))?;
+        anyhow::ensure!(
+            !rendered[body_start..end].contains(&tags.start),
+            "Final-message markers were reordered by the chat template"
+        );
+        bodies.push(start..end + tags.end.len());
+        removals.push(start..body_start);
+        let mut end_marker_end = end + tags.end.len();
+        if rendered[end_marker_end..].starts_with(CONTINUE_FINAL_MESSAGE_TAG) {
+            end_marker_end += CONTINUE_FINAL_MESSAGE_TAG.len();
+        } else if rendered[end_marker_end..].starts_with(CONTINUE_FINAL_MESSAGE_TAG.trim_end()) {
+            end_marker_end += CONTINUE_FINAL_MESSAGE_TAG.trim_end().len();
+        }
+        removals.push(end..end_marker_end);
+    }
+    let last_body = bodies
+        .last()
+        .ok_or_else(|| anyhow::anyhow!(CONTINUE_FINAL_MESSAGE_NOT_FOUND))?;
+    // A template may repeat content before or within the final turn. Only controls
+    // outside all marked content copies can identify its actual rendered header.
+    let header_end = rendered[..last_body.start]
+        .rmatch_indices(header_marker)
+        .find(|(at, _)| !bodies.iter().any(|body| body.contains(at)))
+        .map(|(at, _)| at + header_marker.len())
+        .unwrap_or(0);
+    let header_end = header_end
+        - removals
+            .iter()
+            .filter(|range| range.end <= header_end)
+            .map(|range| range.len())
+            .sum::<usize>();
+    removals.sort_by_key(|range| range.start);
+    let remove_from = |text: &str, offset: usize| {
+        let mut text = text.to_string();
+        for range in removals.iter().rev() {
+            let from = range.start.saturating_sub(offset).min(text.len());
+            let to = range.end.saturating_sub(offset).min(text.len());
+            if from < to {
+                text.replace_range(from..to, "");
+            }
+        }
+        text
+    };
+    let rendered = if let Some(segments) = prompt.segments() {
+        let mut offset = 0;
+        let segments = segments
+            .iter()
+            .filter_map(|segment| {
+                let text = remove_from(&segment.text, offset);
+                offset += segment.text.len();
+                (!text.is_empty()).then_some(RenderedSegment {
+                    text,
+                    allow_special: segment.allow_special,
+                })
+            })
+            .collect();
+        RenderedPrompt::segmented(segments)
+    } else {
+        RenderedPrompt::text(remove_from(prompt.as_str(), 0))
+    };
+    Ok((rendered, header_end))
 }
 
 /// Truncate `prompt` to the first `end` bytes of `as_str()`, preserving
@@ -592,6 +671,92 @@ fn truncate_rendered_prompt(prompt: RenderedPrompt, end: usize) -> RenderedPromp
 mod tests {
     use super::normalize_tool_call_arguments;
 
+    #[test]
+    fn chat_allowed_tools_renders_catalog_and_constrains_generation_to_subset() {
+        use dynamo_frontend_protocols::openai::{
+            chat_completions::allowed_tools::AllowedToolsRequest, tools::get_json_schema_from_tools,
+        };
+        use dynamo_renderer::{ChatTemplate, ContextMixins, PromptFormatter};
+        use serde_json::json;
+
+        let template: ChatTemplate = serde_json::from_value(json!({
+            "chat_template": "{% for tool in tools %}{{ tool.function.name }} {% endfor %}"
+        }))
+        .unwrap();
+        let PromptFormatter::OAI(formatter) =
+            PromptFormatter::from_parts(template, ContextMixins::new(&[]), true).unwrap();
+        let wire: AllowedToolsRequest = serde_json::from_value(json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "Look it up"}],
+            "tools": [
+                {"type": "function", "function": {"name": "lookup"}},
+                {"type": "function", "function": {"name": "delete"}}
+            ],
+            "tool_choice": {"type": "allowed_tools", "allowed_tools": {
+                "mode": "required", "tools": [{"type": "function", "function": {"name": "lookup"}}]
+            }}
+        }))
+        .unwrap();
+        let (request, _) = wire.normalize().unwrap();
+        assert_eq!(formatter.render(&request).unwrap().trim(), "lookup delete");
+        let schema = get_json_schema_from_tools(
+            request.inner.tool_choice.as_ref(),
+            request.inner.tools.as_deref(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let alternatives = schema["items"]["anyOf"].as_array().unwrap();
+        assert_eq!(alternatives.len(), 1);
+        assert_eq!(
+            alternatives[0]["properties"]["name"]["enum"],
+            json!(["lookup"])
+        );
+    }
+
+    #[test]
+    fn chat_tool_deferral_reaches_prompt_and_python_request() {
+        use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+        use dynamo_renderer::{ChatTemplate, ContextMixins, PromptFormatter};
+        use serde_json::json;
+
+        let template = include_str!(
+            "../../../frontend-protocols/tests/data/muse_spark_open_deferred_tools.jinja"
+        );
+        let config: ChatTemplate =
+            serde_json::from_value(json!({"chat_template": template})).unwrap();
+        let PromptFormatter::OAI(formatter) =
+            PromptFormatter::from_parts(config, ContextMixins::new(&[]), true).unwrap();
+
+        for stream in [false, true] {
+            for nested in [false, true] {
+                let mut tool = json!({"type": "function", "function": {
+                    "name": "lookup", "description": "Find support tickets",
+                    "parameters": {"type": "object", "properties": {
+                        "deferred_query": {"type": "string"}
+                    }}
+                }});
+                if nested {
+                    tool["function"]["defer_loading"] = json!(true);
+                } else {
+                    tool["defer_loading"] = json!(true);
+                }
+                let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+                    "model": "muse_spark_open", "stream": stream,
+                    "messages": [{"role": "user", "content": "Find a ticket"}],
+                    "tools": [tool]
+                }))
+                .unwrap();
+                assert!(request.responses_tools.is_none());
+                let rendered = formatter.render(&request).unwrap();
+                assert!(rendered.contains("[deferred: use tool_search to load full schema]"));
+                assert!(!rendered.contains("deferred_query"), "{rendered}");
+                let wire = serde_json::to_value(request).unwrap();
+                assert_eq!(wire["tools"][0]["function"]["defer_loading"], json!(true));
+            }
+        }
+    }
+
     fn make_tool_call_messages(arguments: &str) -> serde_json::Value {
         serde_json::json!([{
             "role": "assistant",
@@ -601,6 +766,43 @@ mod tests {
                 "function": { "name": "f", "arguments": arguments }
             }]
         }])
+    }
+
+    #[test]
+    fn final_message_start_removal_preserves_segments_and_repeated_content() {
+        use dynamo_renderer::{RenderedPrompt, RenderedSegment};
+        let tags = super::FinalMessageTags {
+            start: "BEGIN".into(),
+            end: "FINISH".into(),
+        };
+        let prompt = RenderedPrompt::segmented(vec![
+            RenderedSegment {
+                text: "éHEADERBE".into(),
+                allow_special: true,
+            },
+            RenderedSegment {
+                text: "GINfirstFINISHCONTINUE_FINAL_MESSAGE_TAG BEGINsecondFINISH".into(),
+                allow_special: false,
+            },
+        ]);
+        let (prompt, header_end) =
+            super::resolve_final_message_boundary(prompt, &tags, "HEADER").unwrap();
+        assert_eq!(header_end, "éHEADER".len());
+        assert_eq!(prompt.as_str(), "éHEADERfirstsecond");
+        let segments = prompt.segments().unwrap();
+        assert!(segments[0].allow_special);
+        assert!(!segments[1].allow_special);
+        assert!(super::resolve_final_message_boundary(prompt, &tags, "HEADER").is_err());
+        for malformed in ["HEADERBEGINunfinished", "HEADERBEGINBEGINnestedFINISH"] {
+            assert!(
+                super::resolve_final_message_boundary(
+                    RenderedPrompt::text(malformed.into()),
+                    &tags,
+                    "HEADER"
+                )
+                .is_err()
+            );
+        }
     }
 
     /// Regression: large integers must survive the string→object conversion
@@ -757,7 +959,7 @@ mod tests {
                 {"type": "text", "text": "Design"}
             ]
         }]);
-        super::append_continue_final_message_tag(&mut messages).unwrap();
+        super::append_continue_final_message_tag(&mut messages, None).unwrap();
         assert_eq!(
             messages[0]["content"][1]["text"].as_str().unwrap(),
             format!("Design{}", super::CONTINUE_FINAL_MESSAGE_TAG)
@@ -774,7 +976,7 @@ mod tests {
                 {"type": "text", "text": "Design"}
             ]
         }]);
-        super::append_continue_final_message_tag(&mut messages).unwrap();
+        super::append_continue_final_message_tag(&mut messages, None).unwrap();
         assert_eq!(
             messages[0]["content"][1]["text"].as_str().unwrap(),
             format!("Design{}", super::CONTINUE_FINAL_MESSAGE_TAG)
@@ -814,7 +1016,7 @@ mod tests {
             {"role": "user", "content": "hello"},
             {"role": "assistant", "content": "   "}
         ]);
-        super::append_continue_final_message_tag(&mut messages).unwrap();
+        super::append_continue_final_message_tag(&mut messages, None).unwrap();
         assert_eq!(
             messages[1]["content"].as_str().unwrap(),
             format!("   {}", super::CONTINUE_FINAL_MESSAGE_TAG)
@@ -844,7 +1046,7 @@ mod tests {
     #[test]
     fn continue_final_message_errors_when_final_content_is_empty() {
         let mut messages = serde_json::json!([{"role": "assistant", "content": ""}]);
-        let err = super::append_continue_final_message_tag(&mut messages).unwrap_err();
+        let err = super::append_continue_final_message_tag(&mut messages, None).unwrap_err();
         assert!(
             err.to_string()
                 .contains("not found in the rendered chat template"),

@@ -29,6 +29,7 @@
 //! ```
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, OnceLock};
 
 use figment::{
@@ -98,19 +99,14 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::config::environment_names::logging as env_logging;
+use crate::otlp::{
+    OtlpProtocol, get_service_name, otlp_protocol_from_env, parse_key_value_list,
+    resolve_otlp_endpoint, resolve_signal_otlp_protocol,
+};
 use crate::telemetry::{LIFECYCLE_TARGET, lifecycle_tracing_enabled};
 
 /// Default log level
 const DEFAULT_FILTER_LEVEL: &str = "info";
-
-/// Default OTLP endpoint
-const DEFAULT_OTLP_ENDPOINT: &str = "http://localhost:4317";
-
-/// Default OTLP HTTP endpoint
-const DEFAULT_OTLP_HTTP_ENDPOINT: &str = "http://localhost:4318";
-
-/// Default service name
-const DEFAULT_OTEL_SERVICE_NAME: &str = "dynamo";
 
 /// Once instance to ensure the logger is only initialized once
 static INIT: Once = Once::new();
@@ -143,99 +139,101 @@ impl Default for LoggingConfig {
     }
 }
 
-/// Check if OTLP trace exporting is enabled (accepts: "1", "true", "on", "yes" - case insensitive)
-fn otlp_exporter_enabled() -> bool {
-    env_is_truthy(env_logging::otlp::OTEL_EXPORT_ENABLED)
-}
+/// `OTEL_<SIGNAL>_EXPORTER` value that exports the signal over OTLP.
+const SIGNAL_EXPORTER_OTLP: &str = "otlp";
+/// `OTEL_<SIGNAL>_EXPORTER` value that turns the signal's export off.
+const SIGNAL_EXPORTER_NONE: &str = "none";
 
-/// Get the service name from environment or use default
-pub(crate) fn get_service_name() -> String {
-    std::env::var(env_logging::otlp::OTEL_SERVICE_NAME)
-        .unwrap_or_else(|_| DEFAULT_OTEL_SERVICE_NAME.to_string())
-}
+/// Whether `setup_logging` installed an OTLP span exporter. Set once at init, so
+/// per-request gates read the installed state instead of the environment.
+static OTLP_TRACES_EXPORT_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum OtlpProtocol {
-    Grpc,
-    HttpProtobuf,
-}
-
-impl OtlpProtocol {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Grpc => "grpc",
-            Self::HttpProtobuf => "http/protobuf",
-        }
-    }
-}
-
-fn parse_otlp_protocol_for_env(value: Option<&str>, env_name: &str) -> OtlpProtocol {
-    match value.map(str::trim).filter(|value| !value.is_empty()) {
-        None => OtlpProtocol::Grpc,
-        Some(value) if value.eq_ignore_ascii_case("grpc") => OtlpProtocol::Grpc,
-        Some(value) if value.eq_ignore_ascii_case("http/protobuf") => OtlpProtocol::HttpProtobuf,
-        Some(value) => {
-            eprintln!(
-                "WARNING: unsupported {} '{}'; falling back to grpc",
-                env_name, value
-            );
-            OtlpProtocol::Grpc
-        }
-    }
-}
-
-fn parse_otlp_protocol(value: Option<&str>) -> OtlpProtocol {
-    parse_otlp_protocol_for_env(value, env_logging::otlp::OTEL_EXPORTER_OTLP_PROTOCOL)
-}
-
-pub(crate) fn otlp_protocol_from_env() -> OtlpProtocol {
-    parse_otlp_protocol(
-        std::env::var(env_logging::otlp::OTEL_EXPORTER_OTLP_PROTOCOL)
-            .ok()
-            .as_deref(),
-    )
-}
-
-pub(crate) fn resolve_signal_otlp_protocol(
-    generic_protocol: OtlpProtocol,
-    signal_protocol: Option<&str>,
-    signal_protocol_env: &str,
-) -> OtlpProtocol {
-    match signal_protocol
+/// Resolve one telemetry signal's OTLP export switch.
+///
+/// A non-blank `OTEL_<SIGNAL>_EXPORTER` wins: `otlp` enables export and any other
+/// value (e.g. `none`) disables it. When it is unset
+/// or blank, the legacy `OTEL_EXPORT_ENABLED` switch decides, so deployments that only
+/// set that keep exporting both traces and logs.
+fn resolve_telemetry_signal_export(signal_exporter: Option<&str>, legacy_enabled: bool) -> bool {
+    match signal_exporter
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        Some(value) => parse_otlp_protocol_for_env(Some(value), signal_protocol_env),
-        None => generic_protocol,
+        Some(value) => value.eq_ignore_ascii_case(SIGNAL_EXPORTER_OTLP),
+        None => legacy_enabled,
     }
 }
 
-fn append_otlp_http_path(endpoint: &str, path: &str) -> String {
-    let endpoint = endpoint.trim_end_matches('/');
-    format!("{endpoint}{path}")
+fn telemetry_signal_export_enabled(signal_exporter_env: &str) -> bool {
+    resolve_telemetry_signal_export(
+        std::env::var(signal_exporter_env).ok().as_deref(),
+        env_is_truthy(env_logging::otlp::OTEL_EXPORT_ENABLED),
+    )
 }
 
-pub(crate) fn resolve_otlp_endpoint(
-    protocol: OtlpProtocol,
-    signal_endpoint: Option<String>,
-    generic_endpoint: Option<String>,
-    http_path: &str,
-) -> String {
-    if let Some(endpoint) = signal_endpoint.filter(|value| !value.trim().is_empty()) {
-        return endpoint;
-    }
+/// Whether spans are exported over OTLP (`OTEL_TRACES_EXPORTER`, falling back to
+/// `OTEL_EXPORT_ENABLED`).
+pub fn otlp_traces_export_enabled() -> bool {
+    telemetry_signal_export_enabled(env_logging::otlp::OTEL_TRACES_EXPORTER)
+}
 
-    match protocol {
-        OtlpProtocol::Grpc => generic_endpoint
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_OTLP_ENDPOINT.to_string()),
-        OtlpProtocol::HttpProtobuf => append_otlp_http_path(
-            generic_endpoint
-                .filter(|value| !value.trim().is_empty())
-                .as_deref()
-                .unwrap_or(DEFAULT_OTLP_HTTP_ENDPOINT),
-            http_path,
-        ),
+/// Whether log records are exported over OTLP (`OTEL_LOGS_EXPORTER`, falling back to
+/// `OTEL_EXPORT_ENABLED`).
+pub fn otlp_logs_export_enabled() -> bool {
+    telemetry_signal_export_enabled(env_logging::otlp::OTEL_LOGS_EXPORTER)
+}
+
+/// Whether traces or logs are exported over OTLP.
+pub fn otlp_export_enabled() -> bool {
+    otlp_traces_export_enabled() || otlp_logs_export_enabled()
+}
+
+/// Whether logging init installed an OTLP span exporter. Unlike
+/// [`otlp_traces_export_enabled`], this reads no environment and is `false` when the
+/// exporter could not be built or logging is not initialized, so it is cheap enough
+/// for per-request checks.
+pub fn otlp_traces_export_installed() -> bool {
+    OTLP_TRACES_EXPORT_INSTALLED.load(Ordering::Relaxed)
+}
+
+fn set_otlp_traces_export_installed(installed: bool) {
+    OTLP_TRACES_EXPORT_INSTALLED.store(installed, Ordering::Relaxed);
+}
+
+/// Warn once at startup about exporter values Dynamo does not implement, since they
+/// silently disable the signal.
+fn warn_unsupported_signal_exporter(signal_exporter_env: &str) {
+    let Ok(raw) = std::env::var(signal_exporter_env) else {
+        return;
+    };
+    let value = raw.trim();
+    if !value.is_empty()
+        && !value.eq_ignore_ascii_case(SIGNAL_EXPORTER_OTLP)
+        && !value.eq_ignore_ascii_case(SIGNAL_EXPORTER_NONE)
+    {
+        eprintln!(
+            "WARNING: unsupported {signal_exporter_env} '{raw}'; only '{SIGNAL_EXPORTER_OTLP}' and '{SIGNAL_EXPORTER_NONE}' are supported, export disabled"
+        );
+    }
+}
+
+/// Note signals that `OTEL_EXPORT_ENABLED` would export but whose own exporter variable
+/// turns them off, so an intentional opt-out is visible in the startup logs.
+fn log_signals_disabled_over_legacy_switch() {
+    if !env_is_truthy(env_logging::otlp::OTEL_EXPORT_ENABLED) {
+        return;
+    }
+    for signal_exporter_env in [
+        env_logging::otlp::OTEL_TRACES_EXPORTER,
+        env_logging::otlp::OTEL_LOGS_EXPORTER,
+    ] {
+        let disabled = std::env::var(signal_exporter_env)
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case(SIGNAL_EXPORTER_NONE));
+        if disabled {
+            tracing::info!(
+                "{signal_exporter_env}={SIGNAL_EXPORTER_NONE} disables this signal's OTLP export although OTEL_EXPORT_ENABLED is set"
+            );
+        }
     }
 }
 
@@ -292,7 +290,7 @@ fn otlp_metadata_for(signal_env: &str) -> tonic::metadata::MetadataMap {
         .or_else(|_| std::env::var(env_logging::otlp::OTEL_EXPORTER_OTLP_HEADERS))
         .unwrap_or_default();
 
-    for (key, value) in crate::metrics::otlp_export::parse_key_value_list(&raw) {
+    for (key, value) in parse_key_value_list(&raw) {
         match (
             tonic::metadata::MetadataKey::from_bytes(key.as_bytes()),
             tonic::metadata::MetadataValue::try_from(&value),
@@ -352,18 +350,30 @@ fn span_events_for_logging() -> FmtSpan {
     }
 }
 
+/// Log which OTLP signals are exported and where, or that export is disabled.
 fn log_otel_init_status(
     service_name: &str,
-    endpoint_opt: Option<(OtlpProtocol, String)>,
+    traces_endpoint: Option<(OtlpProtocol, String)>,
+    logs_endpoint: Option<(OtlpProtocol, String)>,
     console_format: ConsoleLogFormat,
 ) {
-    if let Some((protocol, endpoint)) = endpoint_opt {
+    let signals = match (&traces_endpoint, &logs_endpoint) {
+        (Some(_), Some(_)) => "traces and logs",
+        (Some(_), None) => "traces only",
+        (None, Some(_)) => "logs only",
+        (None, None) => "",
+    };
+    if !signals.is_empty() {
+        let describe = |endpoint: Option<(OtlpProtocol, String)>| match endpoint {
+            Some((protocol, endpoint)) => format!("{endpoint} ({})", protocol.as_str()),
+            None => "disabled".to_string(),
+        };
         tracing::info!(
-            endpoint = %endpoint,
-            protocol = %protocol.as_str(),
+            traces = %describe(traces_endpoint),
+            logs = %describe(logs_endpoint),
             service = %service_name,
             console_format = console_format.as_str(),
-            "OpenTelemetry OTLP export enabled (traces and logs)"
+            "OpenTelemetry OTLP export enabled ({signals})"
         );
     } else {
         tracing::info!(
@@ -539,19 +549,44 @@ impl GenericHeaders for std::collections::HashMap<String, String> {
     }
 }
 
-struct GenericHeaderExtractor<'a, H>(&'a H);
+struct GenericHeaderExtractor<'a, H> {
+    headers: &'a H,
+    /// Stands in for the `traceparent` header when set.
+    traceparent: Option<String>,
+}
 
 impl<H: GenericHeaders> Extractor for GenericHeaderExtractor<'_, H> {
     fn get(&self, key: &str) -> Option<&str> {
-        self.0.get(key)
+        match &self.traceparent {
+            Some(traceparent) if key == "traceparent" => Some(traceparent),
+            _ => self.headers.get(key),
+        }
     }
 
     fn keys(&self) -> Vec<&str> {
         ["traceparent", "tracestate"]
             .into_iter()
-            .filter(|key| self.0.get(key).is_some())
+            .filter(|key| self.headers.get(key).is_some())
             .collect()
     }
+}
+
+/// Returns a version-00 `traceparent` with trace-flags above `02` reduced to the sampled bit.
+///
+/// `opentelemetry_sdk` 0.31 rejects such a header, for example `03` (sampled plus the W3C
+/// Level 2 random-trace-id flag). W3C says to ignore unknown flags, as 0.32 does itself.
+fn mask_trace_flags(traceparent: &str) -> Option<String> {
+    let traceparent = traceparent.trim();
+    let flags = traceparent.strip_prefix("00-")?.rsplit('-').next()?;
+    let bits = u8::from_str_radix(flags, 16).ok()?;
+    // Uppercase flags are invalid: leave them for the propagator to reject.
+    if bits <= 2 || flags.contains(|c: char| !matches!(c, '0'..='9' | 'a'..='f')) {
+        return None;
+    }
+    let mut masked = traceparent.to_owned();
+    let sampled = if bits & 1 == 0 { "00" } else { "01" };
+    masked.replace_range(traceparent.len() - flags.len().., sampled);
+    Some(masked)
 }
 
 fn extract_trace_parent<H: GenericHeaders>(
@@ -572,7 +607,10 @@ fn extract_trace_parent<H: GenericHeaders>(
     let context = if valid_widths {
         TRACE_PROPAGATOR.extract_with_context(
             &opentelemetry::Context::new(),
-            &GenericHeaderExtractor(headers),
+            &GenericHeaderExtractor {
+                headers,
+                traceparent: headers.get("traceparent").and_then(mask_trace_flags),
+            },
         )
     } else {
         opentelemetry::Context::new()
@@ -590,6 +628,8 @@ fn extract_trace_parent<H: GenericHeaders>(
         (None, None, None, None)
     };
 
+    // Transport hop only: workers read the frontend's forwarded `request-id`.
+    // HTTP ingress spans ignore it so a client cannot choose the internal request id.
     let request_id = headers
         .get("request-id")
         .or_else(|| headers.get("x-dynamo-request-id"))
@@ -626,12 +666,9 @@ pub fn make_inference_request_span<B>(req: &Request<B>) -> Span {
     let version = format!("{:?}", req.version());
     let (trace_parent, otel_context) = extract_trace_parent(req.headers());
 
-    // Ensure every inference request has a request_id on the span.
-    // This is the single source of truth — workers and get_or_create_request_id
-    // read it back via DistributedTraceIdLayer.
-    let request_id = trace_parent
-        .request_id
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    // Always server-minted and the single source of truth; client `request-id` headers are
+    // ignored. Client correlation travels separately as `x_request_id`.
+    let request_id = Uuid::new_v4().to_string();
 
     let span = tracing::info_span!(
             target: "request_span",
@@ -676,10 +713,7 @@ pub fn make_system_request_span<B>(req: &Request<B>) -> Span {
     let version = format!("{:?}", req.version());
     let (trace_parent, otel_context) = extract_trace_parent(req.headers());
 
-    // Ensure every system request has a request_id on the span.
-    let request_id = trace_parent
-        .request_id
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let request_id = Uuid::new_v4().to_string();
 
     let span = tracing::debug_span!(
         target: "system_span",
@@ -1247,7 +1281,11 @@ fn setup_logging() -> Result<(), Box<dyn std::error::Error>> {
     let otel_logs_filter_layer = filters(load_config());
     let console_format = console_log_format();
     let legacy_jsonl_enabled = legacy_jsonl_logging_enabled();
-    let otlp_enabled = otlp_exporter_enabled();
+    warn_unsupported_signal_exporter(env_logging::otlp::OTEL_TRACES_EXPORTER);
+    warn_unsupported_signal_exporter(env_logging::otlp::OTEL_LOGS_EXPORTER);
+    let mut traces_export = otlp_traces_export_enabled();
+    let mut logs_export = otlp_logs_export_enabled();
+    let otlp_enabled = traces_export || logs_export;
     // Keep the legacy JSONL switch as a trace-context signal even when the new
     // setting overrides console presentation. Older deployments rely on it for
     // downstream trace propagation without OTLP export.
@@ -1263,8 +1301,9 @@ fn setup_logging() -> Result<(), Box<dyn std::error::Error>> {
         let service_name = get_service_name();
         let sample_ratio = trace_sample_ratio_from_env();
 
-        // Build tracer and logger providers - with or without OTLP export
-        let (tracer_provider, logger_provider_opt, endpoint_opt) = if otlp_enabled {
+        // Build tracer and logger providers. Each signal gets an OTLP exporter only when
+        // its own switch is on; a tracer without an exporter still mints trace IDs for logs.
+        let (tracer_provider, logger_provider_opt, traces_status, logs_status) = if otlp_enabled {
             // Building the OTLP exporters spawns a background flush task, so it needs a
             // live, persistent reactor
             let otel_handle = otel_runtime_handle()?;
@@ -1307,12 +1346,25 @@ fn setup_logging() -> Result<(), Box<dyn std::error::Error>> {
                 .with_service_name(service_name.clone())
                 .build();
 
-            let span_exporter = build_span_exporter(traces_protocol, &traces_endpoint)?;
-
             let mut tracer_provider_builder =
                 opentelemetry_sdk::trace::SdkTracerProvider::builder()
-                    .with_batch_exporter(span_exporter)
                     .with_resource(resource.clone());
+            // An exporter that can't be built (e.g. an unsupported endpoint inherited from
+            // the environment) disables only that signal rather than failing startup.
+            if traces_export {
+                match build_span_exporter(traces_protocol, &traces_endpoint) {
+                    Ok(span_exporter) => {
+                        tracer_provider_builder =
+                            tracer_provider_builder.with_batch_exporter(span_exporter);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "WARNING: OTLP trace export to '{traces_endpoint}' disabled: {e}"
+                        );
+                        traces_export = false;
+                    }
+                }
+            }
             if let Some(sample_ratio) = sample_ratio {
                 tracer_provider_builder = tracer_provider_builder.with_sampler(
                     Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(sample_ratio))),
@@ -1320,17 +1372,29 @@ fn setup_logging() -> Result<(), Box<dyn std::error::Error>> {
             }
             let tracer_provider = tracer_provider_builder.build();
 
-            let log_exporter = build_log_exporter(logs_protocol, &logs_endpoint)?;
-
-            let logger_provider = SdkLoggerProvider::builder()
-                .with_batch_exporter(log_exporter)
-                .with_resource(resource)
-                .build();
+            let logger_provider = if logs_export {
+                match build_log_exporter(logs_protocol, &logs_endpoint) {
+                    Ok(log_exporter) => Some(
+                        SdkLoggerProvider::builder()
+                            .with_batch_exporter(log_exporter)
+                            .with_resource(resource)
+                            .build(),
+                    ),
+                    Err(e) => {
+                        eprintln!("WARNING: OTLP log export to '{logs_endpoint}' disabled: {e}");
+                        logs_export = false;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
 
             (
                 tracer_provider,
-                Some(logger_provider),
-                Some((traces_protocol, traces_endpoint)),
+                logger_provider,
+                traces_export.then_some((traces_protocol, traces_endpoint)),
+                logs_export.then_some((logs_protocol, logs_endpoint)),
             )
         } else {
             // No export - traces generated locally only (for logging/trace IDs)
@@ -1347,7 +1411,7 @@ fn setup_logging() -> Result<(), Box<dyn std::error::Error>> {
             }
             let provider = provider_builder.build();
 
-            (provider, None, None)
+            (provider, None, None, None)
         };
 
         // Register the provider globally so direct OTel API users
@@ -1359,9 +1423,13 @@ fn setup_logging() -> Result<(), Box<dyn std::error::Error>> {
         opentelemetry::global::set_tracer_provider(tracer_provider.clone());
 
         let tracer = tracer_provider.tracer(service_name.to_string());
+        // Filter outside the `Option`: a bare `None` layer registers interest in every
+        // callsite, so each disabled `debug!`/`trace!` would run every per-layer filter
+        // on every call instead of being skipped at its callsite.
         let otel_logs_layer = logger_provider_opt
             .as_ref()
-            .map(|lp| OpenTelemetryTracingBridge::new(lp).with_filter(otel_logs_filter_layer));
+            .map(OpenTelemetryTracingBridge::new)
+            .with_filter(otel_logs_filter_layer);
 
         let l = console_layer(console_format, span_events, fmt_filter_layer);
         tracing_subscriber::registry()
@@ -1375,12 +1443,14 @@ fn setup_logging() -> Result<(), Box<dyn std::error::Error>> {
             .with(l)
             .init();
 
-        log_otel_init_status(&service_name, endpoint_opt, console_format);
+        set_otlp_traces_export_installed(traces_status.is_some());
+        log_otel_init_status(&service_name, traces_status, logs_status, console_format);
     } else {
         let l = console_layer(console_format, span_events, fmt_filter_layer);
 
         tracing_subscriber::registry().with(l).init();
     }
+    log_signals_disabled_over_legacy_switch();
 
     Ok(())
 }
@@ -2004,6 +2074,7 @@ impl tracing::field::Visit for JsonVisitor {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::otlp::DEFAULT_OTLP_ENDPOINT;
     use anyhow::{Result, anyhow};
     use chrono::{DateTime, Utc};
     use jsonschema::{Draft, JSONSchema};
@@ -2143,108 +2214,6 @@ pub mod tests {
             targets_filter(&config, None),
             Err(TargetsFilterFallback::Dynamic)
         ));
-    }
-
-    #[test]
-    fn otlp_protocol_defaults_to_grpc() {
-        assert_eq!(parse_otlp_protocol(None), OtlpProtocol::Grpc);
-        assert_eq!(parse_otlp_protocol(Some("")), OtlpProtocol::Grpc);
-        assert_eq!(parse_otlp_protocol(Some("grpc")), OtlpProtocol::Grpc);
-        assert_eq!(
-            parse_otlp_protocol(Some("http/protobuf")),
-            OtlpProtocol::HttpProtobuf
-        );
-        assert_eq!(
-            parse_otlp_protocol(Some("HTTP/PROTOBUF")),
-            OtlpProtocol::HttpProtobuf
-        );
-        assert_eq!(parse_otlp_protocol(Some("bad")), OtlpProtocol::Grpc);
-    }
-
-    #[test]
-    fn otlp_signal_protocol_overrides_generic_protocol() {
-        let generic_protocol = OtlpProtocol::Grpc;
-        assert_eq!(
-            resolve_signal_otlp_protocol(
-                generic_protocol,
-                Some("http/protobuf"),
-                env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_PROTOCOL,
-            ),
-            OtlpProtocol::HttpProtobuf
-        );
-        assert_eq!(
-            resolve_signal_otlp_protocol(
-                generic_protocol,
-                Some(""),
-                env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_PROTOCOL,
-            ),
-            OtlpProtocol::Grpc
-        );
-        assert_eq!(
-            resolve_signal_otlp_protocol(
-                generic_protocol,
-                None,
-                env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_PROTOCOL,
-            ),
-            OtlpProtocol::Grpc
-        );
-    }
-
-    #[test]
-    fn otlp_http_endpoint_appends_signal_paths_from_generic_endpoint() {
-        assert_eq!(
-            resolve_otlp_endpoint(
-                OtlpProtocol::HttpProtobuf,
-                None,
-                Some("https://llm-observe.weizhipin.com".to_string()),
-                "/v1/traces",
-            ),
-            "https://llm-observe.weizhipin.com/v1/traces"
-        );
-        assert_eq!(
-            resolve_otlp_endpoint(
-                OtlpProtocol::HttpProtobuf,
-                None,
-                Some("https://llm-observe.weizhipin.com/".to_string()),
-                "/v1/logs",
-            ),
-            "https://llm-observe.weizhipin.com/v1/logs"
-        );
-        assert_eq!(
-            resolve_otlp_endpoint(
-                OtlpProtocol::HttpProtobuf,
-                None,
-                Some("https://llm-observe.weizhipin.com/v1/traces".to_string()),
-                "/v1/traces",
-            ),
-            "https://llm-observe.weizhipin.com/v1/traces/v1/traces"
-        );
-    }
-
-    #[test]
-    fn otlp_signal_endpoint_is_used_verbatim() {
-        assert_eq!(
-            resolve_otlp_endpoint(
-                OtlpProtocol::HttpProtobuf,
-                Some("https://collector.example/custom/traces".to_string()),
-                Some("https://collector.example".to_string()),
-                "/v1/traces",
-            ),
-            "https://collector.example/custom/traces"
-        );
-    }
-
-    #[test]
-    fn otlp_grpc_endpoint_keeps_generic_endpoint_verbatim() {
-        assert_eq!(
-            resolve_otlp_endpoint(
-                OtlpProtocol::Grpc,
-                None,
-                Some("http://otel-collector:4317".to_string()),
-                "/v1/traces",
-            ),
-            "http://otel-collector:4317"
-        );
     }
 
     #[test]
@@ -2419,12 +2388,25 @@ pub mod tests {
             "00-bad-2222222222222222-01",                              // bad trace_id
             "00-11111111111111111111111111111111-bad-01",              // bad span_id
             "00-11111111111111111111111111111111-2222222222222222-0x", // bad flags
+            "00-11111111111111111111111111111111-2222222222222222-0B", // uppercase flags
         ] {
             assert_eq!(
                 parse_traceparent(tp),
                 (None, None, None),
                 "should reject: {tp}"
             );
+        }
+    }
+
+    #[test]
+    fn parse_traceparent_masks_unknown_version_00_flags() {
+        // `03` is sampled plus the W3C Level 2 random-trace-id flag.
+        for (flags, expected) in [("03", "01"), ("fe", "00")] {
+            let (trace_id, _, trace_flags) = parse_traceparent(&format!(
+                "00-11111111111111111111111111111111-2222222222222222-{flags}"
+            ));
+            assert!(trace_id.is_some(), "flags {flags}");
+            assert_eq!(trace_flags.as_deref(), Some(expected), "flags {flags}");
         }
     }
 
@@ -2471,6 +2453,7 @@ pub mod tests {
         // Use the core `set_default` (not `SubscriberInitExt::set_default`, which
         // also installs the global `log` LogTracer and would poison a later
         // `logging::init()` with SetLoggerError).
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
         let _guard = tracing::subscriber::set_default(
             tracing_subscriber::registry().with(DistributedTraceIdLayer),
         );
@@ -2496,6 +2479,7 @@ pub mod tests {
         // Use the core `set_default` (not `SubscriberInitExt::set_default`, which
         // also installs the global `log` LogTracer and would poison a later
         // `logging::init()` with SetLoggerError).
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
         let _guard = tracing::subscriber::set_default(
             tracing_subscriber::registry().with(DistributedTraceIdLayer),
         );
@@ -2526,6 +2510,48 @@ pub mod tests {
     }
 
     #[test]
+    fn http_request_spans_mint_request_id_and_ignore_client_headers() {
+        let provider = SdkTracerProvider::builder().build();
+        let tracer = provider.tracer("test");
+        // Core `set_default`: `SubscriberInitExt::set_default` installs the global `log`
+        // LogTracer, which would make a later `logging::init()` fail with SetLoggerError.
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry()
+                .with(tracing_opentelemetry::layer().with_tracer(tracer))
+                .with(DistributedTraceIdLayer),
+        );
+        let client_id = "11111111-2222-3333-4444-555555555555";
+        let make_req = || {
+            Request::builder()
+                .header("request-id", client_id)
+                .header("x-dynamo-request-id", client_id)
+                .header("x-request-id", "client-correlation")
+                .body(())
+                .unwrap()
+        };
+
+        let mut seen = Vec::new();
+        for make_span in [
+            make_inference_request_span::<()>,
+            make_inference_request_span::<()>,
+            make_system_request_span::<()>,
+        ] {
+            let span = make_span(&make_req());
+            let _enter = span.enter();
+            let ctx = get_distributed_tracing_context().expect("span has trace context");
+            let request_id = ctx.request_id.expect("span has a request_id");
+            assert_ne!(request_id, client_id);
+            assert!(Uuid::parse_str(&request_id).is_ok());
+            assert_eq!(ctx.x_request_id.as_deref(), Some("client-correlation"));
+            seen.push(request_id);
+        }
+        assert_ne!(seen[0], seen[1], "each HTTP request must get its own id");
+
+        let trace_parent = TraceParent::from_headers(make_req().headers());
+        assert_eq!(trace_parent.request_id.as_deref(), Some(client_id));
+    }
+
+    #[test]
     fn root_context_uses_otel_unsampled_decision() {
         let provider = SdkTracerProvider::builder()
             .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOff)
@@ -2534,6 +2560,7 @@ pub mod tests {
         // Core `set_default` (not `SubscriberInitExt::set_default`) to avoid
         // installing the global `log` LogTracer, which would poison a later
         // `logging::init()` with SetLoggerError.
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
         let _guard = tracing::subscriber::set_default(
             tracing_subscriber::registry()
                 .with(tracing_opentelemetry::layer().with_tracer(tracer))
@@ -2563,6 +2590,7 @@ pub mod tests {
         // Core `set_default` (not `SubscriberInitExt::set_default`) to avoid
         // installing the global `log` LogTracer, which would poison a later
         // `logging::init()` with SetLoggerError.
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
         let _guard = tracing::subscriber::set_default(
             tracing_subscriber::registry()
                 .with(tracing_opentelemetry::layer().with_tracer(tracer))
@@ -2835,7 +2863,7 @@ pub mod tests {
             "OTLP export should not depend on JSONL logging: {stderr}"
         );
         assert!(
-            stderr.contains("OpenTelemetry OTLP export enabled"),
+            stderr.contains("OpenTelemetry OTLP export enabled (traces and logs)"),
             "OTLP export should initialize with readable logging: {stderr}"
         );
     }
@@ -2848,6 +2876,119 @@ pub mod tests {
 
         init();
         tracing::info!("readable log with OTLP export");
+    }
+
+    /// The signal switches select traces only, logs only, or neither, checked through
+    /// the startup lines of a fresh subprocess (logging init is process-global). How the
+    /// values resolve is covered by `signal_exporter_overrides_legacy_switch`, and both
+    /// signals by `test_otlp_export_works_without_json_logging`.
+    #[test]
+    fn otlp_signal_exporters_select_traces_and_logs_independently() {
+        use std::process::Command;
+
+        // (OTEL_EXPORT_ENABLED, OTEL_TRACES_EXPORTER, OTEL_LOGS_EXPORTER,
+        //  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, expected stderr lines)
+        let cases: [(_, _, _, Option<&str>, &[&str]); 4] = [
+            (
+                Some("1"),
+                None,
+                Some("none"),
+                None,
+                &[
+                    "OpenTelemetry OTLP export enabled (traces only)",
+                    "OTEL_LOGS_EXPORTER=none disables this signal's OTLP export",
+                ],
+            ),
+            (
+                None,
+                None,
+                Some("otlp"),
+                None,
+                &["OpenTelemetry OTLP export enabled (logs only)"],
+            ),
+            (
+                Some("1"),
+                Some("none"),
+                Some("none"),
+                None,
+                &["OpenTelemetry OTLP export disabled"],
+            ),
+            // An endpoint the exporter can't use (BuildKit sets this one in `RUN` steps)
+            // disables the signal with a warning instead of failing startup.
+            (
+                None,
+                Some("otlp"),
+                None,
+                Some("unix:///dev/otel-grpc.sock"),
+                &[
+                    "WARNING: OTLP trace export to 'unix:///dev/otel-grpc.sock' disabled",
+                    "OpenTelemetry OTLP export disabled",
+                ],
+            ),
+        ];
+
+        for (legacy, traces, logs, traces_endpoint, expected) in cases {
+            let mut command = Command::new("cargo");
+            command
+                .args([
+                    "test",
+                    "-p",
+                    "dynamo-runtime",
+                    "logging::tests::otlp_signal_exporters_subprocess",
+                    "--",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env("DYN_TEST_OTLP_SIGNAL_CHILD", "1")
+                // JSONL keeps trace context on when every exporter is off, so the
+                // status line is still logged.
+                .env("DYN_LOGGING_CONSOLE_FORMAT", "jsonl")
+                .env_remove("DYN_LOGGING_JSONL")
+                // Don't let host-inherited endpoint or protocol settings change how the
+                // child builds its exporters; only the signal switches vary per case.
+                .env_remove("OTEL_EXPORTER_OTLP_PROTOCOL")
+                .env_remove("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
+                .env_remove("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL")
+                .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+                .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+                .env_remove("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT");
+            for (name, value) in [
+                ("OTEL_EXPORT_ENABLED", legacy),
+                ("OTEL_TRACES_EXPORTER", traces),
+                ("OTEL_LOGS_EXPORTER", logs),
+                ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", traces_endpoint),
+            ] {
+                match value {
+                    Some(value) => command.env(name, value),
+                    None => command.env_remove(name),
+                };
+            }
+            let output = command.output().expect("failed to run subprocess");
+
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "subprocess failed for {legacy:?}/{traces:?}/{logs:?}:\n{stderr}"
+            );
+            for line in expected {
+                assert!(
+                    stderr.contains(line),
+                    "expected `{line}` for {legacy:?}/{traces:?}/{logs:?}:\n{stderr}"
+                );
+            }
+        }
+    }
+
+    /// Child half of `otlp_signal_exporters_select_traces_and_logs_independently`;
+    /// a no-op unless launched by that test.
+    #[test]
+    fn otlp_signal_exporters_subprocess() {
+        if std::env::var("DYN_TEST_OTLP_SIGNAL_CHILD").is_err() {
+            return;
+        }
+
+        init();
+        tracing::info!("otlp signal selection smoke log");
     }
 
     #[test]
@@ -3293,6 +3434,9 @@ pub mod tests {
         let file_name = tmp_file.path().to_str().unwrap();
         let guard = StderrOverride::from_file(file_name)?;
         init();
+
+        // Trace context without OTLP export must keep levels below `DYN_LOG` disabled.
+        assert!(!tracing::enabled!(tracing::Level::TRACE));
 
         // Run parent/child/grandchild spans (all INFO level by default)
         parent().await;

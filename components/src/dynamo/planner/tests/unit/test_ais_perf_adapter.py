@@ -17,7 +17,8 @@ except ImportError:
 from dynamo.planner.config.planner_config import AISPerfModelSpec, PlannerConfig
 from dynamo.planner.core.perf_model import ais_adapter
 from dynamo.planner.core.perf_model.ais_adapter import PlannerEnginePerfModel
-from dynamo.planner.core.types import EngineCapabilities
+from dynamo.planner.core.state_machine import PlannerScalingState
+from dynamo.planner.core.types import EngineCapabilities, WorkerCapabilities
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -77,22 +78,6 @@ class _FakeCapacity:
         self.ttft_s = ttft_s
         self.e2e_latency_s = e2e_latency_s
         self.eligible = eligible
-
-
-@pytest.fixture
-def fake_engine_factory(monkeypatch):
-    class FakeEngineFactory:
-        next_model = None
-        last_kwargs = None
-
-        @classmethod
-        def best_available(cls, **kwargs):
-            assert cls.next_model is not None
-            cls.last_kwargs = kwargs
-            return cls.next_model
-
-    monkeypatch.setattr(ais_adapter, "AISCoreEnginePerfModel", FakeEngineFactory)
-    return FakeEngineFactory
 
 
 def _install_fake_engine(fake_engine_factory, fake_model: _FakeEngineModel) -> None:
@@ -197,6 +182,53 @@ def test_ais_diagnostics_gate_sufficient_data(fake_engine_factory):
 
     fake._diagnostics["readiness"] = "ready"
     assert model.has_sufficient_data()
+
+
+def test_idle_fpms_release_long_prefill_consolidation_veto(fake_engine_factory):
+    class TokenCostModel(_FakeEngineModel):
+        def get_queued_prefill_time(self, metrics_by_rank):
+            return (
+                max(fpm.queued_requests.sum_prefill_tokens for fpm in metrics_by_rank)
+                * 0.00001
+            )
+
+    fake = TokenCostModel(
+        diagnostics={
+            "source": "aic",
+            "readiness": "ready",
+            "retained_observations": 3,
+            "correction_ready_buckets": 0,
+            "last_warning": None,
+        }
+    )
+    _install_fake_engine(fake_engine_factory, fake)
+    config = _config(min_observations=1).model_copy(
+        update={
+            "mode": "prefill",
+            "optimization_target": "sla",
+            "ttft_ms": 200.0,
+            "max_num_fpm_samples": 3,
+        }
+    )
+    state = PlannerScalingState(config, WorkerCapabilities(prefill=_caps()))
+    model = state._prefill_regression
+    for _ in range(config.max_num_fpm_samples):
+        model.add_observations({("w0", 0): _prefill_fpm(scheduled_tokens=25_000)})
+    idle = {("w0", 0): _prefill_fpm(wall_time=0.0)}
+
+    assert model.avg_isl == 25_000
+    assert (
+        state._prefill_load_decision(
+            {("w0", 0): _prefill_fpm(queued_tokens=1)}, num_workers=2
+        )
+        == 3
+    )
+
+    for _ in range(config.max_num_fpm_samples):
+        model.add_observations(idle)
+
+    assert model.avg_isl == 0
+    assert state._prefill_load_decision(idle, num_workers=2) == 1
 
 
 def test_missing_capability_fields_use_engine_query_defaults(fake_engine_factory):
@@ -543,3 +575,44 @@ def test_adapter_does_not_expose_legacy_prediction_passthroughs():
         "find_best_engine_agg_rps",
     ):
         assert not hasattr(PlannerEnginePerfModel, name)
+
+
+def test_two_rank_regression_model_answers_decode_capacity():
+    """AISimulate rejects a rank that holds KV tokens without a decode request."""
+    config = PlannerConfig(
+        mode="disagg",
+        optimization_target="sla",
+        ais_perf_model=[
+            {
+                "worker_type": worker_type,
+                "model": "example/model",
+                "system": "unprofiled",
+                "backend": "vllm",
+                "estimation_mode": "fpm_regression",
+                "attention_dp": 2,
+            }
+            for worker_type in ("prefill", "decode")
+        ],
+    )
+    model = PlannerEnginePerfModel(
+        worker_type="decode", config=config, capabilities=_caps()
+    )
+    for batch in range(1, 17):
+        model.add_observations(
+            {
+                ("w0", rank): ForwardPassMetrics(
+                    worker_id="w0",
+                    dp_rank=rank,
+                    wall_time=0.004 + 0.0001 * batch,
+                    scheduled_requests=ScheduledRequestMetrics(
+                        num_decode_requests=batch, sum_decode_kv_tokens=batch * 250
+                    ),
+                )
+                for rank in range(2)
+            }
+        )
+
+    capacity = model.find_engine_capacity_rps(isl=200, osl=100, itl_sla_ms=50.0)
+
+    assert capacity is not None
+    assert capacity.rps > 0

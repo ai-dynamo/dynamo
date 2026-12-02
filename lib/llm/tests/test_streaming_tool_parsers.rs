@@ -26,9 +26,9 @@ across backends.
 
 */
 
+use dynamo_frontend_protocols::annotations::LLMMetricAnnotation;
+use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use dynamo_llm::preprocessor::OpenAIPreprocessor;
-use dynamo_llm::protocols::common::metrics::LLMMetricAnnotation;
-use dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use dynamo_protocols::types::{
     ChatChoiceStream, ChatCompletionMessageContent, ChatCompletionToolChoiceOption,
     CompletionUsage, FinishReason,
@@ -111,6 +111,7 @@ fn load_test_data(file_path: &str) -> TestData {
             .expect("Failed to parse choices");
 
             let response = NvCreateChatCompletionStreamResponse {
+                message_boundary: None,
                 inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                     id: id.clone(),
                     choices,
@@ -125,6 +126,7 @@ fn load_test_data(file_path: &str) -> TestData {
                 prompt_logprobs: None,
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
+                model_eos: Vec::new(),
             };
 
             Annotated {
@@ -1422,6 +1424,7 @@ mod tests {
         Annotated {
             id: Some("test-kimi".to_string()),
             data: Some(NvCreateChatCompletionStreamResponse {
+                message_boundary: None,
                 inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                     id: "test-kimi".to_string(),
                     choices: vec![choice],
@@ -1436,6 +1439,7 @@ mod tests {
                 prompt_logprobs: None,
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
+                model_eos: Vec::new(),
             }),
             event: None,
             comment: None,
@@ -1966,7 +1970,8 @@ mod tests {
             total_tokens: 14,
             ..Default::default()
         });
-        chunk.event = Some(dynamo_llm::preprocessor::ANNOTATION_PAYLOAD_USAGE.to_string());
+        chunk.event =
+            Some(dynamo_frontend_protocols::annotations::ANNOTATION_PAYLOAD_USAGE.to_string());
         chunk
     }
 
@@ -2193,6 +2198,7 @@ fn make_glm47_chunk(
     Annotated {
         id: Some("id".to_string()),
         data: Some(NvCreateChatCompletionStreamResponse {
+            message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "id".to_string(),
                 object: "chat.completion.chunk".to_string(),
@@ -2207,6 +2213,7 @@ fn make_glm47_chunk(
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            model_eos: Vec::new(),
         }),
         event: None,
         comment: None,
@@ -2399,6 +2406,7 @@ fn deepseek_v4_partial_invoke_chunk() -> Annotated<NvCreateChatCompletionStreamR
     Annotated {
         id: Some("probe".to_string()),
         data: Some(NvCreateChatCompletionStreamResponse {
+            message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "probe".to_string(),
                 object: "chat.completion.chunk".to_string(),
@@ -2431,6 +2439,7 @@ fn deepseek_v4_partial_invoke_chunk() -> Annotated<NvCreateChatCompletionStreamR
             prompt_logprobs: None,
             llm_metrics: None,
             tool_call_completion: Vec::new(),
+            model_eos: Vec::new(),
         }),
         event: None,
         comment: None,

@@ -23,8 +23,9 @@ import (
 
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/checkpoint"
-	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	disaggregatedset "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/disaggregatedset"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -43,25 +44,26 @@ func (r *disaggregatedSetWorkloadRenderer) Render(
 	ctx context.Context,
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
 	components map[string]*nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
-	selection disaggregatedSetSelection,
+	selection disaggregatedset.Selection,
 	rollingUpdateCtx dynamo.RollingUpdateContext,
 	checkpointInfos map[string]*checkpoint.CheckpointInfo,
 ) (*unstructured.Unstructured, error) {
-	ds := newDisaggregatedSetObject()
-	ds.SetName(disaggregatedSetName(dgd))
-	ds.SetNamespace(dgd.Namespace)
-	ds.SetLabels(map[string]string{
-		consts.KubeLabelDynamoGraphDeploymentName: dgd.Name,
-		consts.KubeLabelDynamoSelector:            disaggregatedSetName(dgd),
-	})
-	if ownerRef := dgdControllerOwnerReference(dgd); ownerRef != nil {
-		ds.SetOwnerReferences([]metav1.OwnerReference{*ownerRef})
+
+	// New origins match DCD generation so a commandless role inherits the
+	// sibling's engine; legacy origins keep per-component resolution.
+	graphBackendFramework := dgd.Spec.BackendFramework
+	if compatibility.GraphWideBackendInheritance.Enabled(dgd.Annotations) {
+		resolvedFramework, err := dynamo.BackendFrameworkForGeneratedDCDs(dgd)
+		if err != nil {
+			return nil, fmt.Errorf("failed to determine graph backend framework: %w", err)
+		}
+		graphBackendFramework = resolvedFramework
 	}
 
-	roles := make([]any, 0, len(selection.componentToRole))
+	roles := make([]any, 0, len(selection.ComponentToRole))
 	for i := range dgd.Spec.Components {
 		componentName := dgd.Spec.Components[i].ComponentName
-		roleName, ok := selection.componentToRole[componentName]
+		roleName, ok := selection.ComponentToRole[componentName]
 		if !ok {
 			continue
 		}
@@ -69,7 +71,7 @@ func (r *disaggregatedSetWorkloadRenderer) Render(
 		if component == nil {
 			return nil, fmt.Errorf("normalized component missing for selected component %q", componentName)
 		}
-		backendFramework, err := dynamo.BackendFrameworkForComponent(component, dgd)
+		backendFramework, err := dynamo.DetermineBackendFrameworkForComponent(component, graphBackendFramework)
 		if err != nil {
 			return nil, fmt.Errorf("failed to determine backend framework for selected component %q: %w", componentName, err)
 		}
@@ -93,7 +95,10 @@ func (r *disaggregatedSetWorkloadRenderer) Render(
 	if len(roles) < 2 {
 		return nil, fmt.Errorf("DisaggregatedSet requires at least two roles, got %d", len(roles))
 	}
-	ds.Object["spec"] = map[string]any{"roles": roles}
+	ds := disaggregatedset.Render(dgd, roles)
+	if ownerRef := dgdControllerOwnerReference(dgd); ownerRef != nil {
+		ds.SetOwnerReferences([]metav1.OwnerReference{*ownerRef})
+	}
 	return ds, nil
 }
 

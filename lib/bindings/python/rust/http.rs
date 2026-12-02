@@ -8,8 +8,8 @@ use pyo3::prelude::*;
 
 use crate::{CancellationToken, DistributedRuntime, engine::*, to_pyerr};
 
-pub use dynamo_llm::endpoint_type::EndpointType;
-pub use dynamo_llm::http::service::{error as http_error, service_v2};
+pub use dynamo_llm::http::service::service_v2;
+pub use dynamo_model_card::endpoint_type::EndpointType;
 pub use dynamo_runtime::{
     pipeline::{AsyncEngine, Data, ManyOut, SingleIn, async_trait},
     protocols::annotated::Annotated,
@@ -30,10 +30,17 @@ impl HttpService {
     ///   until the engine's first item, so an error raised by a Python
     ///   generator before its first `yield` maps to the same HTTP response as
     ///   it does for a non-streaming request
+    /// - `batch_gateway_url`: internal Batch Gateway URL for files and batch APIs
     #[new]
-    #[pyo3(signature = (port=None, *, wait_for_first_item=false))]
-    pub fn new(port: Option<u16>, wait_for_first_item: bool) -> PyResult<Self> {
-        let mut builder = service_v2::HttpService::builder().port(port.unwrap_or(8080));
+    #[pyo3(signature = (port=None, *, wait_for_first_item=false, batch_gateway_url=None))]
+    pub fn new(
+        port: Option<u16>,
+        wait_for_first_item: bool,
+        batch_gateway_url: Option<String>,
+    ) -> PyResult<Self> {
+        let mut builder = service_v2::HttpService::builder()
+            .port(port.unwrap_or(8080))
+            .batch_gateway_url(batch_gateway_url);
         if wait_for_first_item {
             builder = builder
                 .streaming_backend_error_check(service_v2::BackendErrorCheck::UntilFirstEvent);
@@ -158,7 +165,7 @@ impl HttpService {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 pub struct HttpAsyncEngine(pub PythonAsyncEngine);
 
@@ -183,7 +190,7 @@ impl HttpAsyncEngine {
     /// could accept a different type of request or return a different type of response
     /// and we would not know until runtime.
     #[new]
-    pub fn new(generator: PyObject, event_loop: PyObject) -> PyResult<Self> {
+    pub fn new(generator: Py<PyAny>, event_loop: Py<PyAny>) -> PyResult<Self> {
         Ok(PythonAsyncEngine::new(generator, event_loop)?.into())
     }
 }
@@ -208,14 +215,14 @@ where
             // and return the rust version of HttpError
             Err(e) => {
                 if let Some(py_err) = e.downcast_ref::<PyErr>() {
-                    Python::with_gil(|py| {
+                    Python::attach(|py| {
                         // With the Stable ABI, we can't subclass Python's built-in exceptions in PyO3, so instead we
                         // implement the exception in Python and assume that it's an HttpError if the code and message
                         // are present.
                         if let Ok(HttpError { code, message }) = py_err.value(py).extract() {
                             // SSE panics if there are carriage returns or newlines
                             let message = message.replace(['\r', '\n'], "");
-                            return Err(http_error::HttpError { code, message })?;
+                            return Err(dynamo_error::http::HttpError { code, message })?;
                         }
                         Err(error!("Python Error: {}", py_err))
                     })

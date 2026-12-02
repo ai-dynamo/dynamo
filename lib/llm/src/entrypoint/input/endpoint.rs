@@ -4,19 +4,20 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use crate::{
+    admission_gate::AdmissionEngine,
     backend::ExecutionContext,
     engines::StreamingEngineAdapter,
     first_token::{FirstTokenNotifier, FirstTokenSource},
-    model_type::{ModelInput, ModelType},
-    preprocessor::PreprocessedRequest,
-    types::{
-        Annotated,
-        openai::chat_completions::{
-            NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
-        },
-    },
     worker_type::WorkerType,
 };
+use dynamo_frontend_protocols::types::{
+    Annotated,
+    openai::chat_completions::{
+        NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
+    },
+};
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_model_card::model_type::{ModelInput, ModelType};
 
 use dynamo_runtime::engine::AsyncEngineStream;
 use dynamo_runtime::pipeline::{
@@ -37,15 +38,17 @@ struct FirstTokenExecutionContext {
 impl
     AsyncEngine<
         SingleIn<PreprocessedRequest>,
-        ManyOut<Annotated<crate::protocols::common::llm_backend::LLMEngineOutput>>,
+        ManyOut<Annotated<dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput>>,
         Error,
     > for FirstTokenExecutionContext
 {
     async fn generate(
         &self,
         input: SingleIn<PreprocessedRequest>,
-    ) -> Result<ManyOut<Annotated<crate::protocols::common::llm_backend::LLMEngineOutput>>, Error>
-    {
+    ) -> Result<
+        ManyOut<Annotated<dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput>>,
+        Error,
+    > {
         let request_id = input.id().to_string();
         let dp_rank = input.routing.as_ref().and_then(|routing| routing.dp_rank);
         let notifier =
@@ -112,6 +115,7 @@ pub async fn run(
             mut model,
             is_prefill,
             is_decode,
+            admission_gate,
         } => {
             let (model_type, worker_type, needs) = if is_prefill {
                 (
@@ -141,8 +145,15 @@ pub async fn run(
             };
 
             // The frontend owns tokenization and detokenization. Send raw engine
-            // output so distributed token workers exercise that same path.
-            let ingress = Ingress::for_engine(inner_engine)?;
+            // output so distributed token workers exercise that same path. The
+            // network path admits each request through this worker's gate
+            // first: the config's own, shared with every endpoint serving a
+            // clone of it.
+            let admission_gate = admission_gate.get_or_create(&component)?;
+            let ingress = Ingress::for_engine(AdmissionEngine::new(
+                Arc::clone(&admission_gate),
+                inner_engine,
+            ))?;
 
             // The disaggregation role is carried by `worker_type`, not
             // `model_type`. Prefill workers register with an empty
@@ -163,6 +174,7 @@ pub async fn run(
                     needs,
                 )
                 .await?;
+            admission_gate.record_model_card(model.card());
 
             let fut = endpoint.endpoint_builder().handler(ingress).start();
             Box::pin(fut)
@@ -199,14 +211,14 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
-    use dynamo_kv_router::protocols::ActiveSequenceEventData;
     use dynamo_runtime::pipeline::context::Controller;
+    use dynamo_slot_tracker::host::ActiveSequenceEventData;
     use tokio::sync::mpsc::error::TryRecvError;
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::kv_router::sequence::ActiveSequenceEventPublisher;
-    use crate::protocols::common::llm_backend::LLMEngineOutput;
+    use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
+    use dynamo_state_sync::sequence::ActiveSequenceEventPublisher;
 
     struct SyntheticExecutionContext;
 
@@ -289,7 +301,7 @@ mod integration_tests {
         let engine_config = EngineConfig::InProcessText {
             engine: crate::engines::make_echo_engine(),
             model: Box::new(
-                crate::local_model::LocalModelBuilder::default()
+                dynamo_model_card::local_model::LocalModelBuilder::default()
                     .model_name(Some("test-model".to_string()))
                     .build()
                     .await

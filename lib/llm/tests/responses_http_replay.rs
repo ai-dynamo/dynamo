@@ -4,9 +4,12 @@
 //! Full-HTTP integration coverage for the OpenAI Responses compatibility surface.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
-use dynamo_llm::http::service::metrics::{Endpoint, ErrorType, RequestType, Status};
+use dynamo_metrics::request::{Endpoint, ErrorType, RequestType, Status};
+use dynamo_model_card::local_model::runtime_config::RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY;
+use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_protocols::types::{
     ChatCompletionRequestMessage, ChatCompletionRequestToolMessageContent,
     ChatCompletionRequestToolMessageContentPart, ChatCompletionRequestUserMessageContent,
@@ -26,13 +29,129 @@ mod ports;
 mod scripted_chat_engine;
 
 use http_harness::{
-    HarnessService, IncrementalSseParser, MODEL, canonicalize, load_agent_fixture, parse_json_sse,
+    HarnessService, IncrementalSseParser, MODEL, canonicalize, load_agent_fixture,
+    parse_responses_sse,
 };
 
 const ENV: [(&str, Option<&str>); 1] = [(DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, Some("0"))];
 
+#[tokio::test]
+#[serial]
+async fn selected_deployment_controls_late_plaintext_reasoning() {
+    temp_env::async_with_vars(ENV, async {
+        let mut script = load_agent_fixture("text.sse").await.unwrap();
+        let terminal = &mut script[2].data.as_mut().unwrap().inner.choices[0];
+        terminal.delta.reasoning_content = Some("late reasoning".into());
+
+        for emit_raw_reasoning in [false, true] {
+            let mut card = ModelDeploymentCard::with_name_only(MODEL);
+            card.runtime_config.runtime_data.insert(
+                RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY.into(),
+                json!(emit_raw_reasoning),
+            );
+            let engine = Arc::new(scripted_chat_engine::ScriptedChatEngine::new([Ok(
+                script.clone()
+            )]));
+            let svc = HarnessService::start_with_engine_and_card(engine, card).await;
+            let response = post_responses(
+                &svc,
+                &json!({"model": MODEL, "input": "ping", "stream": true}),
+            )
+            .await;
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let body = response.text().await.unwrap();
+            let events = parse_responses_sse(&body).await.unwrap();
+            let output = events.last().unwrap().data["response"]["output"]
+                .as_array()
+                .unwrap();
+            assert_eq!(output[0]["type"], "message");
+            if emit_raw_reasoning {
+                assert_eq!(output.len(), 2);
+                assert_eq!(output[1]["type"], "reasoning");
+                assert_eq!(output[1]["content"][0]["text"], "late reasoning");
+                assert!(output[1].get("encrypted_content").is_none());
+            } else {
+                assert_eq!(output.len(), 1);
+                assert!(!body.contains("late reasoning"));
+            }
+            svc.shutdown().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn duplicate_fields_fail_before_responses_dispatch() {
+    temp_env::async_with_vars(ENV, async {
+        let svc = HarnessService::start([]).await;
+        let mut cases = Vec::new();
+        for (field, value) in [
+            ("model", json!("other-model")),
+            ("input", json!("other-input")),
+            ("tools", json!([])),
+            ("stream", json!(true)),
+        ] {
+            cases.push(format!(
+                r#"{{"model":"{MODEL}","input":"ping","tools":[],"stream":false,"{field}":{value}}}"#
+            ));
+        }
+        cases.push(format!(r#"{{"model":"{MODEL}","input":"ping","nvext":{{"metadata_upload":{{"kind":"generation_artifact","contents":[],"mode":"object_store","destination":{{"kind":"presigned_http_put","url":"https://example.com/upload","required_headers":{{"X-Token":"private-a","X-Token":"private-b"}},"expires_at":"2030-01-01T00:00:00Z","max_bytes":100,"object_id":"object"}}}}}}}}"#));
+        cases.push(format!(
+            r#"{{"model":"{MODEL}","input":"ping","metadata":{{"private-key":"private-a","private-key":"private-b"}}}}"#
+        ));
+        for body in cases {
+            let response = svc
+                .client
+                .post(format!("{}/v1/responses", svc.base_url))
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+            let body: Value = response.json().await.unwrap();
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains("duplicate JSON object field at line "), "{message}");
+            assert!(!message.contains("X-Token") && !message.contains("private-"), "{message}");
+            assert!(!message.contains("other-model") && !message.contains("other-input"), "{message}");
+        }
+        assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn responses_sse_requires_terminal_event_without_trailers() {
+    for terminal in [
+        "response.completed",
+        "response.incomplete",
+        "response.failed",
+    ] {
+        let body = format!("event: {terminal}\ndata: {{\"type\":\"{terminal}\"}}\n\n");
+        assert!(parse_responses_sse(&body).await.is_ok());
+        for trailer in [
+            "data: [DONE]\n\n",
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\"}\n\n",
+        ] {
+            assert!(
+                parse_responses_sse(&format!("{body}{trailer}"))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    assert!(parse_responses_sse("").await.is_err());
+    assert!(
+        parse_responses_sse("event: response.created\ndata: {\"type\":\"response.created\"}\n\n")
+            .await
+            .is_err()
+    );
+}
+
 /// Unsupported tool definitions return HTTP 400 before backend dispatch for both
-/// unary and streaming requests, including mixed tools and namespace members.
+/// unary and streaming requests, including mixed function/hosted tool lists.
 #[tokio::test]
 #[serial]
 async fn unsupported_hosted_tools_fail_before_dispatch_or_streaming() {
@@ -44,13 +163,6 @@ async fn unsupported_hosted_tools_fail_before_dispatch_or_streaming() {
                 (
                     json!([tool("read_file"), {"type": "web_search"}]),
                     "web_search",
-                ),
-                (
-                    json!([{
-                        "type": "namespace", "name": "custom", "description": "Custom tools",
-                        "tools": [{"type": "custom", "name": "run", "format": {"type": "text"}}]
-                    }]),
-                    "custom",
                 ),
             ] {
                 let body = json!({
@@ -71,8 +183,63 @@ async fn unsupported_hosted_tools_fail_before_dispatch_or_streaming() {
     .await;
 }
 
-/// Unsupported choices return HTTP 400 without dispatch for unary and streaming
-/// requests even when the supplied function tool definitions are valid.
+/// Responses accepts custom grammar descriptors as advisory metadata, matching
+/// TRT-LLM's freeform input adapter for top-level and namespaced declarations.
+#[tokio::test]
+#[serial]
+async fn custom_tool_formats_are_accepted_and_echoed() {
+    temp_env::async_with_vars(ENV, async {
+        let formats = [
+            json!({"type":"text"}),
+            json!({"type":"grammar","syntax":"regex","definition":"[a-z]+"}),
+            json!({"type":"grammar","syntax":"lark","definition":"start: \"patch\""}),
+        ];
+        let script = load_agent_fixture("text.sse").await.unwrap();
+        let count = formats.len() * 4;
+        let svc = HarnessService::start(std::iter::repeat_n(script, count)).await;
+        for format in formats {
+            for namespaced in [false, true] {
+                for stream in [false, true] {
+                    let custom = json!({"type":"custom","name":"run","format":format});
+                    let tool = if namespaced {
+                        json!({"type":"namespace","name":"custom","description":"Custom tools","tools":[custom]})
+                    } else {
+                        custom
+                    };
+                    let response = post_responses(&svc, &json!({
+                        "model":MODEL,"input":"ping","stream":stream,"tools":[tool]
+                    })).await;
+                    let status = response.status();
+                    let body = response.text().await.unwrap();
+                    assert_eq!(status, reqwest::StatusCode::OK, "{format}: {body}");
+                    let completed: Value = if stream {
+                        let events = parse_responses_sse(&body).await.unwrap();
+                        events.iter().find(|event| event.event == "response.completed")
+                            .unwrap().data["response"].clone()
+                    } else {
+                        serde_json::from_str(&body).unwrap()
+                    };
+                    let echoed = if namespaced {
+                        &completed["tools"][0]["tools"][0]
+                    } else {
+                        &completed["tools"][0]
+                    };
+                    assert_eq!(echoed["type"], "custom");
+                    assert_eq!(echoed["format"], format);
+                }
+            }
+        }
+        let requests = svc.engine.take_requests().await;
+        assert_eq!(requests.len(), count);
+        for request in requests {
+            let tool = &request.inner.tools.as_ref().unwrap()[0];
+            assert_eq!(tool.function.parameters.as_ref().unwrap()["properties"]["input"]["type"], "string");
+            assert_ne!(tool.function.strict, Some(true));
+        }
+        svc.shutdown().await;
+    }).await;
+}
+
 #[tokio::test]
 #[serial]
 async fn unsupported_tool_choices_fail_before_dispatch_or_streaming() {
@@ -187,7 +354,7 @@ async fn disallowed_streamed_function_call_kills_backend_context() {
         )
         .await;
         assert_eq!(response.status(), reqwest::StatusCode::OK);
-        let events = parse_json_sse(&response.text().await.unwrap())
+        let events = parse_responses_sse(&response.text().await.unwrap())
             .await
             .unwrap();
         assert!(events.iter().any(|event| event.event == "response.failed"));
@@ -200,12 +367,148 @@ async fn disallowed_streamed_function_call_kills_backend_context() {
     .await;
 }
 
+/// `allowed_tools` restricts calls, not context: every declared definition
+/// reaches the prompt renderer while the backend sees only the allowed subset,
+/// and calls outside that subset fail in both transports.
+#[tokio::test]
+#[serial]
+async fn allowed_tools_keep_declared_catalog_and_enforce_calls() {
+    use dynamo_renderer::OAIChatLikeRequest;
+
+    fn sentinel_tool(name: &str, sentinel: &str) -> Value {
+        json!({
+            "type": "function",
+            "name": name,
+            "description": format!("Return the current value for a city. {sentinel}"),
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+                "additionalProperties": false
+            },
+            "strict": true
+        })
+    }
+    let allowed = |names: &[&str]| {
+        let tools: Vec<_> = names
+            .iter()
+            .map(|name| json!({"type": "function", "name": name}))
+            .collect();
+        json!({"type": "allowed_tools", "mode": "auto", "tools": tools})
+    };
+    let both = ["get_weather", "get_time"];
+    let choices = [
+        (json!("auto"), &both[..]),
+        (allowed(&both), &both[..]),
+        (allowed(&["get_weather"]), &both[..1]),
+        (allowed(&["get_time"]), &both[1..]),
+    ];
+    let body = |stream: bool, choice: &Value| {
+        json!({
+            "model": MODEL,
+            "input": "Reply only with OK.",
+            "stream": stream,
+            "tools": [
+                sentinel_tool("get_weather", "WEATHER_CATALOG_SENTINEL"),
+                sentinel_tool("get_time", "TIME_CATALOG_SENTINEL")
+            ],
+            "tool_choice": choice
+        })
+    };
+
+    temp_env::async_with_vars(ENV, async {
+        for stream in [false, true] {
+            for (choice, names) in &choices {
+                let svc =
+                    HarnessService::start([load_agent_fixture("text.sse").await.unwrap()]).await;
+                let response = post_responses(&svc, &body(stream, choice)).await;
+                assert_eq!(response.status(), reqwest::StatusCode::OK);
+                let _ = response.bytes().await.unwrap();
+                let requests = svc.engine.take_requests().await;
+                assert_eq!(requests.len(), 1);
+                let backend: Vec<_> = requests[0]
+                    .inner
+                    .tools
+                    .iter()
+                    .flatten()
+                    .map(|tool| tool.function.name.as_str())
+                    .collect();
+                assert_eq!(backend, *names, "stream={stream} choice={choice}");
+                let rendered = requests[0].tools().unwrap().to_string();
+                for sentinel in ["WEATHER_CATALOG_SENTINEL", "TIME_CATALOG_SENTINEL"] {
+                    assert!(
+                        rendered.contains(sentinel),
+                        "stream={stream} choice={choice}: {sentinel} missing from {rendered}"
+                    );
+                }
+                svc.shutdown().await;
+            }
+
+            for (choice, names) in &choices[2..] {
+                let forbidden = both.into_iter().find(|name| *name != names[0]).unwrap();
+                for (call, permitted) in [(names[0], true), (forbidden, false)] {
+                    let svc = HarnessService::start([tool_call_script(call).await]).await;
+                    let response = post_responses(&svc, &body(stream, choice)).await;
+                    let context = format!("stream={stream} choice={choice} call={call}");
+                    if stream {
+                        assert_eq!(response.status(), reqwest::StatusCode::OK, "{context}");
+                        let events = parse_responses_sse(&response.text().await.unwrap())
+                            .await
+                            .unwrap();
+                        let called = events.iter().any(|event| {
+                            event.event == "response.output_item.done"
+                                && event.data["item"]["type"] == "function_call"
+                                && event.data["item"]["name"] == call
+                        });
+                        let failed = events.iter().any(|event| event.event == "response.failed");
+                        assert_eq!((called, failed), (permitted, !permitted), "{context}");
+                    } else if permitted {
+                        assert_eq!(response.status(), reqwest::StatusCode::OK, "{context}");
+                        let body: Value = response.json().await.unwrap();
+                        assert!(
+                            body["output"].as_array().unwrap().iter().any(|item| {
+                                item["type"] == "function_call" && item["name"] == call
+                            }),
+                            "{context}: {body}"
+                        );
+                    } else {
+                        // Unary enforcement surfaces as a conversion failure.
+                        assert_eq!(
+                            response.status(),
+                            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                            "{context}"
+                        );
+                    }
+                    svc.shutdown().await;
+                }
+            }
+        }
+    })
+    .await;
+}
+
+/// A one-call backend script that invokes `name`.
+async fn tool_call_script(name: &str) -> scripted_chat_engine::Script {
+    let mut script = load_agent_fixture("fragmented-tool.sse").await.unwrap();
+    for call in script
+        .iter_mut()
+        .filter_map(|chunk| chunk.data.as_mut())
+        .flat_map(|data| data.inner.choices.iter_mut())
+        .flat_map(|choice| choice.delta.tool_calls.iter_mut().flatten())
+    {
+        if let Some(function) = call.function.as_mut().filter(|f| f.name.is_some()) {
+            function.name = Some(name.to_owned());
+        }
+    }
+    script
+}
+
 /// Exercise the production handler's shared name map, including historical
 /// identities that are absent from the current tool definitions.
 #[tokio::test]
 #[serial]
 async fn colliding_namespace_tools_round_trip_through_http() {
-    use dynamo_llm::protocols::openai::{
+    use dynamo_frontend_protocols::openai::{
         chat_completions::NvCreateChatCompletionRequest, responses::NvCreateResponse,
     };
 
@@ -251,7 +554,7 @@ async fn colliding_namespace_tools_round_trip_through_http() {
                 let response = post_responses(&svc, &body).await;
                 assert_eq!(response.status(), reqwest::StatusCode::OK);
                 let response_body = if stream {
-                    let events = parse_json_sse(&response.text().await.unwrap()).await.unwrap();
+                    let events = parse_responses_sse(&response.text().await.unwrap()).await.unwrap();
                     for kind in ["response.output_item.added", "response.output_item.done"] {
                         let call = events.iter().find(|event| event.event == kind
                             && event.data["item"]["type"] == "function_call").unwrap();
@@ -371,7 +674,7 @@ async fn request_metadata_is_preserved_for_unary_and_streaming_responses() {
                 let expected_response_metadata =
                     request_metadata.clone().unwrap_or_else(|| json!({}));
                 if stream {
-                    let events = parse_json_sse(&response.text().await.unwrap())
+                    let events = parse_responses_sse(&response.text().await.unwrap())
                         .await
                         .unwrap();
                     assert_streamed_response_metadata(&events, &expected_response_metadata);
@@ -400,6 +703,101 @@ async fn request_metadata_is_preserved_for_unary_and_streaming_responses() {
         }
         assert_eq!(svc.engine.remaining_scripts().await, 0);
         svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn refusal_fragments_reach_responses_content_and_events() {
+    temp_env::async_with_vars(ENV, async {
+        for stream in [false, true] {
+            for include_text in [false, true] {
+                let mut script = load_agent_fixture("text.sse").await.unwrap();
+                let chunk = script[1].data.as_mut().unwrap();
+                if !include_text {
+                    chunk.inner.choices[0].delta.content = None;
+                }
+                chunk.inner.choices[0].delta.refusal = Some("I cannot ".into());
+                let mut tail = script[1].clone();
+                let delta = &mut tail.data.as_mut().unwrap().inner.choices[0].delta;
+                delta.content = None;
+                delta.refusal = Some("help with that.".into());
+                script.insert(2, tail);
+                let svc = HarnessService::start([script]).await;
+                let response = post_responses(
+                    &svc,
+                    &json!({
+                        "model": MODEL, "input": "ping", "stream": stream
+                    }),
+                )
+                .await;
+                assert_eq!(response.status(), reqwest::StatusCode::OK);
+                let body: Value = if stream {
+                    let events = parse_responses_sse(&response.text().await.unwrap())
+                        .await
+                        .unwrap();
+                    let refusal_events: Vec<_> = events
+                        .iter()
+                        .filter(|event| event.event == "response.refusal.delta")
+                        .collect();
+                    assert_eq!(refusal_events.len(), 2);
+                    assert_eq!(
+                        refusal_events
+                            .iter()
+                            .map(|event| event.data["delta"].as_str().unwrap())
+                            .collect::<String>(),
+                        "I cannot help with that."
+                    );
+                    for event in &refusal_events {
+                        assert_eq!(event.data["content_index"], usize::from(include_text));
+                    }
+                    let done = events
+                        .iter()
+                        .find(|event| event.event == "response.refusal.done")
+                        .unwrap();
+                    assert_eq!(done.data["refusal"], "I cannot help with that.");
+                    assert_eq!(done.data["content_index"], usize::from(include_text));
+                    for event in &refusal_events {
+                        assert_eq!(event.data["item_id"], done.data["item_id"]);
+                        assert_eq!(event.data["output_index"], done.data["output_index"]);
+                    }
+                    let part = events
+                        .iter()
+                        .find(|event| {
+                            event.event == "response.content_part.done"
+                                && event.data["part"]["type"] == "refusal"
+                        })
+                        .unwrap();
+                    assert_eq!(part.data["content_index"], done.data["content_index"]);
+                    assert_eq!(
+                        part.data["part"],
+                        json!({"type":"refusal", "refusal":"I cannot help with that."})
+                    );
+                    events
+                        .iter()
+                        .find(|event| event.event == "response.completed")
+                        .unwrap()
+                        .data["response"]
+                        .clone()
+                } else {
+                    response.json().await.unwrap()
+                };
+                let content = body["output"][0]["content"].as_array().unwrap();
+                assert_eq!(content.len(), if include_text { 2 } else { 1 });
+                if include_text {
+                    assert_eq!(content[0]["type"], "output_text");
+                    assert_eq!(content[0]["text"], "Pong.");
+                }
+                assert_eq!(
+                    content.last().unwrap(),
+                    &json!({"type":"refusal", "refusal":"I cannot help with that."})
+                );
+                assert_eq!(body["status"], "completed");
+                assert_eq!(body["usage"]["total_tokens"], 7);
+                svc.shutdown().await;
+            }
+        }
     })
     .await;
 }
@@ -457,8 +855,7 @@ async fn streaming_text_baseline() {
         .await;
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         let raw = response.text().await.unwrap();
-        assert_eq!(raw.matches("data: [DONE]").count(), 1);
-        let events = parse_json_sse(&raw).await.unwrap();
+        let events = parse_responses_sse(&raw).await.unwrap();
         insta::assert_json_snapshot!(
             "responses_streaming_text",
             canonicalize(serde_json::to_value(events).unwrap())
@@ -470,13 +867,155 @@ async fn streaming_text_baseline() {
     .await;
 }
 
+fn logprob_tokens(logprobs: &Value) -> Vec<&str> {
+    logprobs
+        .as_array()
+        .expect("logprobs is an array")
+        .iter()
+        .map(|entry| entry["token"].as_str().unwrap())
+        .collect()
+}
+
+/// `include: message.output_text.logprobs` turns on backend scoring and puts every
+/// chat token record, including the hidden EOS score on the finish chunk, on the
+/// output text part; the response echoes the requested `top_logprobs`.
 #[tokio::test]
 #[serial]
-async fn streaming_backend_error_closes_partial_output_and_counts_failure() {
+async fn unary_text_logprobs_reach_output_text() {
+    temp_env::async_with_vars(ENV, async {
+        let svc = HarnessService::start([
+            load_agent_fixture("text-logprobs.sse").await.unwrap(),
+            load_agent_fixture("text-logprobs.sse").await.unwrap(),
+        ])
+        .await;
+
+        let response = post_responses(
+            &svc,
+            &json!({
+                "model": MODEL,
+                "input": "ping",
+                "stream": false,
+                "max_output_tokens": 64,
+                "include": ["message.output_text.logprobs"],
+                "top_logprobs": 2
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        let text = &body["output"][0]["content"][0];
+        assert_eq!(text["text"], "Pong.");
+        assert_eq!(logprob_tokens(&text["logprobs"]), ["Pong", ".", ""]);
+        assert_eq!(text["logprobs"][0]["logprob"], -0.25);
+        assert_eq!(text["logprobs"][0]["bytes"], json!([80, 111, 110, 103]));
+        assert_eq!(text["logprobs"][0]["top_logprobs"][1]["token"], "Ping");
+        assert_eq!(text["logprobs"][2]["bytes"], json!([]));
+        assert_eq!(body["top_logprobs"], 2);
+
+        // Without the include selector the arrays stay empty and nothing is
+        // requested from the backend.
+        let response = post_responses(
+            &svc,
+            &json!({
+                "model": MODEL,
+                "input": "ping",
+                "stream": false,
+                "max_output_tokens": 64,
+                "top_logprobs": 2
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["output"][0]["content"][0]["logprobs"], json!([]));
+        assert_eq!(body["top_logprobs"], 2);
+
+        let requests = svc.engine.take_requests().await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].inner.logprobs, Some(true));
+        assert_eq!(requests[0].inner.top_logprobs, Some(2));
+        assert_eq!(requests[1].inner.logprobs, None);
+        assert_eq!(requests[1].inner.top_logprobs, None);
+        assert_eq!(svc.engine.remaining_scripts().await, 0);
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+/// Each text delta carries the scores received since the previous delta; the
+/// EOS score on the finish chunk completes the record on `output_text.done`
+/// and on the completed output.
+#[tokio::test]
+#[serial]
+async fn streaming_text_logprobs_ride_on_deltas_and_done() {
+    temp_env::async_with_vars(ENV, async {
+        let svc =
+            HarnessService::start([load_agent_fixture("text-logprobs.sse").await.unwrap()]).await;
+        let response = post_responses(
+            &svc,
+            &json!({
+                "model": MODEL,
+                "input": "ping",
+                "stream": true,
+                "max_output_tokens": 64,
+                "include": ["message.output_text.logprobs"],
+                "top_logprobs": 2
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let raw = response.text().await.unwrap();
+        let events = parse_responses_sse(&raw).await.unwrap();
+
+        let deltas: Vec<_> = events
+            .iter()
+            .filter(|event| event.event == "response.output_text.delta")
+            .collect();
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(logprob_tokens(&deltas[0].data["logprobs"]), ["Pong"]);
+        assert_eq!(
+            deltas[0].data["logprobs"][0]["top_logprobs"][1]["token"],
+            "Ping"
+        );
+        assert_eq!(logprob_tokens(&deltas[1].data["logprobs"]), ["."]);
+
+        let done = events
+            .iter()
+            .find(|event| event.event == "response.output_text.done")
+            .expect("output_text.done");
+        assert_eq!(done.data["text"], "Pong.");
+        assert_eq!(logprob_tokens(&done.data["logprobs"]), ["Pong", ".", ""]);
+
+        let completed = events
+            .iter()
+            .find(|event| event.event == "response.completed")
+            .expect("response.completed");
+        let text = &completed.data["response"]["output"][0]["content"][0];
+        assert_eq!(logprob_tokens(&text["logprobs"]), ["Pong", ".", ""]);
+        assert_eq!(text["logprobs"][2]["bytes"], json!([]));
+        assert_eq!(completed.data["response"]["top_logprobs"], 2);
+
+        assert_eq!(svc.engine.remaining_scripts().await, 0);
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[rstest::rstest]
+#[case::text(false)]
+#[case::refusal(true)]
+#[tokio::test]
+#[serial]
+async fn streaming_backend_error_closes_partial_output_and_counts_failure(#[case] refusal: bool) {
     temp_env::async_with_vars(ENV, async {
         const ERROR_MESSAGE: &str =
             "ValueError: Received multimodal data but multimodal processing is not enabled. Use --enable-multimodal flag to enable multimodal processing.";
         let mut script = load_agent_fixture("text.sse").await.unwrap();
+        if refusal {
+            let delta = &mut script[1].data.as_mut().unwrap().inner.choices[0].delta;
+            delta.content = None;
+            delta.refusal = Some("I cannot help.".into());
+        }
         let finish_position = script
             .iter()
             .position(|chunk| {
@@ -522,10 +1061,10 @@ async fn streaming_backend_error_closes_partial_output_and_counts_failure() {
         )
         .await;
         assert_eq!(response.status(), reqwest::StatusCode::OK);
-        let events = parse_json_sse(&response.text().await.unwrap())
+        let events = parse_responses_sse(&response.text().await.unwrap())
             .await
             .unwrap();
-        let text_done_position = event_position(&events, "response.output_text.done");
+        let text_done_position = event_position(&events, if refusal { "response.refusal.done" } else { "response.output_text.done" });
         let part_done_position = event_position(&events, "response.content_part.done");
         let item_done_position = event_position(&events, "response.output_item.done");
         let failed_position = event_position(&events, "response.failed");
@@ -536,6 +1075,9 @@ async fn streaming_backend_error_closes_partial_output_and_counts_failure() {
         let completed_item = &events[item_done_position].data["item"];
         let failed = &events[failed_position];
         assert_eq!(completed_item["status"], "incomplete");
+        if refusal {
+            assert_eq!(completed_item["content"], json!([{"type":"refusal", "refusal":"I cannot help."}]));
+        }
         assert_eq!(failed.data["response"]["status"], "failed");
         assert_eq!(failed.data["response"]["output"], json!([completed_item]));
         assert_eq!(
@@ -595,7 +1137,7 @@ async fn empty_first_arguments_do_not_finish_function_call_early() {
         )
         .await;
         assert_eq!(response.status(), reqwest::StatusCode::OK);
-        let events = parse_json_sse(&response.text().await.unwrap())
+        let events = parse_responses_sse(&response.text().await.unwrap())
             .await
             .unwrap();
 
@@ -702,8 +1244,7 @@ async fn finish_signal_publishes_function_call_before_usage_tail() {
         }
 
         let raw = parser.into_body().expect("response SSE was not UTF-8");
-        assert_eq!(raw.matches("data: [DONE]").count(), 1);
-        let events = parse_json_sse(&raw).await.unwrap();
+        let events = parse_responses_sse(&raw).await.unwrap();
         assert_eq!(
             events
                 .iter()
@@ -748,7 +1289,7 @@ async fn parallel_function_calls_preserve_identity_and_arguments() {
         )
         .await;
         assert_eq!(response.status(), reqwest::StatusCode::OK);
-        let events = parse_json_sse(&response.text().await.unwrap())
+        let events = parse_responses_sse(&response.text().await.unwrap())
             .await
             .unwrap();
 
@@ -1063,6 +1604,44 @@ async fn input_tokens_counts_input() {
     .await;
 }
 
+#[tokio::test]
+#[serial]
+async fn input_tokens_uses_reasoning_replay_precedence() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    temp_env::async_with_vars(ENV, async {
+        let svc = HarnessService::start([]).await;
+        let encoded = format!("trtllm-reasoning-v1:{}", STANDARD.encode("x".repeat(3000)));
+        let summary = json!([{ "type": "summary_text", "text": "fallback" }]);
+        for (reasoning, expected) in [
+            (
+                json!({"type":"reasoning", "summary":[], "encrypted_content":encoded}),
+                1003,
+            ),
+            (
+                json!({"type":"reasoning", "summary":summary, "encrypted_content":encoded,
+                       "content":[{"type":"reasoning_text", "text":"plain"}]}),
+                4,
+            ),
+            (
+                json!({"type":"reasoning", "summary":summary, "encrypted_content":"foreign"}),
+                5,
+            ),
+        ] {
+            let response =
+                post_input_tokens(&svc, &json!({"model":MODEL, "input":[reasoning]})).await;
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["input_tokens"],
+                expected
+            );
+        }
+        assert!(svc.engine.take_requests().await.is_empty());
+        svc.shutdown().await;
+    })
+    .await;
+}
+
 /// The endpoint must answer for models this frontend does not serve.
 ///
 #[tokio::test]
@@ -1201,6 +1780,21 @@ async fn input_tokens_accepts_tool_call_conversation_items() {
             body["input_tokens"].as_u64().unwrap() > 0,
             "tool-call items should contribute to the count, got {body}"
         );
+
+        let extended = json!({
+            "model": "dynamo/deepseek-ai/deepseek-v4-pro-sglang",
+            "instructions": "You are a careful filesystem assistant.",
+            "input": [
+                {"type": "additional_tools", "tools": [tool("list_directory")]},
+                {"role": "user", "content": "List /tmp"},
+                {"type": "function_call", "call_id": "call_1", "name": "list_directory",
+                    "arguments": r#"{"path":"/tmp"}"#},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": r#"["a.txt"]"#}
+            ]
+        });
+        let counted = post_input_tokens(&svc, &extended).await;
+        assert_eq!(counted.status(), reqwest::StatusCode::OK);
+        assert_eq!(counted.json::<Value>().await.unwrap(), body);
         svc.shutdown().await;
     })
     .await;

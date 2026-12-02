@@ -24,8 +24,9 @@ separate exemption from checksum equality. See
 succession contract. N-3 and older combinations are unsupported unless a
 narrower temporary exception is explicitly documented.
 
-Treat model deployment cards, discovery metadata, and worker/frontend wire
-formats owned by this crate as cross-process compatibility surfaces. Consider
+Treat model deployment cards (`dynamo-model-card`), discovery metadata, and
+worker/frontend wire formats as cross-process compatibility surfaces, whether
+this crate or a crate split out of it owns them. Consider
 both age directions: an older worker with a newer frontend and a newer worker
 with an older frontend, anywhere within the supported window.
 
@@ -68,3 +69,11 @@ example:
 
 Remove the shim when the corresponding version leaves the supported window;
 do not carry compatibility branches forward indefinitely.
+
+# Frontend Serving-Load Metrics
+
+The frontend's request metrics live in `dynamo-metrics`; their rules are in [`../metrics/AGENTS.md`](../metrics/AGENTS.md). This crate adapts model cards and discovery into those metrics (`http/service/metrics.rs`) and publishes the frame they build for the Pool Relay's `SubscribeServingLoad` (`frontend_load.rs`).
+
+## Decision Cleanup Diagnostics
+
+Report decision cleanup overruns through the request-correlated warning, not a separate metric until a continuous consumer is identified. Preserve the current tracing span when spawning cleanup, and retain admission until local work finishes. Use the warning to investigate overdue cleanup; it does not prove physical GPU settlement. This diagnostic adds no Prometheus series.

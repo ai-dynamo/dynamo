@@ -6,14 +6,14 @@ use std::sync::Arc;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 
+use dynamo_frontend_protocols::types::TokenIdType;
+use dynamo_frontend_protocols::worker::StopConditions;
 use dynamo_llm::backend::Decoder;
-use dynamo_llm::protocols::common::StopConditions;
 use dynamo_llm::tokenizers::DecodeStream;
 use dynamo_llm::tokenizers::FastTokenizer;
 use dynamo_llm::tokenizers::hf::HuggingFaceTokenizer;
 use dynamo_llm::tokenizers::tiktoken::TikTokenTokenizer;
 use dynamo_llm::tokenizers::traits::{Encoder, Tokenizer};
-use dynamo_llm::types::TokenIdType;
 use std::path::Path;
 
 const TEST_TOKENIZER: &str = concat!(
@@ -62,7 +62,15 @@ pub fn decode(c: &mut Criterion) {
                 let tokenizer: Arc<dyn Tokenizer> =
                     Arc::new(HuggingFaceTokenizer::from_file(TEST_TOKENIZER).unwrap());
                 let ds = DecodeStream::new(tokenizer, &[], false);
-                Decoder::new(ds, StopConditions::default(), false, false, None, None)
+                Decoder::new(
+                    ds,
+                    StopConditions::default(),
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                )
             },
             |mut decoder| {
                 for tok in black_box(TEST_TOKS) {
@@ -86,7 +94,15 @@ pub fn decode_big(c: &mut Criterion) {
                 let tokenizer: Arc<dyn Tokenizer> =
                     Arc::new(HuggingFaceTokenizer::from_file(TEST_TOKENIZER).unwrap());
                 let ds = DecodeStream::new(tokenizer, &[], false);
-                Decoder::new(ds, StopConditions::default(), false, false, None, None)
+                Decoder::new(
+                    ds,
+                    StopConditions::default(),
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                )
             },
             |mut decoder| {
                 for tok in black_box(&BIG_TEST_TOKS) {
@@ -127,7 +143,15 @@ pub fn tiktoken_decode(c: &mut Criterion) {
                 let tokenizer: Arc<dyn Tokenizer> =
                     Arc::new(TikTokenTokenizer::from_file_auto(TEST_TIKTOKEN).unwrap());
                 let ds = DecodeStream::new(tokenizer, &[], false);
-                Decoder::new(ds, StopConditions::default(), false, false, None, None)
+                Decoder::new(
+                    ds,
+                    StopConditions::default(),
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                )
             },
             |mut decoder| {
                 for tok in black_box(&toks) {

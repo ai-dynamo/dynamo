@@ -10,9 +10,9 @@ use anyhow::Context;
 use clap::Parser;
 use dynamo_mocker::common::protocols::MockerConfig;
 use dynamo_sidecar_common::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
+use dynamo_vllm::proto::control_server::ControlServer;
+use dynamo_vllm::proto::inference_server::InferenceServer;
 use dynamo_vllm_mocker::{MockerServerConfig, ServerMode, VllmMockerService};
-use dynamo_vllm_sidecar::proto::control_server::ControlServer;
-use dynamo_vllm_sidecar::proto::inference_server::InferenceServer;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -21,7 +21,7 @@ use dynamo_vllm_sidecar::proto::inference_server::InferenceServer;
 )]
 struct Args {
     /// Address on which to expose the vLLM-compatible gRPC service.
-    #[arg(long, default_value = "127.0.0.1:50051")]
+    #[arg(long, default_value = "127.0.0.1:30001")]
     listen: SocketAddr,
 
     /// Model name exposed by the mock server.
