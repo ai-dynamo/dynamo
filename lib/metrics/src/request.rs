@@ -10,7 +10,7 @@ use crate::prometheus_names::{
 };
 use dynamo_error::{DynamoError, ErrorType as DynamoErrorType};
 use prometheus::{
-    GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts,
+    HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts,
     core::{Collector, Desc},
     proto::{Metric, MetricFamily},
 };
@@ -131,9 +131,6 @@ pub fn request_was_timed_out(err: &(dyn std::error::Error + 'static)) -> bool {
 
 pub use prometheus::Registry;
 
-pub const WORKER_TYPE_DECODE: &str = "decode";
-pub const WORKER_TYPE_PREFILL: &str = "prefill";
-pub const UNSET_DP_RANK_LABEL: &str = "none";
 const LOCAL_FLUSH_TOKENS: u64 = 64;
 
 pub struct ServingLoadCollector {
@@ -170,58 +167,6 @@ impl Collector for ServingLoadCollector {
         families
     }
 }
-
-/// Global Prometheus gauge for last observed TTFT per worker (in seconds)
-/// Labels: worker_id, dp_rank, worker_type
-pub static WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE: LazyLock<GaugeVec> = LazyLock::new(|| {
-    GaugeVec::new(
-        Opts::new(
-            format!(
-                "{}_{}",
-                name_prefix::FRONTEND,
-                frontend_service::WORKER_LAST_TIME_TO_FIRST_TOKEN_SECONDS
-            ),
-            "Last observed time to first token per worker (seconds)",
-        ),
-        &["worker_id", "dp_rank", "worker_type"],
-    )
-    .expect("Failed to create worker_last_time_to_first_token gauge")
-});
-
-/// Global Prometheus gauge for last observed input sequence tokens per worker
-/// Labels: worker_id, dp_rank, worker_type
-/// Updated atomically with TTFT - represents the input token count from the same request
-pub static WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    IntGaugeVec::new(
-        Opts::new(
-            format!(
-                "{}_{}",
-                name_prefix::FRONTEND,
-                frontend_service::WORKER_LAST_INPUT_SEQUENCE_TOKENS
-            ),
-            "Last observed input sequence tokens per worker",
-        ),
-        &["worker_id", "dp_rank", "worker_type"],
-    )
-    .expect("Failed to create worker_last_input_sequence_tokens gauge")
-});
-
-/// Global Prometheus gauge for last observed ITL per worker (in seconds)
-/// Labels: worker_id, dp_rank, worker_type
-pub static WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE: LazyLock<GaugeVec> = LazyLock::new(|| {
-    GaugeVec::new(
-        Opts::new(
-            format!(
-                "{}_{}",
-                name_prefix::FRONTEND,
-                frontend_service::WORKER_LAST_INTER_TOKEN_LATENCY_SECONDS
-            ),
-            "Last observed inter-token latency per worker (seconds)",
-        ),
-        &["worker_id", "dp_rank", "worker_type"],
-    )
-    .expect("Failed to create worker_last_inter_token_latency gauge")
-});
 
 /// Generate log-spaced histogram buckets with values rounded to 2 significant figures.
 ///
@@ -969,21 +914,9 @@ pub struct ResponseMetricCollector {
     // latest accumulated detokenize latency and sample count reported by tracker
     detokenize_latency_total: Duration,
     detokenize_count_total: u64,
-    // Prefill worker info for TTFT attribution (set from LLMMetricAnnotation)
+    // Routed worker IDs, recorded on the request span when the collector drops
     prefill_worker_id: Option<u64>,
-    prefill_dp_rank: Option<u32>,
-    // Prefill worker type for Prometheus labeling - stored at routing time to avoid MDC lookup
-    prefill_worker_type: Option<String>,
-    // Decode worker info for ITL attribution (set from LLMMetricAnnotation)
     decode_worker_id: Option<u64>,
-    decode_dp_rank: Option<u32>,
-    // Decode worker type for Prometheus labeling - stored at routing time to avoid MDC lookup
-    decode_worker_type: Option<String>,
-    // Cached per-worker ITL gauge handle. The decode-worker labels are latched once at
-    // routing time (`set_worker_info` only sets when unset), so this GaugeVec handle is
-    // resolved a single time and reused — the per-token observe path then does no label
-    // formatting (`worker_id.to_string()`) or label hashing, only `set`.
-    decode_itl_gauge: Option<prometheus::Gauge>,
 }
 
 impl Default for Metrics {
@@ -2333,80 +2266,27 @@ impl ResponseMetricCollector {
             detokenize_latency_total: Duration::ZERO,
             detokenize_count_total: 0,
             prefill_worker_id: None,
-            prefill_dp_rank: None,
-            prefill_worker_type: None,
             decode_worker_id: None,
-            decode_dp_rank: None,
-            decode_worker_type: None,
-            decode_itl_gauge: None,
         }
     }
 
-    /// Set the worker info for per-worker TTFT/ITL metrics.
-    /// In disaggregated mode, TTFT is attributed to prefill worker, ITL to decode worker.
-    /// Worker types are stored at routing time to avoid expensive MDC lookup when updating metrics.
+    /// Latch the routed prefill and decode worker IDs for the request span.
+    /// The first value seen for each wins.
+    // Called once per streamed chunk from dynamo-llm. The Python wheel is built
+    // without LTO: there, without `#[inline]`, this latch check is an
+    // out-of-line call on every chunk.
     #[inline]
-    pub fn set_worker_info(
+    pub fn set_worker_ids(
         &mut self,
         prefill_worker_id: Option<u64>,
-        prefill_dp_rank: Option<u32>,
-        prefill_worker_type: Option<String>,
         decode_worker_id: Option<u64>,
-        decode_dp_rank: Option<u32>,
-        decode_worker_type: Option<String>,
     ) {
         if self.prefill_worker_id.is_none() {
             self.prefill_worker_id = prefill_worker_id;
         }
-        if self.prefill_dp_rank.is_none() {
-            self.prefill_dp_rank = prefill_dp_rank;
-        }
-        if self.prefill_worker_type.is_none() {
-            self.prefill_worker_type = prefill_worker_type;
-        }
         if self.decode_worker_id.is_none() {
             self.decode_worker_id = decode_worker_id;
         }
-        if self.decode_dp_rank.is_none() {
-            self.decode_dp_rank = decode_dp_rank;
-        }
-        if self.decode_worker_type.is_none() {
-            self.decode_worker_type = decode_worker_type;
-        }
-    }
-
-    // Called once per streamed chunk from dynamo-llm. The Python wheel is built
-    // without LTO: there, without `#[inline]` here and on `set_worker_info`, these
-    // latch checks are out-of-line calls on every chunk.
-    #[inline]
-    pub fn set_worker_info_from_parts(
-        &mut self,
-        prefill_worker_id: Option<u64>,
-        prefill_dp_rank: Option<u32>,
-        prefill_worker_type: Option<&str>,
-        decode_worker_id: Option<u64>,
-        decode_dp_rank: Option<u32>,
-        decode_worker_type: Option<&str>,
-    ) {
-        let prefill_worker_type = self
-            .prefill_worker_type
-            .is_none()
-            .then(|| prefill_worker_type.map(str::to_owned))
-            .flatten();
-        let decode_worker_type = self
-            .decode_worker_type
-            .is_none()
-            .then(|| decode_worker_type.map(str::to_owned))
-            .flatten();
-
-        self.set_worker_info(
-            prefill_worker_id,
-            prefill_dp_rank,
-            prefill_worker_type,
-            decode_worker_id,
-            decode_dp_rank,
-            decode_worker_type,
-        );
     }
 
     fn local_inter_token_latency(&mut self) -> &mut prometheus::local::LocalHistogram {
@@ -2529,27 +2409,6 @@ impl ResponseMetricCollector {
             self.ttft_ms = Some(ttft * 1000.0);
             self.time_to_first_token.observe(ttft);
 
-            // Update per-worker TTFT and input sequence tokens gauges - attributed to prefill worker.
-            // Both gauges are updated atomically from the same request to correlate latency with input size.
-            // Use stored worker_type (from routing time) to avoid MDC lookup.
-            // Falls back to WORKER_TYPE_PREFILL if not available.
-            if let Some(worker_id) = self.prefill_worker_id {
-                let worker_id_str = worker_id.to_string();
-                let dp_rank_str = self.prefill_dp_rank.map(|r| r.to_string());
-                let dp_rank = dp_rank_str.as_deref().unwrap_or(UNSET_DP_RANK_LABEL);
-                let worker_type = self
-                    .prefill_worker_type
-                    .as_deref()
-                    .unwrap_or(WORKER_TYPE_PREFILL);
-                let labels = &[worker_id_str.as_str(), dp_rank, worker_type];
-                WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE
-                    .with_label_values(labels)
-                    .set(ttft);
-                WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE
-                    .with_label_values(labels)
-                    .set(isl as i64);
-            }
-
             // Publish ISL
             // TODO: publish ISL as soon as the tokenization process completes
             self.input_sequence_length.observe(isl as f64);
@@ -2570,35 +2429,6 @@ impl ResponseMetricCollector {
             }
             if histogram.get_sample_count() >= LOCAL_FLUSH_TOKENS {
                 histogram.flush();
-            }
-
-            // Update per-worker ITL gauge - attributed to decode worker.
-            // Use stored worker_type (from routing time) to avoid MDC lookup.
-            // Falls back to WORKER_TYPE_DECODE if not available.
-            //
-            // The worker labels are fixed for the request's lifetime (latched in
-            // `set_worker_info`), so resolve the GaugeVec handle once and cache it.
-            // This keeps the per-token path free of `to_string()` allocations and
-            // label hashing; subsequent tokens only call `set`.
-            if self.decode_itl_gauge.is_none()
-                && let Some(worker_id) = self.decode_worker_id
-            {
-                let worker_id_str = worker_id.to_string();
-                let dp_rank_str = self.decode_dp_rank.map(|r| r.to_string());
-                let dp_rank = dp_rank_str.as_deref().unwrap_or(UNSET_DP_RANK_LABEL);
-                let worker_type = self
-                    .decode_worker_type
-                    .as_deref()
-                    .unwrap_or(WORKER_TYPE_DECODE);
-                self.decode_itl_gauge =
-                    Some(WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE.with_label_values(&[
-                        worker_id_str.as_str(),
-                        dp_rank,
-                        worker_type,
-                    ]));
-            }
-            if let Some(gauge) = &self.decode_itl_gauge {
-                gauge.set(itl);
             }
         }
 
@@ -2675,7 +2505,6 @@ impl ServingLoadCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread::sleep;
 
     fn response_collector(metrics: &Arc<Metrics>, model: &str) -> ResponseMetricCollector {
         ResponseMetricCollector::new(
@@ -3597,83 +3426,6 @@ mod tests {
     }
 
     #[test]
-    fn test_cached_decode_itl_gauge_records_for_worker() {
-        // The per-worker ITL gauge handle is resolved once (worker labels are latched
-        // at routing time via `set_worker_info`) and reused on every output token.
-        // Verify observations through the cached handle land on the same GaugeVec
-        // series the labels address. Regression guard for the per-token handle cache.
-        let metrics = Arc::new(Metrics::new());
-        let registry = prometheus::Registry::new();
-        metrics.register(&registry).ok();
-        let model = "itl-gauge-model";
-
-        // Distinctive worker id so this never collides with other tests on the
-        // process-global WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE.
-        let worker_id: u64 = 9_876_543_210;
-        let mut collector = response_collector(&metrics, model);
-        collector.set_worker_info(
-            None,
-            None,
-            None,
-            Some(worker_id),
-            Some(0),
-            Some("decode".to_string()),
-        );
-
-        // First chunk: TTFT only, no ITL yet (no prior response time) -> gauge unset.
-        collector.observe_response(10, 1);
-        // Elapse measurable time so ITL > 0, then a second chunk drives the cached
-        // per-worker ITL gauge.
-        sleep(Duration::from_millis(2));
-        collector.observe_response(10, 1);
-
-        let worker_id_str = worker_id.to_string();
-        let gauge = WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE.with_label_values(&[
-            worker_id_str.as_str(),
-            "0",
-            "decode",
-        ]);
-        assert!(
-            gauge.get() > 0.0,
-            "cached per-worker ITL gauge must record a positive ITL through the vec, got {}",
-            gauge.get()
-        );
-    }
-
-    #[test]
-    fn test_worker_last_gauges_use_unset_label_without_dp_rank() {
-        let metrics = Arc::new(Metrics::new());
-        // Distinctive worker id, as above: the per-worker gauges are process-global.
-        let worker_id: u64 = 9_876_543_211;
-        let mut collector = response_collector(&metrics, "unset-rank-model");
-        collector.set_worker_info(
-            Some(worker_id),
-            None,
-            Some(WORKER_TYPE_PREFILL.to_string()),
-            Some(worker_id),
-            None,
-            Some(WORKER_TYPE_DECODE.to_string()),
-        );
-
-        // The first chunk writes TTFT and ISL for the prefill worker. The second,
-        // after measurable time, writes ITL for the decode worker.
-        collector.observe_response(10, 1);
-        sleep(Duration::from_millis(2));
-        collector.observe_response(10, 1);
-
-        // The scrape filter and the worker cleanup match an unset rank by this value.
-        let worker_id = worker_id.to_string();
-        let isl = WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE
-            .with_label_values(&[worker_id.as_str(), "none", WORKER_TYPE_PREFILL])
-            .get();
-        assert_eq!(isl, 10);
-        let itl = WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE
-            .with_label_values(&[worker_id.as_str(), "none", WORKER_TYPE_DECODE])
-            .get();
-        assert!(itl > 0.0, "ITL gauge should be positive, got {itl}");
-    }
-
-    #[test]
     fn test_output_tokens_counter_zero_tokens() {
         let metrics = Arc::new(Metrics::new());
         let registry = prometheus::Registry::new();
@@ -4318,52 +4070,12 @@ mod tests {
     fn test_worker_metadata_is_latched_without_replacement() {
         let metrics = Arc::new(Metrics::new());
         let mut collector = response_collector(&metrics, "worker-latch-model");
-        let first = (
-            Some(11),
-            Some(1),
-            Some("prefill-first".to_string()),
-            Some(22),
-            Some(2),
-            Some("decode-first".to_string()),
-        );
-        collector.set_worker_info_from_parts(
-            first.0,
-            first.1,
-            first.2.as_deref(),
-            first.3,
-            first.4,
-            first.5.as_deref(),
-        );
-
-        let later = (
-            Some(33),
-            Some(3),
-            Some("prefill-later".to_string()),
-            Some(44),
-            Some(4),
-            Some("decode-later".to_string()),
-        );
-        collector.set_worker_info_from_parts(
-            later.0,
-            later.1,
-            later.2.as_deref(),
-            later.3,
-            later.4,
-            later.5.as_deref(),
-        );
+        collector.set_worker_ids(None, Some(22));
+        collector.set_worker_ids(Some(11), None);
+        collector.set_worker_ids(Some(33), Some(44));
 
         assert_eq!(collector.prefill_worker_id, Some(11));
-        assert_eq!(collector.prefill_dp_rank, Some(1));
-        assert_eq!(
-            collector.prefill_worker_type.as_deref(),
-            Some("prefill-first")
-        );
         assert_eq!(collector.decode_worker_id, Some(22));
-        assert_eq!(collector.decode_dp_rank, Some(2));
-        assert_eq!(
-            collector.decode_worker_type.as_deref(),
-            Some("decode-first")
-        );
     }
 
     #[test]

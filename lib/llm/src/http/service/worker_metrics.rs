@@ -13,10 +13,6 @@ use prometheus::{
 
 use crate::discovery::ModelManager;
 use crate::discovery::worker_inventory::{WorkerGroupObservation, WorkerGroupState};
-use dynamo_metrics::request::{
-    UNSET_DP_RANK_LABEL, WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE,
-    WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE, WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE,
-};
 use dynamo_state_sync::metrics::WORKER_LOAD_METRICS;
 
 const GROUP_LABELS: &[&str] = &[
@@ -31,15 +27,6 @@ const COUNT_STATES: &[&str] = &["discovered", "available", "pending", "excluded"
 type InventorySnapshot = Vec<(WorkerGroupObservation, HashSet<u64>)>;
 type InventoryProvider = Arc<dyn Fn() -> InventorySnapshot + Send + Sync>;
 type AllowedRanks = HashMap<(u64, String), HashSet<u32>>;
-
-fn worker_last_metric_names() -> [String; 3] {
-    [
-        frontend_service::WORKER_LAST_TIME_TO_FIRST_TOKEN_SECONDS,
-        frontend_service::WORKER_LAST_INPUT_SEQUENCE_TOKENS,
-        frontend_service::WORKER_LAST_INTER_TOKEN_LATENCY_SECONDS,
-    ]
-    .map(|suffix| format!("{}_{suffix}", name_prefix::FRONTEND))
-}
 
 #[derive(Clone, Copy)]
 struct WorkerState {
@@ -152,7 +139,7 @@ impl WorkerMetricsCollector {
         }
     }
 
-    fn allowed_sample(metric: &Metric, allowed: &AllowedRanks, allow_unset_rank: bool) -> bool {
+    fn allowed_sample(metric: &Metric, allowed: &AllowedRanks) -> bool {
         let label = |name: &str| {
             metric
                 .get_label()
@@ -169,8 +156,7 @@ impl WorkerMetricsCollector {
         let Some(ranks) = allowed.get(&(worker, worker_type.to_string())) else {
             return false;
         };
-        (allow_unset_rank && rank == UNSET_DP_RANK_LABEL)
-            || rank.parse::<u32>().is_ok_and(|rank| ranks.contains(&rank))
+        rank.parse::<u32>().is_ok_and(|rank| ranks.contains(&rank))
     }
 }
 
@@ -245,16 +231,12 @@ impl Collector for WorkerMetricsCollector {
         }
         let mut result = metrics.counts.collect();
         result.extend(metrics.states.collect());
-        let worker_last_metric_names = worker_last_metric_names();
         for collector in &self.values {
             for mut family in collector.collect() {
-                let allow_unset_rank = worker_last_metric_names
-                    .iter()
-                    .any(|name| name == family.name());
                 let retained: Vec<_> = family
                     .take_metric()
                     .into_iter()
-                    .filter(|metric| Self::allowed_sample(metric, &allowed, allow_unset_rank))
+                    .filter(|metric| Self::allowed_sample(metric, &allowed))
                     .collect();
                 if !retained.is_empty() {
                     family.set_metric(retained);
@@ -284,9 +266,6 @@ pub(super) fn register_worker_metrics(
         Box::new(WORKER_LOAD_METRICS.active_decode_blocks.clone()),
         Box::new(WORKER_LOAD_METRICS.active_prefill_tokens.clone()),
         Box::new(WORKER_LOAD_METRICS.active_requests.clone()),
-        Box::new(WORKER_LAST_TIME_TO_FIRST_TOKEN_GAUGE.clone()),
-        Box::new(WORKER_LAST_INPUT_SEQUENCE_TOKENS_GAUGE.clone()),
-        Box::new(WORKER_LAST_INTER_TOKEN_LATENCY_GAUGE.clone()),
     ];
     registry.register(Box::new(WorkerMetricsCollector::new(inventory, values)?))
 }
@@ -323,9 +302,6 @@ mod tests {
             let values: Vec<_> = [
                 frontend_service::WORKER_ACTIVE_DECODE_BLOCKS,
                 frontend_service::WORKER_ACTIVE_PREFILL_TOKENS,
-                frontend_service::WORKER_LAST_TIME_TO_FIRST_TOKEN_SECONDS,
-                frontend_service::WORKER_LAST_INPUT_SEQUENCE_TOKENS,
-                frontend_service::WORKER_LAST_INTER_TOKEN_LATENCY_SECONDS,
             ]
             .into_iter()
             .map(|suffix| {
@@ -502,17 +478,14 @@ mod tests {
             }
         }
         assert_eq!(f.count("available"), Some(2.0));
-        for (index, gauge) in f.values.iter().enumerate() {
+        for gauge in &f.values {
             let name = &gauge.desc()[0].fq_name;
             assert_eq!(
                 f.sample(name, &[("worker_id", "1"), ("dp_rank", "0")]),
                 Some(7.0)
             );
             assert_eq!(f.sample(name, &[("dp_rank", "99")]), None);
-            assert_eq!(
-                f.sample(name, &[("dp_rank", "none")]).is_some(),
-                index >= 2, // The fixture's first two gauges are load metrics; the rest are timing.
-            );
+            assert_eq!(f.sample(name, &[("dp_rank", "none")]), None);
         }
 
         f.observe(&[2], &[2], WorkerGroupState::Ready);
@@ -726,10 +699,9 @@ mod tests {
                 f.sample(name, &[("worker_id", "1"), ("dp_rank", "0")]),
                 Some(7.0)
             );
-            let is_timing = worker_last_metric_names().contains(name);
             assert_eq!(
                 f.sample(name, &[("worker_id", "1"), ("dp_rank", "none")]),
-                is_timing.then_some(7.0)
+                None
             );
             assert_eq!(f.sample(name, &[("dp_rank", "99")]), None);
         }
@@ -752,7 +724,7 @@ mod tests {
             Some(2.0)
         );
 
-        // A still-discovered but rejected worker must lose its load and timing samples.
+        // A still-discovered but rejected worker must lose its load samples.
         group.committed.remove(&1);
         group.checksum_mismatches.insert(1);
         f.inventory.publish("group".into(), Some(group.clone()));

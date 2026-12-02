@@ -3139,7 +3139,6 @@ dependencies = [
  "dynamo-kv-hashing",
  "dynamo-kv-indexer",
  "dynamo-kv-router",
- "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-router-protocol",
  "dynamo-runtime",

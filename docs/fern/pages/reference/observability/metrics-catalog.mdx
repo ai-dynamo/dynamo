@@ -147,20 +147,19 @@ Counters for requests that end early: [cancellations](../../developer-guide/know
 | `dynamo_frontend_model_cancellation_total` | counter | [`request_type`](metric-labels.mdx#metric-specific-labels) | Request cancellations detected by the frontend: client disconnect or stream close. `endpoint` is the API route (`chat_completions`, `completions`, `embeddings`, …); `request_type` is `unary` or `stream`. | |
 | `dynamo_frontend_model_rejection_total` | counter | — | Overload responses surfaced to the client as HTTP 529 by default, for worker-scoped `WorkerOverloaded` and pool-scoped `ResourceExhausted` errors. Router queue rejections also return HTTP 529 but are not counted here; see `dynamo_frontend_router_admission_rejected_total`. | |
 
-### Per-Worker Load and Timing Gauges
+### Per-Worker Load Gauges
 
 `dynamo_frontend_worker_*` gauges appear once workers register and begin serving. They live on the frontend's local registry (not component-scoped) and do **not** carry `dynamo_namespace` or `dynamo_component` labels. Frontend-only — not available on the standalone router. Labeled by `worker_id` (the worker's discovery ID in decimal), `dp_rank`, and `worker_type`.
 
-Only the KV router writes the three `dynamo_frontend_worker_active_*` gauges, so they have no series in other router modes; the three `dynamo_frontend_worker_last_*` gauges are populated in every mode. At each HTTP scrape, these six gauges include only workers in the current committed router membership that pass hard availability checks, and only their current data-parallel (DP) ranks. The timing gauges also allow `dp_rank="none"` when the rank is unknown, provided the worker remains available. The `worker_type` label describes serving attribution: an Encode worker serving Chat/Completions reports its load and timing samples as `decode`, while the [router worker inventory](#router-worker-inventory) gauges below retain its `encode` topology role. Removed or excluded workers disappear from the output; late request completions or load updates cannot restore their exposed series.
+Only the KV router writes these gauges, so they have no series in other router modes. At each HTTP scrape, they include only workers in the current committed router membership that pass hard availability checks, and only their current data-parallel (DP) ranks. The `worker_type` label describes serving attribution: an Encode worker serving Chat/Completions reports its load samples as `decode`, while the [router worker inventory](#router-worker-inventory) gauges below retain its `encode` topology role. Removed or excluded workers disappear from the output; late load updates cannot restore their exposed series.
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
 | `dynamo_frontend_worker_active_decode_blocks` | gauge | — | Active KV cache decode blocks per worker. | |
 | `dynamo_frontend_worker_active_prefill_tokens` | gauge | — | Active prefill tokens queued per worker. | |
 | `dynamo_frontend_worker_active_requests` | gauge | [`request_phase`](metric-labels.mdx#metric-specific-labels) | Active requests booked per worker. A request counts as `prefill` from booking until its worker returns the first output token, then as `decode` until it completes; sum both phases for the worker's total concurrency. The count is the router's view, including requests booked by peer routers when router replica sync is enabled. | Experimental |
-| `dynamo_frontend_worker_last_time_to_first_token_seconds` | gauge | — | Last observed time to first token per worker, in seconds. | |
-| `dynamo_frontend_worker_last_input_sequence_tokens` | gauge | — | Last observed input sequence length per worker. | |
-| `dynamo_frontend_worker_last_inter_token_latency_seconds` | gauge | — | Last observed inter-token latency per worker, in seconds. | |
+
+The frontend no longer exports `dynamo_frontend_worker_last_time_to_first_token_seconds`, `dynamo_frontend_worker_last_input_sequence_tokens`, or `dynamo_frontend_worker_last_inter_token_latency_seconds`: their `worker_id` and `dp_rank` labels made every frontend hold series for the whole fleet. For per-worker latency and prompt length, use the [engine metrics](#engine-metrics) that each worker exports with its own `worker_id`, such as `vllm:time_to_first_token_seconds`, `vllm:inter_token_latency_seconds`, and `vllm:request_prompt_tokens`; see [Engine Metrics Comparison](metrics-comparison.md) for the SGLang and TensorRT-LLM names. For the frontend's view across all workers, use `dynamo_frontend_time_to_first_token_seconds`, `dynamo_frontend_inter_token_latency_seconds`, and `dynamo_frontend_input_sequence_tokens`. The engine metrics are measured inside each worker, so unlike the removed gauges they do not include transport time between the frontend and the worker. The frontend histograms include that time but are aggregated by model, so no metric now reports frontend-measured latency for each worker.
 
 ### Router Worker Inventory
 
@@ -583,7 +582,7 @@ Not all router metrics appear in every deployment. This matrix shows which group
 | `dynamo_frontend_router_queue_*` | Registered; populated when a CLI or policy-class queue threshold is set | Registered; populated when a CLI or policy-class queue threshold is set | **Not registered** | **Not created** |
 | `dynamo_frontend_router_admission_*` | Registered and populated | Registered and populated | **Not registered** | **Not created** |
 | `dynamo_component_kv_cache_events_applied` | Populated by KV events, or by predicted events when KV events are disabled, except TTL predictions with `--router-event-threads 1` | Populated by KV events, or by predicted events when KV events are disabled, except TTL predictions with `--router-event-threads 1` | **Not registered** | Populated by KV events, or by predicted events when KV events are disabled, except TTL predictions with `--router-event-threads 1` |
-| `dynamo_frontend_worker_*` | Registered and populated | Registered and populated (`worker_type` = `prefill`/`decode`) | `worker_last_*` populated (`worker_type` = `decode`); `worker_active_*` absent | **Not created** |
+| `dynamo_frontend_worker_*` | Registered and populated | Registered and populated (`worker_type` = `prefill`/`decode`) | **Not created** | **Not created** |
 
 **Key:**
 
