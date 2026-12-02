@@ -190,7 +190,7 @@ class DynamoSGLangArgGroup(ArgGroup):
         add_negatable_bool_argument(
             g,
             flag_name="--late-bind-decode",
-            env_var="DYN_SGLANG_LATE_BIND_DECODE",
+            env_var="DYN_SGL_LATE_BIND_DECODE",
             default=False,
             help=(
                 "Prefill worker: do not publish the SGLang bootstrap endpoint to "
