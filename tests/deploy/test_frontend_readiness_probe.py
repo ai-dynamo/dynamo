@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise the frontend readiness probe in a CPU-only Kubernetes namespace.
+"""Exercise the frontend worker admission probe in a CPU-only Kubernetes namespace.
 
 Install the DynamoWorkerMetadata CRD and load a frontend image containing the
 change under test into Kind, then run:
@@ -198,7 +198,7 @@ def _eventually_status(request, status, *, transient=(503,)):
         time.sleep(0.2)
 
 
-def test_held_candidate_completion_probe(
+def test_held_candidate_admission_probe(
     request, namespace, dynamo_dynamic_ports, tmp_path
 ):
     image = request.config.getoption("--frontend-image")
@@ -245,11 +245,12 @@ def test_held_candidate_completion_probe(
     port = dynamo_dynamic_ports.frontend_port
     base = f"http://127.0.0.1:{port}"
 
-    def completion(max_tokens, worker_id=None):
-        body = {"model": "counter", "prompt": "hello", "max_tokens": max_tokens}
-        if worker_id is not None:
-            body["nvext"] = {"backend_instance_id": worker_id}
+    def completion():
+        body = {"model": "counter", "prompt": "hello", "max_tokens": 1}
         return requests.post(f"{base}/v1/completions", json=body, timeout=5)
+
+    def admitted(worker_id):
+        return requests.get(f"{base}/v1/workers/{worker_id}/admitted", timeout=5)
 
     try:
         _apply(
@@ -330,7 +331,7 @@ def test_held_candidate_completion_probe(
             log_dir=str(tmp_path),
             terminate_all_matching_process_names=False,
         ):
-            _eventually_status(lambda: completion(1), 200, transient=(404, 503))
+            _eventually_status(completion, 200, transient=(404, 503))
             assert _count(namespace, old) > 0
 
             _apply(
@@ -351,18 +352,18 @@ def test_held_candidate_completion_probe(
             old_worker_id = _instance_id(namespace, old)
             old_count = _count(namespace, old)
 
-            _eventually_status(lambda: completion(0, worker_id), 204)
+            _eventually_status(lambda: admitted(worker_id), 204)
             # The test namespace has exactly two worker IDs.
             unknown_id = next(
                 i for i in (0, 1, 2) if i not in (worker_id, old_worker_id)
             )
-            _expect_status(completion(0, unknown_id), 503)
+            _expect_status(admitted(unknown_id), 503)
             assert _count(namespace, old) == old_count
             assert _count(namespace, candidate) == 0
             assert _conditions(namespace, candidate)["Ready"] == "False"
 
             for _ in range(4):
-                _expect_status(completion(1), 200)
+                _expect_status(completion(), 200)
             assert _count(namespace, old) == old_count + 4
             assert _count(namespace, candidate) == 0
 
@@ -384,7 +385,7 @@ def test_held_candidate_completion_probe(
                 assert (
                     time.monotonic() < deadline
                 ), "Released worker received no requests"
-                _expect_status(completion(1), 200)
+                _expect_status(completion(), 200)
                 time.sleep(0.2)
     except Exception:
         print(
