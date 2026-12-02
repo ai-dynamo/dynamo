@@ -160,12 +160,12 @@ For complete benchmarking and profiling workflows:
 ## dranet_topo.sh — DRANET PCIe topology viewer
 
 Displays the GPU ↔ EFA co-location topology on EKS nodes, derived from DRA
-`ResourceSlice` objects published by `aws-dranet` and `nvidia-dra-driver-gpu`. Shows
+`ResourceSlice` objects published by `aws-dranet` and `dra-driver-nvidia-gpu`. Shows
 which GPUs and EFAs share a PCIe root complex — the topology the DRA scheduler uses for
 `pcieRoot` co-location constraints.
 
 **Requirements:** `kubectl` and `jq` configured against a cluster with `aws-dranet` and
-`nvidia-dra-driver-gpu` installed.
+`dra-driver-nvidia-gpu` installed.
 
 ```bash
 # All GPU nodes

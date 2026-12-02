@@ -13,12 +13,12 @@ requested together in one `ResourceClaim`, and the DRA scheduler guarantees they
 PCIe root complex, eliminating PCIe crossings on every KV cache transfer.
 
 For background on why RDMA matters for Dynamo disaggregated inference, see
-[RDMA Setup](overview.md). For the device plugin approach (no k8s version requirement,
+[RDMA Setup](overview.md). For the device plugin approach (no Kubernetes version requirement,
 simpler setup), see [EFA on EKS](efa-on-aws.mdx).
 
 ## When to Use This Guide
 
-| | Device plugin ([efa-on-aws.mdx](efa-on-aws.mdx)) | DRANET (this guide) |
+| | Device plugin ([EFA (RDMA over AWS Fabric) on EKS](efa-on-aws.mdx)) | DRANET (this guide) |
 |---|---|---|
 | Kubernetes version | Any EKS version | **1.34+** |
 | GPU scheduling | `nvidia.com/gpu` device plugin | `gpu.nvidia.com` DRA driver |
@@ -32,7 +32,7 @@ which come configured out of the box to support DRA. See
 for AWS's comparison of the device plugin and DRA. If you use a custom AMI, see the
 [appendix](#appendix-custom-amis).
 
-Choose DRANET when you are on k8s 1.34+ and want the GPU and its co-located EFAs
+Choose DRANET when you are on Kubernetes 1.34+ and want the GPU and its co-located EFAs
 allocated atomically through a single claim, expressed in a way the scheduler (and
 autoscalers that understand DRA) can reason about. On p5.48xlarge each H100 GPU shares a
 PCIe root complex with exactly 4 EFA NICs; assigning a worker's EFAs from a different PCIe
@@ -42,7 +42,7 @@ root adds a PCIe crossing to every KV cache transfer.
 
 **Supported GPU instance types** — a subset of the EFA-capable instances; EFA is
 available on other instance families as well (see
-[efa-on-aws.mdx](efa-on-aws.mdx) and the Amazon EC2 accelerated computing documentation):
+[EFA (RDMA over AWS Fabric) on EKS](efa-on-aws.mdx) and the Amazon EC2 accelerated computing documentation):
 
 | Instance family                | GPU              | EFAs per node | Aggregate EFA bandwidth | Arch   |
 |-------------------------------|-----------------|--------------|------------------------|--------|
@@ -64,7 +64,7 @@ available on other instance families as well (see
   LIBFABRIC plugin)
 
 **Host kernel modules and GPU-Direct RDMA** are the same as the device plugin approach —
-see [Step 2 of efa-on-aws.mdx](efa-on-aws.mdx#step-2-verify-host-kernel-modules).
+see Step 2 of [EFA (RDMA over AWS Fabric) on EKS](efa-on-aws.mdx#step-2-verify-host-kernel-modules).
 
 ## Architecture
 
@@ -93,7 +93,7 @@ To measure the actual benefit for your workload, enable NIXL telemetry (see
 [Verification](#verification)) and compare `nixl_bytes_transferred` rate with and
 without co-location at your target concurrency.
 
-```
+```text
 PCIe Root pci0000:44            ← scheduler picks one root atomically
   GPU  gpu-0  0000:53:00.0  NVIDIA H100 80GB HBM3
   EFA  0000:4f:00.0  rdmap79s0   ─┐
@@ -191,13 +191,13 @@ matching userspace stack.
 
 Pre-built images are published to NGC:
 
-```
+```text
 nvcr.io/nvidia/ai-dynamo/vllm-runtime:<version>-efa
 nvcr.io/nvidia/ai-dynamo/sglang-runtime:<version>-efa
 nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:<version>-efa
 ```
 
-To build your own, see [Step 3 of efa-on-aws.mdx](efa-on-aws.mdx#step-3-build-a-dynamo-efa-image) —
+To build your own, see Step 3 of [EFA (RDMA over AWS Fabric) on EKS](efa-on-aws.mdx#step-3-build-a-dynamo-efa-image) —
 the same `--make-efa` flag and `--target aws` apply.
 
 </Step>
@@ -237,7 +237,7 @@ spec:
 How it works:
 
 - The `gpu` request uses a CEL selector on the attributes the NVIDIA DRA driver publishes,
-  so the template matches the whole H100 family (`p5.48xlarge` and `p5.4xlarge`) and
+  so the template matches H100 GPUs (on `p5.48xlarge`, 8 GPUs with 4 EFAs each) and
   nothing else. Because the GPU type is described declaratively, autoscalers that
   understand DRA can use the claim to decide which nodes to provision. For Karpenter
   support and its feature gates, see
@@ -259,7 +259,7 @@ allocation — which is also the right number for topology locality.
 </Step>
 <Step title="Configure the NIXL Backend and Worker Roles" id="step-5-configure-nixl-backend">
 NIXL backend selection is identical to the device plugin approach. See
-[Step 4 of efa-on-aws.mdx](efa-on-aws.mdx#step-4-configure-nixl-backend) for the
+Step 4 of [EFA (RDMA over AWS Fabric) on EKS](efa-on-aws.mdx#step-4-configure-nixl-backend) for the
 rationale. For vLLM disaggregated inference, set each worker's role with
 `--disaggregation-mode` **and** select the LIBFABRIC backend for NIXL:
 
@@ -288,7 +288,9 @@ traffic. See [Common Failure Modes](#common-failure-modes).
 <Step title="Pod Resource Requests" id="step-6-pod-resource-requests">
 Reference the `ResourceClaimTemplate` in the pod spec and claim it from the container.
 The claim provides both the GPU and its co-located EFAs; no `vpc.amazonaws.com/efa`
-resource limit is needed.
+resource limit is needed. In a `DynamoGraphDeployment`, this snippet goes under the worker's
+`podTemplate.spec`; see [Deploy on Intel GPUs](../../model-deployment/deploy-on-intel-gpus.mdx)
+for the same DRA claim wiring in that form.
 
 ```yaml
 spec:
@@ -334,7 +336,7 @@ spec:
 
 ## Verification
 
-Verification steps 1–5 from [efa-on-aws.mdx](efa-on-aws.mdx#verification) apply
+Verification steps 1–5 from [EFA (RDMA over AWS Fabric) on EKS](efa-on-aws.mdx#verification) apply
 unchanged — check NIXL backend selection, plugin execution, GPU VRAM registration, NIXL
 telemetry metrics, and decode-side cache hit rate.
 
@@ -402,7 +404,7 @@ tokens each (13,358 tokens total, about 1.75 GB), the decode worker's 4 EFAs rec
 
 Example output confirming each GPU has 4 co-located EFAs on the same PCIe root:
 
-```
+```text
 PCIe Root: pci0000:44
   GPU  gpu-0  0000:53:00.0  NVIDIA H100 80GB HBM3
   EFA  pci-0000-4f-00-0  0000:4f:00.0  rdmap79s0  NUMA:0
@@ -449,7 +451,7 @@ itself.
 
 ## References
 
-- [EFA on EKS (device plugin approach)](efa-on-aws.mdx) — alternative without k8s version requirement
+- [EFA on EKS (device plugin approach)](efa-on-aws.mdx) — alternative without Kubernetes version requirement
 - [RDMA Setup Overview](overview.md)
 - [DRANET upstream project](https://github.com/kubernetes-sigs/dranet)
 - [AWS — Manage EFA devices on Amazon EKS](https://docs.aws.amazon.com/eks/latest/userguide/device-management-efa.html)

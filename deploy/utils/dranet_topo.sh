@@ -62,7 +62,7 @@ else
     sort -u)
 
   if [ -z "${NODES}" ]; then
-    echo "No GPU ResourceSlices found. Is nvidia-dra-driver-gpu installed?"
+    echo "No GPU ResourceSlices found. Is dra-driver-nvidia-gpu installed?"
     exit 1
   fi
 
