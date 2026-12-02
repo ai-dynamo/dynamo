@@ -1372,7 +1372,7 @@ checksum = "0b023947811758c97c59bf9d1c188fd619ad4718dcaa767947df1cadb14f39f4"
 dependencies = [
  "glob",
  "libc",
- "libloading 0.8.9",
+ "libloading",
 ]
 
 [[package]]
@@ -1743,15 +1743,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d5515a3834141de9eafb9717ad39eea8247b5674e6066c404e8c4b365d2a29e"
 dependencies = [
  "cmov",
-]
-
-[[package]]
-name = "cudarc"
-version = "0.19.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7359bf1de037ddada72729c3acec9b040f3468400c6e9e740b01ba0cd2e89562"
-dependencies = [
- "libloading 0.9.0",
 ]
 
 [[package]]
@@ -2482,6 +2473,7 @@ dependencies = [
  "dynamo-scheduler",
  "dynamo-session-affinity",
  "dynamo-slot-tracker",
+ "dynamo-state-sync",
  "dynamo-tokenizers",
  "dynamo-tokens",
  "dynamo-worker-selection",
@@ -2496,7 +2488,7 @@ dependencies = [
  "image",
  "ipnet",
  "libc",
- "libloading 0.8.9",
+ "libloading",
  "llm-multimodal",
  "llm-tokenizer",
  "lru",
@@ -2584,10 +2576,8 @@ name = "dynamo-memory"
 version = "1.8.0"
 dependencies = [
  "anyhow",
- "cudarc",
  "dynamo-truthy",
  "libc",
- "libloading 0.8.9",
  "nix 0.30.1",
  "nixl-sys",
  "offset-allocator",
@@ -2827,6 +2817,7 @@ dependencies = [
  "dynamo-scheduler",
  "dynamo-sglang-sidecar",
  "dynamo-sidecar-common",
+ "dynamo-state-sync",
  "dynamo-trtllm-sidecar",
  "dynamo-vllm-sidecar",
  "dynamo-worker-selection",
@@ -3135,6 +3126,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-state-sync"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "async-trait",
+ "blake3",
+ "dashmap",
+ "dynamo-frontend-protocols",
+ "dynamo-kv-events",
+ "dynamo-kv-hashing",
+ "dynamo-kv-indexer",
+ "dynamo-kv-router",
+ "dynamo-metrics",
+ "dynamo-model-card",
+ "dynamo-router-protocol",
+ "dynamo-runtime",
+ "dynamo-scheduler",
+ "dynamo-slot-tracker",
+ "dynamo-tokens",
+ "futures",
+ "parking_lot",
+ "prometheus",
+ "rand 0.9.4",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tmq",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "dynamo-structural-tag"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3187,13 +3212,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "dynamo-trtllm-sidecar"
+name = "dynamo-trtllm"
 version = "1.8.0"
 dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
- "clap",
  "dynamo-backend-common",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
@@ -3201,6 +3225,7 @@ dependencies = [
  "dynamo-model-card",
  "dynamo-runtime",
  "dynamo-sidecar-common",
+ "dynamo-state-sync",
  "futures",
  "hmac 0.12.1",
  "prost 0.13.5",
@@ -3214,6 +3239,18 @@ dependencies = [
  "tonic-build 0.13.1",
  "tonic-health 0.13.1",
  "tracing",
+]
+
+[[package]]
+name = "dynamo-trtllm-sidecar"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dynamo-backend-common",
+ "dynamo-runtime",
+ "dynamo-sidecar-common",
+ "dynamo-trtllm",
 ]
 
 [[package]]
@@ -5288,16 +5325,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libloading"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "754ca22de805bb5744484a5b151a9e1a8e837d5dc232c2d7d8c2e3492edc8b60"
-dependencies = [
- "cfg-if",
- "windows-link",
-]
-
-[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5350,7 +5377,7 @@ dependencies = [
  "fast_image_resize",
  "hf-hub 0.5.0",
  "image",
- "libloading 0.8.9",
+ "libloading",
  "llm-tokenizer",
  "ndarray 0.17.2",
  "once_cell",

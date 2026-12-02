@@ -41,7 +41,7 @@ pub struct ActiveSequenceEventBatch {
     pub events: Vec<ActiveSequenceEvent>,
 }
 
-/// Shared cooperative batch limits for active-sequence replica sync.
+/// Shared batch limits for active-sequence replica sync.
 pub const MAX_REPLICA_BATCH_EVENTS: usize = 256;
 pub const MAX_REPLICA_BATCH_DURATION: Duration = Duration::from_millis(1);
 

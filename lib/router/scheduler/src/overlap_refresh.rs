@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Re-query overlap scores at dequeue time.
+//! Re-query overlap scores before a queued request dispatches.
 //!
 //! When a request has been parked in the scheduler queue, the KV cache state on each worker
 //! may have changed significantly while it waited. The `tier_overlap_blocks` and
@@ -9,9 +9,9 @@
 //! wrong worker on dispatch.
 //!
 //! [`SchedulerQueue`](super::queue::SchedulerQueue) holds an optional refresher. When set,
-//! the queue calls [`OverlapScoresRefresh::refresh`] for any request that waited longer than
-//! the configured threshold, replacing the per-tier and effective-overlap fields on the
-//! request with a fresh read from the indexer.
+//! the queue calls [`OverlapScoresRefresh::refresh`] for a request that is about to dispatch
+//! on scores older than the configured threshold, replacing the per-tier and
+//! effective-overlap fields on the request with a fresh read from the indexer.
 //!
 //! The scope of refresh is intentionally narrow: it updates dispatch-time worker
 //! selection/load inputs after an entry reaches the front of the queue, but it does not
@@ -47,16 +47,16 @@ pub struct RefreshedOverlap {
 /// Re-query overlap scores for a request that has been waiting in the scheduler queue.
 ///
 /// Implementations are expected to be cheap to clone (typically `Arc`-wrapped) and to never
-/// panic. Returning `None` indicates the refresh failed; the queue will then dispatch with
-/// the original scores.
+/// panic. Returning `None` indicates the refresh failed; the request then keeps the scores it
+/// has.
 ///
-/// The queue keeps the returned future running while it handles other scheduler work, for at
-/// most [`OVERLAP_REFRESH_TIMEOUT`] (250 ms) from the start of the refresh; that work never
-/// restarts the timeout. At the timeout the queue drops the future unfinished and dispatches
-/// the request with its original queued scores, as for `None`. It drops the future earlier when
-/// the waiting request's own due time passes, rejecting the request as overdue, when its caller
-/// goes away, dropping the request, or when the scheduler shuts down, dispatching the request
-/// with the original scores. A refresh must not depend on running to completion.
+/// The queue runs the returned future on its own task while the request stays queued, one
+/// refresh at a time, for at most [`OVERLAP_REFRESH_TIMEOUT`] (250 ms), and dispatches nothing
+/// else from the queue meanwhile. At the timeout the queue drops the future unfinished and
+/// the request keeps the scores it has, as for `None`.
+/// It drops the future earlier when the request leaves the queue first: its due time passed,
+/// its lifecycle was released, or the scheduler shut down. A refresh must not depend on
+/// running to completion.
 #[async_trait]
 pub trait OverlapScoresRefresh: Send + Sync {
     async fn refresh(
@@ -119,12 +119,13 @@ impl<P: TieredMatchProvider> OverlapScoresRefresh for TieredOverlapRefresher<P> 
     }
 }
 
-/// Default wait threshold after which a dequeued request gets a fresh overlap-score lookup.
+/// Default wait threshold after which a queued request gets a fresh overlap-score lookup
+/// before it dispatches.
 /// Override with `DYN_ROUTER_OVERLAP_REFRESH_AFTER_SECS`. A value of `0` disables refresh.
 pub const DEFAULT_OVERLAP_REFRESH_AFTER_SECS: u64 = 10;
 
-/// How long the scheduler queue waits for one overlap refresh before it dispatches the request
-/// with its queued scores.
+/// How long the scheduler queue waits for one overlap refresh before the request goes on with
+/// the scores it has.
 pub const OVERLAP_REFRESH_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub fn read_overlap_refresh_after() -> Option<Duration> {
@@ -165,6 +166,8 @@ pub fn read_overlap_refresh_after() -> Option<Duration> {
     }
 }
 
+// TODO(1.10): the queue compares a request's score age itself, so this and `refresh_overlap`
+// have no caller here. Delete both when `dynamo_kv_router::compat` stops re-exporting them.
 pub fn should_refresh_overlap(
     has_refresher: bool,
     refresh_after: Option<Duration>,
@@ -209,7 +212,7 @@ pub async fn refresh_overlap<RF: OverlapScoresRefresh + ?Sized>(
         .await
 }
 
-/// Default no-op refresher used when dequeue-time overlap refresh is not configured.
+/// Default no-op refresher used when no overlap refresh is configured.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopOverlapScoresRefresh;
 
