@@ -4036,6 +4036,10 @@ fn update_tool_call_assembly(
     }
 }
 
+fn is_tool_call_finish(reason: FinishReason) -> bool {
+    matches!(reason, FinishReason::ToolCalls | FinishReason::Stop)
+}
+
 /// Terminal pass for one choice. `finish_reason` ends the *choice*, not each
 /// individual call, so this is the only point at which a call that never
 /// produced a self-delimiting root value can be resolved.
@@ -4067,7 +4071,7 @@ fn finalize_choice_assemblies(
         // never reaches `RootClosed`, so it depends on this pass. `length`, a
         // backend error, and a content filter stay fail-closed; the `usable`
         // check below still rejects incomplete arguments.
-        if !matches!(finish_reason, FinishReason::ToolCalls | FinishReason::Stop) {
+        if !is_tool_call_finish(finish_reason) {
             entry.state = AssemblyState::Invalid;
             continue;
         }
@@ -4113,9 +4117,11 @@ fn finalize_choice_assemblies(
 /// Chat Completions has no per-tool-call `done` bit — `finish_reason` ends the
 /// choice, not each call — so JSON closure is a Dynamo early-dispatch
 /// convention rather than proof supplied by the OpenAI protocol. A call is
-/// dispatched as soon as its accumulated `function.arguments` form a
+/// eligible for early dispatch once its accumulated `function.arguments` form a
 /// self-delimiting root value that `serde_json` accepts and its id and name are
-/// known, and otherwise at the terminal `finish_reason: "tool_calls"` pass.
+/// known. The terminal pass can also dispatch usable calls on `tool_calls` or
+/// `stop`. A chunk with any other finish reason cannot trigger dispatch, even
+/// if it completes the JSON.
 ///
 /// State is keyed by `(choice.index, tool_call_chunk.index)`, not by id: with
 /// `n > 1` the backend may reuse both the same id and the same inner index
@@ -4136,13 +4142,10 @@ fn streaming_tool_dispatch_events(
     };
 
     for choice in &data.inner.choices {
-        if let Some(finish_reason) = choice.finish_reason
-            && !matches!(finish_reason, FinishReason::ToolCalls | FinishReason::Stop)
-        {
-            finalize_choice_assemblies(choice.index, finish_reason, assemblies, out);
-            continue;
-        }
-        if let Some(tool_calls) = &choice.delta.tool_calls {
+        let failed_finish = choice
+            .finish_reason
+            .is_some_and(|reason| !is_tool_call_finish(reason));
+        if !failed_finish && let Some(tool_calls) = &choice.delta.tool_calls {
             for chunk in tool_calls {
                 update_tool_call_assembly(choice.index, chunk, assemblies, out);
             }
@@ -4495,7 +4498,6 @@ async fn chat_completions(
         let stream = custom_tools.stream(stream);
         // Feed dispatch only the chunks that passed the allowlist, including
         // any argument fragments buffered while waiting for the tool name.
-        let tool_dispatch_enabled = state.streaming_tool_dispatch_enabled();
         let stream = match allowed_tools {
             Some(allowlist) => {
                 futures::future::Either::Left(allowlist.stream(stream, enforce_single_tool_call))
@@ -4513,6 +4515,7 @@ async fn chat_completions(
         })?;
 
         let mut http_queue_guard = Some(http_queue_guard);
+        let tool_dispatch_enabled = state.streaming_tool_dispatch_enabled();
         let reasoning_dispatch_enabled = state.streaming_reasoning_dispatch_enabled();
         let reasoning_field = state.reasoning_field();
         let mut reasoning_buffer: HashMap<u32, String> = HashMap::new();
