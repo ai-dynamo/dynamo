@@ -4,7 +4,7 @@
 """
 Compatibility shim for SGLang internal APIs.
 
-SGLang is pre-1.0 and routinely moves, renames, or introduces APIs between
+SGLang routinely moves, renames, or introduces APIs between
 releases. This module is the single place where we handle those differences
 so the rest of the component can import from here without version-specific
 try/except blocks.
@@ -119,6 +119,18 @@ def get_sglang_model_config(server_args: Any) -> Any:
     if sglang_model_config_of is None:
         raise AttributeError("SGLang does not expose a model config accessor")
     return sglang_model_config_of(server_args)
+
+
+def get_sglang_max_request_length(tokenizer_manager: Any) -> int:
+    """Read the initialized request limit used by SGLang's token validation."""
+    max_req_len = getattr(tokenizer_manager, "max_req_len", None)
+    if max_req_len is not None:
+        # SGLang 1.0 publishes the scheduler's effective limit here. It can
+        # differ from the model configuration's advertised context length.
+        return max_req_len
+    # SGLang 0.5.x exposes context_len instead. Remove this fallback when the
+    # minimum supported release initializes max_req_len on its tokenizer manager.
+    return tokenizer_manager.context_len
 
 
 def get_tokenizer_worker_class(server_args: Any) -> Any:

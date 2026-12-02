@@ -220,6 +220,17 @@ def test_eagle_enabled_for_speculative_algorithm(speculative_algorithm, expected
 
 
 @pytest.mark.parametrize(
+    "request_limits",
+    [
+        pytest.param({"max_req_len": 256}, id="current"),
+        pytest.param({"context_len": 256}, id="legacy"),
+        pytest.param({"max_req_len": 256, "context_len": 512}, id="current-limit-wins"),
+        pytest.param(
+            {"max_req_len": None, "context_len": 256}, id="legacy-initialized-limit"
+        ),
+    ],
+)
+@pytest.mark.parametrize(
     "allow_auto_truncate, validate_total_tokens, reserved_tokens, expected",
     [
         (
@@ -240,16 +251,26 @@ def test_eagle_enabled_for_speculative_algorithm(speculative_algorithm, expected
             0,
             TokenBudget(256, True, False),
         ),
+        (
+            False,
+            True,
+            300,
+            TokenBudget(0, True, True),
+        ),
     ],
 )
 def test_token_budget_matches_sglang_policy(
-    allow_auto_truncate, validate_total_tokens, reserved_tokens, expected
+    request_limits,
+    allow_auto_truncate,
+    validate_total_tokens,
+    reserved_tokens,
+    expected,
 ):
     from dynamo.sglang.register import _get_token_budget
 
     engine = SimpleNamespace(
         tokenizer_manager=SimpleNamespace(
-            context_len=256,
+            **request_limits,
             validate_total_tokens=validate_total_tokens,
             num_reserved_tokens=reserved_tokens,
         )
@@ -260,6 +281,20 @@ def test_token_budget_matches_sglang_policy(
     )
 
     assert _get_token_budget(engine, server_args) == expected
+
+
+def test_token_budget_keeps_zero_scheduler_limit(register):
+    engine = SimpleNamespace(
+        tokenizer_manager=SimpleNamespace(
+            max_req_len=0,
+            context_len=256,
+            validate_total_tokens=True,
+            num_reserved_tokens=0,
+        )
+    )
+    server_args = SimpleNamespace(allow_auto_truncate=False)
+
+    assert register._get_token_budget(engine, server_args) == TokenBudget(0, True, True)
 
 
 @pytest.mark.parametrize(
