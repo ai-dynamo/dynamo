@@ -11,8 +11,7 @@ use crate::{
     discovery::{ModelManager, ModelWatcher},
     engines::StreamingEngineAdapter,
     entrypoint::EngineConfig,
-    kv_router::indexer::{preprocessed_multimodal_cache_keys, try_build_cache_indexer},
-    kv_router::{EncoderRouter, KvRouter, PrefillRouter, RoutingHost, RoutingLoadContext},
+    kv_router::{EncoderRouter, KvRouter, PrefillRouter, RoutingHost},
     migration::Migration,
     namespace::NamespaceFilter,
     preprocessor::OpenAIPreprocessor,
@@ -33,6 +32,10 @@ use dynamo_frontend_protocols::worker::llm_backend::{
 };
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::{model_card::ModelDeploymentCard, request_template::RequestTemplate};
+use dynamo_state_sync::{
+    indexer::{preprocessed_multimodal_cache_keys, try_build_cache_indexer},
+    load::RoutingLoadContext,
+};
 
 use dynamo_kv_router::config::min_initial_workers_from_env;
 use dynamo_lora::policy::validate_router_mode_for_lora;
@@ -634,8 +637,8 @@ mod tests {
             .unwrap();
         let load_context = RoutingLoadContext::start(
             client.clone(),
-            crate::kv_router::RouterLoadSource::Aggregated,
-            crate::discovery::LoadThresholdHandle::new(Default::default()),
+            dynamo_state_sync::load::RouterLoadSource::Aggregated,
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
             &distributed.child_token(),
             None,
         )
