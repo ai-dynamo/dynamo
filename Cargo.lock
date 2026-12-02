@@ -4264,6 +4264,7 @@ dependencies = [
  "dynamo-model-card",
  "dynamo-protocols 10.0.1",
  "dynamo-sidecar-common",
+ "dynamo-triton-mocker",
  "futures",
  "prost 0.13.5",
  "prost-reflect",
@@ -4273,10 +4274,21 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-stream",
  "tonic 0.13.1",
  "tracing",
  "url",
  "validator",
+]
+
+[[package]]
+name = "dynamo-triton-mocker"
+version = "1.8.0"
+dependencies = [
+ "async-trait",
+ "dynamo-llm",
+ "futures",
+ "tonic 0.13.1",
 ]
 
 [[package]]

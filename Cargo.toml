@@ -68,6 +68,7 @@ members = [
     "lib/sidecar/testkit",
     "lib/sidecar/vllm",
     "lib/sidecar/triton",
+    "lib/mocker/servers/triton",
     "lib/mocker/servers/vllm",
     "lib/sidecar/sglang",
     "lib/mocker/servers/sglang",
