@@ -44,6 +44,7 @@ members = [
     "lib/global-view-receiver",
     "lib/router-plugins/catalog",
     "lib/router-plugins/builtin",
+    "lib/generate-format",
     "lib/generate-format-catalog",
     "lib/backends/sglang",
     "lib/backends/vllm",
@@ -88,6 +89,7 @@ keywords = ["llm", "genai", "inference", "nvidia", "distributed"]
 
 [workspace.dependencies]
 dynamo-router-policies = { path = "lib/router-plugins/builtin", version = "1.8.0" }
+dynamo-generate-format = { path = "lib/generate-format", version = "1.8.0" }
 dynamo-generate-format-catalog = { path = "lib/generate-format-catalog", version = "1.8.0" }
 # Published separately by https://github.com/ai-dynamo/aisimulate.
 aisim-core = { version = "=0.15.0-dev.202611230000000114" }

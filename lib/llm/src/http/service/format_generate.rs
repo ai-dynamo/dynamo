@@ -33,7 +33,7 @@ use super::openai::{
     preprocessed_context_from_headers,
 };
 use super::{RouteDoc, service_v2};
-use crate::generate_format::{
+use dynamo_generate_format::{
     Bound, ClientError, ClientRequest, ErrorPhase, GenerateExchange, Opened, SharedFormat, Worker,
 };
 use dynamo_frontend_protocols::Annotated;
@@ -132,7 +132,7 @@ fn stream_error(
     format: &SharedFormat,
     error: &(dyn std::error::Error + 'static),
 ) -> (ErrorType, String) {
-    let crate::generate_format::WorkerError {
+    let dynamo_generate_format::WorkerError {
         kind: error_type,
         status,
         message,
@@ -545,7 +545,7 @@ impl Dispatch {
         let stream = match generate_result {
             Ok(stream) => stream,
             Err(error) => {
-                let crate::generate_format::WorkerError {
+                let dynamo_generate_format::WorkerError {
                     kind: mut error_type,
                     status,
                     message,
@@ -593,7 +593,7 @@ impl Dispatch {
                     Json(response).into_response()
                 }
                 Some(Err(error)) => {
-                    let crate::generate_format::WorkerError {
+                    let dynamo_generate_format::WorkerError {
                         kind: error_type,
                         status,
                         message,

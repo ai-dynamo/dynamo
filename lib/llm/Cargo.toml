@@ -41,6 +41,7 @@ required-features = ["request-trace-bench"]
 
 [dependencies]
 dynamo-metrics = { workspace = true }
+dynamo-generate-format = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }
 dynamo-model-card = { workspace = true }
 dynamo-preprocessor = { workspace = true }
@@ -148,6 +149,7 @@ rmp-serde = "1.3"
 
 [dev-dependencies]
 dynamo-backend-common = { workspace = true, features = ["testing"] }
+dynamo-generate-format = { workspace = true, features = ["testing"] }
 dynamo-frontend-protocols = { workspace = true, features = ["testing"] }
 dynamo-preprocessor = { workspace = true, features = ["testing"] }
 dynamo-state-sync = { workspace = true, features = ["testing"] }

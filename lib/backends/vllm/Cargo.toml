@@ -25,7 +25,7 @@ dynamo-model-card = { workspace = true }
 dynamo-kv-events = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
 dynamo-lora = { workspace = true }
-dynamo-llm = { workspace = true }
+dynamo-generate-format = { workspace = true }
 dynamo-protocols = { workspace = true }
 dynamo-runtime = { workspace = true }
 dynamo-sidecar-common = { workspace = true, features = ["tonic-v14"] }

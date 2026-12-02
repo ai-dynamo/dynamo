@@ -304,7 +304,7 @@ pub fn named(name: &str) -> anyhow::Result<SharedFormat> {
 }
 
 /// Formats for this crate's tests, which cannot link the real format crates.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub mod test_formats {
     use super::*;
     use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;

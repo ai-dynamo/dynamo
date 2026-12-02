@@ -26,7 +26,7 @@ use super::{
     decision_lifecycle::{self, run_until_killed, spawn_blocking_with_permit},
     service_v2,
 };
-use crate::generate_format::{Bound, ClientRequest, GenerateExchange, Worker};
+use dynamo_generate_format::{Bound, ClientRequest, GenerateExchange, Worker};
 use dynamo_discovery::{SystemOneExecutionSelection, SystemOneSelectionError};
 use dynamo_frontend_protocols::{
     Annotated,
@@ -722,7 +722,7 @@ fn bind_native(
     native: &serde_json::Value,
     request_id: &str,
 ) -> anyhow::Result<Bound> {
-    let format = crate::generate_format::named(backend.format())?;
+    let format = dynamo_generate_format::named(backend.format())?;
     let body = serde_json::to_vec(native)?;
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
