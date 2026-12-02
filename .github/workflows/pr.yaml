@@ -4,10 +4,11 @@
 name: PR
 
 on:
-  push:
-    branches:
-      - "pull-request/[0-9]+"
-  # Testing only: lets a PR run CI without the copy-pr-bot pull-request/N branch.
+  # TODO: the trusted push path is disabled while the untrusted pull_request
+  # path is tested. With both enabled, every trusted PR starts two runs.
+  # push:
+  #   branches:
+  #     - "pull-request/[0-9]+"
   pull_request:
     types: [opened, synchronize, reopened]
 
@@ -58,13 +59,22 @@ jobs:
       run_multigpu_tests: ${{ steps.multigpu-test-configuration.outputs.enabled }}
       untrusted: ${{ steps.classify-trust.outputs.untrusted }}
     steps:
-      # Placeholder until the trusted/untrusted qualifier exists. Every run is
-      # untrusted for now: builds use the untrusted runner, BuildKit service,
+      # Placeholder until the trusted/untrusted qualifier exists. pull_request
+      # events are untrusted: builds use the untrusted runner, BuildKit service,
       # ECR repository and sccache bucket, and the jobs that need prod
-      # resources or secrets are skipped.
+      # resources or secrets are skipped. Other events (push to
+      # pull-request/N or main) stay trusted and use the existing runners,
+      # which also keeps them out of the untrusted runner admission policy.
       - name: Classify event trust
         id: classify-trust
-        run: echo 'untrusted=true' >> "$GITHUB_OUTPUT"
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            echo 'untrusted=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'untrusted=false' >> "$GITHUB_OUTPUT"
+          fi
       - name: Validate deploy test configuration
         id: deploy-test-configuration
         env:
@@ -871,9 +881,10 @@ jobs:
   vllm-test:
     name: vllm-runtime # This name overlaps with other vllm jobs to group them in the UI
     needs: [changed-files, vllm-build]
-    if: needs.changed-files.outputs.untrusted != 'true' && (needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.vllm == 'true' || needs.changed-files.outputs.deploy == 'true' || needs.changed-files.outputs.sample == 'true')
+    if: needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.vllm == 'true' || needs.changed-files.outputs.deploy == 'true' || needs.changed-files.outputs.sample == 'true'
     uses: $/.github/workflows/shared-test.yml
     with:
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       test_suite_name: vllm
       framework: vllm  # matches the framework passed to vllm-build
       test_type: Test
@@ -926,9 +937,10 @@ jobs:
   sglang-test:
     name: sglang-runtime # This name overlaps with other sglang jobs to group them in the UI
     needs: [changed-files, sglang-build]
-    if: needs.changed-files.outputs.untrusted != 'true' && (needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.sglang == 'true' || needs.changed-files.outputs.deploy == 'true')
+    if: needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.sglang == 'true' || needs.changed-files.outputs.deploy == 'true'
     uses: $/.github/workflows/shared-test.yml
     with:
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       test_suite_name: sglang
       framework: sglang  # matches the framework passed to sglang-build
       test_type: Test
@@ -976,9 +988,10 @@ jobs:
   trtllm-test:
     name: trtllm-runtime # This name overlaps with other trtllm jobs to group them in the UI
     needs: [changed-files, trtllm-build]
-    if: needs.changed-files.outputs.untrusted != 'true' && (needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.trtllm == 'true' || needs.changed-files.outputs.deploy == 'true')
+    if: needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.trtllm == 'true' || needs.changed-files.outputs.deploy == 'true'
     uses: $/.github/workflows/shared-test.yml
     with:
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       test_suite_name: trtllm
       framework: trtllm  # matches the framework passed to trtllm-build
       test_type: Test
@@ -1024,9 +1037,10 @@ jobs:
   triton-test:
     name: triton-runtime
     needs: [changed-files, triton-build]
-    if: needs.changed-files.outputs.untrusted != 'true' && (needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.triton == 'true')
+    if: needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.triton == 'true'
     uses: $/.github/workflows/shared-test.yml
     with:
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       test_suite_name: triton
       framework: triton
       test_type: CPU Test
@@ -1065,9 +1079,10 @@ jobs:
   planner-test:
     name: planner # This name overlaps with other planner jobs to group them in the UI
     needs: [changed-files, planner-build]
-    if: needs.changed-files.outputs.untrusted != 'true' && (needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.planner == 'true')
+    if: needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.planner == 'true'
     uses: $/.github/workflows/shared-test.yml
     with:
+      untrusted: ${{ needs.changed-files.outputs.untrusted }}
       test_suite_name: planner
       framework: dynamo  # matches the framework passed to planner-build
       test_type: CPU Test
@@ -1086,7 +1101,7 @@ jobs:
   frontend-test:
     name: frontend
     needs: [changed-files, frontend-build]
-    if: needs.changed-files.outputs.untrusted != 'true' && (needs.changed-files.outputs.frontend == 'true')
+    if: needs.changed-files.outputs.frontend == 'true'
     # The frontend process hosts the KV router. Validate the experimental
     # --router-prefill-load-model=aic dependency and native prefill predictor in
     # the shipped frontend image on both architectures.
@@ -1102,9 +1117,9 @@ jobs:
       fail-fast: false
       matrix:
         platform: [amd64, arm64]
-    runs-on: ${{ matrix.platform == 'amd64' && 'prod-tester-amd-v2' || 'prod-tester-arm-v2' }}
+    runs-on: ${{ needs.changed-files.outputs.untrusted == 'true' && (matrix.platform == 'amd64' && 'stg-tester-untrusted-amd-v2' || 'stg-tester-untrusted-arm-v2') || (matrix.platform == 'amd64' && 'prod-tester-amd-v2' || 'prod-tester-arm-v2') }}
     container:
-      image: ${{ vars.ECR_REGISTRY }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}-${{ needs.frontend-build.outputs.target_tag_plain }}
+      image: 210086341041.dkr.ecr.us-west-2.amazonaws.com/${{ needs.changed-files.outputs.untrusted == 'true' && 'ai-dynamo/dynamo-untrusted' || 'ai-dynamo/dynamo' }}:${{ github.sha }}-${{ needs.frontend-build.outputs.target_tag_plain }}
       env:
         HOME: /home/dynamo
         USER: dynamo
