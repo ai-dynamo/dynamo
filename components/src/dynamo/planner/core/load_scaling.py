@@ -926,7 +926,12 @@ class LoadScalingMixin:
                 )
 
             if can_scale_down:
-                post_sched_kv = int((sched_kv + queued_kv) * consolidation)
+                peak_rank_kv = max(
+                    fpm.scheduled_requests.sum_decode_kv_tokens
+                    + fpm.queued_requests.sum_decode_kv_tokens
+                    for fpm in group
+                )
+                post_sched_kv = int(peak_rank_kv * consolidation)
                 # (1) cache feasibility
                 if max_kv is not None and max_kv > 0 and post_sched_kv >= max_kv:
                     can_scale_down = False

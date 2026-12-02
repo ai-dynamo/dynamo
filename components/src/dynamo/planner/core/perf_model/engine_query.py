@@ -43,6 +43,7 @@ class EnginePerfLimits:
     max_num_batched_tokens: int
     max_num_seqs: int
     max_kv_tokens: int
+    decode_uses_batched_token_budget: bool = False
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -559,6 +560,9 @@ class AISCoreEnginePerfModel:
         accept_length = _normalized_accept_length(request.accept_length)
         context_length = _decode_context_length(request)
         max_batch = self._decode_max_batch(context_length)
+        if self._limits.decode_uses_batched_token_budget:
+            # Ordinary decode schedules one token per request on each rank.
+            max_batch = min(max_batch, self._limits.max_num_batched_tokens)
         if max_batch == 0:
             return None
 
@@ -669,8 +673,8 @@ class AISCoreEnginePerfModel:
         return self._estimate_forward_pass_seconds(
             _synthetic_decode_by_rank(
                 batch_size,
-                _saturating_mul_u32(batch_size, context_length),
-                self._attention_dp_size,
+                context_length=context_length,
+                ranks=self._attention_dp_size,
             )
         )
 
@@ -834,13 +838,13 @@ def _synthetic_prefill_by_rank(tokens: int, ranks: int) -> list[ForwardPassMetri
 
 
 def _synthetic_decode_by_rank(
-    num_requests: int, kv_tokens: int, ranks: int
+    num_requests: int, *, context_length: int, ranks: int
 ) -> list[ForwardPassMetrics]:
-    """A pass in which every rank decodes ``num_requests`` over ``kv_tokens``."""
+    """A pass in which every rank carries the given decode batch."""
     return _same_on_every_rank(
         ScheduledRequestMetrics(
             num_decode_requests=num_requests,
-            sum_decode_kv_tokens=kv_tokens,
+            sum_decode_kv_tokens=_saturating_mul_u32(num_requests, context_length),
         ),
         ranks,
     )
