@@ -63,14 +63,18 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
 
     async def collect_traffic(self) -> Optional[TrafficObservation]:
         duration_s = self.config.throughput_adjustment_interval_seconds
+        m = self.metrics_state
+        # The completed count of an earlier pull does not describe this one.
+        m.completed_req = None
         result = await self._collect_metrics(f"{duration_s}s", scope="traffic")
         if result is None:
             return None
-        m = self.metrics_state
         m.ttft = result.ttft
         m.itl = result.itl
         m.num_req = result.num_req
         m.request_duration = result.request_duration
+        m.completed_req = result.completed_req
+        m.traffic_window_s = duration_s
         m.isl = result.isl
         m.osl = result.osl
         m.kv_hit_rate = result.kv_hit_rate
@@ -187,6 +191,13 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
             m.osl = self.prometheus_traffic_client.get_avg_output_sequence_tokens(
                 interval_str, context.model_name
             )
+            if self._reads_request_flow():
+                # For TickInput.request_flow; an unknown count leaves it unset.
+                m.completed_req = (
+                    self.prometheus_traffic_client.get_completed_request_count(
+                        interval_str, context.model_name
+                    )
+                )
         if scope != "accept_length":
             m.kv_hit_rate = self.prometheus_traffic_client.get_avg_kv_hit_rate(
                 interval_str, context.model_name, namespace=context.namespace
@@ -194,6 +205,14 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
         m.accept_length = self._query_accept_length(interval_str, context)
 
         return m
+
+    def _reads_request_flow(self) -> bool:
+        """A load gate that reads the request flow is on (the in-flight veto
+        or the scale-down spacing): only then is the completed count queried."""
+        return (
+            self.config.load_scale_down_min_completion_ratio is not None
+            or self.config.load_scale_down_spacing_request_factor > 0
+        )
 
     async def collect_accept_length(self, interval_str: str) -> Optional[float]:
         """Collect accept length without overlapping other Prometheus queries."""

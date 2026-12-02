@@ -32,12 +32,13 @@ use dynamo_scheduler::host::{
 use dynamo_slot_tracker::host::{LocalWorkerLoad, ReplicaWorkerPolicy};
 use tokio_util::sync::CancellationToken;
 
-use crate::discovery::RuntimeConfigWatch;
 use crate::kv_router::metrics::{
-    ActiveSequenceIngressMetrics, ROUTER_QUEUE_METRICS, RegistrationAvailabilityProvider,
-    RouterQueueMetricHandles, RouterRequestMetrics, WORKER_LOAD_METRICS,
+    ActiveSequenceIngressMetrics, ROUTER_QUEUE_METRICS, RouterQueueMetricHandles,
+    RouterRequestMetrics,
 };
-use crate::local_model::runtime_config::ModelRuntimeConfig;
+use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+use dynamo_state_sync::metrics::{RegistrationAvailabilityProvider, WORKER_LOAD_METRICS};
+use dynamo_state_sync::runtime_configs::RuntimeConfigWatch;
 
 /// Inputs the embedded backend needs from the router at construction.
 pub(crate) struct EmbeddedSelectionArgs {
@@ -60,7 +61,7 @@ pub(crate) struct EmbeddedSelectionArgs {
     pub ingress: Arc<dyn KvEventIngress>,
     /// Scheduler-owned load snapshots for the worker monitor's overload
     /// detection.
-    pub scheduler_load: crate::kv_router::routing_load::SchedulerLoadSender,
+    pub scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
     /// Endpoint whose event plane carries replica sync when
     /// `router_replica_sync` is set.
     pub endpoint: dynamo_runtime::component::Endpoint,
@@ -70,7 +71,7 @@ pub(crate) struct EmbeddedSelectionArgs {
     /// `SelectionPolicySource::resolve`).
     pub policy_factory: WorkerSelectionPolicyFactory,
     /// The partition's hint policies, resolved from router configuration.
-    pub hint_policies: dynamo_kv_router::plugins::hint_policy::HintPolicyFactory,
+    pub hint_policies: dynamo_kv_router::plugins::host::HintPolicyFactory,
 }
 
 fn record_queue_rejection(
@@ -181,7 +182,7 @@ pub(crate) struct EmbeddedSelection {
     /// Keeps the service (listeners, sweep, replica sync) alive for as long as
     /// the router holds the partition.
     service: Arc<SelectionService>,
-    _worker_registration: Arc<super::metrics::RouterWorkerRegistration>,
+    _worker_registration: Arc<dynamo_state_sync::metrics::RouterWorkerRegistration>,
     partition: SelectionPartition,
     affinity: OnceLock<crate::session_affinity::AffinityCoordinator>,
     worker_type: &'static str,
@@ -195,7 +196,7 @@ pub(crate) struct EmbeddedSelection {
 /// `SchedulerLoadSender`, which feeds `KvWorkerMonitor`, and its per-worker
 /// load to the frontend gauges.
 struct SenderLoadSink {
-    sender: crate::kv_router::routing_load::SchedulerLoadSender,
+    sender: dynamo_state_sync::load::SchedulerLoadSender,
     worker_type: &'static str,
 }
 
@@ -223,22 +224,24 @@ impl EmbeddedSelection {
         workers_with_configs: RuntimeConfigWatch,
         request_leases: Option<Arc<dyn dynamo_slot_tracker::host::ReplicaRequestLeaseObserver>>,
         cancellation_token: CancellationToken,
-    ) -> Result<(Self, crate::kv_router::sequence::ReplicaIngress)> {
+    ) -> Result<(Self, dynamo_state_sync::sequence::ReplicaIngress)> {
         let worker_registration =
-            super::metrics::RouterWorkerStatusMetrics::from_component(args.endpoint.component())
-                .watch_workers(
-                    workers_with_configs.clone(),
-                    args.metric_worker_type,
-                    cancellation_token.clone(),
-                    Some(args.registration_availability_provider),
-                );
+            dynamo_state_sync::metrics::RouterWorkerStatusMetrics::from_component(
+                args.endpoint.component(),
+            )
+            .watch_workers(
+                workers_with_configs.clone(),
+                args.metric_worker_type,
+                cancellation_token.clone(),
+                Some(args.registration_availability_provider),
+            );
         let worker_type = args.worker_role.unwrap_or(WorkerType::Aggregated);
         let key = embedded_partition_key(args.model_name.as_deref());
 
         // Replica sync rides the runtime event plane. Worker-origin completion
         // marks are consumed even when router-to-router replica sync is
         // disabled; only publishing is gated.
-        let (mut channels, replica_ingress) = crate::kv_router::sequence::host_replica_channels(
+        let (mut channels, replica_ingress) = dynamo_state_sync::sequence::host_replica_channels(
             &args.endpoint,
             args.router_id,
             args.kv_router_config.router_replica_sync,
@@ -360,7 +363,7 @@ impl EmbeddedSelection {
             tracing::warn!(%error, "embedded selection: initial membership reconcile failed");
         }
         tokio::spawn(reconciler.run(source, cancellation_token.child_token()));
-        crate::kv_router::sequence::start_scheduler_load_publisher(
+        crate::scheduler_load::start_scheduler_load_publisher(
             &args.endpoint,
             Arc::clone(&service),
             args.kv_router_config.router_replica_sync,
@@ -498,11 +501,32 @@ pub(crate) fn worker_request_from_runtime_config(
             }
         }
     }
+    // An engine the frontend dials directly names its own KV-event publishers,
+    // which the ZMQ ingress subscribes to per rank.
+    let kv_events_endpoints: HashMap<u32, String> = config
+        .runtime_data
+        .get(dynamo_model_card::local_model::runtime_config::DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY)
+        .and_then(serde_json::Value::as_object)
+        .map(|endpoints| {
+            endpoints
+                .iter()
+                .filter_map(|(rank, endpoint)| {
+                    Some((rank.parse().ok()?, endpoint.as_str()?.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let idempotent_stores = config
+        .runtime_data
+        .get(dynamo_model_card::local_model::runtime_config::DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY)
+        .and_then(serde_json::Value::as_bool);
     WorkerRequest {
         worker_id,
         model_name: key.model_name.clone(),
         routing_group: key.routing_group.clone(),
         endpoint: Some(format!("dyn://{worker_id}")),
+        kv_events_endpoints,
+        idempotent_stores,
         block_size: Some(block_size),
         data_parallel_start_rank: Some(dp_start),
         data_parallel_size: Some(dp_size),
@@ -514,6 +538,7 @@ pub(crate) fn worker_request_from_runtime_config(
                 .unwrap_or(DEFAULT_MAX_BATCHED_TOKENS),
         ),
         total_kv_blocks: config.total_kv_blocks,
+        cache_owner_capacity_blocks: config.cache_owner_capacity_blocks,
         stable_routing_id: config.stable_routing_id.clone(),
         is_eagle: Some(is_eagle),
         taints: config.taints().clone(),
@@ -587,6 +612,7 @@ mod tests {
             data_parallel_size: 2,
             max_num_batched_tokens: Some(8192),
             total_kv_blocks: Some(4096),
+            cache_owner_capacity_blocks: Some(1024),
             stable_routing_id: Some("worker-0".to_string()),
             ..ModelRuntimeConfig::default()
         };
@@ -613,6 +639,7 @@ mod tests {
         assert_eq!(request.data_parallel_size, Some(2));
         assert_eq!(request.max_num_batched_tokens, Some(8192));
         assert_eq!(request.total_kv_blocks, Some(4096));
+        assert_eq!(request.cache_owner_capacity_blocks, Some(1024));
         assert_eq!(request.stable_routing_id.as_deref(), Some("worker-0"));
         assert!(request.taints.contains("gpu=h100"));
         assert_eq!(request.router_hint_worker_type.as_deref(), Some("decode"));
@@ -637,11 +664,41 @@ mod tests {
     }
 
     #[test]
+    fn direct_kv_publishers_reach_the_catalog_record() {
+        let key = RoutingPartitionId::new("model", DEFAULT_ROUTING_GROUP);
+        let mut config = ModelRuntimeConfig {
+            data_parallel_size: 2,
+            ..ModelRuntimeConfig::default()
+        };
+        config.runtime_data.insert(
+            dynamo_model_card::local_model::runtime_config::DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY
+                .to_string(),
+            serde_json::json!({"0": "tcp://engine:5557", "1": "tcp://engine:5558"}),
+        );
+        let request = worker_request_from_runtime_config(7, &config, &key, 16, false);
+        assert_eq!(
+            request.kv_events_endpoints,
+            HashMap::from([
+                (0, "tcp://engine:5557".to_string()),
+                (1, "tcp://engine:5558".to_string())
+            ])
+        );
+        // Unsaid, the listener counts a remove per store.
+        assert_eq!(request.idempotent_stores, None);
+
+        config.runtime_data.insert(
+            dynamo_model_card::local_model::runtime_config::DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY
+                .to_string(),
+            true.into(),
+        );
+        let request = worker_request_from_runtime_config(7, &config, &key, 16, false);
+        assert_eq!(request.idempotent_stores, Some(true));
+    }
+
+    #[test]
     fn local_load_observation_sets_worker_gauges() {
         let sink = SenderLoadSink {
-            sender: crate::kv_router::routing_load::SchedulerLoadSender::disabled(
-                CancellationToken::new(),
-            ),
+            sender: dynamo_state_sync::load::SchedulerLoadSender::disabled(CancellationToken::new()),
             worker_type: "decode",
         };
         sink.observe_local_load(

@@ -4,17 +4,23 @@
 //! Tool-choice guided decoding policy for OpenAI chat requests.
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
+use crate::preprocessor::mistral_grammar::CallMode;
 use crate::preprocessor::structural_tag::{
-    SelectedStructuralTagBuilder, is_beam_parser, requires_native_tool_call_format,
+    ResolvedReasoningBoundary, SelectedStructuralTagBuilder, requires_native_tool_call_format,
 };
-use crate::preprocessor::{OpenAIPreprocessor, PreprocessedRequest, PromptReasoningPrefill};
-use crate::protocols::openai::chat_completions::NvCreateChatCompletionRequest;
-use crate::protocols::openai::common_ext::CommonExtProvider;
-use crate::protocols::openai::tools::{
+use crate::preprocessor::{OpenAIPreprocessor, PromptReasoningPrefill};
+use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+use dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::is_beam_parser;
+#[cfg(test)]
+use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
+use dynamo_frontend_protocols::openai::common_ext::CommonExtProvider;
+use dynamo_frontend_protocols::openai::tools::{
     ToolChoiceGuidance, get_tool_choice_guidance_from_tools, validate_openai_tool_choice,
 };
-use crate::protocols::openai::{GuidedToolConstraint, validate};
+use dynamo_frontend_protocols::openai::{GuidedToolConstraint, validate};
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 
 use dynamo_parsers::tool_calling::{ToolChoice, ToolDefinition};
 use dynamo_protocols::types::{
@@ -22,6 +28,7 @@ use dynamo_protocols::types::{
 };
 use dynamo_renderer::OAIChatLikeRequest;
 use dynamo_runtime::error::{DynamoError, ErrorType};
+use serde_json::Value;
 
 fn invalid_argument(message: impl Into<String>, public_message: Option<&str>) -> DynamoError {
     let mut error = DynamoError::builder()
@@ -69,7 +76,10 @@ impl OpenAIPreprocessor {
     /// retain the legacy JSON-schema fallback. Native marker-delimited forced
     /// formats cannot be represented by that fallback and remain on their
     /// prompt/parser best-effort path instead. Muse Spark Open forced choices
-    /// install its native ATEM structural tag without operator opt-in.
+    /// install its native ATEM structural tag without operator opt-in. The Unified
+    /// `mistral_4` family gets mistral-common's native-format grammar for forced
+    /// choices, for `auto` with tools, and for a JSON schema on the reply, as vLLM's
+    /// Mistral tool parser installs it.
     pub(super) fn apply_tool_choice_guided_decoding(
         &self,
         request: &NvCreateChatCompletionRequest,
@@ -164,6 +174,30 @@ impl OpenAIPreprocessor {
             GuidedToolConstraint::None
         };
 
+        // Present only when the Unified mistral_4 family serves this model. As vLLM's
+        // Mistral tool parser does, a JSON schema for the reply joins the Mistral
+        // grammar, so the backend sees lark for every request the grammar
+        // constrains and resolves them all to one structured-output backend. A
+        // forced choice may then answer with JSON instead of a call. Regex, choice,
+        // grammar and whitespace-pattern constraints keep their own path.
+        if let Some(grammar) = &self.mistral_tool_call_grammar
+            && !has_non_json_guided_decoding(request)
+            && let Some(reply_schema) = reply_json_schema(request)?
+        {
+            validate_openai_tool_choice(Some(tool_choice), Some(tools))
+                .map_err(|error| invalid_argument(error.to_string(), None))?;
+            let rendered = match mistral_call_mode(&parser_tool_choice, !tools.is_empty()) {
+                Some(mode) => grammar.render(
+                    mode,
+                    convert_tools(tools),
+                    request.inner.parallel_tool_calls.unwrap_or(true),
+                    Some(&reply_schema),
+                ),
+                None => grammar.render_json(&reply_schema),
+            };
+            return install_mistral_grammar(common_request, rendered);
+        }
+
         // Explicit guided decoding constrains assistant content and cannot be
         // composed with structural-tag tool calls.
         if !is_forced_tool_choice && has_explicit_guided_decoding {
@@ -230,10 +264,11 @@ impl OpenAIPreprocessor {
             }
         }
 
+        let tool_definitions = convert_tools(tools);
         if !self.is_beam()
             && self.apply_tool_choice_structural_tag(
                 &parser_tool_choice,
-                &convert_tools(tools),
+                &tool_definitions,
                 request.inner.parallel_tool_calls,
                 prompt_prefill.unified,
                 request.inner.response_format.as_ref(),
@@ -246,43 +281,79 @@ impl OpenAIPreprocessor {
         // If the structural-tag layer did not compose this response format with
         // auto tool calls, it remains the sole assistant-output constraint.
         if !is_forced_tool_choice && has_response_format_constraint {
-            if let Some((parser_name @ "gpt_oss", builder)) =
-                SelectedStructuralTagBuilder::for_unified_parser(
-                    self.tool_call_parser.as_deref(),
-                    self.runtime_config.reasoning_parser.as_deref(),
-                )
-            {
-                let schema = match request.inner.response_format.as_ref() {
-                    Some(ResponseFormat::JsonSchema { json_schema }) => {
-                        Cow::Borrowed(&json_schema.schema)
-                    }
-                    Some(ResponseFormat::JsonObject) => {
-                        Cow::Owned(serde_json::json!({"type": "object"}))
-                    }
-                    Some(ResponseFormat::Text) | None => return Ok(GuidedToolConstraint::None),
-                };
-                // GPT-OSS's engine reasoner does not defer a bare JSON grammar.
-                // The Harmony envelope owns reasoning even without tool-call tags.
-                if self.apply_structured_output_tag(
+            if let Some((parser_name, builder)) = SelectedStructuralTagBuilder::for_unified_parser(
+                self.tool_call_parser.as_deref(),
+                self.runtime_config.reasoning_parser.as_deref(),
+            ) {
+                let reasoning_boundary = self.effective_structural_tag_reasoning_boundary(
+                    Some(parser_name),
+                    common_request.require_reasoning,
+                );
+                if uses_standalone_structured_output_tag(
                     parser_name,
-                    builder,
-                    &schema,
                     prompt_prefill.unified,
-                    common_request,
-                )? {
-                    return Ok(GuidedToolConstraint::StructuralTag);
+                    reasoning_boundary,
+                    self.runtime_config.structural_tag.is_some(),
+                ) {
+                    if reasoning_boundary == ResolvedReasoningBoundary::StructuralTag
+                        && common_request.stop_conditions.max_thinking_tokens.is_some()
+                        && common_request.require_reasoning
+                        && self.uses_sglang_reasoning_gate()
+                    {
+                        return Err(invalid_argument(
+                            "thinking_token_budget is not supported with structured output when structural_tag.reasoning_boundary=structural_tag on SGLang",
+                            None,
+                        ));
+                    }
+                    let schema = match request.inner.response_format.as_ref() {
+                        Some(ResponseFormat::JsonSchema { json_schema }) => {
+                            Cow::Borrowed(&json_schema.schema)
+                        }
+                        Some(ResponseFormat::JsonObject) => {
+                            Cow::Owned(serde_json::json!({"type": "object"}))
+                        }
+                        Some(ResponseFormat::Text) | None => {
+                            return Ok(GuidedToolConstraint::None);
+                        }
+                    };
+                    if self.apply_structured_output_tag(
+                        parser_name,
+                        builder,
+                        &schema,
+                        prompt_prefill.unified,
+                        common_request,
+                    )? {
+                        if reasoning_boundary == ResolvedReasoningBoundary::StructuralTag {
+                            common_request.require_reasoning = false;
+                        }
+                        return Ok(GuidedToolConstraint::StructuralTag);
+                    }
                 }
             }
             return Ok(GuidedToolConstraint::None);
         }
 
-        let requires_native_format =
-            requires_native_tool_call_format(self.tool_call_parser.as_deref(), &parser_tool_choice)
-                || requires_native_tool_call_format(
-                    self.runtime_config.reasoning_parser.as_deref(),
-                    &parser_tool_choice,
-                );
-        if is_forced_tool_choice && requires_native_format {
+        // Present only when the Unified mistral_4 family serves this model.
+        if let Some(grammar) = &self.mistral_tool_call_grammar
+            && let Some(mode) = mistral_call_mode(&parser_tool_choice, !tool_definitions.is_empty())
+        {
+            let rendered = grammar.render(
+                mode,
+                tool_definitions,
+                request.inner.parallel_tool_calls.unwrap_or(true),
+                None,
+            );
+            return install_mistral_grammar(common_request, rendered);
+        }
+
+        if is_forced_tool_choice
+            && forced_choice_keeps_native_format(
+                self.tool_call_parser.as_deref(),
+                self.runtime_config.reasoning_parser.as_deref(),
+                self.unified_family(),
+                &parser_tool_choice,
+            )
+        {
             tracing::debug!(
                 tool_choice = ?parser_tool_choice,
                 "Structural tag was not applied and the parser uses a native tool-call format; using prompt/parser compatibility fallback"
@@ -380,9 +451,37 @@ impl OpenAIPreprocessor {
     }
 }
 
+/// Whether standalone `response_format` (`json_schema` / `json_object`, outside
+/// forced tool choice and composite auto-tools+structured-output tags) must be
+/// wrapped in a reasoning-aware structural tag.
+pub(crate) fn uses_standalone_structured_output_tag(
+    parser_name: &str,
+    starts_in_reasoning: bool,
+    reasoning_boundary: ResolvedReasoningBoundary,
+    structural_tag_enabled: bool,
+) -> bool {
+    match parser_name {
+        // GPT-OSS's engine reasoner does not defer a bare JSON grammar.
+        // The Harmony envelope owns reasoning even without tool-call tags.
+        "gpt_oss" => true,
+        // Kimi K3 opens `<|open|>think<|sep|>` in the prompt when thinking is
+        // enabled. On backends that compile structural tags without an engine-side
+        // reasoning gate (such as TRT-LLM with xgrammar), a bare JSON grammar forces
+        // token 0 inside the think block to `{`, suppressing reasoning and stalling
+        // streaming behind `awaiting_reasoning_boundary`. Wrap it in a reasoning-aware
+        // structural tag instead.
+        "kimi_k3" => {
+            structural_tag_enabled
+                && starts_in_reasoning
+                && reasoning_boundary == ResolvedReasoningBoundary::StructuralTag
+        }
+        _ => false,
+    }
+}
+
 /// Whether top-level `guided_*` fields install a grammar; mirrors
 /// `GuidedDecodingOptions::from_optional`.
-pub(super) fn has_explicit_guided_decoding(request: &NvCreateChatCompletionRequest) -> bool {
+pub(crate) fn has_explicit_guided_decoding(request: &NvCreateChatCompletionRequest) -> bool {
     request.common.guided_json.is_some()
         || request.common.guided_regex.is_some()
         || request
@@ -391,6 +490,80 @@ pub(super) fn has_explicit_guided_decoding(request: &NvCreateChatCompletionReque
             .as_ref()
             .is_some_and(|v| !v.is_empty())
         || request.common.guided_grammar.is_some()
+}
+
+/// Constraints the Mistral grammar does not carry, as vLLM's Mistral tool
+/// parser leaves them out of it: regex, choice, a grammar and a whitespace
+/// pattern.
+fn has_non_json_guided_decoding(request: &NvCreateChatCompletionRequest) -> bool {
+    let common = &request.common;
+    common.guided_regex.is_some()
+        || common.guided_choice.as_ref().is_some_and(|v| !v.is_empty())
+        || common.guided_grammar.is_some()
+        || common.guided_whitespace_pattern.is_some()
+}
+
+/// What vLLM's Mistral tool parser constrains a `json_object` reply to.
+static ANY_OBJECT_OR_ARRAY: LazyLock<Value> =
+    LazyLock::new(|| serde_json::json!({"anyOf": [{"type": "object"}, {"type": "array"}]}));
+
+/// The JSON schema a request sets for the reply, read as vLLM's Mistral tool
+/// parser reads it: `guided_json` first, parsed when sent as text, then
+/// `response_format`, where `json_object` allows any object or array.
+fn reply_json_schema(
+    request: &NvCreateChatCompletionRequest,
+) -> Result<Option<Cow<'_, Value>>, DynamoError> {
+    match &request.common.guided_json {
+        Some(Value::String(text)) => serde_json::from_str(text)
+            .map(|schema| Some(Cow::Owned(schema)))
+            .map_err(|error| invalid_argument(format!("invalid guided_json: {error}"), None)),
+        Some(schema) => Ok(Some(Cow::Borrowed(schema))),
+        None => Ok(match request.inner.response_format.as_ref() {
+            None | Some(ResponseFormat::Text) => None,
+            Some(ResponseFormat::JsonObject) => Some(Cow::Borrowed(&*ANY_OBJECT_OR_ARRAY)),
+            Some(ResponseFormat::JsonSchema { json_schema }) => {
+                Some(Cow::Borrowed(&json_schema.schema))
+            }
+        }),
+    }
+}
+
+/// The Mistral grammar's mode for a `tool_choice`, or `None` for `none` and for
+/// `auto` without tools.
+fn mistral_call_mode(tool_choice: &ToolChoice, has_tools: bool) -> Option<CallMode<'_>> {
+    match tool_choice {
+        ToolChoice::Named(name) => Some(CallMode::Named(name)),
+        ToolChoice::Required => Some(CallMode::Required),
+        ToolChoice::Auto if has_tools => Some(CallMode::Auto),
+        ToolChoice::Auto | ToolChoice::None => None,
+    }
+}
+
+/// Install a Mistral grammar as the request's only structured-output constraint.
+fn install_mistral_grammar(
+    common_request: &mut PreprocessedRequest,
+    grammar: String,
+) -> Result<GuidedToolConstraint, DynamoError> {
+    let guided = common_request
+        .sampling_options
+        .guided_decoding
+        .get_or_insert_default();
+    // The grammar carries any reply schema, and the backend takes one
+    // constraint kind per request.
+    guided.json = None;
+    guided.grammar = Some(grammar);
+    // The grammar owns whether a thought is allowed; apply it from the first token.
+    let Value::Object(extra_args) = common_request
+        .extra_args
+        .get_or_insert_with(|| Value::Object(Default::default()))
+    else {
+        return Err(DynamoError::builder()
+            .error_type(ErrorType::Internal)
+            .message("preprocessed extra_args must be an object")
+            .build());
+    };
+    extra_args.insert("reasoning_ended".to_string(), Value::Bool(true));
+    Ok(GuidedToolConstraint::None)
 }
 
 impl OpenAIPreprocessor {
@@ -568,7 +741,7 @@ fn beam_turn_structural_tag(
         PromptChannel, StructuralTagContext, StructuralTagSchemaMode, StructuralTagToolChoice,
     };
     let builder = dynamo_parsers_v2::structural_tag_builder_for_family(
-        crate::protocols::openai::chat_completions::unified_parser::BEAM_UNIFIED_FAMILY,
+        dynamo_model_card::parser_family::BEAM_UNIFIED_FAMILY,
     )?;
     let v2_tools: Vec<dynamo_parsers_v2::Tool> = tools
         .iter()
@@ -677,18 +850,38 @@ pub(crate) fn effective_tool_definitions(
         .map_err(|error| invalid_argument(error.to_string(), None))
 }
 
+/// [`guided_tool_constraint_for_model`] with the Unified family selected from the
+/// parser names alone.
+#[cfg(test)]
+pub(crate) fn guided_tool_constraint(
+    request: &NvCreateChatCompletionRequest,
+    tool_call_parser: Option<&str>,
+    reasoning_parser: Option<&str>,
+    uses_structural_tag: bool,
+) -> Result<GuidedToolConstraint, DynamoError> {
+    guided_tool_constraint_for_model(
+        request,
+        tool_call_parser,
+        reasoning_parser,
+        unified_parser::selected_family(tool_call_parser, reasoning_parser),
+        uses_structural_tag,
+    )
+}
+
 /// The guided-tool constraint a request implies, given what the structural-tag stage
-/// already decided.
+/// already decided and the Unified family that serves the model, which setup
+/// resolves with its tokenizer.
 ///
 /// Direct postprocessor callers and remote frontends use this compatibility helper
 /// when they did not run request preprocessing. The worker streaming path carries the
 /// enum returned by `apply_tool_choice_guided_decoding`; topology-B aggregation may
 /// reconstruct a structural-tag request as guided JSON, so its complete-output parser
 /// also checks the generated wire shape.
-pub(crate) fn guided_tool_constraint(
+pub(crate) fn guided_tool_constraint_for_model(
     request: &NvCreateChatCompletionRequest,
     tool_call_parser: Option<&str>,
     reasoning_parser: Option<&str>,
+    unified_family: Option<&str>,
     uses_structural_tag: bool,
 ) -> Result<GuidedToolConstraint, DynamoError> {
     if uses_structural_tag {
@@ -697,11 +890,11 @@ pub(crate) fn guided_tool_constraint(
     let tools = request
         .validated_effective_tools()
         .map_err(|error| invalid_argument(error.to_string(), None))?;
-    guided_tool_constraint_with_effective_tools(
+    effective_tools_constraint(
         request,
         tool_call_parser,
         reasoning_parser,
-        false,
+        unified_family,
         tools.as_ref(),
     )
 }
@@ -712,12 +905,29 @@ pub(crate) fn guided_tool_constraint_with_effective_tools(
     request: &NvCreateChatCompletionRequest,
     tool_call_parser: Option<&str>,
     reasoning_parser: Option<&str>,
+    unified_family: Option<&str>,
     uses_structural_tag: bool,
     tools: &[ChatCompletionTool],
 ) -> Result<GuidedToolConstraint, DynamoError> {
     if uses_structural_tag {
         return Ok(GuidedToolConstraint::StructuralTag);
     }
+    effective_tools_constraint(
+        request,
+        tool_call_parser,
+        reasoning_parser,
+        unified_family,
+        tools,
+    )
+}
+
+fn effective_tools_constraint(
+    request: &NvCreateChatCompletionRequest,
+    tool_call_parser: Option<&str>,
+    reasoning_parser: Option<&str>,
+    unified_family: Option<&str>,
+    tools: &[ChatCompletionTool],
+) -> Result<GuidedToolConstraint, DynamoError> {
     let tool_choice = request
         .inner
         .tool_choice
@@ -746,12 +956,15 @@ pub(crate) fn guided_tool_constraint_with_effective_tools(
         return Ok(GuidedToolConstraint::None);
     }
     let parser_tool_choice = convert_tool_choice(tool_choice);
-    // Kimi and Beam forced requests use native wire formats that generic JSON
-    // guidance cannot represent. Keep this compatibility path aligned with
-    // request preprocessing for either configured parser slot.
-    if requires_native_tool_call_format(tool_call_parser, &parser_tool_choice)
-        || requires_native_tool_call_format(reasoning_parser, &parser_tool_choice)
-    {
+    // Kimi, Beam and Unified Mistral forced requests use native wire formats that
+    // generic JSON guidance cannot represent. Keep this compatibility path aligned
+    // with request preprocessing.
+    if forced_choice_keeps_native_format(
+        tool_call_parser,
+        reasoning_parser,
+        unified_family,
+        &parser_tool_choice,
+    ) {
         return Ok(GuidedToolConstraint::None);
     }
     // Validate the forced choice against the actual tools the same way
@@ -769,15 +982,29 @@ pub(crate) fn guided_tool_constraint_with_effective_tools(
     }
 }
 
+/// Whether a forced choice keeps the model's native tool-call format instead of
+/// the generic JSON-schema fallback. Kimi and Beam are matched on either parser
+/// slot. The v1 Mistral parsers share the `mistral` name, so Mistral is matched on
+/// the model's Unified family.
+fn forced_choice_keeps_native_format(
+    tool_call_parser: Option<&str>,
+    reasoning_parser: Option<&str>,
+    unified_family: Option<&str>,
+    tool_choice: &ToolChoice,
+) -> bool {
+    requires_native_tool_call_format(tool_call_parser, tool_choice)
+        || requires_native_tool_call_format(reasoning_parser, tool_choice)
+        || (matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_))
+            && unified_family == Some(dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY))
+}
+
 /// Whether either configured parser selects the Muse Spark native grammar.
 pub(super) fn uses_muse_spark_parser(
     tool_call_parser: Option<&str>,
     reasoning_parser: Option<&str>,
 ) -> bool {
-    crate::protocols::openai::chat_completions::unified_parser::configured_family(
-        tool_call_parser,
-        reasoning_parser,
-    ) == Some("muse_spark")
+    dynamo_model_card::parser_family::configured_family(tool_call_parser, reasoning_parser)
+        == Some("muse_spark")
 }
 
 /// Map a forced `tool_choice` onto the guided-JSON parser constraint for its grammar.
@@ -802,10 +1029,13 @@ mod tests {
     use std::{path::PathBuf, sync::Arc};
 
     use super::*;
-    use crate::local_model::runtime_config::StructuralTagMode;
-    use crate::model_card::ModelDeploymentCard;
-    use crate::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_model_card::local_model::runtime_config::{
+        LLGUIDANCE_LARK_GRAMMAR_RUNTIME_KEY, StructuralTagMode,
+    };
+    use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_protocols::types::{ChatCompletionNamedToolChoice, FunctionName};
+    use dynamo_runtime::config::environment_names::llm as env_llm;
     use serde_json::{Value, json};
 
     fn request(extra: Value) -> NvCreateChatCompletionRequest {
@@ -843,7 +1073,7 @@ mod tests {
             .join("tests/data/sample-models/mock-llama-3.1-8b-instruct");
         let mut mdc = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
         mdc.runtime_config.structural_tag = (mode == StructuralTagMode::On)
-            .then(crate::local_model::runtime_config::StructuralTagConfig::default);
+            .then(dynamo_model_card::local_model::runtime_config::StructuralTagConfig::default);
         mdc.runtime_config.tool_call_parser = Some(parser.to_string());
         OpenAIPreprocessor::new(mdc).unwrap()
     }
@@ -929,6 +1159,196 @@ mod tests {
                 .unwrap(),
             GuidedToolConstraint::StructuralTag
         );
+    }
+
+    #[test]
+    fn kimi_k3_response_format_wraps_reasoning_on_non_gating_backend() {
+        for format in [
+            json!({"type":"json_object"}),
+            json!({"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"]}}}),
+        ] {
+            let schema = format
+                .pointer("/json_schema/schema")
+                .cloned()
+                .unwrap_or(json!({"type":"object"}));
+            for (mode, choice) in [
+                (StructuralTagMode::On, "auto"),
+                (StructuralTagMode::On, "none"),
+                (StructuralTagMode::Off, "auto"),
+                (StructuralTagMode::Off, "none"),
+            ] {
+                let preprocessor = preprocessor("kimi_k3", mode);
+                let request = request(json!({"response_format": format, "tool_choice": choice}));
+
+                let mut common = preprocessed_request();
+                common
+                    .sampling_options
+                    .guided_decoding
+                    .get_or_insert_default()
+                    .json = Some(schema.clone());
+                let constraint = preprocessor
+                    .apply_tool_choice_guided_decoding(&request, &mut common, true)
+                    .unwrap();
+                if mode == StructuralTagMode::On {
+                    assert_eq!(constraint, GuidedToolConstraint::StructuralTag);
+                    assert!(constraint.frames_structured_answer());
+                    let guided = common.sampling_options.guided_decoding.unwrap();
+                    assert!(guided.json.is_none());
+                    let encoded = guided
+                        .structural_tag
+                        .expect("kimi_k3 structural_tag")
+                        .to_string();
+                    assert!(encoded.contains("<|close|>think<|sep|>"), "{encoded}");
+                    assert!(
+                        encoded.contains(&serde_json::to_string(&schema).unwrap()),
+                        "{encoded}"
+                    );
+                } else {
+                    assert_eq!(constraint, GuidedToolConstraint::None);
+                    let guided = common.sampling_options.guided_decoding.unwrap();
+                    assert_eq!(guided.json, Some(schema.clone()));
+                    assert!(guided.structural_tag.is_none());
+                }
+
+                let mut common_no_think = preprocessed_request();
+                common_no_think
+                    .sampling_options
+                    .guided_decoding
+                    .get_or_insert_default()
+                    .json = Some(schema.clone());
+                let constraint = preprocessor
+                    .apply_tool_choice_guided_decoding(&request, &mut common_no_think, false)
+                    .unwrap();
+                assert_eq!(constraint, GuidedToolConstraint::None);
+                let guided = common_no_think.sampling_options.guided_decoding.unwrap();
+                assert_eq!(guided.json, Some(schema.clone()));
+                assert!(guided.structural_tag.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn kimi_k3_response_format_preserves_backend_reasoning_gate() {
+        use dynamo_model_card::local_model::runtime_config::{
+            TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+            TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+        };
+
+        let schema = json!({"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"]});
+        let req = request(json!({
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "answer", "schema": schema}
+            }
+        }));
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/sample-models/mock-llama-3.1-8b-instruct");
+
+        let mut mdc_vllm = ModelDeploymentCard::load_from_disk(&model_path, None).unwrap();
+        mdc_vllm.runtime_config.tool_call_parser = Some("kimi_k3".to_string());
+        mdc_vllm.runtime_config.reasoning_parser = Some("kimi_k3".to_string());
+        mdc_vllm.runtime_config.structural_tag = Some(Default::default());
+        mdc_vllm
+            .runtime_config
+            .set_engine_specific(
+                TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+                true,
+            )
+            .unwrap();
+        let preprocessor_vllm = OpenAIPreprocessor::new(mdc_vllm).unwrap();
+        let mut common_vllm = preprocessed_request();
+        common_vllm
+            .sampling_options
+            .guided_decoding
+            .get_or_insert_default()
+            .json = Some(schema.clone());
+        let constraint = preprocessor_vllm
+            .apply_tool_choice_guided_decoding(&req, &mut common_vllm, true)
+            .unwrap();
+        assert_eq!(constraint, GuidedToolConstraint::None);
+        let guided = common_vllm.sampling_options.guided_decoding.unwrap();
+        assert_eq!(guided.json, Some(schema.clone()));
+        assert!(guided.structural_tag.is_none());
+
+        let mut mdc_sglang = ModelDeploymentCard::load_from_disk(&model_path, None).unwrap();
+        mdc_sglang.runtime_config.tool_call_parser = Some("kimi_k3".to_string());
+        mdc_sglang.runtime_config.reasoning_parser = Some("kimi_k3".to_string());
+        mdc_sglang.runtime_config.structural_tag = Some(Default::default());
+        mdc_sglang
+            .runtime_config
+            .set_engine_specific(TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, true)
+            .unwrap();
+        let preprocessor_sglang = OpenAIPreprocessor::new(mdc_sglang).unwrap();
+        let mut common_sglang = preprocessed_request();
+        common_sglang.require_reasoning = true;
+        common_sglang
+            .sampling_options
+            .guided_decoding
+            .get_or_insert_default()
+            .json = Some(schema.clone());
+        let constraint = preprocessor_sglang
+            .apply_tool_choice_guided_decoding(&req, &mut common_sglang, true)
+            .unwrap();
+        assert_eq!(constraint, GuidedToolConstraint::None);
+        let guided = common_sglang.sampling_options.guided_decoding.unwrap();
+        assert_eq!(guided.json, Some(schema));
+        assert!(guided.structural_tag.is_none());
+    }
+
+    #[test]
+    fn kimi_k3_response_format_rejects_sglang_thinking_budget_when_boundary_is_structural_tag() {
+        use dynamo_model_card::local_model::runtime_config::{
+            StructuralTagConfig, StructuralTagReasoningBoundary,
+            TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+        };
+
+        let schema = json!({"type": "object"});
+        let req = request(json!({
+            "response_format": {"type": "json_object"}
+        }));
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/sample-models/mock-llama-3.1-8b-instruct");
+        let mut mdc = ModelDeploymentCard::load_from_disk(&model_path, None).unwrap();
+        mdc.runtime_config.tool_call_parser = Some("kimi_k3".to_string());
+        mdc.runtime_config.reasoning_parser = Some("kimi_k3".to_string());
+        mdc.runtime_config.structural_tag = Some(StructuralTagConfig {
+            reasoning_boundary: StructuralTagReasoningBoundary::StructuralTag,
+            ..Default::default()
+        });
+        mdc.runtime_config
+            .set_engine_specific(TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, true)
+            .unwrap();
+        let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+
+        let mut budgeted = preprocessed_request();
+        budgeted.require_reasoning = true;
+        budgeted.stop_conditions.max_thinking_tokens = Some(32);
+        budgeted
+            .sampling_options
+            .guided_decoding
+            .get_or_insert_default()
+            .json = Some(schema.clone());
+        let err = preprocessor
+            .apply_tool_choice_guided_decoding(&req, &mut budgeted, true)
+            .expect_err("budgeted SGLang request with structural_tag boundary must be rejected");
+        assert_eq!(
+            err.error_type(),
+            dynamo_runtime::error::ErrorType::InvalidArgument
+        );
+        assert!(err.to_string().contains("thinking_token_budget"), "{err}");
+
+        let mut unbudgeted = preprocessed_request();
+        unbudgeted.require_reasoning = true;
+        unbudgeted
+            .sampling_options
+            .guided_decoding
+            .get_or_insert_default()
+            .json = Some(schema);
+        let constraint = preprocessor
+            .apply_tool_choice_guided_decoding(&req, &mut unbudgeted, true)
+            .unwrap();
+        assert_eq!(constraint, GuidedToolConstraint::StructuralTag);
+        assert!(!unbudgeted.require_reasoning);
     }
 
     #[test]
@@ -1243,7 +1663,7 @@ mod tests {
         tool_parser: Option<&str>,
         reasoning_parser: Option<&str>,
     ) -> std::sync::Arc<OpenAIPreprocessor> {
-        let mut mdc = crate::model_card::ModelDeploymentCard::load_from_disk(
+        let mut mdc = dynamo_model_card::model_card::ModelDeploymentCard::load_from_disk(
             "tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
         )
@@ -1455,7 +1875,7 @@ mod tests {
             "tool_choice": {"type": "function", "function": {"name": "get_weather"}}
         }));
         for parser in ["muse_spark", "hermes"] {
-            let mut mdc = crate::model_card::ModelDeploymentCard::load_from_disk(
+            let mut mdc = dynamo_model_card::model_card::ModelDeploymentCard::load_from_disk(
                 "tests/data/sample-models/mock-llama-3.1-8b-instruct",
                 None,
             )
@@ -1489,7 +1909,7 @@ mod tests {
 
     #[test]
     fn muse_spark_named_responses_prompt_keeps_qualified_name_and_full_schema() {
-        let response: crate::protocols::openai::responses::NvCreateResponse = serde_json::from_value(json!({
+        let response: dynamo_frontend_protocols::openai::responses::NvCreateResponse = serde_json::from_value(json!({
             "model": "test-model", "input": "Get the weather",
             "tools": [{"type": "namespace", "name": "weather", "defer_loading": true, "tools": [
                 {"type": "function", "name": "get_weather", "parameters": {"type": "object", "properties": {"location": {"type": "string"}}, "required": ["location"]}},
@@ -1503,7 +1923,7 @@ mod tests {
         let dynamo_renderer::PromptFormatter::OAI(formatter) =
             dynamo_renderer::PromptFormatter::from_parts(template, Default::default(), false)
                 .unwrap();
-        let mut mdc = crate::model_card::ModelDeploymentCard::load_from_disk(
+        let mut mdc = dynamo_model_card::model_card::ModelDeploymentCard::load_from_disk(
             "tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
         )
@@ -1529,7 +1949,7 @@ mod tests {
         let dynamo_renderer::PromptFormatter::OAI(formatter) =
             dynamo_renderer::PromptFormatter::from_parts(template, Default::default(), false)
                 .unwrap();
-        let mut mdc = crate::model_card::ModelDeploymentCard::load_from_disk(
+        let mut mdc = dynamo_model_card::model_card::ModelDeploymentCard::load_from_disk(
             "tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
         )
@@ -1571,13 +1991,15 @@ mod tests {
 
     #[test]
     fn muse_spark_named_deferred_chat_prompt_includes_parameter_schema() {
-        let source = include_str!("../../tests/data/muse_spark_open_deferred_tools.jinja");
+        let source = include_str!(
+            "../../../frontend-protocols/tests/data/muse_spark_open_deferred_tools.jinja"
+        );
         let template = serde_json::from_value(json!({"chat_template": source})).unwrap();
         let dynamo_renderer::PromptFormatter::OAI(formatter) =
             dynamo_renderer::PromptFormatter::from_parts(template, Default::default(), false)
                 .unwrap();
         for parser in ["muse_spark", "muse_spark_open"] {
-            let mut mdc = crate::model_card::ModelDeploymentCard::load_from_disk(
+            let mut mdc = dynamo_model_card::model_card::ModelDeploymentCard::load_from_disk(
                 "tests/data/sample-models/mock-llama-3.1-8b-instruct",
                 None,
             )
@@ -2577,6 +2999,391 @@ mod tests {
                 GuidedToolConstraint::None,
                 "K3 forced choices use native XTML rather than guided JSON"
             );
+        }
+    }
+
+    fn mistral_preprocessor(llguidance_lark_grammar: bool) -> Arc<OpenAIPreprocessor> {
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/sample-models/mock-mistral-tekken");
+        let mut mdc = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
+        mdc.model_type = dynamo_model_card::model_type::ModelType::Chat;
+        mdc.runtime_config.tool_call_parser = Some("mistral".to_string());
+        mdc.runtime_config.reasoning_parser = Some("mistral".to_string());
+        if llguidance_lark_grammar {
+            mdc.runtime_config
+                .set_engine_specific(LLGUIDANCE_LARK_GRAMMAR_RUNTIME_KEY, true)
+                .unwrap();
+        }
+        OpenAIPreprocessor::new(mdc).unwrap()
+    }
+
+    #[test]
+    fn unified_mistral_forced_choices_install_the_native_grammar() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::unified_mistral_forced_choices_install_the_native_grammar"
+            ),
+            &[],
+        ) {
+            return;
+        }
+        let preprocessor = mistral_preprocessor(true);
+        for (tool_choice, name) in [
+            (json!("required"), "/.+/"),
+            (
+                json!({"type": "function", "function": {"name": "get_weather"}}),
+                "\"get_weather\"",
+            ),
+        ] {
+            let request = request(json!({"tools": tools(), "tool_choice": tool_choice}));
+            let mut common_request = preprocessed_request();
+
+            let applied = preprocessor
+                .apply_tool_choice_guided_decoding(&request, &mut common_request, false)
+                .unwrap();
+
+            assert_eq!(applied, GuidedToolConstraint::None);
+            let guided = common_request.sampling_options.guided_decoding.unwrap();
+            assert!(guided.json.is_none());
+            let grammar = guided.grammar.unwrap();
+            assert!(
+                grammar.starts_with("start: body\nbody: think? fcalls\n")
+                    && grammar.contains(&format!("(<[9]> SAFE_WS? {name} <[32]>")),
+                "{grammar}"
+            );
+            assert_eq!(common_request.extra_args.unwrap()["reasoning_ended"], true);
+            assert_eq!(
+                guided_tool_constraint(&request, Some("mistral"), Some("mistral"), false).unwrap(),
+                GuidedToolConstraint::None
+            );
+        }
+
+        // A backend without llguidance lark grammars gets no grammar and keeps
+        // native parsing instead of the JSON schema the parser cannot read.
+        let request = request(json!({"tools": tools(), "tool_choice": "required"}));
+        let mut common_request = preprocessed_request();
+        let applied = mistral_preprocessor(false)
+            .apply_tool_choice_guided_decoding(&request, &mut common_request, false)
+            .unwrap();
+        assert_eq!(applied, GuidedToolConstraint::None);
+        assert!(common_request.sampling_options.guided_decoding.is_none());
+    }
+
+    /// vLLM's Mistral tool parser constrains `auto` with the same grammar, so call arguments
+    /// stay JSON objects.
+    #[test]
+    fn unified_mistral_auto_with_tools_installs_the_native_grammar() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::unified_mistral_auto_with_tools_installs_the_native_grammar"
+            ),
+            &[],
+        ) {
+            return;
+        }
+        let preprocessor = mistral_preprocessor(true);
+        for extra in [
+            json!({"tools": tools(), "tool_choice": "auto"}),
+            json!({"tools": tools()}),
+        ] {
+            let request = request(extra);
+            let mut common_request = preprocessed_request();
+
+            let applied = preprocessor
+                .apply_tool_choice_guided_decoding(&request, &mut common_request, false)
+                .unwrap();
+
+            assert_eq!(applied, GuidedToolConstraint::None);
+            let guided = common_request.sampling_options.guided_decoding.unwrap();
+            assert!(guided.json.is_none());
+            let expected = preprocessor.mistral_tool_call_grammar.unwrap().render(
+                CallMode::Auto,
+                convert_tools(request.inner.tools.as_deref().unwrap()),
+                true,
+                None,
+            );
+            assert_eq!(guided.grammar.unwrap(), expected);
+            assert_eq!(common_request.extra_args.unwrap()["reasoning_ended"], true);
+        }
+    }
+
+    /// Requests without tools or a reply schema, `none` without one, and
+    /// constraints the grammar does not carry get no grammar.
+    #[test]
+    fn unified_mistral_leaves_unconstrained_requests_alone() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::unified_mistral_leaves_unconstrained_requests_alone"
+            ),
+            &[],
+        ) {
+            return;
+        }
+        let preprocessor = mistral_preprocessor(true);
+        for extra in [
+            json!({}),
+            json!({"tools": tools(), "tool_choice": "none"}),
+            json!({"tools": tools(), "guided_regex": "[a-z]+"}),
+            json!({
+                "tools": tools(),
+                "guided_json": {"type": "object"},
+                "guided_whitespace_pattern": " "
+            }),
+        ] {
+            let request = request(extra.clone());
+            let mut common_request = preprocessed_request();
+            preprocessor
+                .apply_tool_choice_guided_decoding(&request, &mut common_request, false)
+                .unwrap();
+            assert!(
+                common_request
+                    .sampling_options
+                    .guided_decoding
+                    .and_then(|guided| guided.grammar)
+                    .is_none(),
+                "{extra}"
+            );
+            assert!(common_request.extra_args.is_none(), "{extra}");
+        }
+
+        let request = request(json!({"tools": tools(), "tool_choice": "auto"}));
+        let mut common_request = preprocessed_request();
+        mistral_preprocessor(false)
+            .apply_tool_choice_guided_decoding(&request, &mut common_request, false)
+            .unwrap();
+        assert!(common_request.sampling_options.guided_decoding.is_none());
+    }
+
+    /// `guided_json` as preprocessing sets it from the request's reply schema.
+    fn guided_json(
+        schema: &Value,
+    ) -> Option<dynamo_frontend_protocols::worker::GuidedDecodingOptions> {
+        dynamo_frontend_protocols::worker::GuidedDecodingOptions::from_optional(
+            Some(schema.clone()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// A JSON schema for the reply joins the Mistral grammar, as vLLM's Mistral
+    /// tool parser folds it, instead of reaching the backend as a separate `guided_json`.
+    #[test]
+    fn unified_mistral_folds_reply_schemas_into_the_grammar() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::unified_mistral_folds_reply_schemas_into_the_grammar"
+            ),
+            &[],
+        ) {
+            return;
+        }
+        let preprocessor = mistral_preprocessor(true);
+        let grammar = preprocessor.mistral_tool_call_grammar.unwrap();
+        let event = json!({"type": "object", "properties": {"name": {"type": "string"}}});
+        let schema_format = json!({
+            "type": "json_schema",
+            "json_schema": {"name": "event", "schema": event}
+        });
+        let tool_definitions = convert_tools(
+            request(json!({"tools": tools()}))
+                .inner
+                .tools
+                .as_deref()
+                .unwrap(),
+        );
+        for (extra, expected) in [
+            (
+                json!({"response_format": schema_format}),
+                grammar.render_json(&event),
+            ),
+            (
+                json!({"response_format": {"type": "json_object"}}),
+                grammar.render_json(&ANY_OBJECT_OR_ARRAY),
+            ),
+            (
+                json!({"tools": tools(), "guided_json": event.to_string()}),
+                grammar.render(CallMode::Auto, tool_definitions.clone(), true, Some(&event)),
+            ),
+            (
+                json!({"tools": tools(), "tool_choice": "required", "response_format": schema_format}),
+                grammar.render(
+                    CallMode::Required,
+                    tool_definitions.clone(),
+                    true,
+                    Some(&event),
+                ),
+            ),
+            (
+                json!({
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {"name": "anything", "schema": {}}
+                    }
+                }),
+                grammar.render_json(&json!({})),
+            ),
+        ] {
+            let request = request(extra.clone());
+            let mut common_request = preprocessed_request();
+            common_request.sampling_options.guided_decoding = guided_json(&event);
+
+            let applied = preprocessor
+                .apply_tool_choice_guided_decoding(&request, &mut common_request, false)
+                .unwrap();
+
+            assert_eq!(applied, GuidedToolConstraint::None, "{extra}");
+            let guided = common_request.sampling_options.guided_decoding.unwrap();
+            assert!(guided.json.is_none(), "{extra}");
+            assert_eq!(
+                guided.grammar.as_deref(),
+                Some(expected.as_str()),
+                "{extra}"
+            );
+            assert_eq!(
+                common_request.extra_args.unwrap()["reasoning_ended"],
+                true,
+                "{extra}"
+            );
+        }
+
+        // A forced choice still rejects explicit guided decoding.
+        let forced = request(json!({
+            "tools": tools(),
+            "tool_choice": "required",
+            "guided_json": event
+        }));
+        let error = preprocessor
+            .apply_tool_choice_guided_decoding(&forced, &mut preprocessed_request(), false)
+            .unwrap_err();
+        assert_eq!(error.error_type(), ErrorType::InvalidArgument);
+
+        // A whitespace pattern keeps the forced call's grammar without a reply
+        // schema.
+        let forced = request(json!({
+            "tools": tools(),
+            "tool_choice": "required",
+            "guided_whitespace_pattern": " "
+        }));
+        let mut common_request = preprocessed_request();
+        preprocessor
+            .apply_tool_choice_guided_decoding(&forced, &mut common_request, false)
+            .unwrap();
+        assert_eq!(
+            common_request
+                .sampling_options
+                .guided_decoding
+                .unwrap()
+                .grammar,
+            Some(grammar.render(CallMode::Required, tool_definitions, true, None))
+        );
+
+        // A backend without llguidance lark grammars keeps the reply schema as
+        // `guided_json`.
+        let auto = request(json!({"tools": tools(), "response_format": schema_format}));
+        let mut common_request = preprocessed_request();
+        common_request.sampling_options.guided_decoding = guided_json(&event);
+        mistral_preprocessor(false)
+            .apply_tool_choice_guided_decoding(&auto, &mut common_request, false)
+            .unwrap();
+        let guided = common_request.sampling_options.guided_decoding.unwrap();
+        assert_eq!(guided.json, Some(event));
+        assert!(guided.grammar.is_none());
+    }
+
+    /// `mistral` also names the v1 parsers, which keep the JSON-schema fallback.
+    #[test]
+    fn v1_mistral_forced_choices_keep_the_json_schema_fallback() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::v1_mistral_forced_choices_keep_the_json_schema_fallback"
+            ),
+            &[(env_llm::DYN_PARSER_VERSION, "1")],
+        ) {
+            return;
+        }
+        let preprocessor = mistral_preprocessor(true);
+        let request = request(json!({"tools": tools(), "tool_choice": "required"}));
+        let mut common_request = preprocessed_request();
+
+        let applied = preprocessor
+            .apply_tool_choice_guided_decoding(&request, &mut common_request, false)
+            .unwrap();
+
+        assert_eq!(applied, GuidedToolConstraint::GuidedJsonRequired);
+        let guided = common_request.sampling_options.guided_decoding.unwrap();
+        assert!(guided.json.is_some() && guided.grammar.is_none());
+        assert!(common_request.extra_args.is_none());
+        assert_eq!(
+            guided_tool_constraint(&request, Some("mistral"), Some("mistral"), false).unwrap(),
+            GuidedToolConstraint::GuidedJsonRequired
+        );
+
+        let auto = self::request(json!({"tools": tools(), "tool_choice": "auto"}));
+        let mut common_request = preprocessed_request();
+        preprocessor
+            .apply_tool_choice_guided_decoding(&auto, &mut common_request, false)
+            .unwrap();
+        assert!(common_request.sampling_options.guided_decoding.is_none());
+    }
+
+    #[test]
+    fn test_tool_choice_conversion_preserves_request_level_parser_policy() {
+        use dynamo_frontend_protocols::anthropic::types::AnthropicCreateMessageRequest;
+
+        for (label, tool_choice, parsing_enabled) in [
+            ("auto", serde_json::json!({"type": "auto"}), true),
+            ("any", serde_json::json!({"type": "any"}), true),
+            (
+                "named",
+                serde_json::json!({"type": "tool", "name": "get_weather"}),
+                true,
+            ),
+            ("none", serde_json::json!({"type": "none"}), false),
+        ] {
+            let req: AnthropicCreateMessageRequest = serde_json::from_value(serde_json::json!({
+                "model": "test-model",
+                "max_tokens": 100,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tools": [{
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "input_schema": {"type": "object"}
+                }],
+                "tool_choice": tool_choice
+            }))
+            .unwrap();
+
+            let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
+            assert_eq!(
+                chat_req.inner.tools.as_ref().map(Vec::len),
+                Some(1),
+                "{label} must preserve tools"
+            );
+            assert_eq!(
+                crate::preprocessor::OpenAIPreprocessor::tool_call_parsing_enabled(&chat_req),
+                parsing_enabled,
+                "unexpected parser policy for Anthropic {label}"
+            );
+
+            match (label, chat_req.inner.tool_choice.as_ref()) {
+                ("auto", Some(ChatCompletionToolChoiceOption::Auto))
+                | ("any", Some(ChatCompletionToolChoiceOption::Required))
+                | ("none", Some(ChatCompletionToolChoiceOption::None)) => {}
+                ("named", Some(ChatCompletionToolChoiceOption::Named(named))) => {
+                    assert_eq!(named.function.name, "get_weather");
+                }
+                (_, actual) => panic!("unexpected converted tool choice for {label}: {actual:?}"),
+            }
         }
     }
 }

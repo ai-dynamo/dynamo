@@ -14,13 +14,11 @@ use super::{
     AffinityCoordinator, AffinityTarget, Hold, affinity_id, coordinator::ReplicaApplyOutcome,
     explicit_target, subagent_group_affinity_id, to_table,
 };
-use crate::{
-    preprocessor::PreprocessedRequest,
-    protocols::common::{
-        extensions::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
-        preprocessor::RoutingHints,
-        timing::RequestPhase,
-    },
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_frontend_protocols::{
+    nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
+    request_state::tracker::RequestPhase,
+    worker::preprocessor::RoutingHints,
 };
 use dynamo_session_affinity::host::MAX_SESSION_AFFINITY_ID_BYTES;
 
