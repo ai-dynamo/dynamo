@@ -6,13 +6,13 @@
 use async_trait::async_trait;
 use base64::Engine as _;
 use dynamo_backend_common::DynamoError;
-use dynamo_llm::protocols::openai::embeddings::{
+use dynamo_backend_common::error::invalid_argument;
+use dynamo_frontend_protocols::openai::embeddings::{
     NvCreateEmbeddingRequest, NvCreateEmbeddingResponse,
 };
 use dynamo_protocols::types::{
     CreateEmbeddingResponse, Embedding, EmbeddingInput, EmbeddingUsage, EmbeddingVector,
 };
-use dynamo_sidecar_common::invalid_argument;
 use serde_json::Value;
 
 use super::{

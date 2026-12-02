@@ -14,27 +14,27 @@ use pyo3::{
 };
 use pyo3_async_runtimes::TaskLocals;
 
+use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_kv_indexer::host::ApproximateCachePolicyKind as RsApproximateCachePolicyKind;
 use dynamo_kv_router::config::{
     KvRouterConfig as RsKvRouterConfig, apply_deprecated_overlap_score_weight_override,
 };
 use dynamo_llm::admission_gate::WorkerAdmissionGate;
-use dynamo_llm::discovery::LoadThresholdConfig as RsLoadThresholdConfig;
 use dynamo_llm::entrypoint::EngineConfig as RsEngineConfig;
-use dynamo_llm::entrypoint::RouterConfig as RsRouterConfig;
 use dynamo_llm::entrypoint::input::Input;
 use dynamo_llm::entrypoint::{ChatEngineFactoryCallback, HttpFrontend, PrefillRoutedEngine};
-use dynamo_llm::frontend_config::{
+use dynamo_llm::mocker::make_mocker_engine;
+use dynamo_llm::session_affinity::SessionAffinityMode as RsSessionAffinityMode;
+use dynamo_model_card::frontend_config::{
     ChatTemplateDefaults, FrontendApiConfig, MediaRejectionConfig, MetricsConfig,
 };
-use dynamo_llm::local_model::DEFAULT_HTTP_PORT;
-use dynamo_llm::local_model::runtime_config::TokenizerBackend;
-use dynamo_llm::local_model::{LocalModel, LocalModelBuilder};
-use dynamo_llm::mocker::make_mocker_engine;
-use dynamo_llm::model_card::ModelDeploymentCard as RsModelDeploymentCard;
-use dynamo_llm::reasoning_field::ReasoningField;
-use dynamo_llm::session_affinity::SessionAffinityMode as RsSessionAffinityMode;
-use dynamo_llm::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
+use dynamo_model_card::local_model::DEFAULT_HTTP_PORT;
+use dynamo_model_card::local_model::runtime_config::TokenizerBackend;
+use dynamo_model_card::local_model::{LocalModel, LocalModelBuilder};
+use dynamo_model_card::model_card::ModelDeploymentCard as RsModelDeploymentCard;
+use dynamo_model_card::reasoning_field::ReasoningField;
+use dynamo_model_card::router_config::LoadThresholdConfig as RsLoadThresholdConfig;
+use dynamo_model_card::router_config::RouterConfig as RsRouterConfig;
 use dynamo_scheduler::host::{
     RouterPrefillLoadModel as RsRouterPrefillLoadModel,
     TrackingHashAlgorithm as RsTrackingHashAlgorithm,
@@ -988,7 +988,7 @@ pub fn run_input<'p>(
 }
 
 fn validate_router_plugin_input(
-    plugins: &dynamo_kv_router::plugins::RouterPlugins,
+    plugins: &dynamo_kv_router::plugins::host::RouterPlugins,
     input: &Input,
     is_kv_routing: bool,
 ) -> Result<(), &'static str> {
@@ -1013,7 +1013,7 @@ where
 #[cfg(test)]
 mod plugin_input_tests {
     use super::*;
-    use dynamo_kv_router::plugins::RouterPlugins;
+    use dynamo_kv_router::plugins::host::RouterPlugins;
 
     #[test]
     fn resolved_builtin_supports_stock_inputs_and_routing_modes() {
