@@ -383,7 +383,7 @@ mod tests {
                     async { Ok(decode) },
                     context,
                     PrefillNeed::None,
-                    Arc::new(Controller::default()),
+                    Some(Arc::new(Controller::default())),
                 )
                 .await
             {

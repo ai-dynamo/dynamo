@@ -82,10 +82,12 @@ pub trait PrefillEndpointProvider: Send + Sync {
     ) -> anyhow::Result<Arc<KvRouter>>;
 }
 
-/// A provider for tests that knows no worker: every lookup answers as for an endpoint without
-/// runtime configs, and the `KvRouter` has no shared cache and no LoRA policy.
+/// A test provider backed by the endpoint runtime-config watch, without shared cache or LoRA.
 #[cfg(test)]
-pub(crate) struct TestEndpointProvider;
+#[derive(Default)]
+pub(crate) struct TestEndpointProvider {
+    configs: parking_lot::Mutex<std::collections::HashMap<EndpointId, RuntimeConfigWatch>>,
+}
 
 #[cfg(test)]
 #[async_trait]
@@ -95,19 +97,42 @@ impl PrefillEndpointProvider for TestEndpointProvider {
         endpoint: &Endpoint,
     ) -> anyhow::Result<RuntimeConfigWatch> {
         use dynamo_runtime::traits::DistributedRuntimeProvider;
-        dynamo_state_sync::runtime_configs::runtime_config_watch(
+        if let Some(configs) = self.configs.lock().get(&endpoint.id()).cloned() {
+            return Ok(configs);
+        }
+        let configs = dynamo_state_sync::runtime_configs::runtime_config_watch(
             endpoint,
             endpoint.drt().primary_token(),
         )
-        .await
+        .await?;
+        Ok(self
+            .configs
+            .lock()
+            .entry(endpoint.id())
+            .or_insert(configs)
+            .clone())
     }
 
     fn prefill_worker_info(
         &self,
-        _: &EndpointId,
-        _: WorkerId,
+        endpoint: &EndpointId,
+        worker: WorkerId,
     ) -> anyhow::Result<PrefillWorkerInfo> {
-        Ok(PrefillWorkerInfo::default())
+        use dynamo_model_card::local_model::runtime_config::DISAGG_PREFILL_CANCEL_ANYTIME_V1;
+        let configs = self.configs.lock();
+        let Some(configs) = configs.get(endpoint) else {
+            return Ok(PrefillWorkerInfo::default());
+        };
+        let configs = configs.borrow();
+        Ok(configs
+            .get(&worker)
+            .map_or_else(PrefillWorkerInfo::default, |config| PrefillWorkerInfo {
+                disaggregated_endpoint: config.disaggregated_endpoint.clone(),
+                data_parallel_size: Some(config.data_parallel_size),
+                supports_cancel_anytime: config
+                    .supports_runtime_capability(DISAGG_PREFILL_CANCEL_ANYTIME_V1),
+                kv_transfer_constraints: None,
+            }))
     }
 
     async fn kv_chooser_for_with_policy_and_client(
