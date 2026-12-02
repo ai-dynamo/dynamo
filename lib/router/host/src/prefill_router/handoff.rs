@@ -109,12 +109,13 @@ impl PrefillTask {
     /// After success, drain decode and await prefill cleanup; late failures are logged.
     /// `output` sends prefill's output into the stream as soon as prefill
     /// finishes (`BeforeLast`), or before any decode output (`BeforeFirst`).
+    /// Omit `prefill_context` while an encoder export still requires consumption.
     pub(super) async fn forward_decode(
         self,
         decode: impl Future<Output = anyhow::Result<ManyOut<Annotated<LLMEngineOutput>>>>,
         request_context: Arc<dyn AsyncEngineContext>,
         output: PrefillNeed,
-        prefill_context: Arc<dyn AsyncEngineContext>,
+        prefill_context: Option<Arc<dyn AsyncEngineContext>>,
     ) -> anyhow::Result<ManyOut<Annotated<LLMEngineOutput>>> {
         let emit = output != PrefillNeed::None; // Prefill metadata, not generated tokens.
         let mut completion = Box::pin(self.wait());
@@ -134,7 +135,7 @@ impl PrefillTask {
             result = &mut decode => match result {
                 Ok(response) => response,
                 Err(error) => {
-                    cancel_prefill_on_decode_error(&error, prefill_context.as_ref());
+                    cancel_prefill_on_decode_error(&error, prefill_context.as_deref());
                     return Err(error);
                 }
             },
@@ -155,7 +156,7 @@ impl PrefillTask {
                     result = &mut completion => result,
                     item = response.next() => {
                         if let Some(error) = item.as_ref().and_then(|item| item.err())
-                            && cancel_prefill_on_decode_rejection(&error, prefill_context.as_ref())
+                            && cancel_prefill_on_decode_rejection(&error, prefill_context.as_deref())
                         {
                             yield item.unwrap();
                             return;
@@ -219,7 +220,7 @@ impl PrefillTask {
                             )
                         }) {
                             if let Some(error) = output.as_ref().and_then(|output| output.err()) {
-                                cancel_prefill_on_decode_rejection(&error, prefill_context.as_ref());
+                                cancel_prefill_on_decode_rejection(&error, prefill_context.as_deref());
                             }
                             yield output.unwrap();
                             return;
@@ -268,7 +269,13 @@ impl PrefillTask {
 /// router refused the request's unknown policy class at class entry, or because the request's
 /// deadline expired in the decode router's queue. None has a receiver waiting for staged KV.
 /// Other deadline errors, such as response timeouts, may follow dispatch and keep prefill.
-fn cancel_prefill_on_decode_error(error: &anyhow::Error, prefill_context: &dyn AsyncEngineContext) {
+fn cancel_prefill_on_decode_error(
+    error: &anyhow::Error,
+    prefill_context: Option<&dyn AsyncEngineContext>,
+) {
+    let Some(prefill_context) = prefill_context else {
+        return;
+    };
     if error.downcast_ref::<UnknownPolicyClassRefusal>().is_some() {
         tracing::debug!(request_id = %prefill_context.id(), %error,
             "Cancelling remote prefill after decode refused an unknown policy class");
@@ -278,25 +285,27 @@ fn cancel_prefill_on_decode_error(error: &anyhow::Error, prefill_context: &dyn A
             "Cancelling remote prefill after the decode router's queue deadline expired before dispatch");
         prefill_context.stop_generating();
     } else {
-        cancel_prefill_on_decode_rejection(error.as_ref(), prefill_context);
+        cancel_prefill_on_decode_rejection(error.as_ref(), Some(prefill_context));
     }
 }
 
-/// Cancel only an explicit decode admission refusal, which has no receiver
-/// waiting for staged KV. Ambiguous transport errors retain the existing
-/// independent-prefill transfer cleanup behavior.
+/// Recognize an explicit decode admission refusal without waiting for Prefill.
+/// Cancel only when the caller permits it; an encoder export may still need consumption.
+/// Ambiguous transport errors preserve independent-prefill transfer cleanup.
 fn cancel_prefill_on_decode_rejection(
     error: &(dyn std::error::Error + 'static),
-    prefill_context: &dyn AsyncEngineContext,
+    prefill_context: Option<&dyn AsyncEngineContext>,
 ) -> bool {
     let mut current = Some(error);
     while let Some(cause) = current {
         if let Some(error) = cause.downcast_ref::<DynamoError>()
             && error.class() == ErrorClass::CapacityExhausted
         {
-            tracing::debug!(request_id = %prefill_context.id(), %error,
-                "Cancelling remote prefill after decode admission rejection");
-            prefill_context.stop_generating();
+            if let Some(prefill_context) = prefill_context {
+                tracing::debug!(request_id = %prefill_context.id(), %error,
+                    "Cancelling remote prefill after decode admission rejection");
+                prefill_context.stop_generating();
+            }
             return true;
         }
         current = cause.source();
@@ -341,7 +350,7 @@ mod tests {
             std::future::pending(),
             context.clone(),
             PrefillNeed::None,
-            Arc::new(Controller::default()),
+            Some(Arc::new(Controller::default())),
         ));
         assert!(response.as_mut().now_or_never().is_none());
         tx.send(failure()).unwrap();
@@ -364,7 +373,7 @@ mod tests {
                 async { Ok(decode) },
                 context.clone(),
                 PrefillNeed::None,
-                Arc::new(Controller::default()),
+                Some(Arc::new(Controller::default())),
             )
             .await
             .unwrap();
@@ -408,7 +417,7 @@ mod tests {
                 async { Ok(decode) },
                 context.clone(),
                 PrefillNeed::None,
-                Arc::new(Controller::default()),
+                Some(Arc::new(Controller::default())),
             )
             .await
             .unwrap();
@@ -445,7 +454,7 @@ mod tests {
                 async { Ok(decode) },
                 context,
                 PrefillNeed::None,
-                Arc::new(Controller::default()),
+                Some(Arc::new(Controller::default())),
             )
             .await
             .unwrap();
@@ -472,7 +481,7 @@ mod tests {
                 async { Ok(decode) },
                 context,
                 PrefillNeed::None,
-                Arc::new(Controller::default()),
+                Some(Arc::new(Controller::default())),
             )
             .await
             .unwrap();
@@ -506,7 +515,7 @@ mod tests {
                 async { Ok(decode) },
                 context.clone(),
                 PrefillNeed::None,
-                Arc::new(Controller::default()),
+                Some(Arc::new(Controller::default())),
             )
             .await
             .unwrap();
@@ -538,7 +547,7 @@ mod tests {
                 async { Ok(decode) },
                 context.clone(),
                 PrefillNeed::None,
-                Arc::new(Controller::default()),
+                Some(Arc::new(Controller::default())),
             )
             .await
             .unwrap();
@@ -577,7 +586,7 @@ mod tests {
                     async { Ok(decode) },
                     context.clone(),
                     PrefillNeed::BeforeFirst,
-                    Arc::new(Controller::default()),
+                    Some(Arc::new(Controller::default())),
                 )
                 .await
                 .unwrap();
@@ -611,7 +620,7 @@ mod tests {
             async { Ok(decode) },
             context.clone(),
             PrefillNeed::BeforeFirst,
-            Arc::new(Controller::default()),
+            Some(Arc::new(Controller::default())),
         );
         let mut response = response.await.unwrap();
         tx.send(failure()).unwrap();
@@ -639,7 +648,7 @@ mod tests {
                 async { Ok(decode) },
                 context,
                 PrefillNeed::BeforeLast,
-                Arc::new(Controller::default()),
+                Some(Arc::new(Controller::default())),
             )
             .await
             .unwrap();
@@ -691,7 +700,7 @@ mod tests {
                     async { Ok(decode) },
                     context.clone(),
                     PrefillNeed::BeforeFirst,
-                    Arc::new(Controller::default()),
+                    Some(Arc::new(Controller::default())),
                 )
                 .await
                 .unwrap();
@@ -746,7 +755,7 @@ mod tests {
                 async { Err(error) },
                 request_context,
                 output,
-                prefill_context.clone(),
+                Some(prefill_context.clone()),
             )
             .await;
         let Err(error) = result else {
@@ -790,7 +799,7 @@ mod tests {
                 async { Ok(decode) },
                 request_context,
                 output,
-                prefill_context.clone(),
+                Some(prefill_context.clone()),
             )
             .await
             .unwrap();
@@ -826,7 +835,7 @@ mod tests {
                 async { Err(error) },
                 request_context,
                 output,
-                prefill_context.clone(),
+                Some(prefill_context.clone()),
             )
             .await;
         assert!(result.is_err());
