@@ -3,7 +3,7 @@
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use crate::worker_type::WorkerType;
+use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_backend_common::{
     admission_gate::AdmissionEngine,
     first_token::{FirstTokenNotifier, FirstTokenSource},
