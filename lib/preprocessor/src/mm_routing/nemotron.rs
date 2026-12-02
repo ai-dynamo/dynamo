@@ -6,11 +6,10 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Result, anyhow, bail, ensure};
-use llm_multimodal::vision::PreProcessorConfig;
 
 use super::{
     NemotronVideoProcessorContract, VideoRoutingInput, VideoRoutingReplacement,
-    config::read_model_config,
+    config::{read_json, read_model_config},
     image::{ImagePromptKind, ImageRoutingBackend, ImageRoutingRuntime},
 };
 use dynamo_frontend_protocols::TokenIdType;
@@ -38,8 +37,15 @@ pub(crate) struct NemotronImageTokenCounter {
 }
 
 impl NemotronImageTokenCounter {
+    pub(crate) fn try_new(model_dir: &Path) -> Result<Self> {
+        Self::try_from_configs(
+            &read_json(model_dir, "preprocessor_config.json")?,
+            &read_json(model_dir, "config.json")?,
+        )
+    }
+
     pub(crate) fn try_from_configs(
-        processor_config: &PreProcessorConfig,
+        processor_config: &serde_json::Value,
         model_config: &serde_json::Value,
     ) -> Result<Self> {
         ensure!(
@@ -84,19 +90,26 @@ impl NemotronImageTokenCounter {
         // These duplicate values are not used by vLLM's dynamic path, but a
         // disagreement is a useful indication that the checkpoint's processor
         // contract changed. Fail closed rather than route approximately.
-        if processor_config.patch_size.is_some() {
+        // `patch_size` may also be {"height", "width"}; other shapes are not compared.
+        let configured_patch_size = processor_config
+            .get("patch_size")
+            .and_then(|value| value.as_u64().or_else(|| value.get("height")?.as_u64()));
+        if let Some(configured_patch_size) = configured_patch_size {
             ensure!(
-                processor_config.get_patch_size(0) == patch_size,
+                usize::try_from(configured_patch_size).is_ok_and(|size| size == patch_size),
                 "preprocessor and model patch_size values disagree"
             );
         }
-        if let Some(configured_image_size) = processor_config.get_extra::<usize>("image_size") {
+        if let Some(configured_image_size) = json_usize(processor_config, &["image_size"]) {
             ensure!(
                 configured_image_size == image_size,
                 "preprocessor and model image_size values disagree"
             );
         }
-        if let Some(configured_ratio) = processor_config.get_extra::<f64>("downsample_ratio") {
+        if let Some(configured_ratio) = processor_config
+            .get("downsample_ratio")
+            .and_then(serde_json::Value::as_f64)
+        {
             ensure!(
                 (configured_ratio - downsample_ratio).abs() < f64::EPSILON,
                 "preprocessor and model downsample_ratio values disagree"
@@ -765,17 +778,24 @@ mod tests {
         })
     }
 
-    fn processor_config() -> PreProcessorConfig {
-        PreProcessorConfig::from_json(
-            &serde_json::json!({
-                "image_processor_type": "NemotronH_Nano_Omni_Reasoning_V3ImageProcessor",
-                "image_size": 512,
-                "patch_size": 16,
-                "downsample_ratio": 0.5
-            })
-            .to_string(),
-        )
-        .unwrap()
+    fn processor_config() -> serde_json::Value {
+        serde_json::json!({
+            "image_processor_type": "NemotronH_Nano_Omni_Reasoning_V3ImageProcessor",
+            "image_size": 512,
+            "patch_size": 16,
+            "downsample_ratio": 0.5
+        })
+    }
+
+    #[test]
+    fn processor_config_accepts_a_height_width_patch_size() {
+        let config = serde_json::json!({
+            "patch_size": {"height": 16, "width": 16},
+            "image_size": "512"
+        });
+        assert!(NemotronImageTokenCounter::try_from_configs(&config, &model_config()).is_ok());
+        let config = serde_json::json!({"patch_size": {"height": 14, "width": 14}});
+        assert!(NemotronImageTokenCounter::try_from_configs(&config, &model_config()).is_err());
     }
 
     #[test]
