@@ -613,7 +613,7 @@ def test_agg_unevaluable_prefill_check_holds_only_with_an_estimate(workers, expe
     )
     state = PlannerScalingState(config, _caps())
     state.observe_worker_counts(WorkerCounts(ready_num_decode=3, expected_num_decode=3))
-    obs = _obs(ready=3)
+    obs = _obs(ready=3, kv=1)
     fpms = list(obs.decode.values())
     by_fpm = {id(fpm): worker for fpm, worker in zip(fpms, workers)}
 
