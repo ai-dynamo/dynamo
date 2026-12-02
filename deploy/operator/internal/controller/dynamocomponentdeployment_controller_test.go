@@ -1549,7 +1549,8 @@ func TestDynamoComponentDeploymentReconciler_generateLeaderWorkerSet(t *testing.
 					Replicas:      new(int32(1)),
 					StartupPolicy: leaderworkersetv1.LeaderCreatedStartupPolicy,
 					LeaderWorkerTemplate: leaderworkersetv1.LeaderWorkerTemplate{
-						Size: new(int32(2)),
+						Size:          new(int32(2)),
+						RestartPolicy: leaderworkersetv1.RecreateGroupOnPodRestart,
 						LeaderTemplate: &corev1.PodTemplateSpec{
 							Labels: map[string]string{
 								commonconsts.KubeLabelMetricsEnabled:            commonconsts.KubeLabelValueTrue,

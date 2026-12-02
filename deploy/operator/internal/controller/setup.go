@@ -204,6 +204,18 @@ func SetupFailoverCascade(mgr ctrl.Manager) error {
 	return nil
 }
 
+func SetupGroveMultinodeRestart(mgr ctrl.Manager, opts SetupOptions) error {
+	if err := (&groveMultinodeRestartReconciler{
+		Client:        mgr.GetClient(),
+		config:        opts.Config,
+		runtimeConfig: opts.RuntimeConfig,
+		recorder:      mgr.GetEventRecorder("grove-multinode-restart-cascade"),
+	}).setupWithManager(mgr); err != nil {
+		return fmt.Errorf("unable to create Grove multinode restart cascade controller: %w", err)
+	}
+	return nil
+}
+
 func SetupGMSPodReplacement(mgr ctrl.Manager, opts SetupOptions) error {
 	if err := (&gmsPodReplacementReconciler{
 		Client:        mgr.GetClient(),

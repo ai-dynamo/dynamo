@@ -104,6 +104,14 @@ func TestProjectedPodSupportsControllerContract(t *testing.T) {
 		assert.True(t, failoverCascadePredicate().Create(event.CreateEvent{Object: pod}))
 	})
 
+	t.Run("Grove multinode restart cascade", func(t *testing.T) {
+		multinodePod := pod.DeepCopy()
+		delete(multinodePod.Labels, consts.KubeLabelDynamoFailoverEngineGroupMember)
+		multinodePod.Labels[groveLabelPCSG] = "graph-0-worker"
+		multinodePod.Labels[groveLabelPCSGReplicaIndex] = "0"
+		assert.True(t, groveMultinodeRestartPredicate().Create(event.CreateEvent{Object: multinodePod}))
+	})
+
 	t.Run("GMS Pod replacement", func(t *testing.T) {
 		t.Log("Build a projected Dynamo Pod carrying standalone Snapshot restore state")
 		nativeRestorePod := pod.DeepCopy()

@@ -48,6 +48,7 @@ func Render(dcd *v1beta1.DynamoComponentDeployment, selectedName string, metadat
 			LeaderTemplate: leaderPodTemplateSpec,
 			WorkerTemplate: *workerPodTemplateSpec,
 			Size:           &groupSize,
+			RestartPolicy:  leaderworkersetv1.RecreateGroupOnPodRestart,
 		},
 	}
 
