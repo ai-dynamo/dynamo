@@ -1670,6 +1670,13 @@ class FpmEventSubscriber:
         Age is measured from local receive time, including idle heartbeats.
         The age limit is set by ``start_tracking()`` and changed by ``set_max_age()``.
         Missing ranks include discovered workers that have not published a sample.
+
+        The DP ranks of a worker can report an iteration at different moments.
+        When their latest samples carry different ``iteration_id`` values, the
+        snapshot holds, for every rank, the sample of the newest iteration that
+        all of them have reported. It holds each rank's latest sample when a
+        latest sample has no ``iteration_id``, or when no such iteration is
+        among the few most recent samples that are kept per rank.
         """
         ...
 

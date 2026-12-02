@@ -197,6 +197,8 @@ Interpolators 使用 profiling sweep granularity 来决定精度。granularity �
 - **queued_requests**：用于 TTFT/ITL simulation 的 queued prefill/decode load
 - Idle heartbeats（wall_time=0）会被跳过
 
+带多个 data-parallel rank 的 worker 每个 rank 发一帧，同一次 engine iteration 的各帧到达 Planner 的时间略有先后。每个 load tick，Planner 对每个 rank 读一帧。当一个 worker 各 rank 的最新帧带有不同的 `iteration_id` 时，subscriber 为每个 rank 返回所有 rank 都已上报的最新 iteration 的那一帧，这样 Planner 不会把两次 iteration 拼在一起。为此它为每个 rank 保留最近 8 帧。当某个 rank 的最新帧没有 `iteration_id`（heartbeat、其他 backend 或旧版本 worker），或者保留的帧里没有所有 rank 共有的 iteration 时，它返回每个 rank 的最新帧，与没有 `iteration_id` 的 worker 相同。没有 `iteration_id` 的帧还会清空它所在 rank 保留的帧，所以 heartbeat 之后的第一次 iteration 仍可能在一个 rank 领先于另一个 rank 时被读到。
+
 ### Diagnostics
 
 每个 tick 中，scaling state machine 会通过内部 `_diag_*` 字段填充 `TickDiagnostics`，包含中间决策数据，例如 estimated latencies、predicted load、per-engine RPS 和 decision reasons。Adapter layer 读取 `PlannerEffects.diagnostics` 并：

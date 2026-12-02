@@ -195,8 +195,9 @@ class ForwardPassMetrics(
     queued_requests: QueuedRequestMetrics = QueuedRequestMetrics()
 
     # Id of the engine iteration that this message reports. The messages of
-    # one iteration from the DP ranks of a worker carry the same id. None for
-    # heartbeats and for publishers that have no such id.
+    # one iteration from the DP ranks of a worker carry the same id, and a
+    # worker uses an id for one iteration only. None for heartbeats and for
+    # publishers that have no such id.
     iteration_id: int | None = None
 
     def is_idle(self) -> bool:

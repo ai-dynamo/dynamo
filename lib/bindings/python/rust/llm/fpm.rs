@@ -18,7 +18,7 @@ use dynamo_mocker::common::protocols::{ForwardPassSnapshot, FpmPublisher};
 use futures::StreamExt;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,10 +40,58 @@ use dynamo_runtime::transports::event_plane::EventSubscriber;
 const FPM_TOPIC: &str = "forward-pass-metrics";
 const DEFAULT_FPM_MAX_AGE: Duration = Duration::from_secs(15);
 const FPM_CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
+/// Frames with an iteration id that the tracker keeps per DP rank, the latest
+/// included. A rank can be this many iterations ahead of the slowest rank of
+/// its worker, less one, and a snapshot still shows one iteration for all ranks.
+const ITERATION_HISTORY: usize = 8;
 
 struct TrackedFpm {
     payload: Vec<u8>,
     received_at: Instant,
+    /// The engine iteration that the payload reports, for a publisher that
+    /// numbers its iterations.
+    iteration_id: Option<u64>,
+}
+
+/// The frames that the tracker holds for one DP rank.
+struct RankFpm {
+    latest: TrackedFpm,
+    /// The frames before `latest`, oldest first, for a read that steps back to
+    /// an iteration every rank has reported. A frame without an iteration id,
+    /// such as a heartbeat, empties the list: it reports the rank after every
+    /// iteration before it, so a read must not step back past it.
+    earlier: VecDeque<TrackedFpm>,
+}
+
+impl RankFpm {
+    fn new(latest: TrackedFpm) -> Self {
+        Self {
+            latest,
+            earlier: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, frame: TrackedFpm) {
+        let previous = std::mem::replace(&mut self.latest, frame);
+        if previous.iteration_id.is_none() || self.latest.iteration_id.is_none() {
+            self.earlier.clear();
+            return;
+        }
+        self.earlier.push_back(previous);
+        if self.earlier.len() >= ITERATION_HISTORY {
+            self.earlier.pop_front();
+        }
+    }
+
+    /// The held frames, newest first.
+    fn frames(&self) -> impl Iterator<Item = &TrackedFpm> {
+        std::iter::once(&self.latest).chain(self.earlier.iter().rev())
+    }
+
+    fn frame_of(&self, iteration_id: u64) -> Option<&TrackedFpm> {
+        self.frames()
+            .find(|frame| frame.iteration_id == Some(iteration_id))
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -61,7 +109,7 @@ enum FpmWorkerLifecycle {
 #[derive(Default)]
 struct WorkerFpm {
     lifecycle: FpmWorkerLifecycle,
-    ranks: HashMap<i64, TrackedFpm>,
+    ranks: HashMap<i64, RankFpm>,
     model_cards: WorkerModelCards,
 }
 
@@ -123,13 +171,17 @@ fn record_fpm(
         }
         _ => {}
     }
-    worker.ranks.insert(
-        rank,
-        TrackedFpm {
-            payload,
-            received_at,
-        },
-    );
+    let frame = TrackedFpm {
+        iteration_id: extract_fpm_iteration_id(&payload),
+        payload,
+        received_at,
+    };
+    match worker.ranks.get_mut(&rank) {
+        Some(held) => held.push(frame),
+        None => {
+            worker.ranks.insert(rank, RankFpm::new(frame));
+        }
+    }
 }
 
 /// Freshness window shared by snapshot reads and the tracking task's cleanup,
@@ -174,9 +226,9 @@ fn prune_inactive_workers(workers: &DashMap<String, WorkerFpm>, now: Instant, ma
             now.saturating_duration_since(last_activity) <= max_age
         }
         FpmWorkerLifecycle::Unjoined => {
-            worker
-                .ranks
-                .retain(|_, sample| now.saturating_duration_since(sample.received_at) <= max_age);
+            worker.ranks.retain(|_, sample| {
+                now.saturating_duration_since(sample.latest.received_at) <= max_age
+            });
             !worker.ranks.is_empty()
         }
     });
@@ -193,10 +245,12 @@ fn fresh_fpm_snapshot(
             continue;
         }
         let expected = worker.model_cards.selected_ranks();
-        let mut fresh_count = 0;
+        let is_fresh =
+            |frame: &TrackedFpm| now.saturating_duration_since(frame.received_at) <= max_age;
+        let mut fresh = Vec::new();
         let mut unjoined = false;
         for (&rank, sample) in &worker.ranks {
-            let expired = now.saturating_duration_since(sample.received_at) > max_age;
+            let expired = !is_fresh(&sample.latest);
             let rank_is_expected = expected
                 .is_some_and(|ranks| u32::try_from(rank).is_ok_and(|rank| ranks.contains(&rank)));
             if !rank_is_expected {
@@ -204,22 +258,57 @@ fn fresh_fpm_snapshot(
             } else if expired {
                 health.stale_rank_count += 1;
             } else {
-                health
-                    .snapshot
-                    .insert((worker.key().clone(), rank), sample.payload.clone());
-                fresh_count += 1;
+                fresh.push((rank, sample));
             }
+        }
+        let iteration = common_iteration(&fresh, is_fresh);
+        for &(rank, sample) in &fresh {
+            let frame = iteration
+                .and_then(|id| sample.frame_of(id))
+                .unwrap_or(&sample.latest);
+            health
+                .snapshot
+                .insert((worker.key().clone(), rank), frame.payload.clone());
         }
         if unjoined {
             health.unjoined_worker_ids.push(worker.key().clone());
         }
         if matches!(worker.lifecycle, FpmWorkerLifecycle::Active { .. }) {
             health.missing_rank_count +=
-                expected.map_or(1, |ranks| ranks.len().saturating_sub(fresh_count));
+                expected.map_or(1, |ranks| ranks.len().saturating_sub(fresh.len()));
         }
     }
     health.unjoined_worker_ids.sort_unstable();
     health
+}
+
+/// The iteration that a snapshot shows for the DP ranks of one worker whose
+/// latest frames report different iterations: the newest one that every rank
+/// still holds. `None` stands for the latest frame of each rank, which applies
+/// when the ranks agree, when a latest frame has no id (a heartbeat, or a
+/// publisher that does not number its iterations), and when no iteration is
+/// held by every rank.
+fn common_iteration(
+    ranks: &[(i64, &RankFpm)],
+    is_fresh: impl Fn(&TrackedFpm) -> bool,
+) -> Option<u64> {
+    let ((_, first), rest) = ranks.split_first()?;
+    let latest = first.latest.iteration_id?;
+    let mut agree = true;
+    for (_, rank) in rest {
+        agree &= rank.latest.iteration_id? == latest;
+    }
+    if agree {
+        return None;
+    }
+    first
+        .frames()
+        .filter_map(|frame| frame.iteration_id)
+        .find(|&id| {
+            ranks
+                .iter()
+                .all(|(_, rank)| rank.frame_of(id).is_some_and(&is_fresh))
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -453,6 +542,25 @@ fn extract_fpm_key(data: &[u8]) -> Option<(String, i64)> {
     }
 
     Some((worker_id?, dp_rank?))
+}
+
+/// The `iteration_id` of a msgspec-encoded `ForwardPassMetrics`. `None` for a
+/// frame without the key, with nil, or one that cannot be read.
+fn extract_fpm_iteration_id(data: &[u8]) -> Option<u64> {
+    use rmp::decode::{read_int, read_map_len, read_str_len};
+
+    let mut cursor = std::io::Cursor::new(data);
+    for _ in 0..read_map_len(&mut cursor).ok()? {
+        let key_len = read_str_len(&mut cursor).ok()? as usize;
+        let pos = cursor.position() as usize;
+        let key = data.get(pos..pos.checked_add(key_len)?)?;
+        cursor.set_position((pos + key_len) as u64);
+        if key == b"iteration_id" {
+            return read_int(&mut cursor).ok();
+        }
+        skip_msgpack_value(&mut cursor)?;
+    }
+    None
 }
 
 /// Advance the cursor past one msgpack value of any type.
@@ -1085,14 +1193,16 @@ impl FpmEventSubscriber {
         for worker in self.workers.iter() {
             if matches!(worker.lifecycle, FpmWorkerLifecycle::Active { .. }) {
                 for (&rank, sample) in &worker.ranks {
-                    snapshot.insert((worker.key().clone(), rank), sample.payload.clone());
+                    snapshot.insert((worker.key().clone(), rank), sample.latest.payload.clone());
                 }
             }
         }
         Ok(snapshot)
     }
 
-    /// Freshness uses local receive time, including idle heartbeats.
+    /// Freshness uses local receive time, including idle heartbeats. When the DP
+    /// ranks of a worker last reported different iteration ids, the snapshot holds
+    /// the newest iteration that every rank has reported.
     fn get_recent_stats_with_health(&self) -> PyResult<FpmHealthSnapshot> {
         if !self.tracking_started.load(Ordering::SeqCst) {
             return Err(PyRuntimeError::new_err(
@@ -1224,7 +1334,10 @@ mod tests {
             .get_mut("worker")
             .unwrap()
             .activate(registered_at + Duration::from_secs(1));
-        assert_eq!(workers.get("worker").unwrap().ranks[&0].payload, vec![3]);
+        assert_eq!(
+            workers.get("worker").unwrap().ranks[&0].latest.payload,
+            vec![3]
+        );
     }
 
     #[test]
@@ -1265,6 +1378,82 @@ mod tests {
             fresh_fpm_snapshot(&workers, now, Duration::from_secs(1)).missing_rank_count,
             0
         );
+    }
+
+    /// A frame as far as the tracker reads it: `{"iteration_id": <id or nil>}`.
+    fn frame(iteration_id: Option<u64>) -> Vec<u8> {
+        let mut payload = Vec::new();
+        rmp::encode::write_map_len(&mut payload, 1).unwrap();
+        rmp::encode::write_str(&mut payload, "iteration_id").unwrap();
+        match iteration_id {
+            Some(id) => drop(rmp::encode::write_uint(&mut payload, id).unwrap()),
+            None => rmp::encode::write_nil(&mut payload).unwrap(),
+        }
+        payload
+    }
+
+    /// The frames that one rank reported: `(seconds after start, iteration id)`.
+    type Reports<'a> = &'a [(u64, Option<u64>)];
+
+    /// The iteration ids that a snapshot shows for a two-rank worker after
+    /// each rank reported its frames.
+    fn snapshot_iterations(reports: [Reports; 2]) -> [Option<u64>; 2] {
+        let workers = DashMap::new();
+        let start = Instant::now();
+        workers.insert("worker".to_string(), active_worker(0..2, start));
+        let mut read_at = start;
+        for (rank, reports) in (0..).zip(reports) {
+            for &(seconds, iteration_id) in reports {
+                let received_at = start + Duration::from_secs(seconds);
+                read_at = read_at.max(received_at);
+                record_fpm(
+                    &workers,
+                    ("worker".to_string(), rank),
+                    frame(iteration_id),
+                    received_at,
+                );
+            }
+        }
+        let health = fresh_fpm_snapshot(&workers, read_at, Duration::from_secs(10));
+        [0, 1].map(|rank| extract_fpm_iteration_id(&health.snapshot[&("worker".to_string(), rank)]))
+    }
+
+    #[test]
+    fn snapshot_shows_the_newest_iteration_that_every_rank_reported() {
+        // Rank 0 reported as many iterations as the tracker keeps. Rank 1 is
+        // behind by all but one of them, then by fewer, then by none.
+        let newest = ITERATION_HISTORY as u64;
+        let rank0: Vec<_> = (1..=newest).map(|id| (0, Some(id))).collect();
+        for newest_of_rank1 in 1..=newest {
+            let rank1: Vec<_> = (1..=newest_of_rank1).map(|id| (0, Some(id))).collect();
+            assert_eq!(
+                snapshot_iterations([&rank0, &rank1]),
+                [Some(newest_of_rank1); 2]
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_shows_latest_frames_without_a_usable_common_iteration() {
+        let beyond_history: Vec<_> = (0..=ITERATION_HISTORY as u64)
+            .map(|id| (0, Some(id)))
+            .collect();
+        let cases: [[Reports; 2]; 5] = [
+            // The latest frame of a rank has no id.
+            [&[(0, Some(7)), (0, Some(8))], &[(0, Some(7)), (0, None)]],
+            // A frame without an id came after the common iteration.
+            [&[(0, Some(7)), (0, None), (0, Some(8))], &[(0, Some(7))]],
+            // The ranks share no id.
+            [&[(0, Some(1)), (0, Some(2))], &[(0, Some(5)), (0, Some(6))]],
+            // A frame of the common iteration is past the freshness window.
+            [&[(0, Some(7)), (11, Some(8))], &[(11, Some(7))]],
+            // Rank 0 no longer holds the common iteration.
+            [&beyond_history, &[(0, Some(0))]],
+        ];
+        for reports in cases {
+            let latest = reports.map(|reports| reports.last().unwrap().1);
+            assert_eq!(snapshot_iterations(reports), latest);
+        }
     }
 
     #[test]
