@@ -8,15 +8,19 @@ use std::sync::LazyLock;
 
 use crate::preprocessor::mistral_grammar::CallMode;
 use crate::preprocessor::structural_tag::{
-    SelectedStructuralTagBuilder, is_beam_parser, requires_native_tool_call_format,
+    ResolvedReasoningBoundary, SelectedStructuralTagBuilder, requires_native_tool_call_format,
 };
-use crate::preprocessor::{OpenAIPreprocessor, PreprocessedRequest, PromptReasoningPrefill};
-use crate::protocols::openai::chat_completions::{NvCreateChatCompletionRequest, unified_parser};
-use crate::protocols::openai::common_ext::CommonExtProvider;
-use crate::protocols::openai::tools::{
+use crate::preprocessor::{OpenAIPreprocessor, PromptReasoningPrefill};
+use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+use dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::is_beam_parser;
+#[cfg(test)]
+use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
+use dynamo_frontend_protocols::openai::common_ext::CommonExtProvider;
+use dynamo_frontend_protocols::openai::tools::{
     ToolChoiceGuidance, get_tool_choice_guidance_from_tools, validate_openai_tool_choice,
 };
-use crate::protocols::openai::{GuidedToolConstraint, validate};
+use dynamo_frontend_protocols::openai::{GuidedToolConstraint, validate};
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 
 use dynamo_parsers::tool_calling::{ToolChoice, ToolDefinition};
 use dynamo_protocols::types::{
@@ -277,31 +281,53 @@ impl OpenAIPreprocessor {
         // If the structural-tag layer did not compose this response format with
         // auto tool calls, it remains the sole assistant-output constraint.
         if !is_forced_tool_choice && has_response_format_constraint {
-            if let Some((parser_name @ "gpt_oss", builder)) =
-                SelectedStructuralTagBuilder::for_unified_parser(
-                    self.tool_call_parser.as_deref(),
-                    self.runtime_config.reasoning_parser.as_deref(),
-                )
-            {
-                let schema = match request.inner.response_format.as_ref() {
-                    Some(ResponseFormat::JsonSchema { json_schema }) => {
-                        Cow::Borrowed(&json_schema.schema)
-                    }
-                    Some(ResponseFormat::JsonObject) => {
-                        Cow::Owned(serde_json::json!({"type": "object"}))
-                    }
-                    Some(ResponseFormat::Text) | None => return Ok(GuidedToolConstraint::None),
-                };
-                // GPT-OSS's engine reasoner does not defer a bare JSON grammar.
-                // The Harmony envelope owns reasoning even without tool-call tags.
-                if self.apply_structured_output_tag(
+            if let Some((parser_name, builder)) = SelectedStructuralTagBuilder::for_unified_parser(
+                self.tool_call_parser.as_deref(),
+                self.runtime_config.reasoning_parser.as_deref(),
+            ) {
+                let reasoning_boundary = self.effective_structural_tag_reasoning_boundary(
+                    Some(parser_name),
+                    common_request.require_reasoning,
+                );
+                if uses_standalone_structured_output_tag(
                     parser_name,
-                    builder,
-                    &schema,
                     prompt_prefill.unified,
-                    common_request,
-                )? {
-                    return Ok(GuidedToolConstraint::StructuralTag);
+                    reasoning_boundary,
+                    self.runtime_config.structural_tag.is_some(),
+                ) {
+                    if reasoning_boundary == ResolvedReasoningBoundary::StructuralTag
+                        && common_request.stop_conditions.max_thinking_tokens.is_some()
+                        && common_request.require_reasoning
+                        && self.uses_sglang_reasoning_gate()
+                    {
+                        return Err(invalid_argument(
+                            "thinking_token_budget is not supported with structured output when structural_tag.reasoning_boundary=structural_tag on SGLang",
+                            None,
+                        ));
+                    }
+                    let schema = match request.inner.response_format.as_ref() {
+                        Some(ResponseFormat::JsonSchema { json_schema }) => {
+                            Cow::Borrowed(&json_schema.schema)
+                        }
+                        Some(ResponseFormat::JsonObject) => {
+                            Cow::Owned(serde_json::json!({"type": "object"}))
+                        }
+                        Some(ResponseFormat::Text) | None => {
+                            return Ok(GuidedToolConstraint::None);
+                        }
+                    };
+                    if self.apply_structured_output_tag(
+                        parser_name,
+                        builder,
+                        &schema,
+                        prompt_prefill.unified,
+                        common_request,
+                    )? {
+                        if reasoning_boundary == ResolvedReasoningBoundary::StructuralTag {
+                            common_request.require_reasoning = false;
+                        }
+                        return Ok(GuidedToolConstraint::StructuralTag);
+                    }
                 }
             }
             return Ok(GuidedToolConstraint::None);
@@ -425,9 +451,37 @@ impl OpenAIPreprocessor {
     }
 }
 
+/// Whether standalone `response_format` (`json_schema` / `json_object`, outside
+/// forced tool choice and composite auto-tools+structured-output tags) must be
+/// wrapped in a reasoning-aware structural tag.
+pub(crate) fn uses_standalone_structured_output_tag(
+    parser_name: &str,
+    starts_in_reasoning: bool,
+    reasoning_boundary: ResolvedReasoningBoundary,
+    structural_tag_enabled: bool,
+) -> bool {
+    match parser_name {
+        // GPT-OSS's engine reasoner does not defer a bare JSON grammar.
+        // The Harmony envelope owns reasoning even without tool-call tags.
+        "gpt_oss" => true,
+        // Kimi K3 opens `<|open|>think<|sep|>` in the prompt when thinking is
+        // enabled. On backends that compile structural tags without an engine-side
+        // reasoning gate (such as TRT-LLM with xgrammar), a bare JSON grammar forces
+        // token 0 inside the think block to `{`, suppressing reasoning and stalling
+        // streaming behind `awaiting_reasoning_boundary`. Wrap it in a reasoning-aware
+        // structural tag instead.
+        "kimi_k3" => {
+            structural_tag_enabled
+                && starts_in_reasoning
+                && reasoning_boundary == ResolvedReasoningBoundary::StructuralTag
+        }
+        _ => false,
+    }
+}
+
 /// Whether top-level `guided_*` fields install a grammar; mirrors
 /// `GuidedDecodingOptions::from_optional`.
-pub(super) fn has_explicit_guided_decoding(request: &NvCreateChatCompletionRequest) -> bool {
+pub(crate) fn has_explicit_guided_decoding(request: &NvCreateChatCompletionRequest) -> bool {
     request.common.guided_json.is_some()
         || request.common.guided_regex.is_some()
         || request
@@ -687,7 +741,7 @@ fn beam_turn_structural_tag(
         PromptChannel, StructuralTagContext, StructuralTagSchemaMode, StructuralTagToolChoice,
     };
     let builder = dynamo_parsers_v2::structural_tag_builder_for_family(
-        crate::protocols::openai::chat_completions::unified_parser::BEAM_UNIFIED_FAMILY,
+        dynamo_model_card::parser_family::BEAM_UNIFIED_FAMILY,
     )?;
     let v2_tools: Vec<dynamo_parsers_v2::Tool> = tools
         .iter()
@@ -941,7 +995,7 @@ fn forced_choice_keeps_native_format(
     requires_native_tool_call_format(tool_call_parser, tool_choice)
         || requires_native_tool_call_format(reasoning_parser, tool_choice)
         || (matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_))
-            && unified_family == Some(unified_parser::MISTRAL_UNIFIED_FAMILY))
+            && unified_family == Some(dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY))
 }
 
 /// Whether either configured parser selects the Muse Spark native grammar.
@@ -949,10 +1003,8 @@ pub(super) fn uses_muse_spark_parser(
     tool_call_parser: Option<&str>,
     reasoning_parser: Option<&str>,
 ) -> bool {
-    crate::protocols::openai::chat_completions::unified_parser::configured_family(
-        tool_call_parser,
-        reasoning_parser,
-    ) == Some("muse_spark")
+    dynamo_model_card::parser_family::configured_family(tool_call_parser, reasoning_parser)
+        == Some("muse_spark")
 }
 
 /// Map a forced `tool_choice` onto the guided-JSON parser constraint for its grammar.
@@ -977,11 +1029,11 @@ mod tests {
     use std::{path::PathBuf, sync::Arc};
 
     use super::*;
-    use crate::local_model::runtime_config::{
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_model_card::local_model::runtime_config::{
         LLGUIDANCE_LARK_GRAMMAR_RUNTIME_KEY, StructuralTagMode,
     };
-    use crate::model_card::ModelDeploymentCard;
-    use crate::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_protocols::types::{ChatCompletionNamedToolChoice, FunctionName};
     use dynamo_runtime::config::environment_names::llm as env_llm;
     use serde_json::{Value, json};
@@ -1021,7 +1073,7 @@ mod tests {
             .join("tests/data/sample-models/mock-llama-3.1-8b-instruct");
         let mut mdc = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
         mdc.runtime_config.structural_tag = (mode == StructuralTagMode::On)
-            .then(crate::local_model::runtime_config::StructuralTagConfig::default);
+            .then(dynamo_model_card::local_model::runtime_config::StructuralTagConfig::default);
         mdc.runtime_config.tool_call_parser = Some(parser.to_string());
         OpenAIPreprocessor::new(mdc).unwrap()
     }
@@ -1107,6 +1159,196 @@ mod tests {
                 .unwrap(),
             GuidedToolConstraint::StructuralTag
         );
+    }
+
+    #[test]
+    fn kimi_k3_response_format_wraps_reasoning_on_non_gating_backend() {
+        for format in [
+            json!({"type":"json_object"}),
+            json!({"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"]}}}),
+        ] {
+            let schema = format
+                .pointer("/json_schema/schema")
+                .cloned()
+                .unwrap_or(json!({"type":"object"}));
+            for (mode, choice) in [
+                (StructuralTagMode::On, "auto"),
+                (StructuralTagMode::On, "none"),
+                (StructuralTagMode::Off, "auto"),
+                (StructuralTagMode::Off, "none"),
+            ] {
+                let preprocessor = preprocessor("kimi_k3", mode);
+                let request = request(json!({"response_format": format, "tool_choice": choice}));
+
+                let mut common = preprocessed_request();
+                common
+                    .sampling_options
+                    .guided_decoding
+                    .get_or_insert_default()
+                    .json = Some(schema.clone());
+                let constraint = preprocessor
+                    .apply_tool_choice_guided_decoding(&request, &mut common, true)
+                    .unwrap();
+                if mode == StructuralTagMode::On {
+                    assert_eq!(constraint, GuidedToolConstraint::StructuralTag);
+                    assert!(constraint.frames_structured_answer());
+                    let guided = common.sampling_options.guided_decoding.unwrap();
+                    assert!(guided.json.is_none());
+                    let encoded = guided
+                        .structural_tag
+                        .expect("kimi_k3 structural_tag")
+                        .to_string();
+                    assert!(encoded.contains("<|close|>think<|sep|>"), "{encoded}");
+                    assert!(
+                        encoded.contains(&serde_json::to_string(&schema).unwrap()),
+                        "{encoded}"
+                    );
+                } else {
+                    assert_eq!(constraint, GuidedToolConstraint::None);
+                    let guided = common.sampling_options.guided_decoding.unwrap();
+                    assert_eq!(guided.json, Some(schema.clone()));
+                    assert!(guided.structural_tag.is_none());
+                }
+
+                let mut common_no_think = preprocessed_request();
+                common_no_think
+                    .sampling_options
+                    .guided_decoding
+                    .get_or_insert_default()
+                    .json = Some(schema.clone());
+                let constraint = preprocessor
+                    .apply_tool_choice_guided_decoding(&request, &mut common_no_think, false)
+                    .unwrap();
+                assert_eq!(constraint, GuidedToolConstraint::None);
+                let guided = common_no_think.sampling_options.guided_decoding.unwrap();
+                assert_eq!(guided.json, Some(schema.clone()));
+                assert!(guided.structural_tag.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn kimi_k3_response_format_preserves_backend_reasoning_gate() {
+        use dynamo_model_card::local_model::runtime_config::{
+            TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+            TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+        };
+
+        let schema = json!({"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"]});
+        let req = request(json!({
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "answer", "schema": schema}
+            }
+        }));
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/sample-models/mock-llama-3.1-8b-instruct");
+
+        let mut mdc_vllm = ModelDeploymentCard::load_from_disk(&model_path, None).unwrap();
+        mdc_vllm.runtime_config.tool_call_parser = Some("kimi_k3".to_string());
+        mdc_vllm.runtime_config.reasoning_parser = Some("kimi_k3".to_string());
+        mdc_vllm.runtime_config.structural_tag = Some(Default::default());
+        mdc_vllm
+            .runtime_config
+            .set_engine_specific(
+                TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+                true,
+            )
+            .unwrap();
+        let preprocessor_vllm = OpenAIPreprocessor::new(mdc_vllm).unwrap();
+        let mut common_vllm = preprocessed_request();
+        common_vllm
+            .sampling_options
+            .guided_decoding
+            .get_or_insert_default()
+            .json = Some(schema.clone());
+        let constraint = preprocessor_vllm
+            .apply_tool_choice_guided_decoding(&req, &mut common_vllm, true)
+            .unwrap();
+        assert_eq!(constraint, GuidedToolConstraint::None);
+        let guided = common_vllm.sampling_options.guided_decoding.unwrap();
+        assert_eq!(guided.json, Some(schema.clone()));
+        assert!(guided.structural_tag.is_none());
+
+        let mut mdc_sglang = ModelDeploymentCard::load_from_disk(&model_path, None).unwrap();
+        mdc_sglang.runtime_config.tool_call_parser = Some("kimi_k3".to_string());
+        mdc_sglang.runtime_config.reasoning_parser = Some("kimi_k3".to_string());
+        mdc_sglang.runtime_config.structural_tag = Some(Default::default());
+        mdc_sglang
+            .runtime_config
+            .set_engine_specific(TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, true)
+            .unwrap();
+        let preprocessor_sglang = OpenAIPreprocessor::new(mdc_sglang).unwrap();
+        let mut common_sglang = preprocessed_request();
+        common_sglang.require_reasoning = true;
+        common_sglang
+            .sampling_options
+            .guided_decoding
+            .get_or_insert_default()
+            .json = Some(schema.clone());
+        let constraint = preprocessor_sglang
+            .apply_tool_choice_guided_decoding(&req, &mut common_sglang, true)
+            .unwrap();
+        assert_eq!(constraint, GuidedToolConstraint::None);
+        let guided = common_sglang.sampling_options.guided_decoding.unwrap();
+        assert_eq!(guided.json, Some(schema));
+        assert!(guided.structural_tag.is_none());
+    }
+
+    #[test]
+    fn kimi_k3_response_format_rejects_sglang_thinking_budget_when_boundary_is_structural_tag() {
+        use dynamo_model_card::local_model::runtime_config::{
+            StructuralTagConfig, StructuralTagReasoningBoundary,
+            TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+        };
+
+        let schema = json!({"type": "object"});
+        let req = request(json!({
+            "response_format": {"type": "json_object"}
+        }));
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/sample-models/mock-llama-3.1-8b-instruct");
+        let mut mdc = ModelDeploymentCard::load_from_disk(&model_path, None).unwrap();
+        mdc.runtime_config.tool_call_parser = Some("kimi_k3".to_string());
+        mdc.runtime_config.reasoning_parser = Some("kimi_k3".to_string());
+        mdc.runtime_config.structural_tag = Some(StructuralTagConfig {
+            reasoning_boundary: StructuralTagReasoningBoundary::StructuralTag,
+            ..Default::default()
+        });
+        mdc.runtime_config
+            .set_engine_specific(TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, true)
+            .unwrap();
+        let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+
+        let mut budgeted = preprocessed_request();
+        budgeted.require_reasoning = true;
+        budgeted.stop_conditions.max_thinking_tokens = Some(32);
+        budgeted
+            .sampling_options
+            .guided_decoding
+            .get_or_insert_default()
+            .json = Some(schema.clone());
+        let err = preprocessor
+            .apply_tool_choice_guided_decoding(&req, &mut budgeted, true)
+            .expect_err("budgeted SGLang request with structural_tag boundary must be rejected");
+        assert_eq!(
+            err.error_type(),
+            dynamo_runtime::error::ErrorType::InvalidArgument
+        );
+        assert!(err.to_string().contains("thinking_token_budget"), "{err}");
+
+        let mut unbudgeted = preprocessed_request();
+        unbudgeted.require_reasoning = true;
+        unbudgeted
+            .sampling_options
+            .guided_decoding
+            .get_or_insert_default()
+            .json = Some(schema);
+        let constraint = preprocessor
+            .apply_tool_choice_guided_decoding(&req, &mut unbudgeted, true)
+            .unwrap();
+        assert_eq!(constraint, GuidedToolConstraint::StructuralTag);
+        assert!(!unbudgeted.require_reasoning);
     }
 
     #[test]
@@ -1421,7 +1663,7 @@ mod tests {
         tool_parser: Option<&str>,
         reasoning_parser: Option<&str>,
     ) -> std::sync::Arc<OpenAIPreprocessor> {
-        let mut mdc = crate::model_card::ModelDeploymentCard::load_from_disk(
+        let mut mdc = dynamo_model_card::model_card::ModelDeploymentCard::load_from_disk(
             "tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
         )
@@ -1633,7 +1875,7 @@ mod tests {
             "tool_choice": {"type": "function", "function": {"name": "get_weather"}}
         }));
         for parser in ["muse_spark", "hermes"] {
-            let mut mdc = crate::model_card::ModelDeploymentCard::load_from_disk(
+            let mut mdc = dynamo_model_card::model_card::ModelDeploymentCard::load_from_disk(
                 "tests/data/sample-models/mock-llama-3.1-8b-instruct",
                 None,
             )
@@ -1667,7 +1909,7 @@ mod tests {
 
     #[test]
     fn muse_spark_named_responses_prompt_keeps_qualified_name_and_full_schema() {
-        let response: crate::protocols::openai::responses::NvCreateResponse = serde_json::from_value(json!({
+        let response: dynamo_frontend_protocols::openai::responses::NvCreateResponse = serde_json::from_value(json!({
             "model": "test-model", "input": "Get the weather",
             "tools": [{"type": "namespace", "name": "weather", "defer_loading": true, "tools": [
                 {"type": "function", "name": "get_weather", "parameters": {"type": "object", "properties": {"location": {"type": "string"}}, "required": ["location"]}},
@@ -1681,7 +1923,7 @@ mod tests {
         let dynamo_renderer::PromptFormatter::OAI(formatter) =
             dynamo_renderer::PromptFormatter::from_parts(template, Default::default(), false)
                 .unwrap();
-        let mut mdc = crate::model_card::ModelDeploymentCard::load_from_disk(
+        let mut mdc = dynamo_model_card::model_card::ModelDeploymentCard::load_from_disk(
             "tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
         )
@@ -1707,7 +1949,7 @@ mod tests {
         let dynamo_renderer::PromptFormatter::OAI(formatter) =
             dynamo_renderer::PromptFormatter::from_parts(template, Default::default(), false)
                 .unwrap();
-        let mut mdc = crate::model_card::ModelDeploymentCard::load_from_disk(
+        let mut mdc = dynamo_model_card::model_card::ModelDeploymentCard::load_from_disk(
             "tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
         )
@@ -1749,13 +1991,15 @@ mod tests {
 
     #[test]
     fn muse_spark_named_deferred_chat_prompt_includes_parameter_schema() {
-        let source = include_str!("../../tests/data/muse_spark_open_deferred_tools.jinja");
+        let source = include_str!(
+            "../../../frontend-protocols/tests/data/muse_spark_open_deferred_tools.jinja"
+        );
         let template = serde_json::from_value(json!({"chat_template": source})).unwrap();
         let dynamo_renderer::PromptFormatter::OAI(formatter) =
             dynamo_renderer::PromptFormatter::from_parts(template, Default::default(), false)
                 .unwrap();
         for parser in ["muse_spark", "muse_spark_open"] {
-            let mut mdc = crate::model_card::ModelDeploymentCard::load_from_disk(
+            let mut mdc = dynamo_model_card::model_card::ModelDeploymentCard::load_from_disk(
                 "tests/data/sample-models/mock-llama-3.1-8b-instruct",
                 None,
             )
@@ -2762,7 +3006,7 @@ mod tests {
         let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/data/sample-models/mock-mistral-tekken");
         let mut mdc = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
-        mdc.model_type = crate::model_type::ModelType::Chat;
+        mdc.model_type = dynamo_model_card::model_type::ModelType::Chat;
         mdc.runtime_config.tool_call_parser = Some("mistral".to_string());
         mdc.runtime_config.reasoning_parser = Some("mistral".to_string());
         if llguidance_lark_grammar {
@@ -2914,8 +3158,10 @@ mod tests {
     }
 
     /// `guided_json` as preprocessing sets it from the request's reply schema.
-    fn guided_json(schema: &Value) -> Option<crate::protocols::common::GuidedDecodingOptions> {
-        crate::protocols::common::GuidedDecodingOptions::from_optional(
+    fn guided_json(
+        schema: &Value,
+    ) -> Option<dynamo_frontend_protocols::worker::GuidedDecodingOptions> {
+        dynamo_frontend_protocols::worker::GuidedDecodingOptions::from_optional(
             Some(schema.clone()),
             None,
             None,
@@ -3088,5 +3334,56 @@ mod tests {
             .apply_tool_choice_guided_decoding(&auto, &mut common_request, false)
             .unwrap();
         assert!(common_request.sampling_options.guided_decoding.is_none());
+    }
+
+    #[test]
+    fn test_tool_choice_conversion_preserves_request_level_parser_policy() {
+        use dynamo_frontend_protocols::anthropic::types::AnthropicCreateMessageRequest;
+
+        for (label, tool_choice, parsing_enabled) in [
+            ("auto", serde_json::json!({"type": "auto"}), true),
+            ("any", serde_json::json!({"type": "any"}), true),
+            (
+                "named",
+                serde_json::json!({"type": "tool", "name": "get_weather"}),
+                true,
+            ),
+            ("none", serde_json::json!({"type": "none"}), false),
+        ] {
+            let req: AnthropicCreateMessageRequest = serde_json::from_value(serde_json::json!({
+                "model": "test-model",
+                "max_tokens": 100,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tools": [{
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "input_schema": {"type": "object"}
+                }],
+                "tool_choice": tool_choice
+            }))
+            .unwrap();
+
+            let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
+            assert_eq!(
+                chat_req.inner.tools.as_ref().map(Vec::len),
+                Some(1),
+                "{label} must preserve tools"
+            );
+            assert_eq!(
+                crate::preprocessor::OpenAIPreprocessor::tool_call_parsing_enabled(&chat_req),
+                parsing_enabled,
+                "unexpected parser policy for Anthropic {label}"
+            );
+
+            match (label, chat_req.inner.tool_choice.as_ref()) {
+                ("auto", Some(ChatCompletionToolChoiceOption::Auto))
+                | ("any", Some(ChatCompletionToolChoiceOption::Required))
+                | ("none", Some(ChatCompletionToolChoiceOption::None)) => {}
+                ("named", Some(ChatCompletionToolChoiceOption::Named(named))) => {
+                    assert_eq!(named.function.name, "get_weather");
+                }
+                (_, actual) => panic!("unexpected converted tool choice for {label}: {actual:?}"),
+            }
+        }
     }
 }
