@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+from collections.abc import Iterator
 from importlib import resources
 
 _DATA_ROOTS = {
@@ -23,21 +24,23 @@ _DATA_ROOTS = {
 }
 
 
-class aic_data_roots(contextlib.ContextDecorator):
+@contextlib.contextmanager
+def aic_data_roots() -> Iterator[None]:
     """Point the shared variables at AIConfigurator's data for one call, then restore them.
 
     Wrap every call into ``aiconfigurator`` that prices a step or reads a system.
-    Use it as a context manager or as a decorator.
+    Use it as a context manager or as a decorator. Each entry restores the values
+    it found, so guarded functions may call each other or themselves. It is not
+    thread-safe: the environment belongs to the whole process.
     """
-
-    def __enter__(self) -> None:
-        package = resources.files("aiconfigurator_core")
-        self._saved = {name: os.environ.get(name) for name in _DATA_ROOTS}
-        for name, directory in _DATA_ROOTS.items():
-            os.environ[name] = str(package / directory)
-
-    def __exit__(self, *exc_info: object) -> None:
-        for name, value in self._saved.items():
+    package = resources.files("aiconfigurator_core")
+    saved = {name: os.environ.get(name) for name in _DATA_ROOTS}
+    for name, directory in _DATA_ROOTS.items():
+        os.environ[name] = str(package / directory)
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
             if value is None:
                 os.environ.pop(name, None)
             else:

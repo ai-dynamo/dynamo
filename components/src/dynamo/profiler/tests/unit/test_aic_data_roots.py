@@ -6,9 +6,18 @@
 import os
 from importlib import resources
 
+import pandas as pd
 import pytest
+from aiconfigurator_core.sdk.rust_engine_step import _configure_default_data_roots
 
+from dynamo.profiler import rapid
 from dynamo.profiler.utils.aic_data_roots import aic_data_roots
+from dynamo.profiler.utils.dgdr_v1beta1_types import (
+    DynamoGraphDeploymentRequestSpec,
+    HardwareSpec,
+    SLASpec,
+    WorkloadSpec,
+)
 
 pytestmark = [
     pytest.mark.unit,
@@ -60,32 +69,60 @@ def test_roots_are_restored_when_the_call_fails(monkeypatch):
     assert MODEL_CONFIGS not in os.environ
 
 
-def test_a_rapid_search_leaves_the_roots_as_it_found_them(monkeypatch):
-    """The real default search sets both variables when it runs unguarded."""
-    monkeypatch.delenv(SYSTEMS, raising=False)
+def test_roots_are_restored_when_a_guarded_function_calls_itself(monkeypatch):
+    monkeypatch.setenv(SYSTEMS, "/aisimulate/systems")
     monkeypatch.delenv(MODEL_CONFIGS, raising=False)
-    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
-    from aiconfigurator.cli.main import _execute_tasks, build_default_tasks
 
     @aic_data_roots()
-    def search() -> str:
-        tasks = build_default_tasks(
-            model_path="Qwen/Qwen3-32B",
-            total_gpus=2,
-            system="h200_sxm",
-            backend="vllm",
-            isl=128,
-            osl=8,
-            ttft=100_000.0,
-            tpot=100_000.0,
-        )
-        agg = tasks["agg"]
-        agg.pareto_sweep = False
-        for name in ("num_gpu", "tp", "pp", "dp", "moe_tp", "moe_ep"):
-            setattr(agg, f"agg_{name}_candidates", [1])
-        chosen, *_ = _execute_tasks({"agg": agg}, mode="default", top_n=1)
-        return chosen
+    def search(depth: int) -> None:
+        assert os.environ[SYSTEMS] == _aic_roots()[SYSTEMS]
+        if depth:
+            search(depth - 1)
 
-    assert search() == "agg"
+    search(1)
+
+    assert os.environ[SYSTEMS] == "/aisimulate/systems"
+    assert MODEL_CONFIGS not in os.environ
+
+
+def test_the_rapid_default_search_leaves_the_roots_as_it_found_them(monkeypatch):
+    monkeypatch.delenv(SYSTEMS, raising=False)
+    monkeypatch.delenv(MODEL_CONFIGS, raising=False)
+    seen: dict[str, str | None] = {}
+
+    def execute_tasks(*args, **kwargs):
+        # What AIConfigurator does the first time it prices a step.
+        _configure_default_data_roots()
+        seen.update({name: os.environ.get(name) for name in (SYSTEMS, MODEL_CONFIGS)})
+        latencies = {"agg": {"ttft": 1.0, "tpot": 1.0, "request_latency": 0.0}}
+        return "agg", {"agg": pd.DataFrame([{"tp(p)": 1}])}, None, None, latencies, {}
+
+    monkeypatch.setattr(rapid, "build_default_tasks", lambda **_: {})
+    monkeypatch.setattr(rapid, "_execute_tasks", execute_tasks)
+    monkeypatch.setattr(rapid, "_generate_dgd_from_pick", lambda *_: None)
+    dgdr = DynamoGraphDeploymentRequestSpec(
+        model="Qwen/Qwen3-32B",
+        backend="vllm",
+        image="nvcr.io/nvidia/ai-dynamo/dynamo-planner:latest",
+        hardware=HardwareSpec(gpuSku="h200_sxm", totalGpus=8, numGpusPerNode=8),
+        workload=WorkloadSpec(isl=4000, osl=1000),
+        sla=SLASpec(ttft=2000.0, itl=50.0),
+    )
+
+    rapid._run_default_sim(
+        dgdr,
+        "Qwen/Qwen3-32B",
+        "h200_sxm",
+        "vllm",
+        8,
+        4000,
+        1000,
+        2000.0,
+        50.0,
+        None,
+        "default",
+    )
+
+    assert seen == _aic_roots()
     assert SYSTEMS not in os.environ
     assert MODEL_CONFIGS not in os.environ

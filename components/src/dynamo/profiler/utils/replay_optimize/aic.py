@@ -23,11 +23,19 @@ def _load_aic_modules() -> tuple[Any, Any, Any]:
     return common, task, utils
 
 
-@aic_data_roots()
 def _enumerate_dense_tp_candidates(
     backend: str, system: str
 ) -> tuple[list[int], list[int]]:
-    common, task, utils = _load_aic_modules()
+    # Load before entering the guard: the guard needs the package too, and a
+    # missing package must surface as the error _load_aic_modules raises.
+    modules = _load_aic_modules()
+    with aic_data_roots():
+        return _dense_tp_candidates(*modules, backend, system)
+
+
+def _dense_tp_candidates(
+    common: Any, task: Any, utils: Any, backend: str, system: str
+) -> tuple[list[int], list[int]]:
     backend_enum = getattr(common.BackendName, backend)
     prefill_cfg, decode_cfg = task.build_disagg_parallel_lists(
         backend_name=backend,

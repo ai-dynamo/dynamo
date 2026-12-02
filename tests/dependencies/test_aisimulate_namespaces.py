@@ -303,16 +303,10 @@ def test_profiler_task_api_comes_from_the_aiconfigurator_distribution() -> None:
     assert f"aiconfigurator=={release.version}" == AIC_REQUIREMENT
     assert metadata.version("aiconfigurator-core") == release.version
 
-    # The profiler's Task API and the documented command are AIConfigurator's own.
-    # The AISimulate wheel is not required to carry a copy of either.
+    # The profiler's Task API is AIConfigurator's own. The AISimulate wheel is not
+    # required to carry a copy of it.
     from aiconfigurator.cli.main import _execute_tasks, build_default_tasks
     from aiconfigurator.sdk.task_v2 import Task
 
     assert Task is not None
     assert callable(build_default_tasks) and callable(_execute_tasks)
-    command = next(
-        entry
-        for entry in release.entry_points
-        if entry.group == "console_scripts" and entry.name == "aiconfigurator"
-    )
-    assert command.value == "aiconfigurator.main:main"

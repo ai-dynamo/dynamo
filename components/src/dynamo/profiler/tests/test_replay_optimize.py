@@ -3,6 +3,7 @@
 
 import json
 import pickle
+import sys
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -385,6 +386,21 @@ def test_enumerate_dense_tp_candidates_filters_to_tp_only(monkeypatch) -> None:
 
     assert prefill_tps == [1, 2, 4]
     assert decode_tps == [1, 2, 4]
+
+
+def test_enumerate_dense_tp_candidates_names_a_missing_aiconfigurator(
+    monkeypatch,
+) -> None:
+    for name in (
+        "aiconfigurator_core",
+        "aiconfigurator_core.sdk.common",
+        "aiconfigurator_core.sdk.utils",
+        "aiconfigurator.sdk.task_v2",
+    ):
+        monkeypatch.setitem(sys.modules, name, None)
+
+    with pytest.raises(RuntimeError, match="AIConfigurator is required"):
+        replay_optimize._enumerate_dense_tp_candidates("vllm", "h200_sxm")
 
 
 def test_iter_tp_states_with_equal_workers_respects_gpu_budget() -> None:
