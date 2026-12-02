@@ -22,11 +22,14 @@ use dynamo_scheduler::host::{PrefillLoadEstimator, RoutingConstraints};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ChatEngineSelection, GenerateEngineSelection, KvSourceMembershipWatch, Model,
-    RuntimeConfigWatch, SystemOneExecutionSelection, SystemOneSelectionError, WorkerSet,
-    kv_source_watch::KvSourceMembershipCoordinator, runtime_config_watch,
+    ChatEngineSelection, GenerateEngineSelection, Model, SystemOneExecutionSelection,
+    SystemOneSelectionError, WorkerSet,
 };
 use dynamo_model_card::router_config::LoadThresholdConfig;
+use dynamo_state_sync::{
+    membership::{KvSourceMembershipCoordinator, KvSourceMembershipWatch},
+    runtime_configs::{RuntimeConfigWatch, runtime_config_watch},
+};
 
 use dynamo_runtime::{
     component::{Client, Endpoint},
@@ -36,14 +39,11 @@ use dynamo_runtime::{
 };
 
 use crate::{
-    kv_router::{
-        KvEventSourceRequirement, KvRouter, SelectionPolicySource,
-        shared_cache::HicacheSharedKvCache,
-    },
-    lora::state_tracker::{LoraWorkerObservation, LoraWorkerProjection},
+    kv_router::{KvRouter, SelectionPolicySource, shared_cache::HicacheSharedKvCache},
     lora::{
         LoadEstimatorSubscription, LoraFilter, LoraRoutingTable, LoraStateTracker,
         load_estimator::LoadEstimator,
+        state_tracker::{LoraWorkerObservation, LoraWorkerProjection},
     },
     worker_type::WorkerType,
 };
@@ -68,6 +68,7 @@ use dynamo_model_card::{
     model_card::ModelDeploymentCard,
     model_type::ModelType,
 };
+use dynamo_state_sync::indexer::KvEventSourceRequirement;
 
 struct LoraEndpointDomain {
     routing_table: LoraRoutingTable,
@@ -2320,7 +2321,7 @@ impl ModelManager {
         let client = endpoint.client().await?;
         let parent_token = endpoint.component().drt().child_token();
         let scheduler_load =
-            crate::kv_router::SchedulerLoadSender::disabled(parent_token.child_token());
+            dynamo_state_sync::load::SchedulerLoadSender::disabled(parent_token.child_token());
         self.kv_chooser_for_with_policy_and_client(
             client,
             kv_cache_block_size,
@@ -2402,14 +2403,14 @@ impl ModelManager {
         is_eagle: bool,
     ) -> anyhow::Result<crate::kv_router::ManagedKvRouter> {
         let client = endpoint.client().await?;
-        let source = crate::kv_router::RouterLoadSource::from_worker_role_or_metric(
+        let source = dynamo_state_sync::load::RouterLoadSource::from_worker_role_or_metric(
             worker_role,
             metric_worker_type,
         );
-        let load_context = crate::kv_router::RoutingLoadContext::start(
+        let load_context = dynamo_state_sync::load::RoutingLoadContext::start(
             client.clone(),
             source,
-            crate::discovery::LoadThresholdHandle::new(Default::default()),
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
             &endpoint.component().drt().child_token(),
             None,
         )
@@ -2445,7 +2446,7 @@ impl ModelManager {
         metric_worker_type: &'static str,
         model_name: Option<String>,
         is_eagle: bool,
-        scheduler_load: crate::kv_router::SchedulerLoadSender,
+        scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
         cancellation_token: CancellationToken,
     ) -> anyhow::Result<Arc<KvRouter>> {
         if let Some(config) = &kv_router_config {
@@ -2482,7 +2483,7 @@ impl ModelManager {
         metric_worker_type: &'static str,
         model_name: Option<String>,
         is_eagle: bool,
-        scheduler_load: crate::kv_router::SchedulerLoadSender,
+        scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
         cancellation_token: CancellationToken,
     ) -> anyhow::Result<Arc<KvRouter>> {
         if let Some(config) = &mut kv_router_config {
@@ -3075,7 +3076,6 @@ mod tests {
         transports::event_plane::EventScope,
     };
 
-    use crate::discovery::{KvEventSource, KvSourceStatus};
     use dynamo_frontend_protocols::{
         Annotated,
         worker::{llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest},
@@ -3084,6 +3084,7 @@ mod tests {
         DISAGG_PREFILL_CANCEL_ANYTIME_V1, ModelRuntimeConfig,
     };
     use dynamo_model_card::model_card::ModelDeploymentCard;
+    use dynamo_state_sync::membership::{KvEventSource, KvSourceStatus};
 
     fn make_worker_set(namespace: &str, mdcsum: &str) -> WorkerSet {
         WorkerSet::new(
@@ -4631,7 +4632,7 @@ mod tests {
             crate::session_affinity::SessionAffinityMode::Hard,
             "topology-model".to_string(),
             worker_set.namespace().to_string(),
-            crate::discovery::LoadThresholdHandle::new(Default::default()),
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
             CancellationToken::new(),
         );
         let encoder = crate::kv_router::EncoderRouter::new(

@@ -1,0 +1,52 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-sglang"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Dynamo's SGLang integration: the engine for SGLang's native gRPC server and the SGLang /generate format."
+
+[features]
+mm-routing = ["dynamo-llm/mm-routing"]
+testkit = ["dep:proptest"]
+
+[dependencies]
+dynamo-backend-common = { workspace = true }
+dynamo-error = { workspace = true, features = ["http"] }
+dynamo-frontend-protocols = { workspace = true }
+dynamo-llm = { workspace = true }
+dynamo-metrics = { workspace = true }
+dynamo-model-card = { workspace = true }
+dynamo-protocols = { workspace = true }
+dynamo-runtime = { workspace = true }
+dynamo-sidecar-common = { workspace = true, features = ["tonic-v14"] }
+
+anyhow = { workspace = true }
+async-stream = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+base64 = "0.22"
+futures = { workspace = true }
+proptest = { version = "1.5", optional = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+sglang-api-types = { workspace = true }
+tonic-v14 = { workspace = true }
+
+[dev-dependencies]
+dynamo-backend-common = { workspace = true, features = ["testing"] }
+# Only this crate may dev-depend on the mocker, never the reverse: crate staging cannot publish a mutual dev-dependency.
+dynamo-sglang-mocker = { path = "../../mocker/servers/sglang" }
+proptest = "1.5"
