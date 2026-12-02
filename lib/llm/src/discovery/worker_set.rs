@@ -581,6 +581,10 @@ impl WorkerSet {
                 .runtime_config
                 .exclude_tools_when_tool_choice_none,
             output_parsed_by_chat_processor: self.chat_engine_parses_output,
+            backend_defers_structured_output_reasoning:
+                crate::preprocessor::structural_tag::backend_defers_structured_output_reasoning(
+                    &self.card.runtime_config,
+                ),
             ..dynamo_frontend_protocols::openai::ParsingOptions::new(
                 self.card.runtime_config.tool_call_parser.clone(),
                 self.card.runtime_config.reasoning_parser.clone(),

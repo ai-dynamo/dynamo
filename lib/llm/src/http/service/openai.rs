@@ -1593,6 +1593,10 @@ async fn completions_single(
                     data.fold_echo();
                 }
                 let semantic_error = set_stream_semantic_error(&response, &producer_error_signal);
+                crate::http::service::metrics::observe_completion_finish_reason(
+                    &response,
+                    &mut response_collector,
+                );
                 // Calls observe_response() on each token
                 let result = process_response_using_event_converter_and_observe_metrics(
                     EventConverter::from(response),
@@ -1631,6 +1635,10 @@ async fn completions_single(
         // with release time instead of arrival time.
         let mut http_queue_guard = Some(http_queue_guard);
         let stream = stream.inspect(move |response| {
+            crate::http::service::metrics::observe_completion_finish_reason(
+                response,
+                &mut response_collector,
+            );
             // Calls observe_response() on each token - drops http_queue_guard on first token
             process_response_and_observe_metrics(
                 response,
@@ -1972,6 +1980,10 @@ async fn completions_batch(
                     data.fold_echo();
                 }
                 let semantic_error = set_stream_semantic_error(&response, &producer_error_signal);
+                crate::http::service::metrics::observe_completion_finish_reason(
+                    &response,
+                    &mut response_collector,
+                );
                 // Calls observe_response() on each token
                 let result = process_response_using_event_converter_and_observe_metrics(
                     EventConverter::from(response),
@@ -2007,6 +2019,10 @@ async fn completions_batch(
         // Tap the stream to collect metrics for non-streaming requests without altering items
         let mut http_queue_guard = Some(http_queue_guard);
         let stream = merged_stream.inspect(move |response| {
+            crate::http::service::metrics::observe_completion_finish_reason(
+                response,
+                &mut response_collector,
+            );
             // Calls observe_response() on each token - drops http_queue_guard on first token
             process_response_and_observe_metrics(
                 response,
@@ -5319,12 +5335,18 @@ async fn responses(
         request.insert(PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, true);
     }
 
-    if crate::request_trace::policy().emit_request_end_records()
-        && let Some(tool_names) = response_params.tool_names.clone()
-    {
+    if crate::request_trace::policy().emit_request_end_records() {
+        if let Some(tool_names) = response_params.tool_names.clone() {
+            request.insert(
+                crate::request_trace::CLIENT_TOOL_NAMES_CONTEXT_KEY,
+                crate::request_trace::ClientToolNames(std::sync::Arc::new(tool_names)),
+            );
+        }
+        // The output conversions derive each `call_id` from the call itself,
+        // so the trace derives the same one with the final params.
         request.insert(
-            crate::request_trace::CLIENT_TOOL_NAMES_CONTEXT_KEY,
-            crate::request_trace::ClientToolNames(std::sync::Arc::new(tool_names)),
+            crate::request_trace::CLIENT_TOOL_CALL_IDS_CONTEXT_KEY,
+            crate::request_trace::responses_client_tool_call_ids(&response_params),
         );
     }
 

@@ -149,7 +149,6 @@ ignore:
   # Removed by trtllm upstream-base migration; claim here so changed-files
   # validation passes on the deletion diff without triggering trtllm CI.
   - 'container/build_trtllm_wheel.sh'
-  - 'container/deps/trtllm/**'
   - 'scripts/dco_check.py'
   - 'scripts/validate_agent_instructions.py'
   - 'scripts/validate_skills.py'
@@ -225,6 +224,12 @@ core:
   # Rust sidecars have their own classification and do not use the framework
   # container or E2E pipelines triggered by `core`.
   - '!lib/sidecar/**'
+  # So do the engine crates that only sidecar crates host. `dynamo-trtllm` also
+  # links into the Python wheel through `dynamo-trtllm-sidecar`; like
+  # `lib/sidecar/trtllm/**`, it is left to the `rust` checks.
+  - '!lib/backends/lpx/**'
+  - '!lib/backends/trtllm/**'
+  - '!lib/backends/triton/**'
   - '!components/src/dynamo/artifacts/vllm/**'
   - '!tests/test_generate_kustomize_openapi.py'
   - '!tests/test_kustomize_matrix.py'
@@ -398,16 +403,6 @@ planner:
   - '!**/*.md'
   - '!**/*.rst'
 
-sidecar_trtllm_image:
-  # PR CI runs nightly resolver/harness CPU tests; GPU cases run in nightly CI.
-  - 'lib/sidecar/trtllm/ci/**'
-  - 'lib/llm/tests/data/media/triangle_240p_10.mp4'
-  - '.github/actions/changed-files/**'
-  - '.github/filters.yaml'
-  - '.github/workflows/pr.yaml'
-  - '!**/*.md'
-  - '!**/*.rst'
-
 sidecar:
   # TODO: Expand this to every Dockerfile and composite-action input after the
   # acceptable CI fan-out is agreed. Keep the remaining scope narrow for now.
@@ -415,7 +410,6 @@ sidecar:
   # The engine crates the sidecars host.
   - 'lib/backends/**'
   - '.github/workflows/shared-build-sidecar.yml'
-  - '.github/workflows/shared-test-trtllm-nightly-image.yml'
   - 'tests/serve/test_sidecar.py'
   - 'tests/router/common.py'
   - 'tests/router/helper.py'
@@ -456,6 +450,7 @@ sglang:
 
 trtllm:
   - 'container/deps/requirements.trtllm.txt'
+  - 'container/deps/trtllm/**'
   - 'examples/backends/trtllm/**'
   - 'components/src/dynamo/trtllm/**'
   - 'container/templates/trtllm_*'
@@ -511,6 +506,9 @@ frontend:
   # Sidecars are standalone Rust binaries and are not part of the frontend
   # image or its E2E test pipeline.
   - '!lib/sidecar/**'
+  - '!lib/backends/lpx/**'
+  - '!lib/backends/trtllm/**'
+  - '!lib/backends/triton/**'
   - '!components/src/dynamo/artifacts/vllm/**'
   - '!**/*.md'
   - '!**/*.rst'
@@ -524,9 +522,9 @@ rust:
   - 'deny.toml'
   # Compiled into the native OpenAPI serializer/deserializer tests.
   - 'lib/llm/tests/fixtures/openapi/*.json'
-  # Sidecar protobuf contracts are compiled by crate build scripts and need the
-  # same workspace checks as sidecar Rust sources.
-  - 'lib/sidecar/**/*.proto'
+  # Backend protobuf contracts are compiled by crate build scripts and need the
+  # same workspace checks as the backends' Rust sources.
+  - 'lib/backends/**/*.proto'
   # The prometheus_names.py sync check runs as part of cargo test in the
   # rust-tests job; trigger it when the generator template or committed output
   # changes.

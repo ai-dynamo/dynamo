@@ -3175,28 +3175,42 @@ dependencies = [
 ]
 
 [[package]]
-name = "dynamo-lpx-sidecar"
+name = "dynamo-lpx"
 version = "1.8.0"
 dependencies = [
- "anyhow",
  "async-stream",
  "async-trait",
- "axum 0.8.4",
- "clap",
  "dynamo-backend-common",
  "dynamo-runtime",
  "dynamo-sidecar-common",
- "dynamo-trtllm-sidecar",
+ "dynamo-trtllm",
  "futures",
  "prost-types 0.13.5",
  "serde_json",
- "tempfile",
  "tokio",
  "tokio-stream",
  "tokio-util",
  "tonic 0.13.1",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "dynamo-lpx-sidecar"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "axum 0.8.4",
+ "clap",
+ "dynamo-backend-common",
+ "dynamo-lpx",
+ "dynamo-runtime",
+ "dynamo-sidecar-common",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -3763,6 +3777,7 @@ dependencies = [
  "dynamo-kv-hashing",
  "dynamo-kv-indexer",
  "dynamo-llm",
+ "dynamo-lpx",
  "dynamo-lpx-sidecar",
  "dynamo-mocker",
  "dynamo-model-card",
@@ -3772,6 +3787,7 @@ dependencies = [
  "dynamo-sglang-sidecar",
  "dynamo-sidecar-common",
  "dynamo-state-sync",
+ "dynamo-trtllm",
  "dynamo-trtllm-mocker",
  "dynamo-trtllm-sidecar",
  "dynamo-vllm",
@@ -3914,6 +3930,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-triton"
+version = "1.8.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "base64 0.22.1",
+ "dynamo-backend-common",
+ "dynamo-frontend-protocols",
+ "dynamo-llm",
+ "dynamo-model-card",
+ "dynamo-protocols 10.0.1",
+ "dynamo-sidecar-common",
+ "dynamo-triton-mocker",
+ "futures",
+ "prost 0.13.5",
+ "prost-reflect",
+ "protox",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-stream",
+ "tonic 0.13.1",
+ "tracing",
+ "url",
+ "validator",
+]
+
+[[package]]
 name = "dynamo-triton-mocker"
 version = "1.8.0"
 dependencies = [
@@ -3928,67 +3974,25 @@ name = "dynamo-triton-sidecar"
 version = "1.8.0"
 dependencies = [
  "anyhow",
- "async-stream",
- "async-trait",
- "base64 0.22.1",
  "clap",
  "dynamo-backend-common",
- "dynamo-frontend-protocols",
- "dynamo-llm",
- "dynamo-model-card",
- "dynamo-protocols 10.0.1",
  "dynamo-runtime",
  "dynamo-sidecar-common",
- "dynamo-triton-mocker",
- "futures",
- "prost 0.13.5",
- "prost-reflect",
- "protox",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "sha2 0.10.9",
+ "dynamo-triton",
  "tempfile",
  "tokio",
- "tokio-stream",
  "tokio-util",
- "tonic 0.13.1",
  "tracing",
  "url",
- "validator",
 ]
 
 [[package]]
-name = "dynamo-trtllm-mocker"
-version = "1.8.0"
-dependencies = [
- "anyhow",
- "async-stream",
- "clap",
- "dashmap",
- "dynamo-backend-common",
- "dynamo-mocker",
- "dynamo-trtllm-sidecar",
- "futures",
- "prost-types 0.13.5",
- "serde_json",
- "tokio",
- "tokio-stream",
- "tonic 0.13.1",
- "tonic-health 0.13.1",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "dynamo-trtllm-sidecar"
+name = "dynamo-trtllm"
 version = "1.8.0"
 dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
- "clap",
  "dynamo-backend-common",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
@@ -4013,6 +4017,41 @@ dependencies = [
  "tonic-build 0.13.1",
  "tonic-health 0.13.1",
  "tracing",
+]
+
+[[package]]
+name = "dynamo-trtllm-mocker"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "clap",
+ "dashmap",
+ "dynamo-backend-common",
+ "dynamo-mocker",
+ "dynamo-trtllm",
+ "futures",
+ "prost-types 0.13.5",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tonic 0.13.1",
+ "tonic-health 0.13.1",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "dynamo-trtllm-sidecar"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dynamo-backend-common",
+ "dynamo-runtime",
+ "dynamo-sidecar-common",
+ "dynamo-trtllm",
 ]
 
 [[package]]
