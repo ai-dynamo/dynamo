@@ -443,9 +443,10 @@ impl GuidedToolConstraint {
     pub fn frames_structured_answer(&self) -> bool {
         matches!(
             self,
-            Self::BeamTurnGrammar {
-                frames_answer: true
-            }
+            Self::StructuralTag
+                | Self::BeamTurnGrammar {
+                    frames_answer: true
+                }
         )
     }
 }
@@ -514,6 +515,13 @@ pub struct ParsingOptions {
     )]
     pub exclude_tools_when_tool_choice_none: bool,
 
+    /// Whether the worker's backend defers structured-output grammars until after
+    /// reasoning (for example, vLLM's engine reasoning gate or SGLang's per-request
+    /// reasoning gate), so the preprocessor does not wrap standalone `response_format`
+    /// in a reasoning-aware structural tag.
+    #[serde(default)]
+    pub backend_defers_structured_output_reasoning: bool,
+
     /// The request's declared tool schemas. Threaded through so batch-path
     /// argument parsing (`unified_parser::parse_complete`) can type-coerce
     /// arguments against the same schema the streaming path already uses via
@@ -524,6 +532,12 @@ pub struct ParsingOptions {
     /// round-tripped, so it is skipped rather than wired into the wire format.
     #[serde(skip)]
     pub tools: Vec<ToolDefinition>,
+
+    /// The chat engine is a Python chat processor that already split reasoning
+    /// and tool calls from the generated text. Non-streaming aggregation keeps
+    /// its content and structured calls instead of parsing the text again.
+    #[serde(default)]
+    pub output_parsed_by_chat_processor: bool,
 }
 
 impl Default for ParsingOptions {
@@ -549,7 +563,9 @@ impl ParsingOptions {
             structural_tag: None,
             exclude_tools_when_tool_choice_none:
                 dynamo_model_card::local_model::runtime_config::default_exclude_tools_when_tool_choice_none(),
+            backend_defers_structured_output_reasoning: false,
             tools: Vec::new(),
+            output_parsed_by_chat_processor: false,
         }
     }
 
@@ -605,12 +621,15 @@ impl ParsingOptions {
             if !whole_response_decoder && !reasoning_would_select_v2 {
                 self.tool_call_parser = None;
             }
-            // The Beam turn grammar shaped the whole turn (answer included) and installs
-            // no tool JSON, so it still describes the output when calls are not allowed.
-            if !matches!(
+            // The Beam turn grammar shaped the whole turn (answer included), and a
+            // reasoning-aware structural tag for `response_format` owns the structured
+            // answer even when tool calls are disabled. Neither installs tool JSON.
+            let preserves_turn_grammar = matches!(
                 self.guided_tool_constraint,
                 GuidedToolConstraint::BeamTurnGrammar { .. }
-            ) {
+            ) || (self.structured_response
+                && self.guided_tool_constraint.frames_structured_answer());
+            if !preserves_turn_grammar {
                 self.guided_tool_constraint = GuidedToolConstraint::None;
             }
         }
