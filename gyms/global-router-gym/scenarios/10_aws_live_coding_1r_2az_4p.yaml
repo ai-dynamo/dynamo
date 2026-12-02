@@ -1,0 +1,132 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version: "0.1"
+name: aws-live-coding-1r-2az-4p
+description: >
+  Single-region (us-east-2), two-AZ (us-east-2a, us-east-2b), four-pool live AWS
+  mocker scenario for a single-tenant multi-model coding platform (heterogeneous
+  frontier + fast helper pools across both AZs behind actual Dynamo Global Router).
+duration_ms: 60000
+
+topology:
+  regions: [us-east-2]
+  zones:
+    us-east-2: [us-east-2a, us-east-2b]
+  network:
+    defaults:
+      same_zone: { rtt_ms: 0.5, bandwidth_gbps: 100.0 }
+      same_region_cross_zone: { rtt_ms: 2.0, bandwidth_gbps: 25.0 }
+
+fleet:
+  pools:
+    - id: sachal-global-router-ohio/gr-pools/gym-2a-frontier
+      region: us-east-2
+      zone: us-east-2a
+      model: coding-frontier
+      frontends: 1
+      engine: { mode: aggregated, hardware: h200_sxm, replicas: 2, speedup_ratio: 2.0 }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 1000 }
+    - id: sachal-global-router-ohio/gr-pools/gym-2b-frontier
+      region: us-east-2
+      zone: us-east-2b
+      model: coding-frontier
+      frontends: 1
+      engine: { mode: aggregated, hardware: h100_sxm, replicas: 2, speedup_ratio: 1.0 }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 1000 }
+    - id: sachal-global-router-ohio/gr-pools/gym-2a-fast
+      region: us-east-2
+      zone: us-east-2a
+      model: coding-fast
+      frontends: 1
+      engine: { mode: aggregated, hardware: h200_sxm, replicas: 2, speedup_ratio: 2.0 }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 1000 }
+    - id: sachal-global-router-ohio/gr-pools/gym-2b-fast
+      region: us-east-2
+      zone: us-east-2b
+      model: coding-fast
+      frontends: 1
+      engine: { mode: aggregated, hardware: h100_sxm, replicas: 2, speedup_ratio: 1.5 }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 1000 }
+
+global_router:
+  policy:
+    type: affinity
+    headroom_factor: 2.0
+    session_idle_secs: 1800
+    affinity_store:
+      type: dynamodb
+      scope: sachal-gr-ddb
+      read_latency_ms: 3.0
+      write_latency_ms: 6.0
+      timeout_ms: 1000
+      cache_ttl_ms: 1000
+  ingresses:
+    - id: gr-ohio
+      region: us-east-2
+      replicas: 2
+      replica_lb: round_robin
+  endpoints:
+    main:
+      routing:
+        fixed: gr-ohio
+
+tenants:
+  - id: coding-app
+    tier: enterprise
+    credential_id: tok_coding_app
+
+traffic:
+  streams:
+    - id: coding-agent-sessions
+      tenant: coding-app
+      endpoint: main
+      client_regions: { us-east-2: 1.0 }
+      model:
+        mixture:
+          - { model: coding-frontier, weight: 0.65 }
+          - { model: coding-fast, weight: 0.35 }
+        scope: per_request
+      session_header: x-dynamo-session-id
+      source:
+        kind: aiperf_synthetic
+        prompt_tokens_mean: 512
+        output_tokens_mean: 64
+        turns_per_session: 6
+        tool_wait_ms_mean: 150
+        num_sessions: 16
+        seed: 7
+      execution:
+        mode: closed_loop_sessions
+        session_arrival: { type: poisson, rate_per_sec: 4.0, seed: 7 }
+    - id: autocomplete-helper
+      tenant: coding-app
+      endpoint: main
+      client_regions: { us-east-2: 1.0 }
+      model: { fixed: coding-fast }
+      session_header: x-dynamo-session-id
+      source:
+        kind: aiperf_synthetic
+        prompt_tokens_mean: 256
+        output_tokens_mean: 32
+        turns_per_session: 4
+        tool_wait_ms_mean: 100
+        num_sessions: 12
+        seed: 19
+      execution:
+        mode: closed_loop_sessions
+        session_arrival: { type: poisson, rate_per_sec: 3.0, seed: 19 }
+
+objectives:
+  global:
+    ttft_p95_ms: 800
+    session_stickiness_min: 0.90
+    error_rate_max: 0.005
+  per_tenant:
+    coding-app:
+      ttft_p95_ms: 800
+      local_region_share_min: 0.99
