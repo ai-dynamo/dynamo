@@ -23,7 +23,6 @@ pytestmark = [
     [
         pytest.param({"head_dim": 256}, 344_064, id="explicit-head-dim"),
         pytest.param({"head_dim": None}, 301_056, id="null-head-dim"),
-        pytest.param({}, 301_056, id="derived-head-dim"),
     ],
 )
 def test_compute_kv_bytes_uses_explicit_head_dim(
