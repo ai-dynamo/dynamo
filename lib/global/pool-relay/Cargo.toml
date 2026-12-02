@@ -20,7 +20,7 @@ ckf-diagnostics = ["dynamo-state-sync/ckf-diagnostics"]
 # repo
 dynamo-global-common = { workspace = true, features = ["grpc"] }
 dynamo-global-discovery-client = { workspace = true }
-dynamo-global-view-broadcaster = { path = "../global-view-broadcaster" }
+dynamo-global-view-broadcaster = { path = "../view-broadcaster" }
 dynamo-kv-events = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
 dynamo-kv-indexer = { workspace = true }

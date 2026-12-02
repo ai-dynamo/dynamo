@@ -97,10 +97,10 @@ areas:
 - label: global-router
   github_team: '@ai-dynamo/dynamo-global-router-codeowners'
   path_globs:
-  - lib/global-view-broadcaster/
+  - lib/global/view-broadcaster/
   - components/src/dynamo/pool_relay/
   - container/global-discovery-service.yaml
-  - lib/global-view-receiver/
+  - lib/global/view-receiver/
   - docs/fern/pages/developer-guide/knowledge-base/modular-components/router/multi-dc-kv-routing.md
   - lib/global-*/**
   - docs/fern/pages/kubernetes/kv-aware-routing/pool-relay.md
@@ -108,7 +108,7 @@ areas:
   - docs/fern/pages/reference/components/pool-relay-configuration.md
   - docs/fern/pages/reference/components/global-discovery-service-configuration.md
   - lib/bindings/python/rust/llm/pool_relay.rs
-  - lib/pool-relay/
+  - lib/global/pool-relay/
   - tests/router/test_pool_relay_e2e.py
 - label: backend-vllm
   github_team: '@ai-dynamo/dynamo-backend-vllm-codeowners'

@@ -67,7 +67,7 @@ request-trace-s3 = ["dynamo-llm/request-trace-s3"]
 # must not enable `extension-module`.
 aisim-core = { version = "=0.15.0-dev.202611230000000114", optional = true, features = ["python"] }
 dynamo-runtime = { path = "../../runtime" }
-dynamo-pool-relay = { path = "../../pool-relay" }
+dynamo-pool-relay = { path = "../../global/pool-relay" }
 dynamo-discovery = { path = "../../discovery" }
 dynamo-router-host = { path = "../../router-host" }
 dynamo-lora = { path = "../../lora" }

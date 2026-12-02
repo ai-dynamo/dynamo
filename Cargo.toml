@@ -11,7 +11,7 @@ members = [
     "lib/state-sync",
     "lib/router-host",
     "lib/discovery",
-    "lib/pool-relay",
+    "lib/global/pool-relay",
     "lib/lora",
     "lib/rl",
     "lib/runtime",
@@ -34,14 +34,14 @@ members = [
     "lib/router/slot-tracker",
     "lib/router/worker-selection",
     "lib/http-server",
-    "lib/global-common",
-    "lib/global-discovery-client",
-    "lib/global-discovery-service",
-    "lib/global-frontend",
-    "lib/global-router",
-    "lib/global-router-store-dynamodb",
-    "lib/global-view-broadcaster",
-    "lib/global-view-receiver",
+    "lib/global/common",
+    "lib/global/discovery-client",
+    "lib/global/discovery-service",
+    "lib/global/frontend",
+    "lib/global/router",
+    "lib/global/router-store-dynamodb",
+    "lib/global/view-broadcaster",
+    "lib/global/view-receiver",
     "lib/router-plugins/catalog",
     "lib/router-plugins/builtin",
     "lib/generate-format",
@@ -101,7 +101,7 @@ aisim-core = { version = "=0.15.0-dev.202611230000000114" }
 
 # Local crates
 dynamo-runtime = { path = "lib/runtime", version = "1.8.0" }
-dynamo-global-discovery-client = { path = "lib/global-discovery-client", version = "1.8.0" }
+dynamo-global-discovery-client = { path = "lib/global/discovery-client", version = "1.8.0" }
 dynamo-llm = { path = "lib/llm", version = "1.8.0", default-features = false }
 dynamo-lora = { path = "lib/lora", version = "1.8.0" }
 dynamo-sglang = { path = "lib/backends/sglang", version = "1.8.0" }
@@ -122,7 +122,7 @@ dynamo-preprocessor = { path = "lib/preprocessor", version = "1.8.0" }
 dynamo-state-sync = { path = "lib/state-sync", version = "1.8.0" }
 dynamo-router-host = { path = "lib/router-host", version = "1.8.0" }
 dynamo-discovery = { path = "lib/discovery", version = "1.8.0" }
-dynamo-pool-relay = { path = "lib/pool-relay", version = "1.8.0" }
+dynamo-pool-relay = { path = "lib/global/pool-relay", version = "1.8.0" }
 dynamo-metrics = { path = "lib/metrics", version = "1.8.0" }
 dynamo-data-gen = { path = "lib/data-gen", version = "1.8.0" }
 dynamo-admission = { path = "lib/router/admission", version = "1.8.0" }
@@ -130,9 +130,9 @@ dynamo-kv-events = { path = "lib/kv-events", version = "1.8.0" }
 dynamo-kv-hashing = { path = "lib/kv-hashing", version = "1.8.0" }
 dynamo-kv-hints = { path = "lib/router/kv-hints", version = "1.8.0" }
 dynamo-kv-indexer = { path = "lib/router/kv-indexer", version = "1.8.0" }
-dynamo-global-common = { path = "lib/global-common", version = "1.8.0" }
-dynamo-global-router = { path = "lib/global-router", version = "1.8.0" }
-dynamo-global-router-store-dynamodb = { path = "lib/global-router-store-dynamodb", version = "1.8.0" }
+dynamo-global-common = { path = "lib/global/common", version = "1.8.0" }
+dynamo-global-router = { path = "lib/global/router", version = "1.8.0" }
+dynamo-global-router-store-dynamodb = { path = "lib/global/router-store-dynamodb", version = "1.8.0" }
 dynamo-http-server = { path = "lib/http-server", version = "1.8.0" }
 dynamo-memory = { path = "lib/memory", version = "1.8.0" }
 dynamo-mocker = { path = "lib/mocker", version = "1.8.0" }

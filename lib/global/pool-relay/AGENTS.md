@@ -4,7 +4,7 @@
 
 ## Rules
 
-- Discovery card decoding, event-plane subjects, load frames, CBI1 encoding, pool identity, and `relay.proto` are cross-process contracts under [`src/docs/grpc-contract.md`](src/docs/grpc-contract.md) and the [N-2 rules](../llm/AGENTS.md#n-2-worker--frontend-compatibility).
+- Discovery card decoding, event-plane subjects, load frames, CBI1 encoding, pool identity, and `relay.proto` are cross-process contracts under [`src/docs/grpc-contract.md`](src/docs/grpc-contract.md) and the [N-2 rules](../../llm/AGENTS.md#n-2-worker--frontend-compatibility).
 - `ckf-diagnostics` gates pull-only stats and snapshots; `build.rs` compiles `src/wan/grpc/protocol/relay.proto`.
 - Several tests bind local ports; rerun a failing one alone before treating it as a regression.
 
