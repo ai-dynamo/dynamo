@@ -691,9 +691,6 @@ def _wavy(count, *, seed=7):
 
 
 def test_presweep_task_forecasts_only_the_window(monkeypatch, tmp_path):
-    # The predictor module imports all three forecasting libraries.
-    for name in ("filterpy", "pmdarima", "prophet"):
-        pytest.importorskip(name)
     from dynamo.planner.core.load.predictors import ConstantPredictor
     from dynamo.planner.simulation.load_predictor import complete_predictor_preset
 
