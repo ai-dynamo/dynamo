@@ -165,7 +165,9 @@ def compute_kv_bytes_per_token(
     num_kv_heads = _config_get(config, "num_key_value_heads", "num_kv_heads")
     if num_kv_heads is None:
         num_kv_heads = num_attention_heads
-    head_dim = hidden_size // num_attention_heads
+    head_dim = _config_get(config, "head_dim")
+    if head_dim is None:
+        head_dim = hidden_size // num_attention_heads
     dtype_bytes = get_kv_cache_dtype_bytes(config, kv_cache_dtype)
     kv_bytes = num_layers * 2 * num_kv_heads * head_dim * dtype_bytes
     logger.debug(
