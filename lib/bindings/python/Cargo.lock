@@ -2263,8 +2263,8 @@ version = "1.8.0"
 dependencies = [
  "anyhow",
  "dynamo-llm",
- "dynamo-sglang-generate",
- "dynamo-vllm-generate",
+ "dynamo-sglang",
+ "dynamo-vllm",
 ]
 
 [[package]]
@@ -2482,6 +2482,7 @@ dependencies = [
  "dynamo-scheduler",
  "dynamo-session-affinity",
  "dynamo-slot-tracker",
+ "dynamo-state-sync",
  "dynamo-tokenizers",
  "dynamo-tokens",
  "dynamo-worker-selection",
@@ -2827,6 +2828,7 @@ dependencies = [
  "dynamo-scheduler",
  "dynamo-sglang-sidecar",
  "dynamo-sidecar-common",
+ "dynamo-state-sync",
  "dynamo-trtllm-sidecar",
  "dynamo-vllm-sidecar",
  "dynamo-worker-selection",
@@ -3051,11 +3053,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "dynamo-sglang-generate"
+name = "dynamo-sglang"
 version = "1.8.0"
 dependencies = [
+ "anyhow",
+ "async-stream",
+ "async-trait",
  "axum",
  "base64 0.22.1",
+ "dynamo-backend-common",
  "dynamo-error",
  "dynamo-frontend-protocols",
  "dynamo-llm",
@@ -3063,29 +3069,11 @@ dependencies = [
  "dynamo-model-card",
  "dynamo-protocols 10.0.1",
  "dynamo-runtime",
- "serde",
- "serde_json",
- "tracing",
-]
-
-[[package]]
-name = "dynamo-sglang-sidecar"
-version = "1.8.0"
-dependencies = [
- "anyhow",
- "async-stream",
- "async-trait",
- "clap",
- "dynamo-backend-common",
- "dynamo-frontend-protocols",
- "dynamo-llm",
- "dynamo-model-card",
- "dynamo-runtime",
- "dynamo-sglang-generate",
  "dynamo-sidecar-common",
  "futures",
  "rand 0.9.4",
  "reqwest 0.12.28",
+ "serde",
  "serde_json",
  "sglang-api-types",
  "tokio",
@@ -3093,6 +3081,16 @@ dependencies = [
  "tonic 0.14.6",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "dynamo-sglang-sidecar"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dynamo-sglang",
+ "dynamo-sidecar-common",
 ]
 
 [[package]]
@@ -3133,6 +3131,40 @@ dependencies = [
  "serde",
  "slotmap",
  "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "dynamo-state-sync"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "async-trait",
+ "blake3",
+ "dashmap",
+ "dynamo-frontend-protocols",
+ "dynamo-kv-events",
+ "dynamo-kv-hashing",
+ "dynamo-kv-indexer",
+ "dynamo-kv-router",
+ "dynamo-metrics",
+ "dynamo-model-card",
+ "dynamo-router-protocol",
+ "dynamo-runtime",
+ "dynamo-scheduler",
+ "dynamo-slot-tracker",
+ "dynamo-tokens",
+ "futures",
+ "parking_lot",
+ "prometheus",
+ "rand 0.9.4",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tmq",
  "tokio",
  "tokio-util",
  "tracing",
@@ -3191,13 +3223,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "dynamo-trtllm-sidecar"
+name = "dynamo-trtllm"
 version = "1.8.0"
 dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
- "clap",
  "dynamo-backend-common",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
@@ -3205,6 +3236,7 @@ dependencies = [
  "dynamo-model-card",
  "dynamo-runtime",
  "dynamo-sidecar-common",
+ "dynamo-state-sync",
  "futures",
  "hmac 0.12.1",
  "prost 0.13.5",
@@ -3221,6 +3253,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-trtllm-sidecar"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dynamo-backend-common",
+ "dynamo-runtime",
+ "dynamo-sidecar-common",
+ "dynamo-trtllm",
+]
+
+[[package]]
 name = "dynamo-truthy"
 version = "1.8.0"
 dependencies = [
@@ -3228,12 +3272,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "dynamo-vllm-generate"
+name = "dynamo-vllm"
 version = "1.8.0"
 dependencies = [
  "anyhow",
+ "async-stream",
+ "async-trait",
  "axum",
  "base64 0.22.1",
+ "dynamo-backend-common",
  "dynamo-error",
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
@@ -3242,26 +3289,6 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-protocols 10.0.1",
- "dynamo-runtime",
- "serde",
- "serde_json",
- "tracing",
- "xxhash-rust",
-]
-
-[[package]]
-name = "dynamo-vllm-sidecar"
-version = "1.8.0"
-dependencies = [
- "anyhow",
- "async-stream",
- "async-trait",
- "base64 0.22.1",
- "clap",
- "dynamo-backend-common",
- "dynamo-frontend-protocols",
- "dynamo-llm",
- "dynamo-model-card",
  "dynamo-runtime",
  "dynamo-sidecar-common",
  "futures",
@@ -3275,6 +3302,18 @@ dependencies = [
  "tonic-health 0.14.6",
  "tracing",
  "vllm-proto",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "dynamo-vllm-sidecar"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dynamo-backend-common",
+ "dynamo-sidecar-common",
+ "dynamo-vllm",
 ]
 
 [[package]]
