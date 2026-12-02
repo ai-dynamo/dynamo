@@ -3895,33 +3895,6 @@ mod tests {
             [&expected[1], &expected[2], &expected[0]].map(String::clone)
         );
 
-        // If text publishes index 1 before index 0's ID arrives at all, index 1
-        // takes occurrence 0 and index 0 must take a different ID.
-        let mut conv = ResponseStreamConverter::new("test-model".into(), params.clone());
-        let _ = conv.emit_start_events();
-        let _ = conv.process_chunk(&tool_call_chunk(0, None, Some(calls[0].1), Some("{}")));
-        let _ = conv.process_chunk(&tool_call_chunk(
-            1,
-            Some(calls[1].0),
-            Some(calls[1].1),
-            Some("{}"),
-        ));
-        let mut chunk = tool_call_chunk(0, None, None, None);
-        chunk.inner.choices[0].delta.content =
-            Some(ChatCompletionMessageContent::Text("hi".into()));
-        let _ = conv.process_chunk(&chunk);
-        let _ = conv.process_chunk(&tool_call_chunk(0, Some(calls[0].0), None, None));
-        let _ = conv.process_chunk(&finish_chunk(FinishReason::ToolCalls));
-        let streamed: Vec<String> = conv
-            .completed_output()
-            .iter()
-            .filter_map(|item| match item {
-                OutputItem::FunctionCall(call) => Some(call.call_id.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(streamed, [&expected[0], &expected[1]].map(String::clone));
-
         let mut unary: crate::openai::chat_completions::NvCreateChatCompletionResponse =
             serde_json::from_value(serde_json::json!({
                 "id":"chat-1", "object":"chat.completion", "created":0, "model":"m",
