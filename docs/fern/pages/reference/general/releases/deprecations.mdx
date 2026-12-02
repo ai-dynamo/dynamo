@@ -254,6 +254,20 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 
   > **Migrate (Rust):** A crate that imported `KvStateAgent`, `KvStateAgentHost`, `KvStateAttachmentOwner`, `KvStateAttachmentDescriptor`, the `KvStateAgent*` configuration types, `resolve_stable_dp_slot_id`, or the `DEFAULT_KV_STATE_AGENT_*` constants from `dynamo_llm::kv_router::publisher` adds `dynamo-kv-state-agent` to its `Cargo.toml` and imports them from the `dynamo_kv_state_agent` crate root. Import `KvStateIngressProtocol` from `dynamo_state_sync::membership::kv_state_agent::KvStateIngressProtocol`.
 
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **The mocker runtime adapter, `/generate` format contract, and compatibility re-exports moved out of `dynamo-llm`.** The runtime mocker adapter (`mocker`) moved to `dynamo-mocker-engine` (`lib/mocker/engine`), the `/generate` format contract (`generate_format`) moved to `dynamo-generate-format` (`lib/generate-format`), and the remaining compatibility re-exports (`namespace`, `lora`, `tokenizers`, `file_json_field`/`log_json_err`, `worker_type`) and unused `common::versioned::Versioned` trait were removed from `dynamo-llm`.
+
+| Before (`dynamo_llm`) | Now |
+| :---- | :---- |
+| `dynamo_llm::mocker` (Rust path and `DYN_LOG` target) | `dynamo_mocker_engine` |
+| `dynamo_llm::generate_format` | `dynamo_generate_format` |
+| `dynamo_llm::namespace` | `dynamo_runtime::namespace` |
+| `dynamo_llm::lora` | `dynamo_lora` |
+| `dynamo_llm::tokenizers`, `dynamo_llm::{file_json_field, log_json_err}` | `dynamo_tokenizers` |
+| `dynamo_llm::worker_type` | `dynamo_router_protocol::worker_type` |
+| `dynamo_llm::common::versioned::Versioned` | Removed (unused; `ModelDeploymentCard` implements `dynamo_runtime::storage::kv::Versioned`) |
+
+  > **Migrate:** Update `DYN_LOG` filters from `dynamo_llm::mocker=<level>` to `dynamo_mocker_engine=<level>`, and import moved Rust items directly from their owner crates above. `dynamo-llm` does not re-export them.
+
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Selecting `velo` while TLS is configured uses the tcp response plane** ([#17885](https://github.com/ai-dynamo/dynamo/pull/17885)). Velo has no TLS. A process that selects `velo` while any `DYN_TCP_TLS_*` path is set or `DYN_TCP_TLS_INSECURE` is true now runs on tcp and logs one warning, instead of refusing to start.
 
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Frontend HTTP server log targets follow the move into `dynamo-http-server`.** The frontend's listener, service stages, scrape route, and connection monitor moved out of the `dynamo-llm` crate into `dynamo-http-server`, so their log lines report a `dynamo_http_server` target. The request metrics moved into `dynamo-metrics`; see the entry on metrics log targets.

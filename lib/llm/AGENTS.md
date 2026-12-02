@@ -1,3 +1,27 @@
+# lib/llm
+
+`dynamo-llm` is the frontend. It owns the OpenAI, Anthropic and System One HTTP service (`http`), the KServe gRPC service (`grpc`), the entrypoint that prepares an engine and runs an input (`entrypoint`), and the frontend serving-load publisher (`frontend_load`). `utils::lora_name_to_id` backs the Python binding of the same name.
+
+Everything else that used to live here is its own workspace crate, and `dynamo-llm` does not re-export any of them:
+
+| Crate | Path | Owns |
+|---|---|---|
+| `dynamo-discovery` | `lib/discovery` | model catalog (`ModelManager`, `ModelWatcher`, `WorkerSet`, `pipeline`), HiCache shared-cache client, scheduler-load publisher, LoRA gauges |
+| `dynamo-router-host` | `lib/router-host` | router request path (`KvRouter`, `RoutingHost`, prefill/encode hops, `role_routing`, `session_affinity`, `migration`, LoRA routing) |
+| `dynamo-state-sync` | `lib/state-sync` | router state sync: KV index ingest and recovery, active-sequence replica sync, worker load, KV event-source membership, `runtime_configs` |
+| `dynamo-preprocessor` | `lib/preprocessor` | preprocessor (`OpenAIPreprocessor`) and detokenizer (`backend`) |
+| `dynamo-telemetry` | `lib/telemetry` | request trace, sinks, replay, and agent context |
+| `dynamo-generate-format` | `lib/generate-format` | engine-native `/generate` format contract (`GenerateFormat`) and process-wide registry |
+| `dynamo-frontend-protocols` | `lib/frontend-protocols` | OpenAI, Anthropic, tensor, `nvext`, and worker wire types |
+| `dynamo-model-card` | `lib/model-card` | model deployment card, runtime config, local model, readiness, and model types |
+
+- The chain is frontend -> discovery -> router-host -> state-sync -> frontend-protocols -> model-card. `dynamo-preprocessor`, `dynamo-telemetry`, and `dynamo-generate-format` sit beside `dynamo-state-sync` above the protocols/metrics/model-card crates. No crate in the table depends on one above it.
+- Worker-side code lives in `dynamo-backend-common` (`lib/backend-common`: `admission_gate`, `first_token`, `fpm_publisher`, `kv_publisher` including `worker_query_endpoint`) and `dynamo-kv-state-agent` (`lib/kv-state-agent`, linked only by `lib/bindings/python`). `dynamo-llm` depends on `dynamo-backend-common` for the worker entrypoint only; neither depends on `dynamo-llm`.
+- The mocker runtime engine adapter lives in `dynamo-mocker-engine` (`lib/mocker/engine`), above `dynamo-backend-common`; `dynamo-llm` does not depend on it.
+- The Pool Relay lives in `dynamo-pool-relay` (`lib/pool-relay`), above `dynamo-state-sync`; `dynamo-llm` does not depend on it.
+- Under all of them: `dynamo-http-server`, `dynamo-metrics`, and `dynamo-error` (`http` feature).
+- Check: `cargo tree -e normal -p <crate> | grep 'dynamo-llm '` must print nothing for every crate above, `dynamo-sglang`, `dynamo-vllm`, `dynamo-generate-format-catalog`, the SGLang/vLLM/TRT-LLM/LPX sidecars and mocker servers, and `libdynamo_llm`.
+
 # Protocol Field Handling
 
 Before changing request or response fields, validation, preprocessing, backend translation, or
