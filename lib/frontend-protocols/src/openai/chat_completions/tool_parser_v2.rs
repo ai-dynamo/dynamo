@@ -435,9 +435,6 @@ fn emit_tool_chunks(
 struct ChoiceState {
     parser: Box<dyn ToolParser>,
     opened: HashSet<usize>,
-    glm_input: Option<String>,
-    glm_emitted_text_bytes: usize,
-    incomplete_native_call: bool,
 }
 
 #[cfg(test)]
@@ -446,58 +443,7 @@ impl ChoiceState {
         Ok(Self {
             parser: create_tool_parser_for_family(family, tools)?,
             opened: HashSet::new(),
-            glm_input: (family == dynamo_model_card::parser_family::GLM47_UNIFIED_FAMILY)
-                .then(String::new),
-            glm_emitted_text_bytes: 0,
-            incomplete_native_call: false,
         })
-    }
-
-    fn push(&mut self, text: &str) -> anyhow::Result<dynamo_parsers_v2::ToolParseResult> {
-        if let Some(input) = self.glm_input.as_mut() {
-            input.push_str(text);
-        }
-        let result = self.parser.push(text)?;
-        if self.glm_input.is_some() {
-            self.glm_emitted_text_bytes += result.normal_text.len();
-        }
-        Ok(result)
-    }
-
-    fn finish(&mut self) -> anyhow::Result<dynamo_parsers_v2::ToolParseResult> {
-        if let Some(input) = self.glm_input.as_deref() {
-            match super::unified_parser::glm_unfinished_call(
-                input,
-                UnifiedParserStartingState::Response,
-            ) {
-                Ok(Some(start)) => {
-                    self.incomplete_native_call = true;
-                    let recovered = super::unified_parser::recover_glm_buffered_prefix(
-                        &input[..start],
-                        UnifiedParserStartingState::Response,
-                        self.glm_emitted_text_bytes,
-                        0,
-                    );
-                    let normal_text: String = recovered
-                        .into_iter()
-                        .filter_map(|event| match event {
-                            UnifiedParserEvent::Text(text) => Some(text),
-                            _ => None,
-                        })
-                        .collect();
-                    self.glm_emitted_text_bytes += normal_text.len();
-                    return Ok(dynamo_parsers_v2::ToolParseResult {
-                        calls: Vec::new(),
-                        normal_text,
-                    });
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(%error, why = "glm_pending_input_failed", "using parser finish recovery");
-                }
-            }
-        }
-        self.parser.finish()
     }
 
     /// Map v2 per-chunk deltas onto OpenAI streaming tool-call chunks.
@@ -534,7 +480,7 @@ fn finish_unterminated_choices(
         let state = states
             .get_mut(&index)
             .expect("choice index came from parser state map");
-        let result = match state.finish() {
+        let result = match state.parser.finish() {
             Ok(result) => result,
             Err(error) => {
                 tracing::warn!(error = %error, choice_index = index, "v2 stream finish failed");
@@ -546,16 +492,11 @@ fn finish_unterminated_choices(
             tool_emitted.insert(index);
         }
         // A choice that produced tool calls during the stream must terminate
-        // with `ToolCalls` even when the backend never sent a finish_reason,
-        // unless a truncated native GLM call requires `Length`.
+        // with `ToolCalls` even when the backend never sent a finish_reason.
         // Text-only output without an upstream finish reason stays `None`.
-        let finish_reason = if state.incomplete_native_call {
-            Some(FinishReason::Length)
-        } else if tool_emitted.contains(&index) {
-            Some(FinishReason::ToolCalls)
-        } else {
-            None
-        };
+        let finish_reason = tool_emitted
+            .contains(&index)
+            .then_some(FinishReason::ToolCalls);
         let content = (!result.normal_text.is_empty())
             .then_some(ChatCompletionMessageContent::Text(result.normal_text));
         if content.is_none() && tool_calls.is_none() && finish_reason.is_none() {
@@ -718,7 +659,7 @@ where
                 let mut result = dynamo_parsers_v2::ToolParseResult::default();
                 let mut parsed_any = false;
                 if let Some(text) = text.as_deref() {
-                    match state.push(text) {
+                    match state.parser.push(text) {
                         Ok(r) => {
                             result.append(r);
                             parsed_any = true;
@@ -730,7 +671,7 @@ where
                 }
                 // Flush on the terminating chunk so a value truncated at EOF is dropped.
                 if choice.finish_reason.is_some() && finished.insert(choice.index) {
-                    match state.finish() {
+                    match state.parser.finish() {
                         Ok(r) => {
                             result.append(r);
                             parsed_any = true;
@@ -760,18 +701,10 @@ where
 
                 // OpenAI streaming contract: once a choice has emitted tool calls, a
                 // `Stop` terminating reason must be reported as `ToolCalls` (mirrors the
-                // v1 jail's fix_finish_reason), unless a truncated native GLM call
-                // requires `Length`. Length/ContentFilter are preserved as-is.
+                // v1 jail's fix_finish_reason). Length/ContentFilter are preserved as-is.
                 // Runs regardless of parsed_any so a role-only terminating chunk that
                 // still carries finish_reason gets fixed.
-                if state.incomplete_native_call
-                    && matches!(
-                        choice.finish_reason,
-                        Some(FinishReason::Stop | FinishReason::ToolCalls)
-                    )
-                {
-                    choice.finish_reason = Some(FinishReason::Length);
-                } else if choice.finish_reason == Some(FinishReason::Stop)
+                if choice.finish_reason == Some(FinishReason::Stop)
                     && tool_emitted.contains(&choice.index)
                 {
                     choice.finish_reason = Some(FinishReason::ToolCalls);
@@ -1453,9 +1386,6 @@ mod tests {
             ChoiceState {
                 parser: Box::new(FinishErrorParser),
                 opened: HashSet::new(),
-                glm_input: None,
-                glm_emitted_text_bytes: 0,
-                incomplete_native_call: false,
             },
         )]);
         let mut finished = HashSet::new();
@@ -2262,66 +2192,6 @@ mod tests {
             serde_json::json!({"tz": "UTC"})
         );
         assert_eq!(final_finish_reason(&out), Some(FinishReason::ToolCalls));
-    }
-
-    #[tokio::test]
-    async fn glm47_v2_stream_truncation_recovery_on_length_stop_and_eof() {
-        // Length finish mid-<arg_value> with buffered prose behind an unclosed quote.
-        let truncated =
-            r#"I said "hello <tool_call>get_weather<arg_key>city</arg_key><arg_value>Bos"#;
-        let out = apply_stream(
-            stream::iter([
-                chunk_with_finish(&truncated[..20], None),
-                chunk_with_finish(&truncated[20..], Some(FinishReason::Length)),
-            ]),
-            None,
-            "glm47".to_string(),
-        )
-        .collect::<Vec<_>>()
-        .await;
-        let (calls, content) = reassemble(&out);
-        assert!(calls.is_empty(), "truncated call must not emit: {calls:?}");
-        assert_eq!(content, r#"I said "hello "#);
-        assert!(!content.contains("<tool_call>"));
-        assert_eq!(final_finish_reason(&out), Some(FinishReason::Length));
-
-        // Complete sibling + unclosed second call missing </tool_call> after </arg_value>.
-        let unclosed_sibling = format!(
-            "{GLM47_GET_WEATHER}<tool_call>get_time<arg_key>tz</arg_key><arg_value>UTC</arg_value>"
-        );
-        for terminal in [Some(FinishReason::Length), Some(FinishReason::Stop), None] {
-            let mut chunks = vec![chunk_with_finish(&unclosed_sibling[..40], None)];
-            chunks.push(chunk_with_finish(&unclosed_sibling[40..], terminal));
-            let out = apply_stream(stream::iter(chunks), None, "glm47".to_string())
-                .collect::<Vec<_>>()
-                .await;
-            let (calls, content) = reassemble(&out);
-            assert_eq!(calls.len(), 1, "terminal={terminal:?} calls={calls:?}");
-            assert_eq!(calls[0].0, "get_weather");
-            assert!(
-                !content.contains("<tool_call>"),
-                "terminal={terminal:?} leaked markup: {content:?}"
-            );
-            assert_eq!(
-                final_finish_reason(&out),
-                Some(FinishReason::Length),
-                "terminal={terminal:?}"
-            );
-        }
-
-        // Quoted "<tool_call>" prose stays visible on length finish.
-        let quoted = r#"The literal "<tool_call>" marker is prose."#;
-        let out = apply_stream(
-            stream::iter([chunk_with_finish(quoted, Some(FinishReason::Length))]),
-            None,
-            "glm47".to_string(),
-        )
-        .collect::<Vec<_>>()
-        .await;
-        let (calls, content) = reassemble(&out);
-        assert!(calls.is_empty());
-        assert_eq!(content, quoted);
-        assert_eq!(final_finish_reason(&out), Some(FinishReason::Length));
     }
 
     #[tokio::test]

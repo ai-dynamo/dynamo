@@ -15752,6 +15752,98 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn glm_stream_missing_closer_preserves_completed_sibling_across_terminal_reasons() {
+        let tools = vec![
+            ToolDefinition {
+                name: "get_weather".to_string(),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                })),
+                strict: None,
+            },
+            ToolDefinition {
+                name: "get_time".to_string(),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {"tz": {"type": "string"}},
+                })),
+                strict: None,
+            },
+        ];
+        let unclosed_sibling = concat!(
+            "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>",
+            "<tool_call>get_time<arg_key>tz</arg_key><arg_value>UTC</arg_value>"
+        );
+        for terminal in [Some(FinishReason::Length), Some(FinishReason::Stop), None] {
+            let mut tail = chunk(&unclosed_sibling[40..], false);
+            tail.data.as_mut().unwrap().inner.choices[0].finish_reason = terminal;
+            let output = apply_stream(
+                stream::iter([chunk(&unclosed_sibling[..40], false), tail]),
+                Some(tools.clone()),
+                None,
+                false,
+                UnifiedParserStartingState::Response,
+                GLM47_UNIFIED_FAMILY,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let choices = collect_choices(&output);
+            let tool_names: Vec<_> = choices
+                .iter()
+                .flat_map(|c| c.delta.tool_calls.iter().flatten())
+                .filter_map(|tc| tc.function.as_ref().and_then(|f| f.name.as_deref()))
+                .collect();
+            let text: String = choices
+                .iter()
+                .filter_map(|c| match c.delta.content.as_ref() {
+                    Some(ChatCompletionMessageContent::Text(t)) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tool_names, vec!["get_weather"], "terminal={terminal:?}");
+            assert!(
+                !text.contains("<tool_call>"),
+                "terminal={terminal:?} leaked markup: {text:?}"
+            );
+            assert_eq!(
+                choices.last().and_then(|c| c.finish_reason),
+                Some(FinishReason::Length),
+                "terminal={terminal:?}"
+            );
+        }
+
+        let quoted = r#"The literal "<tool_call>" marker is prose."#;
+        let mut quoted_chunk = chunk(quoted, false);
+        quoted_chunk.data.as_mut().unwrap().inner.choices[0].finish_reason =
+            Some(FinishReason::Length);
+        let output = apply_stream(
+            stream::iter([quoted_chunk]),
+            Some(tools),
+            None,
+            false,
+            UnifiedParserStartingState::Response,
+            GLM47_UNIFIED_FAMILY,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let choices = collect_choices(&output);
+        let text: String = choices
+            .iter()
+            .filter_map(|c| match c.delta.content.as_ref() {
+                Some(ChatCompletionMessageContent::Text(t)) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, quoted);
+        assert!(choices.iter().all(|c| c.delta.tool_calls.is_none()));
+        assert_eq!(
+            choices.last().and_then(|c| c.finish_reason),
+            Some(FinishReason::Length)
+        );
+    }
 }
 
 #[cfg(test)]

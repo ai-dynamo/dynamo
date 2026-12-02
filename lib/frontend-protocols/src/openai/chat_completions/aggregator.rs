@@ -1415,7 +1415,6 @@ mod tests {
             },
         ];
 
-        // Single call with schema-typed arguments.
         let single = "<tool_call>set_state<arg_key>count</arg_key><arg_value>42</arg_value><arg_key>enabled</arg_key><arg_value>true</arg_value></tool_call>";
         let (calls, normal) = parse_complete_tool_output(
             single,
@@ -1433,7 +1432,6 @@ mod tests {
         );
         assert_eq!(normal.as_deref(), Some(""));
 
-        // Parallel calls + leading normal text.
         let parallel = format!(
             "Checking now. {single}<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
         );
@@ -1454,7 +1452,6 @@ mod tests {
         );
         assert_eq!(normal.as_deref(), Some("Checking now. "));
 
-        // Guided JSON payload.
         let (calls, normal) = parse_complete_tool_output(
             r#"{"city":"Tokyo"}"#,
             "glm47",
