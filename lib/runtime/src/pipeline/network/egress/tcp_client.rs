@@ -1782,7 +1782,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::task::{Context, Poll};
     use tokio::io::{AsyncReadExt, AsyncWrite};
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
     // mTLS enforcement: a server built with a client CA must reject a client
     // that presents no certificate and one whose certificate is signed by an
@@ -1994,9 +1994,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_cold_connection_failure_is_cannot_connect() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        // Reserve the port without listening so other tests cannot take it.
+        let unreachable = TcpSocket::new_v4().unwrap();
+        unreachable.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = unreachable.local_addr().unwrap();
 
         let client = TcpRequestClient::with_config(TcpRequestConfig {
             request_timeout: Duration::from_secs(1),

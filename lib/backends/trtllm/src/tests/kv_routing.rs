@@ -420,9 +420,10 @@ async fn follower_shutdown_cancels_initial_reconnect() {
     use dynamo_runtime::{DistributedRuntime, Runtime};
     use tokio_util::sync::CancellationToken;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
+    // Reserve the port without listening so other tests cannot take it.
+    let unreachable = tokio::net::TcpSocket::new_v4().unwrap();
+    unreachable.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = unreachable.local_addr().unwrap();
     let options = TrtllmEngineOptions::new(
         GrpcEndpoint::parse(&format!("http://{address}"), "--grpc-endpoint").unwrap(),
         "model-source".to_string(),

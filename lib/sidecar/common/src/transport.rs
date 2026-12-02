@@ -369,7 +369,7 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::time::Duration;
 
-    use tokio::net::{TcpListener, TcpSocket};
+    use tokio::net::TcpSocket;
 
     use super::{GrpcChannelPool, reject_self_connect};
     use crate::{GrpcEndpoint, GrpcTransportConfig};
@@ -397,9 +397,12 @@ mod tests {
 
     #[tokio::test]
     async fn startup_deadline_caps_connection_retries() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let address = listener.local_addr().expect("address");
-        drop(listener);
+        // Reserve the port without listening so other tests cannot take it.
+        let unreachable = TcpSocket::new_v4().expect("socket");
+        unreachable
+            .bind("127.0.0.1:0".parse().unwrap())
+            .expect("bind");
+        let address = unreachable.local_addr().expect("address");
 
         let transport = GrpcTransportConfig {
             connections: NonZeroUsize::new(2).unwrap(),

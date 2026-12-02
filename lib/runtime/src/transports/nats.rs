@@ -1180,21 +1180,26 @@ mod tests {
         #[case] timeout_ms: u64,
         #[case] expected_kind: ConnectErrorKind,
     ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server = format!("nats://{}", listener.local_addr().unwrap());
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let server = format!("nats://{}", socket.local_addr().unwrap());
         let (accepted, mut connections) = tokio::sync::mpsc::unbounded_channel();
-        let accept_task = if stalled_handshake {
-            Some(tokio::spawn(async move {
-                loop {
-                    let (stream, _) = listener.accept().await.unwrap();
-                    if accepted.send(stream).is_err() {
-                        break;
+        // The refused case keeps the port reserved without accepting connections.
+        let (accept_task, _unreachable) = if stalled_handshake {
+            let listener = socket.listen(1024).unwrap();
+            (
+                Some(tokio::spawn(async move {
+                    loop {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        if accepted.send(stream).is_err() {
+                            break;
+                        }
                     }
-                }
-            }))
+                })),
+                None,
+            )
         } else {
-            drop(listener);
-            None
+            (None, Some(socket))
         };
 
         let timeout = Duration::from_millis(timeout_ms);
