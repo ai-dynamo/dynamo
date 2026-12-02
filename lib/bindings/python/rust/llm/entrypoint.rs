@@ -14,18 +14,17 @@ use pyo3::{
 };
 use pyo3_async_runtimes::TaskLocals;
 
+use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
+use dynamo_discovery::{ChatEngineFactoryCallback, PrefillRoutedEngine};
 use dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine;
 use dynamo_kv_indexer::host::ApproximateCachePolicyKind as RsApproximateCachePolicyKind;
 use dynamo_kv_router::config::{
     KvRouterConfig as RsKvRouterConfig, apply_deprecated_overlap_score_weight_override,
 };
-use dynamo_llm::admission_gate::WorkerAdmissionGate;
 use dynamo_llm::entrypoint::EngineConfig as RsEngineConfig;
+use dynamo_llm::entrypoint::HttpFrontend;
 use dynamo_llm::entrypoint::input::Input;
-use dynamo_llm::entrypoint::{ChatEngineFactoryCallback, HttpFrontend, PrefillRoutedEngine};
-use dynamo_llm::mocker::make_mocker_engine;
-use dynamo_llm::preprocessor::request_envelope::RequestEnvelope;
-use dynamo_llm::session_affinity::SessionAffinityMode as RsSessionAffinityMode;
+use dynamo_mocker_engine::make_mocker_engine;
 use dynamo_model_card::frontend_config::{
     ChatTemplateDefaults, FrontendApiConfig, MediaRejectionConfig, MetricsConfig,
 };
@@ -36,6 +35,8 @@ use dynamo_model_card::model_card::ModelDeploymentCard as RsModelDeploymentCard;
 use dynamo_model_card::reasoning_field::ReasoningField;
 use dynamo_model_card::router_config::LoadThresholdConfig as RsLoadThresholdConfig;
 use dynamo_model_card::router_config::RouterConfig as RsRouterConfig;
+use dynamo_preprocessor::request_envelope::RequestEnvelope;
+use dynamo_router_host::session_affinity::SessionAffinityMode as RsSessionAffinityMode;
 use dynamo_scheduler::host::{
     RouterPrefillLoadModel as RsRouterPrefillLoadModel,
     TrackingHashAlgorithm as RsTrackingHashAlgorithm,
@@ -864,7 +865,7 @@ async fn select_engine(
             // There is no validation for the echo engine
             RsEngineConfig::InProcessText {
                 model: Box::new(local_model),
-                engine: dynamo_llm::engines::make_echo_engine(),
+                engine: dynamo_discovery::engines::make_echo_engine(),
             }
         }
         EngineType::Dynamic => {

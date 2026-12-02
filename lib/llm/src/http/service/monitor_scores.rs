@@ -113,9 +113,9 @@ async fn scores(State(state): State<Arc<Scorers>>, Query(query): Query<ScoreQuer
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::monitor_scores::admission::Pools;
     use axum::http::HeaderMap;
     use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+    use dynamo_router_host::scorer_pools::Pools;
     use std::convert::Infallible;
     use tokio::{net::TcpListener, sync::mpsc, task::JoinSet};
     use tokio_stream::wrappers::ReceiverStream;
@@ -186,7 +186,7 @@ mod tests {
         };
         let a = assigned_owner("model-a");
         let b = assigned_owner("model-b");
-        let (_, proxy) = router(pools.origins, CancellationToken::new()).unwrap();
+        let (_, proxy) = router(pools.origins().clone(), CancellationToken::new()).unwrap();
         let url = format!("{}{PATH}", serve(&mut servers, proxy).await);
         let client = Client::builder()
             .no_proxy()
