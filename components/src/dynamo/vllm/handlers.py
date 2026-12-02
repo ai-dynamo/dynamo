@@ -3271,10 +3271,12 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 request_id,
                 lora_request,
             )
-            nvtx_stages.engine_start()
-            gen = self._generate_with_lora_admission_lock(
-                lora_request,
-                lambda admitted_lora_request: self.engine_client.generate(
+
+            def create_engine_generator(admitted_lora_request):
+                # Mark the engine call after LoRA admission, so lock waits stay
+                # in prepare rather than first_output.
+                nvtx_stages.engine_start()
+                return self.engine_client.generate(
                     prompt,
                     sampling_params,
                     request_id,
@@ -3288,7 +3290,10 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         reasoning_ended,
                         reasoning_parser_kwargs,
                     ),
-                ),
+                )
+
+            gen = self._generate_with_lora_admission_lock(
+                lora_request, create_engine_generator
             )
 
             total_output_tokens_by_index: dict[int, int] = {}
@@ -4399,10 +4404,12 @@ class PrefillWorkerHandler(BaseWorkerHandler):
 
         async with self._abort_monitor(context, request_id, is_prefill=True):
             try:
-                nvtx_stages.engine_start()
-                gen = self._generate_with_lora_admission_lock(
-                    lora_request,
-                    lambda admitted_lora_request: self.engine_client.generate(
+
+                def create_engine_generator(admitted_lora_request):
+                    # Mark the engine call after LoRA admission, so lock waits
+                    # stay in prepare rather than first_output.
+                    nvtx_stages.engine_start()
+                    return self.engine_client.generate(
                         prompt,
                         sampling_params,
                         request_id,
@@ -4416,7 +4423,10 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                             reasoning_ended,
                             reasoning_parser_kwargs,
                         ),
-                    ),
+                    )
+
+                gen = self._generate_with_lora_admission_lock(
+                    lora_request, create_engine_generator
                 )
             except EngineDeadError as e:
                 logger.error(f"vLLM EngineDeadError: {e}")
