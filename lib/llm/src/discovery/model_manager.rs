@@ -9,23 +9,26 @@ use std::{
     },
 };
 
-#[cfg(test)]
-use crate::model_card::LoraInfo;
 use arc_swap::ArcSwap;
 use dashmap::{DashMap, mapref::entry::Entry};
-use dynamo_http_server::load::ModelLoadView;
 use dynamo_kv_hints::KvTransferEnforcement;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
+use dynamo_metrics::load::ModelLoadView;
+#[cfg(test)]
+use dynamo_model_card::model_card::LoraInfo;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_scheduler::host::{PrefillLoadEstimator, RoutingConstraints};
 use tokio_util::sync::CancellationToken;
 
-use super::worker_monitor::LoadThresholdConfig;
 use super::{
-    GenerateEngineSelection, KvSourceMembershipWatch, Model, RuntimeConfigWatch,
-    SystemOneExecutionSelection, SystemOneSelectionError, WorkerSet,
-    kv_source_watch::KvSourceMembershipCoordinator, runtime_config_watch,
+    ChatEngineSelection, GenerateEngineSelection, Model, SystemOneExecutionSelection,
+    SystemOneSelectionError, WorkerSet,
+};
+use dynamo_model_card::router_config::LoadThresholdConfig;
+use dynamo_state_sync::{
+    membership::{KvSourceMembershipCoordinator, KvSourceMembershipWatch},
+    runtime_configs::{RuntimeConfigWatch, runtime_config_watch},
 };
 
 use dynamo_runtime::{
@@ -36,37 +39,36 @@ use dynamo_runtime::{
 };
 
 use crate::{
-    kv_router::{
-        KvEventSourceRequirement, KvRouter, SelectionPolicySource,
-        shared_cache::HicacheSharedKvCache,
+    kv_router::{KvRouter, SelectionPolicySource, shared_cache::HicacheSharedKvCache},
+    lora::{
+        LoadEstimatorSubscription, LoraFilter, LoraRoutingTable, LoraStateTracker,
+        load_estimator::LoadEstimator,
+        state_tracker::{LoraWorkerObservation, LoraWorkerProjection},
     },
+    worker_type::WorkerType,
+};
+use dynamo_frontend_protocols::types::{
+    RealtimeBidirectionalEngine,
+    generic::tensor::TensorStreamingEngine,
+    openai::{
+        audios::OpenAIAudiosStreamingEngine,
+        chat_completions::OpenAIChatCompletionsStreamingEngine,
+        classify::OpenAIClassifyStreamingEngine, completions::OpenAICompletionsStreamingEngine,
+        embeddings::OpenAIEmbeddingsStreamingEngine, generate::GenerateStreamingEngine,
+        images::OpenAIImagesStreamingEngine, pooling::OpenAIPoolingStreamingEngine,
+        rerank::OpenAIRerankStreamingEngine, transcriptions::OpenAITranscriptionsStreamingEngine,
+        videos::OpenAIVideosStreamingEngine,
+    },
+};
+use dynamo_model_card::{
     local_model::runtime_config::{
         DisaggregatedEndpoint, ModelRuntimeConfig, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
         topology_taint,
     },
-    lora::state_tracker::{LoraWorkerObservation, LoraWorkerProjection},
-    lora::{
-        LoadEstimatorSubscription, LoraFilter, LoraRoutingTable, LoraStateTracker,
-        load_estimator::LoadEstimator,
-    },
     model_card::ModelDeploymentCard,
     model_type::ModelType,
-    types::{
-        RealtimeBidirectionalEngine,
-        generic::tensor::TensorStreamingEngine,
-        openai::{
-            audios::OpenAIAudiosStreamingEngine,
-            chat_completions::OpenAIChatCompletionsStreamingEngine,
-            classify::OpenAIClassifyStreamingEngine, completions::OpenAICompletionsStreamingEngine,
-            embeddings::OpenAIEmbeddingsStreamingEngine, generate::GenerateStreamingEngine,
-            images::OpenAIImagesStreamingEngine, pooling::OpenAIPoolingStreamingEngine,
-            rerank::OpenAIRerankStreamingEngine,
-            transcriptions::OpenAITranscriptionsStreamingEngine,
-            videos::OpenAIVideosStreamingEngine,
-        },
-    },
-    worker_type::WorkerType,
 };
+use dynamo_state_sync::indexer::KvEventSourceRequirement;
 
 struct LoraEndpointDomain {
     routing_table: LoraRoutingTable,
@@ -1601,6 +1603,19 @@ impl ModelManager {
         Err(SystemOneSelectionError::NotFound)
     }
 
+    /// Largest log-probability count a request to `model` (a served name or
+    /// an alias) may ask for. The OpenAI limit for a model that is not
+    /// registered.
+    pub fn max_logprobs(&self, model: &str) -> u8 {
+        let catalog = self.catalog.load();
+        let canonical = catalog.aliases.get(model).map_or(model, String::as_str);
+        catalog
+            .models
+            .get(canonical)
+            .map(|model| model.max_logprobs())
+            .unwrap_or(dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS)
+    }
+
     // -- Combined engine + parsing options (atomically from one WorkerSet) --
 
     pub fn get_chat_completions_engine_with_parsing(
@@ -1609,7 +1624,7 @@ impl ModelManager {
     ) -> Result<
         (
             OpenAIChatCompletionsStreamingEngine,
-            crate::protocols::openai::ParsingOptions,
+            dynamo_frontend_protocols::openai::ParsingOptions,
         ),
         ModelManagerError,
     > {
@@ -1628,7 +1643,7 @@ impl ModelManager {
     ) -> Result<
         Option<(
             OpenAIChatCompletionsStreamingEngine,
-            crate::protocols::openai::ParsingOptions,
+            dynamo_frontend_protocols::openai::ParsingOptions,
         )>,
         ModelManagerError,
     > {
@@ -1640,23 +1655,41 @@ impl ModelManager {
             .get_chat_engine_with_parsing_for_capability(capability)
     }
 
-    pub(crate) fn get_chat_completions_engine_with_input_policy(
+    pub(crate) fn get_chat_completions_selection(
         &self,
         model: &str,
-    ) -> Result<
-        (
-            OpenAIChatCompletionsStreamingEngine,
-            crate::protocols::openai::ParsingOptions,
-            crate::chat_input::ChatInputPolicy,
-        ),
-        ModelManagerError,
-    > {
-        self.catalog
-            .load()
-            .models
+    ) -> Result<(String, ChatEngineSelection), ModelManagerError> {
+        let catalog = self.catalog.load();
+        let canonical = catalog
+            .aliases
             .get(model)
+            .map(String::as_str)
+            .unwrap_or(model);
+        let selection = catalog
+            .models
+            .get(canonical)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_chat_engine_with_input_policy()
+            .get_chat_engine_with_image_policy()?;
+        Ok((canonical.to_owned(), selection))
+    }
+
+    pub(crate) fn get_chat_completions_selection_for_capability(
+        &self,
+        model: &str,
+        capability: &str,
+    ) -> Result<Option<(String, ChatEngineSelection)>, ModelManagerError> {
+        let catalog = self.catalog.load();
+        let canonical = catalog
+            .aliases
+            .get(model)
+            .map(String::as_str)
+            .unwrap_or(model);
+        let selection = catalog
+            .models
+            .get(canonical)
+            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
+            .get_chat_engine_with_image_policy_for_capability(Some(capability))?;
+        Ok(selection.map(|selection| (canonical.to_owned(), selection)))
     }
 
     pub fn get_completions_engine_with_parsing(
@@ -1665,7 +1698,7 @@ impl ModelManager {
     ) -> Result<
         (
             OpenAICompletionsStreamingEngine,
-            crate::protocols::openai::ParsingOptions,
+            dynamo_frontend_protocols::openai::ParsingOptions,
         ),
         ModelManagerError,
     > {
@@ -1683,7 +1716,7 @@ impl ModelManager {
     ) -> Result<
         (
             GenerateStreamingEngine,
-            crate::protocols::openai::ParsingOptions,
+            dynamo_frontend_protocols::openai::ParsingOptions,
         ),
         ModelManagerError,
     > {
@@ -2178,7 +2211,8 @@ impl ModelManager {
     /// load does not double-count the decode component's active sequences. Returns false when LoRA
     /// serving is disabled.
     fn should_start_lora_load_feed(lora_enabled: bool, worker_type: &str) -> bool {
-        lora_enabled && worker_type == crate::protocols::common::timing::WORKER_TYPE_DECODE
+        lora_enabled
+            && worker_type == dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE
     }
 
     fn hicache_cache_for(
@@ -2287,7 +2321,7 @@ impl ModelManager {
         let client = endpoint.client().await?;
         let parent_token = endpoint.component().drt().child_token();
         let scheduler_load =
-            crate::kv_router::SchedulerLoadSender::disabled(parent_token.child_token());
+            dynamo_state_sync::load::SchedulerLoadSender::disabled(parent_token.child_token());
         self.kv_chooser_for_with_policy_and_client(
             client,
             kv_cache_block_size,
@@ -2369,14 +2403,14 @@ impl ModelManager {
         is_eagle: bool,
     ) -> anyhow::Result<crate::kv_router::ManagedKvRouter> {
         let client = endpoint.client().await?;
-        let source = crate::kv_router::RouterLoadSource::from_worker_role_or_metric(
+        let source = dynamo_state_sync::load::RouterLoadSource::from_worker_role_or_metric(
             worker_role,
             metric_worker_type,
         );
-        let load_context = crate::kv_router::RoutingLoadContext::start(
+        let load_context = dynamo_state_sync::load::RoutingLoadContext::start(
             client.clone(),
             source,
-            crate::discovery::LoadThresholdHandle::new(Default::default()),
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
             &endpoint.component().drt().child_token(),
             None,
         )
@@ -2412,7 +2446,7 @@ impl ModelManager {
         metric_worker_type: &'static str,
         model_name: Option<String>,
         is_eagle: bool,
-        scheduler_load: crate::kv_router::SchedulerLoadSender,
+        scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
         cancellation_token: CancellationToken,
     ) -> anyhow::Result<Arc<KvRouter>> {
         if let Some(config) = &kv_router_config {
@@ -2449,7 +2483,7 @@ impl ModelManager {
         metric_worker_type: &'static str,
         model_name: Option<String>,
         is_eagle: bool,
-        scheduler_load: crate::kv_router::SchedulerLoadSender,
+        scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
         cancellation_token: CancellationToken,
     ) -> anyhow::Result<Arc<KvRouter>> {
         if let Some(config) = &mut kv_router_config {
@@ -2503,14 +2537,31 @@ impl ModelManager {
             &effective_kv_router_config,
             index_inputs,
         );
-        let kv_source_membership = if kv_event_source_requirement.should_subscribe() {
-            Some(
-                self.get_or_create_kv_source_membership_watch(&endpoint)
-                    .await?,
-            )
-        } else {
-            None
-        };
+        // A frontend that dials its engines itself reaches them through the
+        // runtime's direct dispatch; they publish KV events on their own sockets
+        // and have no event-plane KV sources to track. Direct mode requires
+        // process-local discovery, so it never sees sidecar workers and one
+        // answer per router is enough. A router that wants no events keeps the
+        // runtime ingress, which then subscribes to nothing.
+        let has_direct_kv_events = endpoint
+            .drt()
+            .direct_dispatch::<
+                dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest,
+                dynamo_frontend_protocols::Annotated<
+                    dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
+                >,
+            >()
+            .is_some()
+            && kv_event_source_requirement.should_subscribe();
+        let kv_source_membership =
+            if !has_direct_kv_events && kv_event_source_requirement.should_subscribe() {
+                Some(
+                    self.get_or_create_kv_source_membership_watch(&endpoint)
+                        .await?,
+                )
+            } else {
+                None
+            };
 
         let runtime_model_name = model_name.clone();
         let chooser = KvRouter::new_with_worker_role_and_scheduler_load(
@@ -2531,6 +2582,7 @@ impl ModelManager {
                 .then(|| crate::lora_routing::LoraKvPolicy::kv(lora_domain.filter.clone())),
             scheduler_load,
             cancellation_token,
+            has_direct_kv_events,
         )
         .await?;
 
@@ -3024,15 +3076,15 @@ mod tests {
         transports::event_plane::EventScope,
     };
 
-    use crate::model_card::ModelDeploymentCard;
-    use crate::protocols::{
+    use dynamo_frontend_protocols::{
         Annotated,
-        common::{llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest},
+        worker::{llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest},
     };
-    use crate::{
-        discovery::{KvEventSource, KvSourceStatus},
-        local_model::runtime_config::{DISAGG_PREFILL_CANCEL_ANYTIME_V1, ModelRuntimeConfig},
+    use dynamo_model_card::local_model::runtime_config::{
+        DISAGG_PREFILL_CANCEL_ANYTIME_V1, ModelRuntimeConfig,
     };
+    use dynamo_model_card::model_card::ModelDeploymentCard;
+    use dynamo_state_sync::membership::{KvEventSource, KvSourceStatus};
 
     fn make_worker_set(namespace: &str, mdcsum: &str) -> WorkerSet {
         WorkerSet::new(
@@ -3154,11 +3206,11 @@ mod tests {
         card.set_name(name);
         card.worker_type = Some(WorkerType::Aggregated);
         card.runtime_config.runtime_data.insert(
-            crate::local_model::runtime_config::SGLANG_GENERATE_CAPABILITY.to_string(),
+            dynamo_model_card::local_model::runtime_config::SGLANG_GENERATE_CAPABILITY.to_string(),
             true.into(),
         );
         card.runtime_config.runtime_data.insert(
-            crate::local_model::runtime_config::SGLANG_SYSTEMONE_SERIAL_V1.to_string(),
+            dynamo_model_card::local_model::runtime_config::SGLANG_SYSTEMONE_SERIAL_V1.to_string(),
             true.into(),
         );
         card.runtime_config.max_num_seqs = Some(1);
@@ -3320,7 +3372,7 @@ mod tests {
                 16,
                 Some(config),
                 None,
-                crate::protocols::common::timing::WORKER_TYPE_DECODE,
+                dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE,
                 Some("test-model".to_string()),
                 false,
             )
@@ -3460,7 +3512,9 @@ mod tests {
 
     #[test]
     fn lora_load_feed_starts_for_aggregated_and_decode_not_prefill() {
-        use crate::protocols::common::timing::{WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL};
+        use dynamo_frontend_protocols::request_state::tracker::{
+            WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL,
+        };
         // Aggregated and disaggregated-decode deployments both route via WORKER_TYPE_DECODE
         // (create_kv_router_from_endpoint maps any non-prefill, active-block-tracking endpoint to
         // it), so the LoRA load feed must start for that worker type — otherwise the controller
@@ -3484,7 +3538,7 @@ mod tests {
 
     #[test]
     fn lora_state_and_load_are_isolated_by_endpoint() {
-        use crate::model_card::LoraInfo;
+        use dynamo_model_card::model_card::LoraInfo;
         use dynamo_router_protocol::worker::WorkerWithDpRank;
 
         let manager = ModelManager::new();
@@ -3728,6 +3782,28 @@ mod tests {
     }
 
     #[test]
+    fn max_logprobs_follows_the_published_limit_through_aliases() {
+        use dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS;
+        use dynamo_model_card::local_model::runtime_config::MAX_LOGPROBS_RUNTIME_KEY;
+
+        let mm = ModelManager::new();
+        assert_eq!(mm.max_logprobs("llama"), MAX_TOP_LOGPROBS);
+
+        let mut card = ModelDeploymentCard::default();
+        card.runtime_config
+            .runtime_data
+            .insert(MAX_LOGPROBS_RUNTIME_KEY.to_string(), 32.into());
+        let mut worker_set = WorkerSet::new("ns1".to_string(), "abc".to_string(), card);
+        worker_set.chat_engine = Some(make_chat_engine());
+        assert!(mm.add_worker_set("llama", "ns1", worker_set));
+        assert!(mm.register_alias("llama-alias", "llama"));
+
+        assert_eq!(mm.max_logprobs("llama"), 32);
+        assert_eq!(mm.max_logprobs("llama-alias"), 32);
+        assert_eq!(mm.max_logprobs("other"), MAX_TOP_LOGPROBS);
+    }
+
+    #[test]
     fn committed_model_views_collapse_aliases_onto_the_primary() {
         let mm = ModelManager::new();
         let worker_set = Arc::new(make_worker_set("ns1", "abc"));
@@ -3758,7 +3834,7 @@ mod tests {
 
     #[test]
     fn alias_requests_publish_frontend_load_under_the_primary_model() {
-        use dynamo_http_server::metrics::{Endpoint, Metrics};
+        use dynamo_metrics::request::{Endpoint, Metrics};
 
         let mm = ModelManager::new();
         let worker_set = Arc::new(make_worker_set("ns1", "abc"));
@@ -4238,8 +4314,8 @@ mod tests {
         let mut card = ModelDeploymentCard::with_name_only("alias-topology-model");
         card.worker_type = Some(role);
         card.model_type = match role {
-            WorkerType::Prefill => crate::model_type::ModelType::empty(),
-            _ => crate::model_type::ModelType::Chat,
+            WorkerType::Prefill => dynamo_model_card::model_type::ModelType::empty(),
+            _ => dynamo_model_card::model_type::ModelType::Chat,
         };
         card.needs = match role {
             WorkerType::Prefill => vec![vec![WorkerType::Decode]],
@@ -4309,7 +4385,7 @@ mod tests {
         let mut base = ModelDeploymentCard::with_name_only("base");
         base.runtime_config.max_gpu_lora_count = Some(6);
         let mut adapter = ModelDeploymentCard::with_name_only("adapter");
-        adapter.lora = Some(crate::model_card::LoraInfo {
+        adapter.lora = Some(dynamo_model_card::model_card::LoraInfo {
             name: "adapter".to_string(),
             max_gpu_lora_count: None,
         });
@@ -4504,8 +4580,8 @@ mod tests {
         let mut card = ModelDeploymentCard::with_name_only("topology-model");
         card.worker_type = Some(role);
         card.model_type = match role {
-            WorkerType::Decode => crate::model_type::ModelType::Chat,
-            _ => crate::model_type::ModelType::empty(),
+            WorkerType::Decode => dynamo_model_card::model_type::ModelType::Chat,
+            _ => dynamo_model_card::model_type::ModelType::empty(),
         };
         card.needs = match role {
             WorkerType::Prefill => vec![vec![WorkerType::Decode, WorkerType::Encode]],
@@ -4542,6 +4618,7 @@ mod tests {
             generation: 1,
             card: Arc::new(card),
             admitted_ids: tokio::sync::watch::channel(Vec::new()).1,
+            excludes_images: false,
         });
         if role != WorkerType::Decode {
             return (worker_set, None, None);
@@ -4559,7 +4636,7 @@ mod tests {
             crate::session_affinity::SessionAffinityMode::Hard,
             "topology-model".to_string(),
             worker_set.namespace().to_string(),
-            crate::discovery::LoadThresholdHandle::new(Default::default()),
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
             CancellationToken::new(),
         );
         let encoder = crate::kv_router::EncoderRouter::new(
@@ -4709,7 +4786,7 @@ mod tests {
     // one WorkerSet carries an actual serving engine.
 
     fn make_chat_engine()
-    -> crate::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine {
+    -> dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine{
         Arc::new(crate::engines::StreamingEngineAdapter::new(
             crate::engines::make_echo_engine(),
         ))

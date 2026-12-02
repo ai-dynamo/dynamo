@@ -10,7 +10,7 @@ use super::unified_client::RequestPlaneClient;
 use super::*;
 use crate::component::Instance;
 use crate::discovery::EndpointInstanceId;
-use crate::dynamo_nvtx_range;
+use crate::dynamo_nvtx_request_range;
 use crate::engine::{AsyncEngine, AsyncEngineContextProvider, Data, EngineContextGuard};
 use crate::error::{DynamoError, ErrorClass, ErrorType};
 use crate::logging::inject_trace_headers_into_map;
@@ -79,6 +79,8 @@ fn is_migration_sensitive(err: &DynamoError) -> bool {
 }
 
 /// Build the error returned when the worker fails before any response bytes.
+/// Public for a [`StreamingDispatch`] that reaches its workers another way and
+/// must report such a failure as the request plane does.
 ///
 /// A typed [`ErrorClass::InvalidRequest`] or [`ErrorClass::NotImplemented`]
 /// refusal from the worker's prologue is returned as the worker's own error.
@@ -96,7 +98,7 @@ fn is_migration_sensitive(err: &DynamoError) -> bool {
 /// the outer type, so causes typed one of [`MIGRATION_SENSITIVE_ERROR_REASONS`]
 /// are withheld rather than attached. The worker's text stays in the message
 /// either way; only the machine-readable type is withheld.
-pub(crate) fn pre_stream_failure_error(error: StreamPrologueError) -> DynamoError {
+pub fn pre_stream_failure_error(error: StreamPrologueError) -> DynamoError {
     let builder = DynamoError::builder()
         .error_type(ErrorType::CannotConnect)
         .message(format!(
@@ -128,15 +130,9 @@ fn is_worker_request_rejection(class: ErrorClass) -> bool {
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod testing {
-    use super::{DynamoError, StreamPrologueError};
-
     /// The semantic reason set is pinned by a cross-crate test in `lib/llm/src/migration.rs`.
     pub fn migration_sensitive_error_reasons() -> &'static [&'static str] {
         super::MIGRATION_SENSITIVE_ERROR_REASONS
-    }
-
-    pub fn pre_stream_failure_error(error: StreamPrologueError) -> DynamoError {
-        super::pre_stream_failure_error(error)
     }
 }
 
@@ -972,7 +968,8 @@ impl AddressedPushRouter {
             .await?;
         }
 
-        let _nvtx_wait = dynamo_nvtx_range!("transport.response.wait_backend");
+        let _nvtx_wait =
+            dynamo_nvtx_request_range!("transport.response.wait_backend", context.id());
         tracing::trace!(request_id = context.id(), "awaiting transport handshake");
 
         // Dropping the pending wait on expiry removes the response registration.
@@ -1110,7 +1107,7 @@ impl AddressedPushRouter {
             .as_nanos() as u64;
         headers.insert("x-frontend-send-ts-ns".to_string(), send_ts_ns.to_string());
 
-        let _nvtx_send = dynamo_nvtx_range!("transport.tcp.send");
+        let _nvtx_send = dynamo_nvtx_request_range!("transport.tcp.send", request_id);
         let ack = self
             .req_client
             .send_request(address, buffer, headers)

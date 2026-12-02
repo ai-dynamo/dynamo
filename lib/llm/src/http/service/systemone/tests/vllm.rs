@@ -44,8 +44,10 @@ pub(super) fn terminal(
         Outcome::Cancelled | Outcome::Error => {
             output = LLMEngineOutput {
                 finish_reason: Some(match outcome {
-                    Outcome::Cancelled => crate::protocols::common::FinishReason::Cancelled,
-                    _ => crate::protocols::common::FinishReason::Error(
+                    Outcome::Cancelled => {
+                        dynamo_frontend_protocols::worker::FinishReason::Cancelled
+                    }
+                    _ => dynamo_frontend_protocols::worker::FinishReason::Error(
                         "private worker detail".into(),
                     ),
                 }),
@@ -64,7 +66,7 @@ pub(super) fn configure_selection(selected: &mut SystemOneExecutionSelection) {
     *backend = ScoringBackend::Vllm;
     selected.capabilities = ScoringBackend::Vllm.decision_capabilities();
     selected.card.runtime_config.max_num_seqs = Some(1);
-    selected.card.worker_type = Some(crate::worker_type::WorkerType::Aggregated);
+    selected.card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
     selected
         .card
         .runtime_config
@@ -91,7 +93,8 @@ async fn mixed_profiles_route_the_whole_request_before_admission() {
         if backend == ScoringBackend::Vllm {
             configure_selection(&mut selected);
         } else {
-            selected.card.worker_type = Some(crate::worker_type::WorkerType::Aggregated);
+            selected.card.worker_type =
+                Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
             selected.card.runtime_config.max_num_seqs = Some(1);
             selected.card.runtime_config.data_parallel_size = 1;
             for capability in ["sglang_generate", "sglang_systemone_serial_v1"] {
@@ -304,7 +307,7 @@ async fn run_causal(
             .acquire_many_owned(3)
             .await
             .unwrap(),
-        Arc::new(dynamo_http_server::metrics::Metrics::new()),
+        Arc::new(dynamo_metrics::request::Metrics::new()),
         Arc::new(request),
     )
     .await;

@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::{
-    discovery::DecisionEngine,
-    protocols::systemone::{CanonicalDecisionProtocol, CanonicalDecisionWorkerRequest},
+use crate::discovery::DecisionEngine;
+use dynamo_frontend_protocols::worker::decision::{
+    CanonicalDecisionProtocol, CanonicalDecisionWorkerRequest,
 };
 
 pub(super) fn prepare(
@@ -112,16 +112,16 @@ pub(super) async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocols::systemone::{
-        CanonicalDecisionWorkerResponse, DecisionExecution, WORKER_CANONICAL_V1,
-        WorkerDecisionOutcome,
-    };
     use async_trait::async_trait;
     use axum::{
         body::{Body, to_bytes},
         http::Request,
     };
     use dynamo_decisions::Distribution;
+    use dynamo_frontend_protocols::worker::decision::{
+        CanonicalDecisionWorkerResponse, WorkerDecisionOutcome,
+    };
+    use dynamo_model_card::decision::{DecisionExecution, WORKER_CANONICAL_V1};
     use dynamo_runtime::{
         engine::AsyncEngine,
         pipeline::{Error, ResponseStream, SingleIn},
@@ -273,12 +273,12 @@ mod tests {
         namespace: &str,
         capabilities: serde_json::Value,
     ) -> tokio::sync::watch::Sender<Vec<u64>> {
-        use crate::{
-            discovery::WorkerSet,
+        use crate::discovery::WorkerSet;
+        use dynamo_model_card::{
             model_card::ModelDeploymentCard,
             model_type::{ModelInput, ModelType},
-            worker_type::WorkerType,
         };
+        use dynamo_router_protocol::worker_type::WorkerType;
         let mut card = ModelDeploymentCard::load_from_disk(
             "tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn canonical_worker_readiness_uses_enabled_decision_routes() {
         for enabled in [false, true] {
-            let mut api = crate::frontend_config::FrontendApiConfig::default();
+            let mut api = dynamo_model_card::frontend_config::FrontendApiConfig::default();
             api.set_systemone_enabled(enabled);
             let service = service_v2::HttpService::builder()
                 .frontend_api_config(api)
@@ -325,7 +325,11 @@ mod tests {
             assert!(model.has_decision_engine());
             assert!(!model.has_chat_engine());
             assert!(!model.has_generate_engine());
-            assert!(!service.model_endpoint_enabled(crate::endpoint_type::EndpointType::Generate));
+            assert!(
+                !service.model_endpoint_enabled(
+                    dynamo_model_card::endpoint_type::EndpointType::Generate
+                )
+            );
             assert_eq!(state.model_http_routes_ready(&model), enabled);
         }
     }
