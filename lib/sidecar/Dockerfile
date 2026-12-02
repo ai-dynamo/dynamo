@@ -268,8 +268,8 @@ COPY --from=sidecar-builder /out/bin/ /
 # lib/mocker/servers/parity/run.py.
 FROM builder-base AS mocker-parity-test-builder
 ARG TARGETARCH
-RUN --mount=type=cache,id=dynamo-sidecar-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=dynamo-sidecar-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
+RUN --mount=type=cache,id=dynamo-sidecar-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=private \
+    --mount=type=cache,id=dynamo-sidecar-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=private \
     bash lib/mocker/servers/parity/build.sh
 
 FROM scratch AS mocker-parity-tests

@@ -604,6 +604,39 @@ async fn a_matched_stop_token_ends_the_request_with_stop_and_a_match() {
     );
 }
 
+#[tokio::test]
+async fn a_visible_stop_token_is_streamed_before_the_terminal() {
+    let service = service();
+    let stop_token = deterministic_token_id(config().seed, "req-stop-visible", 2);
+    let mut stopping = request("req-stop-visible", 8);
+    stopping.stopping = Some(pb::StoppingOptions {
+        max_tokens: Some(8),
+        conditions: vec![pb::StopCondition {
+            condition: Some(pb::stop_condition::Condition::StopTokenId(stop_token)),
+        }],
+        include_stop_in_output: Some(true),
+        ..Default::default()
+    });
+
+    let responses = drain(&service, stopping).await.unwrap();
+    let events = events(&responses);
+    let streamed: Vec<u32> = events
+        .iter()
+        .filter_map(|event| match event {
+            pb::generate_response::Event::Token(token) => Some(&token.tokens),
+            _ => None,
+        })
+        .flatten()
+        .map(|token| token.token_id)
+        .collect();
+    assert_eq!(streamed.len(), 3, "the matched stop token must be streamed");
+    assert_eq!(streamed[2], stop_token);
+    let pb::generate_response::Event::Finished(finished) = events.last().unwrap() else {
+        panic!("the stream must end with a terminal");
+    };
+    assert_eq!(finished.reason, pb::FinishReason::Stop as i32);
+}
+
 /// `min_tokens` outranks a stop condition, as it does on a real engine.
 #[tokio::test]
 async fn a_stop_token_below_min_tokens_does_not_fire() {

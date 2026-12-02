@@ -85,7 +85,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    runs-on: [gpu-1, amd64, v2, us-west-2]
+    runs-on: [gpu-1, amd64, runner-version-v1, gpu-generic, us-west-2]
     timeout-minutes: 30
     container:
       image: ${{ matrix.image }}
@@ -105,13 +105,6 @@ jobs:
         with:
           name: mocker-parity-tests-${{ github.sha }}
           path: mocker-parity-tests
-      - name: Install pinned OpenEngine bindings
-        if: matrix.engine == 'trtllm'
-        shell: bash
-        run: |
-          set -euo pipefail
-          source lib/sidecar/trtllm/launch/common.sh
-          trtllm_ensure_openengine_bindings python3
       - name: Compare the mocker with the engine
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}

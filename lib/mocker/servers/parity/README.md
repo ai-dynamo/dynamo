@@ -27,8 +27,10 @@ Token values, logprob values and timing are not compared.
 
 PR CI runs `.github/workflows/shared-mocker-parity.yml` for an engine when its
 CUDA runtime image in `container/context.yaml` changes, when its mocker server
-under `lib/mocker/servers/<engine>/` changes, or when the shared parity code
-changes. `plan.py` makes that selection.
+under `lib/mocker/servers/<engine>/` (or SGLang's testkit integration test)
+changes, or when shared mocker core (`lib/mocker/src/`, `lib/mocker/Cargo.toml`),
+`lib/sidecar/Dockerfile`, or the shared parity code/workflow changes. `plan.py`
+makes that selection.
 
 ## After an engine bump
 
@@ -46,6 +48,3 @@ docker run --rm --gpus all --network host -v "$PWD:/ws" -w /ws \
   --entrypoint python3 vllm/vllm-openai:v0.34.0 \
   lib/mocker/servers/parity/run.py --engine vllm --binary <test binary>
 ```
-
-For TensorRT-LLM, first install the OpenEngine bindings with
-`trtllm_ensure_openengine_bindings` from `lib/sidecar/trtllm/launch/common.sh`.

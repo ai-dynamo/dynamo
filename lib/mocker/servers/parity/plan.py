@@ -16,7 +16,16 @@ import subprocess
 import yaml
 
 ENGINES = ("vllm", "sglang", "trtllm")
-SHARED = ("lib/mocker/servers/tests/", "lib/mocker/servers/parity/")
+SHARED_DIRS = (
+    "lib/mocker/servers/tests/",
+    "lib/mocker/servers/parity/",
+    "lib/mocker/src/",
+)
+SHARED_FILES = {
+    "lib/mocker/Cargo.toml",
+    "lib/sidecar/Dockerfile",
+    ".github/workflows/shared-mocker-parity.yml",
+}
 
 
 def git(*args):
@@ -50,8 +59,8 @@ def mirrored(image, dockerhub_mirror):
 
 def plan(base, head, dockerhub_mirror=None):
     changed = git("diff", "--name-only", base, head).splitlines()
-    shared = any(path.startswith(SHARED) for path in changed) or (
-        ".github/workflows/shared-mocker-parity.yml" in changed
+    shared = any(
+        path in SHARED_FILES or path.startswith(SHARED_DIRS) for path in changed
     )
     before, after = images(base), images(head)
     return [

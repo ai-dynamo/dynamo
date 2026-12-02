@@ -23,6 +23,7 @@ import urllib.request
 from pathlib import Path
 
 MODEL = "Qwen/Qwen3-0.6B"
+RESULTS = Path("test-results/mocker-parity")
 CONTEXT_LENGTH = 1024
 MAX_NUM_SEQS = 4
 BLOCK_SIZE = 16
@@ -134,16 +135,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", choices=PACKAGES, required=True)
     parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--model", default=MODEL)
-    parser.add_argument(
-        "--results", type=Path, default=Path("test-results/mocker-parity")
-    )
     args = parser.parse_args()
 
-    results = (args.results / args.engine).resolve()
+    results = (RESULTS / args.engine).resolve()
     results.mkdir(parents=True, exist_ok=True)
     version = importlib.metadata.version(PACKAGES[args.engine])
-    print(f"{args.engine} {version}, model {args.model}", flush=True)
+    print(f"{args.engine} {version}, model {MODEL}", flush=True)
     grpc_port, http_port, kv_port = free_port(), free_port(), free_port()
     health_url = (
         None if args.engine == "trtllm" else f"http://127.0.0.1:{http_port}/health"
@@ -152,7 +149,7 @@ def main():
         "w"
     ) as log:
         command = engine_command(
-            args.engine, args.model, grpc_port, http_port, kv_port, Path(scratch)
+            args.engine, MODEL, grpc_port, http_port, kv_port, Path(scratch)
         )
         print(" ".join(command), flush=True)
         engine = subprocess.Popen(
@@ -179,7 +176,6 @@ def main():
                     env=dict(
                         os.environ,
                         MOCKER_PARITY_ENDPOINT=f"http://127.0.0.1:{grpc_port}",
-                        MOCKER_PARITY_MODEL=args.model,
                         MOCKER_PARITY_ENGINE_VERSION=version,
                     ),
                     stdout=subprocess.PIPE,

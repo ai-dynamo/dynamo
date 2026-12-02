@@ -27,7 +27,6 @@ const PROMPT: [u32; 6] = [9707, 11, 1246, 525, 498, 30];
 /// Environment set by `lib/mocker/servers/parity/run.py`.
 pub struct LiveEngine {
     pub endpoint: String,
-    pub model: String,
     pub version: String,
 }
 
@@ -38,13 +37,10 @@ impl LiveEngine {
         };
         Self {
             endpoint: var("MOCKER_PARITY_ENDPOINT"),
-            model: var("MOCKER_PARITY_MODEL"),
             version: var("MOCKER_PARITY_ENGINE_VERSION"),
         }
     }
-}
 
-impl LiveEngine {
     pub fn assert_version(&self, mocker_version: &str) {
         assert_eq!(
             mocker_version, self.version,
@@ -165,26 +161,42 @@ fn abort_outcome(result: Result<Vec<LLMEngineOutput>, ErrorType>, max_tokens: u3
     Ok(completed)
 }
 
+fn cached_tokens_of(result: &Result<Vec<LLMEngineOutput>, ErrorType>) -> Option<u32> {
+    result
+        .as_ref()
+        .ok()?
+        .last()?
+        .completion_usage
+        .as_ref()?
+        .prompt_tokens_details
+        .as_ref()?
+        .cached_tokens
+}
+
+fn exact_cached_outcome(result: Result<Vec<LLMEngineOutput>, ErrorType>) -> Outcome {
+    let cached = cached_tokens_of(&result);
+    let mut completed = outcome(result)?;
+    if let (Some(cached), Some(Value::Object(fields))) = (cached, &mut completed.usage)
+        && let Some(Value::Object(details)) = fields.get_mut("prompt_tokens_details")
+    {
+        details.insert("cached_tokens".to_string(), Value::from(cached));
+    }
+    Ok(completed)
+}
+
 fn outcome(result: Result<Vec<LLMEngineOutput>, ErrorType>) -> Outcome {
     let outputs = result?;
     let terminal = outputs.last().expect("a terminal chunk");
-    let json = |value: Option<Value>| value.filter(|value| !value.is_null());
     Ok(Completed {
         tokens: outputs.iter().map(|output| output.token_ids.len()).sum(),
-        finish_reason: json(
-            terminal
-                .finish_reason
-                .as_ref()
-                .map(|r| serde_json::to_value(r).unwrap()),
-        )
-        .map(|value| shape_name(&value)),
-        stop_reason: json(
-            terminal
-                .stop_reason
-                .as_ref()
-                .map(|r| serde_json::to_value(r).unwrap()),
-        )
-        .map(|value| shape(&value).to_string()),
+        finish_reason: terminal
+            .finish_reason
+            .as_ref()
+            .map(|r| shape_name(&serde_json::to_value(r).unwrap())),
+        stop_reason: terminal
+            .stop_reason
+            .as_ref()
+            .map(|r| shape(&serde_json::to_value(r).unwrap()).to_string()),
         usage: terminal
             .completion_usage
             .as_ref()
@@ -296,11 +308,12 @@ pub fn registration(config: &EngineConfig) -> Value {
     })
 }
 
-/// Aggregated scenarios: length, stop tokens, logprobs, abort and rejection.
+/// Aggregated scenarios: length, stop tokens, logprobs, prefix cache, abort and rejection.
 pub async fn aggregated<E: LLMEngine>(
     model: &str,
     engine: &E,
     context_length: u32,
+    block_size: u32,
 ) -> Vec<(&'static str, Outcome)> {
     let mut outcomes = Vec::new();
 
@@ -343,6 +356,26 @@ pub async fn aggregated<E: LLMEngine>(
         "logprobs",
         outcome(generate(engine, logprobs, context("parity-logprobs"), false).await),
     ));
+
+    // Distinct from common/mod.rs's 1_000.. prompt so KV-event store tests stay cold.
+    let cached_prompt: Vec<u32> = (2_000..2_000 + 2 * block_size).collect();
+    let mut cold_req = request(model, 2);
+    cold_req.token_ids = cached_prompt.clone().into();
+    let cold = generate(engine, cold_req, context("parity-cache-cold"), false).await;
+    assert_eq!(
+        cached_tokens_of(&cold),
+        Some(0),
+        "cold two-block prompt must report 0 cached tokens"
+    );
+    let mut warm_req = request(model, 2);
+    warm_req.token_ids = cached_prompt.into();
+    let warm = generate(engine, warm_req, context("parity-cache-warm"), false).await;
+    assert!(
+        cached_tokens_of(&warm).is_some_and(|count| count > 0),
+        "repeated two-block prompt must report cached tokens: {:?}",
+        cached_tokens_of(&warm)
+    );
+    outcomes.push(("cached_prompt", exact_cached_outcome(warm)));
 
     let abort_max_tokens = context_length - PROMPT.len() as u32;
     let long = request(model, abort_max_tokens);

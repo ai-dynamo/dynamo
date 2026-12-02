@@ -266,7 +266,8 @@ async fn sidecar_relays_stored_and_evicted_blocks() {
     let server = RunningServer::start(ServerMode::Aggregated, args, false).await;
     let engine = sidecar(&server.endpoint, DisaggregationMode::Aggregated).await;
     engine.start(0).await.unwrap();
-    common::check_kv_events(&engine, block_size).await;
+    common::check_kv_events(&engine, block_size, true).await;
+    engine.cleanup().await.unwrap();
 }
 
 #[path = "../../tests/common/parity.rs"]
@@ -276,11 +277,11 @@ mod parity;
 #[ignore = "needs a live vLLM engine; run lib/mocker/servers/parity/run.py"]
 async fn parity_with_live_engine() {
     let live = parity::LiveEngine::from_env();
-    live.assert_version(dynamo_vllm_mocker::ENGINE_VERSION);
     let engine = sidecar(&live.endpoint, DisaggregationMode::Aggregated).await;
     let config = engine.start(0).await.unwrap();
     let args = MockerConfig::from_value(parity::mocker_engine_args("vllm", &config)).unwrap();
     let llm = config.llm.clone().unwrap();
+    let block_size = llm.kv_cache_block_size.unwrap();
     let server = RunningServer::start(ServerMode::Aggregated, args.clone(), false).await;
     let mocker = sidecar(&server.endpoint, DisaggregationMode::Aggregated).await;
     let mocker_config = mocker.start(0).await.unwrap();
@@ -294,19 +295,19 @@ async fn parity_with_live_engine() {
             &parity::served(&config),
             &engine,
             llm.context_length.unwrap(),
+            block_size,
         )
         .await,
         &parity::aggregated(
             &parity::served(&mocker_config),
             &mocker,
             llm.context_length.unwrap(),
+            block_size,
         )
         .await,
     );
     for backend in [&engine, &mocker] {
-        let mut relay = common::KvRelay::start(backend, llm.kv_cache_block_size.unwrap()).await;
-        relay.store_prompt(backend).await;
-        relay.shutdown();
+        common::check_kv_events(backend, block_size, false).await;
     }
 
     // The engine runs a KV connector, so the same process serves a prefill leg.
@@ -322,4 +323,5 @@ async fn parity_with_live_engine() {
     for backend in [&engine, &mocker, &engine_prefill, &mocker_prefill] {
         backend.cleanup().await.unwrap();
     }
+    live.assert_version(dynamo_vllm_mocker::ENGINE_VERSION);
 }
