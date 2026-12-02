@@ -251,7 +251,6 @@ areas:
   - lib/state-sync/
   - lib/llm/benches/
   - lib/llm/src/bin/
-  - lib/llm/src/common/
   - lib/discovery/
   - lib/model-card/src/local_model/
   - lib/lora/src/huggingface.rs
