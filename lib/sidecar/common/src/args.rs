@@ -248,7 +248,7 @@ mod tests {
 
     use clap::Parser;
 
-    use super::{GrpcTransportConfig, SidecarArgs};
+    use super::SidecarArgs;
 
     #[derive(Parser)]
     struct TestArgs {

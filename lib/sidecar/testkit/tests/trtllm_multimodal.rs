@@ -301,7 +301,7 @@ async fn malformed_advertisement_keeps_explicitly_supported_images() {
         .as_mut()
         .unwrap()
         .extra = Some(
-        dynamo_sidecar_common::json_to_struct(
+        dynamo_backend_common::transport::json_to_struct(
             serde_json::json!({"trtllm_supported_modalities": ["image", 7]}),
             "test capabilities",
         )
