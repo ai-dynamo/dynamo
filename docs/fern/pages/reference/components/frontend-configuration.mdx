@@ -15,7 +15,7 @@ Every CLI argument has a corresponding environment variable. The CLI argument ta
 
 ## Decision APIs
 
-**Experimental.** `--enable-systemone-api` (environment variable `DYN_ENABLE_SYSTEMONE_API`, default `false`) enables both OpenAI `POST /v1/decisions` and Jev `POST /v1/systemone`. The qualified backend is an aggregated, single-rank SGLang CUDA worker using the serialized scoring profile. See [Start a Decision Worker](../../cli/model-deployment/introduction.mdx#decision-api-workers) for launch commands and smoke requests.
+**Experimental.** `--enable-systemone-api` (environment variable `DYN_ENABLE_SYSTEMONE_API`, default `false`) enables both OpenAI `POST /v1/decisions` and Jev `POST /v1/systemone`. The qualified backend is an aggregated, single-rank SGLang CUDA worker using the serialized scoring profile. See [Decision Models with SGLang](../../use-cases/decision-model/sglang.md) for launch commands and [Decision API Reference](../api/decision-apis.md) for wire contracts, usage accounting, and errors.
 
 | Environment variable | Default | Maximum | Meaning |
 | --- | --- | --- | --- |
@@ -772,6 +772,12 @@ The `dynamo` chat processor runs Rust parsing in the frontend; workers publish p
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>dynamo</Badge> <Badge intent="note" minimal>vllm</Badge> <Badge intent="note" minimal>sglang</Badge></span>
 
   Environment variable: `DYN_CHAT_PROCESSOR`
+</ParamField>
+
+<ParamField path="--isolate-tool-call-markers" type="boolean" default="false">
+  Tokenize message content that contains the tool-call parser's delimiters (for example a literal `<tool_call>` inside a tool result) as plain sub-words, so the model cannot copy a delimiter token out of untrusted input and have it parsed as a real tool call. Requires `--dyn-chat-processor=sglang`. Requests the option cannot encode safely are rejected, and the native DeepSeek-V4 encoder does not support it; see [Echoed delimiters](../../developer-guide/knowledge-base/modular-components/backends/sglang/chat-processor.md#echoed-delimiters) for the cases.
+
+  Environment variable: `DYN_ISOLATE_TOOL_CALL_MARKERS`
 </ParamField>
 
 <ParamField path="--dyn-debug-perf" type="boolean" default="false">
