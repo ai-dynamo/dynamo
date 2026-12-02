@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use dynamo_sidecar_common::{HttpEndpoint, SidecarArgs};
-use dynamo_vllm::VllmEngineOptions;
+use dynamo_vllm::{VllmEngineOptions, VllmMooncakeStoreConfig, parse_vllm_mooncake_store_config};
 
 use std::num::NonZeroU32;
 
@@ -32,6 +32,15 @@ pub struct Args {
     /// The value includes tensor, pipeline, prefill-context, and data parallelism.
     #[arg(long, env = "DYN_VLLM_RL_WORLD_SIZE")]
     pub vllm_rl_world_size: Option<NonZeroU32>,
+
+    /// Optional vLLM `MooncakeStoreConnector` layout metadata (inline JSON or `@path`)
+    /// advertised in runtime config for Dynamo's shared KV cache router.
+    #[arg(
+        long,
+        env = "DYN_VLLM_MOONCAKE_STORE_CONFIG",
+        value_parser = parse_vllm_mooncake_store_config
+    )]
+    pub vllm_mooncake_store_config: Option<VllmMooncakeStoreConfig>,
 }
 
 impl Args {
@@ -44,6 +53,7 @@ impl Args {
             http_endpoint: self.vllm_http_endpoint,
             rl_world_size: self.vllm_rl_world_size,
             structural_tag: common.dyn_structural_tag.take(),
+            mooncake_store_config: self.vllm_mooncake_store_config,
             worker: common.worker_config(),
         }
     }
@@ -148,5 +158,77 @@ mod tests {
         assert_eq!(options.structural_tag, None);
         assert_eq!(options.http_endpoint, None);
         assert_eq!(options.rl_world_size, None);
+        assert_eq!(options.mooncake_store_config, None);
+    }
+
+    #[test]
+    fn mooncake_store_config_parses_inline_json_and_at_file() {
+        let inline = r#"{"model_name":"Qwen3-0.6B","block_size":16,"tp_size":2,"kv_events_endpoint":"tcp://127.0.0.1:5557"}"#;
+        let options = Args::try_parse_from([
+            "sidecar",
+            "--grpc-endpoint",
+            "worker.example:12345",
+            "--vllm-mooncake-store-config",
+            inline,
+        ])
+        .unwrap()
+        .engine_options();
+        let cfg = options.mooncake_store_config.expect("parsed inline config");
+        assert_eq!(cfg.model_name, "Qwen3-0.6B");
+        assert_eq!(cfg.block_size, 16);
+        assert_eq!(cfg.tp_size, 2);
+        assert_eq!(cfg.hash_algo, "sha256");
+        assert_eq!(
+            cfg.kv_events_endpoint.as_deref(),
+            Some("tcp://127.0.0.1:5557")
+        );
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            r#"{"model_name":"GLM-5.3","block_size":256,"hash_algo":"sha256_cbor","cache_prefix":"prod","key_layout":"logical_page"}"#,
+        )
+        .unwrap();
+        let at_path = format!("@{}", file.path().display());
+        let file_options = Args::try_parse_from([
+            "sidecar",
+            "--grpc-endpoint",
+            "worker.example:12345",
+            "--vllm-mooncake-store-config",
+            &at_path,
+        ])
+        .unwrap()
+        .engine_options();
+        let file_cfg = file_options
+            .mooncake_store_config
+            .expect("parsed @path config");
+        assert_eq!(file_cfg.model_name, "GLM-5.3");
+        assert_eq!(file_cfg.block_size, 256);
+        assert_eq!(file_cfg.hash_algo, "sha256_cbor");
+        assert_eq!(file_cfg.cache_prefix, "prod");
+        assert_eq!(file_cfg.key_layout.as_deref(), Some("logical_page"));
+    }
+
+    #[test]
+    fn mooncake_store_config_rejects_invalid_json_missing_file_and_bad_fields() {
+        for bad in [
+            "not-json",
+            "@/nonexistent/mooncake_store.json",
+            r#"{"model_name":"Qwen3-0.6B","block_size":0}"#,
+            r#"{"model_name":"Qwen3-0.6B","block_size":16,"hash_algo":"xxhash"}"#,
+            r#"{"model_name":"Qwen3-0.6B","block_size":16,"key_layout":"bogus"}"#,
+        ] {
+            assert!(
+                Args::try_parse_from([
+                    "sidecar",
+                    "--grpc-endpoint",
+                    "worker.example:12345",
+                    "--vllm-mooncake-store-config",
+                    bad,
+                ])
+                .is_err(),
+                "expected failure for {bad}"
+            );
+        }
     }
 }

@@ -1168,6 +1168,46 @@ async fn excludes_reasoning_policy_follows_engine_gating() {
     }
 }
 
+#[tokio::test]
+async fn start_publishes_mooncake_store_config_except_for_encode_workers() {
+    use dynamo_llm::kv_router::shared_cache::VLLM_MOONCAKE_STORE_RUNTIME_KEY;
+
+    let mooncake = crate::parse_vllm_mooncake_store_config(
+        r#"{"model_name":"Qwen3-0.6B","block_size":16,"tp_size":2,"key_layout":"logical_page","kv_events_endpoint":"tcp://127.0.0.1:5557"}"#,
+    )
+    .expect("valid mooncake config");
+
+    for (mode, should_publish) in [
+        (DisaggregationMode::Aggregated, true),
+        (DisaggregationMode::Prefill, true),
+        (DisaggregationMode::Decode, true),
+        (DisaggregationMode::Encode, false),
+    ] {
+        let service = FakeVllm::default();
+        if mode.is_encode() {
+            *service.model_info_override.lock().await = Some(multimodal_model_info());
+        }
+        let fake = FakeServer::start(service).await;
+        let mut opts = options(&fake.endpoint);
+        opts.transport.startup_deadline = std::time::Duration::from_secs(5);
+        opts.worker.disaggregation_mode = mode;
+        opts.mooncake_store_config = Some(mooncake.clone());
+        let (engine, _) = VllmEngine::connect(opts).await.expect("connect");
+        let config = engine.start(0).await.expect("start");
+        let advertised = config.runtime_data.get(VLLM_MOONCAKE_STORE_RUNTIME_KEY);
+        if should_publish {
+            assert_eq!(
+                advertised,
+                Some(&serde_json::to_value(&mooncake).unwrap()),
+                "{mode:?}"
+            );
+        } else {
+            assert_eq!(advertised, None, "{mode:?}");
+        }
+        engine.cleanup().await.expect("cleanup");
+    }
+}
+
 // Regression: a frontend hosting ranks 4..8 must register and route that local
 // range, or hybrid deployments reject discovery or advertise unreachable engines.
 #[tokio::test]
