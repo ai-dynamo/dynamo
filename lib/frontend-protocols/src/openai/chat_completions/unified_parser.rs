@@ -1909,8 +1909,12 @@ impl ChoiceState {
         if let Some(document) = self.structured_json.as_mut() {
             let (end, closed) = match document.scan(text) {
                 JsonDocumentScan::Pending => {
-                    // '[' may begin native markup rather than a JSON array.
-                    if document.opener != Some('[') {
+                    // Hold '[' only when it may begin this parser's reasoning marker.
+                    let square_bracket_reasoning = self
+                        .descriptor
+                        .reasoning_markers
+                        .is_some_and(|(opener, _)| opener.starts_with('['));
+                    if !square_bracket_reasoning || document.opener != Some('[') {
                         return text_delta(text.to_string());
                     }
                     document.held.push_str(text);
