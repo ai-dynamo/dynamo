@@ -5,12 +5,22 @@ title: AIConfigurator Reference
 subtitle: Compare aggregated and disaggregated layouts before deployment
 ---
 
-This page is the full reference for the `aiconfigurator` compatibility command shipped in the
-[AISimulate](https://pypi.org/project/aisim/) Python distribution: sizing aggregated and
-disaggregated Dynamo deployments, generating deployment artifacts, and validating them. Dynamo does
-not depend on the separate `aiconfigurator` or `aiconfigurator-core` distributions. The AISimulate
-wheel exposes the `aisim` and `aisim_core` Python namespaces and retains the
-`aiconfigurator` command for CLI compatibility.
+This page is the full reference for the `aiconfigurator` command from release 0.12.0 of the
+[`aiconfigurator`](https://pypi.org/project/aiconfigurator/) Python package: sizing aggregated and
+disaggregated Dynamo deployments, generating deployment artifacts, and validating them. Dynamo pins
+the same release, `aiconfigurator==0.12.0`, for the DGDR v1beta1 profiler.
+
+> [!NOTE]
+> The [AISimulate](https://pypi.org/project/aisim/) package (`aisim`), which Dynamo also depends
+> on, installs a command named `aiconfigurator` too. In an environment that holds both packages,
+> the package installed last owns the command. Run `aiconfigurator version`: this page applies
+> when it prints `aiconfigurator 0.12.0`. Any other version means the command comes from `aisim`,
+> which carries different performance data.
+>
+> Release 0.12.0 is deprecated: each run logs a warning that points to AISimulate, and its
+> performance data stops at the engine versions in that release. For recommendations from the
+> maintained AISimulate models, see
+> [DynoSim Sweeps](../../cli/operations/simulation-with-dynosim/dynosim-sweeps.mdx).
 
 If you only need a parallelism layout for a DGD
 you are already authoring, use the shorter [Sizing with AIConfigurator](../../kubernetes/disaggregated-serving/sizing-with-aiconfigurator.mdx)
@@ -68,12 +78,17 @@ AIConfigurator evaluates two deployment architectures and recommends the best on
 
 ## Quick Start
 
-Use Python 3.11 through 3.13. Run the installation command from the Dynamo checkout root to use
-the AISimulate dependency declared by that checkout.
+Use Python 3.11 through 3.13. Install release 0.12.0 in its own virtual environment so that the
+`aiconfigurator` command comes from that release.
 
 ```bash
-# Install the distribution that provides the compatibility command
-python3 -m pip install -r container/deps/requirements.aisimulate.txt
+# Install the release that provides the command
+python3 -m venv .venv-aiconfigurator
+source .venv-aiconfigurator/bin/activate
+python3 -m pip install aiconfigurator==0.12.0
+
+# Confirm the command; this prints "aiconfigurator 0.12.0"
+aiconfigurator version
 
 # Optional: check whether the model/system/backend is covered
 aiconfigurator cli support \
@@ -87,11 +102,10 @@ aiconfigurator cli default \
   --total-gpus 8 \
   --system h200_sxm \
   --backend vllm \
-  --backend-version 0.12.0 \
   --isl 4000 \
   --osl 500 \
   --ttft 600 \
-  --tpot 16.67 \
+  --tpot 25 \
   --database-mode SILICON \
   --deployment-target dynamo-j2 \
   --save-dir ./results_vllm
@@ -116,7 +130,6 @@ aiconfigurator cli default \
   --ttft 600 \
   --tpot 25 \
   --backend vllm \
-  --backend-version 0.12.0 \
   --deployment-target dynamo-j2 \
   --generator-set K8sConfig.k8s_namespace=$YOUR_NAMESPACE \
   --generator-set K8sConfig.k8s_pvc_name=$YOUR_PVC \
@@ -130,7 +143,7 @@ aiconfigurator cli default \
 - `--isl` / `--osl`: Input/Output sequence lengths in tokens
 - `--ttft` / `--tpot`: SLA targets - Time To First Token (ms) and Time Per Output Token (ms)
 - `--backend`: Inference backend (`vllm`, `trtllm`, or `sglang`)
-- `--backend-version`: Backend version (e.g., `0.12.0` for vLLM)
+- `--backend-version`: Optional backend version (for example, `0.24.0` for vLLM). When omitted, AIConfigurator uses its default version for the system and logs the version it loaded. A version without performance data fails and lists the available versions.
 - `--deployment-target`: Artifact target. `dynamo-j2` generates Dynamo Kubernetes manifests; other targets are available in the upstream CLI.
 - `--save-dir`: Directory to save generated deployment configs
 
@@ -459,11 +472,10 @@ aiconfigurator cli default \
   --total-gpus 8 \
   --system h200_sxm \
   --backend vllm \
-  --backend-version 0.12.0 \
   --isl 2000 \
   --osl 2000 \
   --ttft 1000 \
-  --tpot 10 \
+  --tpot 25 \
   --save-dir ./results_long_output
 ```
 
@@ -484,11 +496,10 @@ exp_tp2:
   total_gpus: 8
   system_name: "h200_sxm"
   backend_name: "vllm"
-  backend_version: "0.12.0"
   isl: 4000
   osl: 500
   ttft: 600
-  tpot: 16.67
+  tpot: 25
   config:
     agg_worker_config:
       tp_list: [2]
@@ -500,11 +511,10 @@ exp_tp4:
   total_gpus: 8
   system_name: "h200_sxm"
   backend_name: "vllm"
-  backend_version: "0.12.0"
   isl: 4000
   osl: 500
   ttft: 600
-  tpot: 16.67
+  tpot: 25
   config:
     agg_worker_config:
       tp_list: [4]
@@ -528,9 +538,8 @@ aiconfigurator cli default \
   --total-gpus 8 \
   --system h200_sxm \
   --backend vllm \
-  --backend-version 0.12.0 \
   --isl 4000 --osl 500 \
-  --ttft 600 --tpot 16.67 \
+  --ttft 600 --tpot 25 \
   --save-dir ./results_tuned \
   --generator-set Workers.agg.kv_cache_free_gpu_memory_fraction=0.85 \
   --generator-set Workers.agg.max_num_seqs=2048
@@ -552,7 +561,7 @@ AIConfigurator's default predictions assume no cached prefix.
 
 ### Backends and Versions
 
-For a comprehensive breakdown of which model/system/backend/version combinations are supported in both aggregated and disaggregated modes, refer to the [**support matrix**](https://ai-dynamo.github.io/aiconfigurator/support-matrix/). The wheel packages its generated and tested per-system CSV data under `aisim_core/systems/support_matrix`.
+For a comprehensive breakdown of which model/system/backend/version combinations are supported in both aggregated and disaggregated modes, refer to the [**support matrix**](https://ai-dynamo.github.io/aiconfigurator/support-matrix/). The `aiconfigurator-core` wheel, which `aiconfigurator` installs, packages its generated and tested per-system CSV data under `aiconfigurator_core/systems/support_matrix`.
 
 You can also check if a system / framework version is supported via the `aiconfigurator cli support` command. For example:
 ```bash
@@ -569,7 +578,6 @@ aiconfigurator cli default \
   --total-gpus 16 \
   --system h200_sxm \
   --backend vllm \
-  --backend-version 0.12.0 \
   --ttft 200 --tpot 8
 
 # High throughput (batch processing)
@@ -586,7 +594,6 @@ aiconfigurator cli default \
   --total-gpus 16 \
   --system h200_sxm \
   --backend vllm \
-  --backend-version 0.12.0 \
   --request-latency 12000 \
   --isl 4000 --osl 500
 ```
@@ -674,6 +681,7 @@ For balanced workloads (ISL/OSL ratio between 2:1 and 10:1), aggregated is often
 
 ## Learn More
 
+- [AIConfigurator package](https://pypi.org/project/aiconfigurator/)
 - [AISimulate package](https://pypi.org/project/aisim/)
 - [AIConfigurator compatibility support matrix](https://ai-dynamo.github.io/aiconfigurator/support-matrix/)
 - [Dynamo Installation Guide](../../kubernetes/installation/install-dynamo.md)

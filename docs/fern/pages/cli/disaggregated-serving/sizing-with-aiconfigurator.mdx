@@ -18,12 +18,29 @@ for request-level offline simulation, and
 
 ## Prerequisites
 
-Use Python 3.11 through 3.13. From the Dynamo checkout root, install its declared AISimulate
-dependency, which provides the retained `aiconfigurator` sizing command:
+Use Python 3.11 through 3.13. The `aiconfigurator` command on this page comes from release 0.12.0
+of the [`aiconfigurator`](https://pypi.org/project/aiconfigurator/) package. Install that release
+in its own virtual environment and confirm the version:
 
 ```bash
-python3 -m pip install -r container/deps/requirements.aisimulate.txt
+python3 -m venv .venv-aiconfigurator
+source .venv-aiconfigurator/bin/activate
+python3 -m pip install aiconfigurator==0.12.0
+aiconfigurator version
 ```
+
+The last command prints `aiconfigurator 0.12.0`.
+
+<Note>
+The AISimulate package (`aisim`), which a Dynamo installation includes, installs a command with the
+same name. In a shared environment, the package installed last owns the command. If
+`aiconfigurator version` prints any other version, the command comes from `aisim`, and its
+estimates differ from the ones this page describes.
+
+Release 0.12.0 is deprecated: each run logs a warning that points to AISimulate, and its
+performance data stops at the engine versions in that release. For recommendations from the
+maintained AISimulate models, see [DynoSim Sweeps](../operations/simulation-with-dynosim/dynosim-sweeps.mdx).
+</Note>
 
 Collect:
 
@@ -53,16 +70,19 @@ aiconfigurator cli default \
   --total-gpus 8 \
   --system h200_sxm \
   --backend vllm \
-  --backend-version 0.12.0 \
   --isl 4000 \
   --osl 500 \
   --ttft 600 \
-  --tpot 16.67
+  --tpot 25
 ```
 
 `--total-gpus` is the budget available to the local deployment. The selected system definition
 provides the assumed GPUs per node and communication characteristics. AIConfigurator does not inspect
 which GPUs or nodes are currently free.
+
+Without `--backend-version`, AIConfigurator uses its default backend version for the system and logs
+the version it loaded. To select another version, add `--backend-version`. A version without
+performance data fails and lists the available versions.
 
 </Step>
 <Step title="Apply a recommendation" id="apply-a-recommendation">

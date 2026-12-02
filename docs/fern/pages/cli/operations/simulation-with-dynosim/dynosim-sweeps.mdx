@@ -28,8 +28,8 @@ maturin develop --release -m lib/bindings/python/Cargo.toml
 uv pip install -e .
 ```
 
-Do not install the standalone `aiconfigurator` package. AISimulate includes the performance-model
-compatibility code used by the Dynamo stack.
+Dynamo also installs `aiconfigurator==0.12.0`, which only the DGDR v1beta1 profiler imports. The
+commands on this page run `aisimulate` and do not use it.
 
 <Steps toc={true}>
 <Step title="Create one input file" id="create-a-recommendation-configuration">

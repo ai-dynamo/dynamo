@@ -23,13 +23,31 @@ forward-pass timing model.
 ## Prerequisites
 
 - A DGD in progress from [Deploy with DGD](../model-deployment/deploy-with-dgd.md), with the Frontend and worker defined and only parallelism left to set.
-- Python 3.11 through 3.13 with AISimulate installed. From the Dynamo checkout root, install its
-  declared dependency, which provides the retained `aiconfigurator` sizing command:
+- Python 3.11 through 3.13 with release 0.12.0 of the
+  [`aiconfigurator`](https://pypi.org/project/aiconfigurator/) package, which provides the
+  `aiconfigurator` command on this page. Install that release in its own virtual environment and
+  confirm the version:
 
   ```bash
-  python3 -m pip install -r container/deps/requirements.aisimulate.txt
+  python3 -m venv .venv-aiconfigurator
+  source .venv-aiconfigurator/bin/activate
+  python3 -m pip install aiconfigurator==0.12.0
+  aiconfigurator version
   ```
+
+  The last command prints `aiconfigurator 0.12.0`.
 - Your checkpoint's HuggingFace ID, GPU system (for example `h200_sxm`), backend (`vllm`, `sglang`, or `trtllm`), the total GPUs you can allocate, and your SLA: Time To First Token (TTFT), Time Per Output Token (TPOT), and typical input/output sequence lengths (ISL/OSL).
+
+<Note>
+The AISimulate package (`aisim`), which a Dynamo installation includes, installs a command with the
+same name. In a shared environment, the package installed last owns the command. If
+`aiconfigurator version` prints any other version, the command comes from `aisim`, and its
+estimates differ from the ones this page describes.
+
+Release 0.12.0 is deprecated: each run logs a warning that points to AISimulate, and its
+performance data stops at the engine versions in that release. For recommendations from the
+maintained AISimulate models, see [DynoSim Sweeps](../../cli/operations/simulation-with-dynosim/dynosim-sweeps.mdx).
+</Note>
 
 <Info>
 AIConfigurator only models supported checkpoint + system + backend combinations. Confirm yours before sizing with `aiconfigurator cli support --model-path <model> --system <sku> --backend <backend>`. See the [AIConfigurator compatibility support matrix](https://ai-dynamo.github.io/aiconfigurator/support-matrix/).
@@ -45,14 +63,13 @@ aiconfigurator cli default \
   --total-gpus 8 \
   --system h200_sxm \
   --backend vllm \
-  --backend-version 0.12.0 \
   --isl 4000 --osl 500 \
-  --ttft 600 --tpot 16.67
+  --ttft 600 --tpot 25
 ```
 
 - `--total-gpus` — GPUs available for the deployment; the search stays within this budget.
 - `--system` — GPU SKU (`h200_sxm`, `h100_sxm`, `a100_sxm`).
-- `--backend` / `--backend-version` — inference engine and version.
+- `--backend` — inference engine. To select an engine version other than the default, add `--backend-version`; a version without performance data fails and lists the available versions.
 - `--isl` / `--osl` — input and output sequence lengths, in tokens.
 - `--ttft` / `--tpot` — latency targets, in milliseconds; candidates that miss them are filtered out.
 
@@ -77,18 +94,18 @@ cluster supports the required LeaderWorkerSet deployment.
 AIConfigurator ranks the layouts that meet your SLA. The `parallel` column is the layout to copy, and `gpus/worker` is the GPUs it needs (abridged):
 
 ```text
-agg Top Configurations: (Sorted by tokens/s/gpu)
+agg Top Configurations: (Ranked by tokens/s/gpu)
 +------+--------------+--------+----------+--------------+-------------+----------+
 | Rank | tokens/s/gpu |  TTFT  | replicas | gpus/replica | gpus/worker | parallel |
 +------+--------------+--------+----------+--------------+-------------+----------+
-|  1   |    322.69    | 546.92 |    2     |      4       | 4 (=4x1x1)  |  tp4pp1  |
-|  2   |    293.94    | 593.10 |    4     |      2       | 2 (=2x1x1)  |  tp2pp1  |
+|  1   |    239.21    | 315.48 |    4     |      2       |  2 (=2x1)   |  tp2pp1  |
+|  2   |    236.71    | 410.54 |    8     |      1       |  1 (=1x1)   |  tp1pp1  |
 +------+--------------+--------+----------+--------------+-------------+----------+
 ```
 
 Read the top-ranked row:
 
-- **`parallel`** — `tp4pp1` means tensor-parallel 4, pipeline-parallel 1.
+- **`parallel`** — `tp2pp1` means tensor-parallel 2, pipeline-parallel 1.
 - **`gpus/worker`** — GPUs one worker needs; equals TP × PP.
 - **`replicas`** — how many copies of the worker to run.
 
@@ -98,14 +115,14 @@ Copy those three numbers into the worker you built in the DGD guide:
 
 | AIConfigurator | DGD field |
 |---|---|
-| `parallel: tp4pp1` | `--tensor-parallel-size 4` (add `--pipeline-parallel-size N` when PP > 1) |
-| `gpus/worker: 4` | `nvidia.com/gpu: "4"` for this single-node worker |
-| `replicas: 2` | the worker's `replicas` |
+| `parallel: tp2pp1` | `--tensor-parallel-size 2` (add `--pipeline-parallel-size N` when PP > 1) |
+| `gpus/worker: 2` | `nvidia.com/gpu: "2"` for this single-node worker |
+| `replicas: 4` | the worker's `replicas` |
 
 ```yaml
   - name: worker
     type: worker
-    replicas: 2                         # recommended replicas
+    replicas: 4                         # recommended replicas
     podTemplate:
       spec:
         containers:
@@ -113,10 +130,10 @@ Copy those three numbers into the worker you built in the DGD guide:
           command:
           - /bin/bash
           - -c
-          - exec python3 -m dynamo.vllm --model $MODEL --tensor-parallel-size 4
+          - exec python3 -m dynamo.vllm --model $MODEL --tensor-parallel-size 2
           resources:
             limits:
-              nvidia.com/gpu: "4"       # must equal TP × PP
+              nvidia.com/gpu: "2"       # must equal TP × PP
 ```
 
 <Note>
