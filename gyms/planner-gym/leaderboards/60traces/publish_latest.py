@@ -9,7 +9,6 @@ import json
 from pathlib import Path
 
 from build_leaderboards import (
-    TRACE_PAGE,
     make_report,
     make_trace_view,
     validate_record,
@@ -272,18 +271,18 @@ def refresh_diagnostics(inputs, report, directories=()):
 
 
 def publish(report, output, inputs=None):
-    """Write the pages; the Traces tab needs the arrival series in `inputs`."""
-    for obsolete in ("knowline-vs-jev.html", "knowline-vs-jev.csv"):
-        (output / obsolete).unlink(missing_ok=True)
+    """Write the pages; Traces and Datasets need the arrival series in `inputs`.
+
+    Returns the trace view the pages were written with.
+    """
     trace_view = None
     if inputs is not None and (inputs / "arrivals.json").exists():
         if (inputs / "timelines.json").exists():
             # A replaced result no longer has a time series.
             import_timelines(None, inputs)
         trace_view = make_trace_view(inputs, report)
-    else:
-        (output / TRACE_PAGE[0]).unlink(missing_ok=True)
     write_report(report, output, trace_view=trace_view)
+    return trace_view
 
 
 def main():

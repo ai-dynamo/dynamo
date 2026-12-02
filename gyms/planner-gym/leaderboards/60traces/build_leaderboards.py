@@ -21,6 +21,9 @@ from autoscaling_arena.resource_policy import (
     case_resources,
     resource_policy_description,
 )
+from extract_engines import CONFIGS as ENGINE_CONFIGS
+from extract_engines import SCHEMA_VERSION as ENGINES_SCHEMA_VERSION
+from extract_engines import engine_facts
 from extract_timelines import bucket_grid, timeline_jobs, validate_timeline
 
 PLANNERS = {
@@ -46,9 +49,11 @@ PAGES = [
     ("aggregated.html", "agg"),
     ("disaggregated.html", "disagg"),
     ("latency.html", "latency"),
-    ("slo-rankings.html", "slo-ranking"),
 ]
 TRACE_PAGE = ("traces.html", "trace")
+DATASET_PAGE = ("datasets.html", "datasets")
+# Files of earlier builds that no build writes any more.
+OBSOLETE = ("knowline-vs-jev.html", "knowline-vs-jev.csv", "slo-rankings.html")
 
 
 def finite(value):
@@ -703,6 +708,65 @@ def load_experiment_setup(inputs, report):
     }
 
 
+def load_engines(inputs, report):
+    """Bind the engine settings of the Datasets tab to the traces, fleets and Static replays."""
+    path = inputs / "engines.json"
+    if not path.exists():
+        return None
+    data = path.read_bytes()
+    saved = json.loads(data)
+    if saved["schema_version"] != ENGINES_SCHEMA_VERSION:
+        raise ValueError("Engine settings have another schema version")
+    rows = saved["cases"]
+    cases = {
+        c["case_id"]: c for page in report["pages"].values() for c in page["cases"]
+    }
+    if set(rows) != set(cases):
+        raise ValueError("Engine settings must cover every trace exactly")
+    setups = report["experiment_setup"]["rows"]
+    replayed = {
+        r["result"]["case_id"]: engine_facts(r["config"])
+        for r in json.loads((inputs / "static-latency.json").read_text())["records"]
+    }
+    for case_id, row in rows.items():
+        c, setup = cases[case_id], setups[case_id]
+        row = dict(row)
+        source = row.pop("source_config")
+        config = ENGINE_CONFIGS / (case_id + ".yaml")
+        if (
+            source["path"] != "configs/60traces/" + config.name
+            # The fingerprint is checked wherever the base configs are at hand.
+            or (
+                config.is_file()
+                and source["sha256"] != hashlib.sha256(config.read_bytes()).hexdigest()
+            )
+            or row["topology"] != c["topology"]
+            or set(row["engines"]) != set(setup["gpus_per_worker"])
+            or row["slo"] != {key: c[key] for key in ("ttft_ms", "itl_ms")}
+            or row["static_workers"] != setup["initial_workers"]
+            or row["static_gpus"] != setup["baseline_gpus"]
+            # A worker's GPUs as the gym counts them: resource_policy.case_resources
+            # and the engine world size of match_config.
+            or any(
+                engine["tp_size"] * engine["attention_dp_size"]
+                != setup["gpus_per_worker"][pool]
+                for pool, engine in row["engines"].items()
+            )
+            # The base config serves with what the saved Static replay ran with,
+            # and states nothing else.
+            or row != replayed[case_id]
+        ):
+            raise ValueError("Engine settings disagree with saved evidence: " + case_id)
+    return {
+        "rows": rows,
+        "input_manifest": {
+            "path": "inputs/" + path.name,
+            "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        },
+    }
+
+
 def ranking(rows, case_ids, planners):
     shared = [
         case
@@ -945,6 +1009,9 @@ def make_report(inputs, *, include_diagnostics=True):
     setup = load_experiment_setup(inputs, report)
     if setup:
         report["experiment_setup"] = setup
+        engines = load_engines(inputs, report)
+        if engines:
+            report["engines"] = engines
     return report
 
 
@@ -1225,6 +1292,12 @@ def export(report, output, trace_view=None):
             "case_budget_mismatches": supplement["budget_mismatches"],
             "input_manifest": supplement["input_manifest"],
         }
+    if report.get("engines"):
+        supplement = report["engines"]
+        validation["engines"] = {
+            "validated_cases": len(supplement["rows"]),
+            "input_manifest": supplement["input_manifest"],
+        }
     if trace_view:
         validation["trace_view"] = {
             "arrival_series": len(trace_view["arrivals"]),
@@ -1248,22 +1321,54 @@ def render(report, template, selected, extra=None):
 
 
 def write_pages(report, output, trace_view=None):
-    """Every page links the Traces tab only when that page is written."""
+    """Every page links the Traces and Datasets tabs only when they are written.
+
+    Both need the arrival series of the trace view; Datasets also needs the
+    engine settings of the report.
+    """
     template = Path(__file__).with_name("leaderboard.html").read_text()
+    datasets = bool(trace_view) and "engines" in report
     linked = {"trace_page": True} if trace_view else None
+    if datasets:
+        linked["dataset_page"] = True
+    # Only the Datasets tab reads the engine settings.
+    results = {key: value for key, value in report.items() if key != "engines"}
     for filename, selected in PAGES:
-        (output / filename).write_text(render(report, template, selected, linked))
+        (output / filename).write_text(render(results, template, selected, linked))
     if trace_view:
         filename, selected = TRACE_PAGE
         (output / filename).write_text(
-            render(report, template, selected, {**linked, "traces": trace_view})
+            render(results, template, selected, {**linked, "traces": trace_view})
         )
+    if datasets:
+        filename, selected = DATASET_PAGE
+        (output / filename).write_text(
+            render(
+                report,
+                template,
+                selected,
+                {**linked, "arrivals": trace_view["arrivals"]},
+            )
+        )
+
+
+def stale_pages(report, output, trace_view=None):
+    """Files in `output` that a build of these inputs does not write: obsolete
+    pages, and the Traces and Datasets tabs when their inputs are missing."""
+    names = list(OBSOLETE)
+    if not trace_view:
+        names.append(TRACE_PAGE[0])
+    if not trace_view or "engines" not in report:
+        names.append(DATASET_PAGE[0])
+    return [output / name for name in names if (output / name).exists()]
 
 
 def write_report(report, output, *, data_only=False, trace_view=None):
     export(report, output, trace_view)
     if not data_only:
         write_pages(report, output, trace_view)
+        for path in stale_pages(report, output, trace_view):
+            path.unlink()
 
 
 def check_report(report, output, *, data_only=False, trace_view=None):
@@ -1279,6 +1384,8 @@ def check_report(report, output, *, data_only=False, trace_view=None):
             if not (output / path.name).is_file()
             or path.read_bytes() != (output / path.name).read_bytes()
         ]
+        if not data_only:
+            mismatches += [p.name for p in stale_pages(report, output, trace_view)]
         if mismatches:
             raise ValueError(
                 "Saved report differs from its inputs: " + ", ".join(mismatches)

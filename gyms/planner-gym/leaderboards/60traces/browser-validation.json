@@ -1,5 +1,5 @@
 {
-  "checked_at": "2026-12-02T04:02:30.392Z",
+  "checked_at": "2026-12-02T22:23:51.482Z",
   "checks": [
     {
       "page": "index.html",
@@ -18,7 +18,7 @@
       "status": "passed"
     },
     {
-      "page": "slo-rankings.html",
+      "page": "datasets.html",
       "status": "passed"
     },
     {

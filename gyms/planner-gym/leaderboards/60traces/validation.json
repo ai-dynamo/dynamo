@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-02T04:01:48.812079+00:00",
+  "generated_at": "2026-12-02T22:09:10.057511+00:00",
   "counts": {
     "completed": 360
   },
@@ -130,6 +130,14 @@
       "path": "inputs/experiment-setup.json",
       "bytes": 35718,
       "sha256": "5b2e8abc347cb2e0dae9b1c507c02e4c334d1441c2f55894edcd96dd046df221"
+    }
+  },
+  "engines": {
+    "validated_cases": 60,
+    "input_manifest": {
+      "path": "inputs/engines.json",
+      "bytes": 79864,
+      "sha256": "c3a52a0403294f1eccf8ff13df40e37fdb295e0cfe61e75a32b4d1b54d1ac4fb"
     }
   },
   "trace_view": {

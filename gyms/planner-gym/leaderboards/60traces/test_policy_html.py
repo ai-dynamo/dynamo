@@ -11,6 +11,34 @@ from pathlib import Path
 import pytest
 
 
+def test_a_planner_without_a_color_of_its_own_is_still_drawn():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is required to execute the HTML's JavaScript helpers")
+    template = Path(__file__).with_name("leaderboard.html").read_text()
+    colors = "const traceStyle =" + (
+        template.split("const traceStyle =", 1)[1].split("const traceState", 1)[0]
+    )
+    known = ["mpc", "planner", "keda", "reactive", "static", "knowline31b"]
+    program = """
+const fs = require('node:fs');
+const vm = require('node:vm');
+const data = JSON.parse(fs.readFileSync(0, 'utf8'));
+process.stdout.write(vm.runInNewContext(data.source + '\\nJSON.stringify(traceStyle)', {plannerIds:data.planners}));
+"""
+    completed = subprocess.run(
+        [node, "-e", program],
+        input=json.dumps({"source": colors, "planners": [*known, "new-a", "new-b"]}),
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=10,
+    )
+    style = json.loads(completed.stdout)
+    assert list(style) == [*known, "new-a", "new-b"]
+    assert len({value["color"] for value in style.values()}) == 8
+
+
 @pytest.mark.parametrize(
     "policy,budget,label,key",
     [
