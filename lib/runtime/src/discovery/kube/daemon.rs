@@ -479,7 +479,7 @@ fn read_cr_object(
     let cr_name = cr.metadata.name.clone()?;
     let generation = cr.metadata.generation.unwrap_or(0);
     let uid = cr.metadata.uid.clone();
-    let resource_version = cr.metadata.resource_version.as_deref().unwrap_or("unknown");
+    let rv_for_log = cr.metadata.resource_version.as_deref().unwrap_or("unknown");
     let owner_pod_uid = cr
         .metadata
         .owner_references
@@ -491,7 +491,7 @@ fn read_cr_object(
         tracing::debug!(
             cr_name,
             uid = %uid.as_deref().unwrap_or("unknown"),
-            resource_version,
+            resource_version = rv_for_log,
             generation,
             managed_fields = ?managed_fields_summary(cr),
             "DynamoWorkerMetadata CR has null spec.data; reusing last valid metadata if available"
@@ -533,7 +533,7 @@ fn read_cr_object(
             tracing::warn!(
                 cr_name,
                 uid = %uid.as_deref().unwrap_or("unknown"),
-                resource_version,
+                resource_version = rv_for_log,
                 generation,
                 managed_fields = ?managed_fields_summary(cr),
                 %error,
@@ -918,6 +918,16 @@ mod tests {
         assert!(!Arc::ptr_eq(&first.metadata, &written.metadata));
         let recreated = read(cr("uid-2", "2"));
         assert!(!Arc::ptr_eq(&written.metadata, &recreated.metadata));
+        let unversioned = || {
+            let mut cr = cr("uid-2", "2");
+            cr.metadata.resource_version = None;
+            cr
+        };
+        let first_unversioned = read(unversioned());
+        assert!(!Arc::ptr_eq(
+            &first_unversioned.metadata,
+            &read(unversioned()).metadata
+        ));
     }
 
     #[test]
