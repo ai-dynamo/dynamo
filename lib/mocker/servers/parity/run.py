@@ -165,27 +165,38 @@ def main():
         )
         try:
             wait_ready(engine, grpc_port, health_url)
-            test = subprocess.run(
-                [
-                    str(args.binary.resolve()),
-                    "--exact",
-                    "parity_with_live_engine",
-                    "--ignored",
-                    "--nocapture",
-                    "--test-threads",
-                    "1",
-                ],  # fmt: skip
-                env=dict(
-                    os.environ,
-                    MOCKER_PARITY_ENDPOINT=f"http://127.0.0.1:{grpc_port}",
-                    MOCKER_PARITY_MODEL=args.model,
-                    MOCKER_PARITY_ENGINE_VERSION=version,
-                ),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=600,
-            )
+            try:
+                test = subprocess.run(
+                    [
+                        str(args.binary.resolve()),
+                        "--exact",
+                        "parity_with_live_engine",
+                        "--ignored",
+                        "--nocapture",
+                        "--test-threads",
+                        "1",
+                    ],  # fmt: skip
+                    env=dict(
+                        os.environ,
+                        MOCKER_PARITY_ENDPOINT=f"http://127.0.0.1:{grpc_port}",
+                        MOCKER_PARITY_MODEL=args.model,
+                        MOCKER_PARITY_ENGINE_VERSION=version,
+                    ),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=600,
+                )
+            except subprocess.TimeoutExpired as exc:
+                output = exc.output or ""
+                if isinstance(output, bytes):
+                    output = output.decode("utf-8", errors="replace")
+                (results / "test.log").write_text(output)
+                print(output, flush=True)
+                sys.exit(
+                    f"parity test timed out after {exc.timeout}s; "
+                    f"engine log: {results / 'engine.log'}"
+                )
         finally:
             stop(engine)
     (results / "test.log").write_text(test.stdout)

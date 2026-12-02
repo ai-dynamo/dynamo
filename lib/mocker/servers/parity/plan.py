@@ -60,6 +60,10 @@ def plan(base, head, dockerhub_mirror=None):
         if shared
         or before[engine] != after[engine]
         or any(path.startswith(f"lib/mocker/servers/{engine}/") for path in changed)
+        or (
+            engine == "sglang"
+            and "lib/sidecar/testkit/tests/sglang_sidecar_mocker.rs" in changed
+        )
     ]
 
 

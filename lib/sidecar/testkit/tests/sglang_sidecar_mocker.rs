@@ -353,12 +353,12 @@ mod parity;
 
 /// The `GetServerInfo` fields the sidecar reads that registration does not show.
 async fn server_info(endpoint: &str) -> serde_json::Value {
-    let info = dynamo_sglang_sidecar::proto::sglang_service_client::SglangServiceClient::connect(
+    let info = dynamo_sglang::proto::sglang_service_client::SglangServiceClient::connect(
         endpoint.to_string(),
     )
     .await
     .unwrap()
-    .get_server_info(dynamo_sglang_sidecar::proto::GetServerInfoRequest {})
+    .get_server_info(dynamo_sglang::proto::GetServerInfoRequest {})
     .await
     .unwrap()
     .into_inner();

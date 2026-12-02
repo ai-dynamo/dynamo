@@ -89,6 +89,7 @@ pub fn request(model: &str, max_tokens: u32) -> PreprocessedRequest {
         })
         .sampling_options(SamplingOptions {
             temperature: Some(0.0),
+            seed: Some(0),
             ..Default::default()
         })
         .output_options(OutputOptions::default())
@@ -117,18 +118,24 @@ async fn generate<E: LLMEngine>(
     engine: &E,
     request: PreprocessedRequest,
     ctx: Arc<dyn AsyncEngineContext>,
-    cancel_after_first: bool,
+    abort_after_first: bool,
 ) -> Result<Vec<LLMEngineOutput>, ErrorType> {
     tokio::time::timeout(TIMEOUT, async {
         let mut stream = engine
             .generate(request, GenerateContext::new(Arc::clone(&ctx), None))
             .await
             .map_err(|error| error.error_type())?;
-        let mut outputs = Vec::new();
+        let mut outputs: Vec<LLMEngineOutput> = Vec::new();
         while let Some(item) = stream.next().await {
+            if let Some(previous) = outputs.last() {
+                assert!(
+                    previous.finish_reason.is_none(),
+                    "received stream item after finish_reason {:?}",
+                    previous.finish_reason
+                );
+            }
             let output = item.map_err(|error| error.error_type())?;
-            if cancel_after_first && outputs.is_empty() {
-                ctx.stop_generating();
+            if abort_after_first && outputs.is_empty() {
                 engine.abort(Arc::clone(&ctx)).await;
             }
             outputs.push(output);
@@ -137,6 +144,25 @@ async fn generate<E: LLMEngine>(
     })
     .await
     .expect("request did not finish")
+}
+
+fn abort_outcome(result: Result<Vec<LLMEngineOutput>, ErrorType>, max_tokens: u32) -> Outcome {
+    let mut completed = outcome(result)?;
+    assert!(
+        completed.tokens < max_tokens as usize,
+        "aborted request ran to max_tokens ({max_tokens}): {completed:?}"
+    );
+    // In-flight tokens before Abort are timing-dependent; compare terminal shape.
+    completed.tokens = 0;
+    completed.logprobs.clear();
+    if let Some(Value::Object(fields)) = &mut completed.usage {
+        for key in ["completion_tokens", "total_tokens"] {
+            if let Some(value) = fields.get_mut(key) {
+                *value = shape(value);
+            }
+        }
+    }
+    Ok(completed)
 }
 
 fn outcome(result: Result<Vec<LLMEngineOutput>, ErrorType>) -> Outcome {
@@ -318,10 +344,14 @@ pub async fn aggregated<E: LLMEngine>(
         outcome(generate(engine, logprobs, context("parity-logprobs"), false).await),
     ));
 
-    let long = request(model, context_length - PROMPT.len() as u32);
+    let abort_max_tokens = context_length - PROMPT.len() as u32;
+    let long = request(model, abort_max_tokens);
     outcomes.push((
         "abort",
-        outcome(generate(engine, long, context("parity-abort"), true).await),
+        abort_outcome(
+            generate(engine, long, context("parity-abort"), true).await,
+            abort_max_tokens,
+        ),
     ));
 
     let mut too_long = request(model, 1);

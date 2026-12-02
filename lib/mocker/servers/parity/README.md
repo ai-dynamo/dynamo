@@ -7,7 +7,8 @@ SPDX-License-Identifier: Apache-2.0
 
 Each mocker server declares the engine release it matches in `ENGINE_VERSION`
 (`<engine>/src/server.rs`). The `parity_with_live_engine` test in
-`<engine>/tests/sidecar.rs` sends the same requests through a sidecar connected
+`<engine>/tests/sidecar.rs` (and `lib/sidecar/testkit/tests/sglang_sidecar_mocker.rs`
+for SGLang) sends the same requests through a sidecar connected
 to the real engine and through one connected to the mocker, then compares the
 results:
 
@@ -41,8 +42,9 @@ Build the test binary, then run it inside the engine's image on a GPU:
 
 ```bash
 cargo test -p dynamo-vllm-mocker --test sidecar --no-run
-docker run --rm --gpus all --network host -v "$PWD:/ws" -w /ws vllm/vllm-openai:v0.33.0 \
-  python3 lib/mocker/servers/parity/run.py --engine vllm --binary <test binary>
+docker run --rm --gpus all --network host -v "$PWD:/ws" -w /ws \
+  --entrypoint python3 vllm/vllm-openai:v0.34.0 \
+  lib/mocker/servers/parity/run.py --engine vllm --binary <test binary>
 ```
 
 For TensorRT-LLM, first install the OpenEngine bindings with

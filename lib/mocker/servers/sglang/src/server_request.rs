@@ -146,8 +146,12 @@ impl PreparedRequest {
             _ => Uuid::new_v4().to_string(),
         };
         let uuid = stable_request_uuid(config.seed, &request_id);
-        let mut output_token_ids =
-            deterministic_output_tokens(config.seed, &request_id, max_output_tokens);
+        let token_key = sampling.sampling_seed.map(|seed| format!("seed:{seed}"));
+        let mut output_token_ids = deterministic_output_tokens(
+            config.seed,
+            token_key.as_deref().unwrap_or(&request_id),
+            max_output_tokens,
+        );
         let stop_token_ids = sampling
             .stop_token_ids
             .map(|ids| ids.items)

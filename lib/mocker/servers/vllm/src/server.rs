@@ -49,7 +49,7 @@ impl fmt::Display for ServerMode {
 }
 
 /// vLLM release this mocker matches, checked by `tests/sidecar.rs::parity_with_live_engine`.
-pub const ENGINE_VERSION: &str = "0.33.0";
+pub const ENGINE_VERSION: &str = "0.34.0";
 
 #[derive(Clone, Debug)]
 pub struct MockerServerConfig {
@@ -307,7 +307,7 @@ impl pb::inference_server::Inference for VllmMockerService {
         if live.is_aborted() {
             return Ok(Response::new(pb::GenerateResponse {
                 prompt_info: Some(prepared.prompt_info()),
-                outputs: Some(prepared.aborted_output(&output_ids)),
+                outputs: Some(prepared.aborted_output(&output_ids, cached_tokens)),
             }));
         }
         Err(Status::internal(
@@ -349,8 +349,11 @@ impl pb::inference_server::Inference for VllmMockerService {
             if live.is_aborted() {
                 yield pb::GenerateResponse {
                     prompt_info: None,
-                    outputs: Some(prepared.aborted_output(&[])
-                        .with_total_output_tokens(generated)),
+                    outputs: Some(
+                        prepared
+                            .aborted_output(&[], cached_tokens)
+                            .with_total_output_tokens(generated),
+                    ),
                 };
                 return;
             }

@@ -358,11 +358,16 @@ impl PreparedRequest {
         }
     }
 
-    pub(super) fn aborted_output(&self, token_ids: &[u32]) -> pb::SequenceOutput {
+    pub(super) fn aborted_output(
+        &self,
+        token_ids: &[u32],
+        cached_tokens: Option<usize>,
+    ) -> pb::SequenceOutput {
         let mut output = self.sequence_output(token_ids, token_ids.len(), false, None);
         output.finish_info = Some(pb::FinishInfo {
             num_output_tokens: token_ids.len() as u32,
             finish_reason: pb::finish_info::FinishReason::Aborted as i32,
+            num_cached_tokens: cached_tokens.map(|count| count as u32),
             ..Default::default()
         });
         output

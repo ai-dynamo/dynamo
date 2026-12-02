@@ -2058,6 +2058,7 @@ jobs:
       - changed-files
       - operator
       - power-agent
+      - mocker-parity
       - sidecar-build
       - planner-test
       - planner-copy-to-acr

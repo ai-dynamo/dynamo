@@ -64,8 +64,11 @@ jobs:
           arch: linux/amd64,linux/arm64
           namespace: ${{ vars.BUILDKIT_NAMESPACE }}
       - name: Build test executables
+        env:
+          BUILDER_NAME: ${{ inputs.builder_name }}
         run: >-
           docker buildx build --target mocker-parity-tests
+          --builder "$BUILDER_NAME"
           --platform linux/amd64 -f lib/sidecar/Dockerfile
           --output type=local,dest=mocker-parity-tests .
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
