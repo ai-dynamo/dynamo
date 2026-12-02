@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Planner Live Retune
-subtitle: Let the Planner tune the KV router and its own scaling parameters on a running DynamoGraphDeployment from its recorded traffic, through DGDR v1beta2 search runs.
+subtitle: Re-evaluate router and scaling settings against recent traffic on a development deployment.
 ---
 
 > [!CAUTION]
@@ -10,6 +10,14 @@ subtitle: Let the Planner tune the KV router and its own scaling parameters on a
 > available without an API feature gate. Retune remains disabled by default and writes
 > router parameters through the frontend admin API, which has no authentication. Do not enable it
 > on a cluster that serves production traffic.
+
+Autoscaling changes how many workers serve traffic. Retune changes the router
+and Planner settings used to serve that traffic. Use it to test whether settings
+that worked for an earlier workload still suit the current request mix.
+
+Retune records recent requests, compares candidate settings in simulation, and
+keeps the current settings unless a candidate clears the configured improvement
+threshold. A simulated improvement still needs validation on the live workload.
 
 Live retune is the Kubernetes form of [Periodic Retune](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md#periodic-retune-experimental).
 Every `retune.interval_seconds`, the Planner cuts the window of request traces that just ended,

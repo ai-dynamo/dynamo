@@ -5,9 +5,28 @@ title: Global Planner Deployment Guide
 subtitle: Deploys GlobalPlanner as the centralized scaling layer for multi-DGD policy enforcement and single-endpoint multi-pool deployments.
 ---
 
-This guide explains how to deploy `GlobalPlanner` and when to use it. `GlobalPlanner` is the centralized scaling execution layer for deployments where multiple DGDs should delegate scaling through one component, whether those DGDs expose separate endpoints or sit behind one shared endpoint.
+Use GlobalPlanner when independently scaled deployments need shared control over
+capacity, such as a common GPU budget. Start with
+[single-deployment autoscaling](../../../../kubernetes/auto-deployment/planner-get-started.mdx)
+before composing multiple pools.
 
-> **New to Planner?** We recommend starting with a single-DGD deployment using either throughput-based or load-based scaling before adopting GlobalPlanner. See the [Planner overview](overview.md) and [Planner Guide](planner-guide.md) to get started.
+For example, two pools can each request more replicas while their combined GPU
+requirements exceed the shared budget. Local Planners calculate the requested
+counts; GlobalPlanner applies the configured shared scaling policy. GlobalRouter
+selects a pool for each request when the pools share a public endpoint.
+
+| Component | Decision |
+|---|---|
+| Local Planner | How many replicas does this configured pool need? |
+| GlobalPlanner | Which requested scale changes can be applied under shared policy? |
+| GlobalRouter | Which configured pool should receive this request? |
+| Dynamo operator | How are the accepted replica changes applied on Kubernetes? |
+
+This guide covers the current centralized scaling execution layer. Pools are
+configured explicitly. Automatic discovery of worker types, creation of a new
+pool mix, and joint optimization of every pool and routing setting are outside
+this workflow. The local/global decomposition does not require you to start with
+a multi-pool deployment.
 
 ## Why Global Planner?
 

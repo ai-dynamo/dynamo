@@ -4,11 +4,26 @@
 title: Planner Design
 ---
 
-> **Tier 3 design documentation** for contributors and architects. For user-facing docs, see [docs/components/planner/](overview.md).
+This page explains Planner internals for contributors and integration authors.
+For the operator benefit and first deployment, start with the [Planner overview](overview.md).
 
 ## Overview
 
 The Planner is Dynamo's autoscaling controller. It supports two scaling modes: **throughput-based** (using profiling data and traffic prediction) and **load-based** (using real-time engine metrics and online regression). This document covers the internal architecture, algorithms, and design trade-offs for both modes.
+
+## Reuse Policy and Actuation Independently
+
+The policy decides desired replica counts; the connector applies those counts
+to a deployment. Built-in policies run through the same pipeline that accepts
+custom policy proposals. Start by configuring the built-ins, then use a policy
+plugin when the existing decisions do not express your workload requirements.
+
+A custom deployment system is a separate integration choice: it needs an
+actuation connector even when it reuses a built-in policy. Replacing the policy
+does not by itself replace Kubernetes actuation. See
+[Connector Design](#connector-design) and the
+[Virtual Connector examples](planner-examples.md#virtual-connector)
+for that boundary.
 
 ## Runtime Pipeline
 

@@ -25,6 +25,44 @@ For the general simulation workflow, see
 replay feeds the Planner its observations, see the
 [Planner simulation adapter](../../concepts/simulation/dynosim-architecture.md#planner-simulation-adapter).
 
+## Decide what to compare
+
+Use the same request arrivals, prompt and output lengths, model, hardware,
+latency requirements, initial replicas, and maximum GPU budget across each arm.
+Include worker startup delays so a scaling recommendation does not become
+instant capacity in the comparison.
+
+| Comparison arm | What it tells you |
+|---|---|
+| Fixed replicas, retune disabled | The cost and service quality of the static baseline |
+| Autoscaling, retune disabled | The effect of changing capacity as demand changes |
+| Autoscaling with retune | The additional effect of revisiting router and Planner settings |
+
+Use a fixed fleet large enough to be a meaningful service-quality baseline and
+report its size. Keep the autoscaling configuration identical between the last
+two arms except for retune. For the commands and output fields for a paired
+retune comparison, see [Measure the Gain](#measure-the-gain).
+
+Report these outcomes together:
+
+- **Service quality:** the fraction of requests meeting the stated latency
+  limits, observed TTFT and ITL, and request failures.
+- **Capacity cost:** GPU-hours, peak replicas, and time waiting for new workers.
+- **Useful work:** goodput, the work meeting the latency limits, and goodput per
+  GPU. State whether the numerator counts requests or tokens and how GPU use is
+  averaged.
+
+Advisory mode keeps the fleet fixed. Disable it for an arm intended to measure
+simulated scaling. Repeat runs with multiple seeds or traces before drawing a
+general conclusion, and validate selected policies on hardware. Simulation
+rankings compare the tested configurations; they do not establish distance from
+a global optimum or prove that one default works across all workloads.
+
+For a broader comparison against other controllers, use
+[Planner Gym](planner-examples.md#compare-autoscaling-policies-with-planner-gym).
+A policy selected separately for each case should be reported as such; evaluate
+an unchanged default separately when that is the claim.
+
 ## Prerequisites
 
 - Install Dynamo, AISimulate, and the Planner dependencies from one checkout, as described in

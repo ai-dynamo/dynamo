@@ -137,11 +137,14 @@ export NAMESPACE=dynamo-system
 export DGD_NAME=$(kubectl get dgdr planner-demo -n "$NAMESPACE" \
   -o jsonpath='{.status.dgdName}')
 kubectl get dynamocomponentdeployments -n "$NAMESPACE" \
-  -l "nvidia.com/dynamo-graph-deployment-name=$DGD_NAME" -w
+  -l "nvidia.com/dynamo-graph-deployment-name=$DGD_NAME" \
+  -o custom-columns=NAME:.metadata.name,DESIRED:.spec.replicas,READY:.status.component.readyReplicas,AVAILABLE:.status.component.availableReplicas \
+  -w
 ```
 
-Compare desired and ready replica counts with the Planner logs from the previous
-step. Under sustained overload, look for a higher desired count followed by
+Compare `DESIRED` with `READY` or `AVAILABLE`, depending on the deployment
+backend; an unreported status appears as `<none>`. Check the Planner logs from the
+previous step as well. Under sustained overload, look for a higher desired count followed by
 additional ready workers. After load falls, look for scale-down toward the
 configured floors. A short or light test may leave the counts unchanged; a hold
 decision with valid inputs is different from missing metrics. Pending pods mean
