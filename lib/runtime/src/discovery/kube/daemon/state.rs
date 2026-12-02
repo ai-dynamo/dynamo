@@ -156,9 +156,14 @@ impl ReadinessIndex {
 pub(super) struct JoinTable {
     left: HashMap<String, Incarnations>,
     right: HashMap<String, CachedCrMetadata>,
-    /// The instance each CR key is published under.
-    published: HashMap<String, u64>,
+    /// The instance each CR key is published under, and the Pod incarnation that owns it.
+    published: HashMap<String, Published>,
     pub(super) known: HashMap<u64, Arc<DiscoveryMetadata>>,
+}
+
+struct Published {
+    instance_id: u64,
+    owner_pod_uid: String,
 }
 
 impl JoinTable {
@@ -277,23 +282,36 @@ impl JoinTable {
             } else {
                 Arc::new(cached.metadata.unready())
             };
-            Some((pod.instance_id, metadata))
+            Some((pod.instance_id, owner.to_string(), metadata))
         });
 
-        if let Some(previous) = self.published.get(cr_key).copied() {
-            changes.capture(previous, &self.known);
-            if next
-                .as_ref()
-                .is_none_or(|(next_id, _)| *next_id != previous)
-            {
-                self.known.remove(&previous);
+        if let Some(previous) = self.published.get(cr_key) {
+            let previous_id = previous.instance_id;
+            changes.capture(previous_id, &self.known);
+            match &next {
+                Some((next_id, next_owner, _)) if *next_id == previous_id => {
+                    // A replacement Pod of the same name has the same instance ID. Its
+                    // records are another worker's, not an update of the old Pod's.
+                    if *next_owner != previous.owner_pod_uid {
+                        changes.replaced.insert(previous_id);
+                    }
+                }
+                _ => {
+                    self.known.remove(&previous_id);
+                }
             }
         }
         match next {
-            Some((instance_id, metadata)) => {
+            Some((instance_id, owner_pod_uid, metadata)) => {
                 changes.capture(instance_id, &self.known);
                 self.known.insert(instance_id, metadata);
-                self.published.insert(cr_key.to_string(), instance_id);
+                self.published.insert(
+                    cr_key.to_string(),
+                    Published {
+                        instance_id,
+                        owner_pod_uid,
+                    },
+                );
             }
             None => {
                 self.published.remove(cr_key);
@@ -305,6 +323,10 @@ impl JoinTable {
 #[derive(Default)]
 pub(super) struct BatchChanges {
     before: HashMap<u64, Option<Arc<DiscoveryMetadata>>>,
+    /// Instances whose owning Pod incarnation changed in this batch. Their old records are
+    /// removed and their new ones added, where an update in place would keep a model card
+    /// that the new Pod no longer serves.
+    replaced: HashSet<u64>,
 }
 
 impl BatchChanges {
@@ -331,8 +353,16 @@ impl BatchChanges {
             // diffs, so using diff.is_empty() as the Upsert gate would leave list_state
             // stale when an EventChannel transport changes.
             let instances_changed = old_instances != new_instances;
-            let (diff, _) = reconcile_discovery_snapshot(&old_instances, new_instances);
-            events.extend(diff);
+            if self.replaced.contains(&instance_id) {
+                let nothing = HashMap::new();
+                let (removed, _) = reconcile_discovery_snapshot(&old_instances, HashMap::new());
+                let (added, _) = reconcile_discovery_snapshot(&nothing, new_instances);
+                events.extend(removed);
+                events.extend(added);
+            } else {
+                let (diff, _) = reconcile_discovery_snapshot(&old_instances, new_instances);
+                events.extend(diff);
+            }
 
             match after {
                 Some(metadata) if instances_changed => {
@@ -641,6 +671,75 @@ mod tests {
             })
             .collect();
         assert_eq!(context_lengths, vec![8192]);
+    }
+
+    /// Both Pods of one name are still listed when the replacement writes its metadata over
+    /// the old CR. The instance ID is the same, so nothing withdraws the old records first:
+    /// the owner change itself removes them and adds the replacement's, with its model card.
+    #[test]
+    fn an_owner_change_under_one_instance_id_replaces_the_records() {
+        let mut table = JoinTable::new();
+        let mut changes = BatchChanges::default();
+        table.set_cr(
+            "worker".to_string(),
+            Some(worker("U1", 8000, 100, 4096)),
+            &mut changes,
+        );
+        table.set_readiness(
+            "worker".to_string(),
+            Some(Incarnations::from([
+                (
+                    "U1".to_string(),
+                    PodReadiness {
+                        instance_id: 1,
+                        ready: true,
+                    },
+                ),
+                (
+                    "U2".to_string(),
+                    PodReadiness {
+                        instance_id: 1,
+                        ready: false,
+                    },
+                ),
+            ])),
+            &mut changes,
+        );
+        changes.finish(&table);
+
+        let publication = apply_crs(
+            &mut table,
+            HashMap::from([("worker".to_string(), worker("U2", 8000, 205, 8192))]),
+        );
+        // The old endpoint, event channel and model card go.
+        assert_eq!(removed(&publication).len(), 3);
+        assert_eq!(
+            endpoints_added(&publication),
+            vec![("10.0.0.1:8000".to_string(), false)]
+        );
+        let context_lengths: Vec<_> = publication
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                DiscoveryEvent::Added(DiscoveryInstance::Model { card_json, .. }) => {
+                    card_json["runtime_config"]["context_length"].as_u64()
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(context_lengths, vec![8192]);
+        // The removals come before the additions.
+        let first_added = publication
+            .events
+            .iter()
+            .position(|event| matches!(event, DiscoveryEvent::Added(_)))
+            .unwrap();
+        assert!(
+            publication.events[..first_added]
+                .iter()
+                .all(|event| matches!(event, DiscoveryEvent::Removed(_)))
+        );
+        assert_eq!(first_added, 3);
     }
 
     /// A container that restarts in place keeps its Pod and its CR. The worker stays
