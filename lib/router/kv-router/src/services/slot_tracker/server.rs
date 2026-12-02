@@ -219,8 +219,7 @@ async fn list_loads(
     State(state): State<Arc<AppState>>,
     Query(params): Query<FilterQuery>,
 ) -> Response {
-    // The age scan walks every active request and the body grows with the rank count: build
-    // the response off the async workers, so a poll at fleet scale does not occupy one.
+    // The age scan walks every active request: build the response off the async workers.
     let response = tokio::task::spawn_blocking(move || {
         Json(state.registry.list_loads(
             params.model_name.as_deref(),
