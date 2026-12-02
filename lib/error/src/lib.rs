@@ -101,6 +101,12 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
+#[cfg(feature = "http")]
+pub mod http;
+
+/// Environment variable that sets the HTTP status of an overload rejection. Defined here, outside the `http` feature, so that `http::overload_status_code` and the `dynamo-runtime` environment registry name the same string.
+pub const DYN_HTTP_OVERLOAD_STATUS_CODE: &str = "DYN_HTTP_OVERLOAD_STATUS_CODE";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ErrorClass {
     /// The request contains invalid input (e.g., prompt exceeds context length).
@@ -572,9 +578,16 @@ pub enum PublicDetails {
         limit: u64,
         actual: Option<u64>,
     },
+    /// Structured token bounds for a context-length rejection.
     ContextLength {
         limit: u64,
+        /// The token count that exceeded `limit`; for a combined input/output
+        /// budget this includes the requested output.
         actual: Option<u64>,
+        /// Prompt tokens alone, when the producer knows them. Renderers use this
+        /// to distinguish a prompt-only overflow from a combined budget.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_tokens: Option<u64>,
     },
     RateLimit {
         limit: Option<u64>,
@@ -1113,6 +1126,11 @@ impl DynamoErrorBuilder {
     }
 
     /// Set a bounded client-safe rejection message.
+    ///
+    /// This and [`Self::public_details`] assign the same `public` field, so the
+    /// last call wins. Do not call this after `public_details` with a structured
+    /// variant such as [`PublicDetails::ContextLength`]: only this message would
+    /// survive and the structured fields would disappear.
     pub fn public_message(mut self, message: impl Into<String>) -> Self {
         let message = bounded_message(message.into());
         self.public = Some(PublicDetails::Message { message });
@@ -1120,6 +1138,11 @@ impl DynamoErrorBuilder {
     }
 
     /// Set structured client-safe details.
+    ///
+    /// This and [`Self::public_message`] assign the same `public` field, so the
+    /// last call wins. Protocol renderers derive a readable message from
+    /// [`PublicDetails::ContextLength`]; call this last and do not add a public
+    /// message afterwards.
     pub fn public_details(mut self, public: PublicDetails) -> Self {
         self.public = Some(public);
         self
@@ -1206,6 +1229,69 @@ pub fn match_error_chain(
     }
 
     found
+}
+
+/// Check whether an error chain indicates the request was rejected.
+pub fn request_was_rejected(err: &(dyn std::error::Error + 'static)) -> bool {
+    // Both overload flavors are client-visible rejections (HTTP 529). They differ
+    // only in whether migration may retry elsewhere.
+    const REJECTION: &[ErrorClass] = &[ErrorClass::ResourceExhausted, ErrorClass::WorkerOverloaded];
+    const NON_REJECTION: &[ErrorClass] = &[];
+    match_error_chain(err, REJECTION, NON_REJECTION)
+}
+
+/// User-facing body for a request whose caller-supplied deadline elapsed
+/// before dispatch; shared by every HTTP surface so the wording stays uniform.
+pub const REQUEST_DEADLINE_EXCEEDED_MESSAGE: &str = "request deadline exceeded";
+
+/// Identify a deadline that expired while waiting in the router's queue.
+pub fn request_deadline_exceeded(err: &(dyn std::error::Error + 'static)) -> bool {
+    queue_deadline_error(err).is_some()
+}
+
+pub fn queue_deadline_error<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a DynamoError> {
+    let mut current = Some(err);
+    while let Some(error) = current {
+        if let Some(error) = error.downcast_ref::<DynamoError>()
+            && error.reason().as_str() == "router.queue_deadline_exceeded"
+        {
+            return Some(error);
+        }
+        current = error.source();
+    }
+    None
+}
+
+/// Check whether an error chain indicates that no backend worker is available
+/// to this request. Both flavors are HTTP 503; they differ only in whether
+/// migration may retry elsewhere.
+pub fn request_was_unavailable(err: &(dyn std::error::Error + 'static)) -> bool {
+    const UNAVAILABLE: &[ErrorClass] = &[ErrorClass::Unavailable, ErrorClass::WorkerUnavailable];
+    const AVAILABLE: &[ErrorClass] = &[];
+    match_error_chain(err, UNAVAILABLE, AVAILABLE)
+}
+
+/// Check whether an error chain indicates the request was cancelled.
+pub fn request_was_cancelled(err: &(dyn std::error::Error + 'static)) -> bool {
+    const CANCELLATION: &[ErrorClass] = &[
+        ErrorClass::Cancelled,
+        ErrorClass::Backend(BackendError::Cancelled),
+    ];
+    const NON_CANCELLATION: &[ErrorClass] = &[];
+    match_error_chain(err, CANCELLATION, NON_CANCELLATION)
+}
+
+pub fn request_was_timed_out(err: &(dyn std::error::Error + 'static)) -> bool {
+    const TIMEOUT: &[ErrorClass] = &[
+        ErrorClass::ResponseTimeout,
+        ErrorClass::ConnectionTimeout,
+        ErrorClass::Backend(BackendError::ResponseTimeout),
+        ErrorClass::Backend(BackendError::ConnectionTimeout),
+    ];
+    const NON_TIMEOUT: &[ErrorClass] = &[];
+    match_error_chain(err, TIMEOUT, NON_TIMEOUT)
 }
 
 // ============================================================================
@@ -1418,6 +1504,33 @@ mod tests {
             Some(&PublicDetails::RateLimit {
                 limit: Some(100),
                 remaining: Some(0),
+            })
+        );
+    }
+
+    #[test]
+    fn context_length_details_accept_payloads_without_prompt_tokens() {
+        let details: PublicDetails = serde_json::from_value(serde_json::json!({
+            "type": "context_length",
+            "limit": 8192,
+            "actual": 9000
+        }))
+        .expect("older context-length details remain readable");
+
+        assert_eq!(
+            details,
+            PublicDetails::ContextLength {
+                limit: 8192,
+                actual: Some(9000),
+                prompt_tokens: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(details).unwrap(),
+            serde_json::json!({
+                "type": "context_length",
+                "limit": 8192,
+                "actual": 9000
             })
         );
     }

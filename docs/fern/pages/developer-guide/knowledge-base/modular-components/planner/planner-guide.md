@@ -18,7 +18,7 @@ The planner supports four optimization targets that determine how scaling decisi
 - **`throughput`** (default): Uses static thresholds on queue depth and KV cache utilization. No SLA targets or profiling needed. Works out of the box.
 - **`latency`**: Same approach as `throughput` but with more aggressive thresholds — scales up earlier and tolerates less queuing. Ideal for latency-sensitive workloads.
 - **`load`**: Uses user-defined prefill queue token thresholds and decode KV utilization thresholds for reactive load-based scaling.
-- **`sla`**: Uses the Planner engine-query layer with forward-pass estimates from the AIConfigurator compatibility API in the `aisimulate` wheel, plus online FPM tuning or FPM regression fallback, to target specific TTFT/ITL values. Supports both throughput-based (predictive) and load-based (reactive) scaling modes. For advanced users who need precise SLA control.
+- **`sla`**: Uses the Planner engine-query layer with forward-pass estimates from the AIConfigurator compatibility API in the `aisim` wheel, plus online FPM tuning or FPM regression fallback, to target specific TTFT/ITL values. Supports both throughput-based (predictive) and load-based (reactive) scaling modes. For advanced users who need precise SLA control.
 
 **When to use which:**
 
@@ -95,10 +95,13 @@ At least one scaling mode must be enabled when using `optimization_target: sla`.
 | `pre_deployment_sweeping_mode` | string | `rapid` | How to generate optional bootstrap performance data: `rapid` (AIC simulation, ~30s), `thorough` (real GPUs, 2-4h), or `none` (skip). |
 
 SLA mode constructs each role's model through
-`aisimulate_core.sdk.RustForwardPassPerfModel.best_available(config)`. Set
-`ais_perf_model.roles` to the complete AISimulate configuration for each deployed
-role: `prefill` and `decode` for disaggregated deployments, or `aggregated` for an
-aggregated deployment. Each role key must match its `worker_type`.
+`aisim_core.sdk.RustForwardPassPerfModel.best_available(config)`. Set
+`ais_perf_model` to one config per deployed worker type: a list with a `prefill` and a
+`decode` config for disaggregated deployments, or an `aggregated` config for an
+aggregated deployment. Each config in a list names its `worker_type`. One config
+without `worker_type` covers every worker type. For the keys of a config, see
+[Unified perf-model input](https://github.com/ai-dynamo/aisimulate/blob/main/docs/perf-model/configuration.md#unified-perf-model-input)
+in the AISimulate documentation.
 
 New configurations default to `estimation_mode: auto` and `fallback_policy: deny`.
 Auto searches `op_level`, `fpm_interpolation`, then `fpm_regression`; `deny` prevents
@@ -106,15 +109,23 @@ fallback only when you explicitly select a mode. Without `ais_perf_model`, the
 Planner creates a cold `fpm_regression` model and trains it from self-benchmark
 or live forward-pass metrics (FPM).
 
-Each role accepts the complete upstream schema, including ordered `systems_paths`,
+Each config accepts the complete upstream schema, including ordered `systems_paths`,
 `database_mode`, `transfer_policy`, quantization and speculation settings, and
 nested `estimator_config` controls. Explicit estimator controls override the
 Planner's sampling defaults. `fpm_sample_bucket_size: 16` corresponds to a
 `[4, 4]` grid; regression and correction may use separate grids. Unknown fields
-and conflicting worker identities are rejected.
+are rejected, and so is a worker type that appears twice.
 
-Configure model identity and estimator controls through `ais_perf_model.roles`.
+Configure model identity and estimator controls through `ais_perf_model`.
 The retired `aic_perf_model` field and `hf_id` / parallel-pick shape are rejected.
+
+> [!WARNING]
+> **Deprecated.** Use a list of configs. Removed in v1.9. The `roles` and
+> `dataset_profiles` keys of `ais_perf_model` still work and print one warning.
+> `dynamo.replay.run_trace_replay` and `run_synthetic_trace_replay` print it too for a
+> `planner_config` written this way. `roles` and `dataset_profiles` can be written
+> together when they name different worker types. Either of them next to any other key
+> of `ais_perf_model` is an error.
 
 At startup, the planner always tries to fetch self-benchmark results from the `get_perf_metrics` Dynamo endpoint. If unavailable, it falls back to rapid-mode AIC interpolation data or profiler-generated data (npz or JSON) at `profile_results_dir` when configured. These sources are converted to ForwardPassMetrics and used to tune or bootstrap the perf model. With `pre_deployment_sweeping_mode: none`, the planner can still start; throughput decisions report `model_not_ready` until native AIS estimates are available or enough live FPMs have warmed the regression fallback.
 
@@ -127,30 +138,36 @@ spec:
       optimization_target: sla
       mode: disagg
       ais_perf_model:
-        roles:
-          prefill:
-            model: Qwen/Qwen3-32B
-            system: h200_sxm
-            backend: vllm
-            worker_type: prefill
-            estimation_mode: auto
-            fallback_policy: deny
-            tp: 1
-          decode:
-            model: Qwen/Qwen3-32B
-            system: h200_sxm
-            backend: vllm
-            worker_type: decode
-            estimation_mode: auto
-            fallback_policy: deny
-            tp: 1
-            estimator_config:
-              fpm_regression:
-                sampling:
-                  bins_per_axis: [4, 4]
-                  max_observations: 64
-                min_observations: 5
+        - worker_type: prefill
+          model: Qwen/Qwen3-32B
+          system: h200_sxm
+          backend: vllm
+          estimation_mode: auto
+          fallback_policy: deny
+          tp: 1
+        - worker_type: decode
+          model: Qwen/Qwen3-32B
+          system: h200_sxm
+          backend: vllm
+          estimation_mode: auto
+          fallback_policy: deny
+          tp: 1
+          estimator_config:
+            fpm_regression:
+              sampling:
+                bins_per_axis: [4, 4]
+                max_observations: 64
+              min_observations: 5
 ```
+
+> [!NOTE]
+> With `optimization_target: sla`, the profiler compares `model`, `system`, `backend`,
+> `tp`, and the other parallelism keys of each config with the deployment it selects. A
+> key you leave out counts with its default, so no `tp` means `tp: 1`. A difference fails
+> the request, for example
+> `ais_perf_model entry for prefill: tp=1 conflicts with selected deployment tp=2`.
+> Leave `ais_perf_model` unset to let the profiler write it. For the full rule, see
+> [`ais_perf_model` in the DynamoGraphDeploymentRequest reference](../../../../reference/kubernetes-api/dynamo-graph-deployment-request.mdx#performance-model-and-pre-deployment-sweeping).
 
 ### Throughput-Based Scaling Settings
 
@@ -159,6 +176,9 @@ spec:
 | `throughput_adjustment_interval_seconds` | int | `180` | Seconds between throughput-based scaling decisions. |
 | `max_throughput_scaling_replicas` | int | `8` | Maximum replica-count change per component from one throughput observation. The capped target persists until the next throughput observation. GPU and power budgets may reduce it further; endpoint and out-of-band budget recovery take precedence. |
 | `throughput_metrics_source` | string | `frontend` | Prometheus traffic source for throughput scaling: `frontend` reads `dynamo_frontend_*` metrics from the public Frontend; `router` reads `dynamo_component_router_*` metrics from a LocalRouter. Use `router` for pool-local Planner in GlobalPlanner deployments. |
+| `throughput_target_utilization` | float | `1.0` | Share of the modeled per-replica capacity that throughput sizing plans to use: replicas = `ceil(demand / (utilization × capacity))`. `1.0` sizes at the capacity; a lower value adds headroom. Range `(0, 2]`. |
+| `throughput_require_eligible_capacity` | bool | `false` | Do not size a pool from a capacity estimate that misses the SLA; the decision reason is `capacity_misses_sla`. While the estimate misses, the pool has no throughput lower bound, and the other pool of a disaggregated deployment is still sized. |
+| `throughput_mode` | string | `floor` | `floor`: the sized replica count is a lower bound for load-based scaling. `feedforward`: load-based scaling keeps the level, and the sized count applies only when load-based scaling scales up, when demand rises by one replica's share, or as a scale-down target while every engine is idle. `feedforward` requires `optimization_target: sla`, both scaling modes, and `mode` `disagg` or `agg`. See [Feedforward Mode](planner-design.md#feedforward-mode). |
 | `min_endpoint` | int | `1` | Minimum endpoints for `agg` mode. In `disagg` mode, applies the same minimum to prefill and decode. In `prefill` or `decode` mode, supplies the active role when its role-specific field is `null`. May be `0` for scale-to-zero compatibility. |
 | `prefill_min_endpoint` | int or `null` | `null` | Minimum prefill endpoints for `disagg` and `prefill` modes. When set, replaces the prefill value from `min_endpoint`. Must be at least `1`. |
 | `decode_min_endpoint` | int or `null` | `null` | Minimum decode endpoints for `disagg` and `decode` modes. When set, replaces the decode value from `min_endpoint`. Must be at least `1`. |
@@ -175,6 +195,13 @@ spec:
 | `fpm_sample_bucket_size` | int | `16` | Number of buckets for observation retirement (must be a perfect square). |
 | `load_scaling_down_sensitivity` | int | `80` | SLA-mode scale-down sensitivity 0–100 (100=aggressive). 0 blocks model-based scale-down, but a fully idle pool still shrinks one replica at a time to its endpoint floor (minimum 1); see [Unavailable Scaling Inputs](#unavailable-scaling-inputs). Ignored unless `optimization_target` is `sla`. |
 | `load_min_observations` | int | `5` | Minimum observations before making scaling decisions. |
+| `load_scale_down_min_completion_ratio` | float or `null` | `null` | In-flight veto: no load-based scale-down while completions are below this fraction of arrivals over the request-flow window (at least 20 arrivals). Needs the request flow, which a live Planner receives on throughput ticks only. Range `(0, 1]`; `null` disables. |
+| `load_scale_down_spacing_request_factor` | float | `0.0` | Minimum time between load-based scale-downs of a pool, as a multiple of the mean request duration (at most 600 seconds). Needs the request flow and its mean request duration. `0` disables. |
+| `load_scale_down_hold_share_ticks` | float | `0.0` | A scale-down of a pool needs `floor(value × G / g)` consecutive load ticks, where `G` is the GPU count of the ready fleet and `g` the GPU count of one replica of the pool. Range `[0, 100]`; `0` disables. |
+| `load_scale_cooldown_seconds` | float | `0.0` | No load-based scaling change of a pool for this many seconds after one, scale-ups included. Each pool has its own cooldown. `0` disables. |
+| `load_agg_itl_estimate` | string | `worst_case` | Aggregated ITL estimate in SLA mode: `worst_case` (a forward pass that carries a typical prefill) or `expected` (an estimate of the mean over decode passes with and without prefill). Ignored unless `mode` is `agg`. |
+
+Eight of these fields are off by default, and a config that sets none of them scales exactly as a Planner without them: the three rows from `throughput_target_utilization` to `throughput_mode`, and the five rows from `load_scale_down_min_completion_ratio` to `load_agg_itl_estimate`. The Planner reads them at startup; the runtime configuration API rejects them and retune does not search them. For the symptom each one addresses and a starting value, see [When to tune the scaling knobs](../../../../kubernetes/auto-deployment/dynamo-planner.mdx#when-to-tune-the-scaling-knobs). For the rules, see [Scale-Down Gates and Cooldown](planner-design.md#scale-down-gates-and-cooldown) and [Feedforward Mode](planner-design.md#feedforward-mode).
 
 ### General Settings
 

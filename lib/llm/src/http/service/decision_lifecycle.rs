@@ -241,7 +241,7 @@ mod tests {
             .finish();
         let _subscriber = tracing::subscriber::set_default(subscriber);
         let registry = prometheus::Registry::new();
-        super::super::metrics::Metrics::new()
+        dynamo_metrics::request::Metrics::new()
             .register(&registry)
             .unwrap();
         assert!(

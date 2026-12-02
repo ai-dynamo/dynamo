@@ -303,6 +303,18 @@ Every `EngineConfig` field except `model` is optional. `None` means
 "don't advertise"; KV-aware routing falls back to round-robin when KV
 fields are unset.
 
+The frontend accepts log-probability counts (`top_logprobs`, and
+`logprobs` on completions) up to 20 unless the worker publishes its
+engine's limit. An engine that returns more, or fewer, publishes the
+limit through `runtime_data`:
+
+```python
+return EngineConfig(
+    model=self.model_name,
+    runtime_data={"max_logprobs": 32},
+)
+```
+
 #### Python: `generate()`
 
 An async generator that yields `GenerateChunk` dicts for a single
@@ -966,10 +978,10 @@ owns whatever state your engine needs. Anything you allocate inside
 ```rust
 use async_trait::async_trait;
 use dynamo_backend_common::engine::GenerateContext;
+use dynamo_backend_common::error::invalid_argument;
 use dynamo_backend_common::{
-    BackendError, CommonArgs, DynamoError, EngineConfig, ErrorType, FinishReason, LLMEngine,
-    LLMEngineOutput, LLMEngineOutputExt, LlmRegistration, PreprocessedRequest, WorkerConfig,
-    chunk, usage,
+    CommonArgs, DynamoError, EngineConfig, FinishReason, LLMEngine, LLMEngineOutput,
+    LLMEngineOutputExt, LlmRegistration, PreprocessedRequest, WorkerConfig, chunk, usage,
 };
 use futures::stream::BoxStream;
 use tokio::sync::RwLock;
@@ -1025,10 +1037,10 @@ returns both the engine and a `WorkerConfig`. **`from_args` is not on
 the trait** — it stays inherent so the trait can remain object-safe
 (`Arc<dyn LLMEngine>` must work).
 
-The snippet below calls a tiny `invalid_arg` helper that builds a
-typed `BackendError::InvalidArgument`. Its full definition lives in
-Step 6 — for now, mentally substitute "any function that returns a
-`DynamoError` with category `InvalidArgument`."
+The snippet below calls `invalid_argument` from
+`dynamo_backend_common::error`, which builds a `DynamoError` with
+category `BackendError::InvalidArgument`. Step 6 lists the other
+constructors.
 
 ```rust
 impl MyBackend {
@@ -1037,7 +1049,7 @@ impl MyBackend {
             Some(a) => <Args as clap::Parser>::try_parse_from(a),
             None => <Args as clap::Parser>::try_parse(),
         }
-        .map_err(|e| invalid_arg(e.to_string()))?;
+        .map_err(|e| invalid_argument(e.to_string()))?;
 
         let engine = Self {
             model: args.model.clone(),
@@ -1123,6 +1135,9 @@ values from the live engine after it comes up, instead of hard-coding
 them. The `..Default::default()` is load-bearing: `EngineConfig`
 sometimes grows new fields (e.g. `bootstrap_host`/`bootstrap_port`
 for disaggregation) and the default keeps existing engines compiling.
+To publish the engine's log-probability limit (see the Python section
+above), insert `"max_logprobs"` with a non-negative integer into
+`runtime_data`.
 
 #### Rust: `generate()`
 
@@ -1271,10 +1286,7 @@ recommended for consistency.
 
 ```rust
 // Typed (preferred): preserves BackendError variant end-to-end.
-yield Err(DynamoError::builder()
-    .error_type(ErrorType::Backend(BackendError::InvalidArgument))
-    .message("bad request")
-    .build());
+yield Err(invalid_argument("bad request"));
 
 // String: convenient, loses the typed variant.
 yield Ok(LLMEngineOutput::error("something went wrong".into()));
@@ -1359,15 +1371,17 @@ frontend's perspective, anything bubbling up through the backend has
 distinguished. Top-level `ErrorType::X` variants are reserved for
 non-backend paths.
 
-A small helper module per backend keeps the call sites clean:
+Build errors with the constructors in `dynamo_backend_common::error`:
+`invalid_argument`, `engine_shutdown`, `cannot_connect`,
+`connection_timeout` and `stream_incomplete`, or `backend_error` for a
+category that has none:
 
 ```rust
-pub(crate) fn invalid_arg(msg: impl Into<String>) -> DynamoError {
-    DynamoError::builder()
-        .error_type(ErrorType::Backend(BackendError::InvalidArgument))
-        .message(msg)
-        .build()
-}
+use dynamo_backend_common::BackendError;
+use dynamo_backend_common::error::{backend_error, invalid_argument};
+
+return Err(invalid_argument(format!("bad param: {reason}")));
+return Err(backend_error(BackendError::Unknown, "engine returned no output"));
 ```
 
 Common nested categories: `InvalidArgument`, `CannotConnect`,

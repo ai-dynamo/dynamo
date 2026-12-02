@@ -1,3 +1,7 @@
+# lib/llm
+
+`dynamo-llm` is the Dynamo frontend crate: it owns the OpenAI, Anthropic, System One, and `/generate` HTTP routes (`http`), the KServe gRPC service (`grpc`), the engine/input entrypoints (`entrypoint`), and the frontend serving-load publisher (`frontend_load`).
+
 # Protocol Field Handling
 
 Before changing request or response fields, validation, preprocessing, backend translation, or
@@ -20,12 +24,13 @@ configuration retains the set while any of its workers remain; a mismatched
 newcomer receives no traffic and must not remove healthy serving state.
 Equivalent serving behavior or supported wire representations do not grant a
 separate exemption from checksum equality. See
-[`src/discovery/AGENTS.md`](src/discovery/AGENTS.md) for the admission and
+[`lib/discovery/src/AGENTS.md`](../discovery/src/AGENTS.md) for the admission and
 succession contract. N-3 and older combinations are unsupported unless a
 narrower temporary exception is explicitly documented.
 
-Treat model deployment cards, discovery metadata, and worker/frontend wire
-formats owned by this crate as cross-process compatibility surfaces. Consider
+Treat model deployment cards (`dynamo-model-card`), discovery metadata, and
+worker/frontend wire formats as cross-process compatibility surfaces, whether
+this crate or a crate split out of it owns them. Consider
 both age directions: an older worker with a newer frontend and a newer worker
 with an older frontend, anywhere within the supported window.
 
@@ -71,27 +76,7 @@ do not carry compatibility branches forward indefinitely.
 
 # Frontend Serving-Load Metrics
 
-The frontend's request metrics (`http/service/metrics.rs`) also feed the frame
-it publishes for the Pool Relay's `SubscribeServingLoad` (`frontend_load.rs`),
-so `/metrics` and the Relay report the same numbers. Three are specific to that
-use and are experimental (see the Metrics Catalog):
-
-- `dynamo_frontend_awaiting_first_token_requests{model}` (gauge): admitted
-  requests with no output token yet. Requests producing output are
-  `clamp_min(dynamo_frontend_active_requests - dynamo_frontend_awaiting_first_token_requests, 0)`;
-  the frame derives that value (saturating) rather than exporting a second gauge.
-- `dynamo_frontend_inflight_input_tokens{model, state}` (gauge, `state` is
-  `awaiting_first_token` or `generating`): known prompt tokens of in-flight
-  requests. Sum over `state` for the total.
-- `dynamo_frontend_input_tokens_total{model}` (counter): prompt tokens of every
-  admitted request, counted at tokenization. Use `rate()`.
-
-Keep them consistent: one request transition updates every family through the
-request's shared `RequestMetrics` handle. Create a model's series when it
-registers, never from the publish path, which only reads. Before adding or
-changing a frontend metric, name its reader, check it is not a query over
-existing metrics or a sibling that should be a label, write its series count in
-the pull request, and add it to the Metrics Catalog.
+The frontend's request metrics live in `dynamo-metrics`; their rules are in [`../metrics/AGENTS.md`](../metrics/AGENTS.md). This crate adapts model cards and discovery into those metrics (`http/service/metrics.rs`) and publishes the frame they build for the Pool Relay's `SubscribeServingLoad` (`frontend_load.rs`).
 
 ## Decision Cleanup Diagnostics
 

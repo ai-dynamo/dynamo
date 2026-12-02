@@ -6,7 +6,7 @@
 //! A type enters this crate only if it is serialized across a process boundary to an
 //! engine, a worker, or a sidecar, or is an identity every crate names. Nothing here
 //! runs: no tasks, no IO, no traits with behavior, no hashing. Dependencies are exactly
-//! `serde`, `serde_json`, and `thiserror`, and the layering gate checks that by equality.
+//! `serde`, `serde_json`, and `thiserror`.
 //!
 //! Deliberately elsewhere: KV event types, their engine codec, and the residency vocabulary
 //! (`dynamo-kv-events`), KV transfer hints and the worker transfer keys (`dynamo-kv-hints`),
@@ -15,8 +15,8 @@
 //! scheduling request, eligibility, and host hooks (`dynamo-scheduler`), candidate rows
 //! (`dynamo-worker-selection`), queue rejection (`dynamo-admission`), the fullness rule and
 //! the scheduler-load replica wire (`dynamo-slot-tracker`), and the active-load message
-//! workers publish on the event plane (`dynamo-llm`, `kv_router::ActiveLoad`: its publisher
-//! and every reader live there).
+//! workers publish on the event plane (`dynamo-state-sync`, `load::ActiveLoad`: its subscribers
+//! live there and its publisher lives in `dynamo-backend-common`).
 
 pub mod attempt;
 pub mod columns;
