@@ -26,7 +26,7 @@ pub(crate) use worker_set::{
 };
 
 mod endpoint_card;
-pub use endpoint_card::wait_for_endpoint_model_card;
+pub use endpoint_card::{list_endpoint_model_cards, wait_for_endpoint_model_card};
 
 mod watcher;
 pub use watcher::{ModelUpdate, ModelWatcher};
