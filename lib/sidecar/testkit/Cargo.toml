@@ -20,7 +20,7 @@ futures = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-# The SGLang and vLLM fixtures parse the sidecars' command lines.
+# The SGLang, vLLM, TensorRT-LLM and LPX fixtures parse the sidecars' command lines.
 clap = { version = "4", features = ["derive", "env"] }
 # `tonic-v14`: the PD scenario reads vLLM's prost 0.14 handoff as JSON.
 dynamo-sidecar-common = { workspace = true, features = ["tonic-v14"] }
@@ -32,9 +32,11 @@ dynamo-vllm = { workspace = true }
 dynamo-vllm-sidecar = { path = "../vllm" }
 dynamo-sglang = { workspace = true }
 dynamo-sglang-sidecar = { path = "../sglang" }
+dynamo-trtllm = { workspace = true }
 dynamo-trtllm-sidecar = { path = "../trtllm" }
 # Also plays an LPX engine, which speaks the same OpenEngine contract.
 dynamo-trtllm-mocker = { path = "../../mocker/servers/trtllm" }
+dynamo-lpx = { workspace = true }
 dynamo-lpx-sidecar = { path = "../lpx" }
 tokio-stream = { workspace = true, features = ["net"] }
 tonic = { workspace = true }
@@ -44,6 +46,7 @@ tonic-health-v14 = { workspace = true }
 serde_json = { workspace = true }
 dynamo-runtime = { workspace = true }
 dynamo-llm = { workspace = true }
+dynamo-state-sync = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }
 dynamo-model-card = { workspace = true }
 # The SGLang KV-event test shares `lib/mocker/servers/tests/common/mod.rs` with the vLLM Mocker.
