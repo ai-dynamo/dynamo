@@ -351,6 +351,7 @@ impl PreparedRequest {
                 kv_transfer_params: (self.mode == ServerMode::Prefill).then(|| self.handoff()),
                 ec_transfer_params: None,
                 num_cached_tokens: None,
+                weight_versions: None,
             }),
             ..Default::default()
         }
