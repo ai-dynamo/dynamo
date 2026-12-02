@@ -1,6 +1,6 @@
 # KV Event Publisher Invariants
 
-The publisher is worker side and lives in `dynamo-backend-common` so workers do not link the frontend. Must not import `dynamo-llm`. See [`../../AGENTS.md`](../../AGENTS.md) for crate layering and N-2 wire compatibility rules.
+The publisher is worker side and lives in `dynamo-backend-common` so that workers can stop linking the frontend. Must not import `dynamo-llm`. See [`../../AGENTS.md`](../../AGENTS.md) for crate layering, the frontend edges that remain, and N-2 wire compatibility rules.
 
 The KV state agent lives in `dynamo-kv-state-agent` ([`lib/kv-state-agent`](../../../kv-state-agent/AGENTS.md)) above this crate and reuses the public stages under `kv_publisher::{batching, metrics, sinks, zmq_listener}`. The rules below hold for both publishers.
 
