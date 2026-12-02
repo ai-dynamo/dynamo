@@ -51,7 +51,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_json_objects_and_rejects_other_json() {
+    fn parses_valid_json_objects_and_rejects_other_values() {
         let auto = StructuralTagConfig {
             tool_arguments_any_order: true,
             ..Default::default()
