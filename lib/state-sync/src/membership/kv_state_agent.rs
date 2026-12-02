@@ -59,11 +59,19 @@ pub enum KvStateIngressProtocol {
     /// HiCache backend memory is owned by the attached engine, not a Guard.
     #[serde(rename = "sglang_hicache_v1")]
     SglangHiCacheV1,
+    /// TensorRT-LLM with a KV store driver that reports its residency (such as
+    /// KVCR) on the framework's stream. Each attachment declares whether that
+    /// inventory dies with the engine (`process_local_inventory`): it does for
+    /// a store held in the engine process, not for one held by a memory service.
+    TrtllmResidencyV1,
 }
 
 impl KvStateIngressProtocol {
     pub fn supports_owned_residency(self) -> bool {
-        matches!(self, Self::VllmResidencyV1 | Self::SglangHiCacheV1)
+        matches!(
+            self,
+            Self::VllmResidencyV1 | Self::SglangHiCacheV1 | Self::TrtllmResidencyV1
+        )
     }
 
     /// True when every slot of this protocol holds engine-owned inventory.
@@ -399,6 +407,24 @@ mod tests {
             device_type: None,
             request_plane_codec: None,
         }
+    }
+
+    #[test]
+    fn trtllm_residency_declares_inventory_lifetime_per_attachment() {
+        let protocol: KvStateIngressProtocol =
+            serde_json::from_str("\"trtllm_residency_v1\"").unwrap();
+        assert_eq!(protocol, KvStateIngressProtocol::TrtllmResidencyV1);
+        assert_eq!(
+            serde_json::to_string(&protocol).unwrap(),
+            "\"trtllm_residency_v1\""
+        );
+        assert!(protocol.supports_owned_residency());
+        // Lifetime is the attachment's: in-process stores declare it, memory services do not.
+        assert!(!protocol.has_process_local_inventory());
+        // A lost batch costs a stale or missed hint, not the whole source.
+        assert!(!protocol.retires_source_on_cursor_gap());
+        // Framework events keep per-store refcounts, as on TensorRT-LLM's plain ZMQ path.
+        assert!(!protocol.has_idempotent_stores());
     }
 
     #[test]

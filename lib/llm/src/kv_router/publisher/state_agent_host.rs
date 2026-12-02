@@ -943,6 +943,8 @@ mod tests {
             (KvStateIngressProtocol::SglangHiCacheV1, false, true),
             (KvStateIngressProtocol::VllmResidencyV1, true, true),
             (KvStateIngressProtocol::VllmResidencyV1, false, false),
+            (KvStateIngressProtocol::TrtllmResidencyV1, true, true),
+            (KvStateIngressProtocol::TrtllmResidencyV1, false, false),
         ] {
             let agent_runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

@@ -2496,6 +2496,7 @@ mod tests {
         for protocol in [
             KvStateIngressProtocol::VllmResidencyV1,
             KvStateIngressProtocol::SglangHiCacheV1,
+            KvStateIngressProtocol::TrtllmResidencyV1,
             KvStateIngressProtocol::FrameworkV1,
         ] {
             source.ingress_protocol = protocol;
