@@ -56,8 +56,8 @@ from dynamo.logits_processing.examples import HelloWorldLogitsProcessor
 from dynamo.nixl_connect import Connector
 from dynamo.runtime import DistributedRuntime
 from dynamo.runtime.logging import configure_dynamo_logging
-from dynamo.trtllm.constants import DisaggregationMode
 from dynamo.trtllm import gen_first
+from dynamo.trtllm.constants import DisaggregationMode
 from dynamo.trtllm.conversation_affinity import (
     CONVERSATION_PARAMS_AVAILABLE,
     conversation_params_for,
@@ -390,18 +390,11 @@ class HandlerBase(BaseGenerativeHandler):
         if mode == DisaggregationMode.DECODE:
             self._gen_first_decode = True
             return
-        try:
-            # One blocking RPC at start-up; the endpoint is fixed for the
-            # worker's lifetime (KvCacheTransceiver.get_disaggregated_params).
-            params = self.engine.llm.disaggregated_params or {}
-            self._gen_first_bootstrap = gen_first.split_ctx_info_endpoint(
-                params.get("ctx_info_endpoint")
-            )
-        except Exception as e:
-            logging.warning(
-                "--gen-first-disagg declined on prefill (requests stay context-first): %s",
-                e,
-            )
+        # One blocking RPC at start-up; the endpoint is fixed for the worker's
+        # lifetime (KvCacheTransceiver.get_disaggregated_params).
+        self._gen_first_bootstrap = gen_first.context_bootstrap(
+            self.engine.llm.disaggregated_params
+        )
 
     def check_error(self, result: dict) -> bool:
         """
@@ -880,9 +873,7 @@ class HandlerBase(BaseGenerativeHandler):
                 if not ep_disaggregated_params and not self._request_has_multimodal(
                     request
                 ):
-                    disaggregated_params.schedule_style = (
-                        gen_first.DisaggScheduleStyle.GENERATION_FIRST
-                    )
+                    gen_first.mark_generation_first(disaggregated_params)
 
         # AGGREGATED (prefill_and_decode) mode with encoder disaggregation:
         # Pass the encode worker's DisaggregatedParams (containing
@@ -1491,12 +1482,8 @@ class HandlerBase(BaseGenerativeHandler):
                 # Generation-first: hand the frontend the bootstrap now, so the
                 # decode leg is dispatched while the context step runs.
                 if self.disaggregation_mode == DisaggregationMode.PREFILL:
-                    bootstrap_output = (
-                        gen_first.build_bootstrap_output(
-                            disaggregated_params, self._gen_first_bootstrap
-                        )
-                        if self._gen_first_bootstrap is not None
-                        else None
+                    bootstrap_output = gen_first.build_bootstrap_output(
+                        disaggregated_params, self._gen_first_bootstrap
                     )
                     if bootstrap_output is not None:
                         yield bootstrap_output

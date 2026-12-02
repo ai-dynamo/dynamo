@@ -18,6 +18,7 @@ scheduling; on older wheels the import is absent and ``GEN_FIRST_AVAILABLE`` is 
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Optional
 
 try:  # Requires a TensorRT-LLM build with generation-first scheduling.
@@ -48,8 +49,26 @@ def split_ctx_info_endpoint(endpoint: Any) -> tuple[str, int]:
     return host, port
 
 
+def context_bootstrap(engine_disaggregated_params: Any) -> Optional[tuple[str, int]]:
+    """The context worker's (host, port), or None (with a warning) when unusable."""
+    try:
+        params = engine_disaggregated_params or {}
+        return split_ctx_info_endpoint(params.get("ctx_info_endpoint"))
+    except Exception as e:
+        logging.warning(
+            "--gen-first-disagg declined on prefill (requests stay context-first): %s",
+            e,
+        )
+        return None
+
+
+def mark_generation_first(disaggregated_params: Any) -> None:
+    """Schedule a context-only request generation-first."""
+    disaggregated_params.schedule_style = DisaggScheduleStyle.GENERATION_FIRST
+
+
 def build_bootstrap_output(
-    disaggregated_params: Any, bootstrap: tuple[str, int]
+    disaggregated_params: Any, bootstrap: Optional[tuple[str, int]]
 ) -> Optional[dict]:
     """The early prefill output that lets the frontend dispatch decode now.
 
@@ -58,10 +77,11 @@ def build_bootstrap_output(
     ``ctx_request_id`` for a context_only handoff, and no ``finish_reason`` (not
     terminal). ``bootstrap_room`` is the request's ``disagg_request_id``, the id the
     context engine runs the request under. Returns None unless the request was
-    scheduled generation-first.
+    scheduled generation-first or ``bootstrap`` is None (flag off or declined).
     """
     if (
-        disaggregated_params is None
+        bootstrap is None
+        or disaggregated_params is None
         or disaggregated_params.request_type != "context_only"
         or disaggregated_params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST
         or disaggregated_params.disagg_request_id is None

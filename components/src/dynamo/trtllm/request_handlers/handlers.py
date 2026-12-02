@@ -209,7 +209,7 @@ class PrefillHandler(HandlerBase):
         async for res in self.generate_locally(
             request, context, embeddings_tensor, ep_disaggregated_params
         ):
-            # Generation-first (DYN_TRTLLM_GEN_FIRST): one bootstrap output may
+            # Generation-first (--gen-first-disagg): one bootstrap output may
             # precede the context response; the engine still answers once.
             if (
                 not bootstrap_sent

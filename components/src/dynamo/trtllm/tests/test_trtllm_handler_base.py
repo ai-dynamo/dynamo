@@ -32,6 +32,7 @@ from tensorrt_llm.llmapi.llm_args import WaitingQueuePolicy
 
 from dynamo.common.backend.logprobs import extract_from_completion_output
 from dynamo.llm.exceptions import EngineShutdown
+from dynamo.trtllm import gen_first
 from dynamo.trtllm.constants import DisaggregationMode
 from dynamo.trtllm.health_check import HEALTH_CHECK_CACHE_SALT, TrtllmHealthCheckPayload
 from dynamo.trtllm.multimodal_processor import MultimodalRequestProcessor
@@ -441,6 +442,7 @@ class TestDeferredAbortGuard:
         config = MagicMock()
         config.shutdown_event = None
         config.conversation_affinity = False
+        config.gen_first_disagg = False
         return _ConcreteHandler(config)
 
     @pytest.mark.asyncio
@@ -651,6 +653,7 @@ class TestMultimodalGuard:
         config.multimodal_processor = multimodal_processor
         config.shutdown_event = None
         config.conversation_affinity = False
+        config.gen_first_disagg = False
         return _ConcreteHandler(config)
 
     async def _prepare(self, handler, request, epd_metadata=None):
@@ -733,6 +736,7 @@ class TestPrefillPromptMetadata:
         config.multimodal_processor = MagicMock()
         config.shutdown_event = None
         config.conversation_affinity = False
+        config.gen_first_disagg = False
         return _ConcreteHandler(config)
 
     def _pack_metadata(self, request, processed_input, prompt, prompt_token_ids):
@@ -805,6 +809,7 @@ class TestDisaggRequestId:
         config.shutdown_event = None
         config.disagg_machine_id = machine_id
         config.conversation_affinity = False
+        config.gen_first_disagg = False
         handler = _ConcreteHandler(config)
         handler.disaggregation_mode = DisaggregationMode.PREFILL
         return handler
@@ -967,6 +972,7 @@ class TestGenerateLocally:
         config.shutdown_event = None
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
         config.conversation_affinity = False
+        config.gen_first_disagg = False
         handler = _ConcreteHandler(config)
         handler.publisher = None
         handler.multimodal_processor = None
@@ -2326,6 +2332,7 @@ class TestConversationAffinity:
         config.shutdown_event = None
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
         config.conversation_affinity = False
+        config.gen_first_disagg = False
         config.conversation_affinity_dp_rank_source = dp_rank_source
         handler = _ConcreteHandler(config)
         handler.publisher = None
@@ -2618,6 +2625,7 @@ class TestEngineIdMapLogging:
         config.shutdown_event = None
         config.disaggregation_mode = DisaggregationMode.AGGREGATED
         config.conversation_affinity = False
+        config.gen_first_disagg = False
         handler = _ConcreteHandler(config)
         handler.publisher = None
         handler.multimodal_processor = None
@@ -2719,3 +2727,55 @@ def test_trtllm_handler_matches_shared():
     )
     assert wrapper_lp == direct_lp
     assert wrapper_top == direct_top
+
+
+class TestGenFirstDisagg:
+    """--gen-first-disagg state set up in HandlerBase.__init__."""
+
+    @staticmethod
+    def _make_handler(mode, *, flag, ctx_info_endpoint="tcp://10.0.0.1:5555"):
+        config = MagicMock()
+        config.shutdown_event = None
+        config.disaggregation_mode = mode
+        config.conversation_affinity = False
+        config.gen_first_disagg = flag
+        config.engine.llm.disaggregated_params = {
+            "ctx_info_endpoint": ctx_info_endpoint
+        }
+        return _ConcreteHandler(config)
+
+    @pytest.mark.parametrize(
+        "mode", [DisaggregationMode.PREFILL, DisaggregationMode.DECODE]
+    )
+    def test_flag_off_keeps_base_behavior(self, mode):
+        handler = self._make_handler(mode, flag=False)
+        assert handler._gen_first_decode is False
+        assert handler._gen_first_bootstrap is None
+
+    def test_decode_accepts_bootstrap_info(self, monkeypatch):
+        monkeypatch.setattr(gen_first, "GEN_FIRST_AVAILABLE", True)
+        handler = self._make_handler(DisaggregationMode.DECODE, flag=True)
+        assert handler._gen_first_decode is True
+        assert handler._gen_first_bootstrap is None
+
+    def test_prefill_reads_context_endpoint(self, monkeypatch):
+        monkeypatch.setattr(gen_first, "GEN_FIRST_AVAILABLE", True)
+        handler = self._make_handler(DisaggregationMode.PREFILL, flag=True)
+        assert handler._gen_first_bootstrap == ("10.0.0.1", 5555)
+        assert handler._gen_first_decode is False
+
+    def test_prefill_declines_on_invalid_endpoint(self, monkeypatch):
+        monkeypatch.setattr(gen_first, "GEN_FIRST_AVAILABLE", True)
+        handler = self._make_handler(
+            DisaggregationMode.PREFILL, flag=True, ctx_info_endpoint="ipc://x"
+        )
+        assert handler._gen_first_bootstrap is None
+
+    @pytest.mark.parametrize(
+        "mode", [DisaggregationMode.PREFILL, DisaggregationMode.DECODE]
+    )
+    def test_declines_when_trtllm_lacks_schedule_style(self, monkeypatch, mode):
+        monkeypatch.setattr(gen_first, "GEN_FIRST_AVAILABLE", False)
+        handler = self._make_handler(mode, flag=True)
+        assert handler._gen_first_decode is False
+        assert handler._gen_first_bootstrap is None

@@ -372,8 +372,9 @@ def test_gen_first_disagg_cli_flag_and_env(monkeypatch):
         parse_args(["--model", "fake-model", "--gen-first-disagg"]).gen_first_disagg
         is True
     )
-    monkeypatch.setenv("DYN_TRTLLM_GEN_FIRST", "true")
-    assert parse_args(["--model", "fake-model"]).gen_first_disagg is True
+    for value in ("true", "1"):
+        monkeypatch.setenv("DYN_TRTLLM_GEN_FIRST", value)
+        assert parse_args(["--model", "fake-model"]).gen_first_disagg is True
 
 
 def test_conversation_affinity_dp_rank_source_cli_flag(monkeypatch):

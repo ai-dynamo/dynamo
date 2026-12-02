@@ -111,3 +111,25 @@ def test_is_bootstrap_output_rejects_real_responses():
 def test_build_decode_params_rejects_invalid(fake_style, info):
     with pytest.raises(ValueError):
         gen_first.build_decode_params(info)
+
+
+def test_build_bootstrap_output_none_without_bootstrap(fake_style):
+    assert gen_first.build_bootstrap_output(_params(), None) is None
+
+
+def test_mark_generation_first(fake_style):
+    params = _params(schedule_style=fake_style.CONTEXT_FIRST)
+    gen_first.mark_generation_first(params)
+    assert params.schedule_style is fake_style.GENERATION_FIRST
+
+
+def test_context_bootstrap():
+    assert gen_first.context_bootstrap({"ctx_info_endpoint": "tcp://h:1234"}) == (
+        "h",
+        1234,
+    )
+
+
+@pytest.mark.parametrize("params", [None, {}, {"ctx_info_endpoint": "ipc://x"}])
+def test_context_bootstrap_declines(params):
+    assert gen_first.context_bootstrap(params) is None
