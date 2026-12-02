@@ -24,6 +24,8 @@ integration = ["dynamo-runtime/integration"]
 [dependencies]
 dynamo-runtime = { workspace = true }
 dynamo-llm = { workspace = true }
+dynamo-frontend-protocols = { workspace = true }
+dynamo-model-card = { workspace = true }
 dynamo-kv-hints = { workspace = true }
 dynamo-protocols = { workspace = true }
 dynamo-rl = { workspace = true }
@@ -44,9 +46,12 @@ tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 
 [dev-dependencies]
+dynamo-metrics = { workspace = true }
 reqwest = { workspace = true }
+rmp-serde = { workspace = true }
 serde_json = { workspace = true }
 serial_test = "3"
 tempfile = { workspace = true }
 temp-env = { version = "0.3.6", features = ["async_closure"] }
 tracing-subscriber = { workspace = true }
+zmq = { workspace = true }
