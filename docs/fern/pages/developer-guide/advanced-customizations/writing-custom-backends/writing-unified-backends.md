@@ -963,7 +963,8 @@ inside `dynamo-runtime`:
 
 If you'd rather develop *inside* the dynamo workspace as a new
 sub-crate, drop your crate under `dynamo/lib/` and use
-`dynamo-backend-common = { workspace = true }` instead. The trait
+`dynamo-backend-common = { workspace = true }` and
+`dynamo-sidecar-common = { workspace = true }` instead. The trait
 contract is identical, and the `.cargo/config.toml` plus toolchain
 pin in the dynamo repo cover the two requirements above for you.
 
