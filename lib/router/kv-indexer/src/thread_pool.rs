@@ -1621,11 +1621,11 @@ mod tests {
         assert_score(&indexer, &[20], rank1, 1).await;
     }
 
-    /// Runs `inner` on a thread of its own and forwards it the lane's tasks. Once `hold` is
-    /// armed, the next task waits until the gate's sender drops.
+    /// Runs `inner` on a thread of its own and forwards it the lane's tasks, holding each
+    /// `RemoveWorkerDpRank` until the gate's sender drops.
     struct HoldableLane<T> {
         inner: Arc<T>,
-        hold: parking_lot::Mutex<Option<flume::Receiver<()>>>,
+        gate: flume::Receiver<()>,
     }
 
     impl<T: SyncIndexer> SyncIndexer for HoldableLane<T> {
@@ -1638,9 +1638,8 @@ mod tests {
             let inner = self.inner.clone();
             let handle = std::thread::spawn(move || inner.worker(inner_tasks, metrics));
             while let Ok(task) = tasks.recv() {
-                let gate = self.hold.lock().take();
-                if let Some(gate) = gate {
-                    let _ = gate.recv();
+                if matches!(task, WorkerTask::RemoveWorkerDpRank { .. }) {
+                    let _ = self.gate.recv();
                 }
                 let terminate = matches!(task, WorkerTask::Terminate);
                 if forward.send(task).is_err() || terminate {
@@ -1662,14 +1661,18 @@ mod tests {
 
     #[tokio::test]
     async fn rank_removal_returns_after_its_lane_applies_it() {
+        let (release, gate) = flume::bounded::<()>(0);
         let indexer = ThreadPoolIndexer::new(
             HoldableLane {
                 inner: Arc::new(ConcurrentRadixTreeCompressed::new()),
-                hold: parking_lot::Mutex::new(None),
+                gate,
             },
             1,
             16,
         );
+        // Moved below `indexer` so a failed assertion drops it first: the indexer's drop
+        // joins the lane, which would otherwise wait on the gate forever.
+        let release = release;
         let rank = WorkerWithDpRank::new(7, 0);
         indexer
             .apply_event(make_store_event_with_dp_rank(7, &[10], 0))
@@ -1677,8 +1680,6 @@ mod tests {
         indexer.flush().await;
         assert_score(&indexer, &[10], rank, 1).await;
 
-        let (release, gate) = flume::bounded::<()>(0);
-        *indexer.backend.hold.lock() = Some(gate);
         let removal = indexer.remove_worker_dp_rank(7, 0);
         tokio::pin!(removal);
         assert!(
