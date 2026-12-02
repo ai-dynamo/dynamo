@@ -5,7 +5,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::{entrypoint::EngineConfig, namespace::NamespaceFilter};
+use crate::entrypoint::EngineConfig;
+use dynamo_runtime::namespace::NamespaceFilter;
 use dynamo_discovery::{ModelManager, ModelWatcher, engines::StreamingEngineAdapter};
 use dynamo_frontend_protocols::types::{
     Annotated,

@@ -13,7 +13,7 @@ use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
 use dynamo_llm::http::service::service_v2::HttpService;
-use dynamo_llm::namespace::{NamespaceFilter, NamespacePrefixMode};
+use dynamo_runtime::namespace::{NamespaceFilter, NamespacePrefixMode};
 use dynamo_llm::worker_type::WorkerType;
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_model_card::model_type::{ModelInput, ModelType};

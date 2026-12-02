@@ -9,7 +9,7 @@ use std::time::Duration;
 use dynamo_backend_common::{DisaggregationMode, LLMEngineOutput, PreprocessedRequest};
 use dynamo_discovery::ModelWatcher;
 use dynamo_llm::http::service::service_v2::HttpService;
-use dynamo_llm::namespace::NamespaceFilter;
+use dynamo_runtime::namespace::NamespaceFilter;
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_model_card::router_config::RouterConfig;
 use dynamo_runtime::component::Endpoint;

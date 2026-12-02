@@ -1190,7 +1190,8 @@ async fn test_kserve_frontend_metrics_reach_the_otlp_export_path() {
 mod integration_tests {
     use super::*;
     use dynamo_discovery::{ModelWatcher, engines::make_echo_engine};
-    use dynamo_llm::{entrypoint::EngineConfig, namespace::NamespaceFilter};
+    use dynamo_llm::entrypoint::EngineConfig;
+    use dynamo_runtime::namespace::NamespaceFilter;
     use dynamo_model_card::local_model::LocalModelBuilder;
     use dynamo_runtime::DistributedRuntime;
     use dynamo_runtime::discovery::DiscoveryQuery;

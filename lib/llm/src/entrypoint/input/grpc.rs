@@ -7,8 +7,8 @@ use std::sync::Arc;
 use crate::{
     entrypoint::{EngineConfig, input::common},
     grpc::service::kserve,
-    namespace::NamespaceFilter,
 };
+use dynamo_runtime::namespace::NamespaceFilter;
 use dynamo_discovery::{ModelManager, ModelWatcher, engines::StreamingEngineAdapter};
 use dynamo_frontend_protocols::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,

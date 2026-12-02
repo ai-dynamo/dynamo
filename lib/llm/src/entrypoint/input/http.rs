@@ -12,8 +12,8 @@ use crate::{
         FrontendRouteExtension,
         service_v2::{self, HttpService},
     },
-    namespace::NamespaceFilter,
 };
+use dynamo_runtime::namespace::NamespaceFilter;
 use dynamo_discovery::{
     ChatEngineFactoryCallback, ModelManager, ModelUpdate, ModelWatcher,
     engines::StreamingEngineAdapter,
