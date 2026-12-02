@@ -184,6 +184,18 @@ pub mod openai {
     }
 }
 
+pub(crate) mod decision {
+    use super::Annotated;
+    use crate::protocols::common::{
+        llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest,
+    };
+    use dynamo_runtime::pipeline::ServerStreamingEngine;
+
+    /// Worker transport carrying canonical decision envelopes in `extra_args`.
+    pub(crate) type CanonicalDecisionStreamingEngine =
+        ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>;
+}
+
 pub mod generic {
     use super::*;
     use dynamo_runtime::pipeline::{

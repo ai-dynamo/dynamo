@@ -284,7 +284,7 @@ mod tests {
             Some((DecisionExecution::WorkerCanonicalV1, _))
         ));
         let mut workers = WorkerSet::new(namespace.into(), namespace.into(), card);
-        workers.generate_engine = Some(engine);
+        workers.canonical_decision_engine = Some(engine);
         let (members, receiver) = tokio::sync::watch::channel(vec![41]);
         workers.set_instance_watcher(receiver);
         assert!(
@@ -310,6 +310,7 @@ mod tests {
             let model = state.manager().get_model("test-model").unwrap();
             assert!(model.has_decision_engine());
             assert!(!model.has_chat_engine());
+            assert!(!model.has_generate_engine());
             assert!(!service.model_endpoint_enabled(crate::endpoint_type::EndpointType::Generate));
             assert_eq!(state.model_http_routes_ready(&model), enabled);
         }

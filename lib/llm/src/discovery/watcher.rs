@@ -592,7 +592,7 @@ impl ModelWatcher {
             } else {
                 router_config.router_mode
             };
-            worker_set.generate_engine = Some(Arc::new(
+            worker_set.canonical_decision_engine = Some(Arc::new(
                 PushRouter::<PreprocessedRequest, Annotated<LLMEngineOutput>>::from_client_with_options(
                     client.clone(),
                     mode,
@@ -602,9 +602,7 @@ impl ModelWatcher {
             ));
         }
         if card.model_input == ModelInput::Tokens
-            && (card.model_type.supports_chat()
-                || card.model_type.supports_completions()
-                || worker_decision)
+            && (card.model_type.supports_chat() || card.model_type.supports_completions())
         {
             // Case 1: Tokens + (Chat OR Completions OR Both)
             // A model that expects pre-processed requests meaning it's up to us whether we
@@ -663,9 +661,8 @@ impl ModelWatcher {
             // tokenizer.is_some() implies a local chat or completions pipeline will be built.
             let needs_factory_chat_pipeline =
                 card.model_type.supports_chat() && self.chat_engine_factory.is_some();
-            let needs_generate_pipeline = !worker_decision
-                && (needs_systemone_preprocessor
-                    || supports_enabled_engine_generate(card, &self.generate_engine_capabilities));
+            let needs_generate_pipeline = needs_systemone_preprocessor
+                || supports_enabled_engine_generate(card, &self.generate_engine_capabilities);
             let needs_preprocessed_routing =
                 needs_factory_chat_pipeline || tokenizer.is_some() || needs_generate_pipeline;
 
@@ -1141,7 +1138,7 @@ impl ModelWatcher {
             if card.model_type.is_empty() {
                 tracing::info!(
                     model_name = card.name(),
-                    "Topology-only worker (empty model_type), registering for serving readiness only"
+                    "Worker declares no OpenAI surface; no additional pipeline needed"
                 );
             } else if !worker_set.has_any_serving_engine() {
                 anyhow::bail!(
@@ -1210,7 +1207,7 @@ impl ModelWatcher {
             // its own branch above.)
             tracing::info!(
                 model_name = card.name(),
-                "Topology-only worker (empty model_type), registering for serving readiness only"
+                "Worker declares no OpenAI surface; no additional pipeline needed"
             );
         } else {
             // A worker that declares an OpenAI surface but with an incompatible
@@ -1847,8 +1844,7 @@ mod tests {
         Ok(())
     }
 
-    /// Keep endpoint discovery live while only model-metadata subscription is broken.
-    struct UnavailableChatRuntimeConfigFixture {
+    struct ChatRuntimeConfigFixture {
         runtime: Runtime,
         watcher: ModelWatcher,
         endpoint: dynamo_runtime::component::Endpoint,
@@ -1862,14 +1858,19 @@ mod tests {
     /// Isolate the optional metadata failure from routing and tokenizer failures.
     async fn unavailable_chat_runtime_config_fixture(
         worker_type: WorkerType,
-    ) -> UnavailableChatRuntimeConfigFixture {
+    ) -> ChatRuntimeConfigFixture {
+        let fixture = chat_runtime_config_fixture(worker_type).await;
+        // Endpoint discovery uses v1/instances; only model-metadata subscription fails.
+        std::fs::write(fixture._store.path().join("v1/mdc"), b"not a directory").unwrap();
+        fixture
+    }
+
+    async fn chat_runtime_config_fixture(worker_type: WorkerType) -> ChatRuntimeConfigFixture {
         use crate::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY;
         use dynamo_runtime::{distributed::DiscoveryBackend, storage::kv};
 
         let store = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(store.path().join("v1")).unwrap();
-        // Endpoint discovery uses v1/instances; only model-metadata subscription fails.
-        std::fs::write(store.path().join("v1/mdc"), b"not a directory").unwrap();
         let runtime = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(
             runtime.clone(),
@@ -1942,7 +1943,7 @@ mod tests {
             representative: desired,
         };
         let (admission_tx, admitted) = tokio::sync::watch::channel(vec![worker_id]);
-        UnavailableChatRuntimeConfigFixture {
+        ChatRuntimeConfigFixture {
             runtime,
             watcher,
             endpoint,
@@ -2076,7 +2077,9 @@ mod tests {
                         .unwrap(),
                 )
             };
-            let engine = workers.generate_engine.as_ref().unwrap();
+            assert!(!workers.has_generate_engine());
+            assert!(workers.has_any_serving_engine());
+            let engine = workers.canonical_decision_engine.as_ref().unwrap();
             let response = tokio::time::timeout(Duration::from_secs(5), engine.generate(request()))
                 .await
                 .unwrap();
@@ -2124,6 +2127,291 @@ mod tests {
                 .send_replace(vec![fixture.watcher.drt.discovery().instance_id()]);
             cancellation.cancel();
         }
+        serving.shutdown().await.unwrap();
+        fixture.runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn canonical_decisions_preserve_native_generate() {
+        check_canonical_surface_coexistence(
+            concat!(
+                module_path!(),
+                "::canonical_decisions_preserve_native_generate"
+            ),
+            ModelType::Chat,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn canonical_decisions_preserve_embeddings() {
+        check_canonical_surface_coexistence(
+            concat!(module_path!(), "::canonical_decisions_preserve_embeddings"),
+            ModelType::Embedding,
+        )
+        .await;
+    }
+
+    async fn check_canonical_surface_coexistence(test_name: &str, surface: ModelType) {
+        use crate::protocols::systemone::WORKER_CANONICAL_V1;
+        use dynamo_runtime::engine::AsyncEngineContextProvider;
+        use dynamo_runtime::pipeline::{ResponseStream, network::Ingress};
+
+        if crate::test_utils::run_isolated(
+            test_name,
+            &[
+                ("DYN_TCP_RPC_HOST", "127.0.0.1"),
+                ("DYN_TCP_RPC_PORT", "0"),
+                ("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1"),
+                ("DYN_TCP_RESPONSE_STREAM_PORT", "0"),
+            ],
+        ) {
+            return;
+        }
+
+        #[derive(Debug)]
+        struct MixedWorker(u32);
+        #[async_trait]
+        impl AsyncEngine<SingleIn<serde_json::Value>, ManyOut<Annotated<serde_json::Value>>, Error>
+            for MixedWorker
+        {
+            async fn generate(
+                &self,
+                request: SingleIn<serde_json::Value>,
+            ) -> Result<ManyOut<Annotated<serde_json::Value>>, Error> {
+                let output = if request["extra_args"].is_object() {
+                    serde_json::to_value(LLMEngineOutput {
+                        extra_args: Some(Box::new(request["extra_args"].clone())),
+                        ..Default::default()
+                    })
+                    .unwrap()
+                } else if request["sampling_options"].is_object() {
+                    serde_json::to_value(LLMEngineOutput {
+                        token_ids: vec![self.0],
+                        finish_reason: Some(
+                            crate::protocols::common::llm_backend::FinishReason::Stop,
+                        ),
+                        ..Default::default()
+                    })
+                    .unwrap()
+                } else {
+                    serde_json::json!({"embeddings":["AACAPwAAAEA="],"prompt_tokens":1,"total_tokens":1})
+                };
+                Ok(ResponseStream::new(
+                    Box::pin(futures::stream::iter([Annotated::from_data(output)])),
+                    request.context(),
+                ))
+            }
+        }
+
+        let mut fixture = chat_runtime_config_fixture(WorkerType::Aggregated).await;
+        let serving = fixture
+            .endpoint
+            .endpoint_builder()
+            .handler(Ingress::for_engine(Arc::new(MixedWorker(1))).unwrap())
+            .start_with_registration()
+            .await
+            .unwrap();
+        let second = DistributedRuntime::new(
+            fixture.runtime.clone(),
+            DistributedConfig {
+                discovery_backend: dynamo_runtime::distributed::DiscoveryBackend::KvStore(
+                    dynamo_runtime::storage::kv::Selector::File(fixture._store.path().into()),
+                ),
+                ..DistributedConfig::process_local()
+            },
+        )
+        .await
+        .unwrap();
+        let second_endpoint = second
+            .namespace("unavailable-chat-runtime-config")
+            .unwrap()
+            .component("workers")
+            .unwrap()
+            .endpoint("generate");
+        let second_serving = second_endpoint
+            .endpoint_builder()
+            .handler(Ingress::for_engine(Arc::new(MixedWorker(2))).unwrap())
+            .start_with_registration()
+            .await
+            .unwrap();
+        fixture._admission_tx.send_replace(vec![
+            fixture.watcher.drt.discovery().instance_id(),
+            second.discovery().instance_id(),
+        ]);
+        fixture.watcher.router_config.session_affinity_ttl_secs = Some(60);
+        fixture.watcher.router_config.session_affinity_mode = SessionAffinityMode::Hard;
+        fixture.watcher.set_systemone_enabled(true);
+        fixture.watcher.generate_engine_capabilities = vec![VLLM_INFERENCE_V1_GENERATE_CAPABILITY];
+        fixture.watcher.router_config.kv_router_config.use_kv_events = false;
+        let modes: &[_] = if surface == ModelType::Chat {
+            &[RouterMode::RoundRobin, RouterMode::KV]
+        } else {
+            &[RouterMode::RoundRobin]
+        };
+        for &mode in modes {
+            fixture.watcher.router_config.router_mode = mode;
+            let mut card = fixture.spec.representative.card.clone();
+            card.model_type = surface;
+            card.runtime_config.runtime_data.insert(
+                WORKER_CANONICAL_V1.into(),
+                serde_json::json!({
+                    "max_questions":8,"max_candidates":64,"question_types":["Predicate"],
+                    "measured_cache_reads":false,"prompt_format_version":1
+                }),
+            );
+            card.runtime_config
+                .set_engine_specific(VLLM_INFERENCE_V1_GENERATE_CAPABILITY, true)
+                .unwrap();
+            if mode == RouterMode::KV {
+                crate::local_model::register_model_card(&fixture.endpoint, &card)
+                    .await
+                    .unwrap();
+                crate::local_model::register_model_card(&second_endpoint, &card)
+                    .await
+                    .unwrap();
+                let mut configs = fixture
+                    .watcher
+                    .manager
+                    .get_or_create_runtime_config_watcher(&fixture.endpoint)
+                    .await
+                    .unwrap();
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    configs.wait_for(|configs| configs.len() == 2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            }
+            let DiscoveryEvent::Added(discovery) = discovered_card(
+                &fixture.spec.representative.mcid.namespace,
+                fixture.watcher.drt.discovery().instance_id(),
+                &card,
+            ) else {
+                unreachable!()
+            };
+            let desired = fixture
+                .watcher
+                .normalize(discovery, &NamespaceFilter::Global)
+                .unwrap()
+                .unwrap();
+            fixture.spec = GroupSpec {
+                key: desired.group_key.clone(),
+                mdc_checksum: desired.mdc_checksum.clone(),
+                fingerprint: desired.mdc_checksum.clone(),
+                generation: 1,
+                video_contract: desired.video_contract.clone(),
+                representative: desired,
+            };
+            let cancellation = fixture.runtime.child_token();
+            let prepared = tokio::time::timeout(
+                Duration::from_secs(5),
+                fixture.watcher.prepare_worker_set(
+                    &fixture.spec,
+                    fixture.admitted.clone(),
+                    cancellation.clone(),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let workers = prepared.worker_set.as_ref().unwrap();
+            assert!(workers.systemone_preprocessor.is_none());
+            if surface == ModelType::Chat {
+                assert!(workers.has_chat_engine());
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while workers.worker_count() != 2 {
+                        tokio::task::yield_now().await;
+                    }
+                    let mut selected = None;
+                    for _ in 0..4 {
+                        let request = PreprocessedRequest::builder()
+                            .model(card.name().to_string())
+                            .token_ids(vec![1])
+                            .stop_conditions(Default::default())
+                            .sampling_options(Default::default())
+                            .output_options(Default::default())
+                            .build()
+                            .unwrap();
+                        let mut request = SingleIn::new(request);
+                        request.insert(
+                            crate::protocols::common::extensions::SESSION_AFFINITY_CONTEXT_KEY,
+                            crate::protocols::common::extensions::SessionAffinityId::new(
+                                "native-session",
+                            ),
+                        );
+                        let mut response = workers
+                            .generate_engine
+                            .as_ref()
+                            .unwrap()
+                            .generate(request)
+                            .await
+                            .unwrap_or_else(|error| {
+                                panic!("native Generate failed with {mode:?}: {error}")
+                            });
+                        let frame = response.next().await.unwrap().into_data().unwrap().unwrap();
+                        assert!(!frame.token_ids.is_empty());
+                        if let Some(worker) = selected {
+                            assert_eq!(frame.token_ids[0], worker);
+                        } else {
+                            selected = Some(frame.token_ids[0]);
+                        }
+                        while response.next().await.is_some() {}
+                    }
+                })
+                .await
+                .unwrap();
+            } else {
+                assert!(workers.has_embeddings_engine());
+                assert!(!workers.has_generate_engine());
+                let request =
+                    serde_json::from_value(serde_json::json!({"model":card.name(),"input":[1]}))
+                        .unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut response = workers
+                        .embeddings_engine
+                        .as_ref()
+                        .unwrap()
+                        .generate(SingleIn::new(request))
+                        .await
+                        .unwrap();
+                    let frame = response.next().await.unwrap().into_data().unwrap().unwrap();
+                    assert_eq!(frame.inner.data.len(), 1);
+                    while response.next().await.is_some() {}
+                })
+                .await
+                .unwrap();
+            }
+            let canonical = workers.canonical_decision_engine.as_ref().unwrap();
+            if let Some(native) = &workers.generate_engine {
+                assert!(!Arc::ptr_eq(canonical, native));
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let request = PreprocessedRequest::builder()
+                    .model(card.name().to_string())
+                    .token_ids(Vec::<u32>::new())
+                    .stop_conditions(Default::default())
+                    .sampling_options(Default::default())
+                    .output_options(Default::default())
+                    .extra_args(Some(
+                        serde_json::json!({WORKER_CANONICAL_V1:{"request":"unrendered"}}),
+                    ))
+                    .build()
+                    .unwrap();
+                let mut response = canonical.generate(SingleIn::new(request)).await.unwrap();
+                let frame = response.next().await.unwrap().into_data().unwrap().unwrap();
+                assert_eq!(
+                    frame.extra_args.unwrap()[WORKER_CANONICAL_V1]["request"],
+                    "unrendered"
+                );
+                while response.next().await.is_some() {}
+            })
+            .await
+            .unwrap();
+            cancellation.cancel();
+        }
+        second_serving.shutdown().await.unwrap();
         serving.shutdown().await.unwrap();
         fixture.runtime.shutdown();
     }

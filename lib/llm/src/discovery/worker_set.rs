@@ -25,6 +25,7 @@ use crate::{
     preprocessor::OpenAIPreprocessor,
     types::{
         RealtimeBidirectionalEngine,
+        decision::CanonicalDecisionStreamingEngine,
         generic::tensor::TensorStreamingEngine,
         openai::{
             audios::OpenAIAudiosStreamingEngine,
@@ -231,6 +232,7 @@ pub struct WorkerSet {
     pub(crate) tensor_engine: Option<TensorStreamingEngine>,
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
+    pub(crate) canonical_decision_engine: Option<CanonicalDecisionStreamingEngine>,
 
     /// Cached tokenizer and prompt formatter for the System One API.
     pub(crate) systemone_preprocessor: Option<Arc<OpenAIPreprocessor>>,
@@ -286,6 +288,7 @@ impl WorkerSet {
             tensor_engine: None,
             realtime_engine: None,
             generate_engine: None,
+            canonical_decision_engine: None,
             systemone_preprocessor: None,
             load_context: None,
             load_thresholds: None,
@@ -391,6 +394,10 @@ impl WorkerSet {
         self.generate_engine.is_some()
     }
 
+    pub(crate) fn has_canonical_decision_engine(&self) -> bool {
+        self.canonical_decision_engine.is_some()
+    }
+
     /// Check whether this worker set advertises `capability` in its runtime configuration.
     pub fn supports_runtime_capability(&self, capability: &str) -> bool {
         self.card
@@ -421,6 +428,7 @@ impl WorkerSet {
             || self.has_transcriptions_engine()
             || self.has_realtime_engine()
             || self.has_generate_engine()
+            || self.has_canonical_decision_engine()
     }
 
     /// Whether this set tracks an Encode worker. Encode WorkerSets carry
@@ -584,6 +592,7 @@ impl WorkerSet {
         retain_for_requests!(tensor_engine);
         retain_for_requests!(realtime_engine);
         retain_for_requests!(generate_engine);
+        retain_for_requests!(canonical_decision_engine);
         self.allocator_trim_wrapped = true;
     }
 
@@ -623,6 +632,8 @@ impl WorkerSet {
             // inject the adapter identity. Fail closed instead of serving the base weights.
             realtime_engine: None,
             generate_engine,
+            // Canonical decisions do not support adapter identity propagation.
+            canonical_decision_engine: None,
             systemone_preprocessor: None,
             load_context: self.load_context.clone(),
             load_thresholds: self.load_thresholds.clone(),
@@ -767,6 +778,8 @@ mod tests {
         )
         .unwrap();
         let mut base = WorkerSet::new("ns1".to_string(), "abc123".to_string(), card);
+        base.canonical_decision_engine =
+            Some(StubEngine::<PreprocessedRequest, LLMEngineOutput>::new());
         base.set_input_policy(ChatInputPolicy::from_card(base.card()));
         let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
         adapter_card.lora = Some(crate::model_card::LoraInfo {
@@ -774,6 +787,7 @@ mod tests {
             max_gpu_lora_count: Some(4),
         });
         let adapter = base.adapter_view(adapter_card);
+        assert!(!adapter.has_canonical_decision_engine());
         assert!(adapter.card.tokenizer.is_none());
         assert_eq!(base.input_policy(), adapter.input_policy());
         assert_ne!(adapter.input_policy(), ChatInputPolicy::Standard);
@@ -973,6 +987,12 @@ mod tests {
             has_generate_engine,
             StubEngine::<PreprocessedRequest, LLMEngineOutput>::new(),
             "generate"
+        );
+        check!(
+            canonical_decision_engine,
+            has_canonical_decision_engine,
+            StubEngine::<PreprocessedRequest, LLMEngineOutput>::new(),
+            "canonical decision"
         );
     }
 

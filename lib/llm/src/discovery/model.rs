@@ -851,19 +851,22 @@ impl Model {
     ) -> Option<SystemOneExecutionSelection> {
         let card = worker_set.card();
         let (execution, capabilities) = card.decision_profile()?;
+        let (engine, preprocessor) = match execution {
+            crate::protocols::systemone::DecisionExecution::WorkerCanonicalV1 => {
+                (worker_set.canonical_decision_engine.clone()?, None)
+            }
+            crate::protocols::systemone::DecisionExecution::DynamoFrontend(_) => (
+                worker_set.generate_engine.clone()?,
+                Some(worker_set.systemone_preprocessor.clone()?),
+            ),
+        };
         Some(SystemOneExecutionSelection {
             execution,
             capabilities,
             canonical_model: self.name.clone(),
-            engine: worker_set.generate_engine.clone()?,
+            engine,
             card: card.clone(),
-            preprocessor: if execution
-                == crate::protocols::systemone::DecisionExecution::WorkerCanonicalV1
-            {
-                None
-            } else {
-                Some(worker_set.systemone_preprocessor.clone()?)
-            },
+            preprocessor,
             admitted_ids: worker_set.decision_admissions().cloned(),
             lifecycle_cancellation: worker_set.lifecycle_cancellation(),
         })
@@ -1569,6 +1572,31 @@ mod tests {
         let (worker_tx, worker_rx) = watch::channel(vec![1]);
         worker_set.set_instance_watcher(worker_rx);
         (Arc::new(worker_set), worker_tx)
+    }
+
+    #[test]
+    fn canonical_decision_selection_uses_its_own_engine_without_a_tokenizer() {
+        use crate::protocols::systemone::WORKER_CANONICAL_V1;
+        let model = Model::new("decision-model".to_string());
+        let mut card = ModelDeploymentCard::with_name_only("decision-model");
+        card.model_input = crate::model_type::ModelInput::Tokens;
+        card.worker_type = Some(crate::worker_type::WorkerType::Aggregated);
+        card.runtime_config.runtime_data.insert(
+            WORKER_CANONICAL_V1.into(),
+            serde_json::json!({
+                "max_questions":8,"max_candidates":64,"question_types":["Predicate"],
+                "measured_cache_reads":false,"prompt_format_version":1
+            }),
+        );
+        let mut worker_set = WorkerSet::new("ns".into(), "sum".into(), card);
+        worker_set.canonical_decision_engine = Some(Arc::new(StubGenerateEngine));
+        let canonical = worker_set.canonical_decision_engine.clone().unwrap();
+        // A separate native Generate engine must never receive canonical requests.
+        worker_set.generate_engine = Some(Arc::new(StubGenerateEngine));
+        model.add_worker_set("ns".into(), Arc::new(worker_set));
+        let selection = model.get_systemone_execution_selection(|_| true).unwrap();
+        assert!(Arc::ptr_eq(&selection.engine, &canonical));
+        assert!(selection.preprocessor.is_none());
     }
 
     #[test]
