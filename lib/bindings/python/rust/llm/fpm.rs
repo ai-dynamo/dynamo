@@ -266,7 +266,8 @@ impl FpmEventRelay {
 /// serialization tasks (each with its own 1s idle heartbeat timer) and a
 /// single event-plane publisher task. Python callers do not need to manage
 /// heartbeat — the Rust side emits a zeroed snapshot when no data arrives
-/// for `IDLE_HEARTBEAT_INTERVAL` (matches vLLM's `HEARTBEAT_INTERVAL = 1.0`).
+/// for `IDLE_HEARTBEAT_INTERVAL` (matches vLLM's `HEARTBEAT_INTERVAL = 1.0`),
+/// until `disable_idle_heartbeat` is called.
 #[pyclass]
 pub(crate) struct FpmDirectPublisher {
     // Owns the CancellationToken that drives Drop-based shutdown of all
@@ -316,6 +317,10 @@ impl FpmDirectPublisher {
     /// defaulted to 0.0 per the MVP scope — the active planner does not
     /// consume them on origin/main. A follow-up PR can add Welford-based
     /// variance computation in TRT-LLM's PyExecutor and a new overload here.
+    ///
+    /// `iteration_id` is the id of the engine iteration that the snapshot
+    /// reports, for an engine that numbers them: the snapshots of one
+    /// iteration from the DP ranks of a worker carry the same id.
     #[pyo3(signature = (
         *,
         dp_rank,
@@ -329,6 +334,7 @@ impl FpmDirectPublisher {
         queued_num_decode_requests,
         queued_sum_decode_kv_tokens,
         wall_time_secs,
+        iteration_id=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn publish(
@@ -344,6 +350,7 @@ impl FpmDirectPublisher {
         queued_num_decode_requests: u32,
         queued_sum_decode_kv_tokens: u64,
         wall_time_secs: f64,
+        iteration_id: Option<u64>,
     ) -> PyResult<()> {
         let idx = dp_rank as usize;
         if idx >= self.publishers.len() {
@@ -369,7 +376,15 @@ impl FpmDirectPublisher {
             wall_time_secs,
             ..Default::default()
         };
-        self.publishers[idx].publish(snapshot).map_err(to_pyerr)
+        self.publishers[idx]
+            .publish_with_iteration_id(snapshot, iteration_id)
+            .map_err(to_pyerr)
+    }
+
+    /// Stop the 1s idle heartbeats, for an engine that reports its own idle
+    /// state. The publisher then sends only what `publish` is given.
+    fn disable_idle_heartbeat(&self) {
+        self.inner.disable_idle_heartbeat();
     }
 
     /// Shut down the publisher and its per-rank serialization tasks.

@@ -1499,7 +1499,8 @@ class FpmDirectPublisher:
     single event-plane publisher task. Python callers do not manage
     heartbeat: when ``publish`` is not called for ``IDLE_HEARTBEAT_INTERVAL``
     (1.0s, matching vLLM's ``HEARTBEAT_INTERVAL``), the Rust side emits a
-    zeroed snapshot on that rank's channel.
+    zeroed snapshot on that rank's channel, until ``disable_idle_heartbeat``
+    is called.
     """
 
     def __init__(
@@ -1533,6 +1534,7 @@ class FpmDirectPublisher:
         queued_num_decode_requests: int,
         queued_sum_decode_kv_tokens: int,
         wall_time_secs: float,
+        iteration_id: int | None = None,
     ) -> None:
         """
         Publish one iteration's FPM snapshot for the given DP rank.
@@ -1546,6 +1548,19 @@ class FpmDirectPublisher:
         var_queued_prefill_length, var_queued_decode_kv_tokens) are defaulted
         to 0.0 per the MVP scope; a follow-up PR can add Welford-based
         variance computation.
+
+        ``iteration_id`` is the id of the engine iteration that the snapshot
+        reports, for an engine that numbers them: the snapshots of one
+        iteration from the DP ranks of a worker carry the same id. Leave it
+        ``None`` for a snapshot without a finished pass.
+        """
+        ...
+
+    def disable_idle_heartbeat(self) -> None:
+        """
+        Stop the 1s idle heartbeats of every rank, for an engine that reports
+        its own idle state. The publisher then sends only what ``publish`` is
+        given. The heartbeats cannot be turned back on.
         """
         ...
 
