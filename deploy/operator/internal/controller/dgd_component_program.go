@@ -50,7 +50,6 @@ func (r *DynamoGraphDeploymentReconciler) newComponentProgram() *componentProgra
 			r.RestConfig,
 			r.DockerSecretRetriever,
 			r.SSHKeyManager,
-			r.RBACManager,
 		),
 		rollout:         rollout,
 		restart:         newDGDRestartReconciler(),
@@ -159,6 +158,7 @@ func (p *componentProgram) Reconcile(
 		}
 	}
 	programResult.applyReconcileResult(req.DGD.Generation, result)
+	programResult.applyRetuneStatus(req.DGD, result.RetuneTargetsAcknowledged)
 	return programResult, nil
 }
 

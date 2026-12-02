@@ -4,7 +4,6 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
 
 use anyhow::Result;
 use ipnet::IpNet;
@@ -15,17 +14,18 @@ use dynamo_memory::nixl::NixlAgent;
 use dynamo_protocols::types::ChatCompletionRequestUserMessageContentPart;
 use dynamo_runtime::error::{DynamoError, ErrorType};
 
+use dynamo_model_card::media_config::{MediaDecoder, MediaFetcher};
+
 use super::common::EncodedMediaData;
-use super::decoders::{Decoder, MediaDecoder};
+use super::decoders::{Decoder, warn_if_unavailable_backends};
 use super::rdma::{DataType, RdmaMediaDataDescriptor, drain_nixl_notifications, get_nixl_agent};
 use super::require_image_url;
+use super::{IMAGE_FETCH_FORBIDDEN_MESSAGE, IMAGE_FETCH_NOT_FOUND_MESSAGE};
 use lru::LruCache;
 use parking_lot::Mutex;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-const DEFAULT_HTTP_USER_AGENT: &str = "dynamo-ai/dynamo";
-const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: usize = 3;
 
 const IMAGE_FETCH_FAILED: &str = "Failed to fetch the image_url media";
@@ -36,6 +36,11 @@ const VIDEO_FETCH_FAILED: &str = "Failed to fetch the video_url media";
 #[cfg(feature = "media-ffmpeg")]
 const VIDEO_DECODE_FAILED: &str =
     "Failed to decode the video_url data: it is not a valid or supported video";
+// Modality refusals; the cause, e.g. a missing build feature, stays in the internal message.
+const IMAGE_UNSUPPORTED: &str = "image_url input is not supported by this model deployment";
+const VIDEO_UNSUPPORTED: &str = "video_url input is not supported by this model deployment";
+const AUDIO_UNSUPPORTED: &str = "audio_url input is not supported by this model deployment";
+const MEDIA_UNSUPPORTED: &str = "Unsupported media content part type";
 
 // Size cap for a `data:` URL, which carries its whole payload inline. Keep the
 // name and default in sync with the Python counterpart
@@ -171,105 +176,86 @@ fn media_input_error(public: &'static str, error: anyhow::Error) -> anyhow::Erro
         .into()
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct MediaFetcher {
-    pub user_agent: String,
-    pub allow_direct_ip: bool,
-    pub allow_direct_port: bool,
-    /// When `false` (default), reject URLs that target blocked locations:
-    /// an IP literal in the RFC-range blocklist (`BLOCKED_IP_NETWORKS`),
-    /// a hostname in the literal blocklist (`BLOCKED_HOSTS`, e.g.
-    /// `localhost` / `metadata.google.internal`), or — in
-    /// `check_if_url_allowed_with_dns` — a hostname that DNS-resolves
-    /// to a blocked IP. The name reads "IP" but semantically this is a
-    /// single "allow internal / on-prem targets" switch that covers
-    /// both IP and hostname blocklists together: real on-prem
-    /// deployments need both at once (private CIDRs *and* internal
-    /// service names), and splitting them would give no useful config
-    /// while doubling the footgun surface. **Never** set on anything
-    /// public-facing.
-    pub allow_private_ips: bool,
-    pub allowed_media_domains: Option<HashSet<String>>,
-    pub timeout: Option<Duration>,
+fn image_fetch_error(error: anyhow::Error) -> anyhow::Error {
+    let status = error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .find_map(reqwest::Error::status);
+    let public = match status {
+        Some(reqwest::StatusCode::FORBIDDEN) => IMAGE_FETCH_FORBIDDEN_MESSAGE,
+        Some(reqwest::StatusCode::NOT_FOUND) => IMAGE_FETCH_NOT_FOUND_MESSAGE,
+        _ => IMAGE_FETCH_FAILED,
+    };
+    media_input_error(public, error)
 }
 
-impl Default for MediaFetcher {
-    fn default() -> Self {
-        Self {
-            user_agent: DEFAULT_HTTP_USER_AGENT.to_string(),
-            allow_direct_ip: false,
-            allow_direct_port: false,
-            allow_private_ips: false,
-            allowed_media_domains: None,
-            timeout: Some(DEFAULT_HTTP_TIMEOUT),
-        }
-    }
+pub(crate) fn is_policy_rejection(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<DynamoError>()
+            .is_some_and(|err| err.error_type() == ErrorType::InvalidArgument)
+    })
 }
 
-impl MediaFetcher {
-    fn with_internal_access(allow_internal: bool) -> Self {
-        Self {
-            allow_direct_ip: allow_internal,
-            allow_direct_port: allow_internal,
-            allow_private_ips: allow_internal,
-            ..Self::default()
-        }
+/// Restore policy classification when reqwest hides a redirect cause.
+pub(crate) fn map_fetch_error(error: anyhow::Error) -> anyhow::Error {
+    if is_policy_rejection(&error) {
+        return error;
     }
 
-    /// Build a `MediaFetcher` whose defaults respect the shared
-    /// `DYN_MM_ALLOW_INTERNAL` environment variable. Mirrors the Python
-    /// `UrlValidationPolicy.from_env()` behavior so both fetch paths
-    /// (frontend decode in Rust, backend decode in Python) honor the
-    /// same on-prem opt-in flag.
-    ///
-    /// `DYN_MM_ALLOW_INTERNAL=1` flips `allow_direct_ip`,
-    /// `allow_direct_port`, and `allow_private_ips` all to `true` at
-    /// once.
-    pub fn from_env() -> Self {
-        let allow_internal = std::env::var("DYN_MM_ALLOW_INTERNAL").ok().as_deref() == Some("1");
-        Self::with_internal_access(allow_internal)
+    let is_redirect_failure = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_redirect)
+    });
+    if is_redirect_failure {
+        // reqwest also uses this category for malformed redirects, so do
+        // not claim that policy validation was necessarily the cause.
+        return policy_rejection(format!(
+            "Media URL redirect was not followed (blocked destination, \
+             redirect limit, or invalid redirect): {error}"
+        ))
+        .into();
     }
+    error
 }
 
-impl MediaFetcher {
-    pub(crate) fn is_policy_rejection(error: &anyhow::Error) -> bool {
-        error.chain().any(|cause| {
-            cause
-                .downcast_ref::<DynamoError>()
-                .is_some_and(|err| err.error_type() == ErrorType::InvalidArgument)
-        })
-    }
+/// URL policy and HTTP client construction for a [`MediaFetcher`] configuration.
+pub trait MediaFetcherPolicy {
+    fn check_if_url_allowed(&self, url: &url::Url) -> Result<()>;
 
-    /// Restore policy classification when reqwest hides a redirect cause.
-    pub(crate) fn map_fetch_error(error: anyhow::Error) -> anyhow::Error {
-        if Self::is_policy_rejection(&error) {
-            return error;
-        }
+    /// Full policy check: runs `check_if_url_allowed` and, for hostname
+    /// URLs, resolves DNS and checks each resulting IP against the blocked ranges.
+    fn check_if_url_allowed_with_dns(
+        &self,
+        url: &url::Url,
+    ) -> impl Future<Output = Result<()>> + Send;
 
-        let is_redirect_failure = error.chain().any(|cause| {
-            cause
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(reqwest::Error::is_redirect)
-        });
-        if is_redirect_failure {
-            // reqwest also uses this category for malformed redirects, so do
-            // not claim that policy validation was necessarily the cause.
-            return policy_rejection(format!(
-                "Media URL redirect was not followed (blocked destination, \
-                 redirect limit, or invalid redirect): {error}"
-            ))
-            .into();
-        }
-        error
-    }
+    /// Build a `reqwest::Client` that enforces this fetcher's policy on every
+    /// request *and* every redirect hop: blocklist DNS resolution, redirect
+    /// revalidation against `check_if_url_allowed`, and the configured
+    /// user-agent / timeout. Callers that want a single security contract
+    /// across every outbound HTTP request in the frontend should reuse this
+    /// — the connection pool stays warm and SSRF policy can't be bypassed.
+    fn build_http_client(&self) -> Result<reqwest::Client>;
+}
 
-    pub fn check_if_url_allowed(&self, url: &url::Url) -> Result<()> {
+impl MediaFetcherPolicy for MediaFetcher {
+    fn check_if_url_allowed(&self, url: &url::Url) -> Result<()> {
         if !matches!(url.scheme(), "http" | "https" | "data") {
             return Err(policy_rejection("Only HTTP(S) and data URLs are allowed").into());
         }
 
         if url.scheme() == "data" {
             return Ok(());
+        }
+
+        if !self.allow_remote_urls {
+            return Err(policy_rejection(
+                "Remote media URLs are disabled (DYN_MM_ALLOW_REMOTE_URLS=0); \
+                 send the media inline as a data: URL instead",
+            )
+            .into());
         }
 
         let host = url
@@ -322,9 +308,7 @@ impl MediaFetcher {
         Ok(())
     }
 
-    /// Full policy check: runs `check_if_url_allowed` and, for hostname
-    /// URLs, resolves DNS and checks each resulting IP against the blocked ranges.
-    pub async fn check_if_url_allowed_with_dns(&self, url: &url::Url) -> Result<()> {
+    async fn check_if_url_allowed_with_dns(&self, url: &url::Url) -> Result<()> {
         self.check_if_url_allowed(url)?;
 
         // Only hostnames need DNS resolution; IP-literal hosts were already
@@ -354,13 +338,7 @@ impl MediaFetcher {
         Ok(())
     }
 
-    /// Build a `reqwest::Client` that enforces this fetcher's policy on every
-    /// request *and* every redirect hop: blocklist DNS resolution, redirect
-    /// revalidation against `check_if_url_allowed`, and the configured
-    /// user-agent / timeout. Callers that want a single security contract
-    /// across every outbound HTTP request in the frontend should reuse this
-    /// — the connection pool stays warm and SSRF policy can't be bypassed.
-    pub fn build_http_client(&self) -> Result<reqwest::Client> {
+    fn build_http_client(&self) -> Result<reqwest::Client> {
         let fetcher_for_redirects = self.clone();
         let redirect_policy = Policy::custom(move |attempt| {
             if attempt.previous().len() >= MAX_REDIRECTS {
@@ -525,8 +503,12 @@ impl MediaLoader {
         h.finish()
     }
 
-    pub fn new(media_decoder: MediaDecoder, media_fetcher: Option<MediaFetcher>) -> Result<Self> {
-        media_decoder.warn_if_unavailable_backends();
+    pub fn new(
+        mut media_decoder: MediaDecoder,
+        media_fetcher: Option<MediaFetcher>,
+    ) -> Result<Self> {
+        warn_if_unavailable_backends(&media_decoder);
+        media_decoder.configure_image_decoder();
 
         // Fall back to env-aware defaults so `DYN_MM_ALLOW_INTERNAL=1` is
         // honored even when the caller doesn't pass an explicit fetcher.
@@ -628,11 +610,12 @@ impl MediaLoader {
         // fetch the media, decode and NIXL-register
         let decoded = match oai_content_part {
             ChatCompletionRequestUserMessageContentPart::ImageUrl(image_part) => {
-                let mdc_decoder = self
-                    .media_decoder
-                    .image
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("Model does not support image inputs"))?;
+                let mdc_decoder = self.media_decoder.image.as_ref().ok_or_else(|| {
+                    media_input_error(
+                        IMAGE_UNSUPPORTED,
+                        anyhow::anyhow!("Model does not support image inputs"),
+                    )
+                })?;
 
                 let url = require_image_url(image_part)?;
                 self.media_fetcher
@@ -641,8 +624,8 @@ impl MediaLoader {
                     .map_err(|e| media_input_error(IMAGE_FETCH_FAILED, e))?;
                 let data = EncodedMediaData::from_url(url, &self.http_client)
                     .await
-                    .map_err(MediaFetcher::map_fetch_error)
-                    .map_err(|e| media_input_error(IMAGE_FETCH_FAILED, e))?;
+                    .map_err(map_fetch_error)
+                    .map_err(image_fetch_error)?;
 
                 // Use runtime decoder if provided, with MDC limits enforced
                 let decoder =
@@ -655,14 +638,21 @@ impl MediaLoader {
             #[allow(unused_variables)]
             ChatCompletionRequestUserMessageContentPart::VideoUrl(video_part) => {
                 #[cfg(not(feature = "media-ffmpeg"))]
-                anyhow::bail!("Video decoding requires the 'media-ffmpeg' feature to be enabled");
+                return Err(media_input_error(
+                    VIDEO_UNSUPPORTED,
+                    anyhow::anyhow!(
+                        "Video decoding requires the 'media-ffmpeg' feature to be enabled"
+                    ),
+                ));
 
                 #[cfg(feature = "media-ffmpeg")]
                 {
-                    let mdc_decoder =
-                        self.media_decoder.video.as_ref().ok_or_else(|| {
-                            anyhow::anyhow!("Model does not support video inputs")
-                        })?;
+                    let mdc_decoder = self.media_decoder.video.as_ref().ok_or_else(|| {
+                        media_input_error(
+                            VIDEO_UNSUPPORTED,
+                            anyhow::anyhow!("Model does not support video inputs"),
+                        )
+                    })?;
 
                     let url = video_part
                         .video_url
@@ -677,7 +667,7 @@ impl MediaLoader {
                         .map_err(|e| media_input_error(VIDEO_FETCH_FAILED, e))?;
                     let data = EncodedMediaData::from_url(url, &self.http_client)
                         .await
-                        .map_err(MediaFetcher::map_fetch_error)
+                        .map_err(map_fetch_error)
                         .map_err(|e| media_input_error(VIDEO_FETCH_FAILED, e))?;
 
                     // Use runtime decoder if provided, with MDC limits enforced
@@ -690,9 +680,17 @@ impl MediaLoader {
                 }
             }
             ChatCompletionRequestUserMessageContentPart::AudioUrl(_) => {
-                anyhow::bail!("Audio decoding is not supported yet");
+                return Err(media_input_error(
+                    AUDIO_UNSUPPORTED,
+                    anyhow::anyhow!("Audio decoding is not supported yet"),
+                ));
             }
-            _ => anyhow::bail!("Unsupported media type"),
+            _ => {
+                return Err(media_input_error(
+                    MEDIA_UNSUPPORTED,
+                    anyhow::anyhow!("Unsupported media type"),
+                ));
+            }
         };
 
         // A NIXL registration failure is a server fault and stays a 500.
@@ -721,9 +719,9 @@ impl MediaLoader {
 
 #[cfg(all(test, feature = "testing-nixl"))]
 mod tests {
-    use super::super::decoders::ImageDecoder;
     use super::super::rdma::DataType;
     use super::*;
+    use dynamo_model_card::media_config::ImageDecoder;
     use dynamo_protocols::types::{ChatCompletionRequestMessageContentPartImage, ImageUrl};
 
     #[tokio::test]
@@ -744,6 +742,7 @@ mod tests {
             image: Some(ImageDecoder::default()),
             #[cfg(feature = "media-ffmpeg")]
             video: None,
+            ..Default::default()
         };
         let fetcher = MediaFetcher {
             allow_direct_ip: true,
@@ -807,6 +806,16 @@ mod tests {
             descriptor.source_storage.is_some(),
             "Source storage should be present"
         );
+        // The wire form must keep the registration alive until the worker has read the region.
+        let wire =
+            dynamo_frontend_protocols::worker::decoded_media::DecodedMediaDescriptor::try_from(
+                descriptor.clone(),
+            )
+            .unwrap();
+        assert!(
+            wire.source_storage.is_some(),
+            "The wire descriptor should hold the source storage"
+        );
         assert!(
             descriptor.source_storage.unwrap().is_registered(),
             "Source storage should be registered with NIXL"
@@ -864,6 +873,7 @@ mod tests {
             image: Some(ImageDecoder::default()),
             #[cfg(feature = "media-ffmpeg")]
             video: Some(Default::default()),
+            ..Default::default()
         };
         let fetcher = MediaFetcher {
             allow_direct_ip: true,
@@ -936,6 +946,7 @@ mod tests {
             image: Some(ImageDecoder::default()),
             #[cfg(feature = "media-ffmpeg")]
             video: None,
+            ..Default::default()
         };
         let fetcher = MediaFetcher {
             allow_direct_ip: true,
@@ -1046,6 +1057,7 @@ mod tests {
             image: Some(ImageDecoder::default()),
             #[cfg(feature = "media-ffmpeg")]
             video: None,
+            ..Default::default()
         };
         let fetcher = MediaFetcher {
             allow_direct_ip: true,
@@ -1130,6 +1142,7 @@ mod tests {
 #[cfg(test)]
 mod tests_non_nixl {
     use super::*;
+    use std::time::Duration;
 
     fn assert_invalid_argument_in_chain(error: &(dyn std::error::Error + 'static)) {
         let mut current = Some(error);
@@ -1168,10 +1181,40 @@ mod tests_non_nixl {
             .build()
             .into();
         let passed = media_input_error(IMAGE_DECODE_FAILED, host_fault);
+        let passed = image_fetch_error(passed);
         let dynamo_error = passed
             .downcast_ref::<DynamoError>()
             .expect("classified error passes through");
         assert_eq!(dynamo_error.error_type(), ErrorType::Internal);
+    }
+
+    #[tokio::test]
+    async fn image_fetch_errors_are_bad_requests_with_safe_recovery_message() {
+        let mut server = mockito::Server::new_async().await;
+        let client = reqwest::Client::new();
+        for status in [403, 404] {
+            let origin = server
+                .mock("GET", "/image?token=SECRET")
+                .with_status(status)
+                .with_body("private origin response")
+                .create_async()
+                .await;
+            let url = format!("{}/image?token=SECRET", server.url())
+                .parse()
+                .unwrap();
+            let error = EncodedMediaData::from_url(&url, &client)
+                .await
+                .expect_err("origin refused the image");
+            let error = image_fetch_error(error);
+            let error = error.downcast_ref::<DynamoError>().unwrap();
+            assert_eq!(error.error_type(), ErrorType::InvalidArgument);
+            let public = error.public_message().unwrap();
+            assert!(public.starts_with(&format!("Image download returned HTTP {status}.")));
+            assert!(public.contains("resend the image data before retrying"));
+            assert!(!public.contains("SECRET"));
+            assert!(!public.contains("private origin response"));
+            origin.assert_async().await;
+        }
     }
 
     #[rstest::rstest]
@@ -1206,7 +1249,7 @@ mod tests_non_nixl {
         let error = EncodedMediaData::from_url(&url, &client)
             .await
             .expect_err("injected resolver error must prevent the fetch");
-        let error = media_input_error(IMAGE_FETCH_FAILED, MediaFetcher::map_fetch_error(error));
+        let error = media_input_error(IMAGE_FETCH_FAILED, map_fetch_error(error));
         let classified = error.downcast_ref::<DynamoError>().unwrap();
         assert_eq!(classified.error_type(), expected);
         assert!(!classified.public_message().unwrap().contains("secret"));
@@ -1219,7 +1262,7 @@ mod tests_non_nixl {
         // element. Matroska resync finds Info, then returns EIO on premature EOF.
         let bytes =
             b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x00\x15\x49\xa9\x66\x8c\x2a\xd7\xb1\x88\x00";
-        let decoder = super::super::decoders::video::VideoDecoder::default();
+        let decoder = dynamo_model_card::media_config::VideoDecoder::default();
         let error = decoder
             .decode(EncodedMediaData::from_bytes(bytes.to_vec()))
             .expect_err("truncated WebM must fail to decode");
@@ -1302,6 +1345,30 @@ mod tests_non_nixl {
                 .to_string()
                 .contains("Direct IP access is not allowed")
         );
+    }
+
+    #[test]
+    fn test_remote_urls_blocked_when_disabled() {
+        let fetcher = MediaFetcher {
+            allow_direct_ip: true,
+            allow_direct_port: true,
+            allow_private_ips: true,
+            allow_remote_urls: false,
+            ..Default::default()
+        };
+
+        for raw in [
+            "https://example.com/image.jpg",
+            "http://example.com/image.jpg",
+        ] {
+            let url = url::Url::parse(raw).unwrap();
+            let error = fetcher.check_if_url_allowed(&url).unwrap_err();
+            assert_invalid_argument_in_chain(error.as_ref());
+            assert!(error.to_string().contains("DYN_MM_ALLOW_REMOTE_URLS=0"));
+        }
+
+        let data_url = url::Url::parse("data:image/png;base64,dGVzdA==").unwrap();
+        assert!(fetcher.check_if_url_allowed(&data_url).is_ok());
     }
 
     #[test]
@@ -1442,19 +1509,6 @@ mod tests_non_nixl {
     }
 
     #[test]
-    fn test_internal_access_defaults() {
-        let f = MediaFetcher::with_internal_access(false);
-        assert!(!f.allow_private_ips);
-        assert!(!f.allow_direct_ip);
-        assert!(!f.allow_direct_port);
-
-        let f = MediaFetcher::with_internal_access(true);
-        assert!(f.allow_private_ips);
-        assert!(f.allow_direct_ip);
-        assert!(f.allow_direct_port);
-    }
-
-    #[test]
     fn test_hostname_blocklist_strips_trailing_dot() {
         // FQDN form with a trailing dot must still match the blocklist;
         // `metadata.google.internal.` resolves to the same host as
@@ -1533,7 +1587,7 @@ mod tests_non_nixl {
             .expect_err("redirect to loopback must be rejected");
         source_task.await.unwrap();
 
-        let error = MediaFetcher::map_fetch_error(error.into());
+        let error = map_fetch_error(error.into());
         assert_invalid_argument_in_chain(error.as_ref());
         assert!(
             tokio::time::timeout(Duration::from_millis(50), target.accept())
@@ -1578,7 +1632,7 @@ mod tests_non_nixl {
         source_task.abort();
         assert!(source_task.await.unwrap_err().is_cancelled());
 
-        let error = MediaFetcher::map_fetch_error(error.into());
+        let error = map_fetch_error(error.into());
         assert_invalid_argument_in_chain(error.as_ref());
     }
 
@@ -1604,8 +1658,8 @@ mod tests_non_nixl {
             .await
             .expect_err("closed test port must reject the connection");
 
-        let error = MediaFetcher::map_fetch_error(error.into());
-        assert!(!MediaFetcher::is_policy_rejection(&error));
+        let error = map_fetch_error(error.into());
+        assert!(!is_policy_rejection(&error));
     }
 
     #[tokio::test]
@@ -1634,5 +1688,82 @@ mod tests_non_nixl {
                 .is_err(),
             "DNS-filtered target unexpectedly received a connection"
         );
+    }
+
+    /// A modality the loader cannot decode is the client's fault: `InvalidArgument`
+    /// (HTTP 400) with a fixed public message, not an unclassified 500.
+    #[tokio::test]
+    async fn test_unsupported_media_is_invalid_argument() {
+        // No decoders at all. Without `media-ffmpeg` the video case hits the
+        // missing-feature arm; with it, the missing-video-decoder arm.
+        let media_decoder = MediaDecoder {
+            image: None,
+            #[cfg(feature = "media-ffmpeg")]
+            video: None,
+            ..Default::default()
+        };
+        // These arms return before NIXL registration, so an agent without the UCX
+        // backend suffices; `MediaLoader::new` needs UCX, which some hosts lack.
+        let nixl_agent = match NixlAgent::new("media-loader-unsupported-test") {
+            Ok(agent) => agent,
+            Err(e) => {
+                println!(
+                    "test test_unsupported_media_is_invalid_argument ... ignored (NIXL not available: {e})"
+                );
+                return;
+            }
+        };
+        let media_fetcher = MediaFetcher::default();
+        let loader = MediaLoader {
+            media_decoder,
+            http_client: media_fetcher.build_http_client().unwrap(),
+            media_fetcher,
+            nixl_agent,
+            cache: None,
+        };
+
+        // The branches fail before any fetch, so the URLs are never read.
+        let cases = [
+            (
+                serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}),
+                IMAGE_UNSUPPORTED,
+            ),
+            (
+                serde_json::json!({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}),
+                VIDEO_UNSUPPORTED,
+            ),
+            (
+                serde_json::json!({"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64,AAAA"}}),
+                AUDIO_UNSUPPORTED,
+            ),
+            (
+                serde_json::json!({"type": "text", "text": "not media"}),
+                MEDIA_UNSUPPORTED,
+            ),
+        ];
+
+        for (part, expected) in cases {
+            let content_part: ChatCompletionRequestUserMessageContentPart =
+                serde_json::from_value(part.clone()).unwrap();
+            let error = loader
+                .fetch_and_decode_media_part(&content_part, None)
+                .await
+                .expect_err("unsupported media must be rejected");
+            let dynamo_error = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<DynamoError>())
+                .unwrap_or_else(|| panic!("{part}: unclassified error: {error:#}"));
+            assert_eq!(
+                dynamo_error.error_type(),
+                ErrorType::InvalidArgument,
+                "{part}: {error:#}"
+            );
+            assert_eq!(dynamo_error.public_message(), Some(expected), "{part}");
+            // The operator-facing cause stays in the internal message.
+            assert!(
+                dynamo_error.message().starts_with(&format!("{expected}: ")),
+                "{part}: {error:#}"
+            );
+        }
     }
 }

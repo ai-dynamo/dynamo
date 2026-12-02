@@ -16,19 +16,27 @@ import logging
 import math
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Optional
 
-from aisimulate_core.sdk import ForwardPassPerfModelConfig
+from aisim_core.datasets import prepare_execution_profile
+from aisim_core.sdk import ForwardPassPerfModelConfig
 
+from dynamo.common.ais_perf_model import engine_perf_config
 from dynamo.common.forward_pass_metrics import (
     FPM_VERSION,
     ForwardPassMetrics,
     QueuedRequestMetrics,
     ScheduledRequestMetrics,
 )
-from dynamo.planner.config.planner_config import PlannerConfig
-from dynamo.planner.core.perf_model.base import _clamp_kv_hit_rate
+from dynamo.planner.config.planner_config import (
+    AISPerfModelSpec,
+    PlannerConfig,
+    ais_perf_model_role_config,
+)
 from dynamo.planner.core.perf_model.engine_query import (
+    AggPrefillWorkload,
     AISCoreEnginePerfModel,
     EngineCapacityRequest,
     EnginePerfLimits,
@@ -44,6 +52,22 @@ _ENGINE_MODEL_INIT_EXCEPTIONS = (ImportError, RuntimeError)
 DEFAULT_MAX_NUM_BATCHED_TOKENS = 8192
 DEFAULT_MAX_NUM_SEQS = 512
 DEFAULT_MAX_KV_TOKENS = 2_000_000
+
+# Upper bound on the applied KV hit rate discount. A full 1.0 reading would
+# zero out queued/avg prefill tokens and could mask a genuine backlog; cap
+# at 0.95 so the planner always sees *some* work ahead.
+_MAX_KV_HIT_RATE_DISCOUNT = 0.95
+
+
+def _clamp_kv_hit_rate(kv_hit_rate: Optional[float]) -> float:
+    """Clamp a raw hit rate into the usable discount range.
+
+    Returns 0.0 for ``None`` / NaN (no discount), otherwise clamps into
+    ``[0.0, _MAX_KV_HIT_RATE_DISCOUNT]``.
+    """
+    if kv_hit_rate is None or math.isnan(kv_hit_rate):
+        return 0.0
+    return max(0.0, min(_MAX_KV_HIT_RATE_DISCOUNT, float(kv_hit_rate)))
 
 
 @dataclass(frozen=True)
@@ -78,6 +102,10 @@ class _MovingAverage:
             self._sum -= self._values.pop(0)
 
     @property
+    def has_samples(self) -> bool:
+        return bool(self._values)
+
+    @property
     def value(self) -> float:
         if not self._values:
             return 0.0
@@ -102,12 +130,26 @@ class PlannerEnginePerfModel:
         self._capabilities = capabilities
         self._engine_model: Optional[AISCoreEnginePerfModel] = None
         self._engine_model_key: Optional[tuple[Any, ...]] = None
+        # Keep prepared inputs alive across limit changes and model rebuilds.
+        self._profile_directory: Optional[TemporaryDirectory] = None
+        self._profile_source: Optional[tuple[str, str]] = None
+        self._profile_config: Optional[dict[str, Any]] = None
+        # The config or list of configs the resolved entry was read from: the
+        # files it names are read once, and again only when the value changes.
+        self._written_perf_model: Any = None
+        self._resolved_perf_model: Optional[dict[str, Any]] = None
         # Retained history is canonical; pending marks that the active engine
         # model has not successfully consumed the complete history.
         self._pending_iterations: list[list[ForwardPassMetrics]] = []
         self._retained_iterations: list[list[ForwardPassMetrics]] = []
         self._avg_isl = _MovingAverage(config.max_num_fpm_samples)
         self._avg_decode_length = _MovingAverage(config.max_num_fpm_samples)
+        # Keep live workload state across AIS estimator rebuilds.
+        self._agg_prefill_workload = (
+            AggPrefillWorkload(config.max_num_fpm_samples)
+            if worker_type == "aggregated"
+            else None
+        )
 
         self._init_engine_model()
 
@@ -142,6 +184,7 @@ class PlannerEnginePerfModel:
                 limits=limits,
                 max_observations=self._config.max_num_fpm_samples,
                 attention_dp_size=self._attention_dp_size() or 1,
+                prefill_workload=self._agg_prefill_workload,
             )
             diagnostics = self._engine_diagnostics()
             logger.info(
@@ -237,6 +280,47 @@ class PlannerEnginePerfModel:
             "max_kv_tokens": max_kv_tokens,
         }
 
+    def _configured_role(self) -> dict[str, Any]:
+        spec = self._config.ais_perf_model
+        if spec is None:
+            raise ValueError("AIS role configuration is absent")
+        if not isinstance(spec, AISPerfModelSpec):
+            if self._written_perf_model != spec:
+                # What a source named with `from` gives is checked here for
+                # the first time; a config without `from` was checked when
+                # the Planner config was loaded.
+                self._resolved_perf_model = ais_perf_model_role_config(
+                    self._worker_type, engine_perf_config(spec, self._worker_type)
+                )
+                self._written_perf_model = deepcopy(spec)
+            if self._resolved_perf_model is None:
+                raise RuntimeError("AIS perf model entry was not resolved")
+            return self._resolved_perf_model
+        source = spec.dataset_profiles.get(self._worker_type)
+        if source is None:
+            return spec.roles[self._worker_type]
+        key = (source.root, source.manifest)
+        if key != self._profile_source:
+            directory = TemporaryDirectory(prefix="dynamo-ais-profile-")
+            try:
+                prepared = prepare_execution_profile(
+                    Path(source.root),
+                    source.manifest,
+                    Path(directory.name) / "prepared",
+                )
+                normalized = ais_perf_model_role_config(self._worker_type, prepared)
+            except BaseException:
+                directory.cleanup()
+                raise
+            if self._profile_directory is not None:
+                self._profile_directory.cleanup()
+            self._profile_directory = directory
+            self._profile_source = key
+            self._profile_config = normalized
+        if self._profile_config is None:
+            raise RuntimeError("AIS dataset profile was not prepared")
+        return self._profile_config
+
     def _build_ais_config(self) -> dict[str, Any]:
         spec = self._config.ais_perf_model
         if spec is None:
@@ -253,7 +337,7 @@ class PlannerEnginePerfModel:
                 )
             )
         else:
-            config = deepcopy(spec.roles[self._worker_type])
+            config = deepcopy(self._configured_role())
         if self._capabilities is not None:
             block_size = self._capabilities.kv_cache_block_size
             if block_size is not None:
@@ -314,7 +398,7 @@ class PlannerEnginePerfModel:
         spec = self._config.ais_perf_model
         if spec is None:
             return None
-        return spec.roles[self._worker_type]["attention_dp"]
+        return self._configured_role()["attention_dp"]
 
     # ------------------------------------------------------------------
     # Observation and bootstrap
@@ -330,14 +414,26 @@ class PlannerEnginePerfModel:
                 self._observe_for_next_request(fpm)
         if not valid:
             return
-        self._tune(self._iteration_groups(valid, for_query=False))
+        iterations = self._iteration_groups(valid, for_query=False)
+        if self._agg_prefill_workload is not None:
+            self._agg_prefill_workload.observe_iterations(
+                iterations, attention_dp_size=self._attention_dp_size() or 1
+            )
+        self._tune(iterations)
+        if (
+            self._engine_model is not None
+            and self._worker_type == "aggregated"
+            and self._config.load_agg_itl_estimate == "expected"
+        ):
+            self._engine_model.observe_load_tick(iterations)
 
     def load_benchmark_fpms(self, fpms: list[ForwardPassMetrics]) -> None:
         valid = [fpm for fpm in fpms if self._is_supported_fpm(fpm)]
         if not valid:
             return
+        # Benchmark prefill sizes calibrate engine cost, not the live workload.
         for fpm in valid:
-            self._observe_for_next_request(fpm)
+            self._observe_decode_length(fpm.scheduled_requests)
         self._tune(self._iteration_groups_from_list(valid))
 
     def _observe_for_next_request(self, fpm: ForwardPassMetrics) -> None:
@@ -348,6 +444,9 @@ class PlannerEnginePerfModel:
             )
         else:
             self._avg_isl.add_after_first_nonzero(0.0)
+        self._observe_decode_length(scheduled)
+
+    def _observe_decode_length(self, scheduled: ScheduledRequestMetrics) -> None:
         if scheduled.num_decode_requests > 0:
             self._avg_decode_length.add_after_first_nonzero(
                 scheduled.sum_decode_kv_tokens / scheduled.num_decode_requests
@@ -375,7 +474,7 @@ class PlannerEnginePerfModel:
         spec = self._config.ais_perf_model
         if spec is None:
             return default
-        controls = spec.roles[self._worker_type].get("estimator_config", {})
+        controls = self._configured_role().get("estimator_config", {})
         return max(
             controls.get(estimator, {})
             .get("sampling", {})
@@ -493,6 +592,8 @@ class PlannerEnginePerfModel:
         """
         if self._engine_model is None:
             return None
+        if add_next_request and not self.has_live_prefill:
+            return None
 
         scale = 1.0 - _clamp_kv_hit_rate(kv_hit_rate)
         fpms = [
@@ -521,8 +622,12 @@ class PlannerEnginePerfModel:
         include_queued_decode: bool = True,
         include_queued_prefill_as_kv: bool = False,
         add_next_request: bool = True,
+        expected: bool = False,
     ) -> Optional[float]:
         """Estimate next-request ITL in seconds from scheduled decode work.
+
+        ``expected`` (aggregated only) asks for the mean decode-pass duration
+        instead of a pass that carries a typical prefill.
 
         AIS query failures are treated as unavailable estimates so load
         scaling can skip the current tick.
@@ -541,7 +646,12 @@ class PlannerEnginePerfModel:
             for fpm in metrics_by_rank
         ]
         try:
-            result = self._engine_model.get_scheduled_decode_itl(fpms)
+            if expected and self._worker_type == "aggregated":
+                result = self._engine_model.get_scheduled_decode_itl(
+                    fpms, expected=True, prefill_share_scale=decode_scale
+                )
+            else:
+                result = self._engine_model.get_scheduled_decode_itl(fpms)
         except _ENGINE_MODEL_EXCEPTIONS as e:
             logger.warning("AIS scheduled decode estimate failed: %s", e)
             return None
@@ -620,6 +730,11 @@ class PlannerEnginePerfModel:
     @property
     def min_observations(self) -> int:
         return self._config.load_min_observations
+
+    @property
+    def has_live_prefill(self) -> bool:
+        """Whether live FPMs have supplied a next-request prefill estimate."""
+        return self._avg_isl.has_samples
 
     @property
     def avg_isl(self) -> float:

@@ -24,6 +24,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/common"
 	consts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	componentdeployment "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/component"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	lpx "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
@@ -77,7 +78,7 @@ func (r *graphReconciler) resolveWorkloads(
 		}
 		workloads[groupName] = workload
 
-		plan, err := workload.PlanNodeLocalMaterialization(dynamo.PCSNameForLPX(deployment))
+		plan, err := workload.PlanNodeLocalMaterialization(dynamo.PCSNameForLPX(deployment), dgd.GetComponentByName(workload.ServingComponentName()))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -103,7 +104,7 @@ func (r *graphReconciler) resolveWorkloads(
 }
 
 // renderPodCliqueSet composes resolved workloads into one Grove envelope with
-// runtime ConfigMaps and, for Kubernetes discovery, serving Services.
+// serving Services for Kubernetes discovery.
 // Inputs must be non-nil except existingPCS, which is nil during creation.
 // Workloads must contain every component group.
 // Plans must have finalized names and use the same keys as workloads.
@@ -133,10 +134,13 @@ func (r *graphReconciler) renderPodCliqueSet(
 			return nil, nil, err
 		}
 
-		// Discovery selects only this workload's conductor; all auxiliary roles stay private.
+		// Discovery selects only this workload's serving role; all auxiliary roles stay private.
 		serving := plan.ConductorTemplate
 		if serving == "" {
 			serving = plan.CyborgTemplate
+		}
+		if serving == "" {
+			serving = plan.Agents[len(plan.Agents)-1].TemplateName
 		}
 		for _, clique := range rendered.Cliques {
 			if token := deployment.Annotations[dynamo.LPXRestartAnnotation]; token != "" {
@@ -155,12 +159,11 @@ func (r *graphReconciler) renderPodCliqueSet(
 		// Keep workload templates in canonical component order.
 		pcs.Spec.Template.Cliques = append(pcs.Spec.Template.Cliques, rendered.Cliques...)
 		pcs.Spec.Template.PodCliqueScalingGroupConfigs = append(pcs.Spec.Template.PodCliqueScalingGroupConfigs, rendered.ScalingGroup)
-		resources = append(resources, rendered.Resources...)
 
 		// Kubernetes discovery exposes only this workload's serving role within its PCS.
 		if commoncontroller.IsK8sDiscoveryEnabled(r.config.Discovery.Backend, dgd.Annotations) {
 			component := dgd.GetComponentByName(workload.ServingComponentName())
-			service, err := dynamo.GenerateComponentService(dynamo.ComponentServiceParams{
+			service, err := componentdeployment.RenderService(componentdeployment.ServiceParams{
 				ServiceName: plan.ResourcePrefix + "-serve", Namespace: deployment.Namespace,
 				ComponentType: string(component.ComponentType), ComponentName: component.ComponentName,
 				DynamoNamespace: dgd.GetDynamoNamespaceForComponent(component), IsK8sDiscovery: true,
@@ -323,20 +326,19 @@ func (r *graphReconciler) stampClientIdentity(ctx context.Context, dgd *v1beta1.
 		if slices.ContainsFunc(spec.Volumes, func(v corev1.Volume) bool { return v.Name == identityVolume }) {
 			return fmt.Errorf("LPX agent template %s already defines volume %q, which the operator adds", clique.Name, identityVolume)
 		}
-		spec.Volumes = append(spec.Volumes, corev1.Volume{Name: identityVolume, VolumeSource: corev1.VolumeSource{
-			Projected: &corev1.ProjectedVolumeSource{DefaultMode: ptr.To(int32(0o440)), Sources: []corev1.VolumeProjection{
+		spec.Volumes = append(spec.Volumes, corev1.Volume{Name: identityVolume,
+			Projected: &corev1.ProjectedVolumeSource{DefaultMode: new(int32(0o440)), Sources: []corev1.VolumeProjection{
 				{Secret: &corev1.SecretProjection{
-					LocalObjectReference: corev1.LocalObjectReference{Name: name},
-					Items:                []corev1.KeyToPath{{Key: "client.pem", Path: "client.pem"}, {Key: "client.key", Path: "client.key"}},
+					Name:  name,
+					Items: []corev1.KeyToPath{{Key: "client.pem", Path: "client.pem"}, {Key: "client.key", Path: "client.key"}},
 				}},
 				// Optional, so Pods start where the platform has not published it.
 				{Secret: &corev1.SecretProjection{
-					LocalObjectReference: corev1.LocalObjectReference{Name: "lpx-server-ca"},
-					Items:                []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.pem"}},
-					Optional:             ptr.To(true),
+					Name:     "lpx-server-ca",
+					Items:    []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.pem"}},
+					Optional: new(true),
 				}},
-			}},
-		}})
+			}}})
 		// Only the agent's main runtime authenticates to LPUD; a missing main must fail, never mount nowhere.
 		container := common.FindContainerByName(spec.Containers, consts.MainContainerName)
 		if container == nil {
@@ -385,10 +387,10 @@ func newClientIdentitySecret(namespace, name string) (*corev1.Secret, error) {
 		return nil, err
 	}
 	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
-		Type:       corev1.SecretTypeOpaque,
+		Name: name, Namespace: namespace,
+		Type: corev1.SecretTypeOpaque,
 		// The key is never rewritten, so nobody may swap it in place either.
-		Immutable: ptr.To(true),
+		Immutable: new(true),
 		Data: map[string][]byte{
 			"client.pem": pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}),
 			"client.key": pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),

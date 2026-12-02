@@ -20,34 +20,41 @@
 
 mod anthropic;
 mod batch_proxy;
+mod decision_lifecycle;
+mod image_edits;
+mod image_omission;
 pub mod metadata;
 mod openai;
-mod write_timeout;
+mod transcriptions;
 
 pub mod busy_threshold;
 pub mod disconnect;
-pub mod error;
+pub(crate) mod error;
+pub mod format_generate;
 pub mod frontend_extension;
-pub mod generate;
+
 pub mod health;
 pub mod metrics;
 pub mod openapi_docs;
 pub mod realtime;
+pub mod response_headers;
+pub mod router_policy;
 pub mod service_v2;
-pub mod sglang_generate;
+pub mod systemone;
 mod worker_metrics;
 
 pub use axum;
 pub use frontend_extension::{
     FrontendExtensionContext, FrontendRouteExtension, FrontendRouteSet,
-    validate_extension_route_path,
+    validate_extension_route_method, validate_extension_route_path,
 };
-pub use metrics::Metrics;
 
-use crate::{
-    preprocessor::OpenAIPreprocessor,
-    protocols::openai::{ParsingOptions, chat_completions::NvCreateChatCompletionRequest},
+use crate::preprocessor::OpenAIPreprocessor;
+use dynamo_frontend_protocols::openai::{
+    ParsingOptions,
+    chat_completions::{NvCreateChatCompletionRequest, is_thinking_control_key},
 };
+use dynamo_model_card::frontend_config::ChatTemplateDefaults;
 
 use dynamo_protocols::types::ChatCompletionToolChoiceOption;
 use dynamo_runtime::error::DynamoError;
@@ -58,7 +65,7 @@ fn apply_request_tool_call_parsing_options(
     request: &NvCreateChatCompletionRequest,
 ) -> Result<ParsingOptions, DynamoError> {
     let unified_family =
-        crate::protocols::openai::chat_completions::unified_parser::selected_batch_family(
+        dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_batch_family(
             parsing_options.tool_call_parser.as_deref(),
             parsing_options.reasoning_parser.as_deref(),
         );
@@ -87,8 +94,11 @@ fn apply_request_tool_call_parsing_options(
         .response_format
         .as_ref()
         .is_some_and(|format| !matches!(format, dynamo_protocols::types::ResponseFormat::Text));
-    let uses_structural_tag = crate::preprocessor::structural_tag::structural_tag_decision(
-        parsing_options.tool_call_parser.as_deref(),
+    let mut uses_structural_tag = crate::preprocessor::structural_tag::structural_tag_decision(
+        (
+            parsing_options.tool_call_parser.as_deref(),
+            parsing_options.reasoning_parser.as_deref(),
+        ),
         &converted_tool_choice,
         &converted_tools,
         request.inner.parallel_tool_calls,
@@ -97,11 +107,40 @@ fn apply_request_tool_call_parsing_options(
         parsing_options.exclude_tools_when_tool_choice_none,
     )?
     .is_required();
+    let is_forced_tool_choice = matches!(
+        tool_choice,
+        ChatCompletionToolChoiceOption::Required | ChatCompletionToolChoiceOption::Named(_)
+    );
+    if !uses_structural_tag
+        && !is_forced_tool_choice
+        && has_structured_output
+        && !crate::preprocessor::tool_choice::has_explicit_guided_decoding(request)
+        && let Some((parser_name, _)) =
+            crate::preprocessor::structural_tag::SelectedStructuralTagBuilder::for_unified_parser(
+                parsing_options.tool_call_parser.as_deref(),
+                parsing_options.reasoning_parser.as_deref(),
+            )
+    {
+        let reasoning_boundary = if parsing_options.backend_defers_structured_output_reasoning {
+            crate::preprocessor::structural_tag::ResolvedReasoningBoundary::Backend
+        } else {
+            crate::preprocessor::structural_tag::ResolvedReasoningBoundary::StructuralTag
+        };
+        if crate::preprocessor::tool_choice::uses_standalone_structured_output_tag(
+            parser_name,
+            !parsing_options.reasoning_disabled,
+            reasoning_boundary,
+            structural_tag_config.is_some(),
+        ) {
+            uses_structural_tag = true;
+        }
+    }
     let guided_tool_constraint =
         crate::preprocessor::tool_choice::guided_tool_constraint_with_effective_tools(
             request,
             parsing_options.tool_call_parser.as_deref(),
             parsing_options.reasoning_parser.as_deref(),
+            unified_family,
             uses_structural_tag,
             effective_tools.as_ref(),
         )?;
@@ -111,16 +150,53 @@ fn apply_request_tool_call_parsing_options(
         .with_tools(converted_tools))
 }
 
+/// Layer the frontend's default chat template kwargs under the request's own. The chat
+/// handlers call this before they resolve thinking controls, so every later reader sees
+/// the merged request.
+pub fn apply_chat_template_defaults(
+    defaults: &ChatTemplateDefaults,
+    request: &mut NvCreateChatCompletionRequest,
+) {
+    let Some(defaults) = defaults.default_chat_template_kwargs() else {
+        return;
+    };
+    // As in vLLM `merge_kwargs`: a null or "auto" request value leaves the key unset.
+    if let Some(args) = request.chat_template_args.as_mut() {
+        args.retain(|_, value| !(value.is_null() || value.as_str() == Some("auto")));
+    }
+    // The thinking keys are dialects of one control, so a request control in any
+    // dialect replaces all of them.
+    let request_controls_thinking = request.thinking.is_some()
+        || request.inner.reasoning_effort.is_some()
+        || request
+            .chat_template_args
+            .as_ref()
+            .is_some_and(|args| args.keys().any(|key| is_thinking_control_key(key)));
+    let mut defaults = defaults
+        .iter()
+        .filter(|(key, _)| !(request_controls_thinking && is_thinking_control_key(key)))
+        .peekable();
+    if defaults.peek().is_none() {
+        return;
+    }
+    let args = request
+        .chat_template_args
+        .get_or_insert_with(Default::default);
+    for (key, value) in defaults {
+        args.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocols::openai::GuidedToolConstraint;
+    use dynamo_frontend_protocols::openai::GuidedToolConstraint;
     use serde_json::{Value, json};
 
     #[test]
     fn raw_batch_reasoning_policy_respects_deployment_default_and_client_override() {
-        let mut options =
-            ParsingOptions::new(Some("gemma4".to_string()), Some("gemma4".to_string()));
+        // Reasoning selector only: the Gemma 4 tool-call parser keeps reasoning on.
+        let mut options = ParsingOptions::new(None, Some("gemma4".to_string()));
         options.default_thinking_mode = Some("enabled".to_string());
         assert!(
             !apply_request_tool_call_parsing_options(options.clone(), &request(json!("auto")))
@@ -134,6 +210,41 @@ mod tests {
                 .unwrap()
                 .reasoning_disabled
         );
+    }
+
+    #[test]
+    fn frontend_thinking_default_reaches_reasoning_policy() {
+        // Kimi K2.5 reasons unless the request or a default turns thinking off.
+        let options = ParsingOptions::new(None, Some("kimi_k25".to_string()));
+        let reasoning_disabled = |defaults: &ChatTemplateDefaults, kwargs: Value| {
+            let mut req = request(json!("auto"));
+            req.chat_template_args = serde_json::from_value(kwargs).unwrap();
+            apply_chat_template_defaults(defaults, &mut req);
+            req.normalize_reasoning_template_args().unwrap();
+            apply_request_tool_call_parsing_options(options.clone(), &req)
+                .unwrap()
+                .reasoning_disabled
+        };
+        let mut defaults = ChatTemplateDefaults::default();
+        assert!(!reasoning_disabled(&defaults, Value::Null));
+        defaults.set_default_chat_template_kwargs(
+            json!({"enable_thinking": false}).as_object().cloned(),
+        );
+        assert!(reasoning_disabled(&defaults, Value::Null));
+        for unset in [Value::Null, json!("auto")] {
+            assert!(reasoning_disabled(
+                &defaults,
+                json!({"enable_thinking": unset})
+            ));
+            assert!(reasoning_disabled(
+                &defaults,
+                json!({"reasoning_effort": unset})
+            ));
+        }
+        assert!(!reasoning_disabled(
+            &defaults,
+            json!({"enable_thinking": true})
+        ));
     }
 
     #[test]
@@ -188,7 +299,6 @@ mod tests {
 
     #[test]
     fn unified_request_controls_use_canonical_family_for_each_selector_shape() {
-        use crate::protocols::openai::chat_completions::unified_parser;
         if crate::test_utils::run_isolated(
             concat!(
                 module_path!(),
@@ -201,8 +311,8 @@ mod tests {
         ) {
             return;
         }
-        for selector in unified_parser::FAMILY_NAMES.iter() {
-            let family = unified_parser::canonical_family(selector).unwrap();
+        for selector in dynamo_model_card::parser_family::FAMILY_NAMES.iter() {
+            let family = dynamo_model_card::parser_family::canonical_family(selector).unwrap();
             for (tool, reasoning) in [
                 (Some(*selector), None),
                 (None, Some(*selector)),
@@ -217,16 +327,72 @@ mod tests {
                     let result = apply_request_tool_call_parsing_options(options, &req).unwrap();
                     assert_eq!(
                         result.reasoning_disabled,
-                        if family == "gemma4" {
-                            thinking != Some(true)
-                        } else {
-                            thinking == Some(false)
+                        match family {
+                            "gpt_oss" => false,
+                            "glm47" => false,
+                            "beam" => false,
+                            // Kept on with the Gemma 4 tool-call parser.
+                            "gemma4" => thinking != Some(true) && tool.is_none(),
+                            // Spark's template has no reasoning-off mode; keep parsing
+                            // its private channel even when thinking=false is requested.
+                            "muse_spark" => false,
+                            "mistral_4" => false,
+                            _ => thinking == Some(false),
                         },
                         "{selector} {tool:?} {reasoning:?} {thinking:?}"
                     );
                 }
             }
         }
+    }
+
+    // A non-streaming forced choice on the Unified mistral_4 family must re-read
+    // the aggregated native output, not hand it to the guided-JSON reader.
+    #[tokio::test]
+    async fn unified_mistral_forced_choices_batch_native_calls() {
+        use dynamo_frontend_protocols::openai::chat_completions::aggregator::DeltaAggregator;
+        use dynamo_runtime::protocols::annotated::Annotated;
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::unified_mistral_forced_choices_batch_native_calls"
+            ),
+            &[],
+        ) {
+            return;
+        }
+        let raw =
+            r#"[THINK]need the weather[/THINK][TOOL_CALLS]get_weather[ARGS]{"location":"Paris"}"#;
+        let options = apply_request_tool_call_parsing_options(
+            ParsingOptions::new(Some("mistral".into()), Some("mistral".into())),
+            &request(json!({"type": "function", "function": {"name": "get_weather"}})),
+        )
+        .unwrap();
+        assert_eq!(options.guided_tool_constraint, GuidedToolConstraint::None);
+        let chunk = serde_json::from_value(json!({"id":"test", "object":"chat.completion.chunk",
+            "created":0, "model":"test", "choices":[{"index":0,
+            "delta":{"content":raw}, "finish_reason":"stop"}]}))
+        .unwrap();
+
+        let result = DeltaAggregator::apply(
+            futures::stream::iter([Annotated::from_data(chunk)]),
+            options,
+        )
+        .await
+        .unwrap();
+
+        let choice = &result.inner.choices[0];
+        assert_eq!(
+            choice.message.reasoning_content.as_deref(),
+            Some("need the weather")
+        );
+        let calls = choice.message.tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].function.arguments).unwrap(),
+            json!({"location": "Paris"})
+        );
     }
 
     #[test]
@@ -434,6 +600,105 @@ mod tests {
         );
     }
 
+    #[test]
+    fn harmony_v1_ignores_advertised_structural_tags_when_reconstructing_tool_constraints() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::harmony_v1_ignores_advertised_structural_tags_when_reconstructing_tool_constraints"
+            ),
+            &[(
+                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
+                "1",
+            )],
+        ) {
+            return;
+        }
+        for parser in ["harmony", "gpt_oss"] {
+            for (choice, expected) in [
+                (json!("auto"), GuidedToolConstraint::None),
+                (json!("none"), GuidedToolConstraint::None),
+                (json!("required"), GuidedToolConstraint::GuidedJsonRequired),
+                (
+                    json!({"type":"function","function":{"name":"get_weather"}}),
+                    GuidedToolConstraint::GuidedJsonNamed {
+                        tool_name: "get_weather".to_string(),
+                    },
+                ),
+            ] {
+                let options = ParsingOptions {
+                    tool_call_parser: Some(parser.to_string()),
+                    structural_tag: Some(Default::default()),
+                    ..Default::default()
+                };
+                let result =
+                    apply_request_tool_call_parsing_options(options, &request(choice)).unwrap();
+                assert_eq!(result.guided_tool_constraint, expected, "{parser}");
+            }
+        }
+    }
+
+    #[test]
+    fn gpt_oss_v2_reconstructs_required_parallel_arrays_separately_from_native_calls() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::gpt_oss_v2_reconstructs_required_parallel_arrays_separately_from_native_calls"
+            ),
+            &[(
+                dynamo_runtime::config::environment_names::llm::DYN_PARSER_VERSION,
+                "2",
+            )],
+        ) {
+            return;
+        }
+        for parser in ["harmony", "gpt_oss"] {
+            for (choice, parallel, expected) in [
+                (
+                    json!("required"),
+                    None,
+                    GuidedToolConstraint::GuidedJsonRequired,
+                ),
+                (
+                    json!("required"),
+                    Some(true),
+                    GuidedToolConstraint::GuidedJsonRequired,
+                ),
+                (
+                    json!("required"),
+                    Some(false),
+                    GuidedToolConstraint::StructuralTag,
+                ),
+                (
+                    json!("auto"),
+                    Some(true),
+                    GuidedToolConstraint::StructuralTag,
+                ),
+                (
+                    json!({"type":"function","function":{"name":"get_weather"}}),
+                    None,
+                    GuidedToolConstraint::StructuralTag,
+                ),
+            ] {
+                let options = ParsingOptions {
+                    tool_call_parser: Some(parser.to_string()),
+                    structural_tag: Some(dynamo_model_card::local_model::runtime_config::StructuralTagConfig {
+                        scope: dynamo_model_card::local_model::runtime_config::StructuralTagScope::Always,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let mut request = request(choice);
+                request.inner.parallel_tool_calls = parallel;
+                let result = apply_request_tool_call_parsing_options(options, &request).unwrap();
+                assert_eq!(
+                    result.guided_tool_constraint, expected,
+                    "{parser} {parallel:?}"
+                );
+            }
+        }
+    }
+
     // The low-level ParsingOptions default remains conservative. Regular
     // workers explicitly publish the deployment-facing On/Always policy;
     // native sidecars without an operator configuration retain optional tags OFF.
@@ -453,6 +718,75 @@ mod tests {
     }
 
     #[test]
+    fn kimi_k3_standalone_response_format_reconstructs_structural_tag_on_non_gating_backend() {
+        let req: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "answer"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "schema": {"type": "object", "properties": {"a": {"type": "integer"}}}
+                }
+            }
+        }))
+        .expect("request must deserialize");
+
+        let non_gating = ParsingOptions {
+            tool_call_parser: Some("kimi_k3".to_string()),
+            reasoning_parser: Some("kimi_k3".to_string()),
+            structural_tag: Some(Default::default()),
+            backend_defers_structured_output_reasoning: false,
+            ..Default::default()
+        };
+        let result = apply_request_tool_call_parsing_options(non_gating, &req).unwrap();
+        assert!(result.suppress_tool_calls);
+        assert!(result.structured_response);
+        assert_eq!(
+            result.guided_tool_constraint,
+            GuidedToolConstraint::StructuralTag
+        );
+        assert!(result.guided_tool_constraint.frames_structured_answer());
+
+        let tags_disabled = ParsingOptions {
+            tool_call_parser: Some("kimi_k3".to_string()),
+            reasoning_parser: Some("kimi_k3".to_string()),
+            structural_tag: None,
+            backend_defers_structured_output_reasoning: false,
+            ..Default::default()
+        };
+        let result = apply_request_tool_call_parsing_options(tags_disabled, &req).unwrap();
+        assert_eq!(result.guided_tool_constraint, GuidedToolConstraint::None);
+
+        let gating = ParsingOptions {
+            tool_call_parser: Some("kimi_k3".to_string()),
+            reasoning_parser: Some("kimi_k3".to_string()),
+            structural_tag: Some(Default::default()),
+            backend_defers_structured_output_reasoning: true,
+            ..Default::default()
+        };
+        let result = apply_request_tool_call_parsing_options(gating, &req).unwrap();
+        assert_eq!(result.guided_tool_constraint, GuidedToolConstraint::None);
+
+        let mut no_think_req = req.clone();
+        no_think_req.chat_template_args = Some(
+            [("thinking".to_string(), json!(false))]
+                .into_iter()
+                .collect(),
+        );
+        let non_gating = ParsingOptions {
+            tool_call_parser: Some("kimi_k3".to_string()),
+            reasoning_parser: Some("kimi_k3".to_string()),
+            structural_tag: Some(Default::default()),
+            backend_defers_structured_output_reasoning: false,
+            ..Default::default()
+        };
+        let result = apply_request_tool_call_parsing_options(non_gating, &no_think_req).unwrap();
+        assert!(result.reasoning_disabled);
+        assert_eq!(result.guided_tool_constraint, GuidedToolConstraint::None);
+    }
+
+    #[test]
     fn tools_with_structured_output_are_classified_as_structural_tag() {
         let mut request = request(json!("auto"));
         request.inner.response_format = Some(
@@ -465,7 +799,7 @@ mod tests {
             }))
             .expect("response_format must deserialize"),
         );
-        let config = crate::local_model::runtime_config::StructuralTagConfig {
+        let config = dynamo_model_card::local_model::runtime_config::StructuralTagConfig {
             allow_tool_calls_with_structured_output: true,
             ..Default::default()
         };
@@ -766,6 +1100,8 @@ pub enum OpenApiRouteKind {
     Completions,
     Embeddings,
     Responses,
+    Decisions,
+    SystemOne,
 }
 
 /// Documentation for a route, with optional handler-specific schema metadata.
@@ -812,5 +1148,102 @@ impl RouteDoc {
     /// Return the registered URL path, including any operator override.
     pub fn path(&self) -> &str {
         &self.path
+    }
+}
+
+#[cfg(test)]
+mod chat_template_defaults_tests {
+    use super::*;
+
+    fn template_defaults(kwargs: serde_json::Value) -> ChatTemplateDefaults {
+        let mut defaults = ChatTemplateDefaults::default();
+        defaults.set_default_chat_template_kwargs(kwargs.as_object().cloned());
+        defaults
+    }
+
+    fn request(extra: serde_json::Value) -> NvCreateChatCompletionRequest {
+        let mut body = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn chat_template_defaults_layers_defaults_under_request_kwargs() {
+        let defaults = template_defaults(
+            serde_json::json!({"clear_thinking": false, "preserve_thinking": true}),
+        );
+        let mut req = request(serde_json::json!({
+            "chat_template_kwargs": {"preserve_thinking": false}
+        }));
+        apply_chat_template_defaults(&defaults, &mut req);
+        assert_eq!(
+            serde_json::to_value(req.chat_template_args).unwrap(),
+            serde_json::json!({"clear_thinking": false, "preserve_thinking": false})
+        );
+
+        let mut req = request(serde_json::json!({}));
+        apply_chat_template_defaults(&ChatTemplateDefaults::default(), &mut req);
+        assert!(req.chat_template_args.is_none());
+    }
+
+    #[test]
+    fn chat_template_defaults_thinking_defaults_yield_to_request_thinking_controls() {
+        let defaults = template_defaults(
+            serde_json::json!({"enable_thinking": false, "clear_thinking": false}),
+        );
+
+        let mut req = request(serde_json::json!({}));
+        apply_chat_template_defaults(&defaults, &mut req);
+        req.normalize_reasoning_template_args().unwrap();
+        let args = req.chat_template_args.unwrap();
+        assert_eq!(args.get("enable_thinking"), Some(&serde_json::json!(false)));
+        assert_eq!(args.get("thinking"), Some(&serde_json::json!(false)));
+
+        let mut req = request(serde_json::json!({"reasoning_effort": "high"}));
+        apply_chat_template_defaults(&defaults, &mut req);
+        req.normalize_reasoning_template_args().unwrap();
+        let args = req.chat_template_args.unwrap();
+        assert_eq!(args.get("enable_thinking"), Some(&serde_json::json!(true)));
+        assert_eq!(args.get("clear_thinking"), Some(&serde_json::json!(false)));
+    }
+
+    #[test]
+    fn chat_template_defaults_treats_null_and_auto_request_values_as_unset() {
+        let defaults = template_defaults(
+            serde_json::json!({"enable_thinking": false, "clear_thinking": false}),
+        );
+        for unset in [serde_json::Value::Null, serde_json::json!("auto")] {
+            let mut req = request(serde_json::json!({
+                "chat_template_kwargs": {"enable_thinking": unset, "reasoning_effort": unset, "x": unset}
+            }));
+            apply_chat_template_defaults(&defaults, &mut req);
+            assert_eq!(
+                serde_json::to_value(req.chat_template_args).unwrap(),
+                serde_json::json!({"enable_thinking": false, "clear_thinking": false})
+            );
+        }
+
+        let mut req = request(serde_json::json!({
+            "chat_template_kwargs": {"enable_thinking": true}
+        }));
+        apply_chat_template_defaults(&defaults, &mut req);
+        assert_eq!(
+            serde_json::to_value(req.chat_template_args).unwrap(),
+            serde_json::json!({"enable_thinking": true, "clear_thinking": false})
+        );
+
+        let mut req = request(serde_json::json!({
+            "chat_template_kwargs": {"enable_thinking": null}
+        }));
+        apply_chat_template_defaults(&ChatTemplateDefaults::default(), &mut req);
+        assert_eq!(
+            serde_json::to_value(req.chat_template_args).unwrap(),
+            serde_json::json!({"enable_thinking": null})
+        );
     }
 }
