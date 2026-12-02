@@ -427,12 +427,16 @@ history from completed held-out replies. Each mode trains and scores with the
 same history setting. The no-history mode supplies no session key in either
 phase.
 
-The scorer reports token MAE and the classifier's priority order for requests
-with overlapping waits for first output within the same episode and model. It
-reports strict inversions, ties, and correct orderings separately, plus the
-transition between those outcomes for each pair across the two modes. The
-overlap uses API timestamps as an offline proxy for competition. Queue TTFT and
-actual throughput require a serving experiment.
+The scorer reports token MAE across all 35,173 held-out requests in the pinned
+trace, including 31,376 main-strand requests and 3,797 subagent requests. Priority
+scoring requires two overlapping waits for first output within the same episode
+and model. Usable first-output timestamps occur on 31,150 main-strand requests,
+so all 33,621 priority pairs come from the main strand.
+
+The scorer reports strict inversions, ties, and correct orderings, plus the
+transition for each pair across the two modes. The overlap uses API timestamps
+as an offline proxy for competition. Queue TTFT and actual throughput require a
+serving experiment.
 
 On Linux, each mode reports thread CPU P50 and P99 for the predictor and its
 completion-feedback call, plus final process RSS and lifetime peak RSS. The CPU
