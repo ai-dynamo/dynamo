@@ -1,3 +1,7 @@
+# lib/llm
+
+`dynamo-llm` is the Dynamo frontend crate: it owns the OpenAI, Anthropic, System One, and `/generate` HTTP routes (`http`), the KServe gRPC service (`grpc`), the engine/input entrypoints (`entrypoint`), and the frontend serving-load publisher (`frontend_load`).
+
 # Protocol Field Handling
 
 Before changing request or response fields, validation, preprocessing, backend translation, or
@@ -20,7 +24,7 @@ configuration retains the set while any of its workers remain; a mismatched
 newcomer receives no traffic and must not remove healthy serving state.
 Equivalent serving behavior or supported wire representations do not grant a
 separate exemption from checksum equality. See
-[`src/discovery/AGENTS.md`](src/discovery/AGENTS.md) for the admission and
+[`lib/discovery/src/AGENTS.md`](../discovery/src/AGENTS.md) for the admission and
 succession contract. N-3 and older combinations are unsupported unless a
 narrower temporary exception is explicitly documented.
 

@@ -33,14 +33,14 @@ use super::openai::{
     preprocessed_context_from_headers,
 };
 use super::{RouteDoc, service_v2};
-use crate::generate_format::{
-    Bound, ClientError, ClientRequest, ErrorPhase, GenerateExchange, Opened, SharedFormat, Worker,
-};
 use dynamo_frontend_protocols::Annotated;
 use dynamo_frontend_protocols::request_state::migration::RequestContinuation;
 use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 use dynamo_frontend_protocols::response_merge::PREFILL_OUTPUT_ANNOTATION;
 use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
+use dynamo_generate_format::{
+    Bound, ClientError, ClientRequest, ErrorPhase, GenerateExchange, Opened, SharedFormat, Worker,
+};
 use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
 use dynamo_http_server::request::get_body_limit;
 use dynamo_metrics::request::{
@@ -82,7 +82,7 @@ struct GenerateRoute {
 }
 
 fn canonical_generate_models(
-    manager: &crate::discovery::ModelManager,
+    manager: &dynamo_discovery::ModelManager,
     models: Vec<String>,
 ) -> Vec<String> {
     models
@@ -132,7 +132,7 @@ fn stream_error(
     format: &SharedFormat,
     error: &(dyn std::error::Error + 'static),
 ) -> (ErrorType, String) {
-    let crate::generate_format::WorkerError {
+    let dynamo_generate_format::WorkerError {
         kind: error_type,
         status,
         message,
@@ -316,7 +316,7 @@ async fn handler(
         .as_ref()
         .ok()
         .map(|model| state.manager().metric_model_for(model))
-        .unwrap_or(crate::discovery::UNKNOWN_METRIC_MODEL);
+        .unwrap_or(dynamo_discovery::UNKNOWN_METRIC_MODEL);
     let tracker = Arc::new(RequestTracker::new());
     tracker.record_isl(input_tokens, None);
     let dispatch_span = tracing::info_span!(
@@ -376,7 +376,7 @@ async fn handler(
         Ok(selection) => selection,
         Err(error) => {
             let status = match error {
-                crate::discovery::ModelManagerError::ModelUnavailable(_) => {
+                dynamo_discovery::ModelManagerError::ModelUnavailable(_) => {
                     StatusCode::SERVICE_UNAVAILABLE
                 }
                 _ => StatusCode::NOT_FOUND,
@@ -545,7 +545,7 @@ impl Dispatch {
         let stream = match generate_result {
             Ok(stream) => stream,
             Err(error) => {
-                let crate::generate_format::WorkerError {
+                let dynamo_generate_format::WorkerError {
                     kind: mut error_type,
                     status,
                     message,
@@ -593,7 +593,7 @@ impl Dispatch {
                     Json(response).into_response()
                 }
                 Some(Err(error)) => {
-                    let crate::generate_format::WorkerError {
+                    let dynamo_generate_format::WorkerError {
                         kind: error_type,
                         status,
                         message,
