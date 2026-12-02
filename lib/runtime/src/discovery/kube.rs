@@ -230,17 +230,32 @@ impl KubeDiscoveryClient {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to create Kubernetes client: {}", e))?;
 
-        // In container mode, delete any stale CR from a previous incarnation of this container.
-        // In failover pods, the pod stays alive when a container crashes and restarts,
-        // so the old CR persists. Deleting it ensures the daemon doesn't see stale data.
-        // In pod mode this is unnecessary — pod restart creates a new pod (and new CR name).
-        if pod_info.mode == KubeDiscoveryMode::Container {
+        // Delete any CR that a previous process of this Pod or container left behind. A
+        // container that restarts in place keeps its Pod, so the old CR persists, and a Pod
+        // that is not ready no longer removes the worker from discovery. Until this process
+        // registers, the worker must not be discovered with the records of the process that
+        // died: its address is gone, its KV cache is empty, and its model card may differ.
+        // Consumers see the worker leave now and join again when it registers.
+        {
             let cr_api: Api<DynamoWorkerMetadata> =
                 Api::namespaced(kube_client.clone(), &pod_info.pod_namespace);
             match cr_api.delete(&cr_name, &DeleteParams::default()).await {
                 Ok(_) => tracing::info!("Deleted stale CR: {}", cr_name),
                 Err(kube::Error::Api(err_resp)) if err_resp.code == 404 => {
                     tracing::debug!("No stale CR to delete: {}", cr_name);
+                }
+                // Pod mode ran without this cleanup before, and a process that only reads
+                // worker metadata, such as a frontend with read-only access, may not delete
+                // it. Such a process starts as it did: a CR that stays is rewritten in place
+                // when the process registers.
+                Err(e) if pod_info.mode == KubeDiscoveryMode::Pod => {
+                    let forbidden =
+                        matches!(&e, kube::Error::Api(err_resp) if err_resp.code == 403);
+                    if forbidden {
+                        tracing::debug!("Not allowed to delete a stale CR '{}': {}", cr_name, e);
+                    } else {
+                        tracing::warn!("Failed to clear stale CR '{}': {}", cr_name, e);
+                    }
                 }
                 Err(e) => {
                     panic!(

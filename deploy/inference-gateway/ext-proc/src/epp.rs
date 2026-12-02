@@ -998,6 +998,24 @@ async fn fetch_preprocessor_from_discovery(
 ) -> Result<DiscoveredModelBootstrap> {
     let discovery = drt.discovery();
     let instances = discovery.list(DiscoveryQuery::AllModels).await?;
+    // A worker publishes its model card before it can serve, for example while its Pod waits
+    // behind a readiness gate. The routers are bound to the namespace of the chosen card, so
+    // a card counts only when its worker has a ready endpoint. A generation that is still
+    // gated is then not chosen while another one serves.
+    let ready_endpoints: HashSet<(String, String, String, u64)> = discovery
+        .list(DiscoveryQuery::AllEndpoints)
+        .await?
+        .into_iter()
+        .filter_map(|instance| match instance {
+            DiscoveryInstance::Endpoint(endpoint) if endpoint.ready => Some((
+                endpoint.namespace,
+                endpoint.component,
+                endpoint.endpoint,
+                endpoint.instance_id,
+            )),
+            _ => None,
+        })
+        .collect();
 
     let mut model_card: Option<(ModelDeploymentCard, String)> = None;
 
@@ -1020,8 +1038,23 @@ async fn fetch_preprocessor_from_discovery(
     );
 
     for instance in instances {
-        if let DiscoveryInstance::Model { namespace, .. } = &instance {
+        if let DiscoveryInstance::Model {
+            namespace,
+            component,
+            endpoint,
+            instance_id,
+            ..
+        } = &instance
+        {
             if !namespace_filter.matches_with_prefix_mode(namespace, namespace_prefix_mode) {
+                continue;
+            }
+            if !ready_endpoints.contains(&(
+                namespace.clone(),
+                component.clone(),
+                endpoint.clone(),
+                *instance_id,
+            )) {
                 continue;
             }
 
@@ -1936,6 +1969,87 @@ mod tests {
                 "nvidia.com/dynamo-namespace=default-foo,nvidia.com/dynamo-component-class=worker"
             );
         }
+    }
+
+    /// During a rollout, the new generation registers behind its readiness gate while the old
+    /// one serves. An EPP that starts then binds its routers to the generation that serves.
+    #[tokio::test]
+    async fn bootstrap_skips_a_generation_whose_workers_are_not_ready() {
+        use dynamo_runtime::component::TransportType;
+        use dynamo_runtime::discovery::DiscoverySpec;
+        use dynamo_runtime::distributed::DistributedConfig;
+
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let card = ModelDeploymentCard::load_from_disk(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../lib/llm/tests/data/sample-models/TinyLlama_v1.1"
+            ),
+            None,
+        )
+        .unwrap();
+        let filter = NamespaceFilter::Prefix("default-foo".into());
+        let bootstrap = || {
+            fetch_preprocessor_from_discovery(&drt, &filter, NamespacePrefixMode::WorkerGeneration)
+        };
+
+        // The new generation is registered and gated: its endpoint is not ready.
+        let gated = drt
+            .namespace("default-foo-0000aaaa")
+            .unwrap()
+            .component("backend")
+            .unwrap()
+            .endpoint("generate");
+        let gated_id = gated.id();
+        drt.discovery()
+            .register(DiscoverySpec::Endpoint {
+                namespace: gated_id.namespace.clone(),
+                component: gated_id.component.clone(),
+                endpoint: gated_id.name.clone(),
+                transport: TransportType::Tcp("127.0.0.1:8000".to_string()),
+                device_type: None,
+                request_plane_codec: None,
+                ready: false,
+            })
+            .await
+            .unwrap();
+        dynamo_model_card::local_model::register_model_card(&gated, &card)
+            .await
+            .unwrap();
+        // Alone, it gives the EPP nothing to bind to.
+        let error = bootstrap()
+            .await
+            .err()
+            .expect("a gated generation was chosen");
+        assert!(
+            error
+                .to_string()
+                .contains("No model found in namespace scope"),
+            "{error:#}"
+        );
+
+        // The generation that serves is chosen, whatever the order of the listing.
+        let serving = drt
+            .namespace("default-foo-ffff9999")
+            .unwrap()
+            .component("backend")
+            .unwrap()
+            .endpoint("generate");
+        serving.register_endpoint_instance().await.unwrap();
+        dynamo_model_card::local_model::register_model_card(&serving, &card)
+            .await
+            .unwrap();
+        for _ in 0..8 {
+            assert_eq!(
+                bootstrap().await.unwrap().actual_namespace,
+                "default-foo-ffff9999"
+            );
+        }
+
+        runtime.shutdown();
     }
 
     #[tokio::test]

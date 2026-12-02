@@ -440,6 +440,9 @@ async fn list_workers(state: &RlDiscoveryState) -> anyhow::Result<Vec<RlWorkerIn
             )
         })
         .filter(|endpoint| endpoint.endpoint == config.rl_endpoint)
+        // A worker whose Pod is not ready is discovered too, for example behind a readiness
+        // gate. The listing is of the workers that serve, so it is neither listed nor probed.
+        .filter(|endpoint| endpoint.ready)
         .filter(|endpoint| {
             config
                 .component_filter
@@ -1057,6 +1060,43 @@ mod tests {
         .await;
         generation.shutdown().await.unwrap();
         sibling.shutdown().await.unwrap();
+    }
+
+    /// A worker that discovery lists as not ready, for example behind a readiness gate, is
+    /// neither listed nor probed. A ready worker next to it is.
+    #[tokio::test]
+    async fn list_workers_leaves_out_a_worker_that_is_not_ready() {
+        use dynamo_runtime::component::TransportType;
+        use dynamo_runtime::discovery::DiscoverySpec;
+
+        let distributed = test_runtime().await;
+        distributed
+            .discovery()
+            .register(DiscoverySpec::Endpoint {
+                namespace: "ns".to_string(),
+                component: "gated".to_string(),
+                endpoint: "rl".to_string(),
+                // Nothing listens here: a probe of this worker would report an error.
+                transport: TransportType::Tcp("127.0.0.1:9".to_string()),
+                device_type: None,
+                request_plane_codec: None,
+                ready: false,
+            })
+            .await
+            .expect("register the gated endpoint");
+        let state = discovery_state(&distributed, NamespaceFilter::Exact("ns".to_string()));
+        let workers = list_workers(&state).await.expect("list");
+        assert!(workers.is_empty(), "unexpected workers: {workers:?}");
+
+        let started = start_rl_endpoint(&distributed, "ns").await;
+        let workers = list_workers(&state).await.expect("list");
+        let components: Vec<_> = workers
+            .iter()
+            .map(|worker| worker.component.as_str())
+            .collect();
+        assert_eq!(components, ["backend"]);
+
+        started.shutdown().await.expect("endpoint shutdown");
     }
 
     #[tokio::test]

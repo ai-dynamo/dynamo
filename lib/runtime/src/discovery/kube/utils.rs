@@ -99,7 +99,8 @@ pub fn hash_container_name(pod_name: &str, container_name: &str) -> u64 {
 /// endpoint.
 ///
 /// An EndpointSlice lists a Pod of its Service whether or not the Pod is ready, so an endpoint
-/// that is not ready is returned too, with `ready == false`.
+/// that is not ready is returned too, with `ready == false`. An endpoint is ready when its
+/// `ready` condition is true and it is neither marked as not serving nor as terminating.
 ///
 /// Skips endpoints without a pod UID in `target_ref.uid` — never falls back to name-only
 /// identity, which could match a new Pod incarnation to a previous one's metadata.
@@ -107,11 +108,13 @@ pub(super) fn extract_endpoint_info(slice: &EndpointSlice) -> Vec<(u64, String, 
     let mut result = Vec::new();
 
     for endpoint in &slice.endpoints {
-        let is_ready = endpoint
-            .conditions
-            .as_ref()
-            .and_then(|c| c.ready)
-            .unwrap_or(false);
+        // A Service with `publishNotReadyAddresses` forces `ready` to true, so `ready` alone
+        // would make a Pod routable that is not serving or is terminating. `serving` and
+        // `terminating` are not forced. A producer that omits them leaves `ready` to decide.
+        let conditions = endpoint.conditions.as_ref();
+        let is_ready = conditions.and_then(|c| c.ready).unwrap_or(false)
+            && conditions.and_then(|c| c.serving).unwrap_or(true)
+            && !conditions.and_then(|c| c.terminating).unwrap_or(false);
 
         let target_ref = match endpoint.target_ref.as_ref() {
             Some(r) => r,
@@ -142,7 +145,8 @@ pub(super) fn extract_endpoint_info(slice: &EndpointSlice) -> Vec<(u64, String, 
 }
 
 /// Extract (instance_id, cr_name, pod_uid, ready) tuples from a Pod, one for each container
-/// that has a status. `ready` is the container's own readiness.
+/// that has a status. `ready` is the container's own readiness. A Pod in a terminal phase
+/// lists nothing.
 ///
 /// Skips pods without `metadata.uid` — never falls back to name-only identity.
 pub(super) fn extract_containers(pod: &Pod) -> Vec<(u64, String, String, bool)> {
@@ -158,6 +162,13 @@ pub(super) fn extract_containers(pod: &Pod) -> Vec<(u64, String, String, bool)> 
             return vec![];
         }
     };
+
+    // A Pod that has failed or succeeded runs no container again. Its statuses stay while the
+    // Pod object is retained, for example after an eviction, and its CR with them.
+    let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+    if matches!(phase, Some("Failed" | "Succeeded")) {
+        return vec![];
+    }
 
     let container_statuses = match pod
         .status
@@ -326,6 +337,48 @@ mod tests {
         );
     }
 
+    /// A Service with `publishNotReadyAddresses` forces `ready` to true. An endpoint that is
+    /// not serving, or that is terminating, is still not ready for routing.
+    #[test]
+    fn extract_endpoint_info_reads_serving_and_terminating_under_a_forced_ready() {
+        use k8s_openapi::api::discovery::v1::EndpointConditions;
+
+        let with_conditions = |pod: &str, serving: Option<bool>, terminating: Option<bool>| {
+            let mut endpoint = endpoint(pod, Some("U"), Some(true));
+            endpoint.conditions = Some(EndpointConditions {
+                ready: Some(true),
+                serving,
+                terminating,
+            });
+            endpoint
+        };
+        let slice = EndpointSlice {
+            address_type: "IPv4".to_string(),
+            endpoints: vec![
+                with_conditions("gated", Some(false), Some(false)),
+                with_conditions("terminating", Some(true), Some(true)),
+                with_conditions("serving", Some(true), Some(false)),
+                // A producer that sets `ready` alone.
+                with_conditions("ready-only", None, None),
+            ],
+            ..Default::default()
+        };
+
+        let readiness: Vec<(String, bool)> = extract_endpoint_info(&slice)
+            .into_iter()
+            .map(|(_, pod, _, ready)| (pod, ready))
+            .collect();
+        assert_eq!(
+            readiness,
+            vec![
+                ("gated".to_string(), false),
+                ("terminating".to_string(), false),
+                ("serving".to_string(), true),
+                ("ready-only".to_string(), true),
+            ]
+        );
+    }
+
     #[test]
     fn extract_containers_lists_containers_that_are_not_ready() {
         use k8s_openapi::api::core::v1::{ContainerStatus, PodStatus};
@@ -361,6 +414,17 @@ mod tests {
             extract_containers(&pod),
             vec![listed("engine-0", true), listed("engine-1", false)]
         );
+
+        // A Pod in a terminal phase keeps its container statuses while the object is retained,
+        // as after an eviction. Its containers never run again, so nothing is listed.
+        for phase in ["Failed", "Succeeded"] {
+            let mut terminal = pod.clone();
+            terminal.status.as_mut().unwrap().phase = Some(phase.to_string());
+            assert!(extract_containers(&terminal).is_empty(), "{phase}");
+        }
+        let mut running = pod.clone();
+        running.status.as_mut().unwrap().phase = Some("Running".to_string());
+        assert_eq!(extract_containers(&running).len(), 2);
     }
 
     #[test]
