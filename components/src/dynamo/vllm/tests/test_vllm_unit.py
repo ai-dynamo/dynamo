@@ -140,36 +140,31 @@ def test_kv_event_block_size_falls_back_to_cache_config():
     assert get_configured_kv_event_block_size(vllm_config) == 16
 
 
-def test_kv_event_block_size_override_unset_is_noop(monkeypatch):
-    from dynamo.vllm.cache_info import (
-        KV_EVENT_BLOCK_SIZE_OVERRIDE_ENV,
-        apply_kv_event_block_size_override,
-    )
+def test_kv_event_block_size_override_unset_is_noop():
+    from dynamo.vllm.cache_info import resolve_kv_event_block_size
 
-    monkeypatch.delenv(KV_EVENT_BLOCK_SIZE_OVERRIDE_ENV, raising=False)
-    assert apply_kv_event_block_size_override(16384) == 16384
+    assert resolve_kv_event_block_size(16384, None) == 16384
 
 
-def test_kv_event_block_size_override_applies_divisor(monkeypatch):
-    from dynamo.vllm.cache_info import (
-        KV_EVENT_BLOCK_SIZE_OVERRIDE_ENV,
-        apply_kv_event_block_size_override,
-    )
+def test_kv_event_block_size_override_applies_divisor():
+    from dynamo.vllm.cache_info import resolve_kv_event_block_size
 
-    monkeypatch.setenv(KV_EVENT_BLOCK_SIZE_OVERRIDE_ENV, "128")
-    assert apply_kv_event_block_size_override(16384) == 128
+    assert resolve_kv_event_block_size(16384, 128) == 128
 
 
-@pytest.mark.parametrize("value", ["abc", "0", "-128", "100"])
-def test_kv_event_block_size_override_rejects_invalid(monkeypatch, value):
-    from dynamo.vllm.cache_info import (
-        KV_EVENT_BLOCK_SIZE_OVERRIDE_ENV,
-        apply_kv_event_block_size_override,
-    )
+def test_kv_event_block_size_override_rejects_non_divisor():
+    from dynamo.vllm.cache_info import resolve_kv_event_block_size
 
-    monkeypatch.setenv(KV_EVENT_BLOCK_SIZE_OVERRIDE_ENV, value)
-    with pytest.raises(ValueError):
-        apply_kv_event_block_size_override(16384)
+    with pytest.raises(ValueError, match="must divide"):
+        resolve_kv_event_block_size(16384, 100)
+
+
+@pytest.mark.parametrize("value", [0, -128])
+def test_kv_event_block_size_rejects_non_positive(mock_vllm_cli, value):
+    mock_vllm_cli(model="Qwen/Qwen3-0.6B", kv_event_block_size=value)
+
+    with pytest.raises(ValueError, match="at least 1"):
+        parse_args()
 
 
 def test_custom_jinja_template_invalid_path(mock_vllm_cli):

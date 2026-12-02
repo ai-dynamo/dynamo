@@ -1933,7 +1933,9 @@ class WorkerFactory:
                 factory,
                 fpm_worker_id=fpm_worker_id,
             )
-        await configure_kv_event_block_size(engine_client, vllm_config)
+        await configure_kv_event_block_size(
+            engine_client, vllm_config, config.kv_event_block_size
+        )
         _, dp_size = get_dp_range_for_worker(vllm_config)
         num_gpu_blocks = per_rank_kv_blocks(
             vllm_config.cache_config.num_gpu_blocks,
@@ -2593,7 +2595,9 @@ class WorkerFactory:
         lifecycle.vllm_config = vllm_config
         if snapshot_engine is not None:
             await _sync_fpm_worker_id(engine_client, vllm_config, fpm_worker_id)
-        await configure_kv_event_block_size(engine_client, vllm_config)
+        await configure_kv_event_block_size(
+            engine_client, vllm_config, config.kv_event_block_size
+        )
 
         # TODO Hack to get data, move this to registering in TBD
         _, dp_size = get_dp_range_for_worker(vllm_config)
@@ -2882,7 +2886,9 @@ class WorkerFactory:
         # on failure; from here on any exit shuts it down through the lifecycle.
         lifecycle.engine_client = engine_client
         lifecycle.vllm_config = vllm_config
-        await configure_kv_event_block_size(engine_client, vllm_config)
+        await configure_kv_event_block_size(
+            engine_client, vllm_config, config.kv_event_block_size
+        )
 
         _, dp_size = get_dp_range_for_worker(vllm_config)
         per_rank_num_gpu_blocks = per_rank_kv_blocks(

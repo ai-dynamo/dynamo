@@ -137,6 +137,19 @@ class DynamoVllmArgGroup(ArgGroup):
 
         add_argument(
             g,
+            flag_name="--kv-event-block-size",
+            env_var="DYN_VLLM_KV_EVENT_BLOCK_SIZE",
+            default=None,
+            arg_type=int,
+            help="Register the model card and publish KV events at this block size "
+            "instead of the engine's main-attention block size. Must be positive and "
+            "divide the engine block size. Useful on hybrid layouts, where the engine "
+            "block is much larger than its prefix-matching granularity. Only routing "
+            "metadata changes.",
+        )
+
+        add_argument(
+            g,
             flag_name="--artifact-router-profile",
             env_var="DYNAMO_ARTIFACT_ROUTER_PROFILE",
             default=None,
@@ -648,6 +661,7 @@ class DynamoVllmConfig(ConfigBase):
         None, str, DisaggregationMode
     ]  # None when not provided; resolved to enum in validate()
     artifact_router_profile: Optional[str] = None
+    kv_event_block_size: Optional[int] = None
     systemone_serial: bool = False
     use_vllm_tokenizer: bool
 
@@ -727,6 +741,7 @@ class DynamoVllmConfig(ConfigBase):
         _configured_artifact_router_profile(self.artifact_router_profile)
         _reject_removed_multimodal_env_vars()
         self._resolve_disaggregation_mode()
+        self._validate_kv_event_block_size()
         self._validate_systemone_serial()
         self._resolve_embedding_transfer_mode()
         self._validate_embedding_frontend_tokenization()
@@ -740,6 +755,10 @@ class DynamoVllmConfig(ConfigBase):
         self._load_explicit_benchmark_points()
         self._resolve_legacy_benchmark_sampling()
         self._validate_benchmark_sampling()
+
+    def _validate_kv_event_block_size(self) -> None:
+        if self.kv_event_block_size is not None and self.kv_event_block_size < 1:
+            raise ValueError("--kv-event-block-size must be at least 1.")
 
     def _validate_systemone_serial(self) -> None:
         if not self.systemone_serial:
