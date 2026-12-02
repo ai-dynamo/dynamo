@@ -44,7 +44,7 @@ use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_frontend_protocols::{
     nvext::SessionAffinityId,
     request_state::{
-        migration::owned_abort_error,
+        migration::{MigrationState, owned_abort_error},
         tracker::{RequestPhase, WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL},
     },
     worker::{FinishReason, llm_backend::LLMEngineOutput, timing::RoutingData},
@@ -364,6 +364,17 @@ impl RoutePlanSignals {
 impl RoutePlan {
     pub(super) fn cache_prefix(&self) -> Option<super::CachePrefix> {
         self.selection.cache_prefix
+    }
+
+    /// Release an undispatched decode booking while the request continues through prefill.
+    pub(super) async fn release_for_prefill(mut self, state: &mut Option<MigrationState>) {
+        if let Some(mut lifecycle) = self.selection.request_lifecycle.take() {
+            lifecycle.prepare_retry();
+            state
+                .get_or_insert_with(MigrationState::default)
+                .store_request_lifecycle(lifecycle);
+        }
+        self.abort(None).await;
     }
 
     #[cfg(test)]

@@ -513,9 +513,9 @@ impl
             .map_err(|message| anyhow::anyhow!("invalid session affinity context: {message}"))?;
 
         if self.conditional_disagg_policy.is_enabled() {
-            let conditional_request = context.map(|_| req);
+            let mut conditional_request = context.map(|_| req);
             match self
-                .plan_conditional_disagg_decode(&conditional_request, &request_id)
+                .plan_conditional_disagg_decode(&mut conditional_request, &request_id)
                 .await
             {
                 Ok(Some(decision)) => {
@@ -529,7 +529,6 @@ impl
                         "Conditional disagg routing to decode worker"
                     );
 
-                    let mut conditional_request = conditional_request;
                     conditional_request.ensure_tracker();
                     if let Some(ref tracker) = conditional_request.tracker {
                         let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
@@ -1643,7 +1642,7 @@ mod tests {
                 )]));
             }
             let decision = media_router
-                .plan_conditional_disagg_decode(&SingleIn::new(request), "media-routing")
+                .plan_conditional_disagg_decode(&mut SingleIn::new(request), "media-routing")
                 .await
                 .unwrap();
             assert_eq!(decision.is_some(), expect_bypass);

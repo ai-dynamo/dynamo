@@ -1589,21 +1589,24 @@ impl KvRouter {
         // Approximate overlap predicts reuse from routing decisions. It does not
         // provide residency evidence. The primary tier can include native host
         // reuse for backends whose events report a combined view (TensorRT-LLM).
-        let cache_prefix = (self.kv_router_config.use_kv_events
+        let cache_prefix = if self.kv_router_config.use_kv_events
             && !matches!(self.indexer, Indexer::None)
             && !self.indexer.records_routing_decisions()
-            && !needs_uncached_prefill)
-            .then(|| {
-                tiers.dp_device_blocks.iter().find_map(|&(rank, blocks)| {
-                    (rank == response.best_worker.dp_rank).then_some(CachePrefix {
-                        primary_blocks: blocks,
-                        // This is a worker-wide upper bound. It can only make a
-                        // primary-tier miss inconclusive, never authorize a bypass.
-                        possible_local_blocks: tiers.disk_blocks,
-                    })
+            && !needs_uncached_prefill
+        {
+            tiers
+                .dp_device_blocks
+                .binary_search_by_key(&response.best_worker.dp_rank, |&(rank, _)| rank)
+                .ok()
+                .map(|index| CachePrefix {
+                    primary_blocks: tiers.dp_device_blocks[index].1,
+                    // This is a worker-wide upper bound. It can only make a
+                    // primary-tier miss inconclusive, never authorize a bypass.
+                    possible_local_blocks: tiers.disk_blocks,
                 })
-            })
-            .flatten();
+        } else {
+            None
+        };
 
         // Routing metrics stay scoped to requests admitted by this call.
         if is_admitted_routing {

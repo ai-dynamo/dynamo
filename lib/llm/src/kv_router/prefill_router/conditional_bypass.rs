@@ -32,7 +32,7 @@ impl PrefillRouter {
     /// chooses local decode.
     pub(super) async fn plan_conditional_disagg_decode(
         &self,
-        request: &SingleIn<PreprocessedRequest>,
+        request: &mut SingleIn<PreprocessedRequest>,
         request_id: &str,
     ) -> Result<Option<ConditionalDisaggDecodeDecision>> {
         // Conditional disagg chooses a cache-hot decode worker, so it only
@@ -166,7 +166,7 @@ impl PrefillRouter {
             {
                 tracing::debug!(request_id, worker = ?plan.worker(),
                     "Media coverage changed during decode admission");
-                plan.abort(None).await;
+                plan.release_for_prefill(&mut request.migration_state).await;
                 return Ok(None);
             }
             return Ok(Some(ConditionalDisaggDecodeDecision {

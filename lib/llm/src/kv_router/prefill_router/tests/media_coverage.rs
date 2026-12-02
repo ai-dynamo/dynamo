@@ -5,11 +5,14 @@ use super::*;
 use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData, RouterEvent};
 use dynamo_kv_events::residency::StorageTier;
 use dynamo_kv_hashing::{
-    multimodal::{BlockExtraInfo, BlockMmObjectInfo, pad_value_for_mm_hash},
+    multimodal::{
+        BlockExtraInfo, BlockMmObjectInfo, mark_mm_hash_for_extra_key, pad_value_for_mm_hash,
+    },
     routing::{BlockHashOptions, compute_block_hash_for_seq},
 };
 use dynamo_kv_indexer::host::RoutingDecisionHashes;
 use dynamo_kv_indexer::testing::flush;
+use dynamo_kv_router::plugins::request_classifier::RequestClassifier;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_state_sync::indexer::{Indexer, test_util::store_event};
 use dynamo_worker_selection::host::{ConditionalDisaggDecisionInput, ConditionalDisaggPolicy};
@@ -164,6 +167,30 @@ async fn plans_media_bypass_for_the_actual_rank_and_indexed_prefix() {
             0,
             true,
         ),
+        (
+            "grouped frontend hashes",
+            Media::Pads(&[(1, 3)]),
+            1,
+            0,
+            0,
+            true,
+        ),
+        (
+            "vLLM routing hash marker",
+            Media::Pads(&[(1, 3)]),
+            1,
+            0,
+            0,
+            true,
+        ),
+        (
+            "invalid vLLM routing hash marker",
+            Media::Pads(&[(1, 3)]),
+            1,
+            0,
+            0,
+            false,
+        ),
         ("other DP rank is warm", Media::Blocks(&[1]), 1, 0, 0, false),
         ("host credit rounds up", Media::Blocks(&[1]), 1, 1, 0, false),
         ("disk credit rounds up", Media::Blocks(&[1]), 1, 0, 2, false),
@@ -204,6 +231,24 @@ async fn plans_media_bypass_for_the_actual_rank_and_indexed_prefix() {
         }
         if name == "media / prompt logprobs" {
             request.output_options.prompt_logprobs = Some(1);
+        }
+        match name {
+            "grouped frontend hashes" => {
+                request.extra_args = Some(serde_json::json!({
+                    "mm_hashes_by_modality": { "image": [format!("{:016x}{}", 200, "1".repeat(48))] }
+                }));
+            }
+            "vLLM routing hash marker" => {
+                request.extra_args = Some(serde_json::json!({
+                    "dynamo_mm_routing_hashes": [mark_mm_hash_for_extra_key(200)]
+                }));
+            }
+            "invalid vLLM routing hash marker" => {
+                request.extra_args = Some(serde_json::json!({
+                    "dynamo_mm_routing_hashes": [format!("{:016x}{}", 200, "1".repeat(48))]
+                }));
+            }
+            _ => {}
         }
         let hints = request.routing_mut();
         hints.decode_worker_id = Some(worker);
@@ -273,7 +318,7 @@ async fn plans_media_bypass_for_the_actual_rank_and_indexed_prefix() {
         }
         flush(indexer).await;
 
-        let request = SingleIn::new(request);
+        let mut request = SingleIn::new(request);
         if host_blocks + disk != 0 {
             let signals = host
                 .preview_kv_route(&request, RequestPhase::Decode)
@@ -283,7 +328,7 @@ async fn plans_media_bypass_for_the_actual_rank_and_indexed_prefix() {
             assert_eq!(signals.overlap_blocks, 2, "{name}");
         }
         let plan = router
-            .plan_conditional_disagg_decode(&request, name)
+            .plan_conditional_disagg_decode(&mut request, name)
             .await
             .unwrap();
         let bypass = plan.is_some();
@@ -315,9 +360,9 @@ async fn missing_cache_evidence_keeps_media_on_prefill_only_when_enabled() {
             ..Default::default()
         });
         assert!(router.decode_routing_host.set(host.clone()).is_ok());
-        let request = SingleIn::new(request_with_media(Media::Pads(&[(0, 3)]), 25));
+        let mut request = SingleIn::new(request_with_media(Media::Pads(&[(0, 3)]), 25));
         let plan = router
-            .plan_conditional_disagg_decode(&request, "unknown-cache")
+            .plan_conditional_disagg_decode(&mut request, "unknown-cache")
             .await
             .unwrap();
         let bypass = plan.is_some();
@@ -342,7 +387,7 @@ async fn predicted_overlap_does_not_prove_media_coverage() {
     let mut request = request_with_media(Media::Pads(&[(0, 3)]), 25);
     request.routing_mut().decode_worker_id = Some(worker);
     request.routing_mut().dp_rank = Some(1);
-    let request = SingleIn::new(request);
+    let mut request = SingleIn::new(request);
     let (tokens, _) = request.block_mm_routing_info();
     let hashes = compute_block_hash_for_seq(tokens, 16, BlockHashOptions::default());
     let indexer = host.kv_router().indexer();
@@ -368,7 +413,7 @@ async fn predicted_overlap_does_not_prove_media_coverage() {
     assert!(router.decode_routing_host.set(host).is_ok());
     assert!(
         router
-            .plan_conditional_disagg_decode(&request, "prediction")
+            .plan_conditional_disagg_decode(&mut request, "prediction")
             .await
             .unwrap()
             .is_none()
@@ -380,6 +425,10 @@ struct EvictDuringPolicy {
     host: Arc<RoutingHost>,
     worker: u64,
 }
+
+struct PassThroughClassifier;
+
+impl RequestClassifier for PassThroughClassifier {}
 
 #[async_trait]
 impl ConditionalDisaggPolicy for EvictDuringPolicy {
@@ -412,7 +461,10 @@ async fn admission_rechecks_media_after_the_previewed_prefix_is_evicted() {
     let mut request = request_with_media(Media::Pads(&[(0, 3)]), 25);
     request.routing_mut().decode_worker_id = Some(worker);
     request.routing_mut().dp_rank = Some(1);
-    let request = SingleIn::new(request);
+    let mut request = SingleIn::new(request);
+    host.kv_router()
+        .install_request_classifier(Box::new(PassThroughClassifier))
+        .unwrap();
     let (tokens, _) = request.block_mm_routing_info();
     let hashes = compute_block_hash_for_seq(tokens, 16, BlockHashOptions::default());
     let indexer = host.kv_router().indexer();
@@ -449,10 +501,19 @@ async fn admission_rechecks_media_after_the_previewed_prefix_is_evicted() {
     assert!(setup.decode_routing_host.set(host).is_ok());
     assert!(
         router
-            .plan_conditional_disagg_decode(&request, "eviction")
+            .plan_conditional_disagg_decode(&mut request, "eviction")
             .await
             .unwrap()
             .is_none()
+    );
+    assert!(
+        request
+            .migration_state
+            .as_ref()
+            .unwrap()
+            .take_request_lifecycle()
+            .is_some(),
+        "the normal prefill path must retain the logical decode classifier lifecycle"
     );
     runtime.shutdown();
 }

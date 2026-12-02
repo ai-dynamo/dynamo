@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
-use dynamo_kv_hashing::multimodal::pad_value_for_mm_hash;
+use dynamo_kv_hashing::multimodal::{pad_value_for_mm_hash, parse_mm_hash_from_extra_key};
 use serde_json::Value;
 
 use crate::kv_router::CachePrefix;
@@ -58,14 +58,15 @@ impl MediaRequirement {
         let native_features = extra
             .and_then(|args| args.pointer("/vllm_tito/features"))
             .is_some_and(|features| !features.is_null());
+        let marked_hashes = extra.and_then(|args| args.get("dynamo_mm_routing_hashes"));
         let hashes = extra.and_then(|args| {
-            args.get("dynamo_mm_routing_hashes")
-                .or_else(|| args.get("mm_hashes_by_modality"))
+            args.get("mm_hashes_by_modality")
                 .or_else(|| args.get("mm_hashes"))
         });
         let has_block_media = blocks.is_some_and(|blocks| blocks.iter().any(Option::is_some));
         if media_count == 0
             && !has_block_media
+            && marked_hashes.is_none()
             && hashes.is_none()
             && !native_features
             && request.encoder_result.is_none()
@@ -113,8 +114,18 @@ impl MediaRequirement {
             }
         }
 
-        if let Some(hashes) = hashes {
-            let Some(hashes) = read_hashes(hashes) else {
+        if let Some(hash_metadata) = marked_hashes.or(hashes) {
+            let hashes = if marked_hashes.is_some() {
+                hash_metadata.as_array().and_then(|hashes| {
+                    hashes
+                        .iter()
+                        .map(|hash| parse_mm_hash_from_extra_key(hash.as_str()?))
+                        .collect()
+                })
+            } else {
+                read_hashes(hash_metadata)
+            };
+            let Some(hashes) = hashes else {
                 return Self::Unknown;
             };
             if hashes.len() < media_count {
