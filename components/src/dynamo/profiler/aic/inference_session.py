@@ -798,8 +798,6 @@ class DisaggInferenceSession:
                         + decode_gpus * decode_num_worker
                     )
 
-                    # if num_gpu_set is empty, we don't have any constraint on the number of gpus
-                    # if num_gpu_set is not empty, we only consider the gpus that are in the set
                     if len(num_gpu_set) > 0 and num_gpu not in num_gpu_set:
                         continue
 
@@ -990,7 +988,6 @@ class DisaggInferenceSession:
         disagg_summary_df = pd.DataFrame(columns=common.ColumnsDisagg)
         disagg_summary.set_summary_df(disagg_summary_df)
 
-        # find prefill and decode workers
         prefill_summary_df = self.get_worker_candidates(
             model_path=model_path,
             model_config=prefill_model_config,

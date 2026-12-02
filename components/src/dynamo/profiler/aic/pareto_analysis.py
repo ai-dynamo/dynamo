@@ -425,7 +425,6 @@ def get_pareto_front(
     costs = working[[x_col, y_col]].values
     is_pareto_front = is_pareto(costs)
 
-    # Plot Pareto front
     pareto_front = df[is_pareto_front]
     return pareto_front.sort_values(by=x_col).reset_index(drop=True)
 

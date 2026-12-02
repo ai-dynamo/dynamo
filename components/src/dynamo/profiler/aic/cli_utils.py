@@ -148,7 +148,6 @@ def _merge_into_top_n(
     )
 
     df_merged_pareto_front = x_col = None
-    # Merge pareto fronts for plotting and recompute Pareto frontier
     if pareto_dfs:
         df_combined_pareto = pd.concat(pareto_dfs, ignore_index=True)
         ref_exp = next((name for name in retained_exps if name in pareto_x_axis), None)
