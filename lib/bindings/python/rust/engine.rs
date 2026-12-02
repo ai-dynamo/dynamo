@@ -4,6 +4,7 @@
 use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
+use dynamo_preprocessor::request_envelope::{RequestEnvelope, RequestScope};
 
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -20,7 +21,9 @@ use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
 
-use dynamo_llm::admission_gate::{AdmissionRequest, AdmissionResponse, WorkerAdmissionGate};
+use dynamo_backend_common::admission_gate::{
+    AdmissionRequest, AdmissionResponse, WorkerAdmissionGate,
+};
 use dynamo_runtime::dynamo_nvtx_keyed_range;
 use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
 use dynamo_runtime::logging::get_distributed_tracing_context;
@@ -219,10 +222,12 @@ impl PythonAsyncEngine {
     pub(crate) fn chat_engine(
         &self,
         runtime_config: dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
+        envelope: RequestEnvelope,
     ) -> PythonChatEngine {
         PythonChatEngine {
             engine: self.0.clone(),
             runtime_config: Arc::new(runtime_config),
+            envelope,
         }
     }
 
@@ -244,6 +249,7 @@ impl PythonAsyncEngine {
 pub(crate) struct PythonChatEngine {
     engine: PythonServerStreamingEngine,
     runtime_config: Arc<dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig>,
+    envelope: RequestEnvelope,
 }
 
 #[async_trait::async_trait]
@@ -259,9 +265,11 @@ impl
         request: SingleIn<NvCreateChatCompletionRequest>,
     ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
         let runtime_config = self.runtime_config.clone();
+        let request_scope = self.envelope.begin_chat(&request);
         generate_python_stream(
             &self.engine,
             request,
+            Some(request_scope),
             move |py, request| {
                 // Ordinary Chat Completions retain direct typed serialization.
                 if request.responses_tools.is_none() {
@@ -360,6 +368,7 @@ impl AsyncEngine<SingleIn<PythonPayload>, ManyOut<EncodedPythonResponse>, Error>
         let generate = generate_python_stream(
             &self.engine,
             request,
+            None,
             |_py, request| Ok(request.into_inner()),
             move |stream, ctx, request_id| {
                 encoded_python_response_stream(
@@ -441,6 +450,7 @@ where
         generate_python_stream(
             self,
             request,
+            None,
             |py, request| Ok(pythonize(py, &request)?.unbind()),
             buffered_typed_response_stream::<Resp>,
         )
@@ -451,6 +461,7 @@ where
 async fn generate_python_stream<Req, Resp, ToPythonInput, ForwardResponses>(
     engine: &PythonServerStreamingEngine,
     request: SingleIn<Req>,
+    request_scope: Option<RequestScope>,
     to_python_input: ToPythonInput,
     forward_responses: ForwardResponses,
 ) -> Result<ManyOut<Resp>, Error>
@@ -473,8 +484,7 @@ where
             Context::new(ctx.clone(), current_trace_context, None, metadata)
                 .with_session_affinity_from(&context)
                 .map_err(anyhow::Error::msg)?
-                .with_agent_context_from(&context)
-                .map_err(anyhow::Error::msg)?
+                .with_request_scope(request_scope)
                 .with_response_headers_from(&context),
         )
     } else {
