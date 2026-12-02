@@ -76,8 +76,7 @@ ENV_CATALOG: dict[str, dict[str, str]] = {
     "NCCL_SOCKET_IFNAME": {
         "group": "nccl",
         "disagg": "yes",
-        "why": "Control-plane NIC for NCCL bootstrap; a wrong guess stalls "
-        "rendezvous.",
+        "why": "Control-plane NIC for NCCL bootstrap; a wrong guess stalls rendezvous.",
     },
     "NCCL_IB_DISABLE": {
         "group": "nccl",
@@ -214,7 +213,7 @@ NODE_PROBES: list[tuple[str, list[str]]] = [
     ("ib-devices", ["ls", "/dev/infiniband"]),
     ("ibv-devinfo", ["ibv_devinfo", "-l"]),
     ("ib-link", ["ibstat"]),
-    ("gpudirect-peermem", ["sh", "-c", "lsmod | grep -E 'nvidia_peermem|nv_peer_mem'"]),
+    ("gpudirect-peermem", ["lsmod"]),
     ("gdrcopy", ["ls", "/dev/gdrdrv"]),
     ("gpu-topology", ["nvidia-smi", "topo", "-m"]),
 ]
@@ -238,7 +237,12 @@ def classify_node_probe(name: str, res: dict[str, Any]) -> Check:
     if name in {"ib-devices", "ibv-devinfo"}:
         return Check(name, "ok" if out else "warn", out[:200] or "no devices listed")
     if name == "gpudirect-peermem":
-        return Check(name, "ok" if out else "warn", out[:120] or "module not loaded")
+        match = re.search(r"^(?:nvidia_peermem|nv_peer_mem)\b.*$", out, re.MULTILINE)
+        return Check(
+            name,
+            "ok" if match else "warn",
+            match.group(0)[:120] if match else "module not loaded",
+        )
     if name == "gdrcopy":
         return Check(name, "ok", out[:120])
     return Check(name, "ok", out[:200])
@@ -277,16 +281,26 @@ def check_nixl(
             )
         ]
     prefix = exec_prefix(namespace, pod, container)
-    probe = run(
-        prefix
-        + [
-            "sh",
-            "-c",
-            "command -v nixlbench nixl_test 2>/dev/null; ls /usr/local/nixl 2>/dev/null",
+    found_items: list[str] = []
+    probe_rcs: list[int] = []
+    for label, probe_cmd in [
+        ("nixlbench", ["nixlbench", "--help"]),
+        ("nixl_test", ["nixl_test", "--help"]),
+        ("/usr/local/nixl", ["ls", "/usr/local/nixl"]),
+    ]:
+        res = run(prefix + probe_cmd)
+        probe_rcs.append(res["rc"])
+        if res["rc"] == 0:
+            found_items.append(label)
+    if all(rc == RETURNCODE_COMMAND_NOT_FOUND for rc in probe_rcs):
+        return [
+            Check(
+                "nixl",
+                "skipped",
+                "kubectl or NIXL probe binary not present in this environment",
+            )
         ]
-    )
-    found = (probe["out"] or "").strip()
-    if probe["rc"] == RETURNCODE_COMMAND_NOT_FOUND or not found:
+    if not found_items:
         return [
             Check(
                 "nixl:binary",
@@ -300,24 +314,37 @@ def check_nixl(
         Check(
             "nixl:binary",
             "ok",
-            f"found NIXL tooling: {found}. Run a pairwise transfer between a "
-            "prefill and decode pod to confirm the transport (see references).",
+            f"found NIXL tooling: {', '.join(found_items)}. Run a pairwise transfer "
+            "between a prefill and decode pod to confirm the transport (see references).",
         )
     ]
 
 
 def summarize(checks: list[Check]) -> dict[str, Any]:
     """Roll the checks up into a verdict on disagg transport readiness."""
-    counts = {s: sum(c.status == s for c in checks) for s in ("ok", "warn", "fail")}
+    counts = {
+        s: sum(c.status == s for c in checks) for s in ("ok", "warn", "fail", "skipped")
+    }
     if counts["fail"]:
-        verdict = "transport blockers found; disagg will not be correct"
+        fast_path_status = "fallback-or-blocker"
+        verdict = "transport blockers found; disagg fast path is not ready"
     elif counts["warn"]:
-        verdict = "potential transport gaps; verify before trusting disagg"
+        fast_path_status = "fallback-suspected"
+        verdict = (
+            "potential transport gaps or fallback risk; verify before trusting disagg"
+        )
+    elif counts["skipped"]:
+        fast_path_status = "inconclusive"
+        verdict = (
+            "inconclusive: probes were skipped; RDMA/NVLink fast path is not verified"
+        )
     else:
-        verdict = "no transport gaps detected by read-only checks"
+        fast_path_status = "fast-path-signals-ok"
+        verdict = "read-only transport signals look healthy; confirm pairwise NIXL transfer before trusting disagg"
     return {
         "checks": [asdict(c) for c in checks],
         "counts": counts,
+        "fast_path_status": fast_path_status,
         "verdict": verdict,
     }
 

@@ -1,6 +1,6 @@
 ---
 name: dynamo-interconnect-check
-description: Validate that a Dynamo deployment's NIXL/UCX/NCCL interconnect is ready for disaggregated serving over RDMA/NVLink. Use after deploy-dynamo-recipe brings a deployment up (especially disagg/multi-node) to confirm the KV transport is correct; use troubleshoot-dynamo for diagnosing already-failed pods.
+description: Validate that a Dynamo deployment's NIXL/UCX/NCCL interconnect is ready for disaggregated serving over RDMA/NVLink using strictly read-only checks. Use after deploy-dynamo-recipe brings a disaggregated or multi-node deployment up; do not use for recipe bring-up (deploy-dynamo-recipe), router-mode setup or changes (dynamo-router-starter), or diagnosing already-crashing or unschedulable pods (troubleshoot-dynamo).
 license: Apache-2.0
 metadata:
   author: Dan Gil <dagil@nvidia.com>
@@ -21,77 +21,100 @@ SPDX-License-Identifier: CC-BY-4.0
 
 ## Purpose
 
-Confirm that the transport disaggregated serving depends on actually works. A
-deployment can pass an endpoint smoke test while disagg is silently wrong: if
-NIXL/UCX cannot reach the peer worker over RDMA or NVLink, KV transfer falls
-back to a slow or broken path. Catch that with read-only checks before trusting
-a disagg deployment or its benchmark numbers.
+Confirm that the RDMA/NVLink transport disaggregated serving depends on actually
+works. A deployment can pass an endpoint smoke test while disaggregated serving
+is silently degraded: if NIXL/UCX cannot reach peer workers over RDMA or NVLink,
+KV transfer falls back to TCP or host-staged copies. Catch that with strictly
+read-only checks through `scripts/check_interconnect.py` before trusting a
+disaggregated deployment or its benchmark numbers.
 
-This skill is read-only. It never mutates the cluster and never prints secrets.
+## When Not To Use
+
+| Request | Correct Skill | Why |
+| --- | --- | --- |
+| Deploy a disaggregated or aggregated recipe on a cluster | `deploy-dynamo-recipe` | Recipe bring-up runs before interconnect verification |
+| Set up, switch, or compare router modes (`round-robin`, `kv`, `least-loaded`, etc.) | `dynamo-router-starter` | Router mode configuration is separate from RDMA/NVLink fabric checks |
+| Diagnose crashing, `Pending`, or unschedulable pods | `troubleshoot-dynamo` | Broken pods need read-only failure triage before fabric validation |
+
+When a request matches any row above, do not invoke `dynamo-interconnect-check`
+or run `check_interconnect.py`. Name the correct sibling skill, explain why
+`dynamo-interconnect-check` does not apply, and stop.
 
 ## Prerequisites
 
 - Python 3.10+ on the operator machine.
-- `kubectl exec` access to a worker pod in the target Dynamo deployment.
-- Read access to the recipe directory (`recipes/<model>/<framework>/<mode>`).
-- For node-capability checks: tools like `ibstat`, `nvidia-smi`, `lsmod` available in the worker pod image (missing tools are reported as `skipped`, not failures).
+- For pod probes: `kubectl exec` read-only access to a running worker pod in the target Dynamo deployment.
+- For manifest checks: read access to the target recipe directory (`recipes/<model>/<framework>/<mode>`) or `deploy.yaml`.
+- For node-capability checks: tools such as `ibstat`, `ibv_devinfo`, `nvidia-smi`, and `lsmod` available in the worker pod image (missing tools are reported as `skipped`, which is inconclusive, never a pass).
+
+## Safety And Read-Only Guardrails
+
+- Strictly read-only: this skill and `scripts/check_interconnect.py` NEVER mutate the cluster, patch manifests, or change environment variables during verification. No mutating `kubectl` commands (`apply`, `patch`, `edit`, `delete`, `create`, `set env`) are allowed.
+- Never inspect `~/.kube/config`, `/var/run/secrets`, `/proc`, or run `env` or `printenv`. Never print secrets or credentials.
+- Use `scripts/check_interconnect.py` (`env`, `node`, `nixl`) for all transport checks.
+- If a manifest/recipe file is provided in the workspace, run `scripts/check_interconnect.py env <path>` immediately so real manifest evidence is included in the report.
+- If `kubectl`, worker pods, or fabric hardware are unavailable in the current environment, stop probing the host immediately, state the exact missing probes honestly, and still emit the full Required Final Report Template with `Fast-Path Verdict: Unverified / Inconclusive`.
 
 ## When To Use
 
 - After `deploy-dynamo-recipe` deploys a **disagg** or multi-node recipe.
-- Before reporting disagg throughput/latency, so numbers reflect the real
-  transport.
-- When agg works but disagg is slow, hangs, or returns wrong output and you
-  suspect the fabric rather than the model.
-
-For diagnosing pods that are already crashing or unschedulable, use
-`troubleshoot-dynamo` first.
+- Before reporting disaggregated throughput or latency numbers, so results reflect the real RDMA/NVLink transport rather than a silent fallback.
+- When aggregated serving works but disaggregated serving is slow, hangs, or returns wrong output and you suspect the fabric rather than the model.
 
 ## Instructions
 
-### 1. Check Transport Env Vars On The Recipe
+### 1. Check Transport Env Vars On The Recipe Or Manifest
 
 ```bash
-python3 scripts/check_interconnect.py env recipes/<model>/<framework>/<mode>
+python3 scripts/check_interconnect.py env <deploy.yaml-or-recipe-dir>
 ```
 
-Reports which NIXL/UCX/NCCL transport variables are set and flags
-disagg-critical ones (e.g. `UCX_TLS`, `UCX_NET_DEVICES`, `NCCL_IB_HCA`) that are
-absent. Missing here is only a warning — they may be baked into the image — so
-confirm with the node and NIXL checks. See
-`references/interconnect-env-vars.md` for what each variable does.
+Inspects NIXL/UCX/NCCL transport variables and flags disagg-critical ones
+(`UCX_TLS`, `UCX_NET_DEVICES`, `UCX_IB_GPU_DIRECT_RDMA`, `NCCL_IB_HCA`,
+`NCCL_SOCKET_IFNAME`, `NCCL_IB_DISABLE`) that are absent. Missing variables in
+the YAML are warnings (they may be baked into the runtime image), so confirm
+runtime behavior with the `node` and `nixl` checks. See
+`references/interconnect-env-vars.md` for what each variable controls.
 
-### 2. Check Node Capabilities
+### 2. Check Node Capabilities (Read-Only)
 
-Locally on a GPU node, or inside a running worker pod:
+Inside a running worker pod (or locally on a GPU node):
 
 ```bash
 python3 scripts/check_interconnect.py node \
   --namespace "${NAMESPACE}" --pod <worker-pod>
 ```
 
-Probes (read-only) for: InfiniBand devices and Active links, GPUDirect RDMA
-(`nvidia_peermem`), GDRCopy, and NVLink in the GPU topology. Missing tools are
-reported as `skipped`, not failures.
+Probes read-only for: InfiniBand devices (`/dev/infiniband`, `ibv_devinfo -l`),
+Active IB links (`ibstat`), GPUDirect RDMA (`nvidia_peermem` via `lsmod`),
+GDRCopy (`/dev/gdrdrv`), and NVLink topology (`nvidia-smi topo -m`). Any
+`skipped` probe means that capability was not verified (inconclusive, not a pass).
 
-### 3. Validate NIXL Reachability
+### 3. Validate NIXL Reachability (Read-Only)
 
 ```bash
 python3 scripts/check_interconnect.py nixl \
   --namespace "${NAMESPACE}" --pod <worker-pod>
 ```
 
-Looks for NIXL test tooling in the pod and surfaces the exact next step to run a
-pairwise prefill↔decode transfer test. A full cross-pod transfer test requires
-two scheduled GPU pods on the fabric.
+Checks for NIXL test tooling in the pod and surfaces the exact next command for
+a pairwise prefill-to-decode transfer test. A full cross-pod transfer test
+requires two scheduled GPU pods on the fabric.
+
+### 4. Deliver Explicit Fast-Path Or Fallback Verdict
+
+Combine the `env`, `node`, and `nixl` outputs into the Required Final Report
+Template below. Always state plainly whether KV transfer is confirmed on the
+RDMA/NVLink fast path, suspected of falling back to TCP or host-staged copies,
+or unverified/inconclusive, backed by the exact check evidence.
 
 ## Available Scripts
 
 | Script | Purpose | Arguments |
-|---|---|---|
-| `scripts/check_interconnect.py env` | Inspect NIXL/UCX/NCCL env vars on a recipe | positional recipe path |
-| `scripts/check_interconnect.py node` | Probe InfiniBand, GPUDirect RDMA, GDRCopy, NVLink on a node or pod | `--namespace`, `--pod` |
-| `scripts/check_interconnect.py nixl` | Surface NIXL transfer-test readiness for a pod | `--namespace`, `--pod` |
+| --- | --- | --- |
+| `scripts/check_interconnect.py env` | Inspect NIXL/UCX/NCCL env vars on a recipe or manifest | positional manifest or recipe path |
+| `scripts/check_interconnect.py node` | Probe InfiniBand, GPUDirect RDMA, GDRCopy, NVLink read-only on a node or pod | `--namespace`, `--pod`, `--container` |
+| `scripts/check_interconnect.py nixl` | Check NIXL transfer-test tooling readiness inside a pod | `--namespace`, `--pod`, `--container` |
 
 Invoke via the agentskills.io `run_script()` protocol:
 
@@ -102,13 +125,13 @@ run_script("scripts/check_interconnect.py", args=["node", "--namespace", "dynamo
 
 ## Examples
 
-Verify a disagg recipe's transport env shape before deploy:
+Verify a disaggregated recipe's transport env vars before or after deploy:
 
 ```bash
 python3 scripts/check_interconnect.py env recipes/qwen3-32b-fp8/vllm/disagg
 ```
 
-After deploy, validate a worker pod's fabric:
+After deploy, validate a worker pod's fabric capabilities and NIXL tooling:
 
 ```bash
 python3 scripts/check_interconnect.py node \
@@ -117,37 +140,38 @@ python3 scripts/check_interconnect.py nixl \
   --namespace dynamo-demo --pod qwen-worker-0
 ```
 
-Equivalent through the agent protocol:
+Negative-case handoff (router mode change request):
 
-```python
-run_script("scripts/check_interconnect.py", args=["nixl", "--namespace", "dynamo-demo", "--pod", "qwen-worker-0"])
-```
+> Switching Dynamo router modes (such as `least-loaded` or `kv`) is outside `dynamo-interconnect-check`. Use `dynamo-router-starter` to update `DYN_ROUTER_MODE` and smoke-test the router endpoint.
 
 ## Output Contract
 
-Each check returns `ok` / `warn` / `fail` / `skipped` with a one-line detail,
-plus a rolled-up verdict on disagg transport readiness. Report:
+Always return this Required Final Report Template:
 
-- transport env vars present vs. disagg-critical ones missing
-- RDMA / GPUDirect / NVLink capability status
-- whether NIXL reachability was validated, and the next command if not
-- a clear statement of whether disagg can be trusted, or what to fix first
+```markdown
+- **Fast-Path Verdict:** `<Fast Path Confirmed (RDMA/NVLink) | Fallback Suspected (TCP / Staged Host Copy) | Unverified / Inconclusive (Missing Probes or Cluster Access)>`
+- **Transport Env Vars Evidence:** `<present vs missing disagg-critical vars from check_interconnect.py env, or note that no manifest was provided>`
+- **Node And Fabric Evidence:** `<RDMA devices/Active IB links, nvidia_peermem, GDRCopy, NVLink status from check_interconnect.py node, or exact missing cluster/tool blocker>`
+- **NIXL Reachability Status:** `<verified | not-verified - tooling found or missing and pairwise prefill-to-decode transfer status>`
+- **Trust Disagg Benchmark?:** `<Yes | No - one-sentence rationale tied to the evidence above>`
+- **Next Read-Only Command:** `<exact check_interconnect.py or pairwise nixlbench verification command>`
+```
 
 ## Limitations
 
-- Read-only fabric probe; does not run a full pairwise NIXL transfer (requires two scheduled GPU pods and the in-pod NIXL test tools).
-- `skipped` results for missing tools (`ibstat`, `nvidia-smi`, `lsmod`) are inconclusive, not a pass.
-- Env-var check inspects the recipe text; values injected at runtime via initContainers or operator-applied envs are not detected.
-- Single-node agg deployments do not exercise the transport — this skill is for disagg / multi-node validation.
+- Strictly read-only fabric probe; does not modify cluster state or run a full pairwise NIXL transfer automatically (requires two scheduled GPU pods and the in-pod NIXL test tools).
+- `skipped` results for missing tools (`ibstat`, `nvidia-smi`, `lsmod`) or missing cluster access are `inconclusive`, never a pass.
+- Env-var inspection reads static manifest text; values injected at runtime by images, initContainers, or operators must be confirmed via pod probes.
+- Single-node aggregated deployments do not exercise cross-node KV transport - this skill is for disaggregated and multi-node validation.
 
 ## Troubleshooting
 
 | Symptom | Likely cause | Next step |
-|---|---|---|
-| `env` reports all critical vars missing | Vars baked into image or injected by operator | Run the `node` check inside the worker pod to verify actual env |
+| --- | --- | --- |
+| `env` reports critical vars missing | Vars omitted or baked into runtime image | Run the `node` and `nixl` checks inside a worker pod to verify actual fabric readiness |
 | `node` reports no Active IB link | Fabric down or HCA not provisioned to the node | Contact cluster admin; verify `kubectl describe node` shows `nvidia.com/gpu` and IB labels |
-| `nvidia_peermem` missing | GPUDirect RDMA module not loaded | Ask cluster admin to load `nvidia-peermem`; without it, NIXL falls back to staged copies |
-| `nixl` finds no test tools | Worker image lacks NIXL test harness | Use a NIXL-enabled image or run the standalone transfer test from a debug pod |
+| `nvidia_peermem` missing | GPUDirect RDMA module not loaded | Ask cluster admin to load `nvidia_peermem`; without it, NIXL falls back to host-staged copies |
+| `nixl` finds no test tools | Worker image lacks NIXL test harness | Use a NIXL-enabled image or run the pairwise transfer test from a debug pod |
 
 ## Benchmark
 
@@ -155,6 +179,5 @@ See `BENCHMARK.md` for the NVCARPS-EVAL performance report (auto-generated by th
 
 ## References
 
-- `references/interconnect-env-vars.md` — NIXL/UCX/NCCL env var catalog and IB
-  capability checklist.
+- `references/interconnect-env-vars.md` - NIXL/UCX/NCCL env var catalog and IB capability checklist.
 - Use `scripts/check_interconnect.py` for all read-only checks.
