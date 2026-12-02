@@ -52,7 +52,7 @@ struct StructuralTagBuildRequest<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResolvedReasoningBoundary {
+pub(crate) enum ResolvedReasoningBoundary {
     StructuralTag,
     Backend,
 }
@@ -75,7 +75,7 @@ fn resolve_reasoning_boundary(
 }
 
 #[derive(Clone, Copy)]
-pub enum SelectedStructuralTagBuilder {
+pub(crate) enum SelectedStructuralTagBuilder {
     V1(v1::StructuralTagBuilder),
     V2(v2::StructuralTagBuilder),
 }
@@ -89,7 +89,7 @@ impl SelectedStructuralTagBuilder {
         v1::StructuralTagBuilder::for_parser(parser_name).map(Self::V1)
     }
 
-    pub fn for_unified_parser(
+    pub(crate) fn for_unified_parser(
         tool_call_parser: Option<&str>,
         reasoning_parser: Option<&str>,
     ) -> Option<(&'static str, Self)> {
@@ -513,16 +513,16 @@ pub(super) fn uses_gpt_oss_required_array(
 /// the same value. Both the real
 /// preprocessing path
 /// (`apply_tool_choice_structural_tag`) and the HTTP-layer reconstruction
-/// (`http::service::apply_request_tool_call_parsing_options`) must consult this
+/// (`parsing_options::apply_request_tool_call_parsing_options`) must consult this
 /// function; neither may re-derive eligibility, mode, scope, or registry
 /// availability independently.
-pub enum StructuralTagDecision {
+pub(crate) enum StructuralTagDecision {
     Required(SelectedStructuralTagBuilder),
     NotApplicable,
 }
 
 impl StructuralTagDecision {
-    pub fn is_required(&self) -> bool {
+    pub(crate) fn is_required(&self) -> bool {
         matches!(self, Self::Required(_))
     }
 }
@@ -534,10 +534,10 @@ impl StructuralTagDecision {
 /// that is not valid against the request's `tools` — e.g. `required` with no
 /// tools, or a named tool absent from `tools`. Both the real preprocessing path
 /// (`apply_tool_choice_structural_tag`) and the HTTP-layer reconstruction
-/// (`http::service::apply_request_tool_call_parsing_options`) must propagate
+/// (`parsing_options::apply_request_tool_call_parsing_options`) must propagate
 /// this error rather than falling back to `NotApplicable`, or an invalid forced
 /// choice would silently install a structural tag anyway.
-pub fn structural_tag_decision(
+pub(crate) fn structural_tag_decision(
     (parser_name, reasoning_parser): (Option<&str>, Option<&str>),
     tool_choice: &ToolChoice,
     tools: &[ToolDefinition],

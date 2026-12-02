@@ -711,7 +711,6 @@ mod tests {
         use super::*;
         use crate::ErrorType as DynamoErrorType;
 
-
         #[test]
         fn context_length_messages_refuse_a_count_below_the_limit() {
             let error = DynamoError::builder()
@@ -771,7 +770,8 @@ mod tests {
                      output."
                 )
             );
-            let anthropic = anthropic_context_length_public_message(&error).expect("anthropic wording");
+            let anthropic =
+                anthropic_context_length_public_message(&error).expect("anthropic wording");
             assert!(
                 anthropic.contains("at least one output token"),
                 "got: {anthropic}"

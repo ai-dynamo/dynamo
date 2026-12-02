@@ -50,7 +50,7 @@ impl OpenAIPreprocessor {
     /// Kimi-style dynamic declarations carried by system messages.
     /// Assistant-output constraints apply to assistant content and do not revoke
     /// an `auto` request's ability to choose a tool call.
-    pub fn tool_call_parsing_enabled(request: &NvCreateChatCompletionRequest) -> bool {
+    pub(crate) fn tool_call_parsing_enabled(request: &NvCreateChatCompletionRequest) -> bool {
         if !request.inner.has_effective_tools() {
             return false;
         }
@@ -454,7 +454,7 @@ impl OpenAIPreprocessor {
 /// Whether standalone `response_format` (`json_schema` / `json_object`, outside
 /// forced tool choice and composite auto-tools+structured-output tags) must be
 /// wrapped in a reasoning-aware structural tag.
-pub fn uses_standalone_structured_output_tag(
+pub(crate) fn uses_standalone_structured_output_tag(
     parser_name: &str,
     starts_in_reasoning: bool,
     reasoning_boundary: ResolvedReasoningBoundary,
@@ -481,7 +481,7 @@ pub fn uses_standalone_structured_output_tag(
 
 /// Whether top-level `guided_*` fields install a grammar; mirrors
 /// `GuidedDecodingOptions::from_optional`.
-pub fn has_explicit_guided_decoding(request: &NvCreateChatCompletionRequest) -> bool {
+pub(crate) fn has_explicit_guided_decoding(request: &NvCreateChatCompletionRequest) -> bool {
     request.common.guided_json.is_some()
         || request.common.guided_regex.is_some()
         || request
@@ -805,7 +805,7 @@ fn has_response_format_constraint(request: &NvCreateChatCompletionRequest) -> bo
         .is_some_and(|format| !matches!(format, ResponseFormat::Text))
 }
 
-pub fn convert_tool_choice(tool_choice: &ChatCompletionToolChoiceOption) -> ToolChoice {
+pub(crate) fn convert_tool_choice(tool_choice: &ChatCompletionToolChoiceOption) -> ToolChoice {
     match tool_choice {
         ChatCompletionToolChoiceOption::None => ToolChoice::None,
         ChatCompletionToolChoiceOption::Auto => ToolChoice::Auto,
@@ -816,7 +816,7 @@ pub fn convert_tool_choice(tool_choice: &ChatCompletionToolChoiceOption) -> Tool
     }
 }
 
-pub fn convert_tools(tools: &[ChatCompletionTool]) -> Vec<ToolDefinition> {
+pub(crate) fn convert_tools(tools: &[ChatCompletionTool]) -> Vec<ToolDefinition> {
     tools
         .iter()
         .map(|tool| ToolDefinition {
@@ -834,7 +834,7 @@ pub fn convert_tools(tools: &[ChatCompletionTool]) -> Vec<ToolDefinition> {
 /// or Kimi's bare function-schema form. This view is used only by validation,
 /// parser, and guided-decoding policy; dynamic declarations stay at their
 /// original message positions for prompt rendering and KV-cache correctness.
-pub fn effective_tools(
+pub(crate) fn effective_tools(
     request: &CreateChatCompletionRequest,
 ) -> Result<Cow<'_, [ChatCompletionTool]>, DynamoError> {
     validate::validated_effective_tools(request)
@@ -901,7 +901,7 @@ pub(crate) fn guided_tool_constraint_for_model(
 
 /// Derive the guided-tool constraint from an effective tool set the caller has
 /// already normalized and validated through [`effective_tools`].
-pub fn guided_tool_constraint_with_effective_tools(
+pub(crate) fn guided_tool_constraint_with_effective_tools(
     request: &NvCreateChatCompletionRequest,
     tool_call_parser: Option<&str>,
     reasoning_parser: Option<&str>,

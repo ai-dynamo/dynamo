@@ -38,8 +38,10 @@ use futures::{StreamExt, stream};
 use http_body_util::LengthLimitError;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use dynamo_preprocessor::parsing_options::apply_request_tool_call_parsing_options;
+
 use super::{
-    RouteDoc, apply_request_tool_call_parsing_options,
+    RouteDoc,
     disconnect::{
         StreamErrorSignal, monitor_for_disconnects_with_activity_and_error_signal,
         monitor_for_disconnects_with_error_signal, monitor_for_responses_disconnects,

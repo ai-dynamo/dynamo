@@ -15,6 +15,7 @@ pub mod mm_routing;
 
 #[cfg(all(test, feature = "mm-routing"))]
 mod glm5_next_tests;
+pub mod parsing_options;
 pub mod prompt;
 pub mod request_envelope;
 pub mod request_metrics;
@@ -2580,7 +2581,7 @@ impl OpenAIPreprocessor {
         Ok(())
     }
 
-    pub fn has_structured_response_format<R: OAIChatLikeRequest>(request: &R) -> bool {
+    pub(crate) fn has_structured_response_format<R: OAIChatLikeRequest>(request: &R) -> bool {
         request.response_format().is_some_and(|format| {
             format
                 .get_attr("type")
@@ -7885,7 +7886,7 @@ impl OpenAIPreprocessor {
     /// For MiniMax M3: disabled when chat_template_args contains
     ///   "thinking_mode": "disabled", matching SGLang's MiniMax M3 request
     ///   convention.
-    pub fn request_disables_reasoning_with_family(
+    pub(crate) fn request_disables_reasoning_with_family(
         request: &NvCreateChatCompletionRequest,
         tool_parser: Option<&str>,
         reasoning_parser: Option<&str>,

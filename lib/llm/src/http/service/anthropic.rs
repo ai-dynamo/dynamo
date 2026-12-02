@@ -29,8 +29,10 @@ use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Context};
 use futures::StreamExt;
 use tracing::Instrument;
 
+use dynamo_preprocessor::parsing_options::apply_request_tool_call_parsing_options;
+
 use super::{
-    RouteDoc, apply_request_tool_call_parsing_options,
+    RouteDoc,
     disconnect::{StreamErrorSignal, monitor_for_disconnects_with_activity_and_error_signal},
     metrics::process_chat_response_and_observe_metrics as process_response_and_observe_metrics,
     service_v2::{self, BackendErrorCheck},
@@ -61,12 +63,12 @@ use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model
 
 // Re-use helpers from the openai module (sibling under service/)
 use super::error::invalid_argument;
-use dynamo_error::http::{Protocol, anthropic_context_length_message, public_message_for};
 use super::metadata::{attach_x_request_id, extract_metadata_from_http};
 use super::openai::{get_or_create_request_id, warn_nvext_disabled};
 use dynamo_error::http::{
     ClientErrorAction, SanitizedError, find_canonical_error_in_chain, http_action_for_error,
 };
+use dynamo_error::http::{Protocol, anthropic_context_length_message, public_message_for};
 use dynamo_http_server::request::get_body_limit;
 
 mod validation;
