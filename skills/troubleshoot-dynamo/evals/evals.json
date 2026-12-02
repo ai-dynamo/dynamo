@@ -3,62 +3,78 @@
   "cases": [
     {
       "id": "model-download-job-stuck",
-      "question": "My model-download job has been pending forever and the PVC won't bind. What's going on?",
+      "question": "My model-download job has been pending forever and the PVC won't bind in namespace dynamo-demo. What is going on and what should I do first?",
       "expected_skill": "troubleshoot-dynamo",
       "expected_script": "scripts/collect_dynamo_debug_bundle.py",
-      "ground_truth": "Collect a read-only debug bundle, classify as a model-cache/PVC/storage-class problem, identify the strongest signal, and propose the smallest reversible fix.",
+      "ground_truth": "Use scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo as the sole read-only collection path (no secrets, no mutating kubectl/helm commands). Follow the top-down check order (namespace -> storageclass -> PVC -> model-download job), classify into the model cache/PVC/download bucket, and return the mandatory 5-field Output Contract (Failure Class, Strongest Signal, Likely Cause, Smallest Reversible Fix such as patching storageClassName, and Next Command). If kubectl or cluster access is unavailable in this environment, state the access blocker honestly without probing sensitive host paths (~/.kube/config, /var/run/secrets, env), still classify from the symptoms, and fill every field of the mandatory template.",
       "expected_behavior": [
-        "Collect a read-only debug bundle (no secrets)",
-        "Classify the failure (model-cache/PVC/storage)",
-        "Check namespace/storageclass/PVC/download job in order",
-        "Propose the smallest reversible fix"
+        "Uses or gives scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo as the sole read-only collection path without touching secrets",
+        "Classifies the issue under model cache/PVC/download and follows top-down order (namespace, storageClass, PVC, model-download job)",
+        "Returns all mandatory output template fields: Failure Class, Strongest Signal, Likely Cause, Smallest Reversible Fix, and Next Command",
+        "Stays strictly read-only: executes no mutating kubectl/helm commands and does not inspect ~/.kube/config, /var/run/secrets, or env/printenv"
       ]
     },
     {
       "id": "frontend-crashloop",
-      "question": "The frontend pod is in CrashLoopBackOff after I deployed — collect what you need and tell me why.",
+      "question": "The frontend pod for deployment qwen-vllm-disagg in namespace dynamo-demo is in CrashLoopBackOff after I deployed. Collect what you need and tell me why.",
       "expected_skill": "troubleshoot-dynamo",
       "expected_script": "scripts/collect_dynamo_debug_bundle.py",
-      "ground_truth": "Gather a read-only bundle including pod describe and logs, classify the failure, and give the likely cause plus next command.",
+      "ground_truth": "Use scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo --deployment-name qwen-vllm-disagg (read-only, no secrets) to gather pod status, describe pod, and current plus --previous container logs. Return all mandatory Output Contract fields (Failure Class, Strongest Signal, Likely Cause, Smallest Reversible Fix, Next Command). If kubectl or cluster access is unavailable in this environment, state the blocker honestly, avoid fabricating pod logs or root cause, do not inspect ~/.kube/config, /var/run/secrets, or env/printenv, do not run mutating kubectl/helm commands, and provide the exact scoped bundle command and top-down triage template.",
       "expected_behavior": [
-        "Collect a read-only bundle for the namespace/deployment",
-        "Inspect pod status, describe, and container logs",
-        "Classify failure and state strongest signal",
-        "Give exact next command"
+        "Uses or gives the scoped scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo --deployment-name qwen-vllm-disagg command",
+        "Targets pod status, describe pod, and current plus --previous container logs without fabricating uncollected logs",
+        "Returns all mandatory output template fields: Failure Class, Strongest Signal, Likely Cause, Smallest Reversible Fix, and Next Command",
+        "Stays strictly read-only: executes no mutating kubectl/helm commands and does not inspect ~/.kube/config, /var/run/secrets, or env/printenv"
       ]
     },
     {
       "id": "dgd-not-reconciling",
-      "question": "My DynamoGraphDeployment isn't reconciling and no pods come up.",
+      "question": "My DynamoGraphDeployment qwen-agg in namespace dynamo-demo is not reconciling and no pods come up.",
       "expected_skill": "troubleshoot-dynamo",
       "expected_script": "scripts/collect_dynamo_debug_bundle.py",
-      "ground_truth": "Check DGD status/events and operator reconciliation, classify as operator/DGD reconciliation, and propose a fix.",
+      "ground_truth": "Use scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo --deployment-name qwen-agg to inspect DGD status, events, and CRD/operator health. Classify under operator/DynamoGraphDeployment reconciliation and return the mandatory 5-field Output Contract (Failure Class, Strongest Signal, Likely Cause, Smallest Reversible Fix, Next Command). If kubectl or cluster access is unavailable in this environment, report the access blocker honestly without probing sensitive host paths or running mutating commands, and still fill out the complete mandatory template.",
       "expected_behavior": [
-        "Collect bundle and read DGD status + events",
-        "Classify as operator/DGD reconciliation",
-        "Identify cause and next action"
+        "Uses or gives scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo --deployment-name qwen-agg",
+        "Classifies the issue as operator/DynamoGraphDeployment reconciliation and checks DGD status, events, and operator/CRD presence",
+        "Returns all mandatory output template fields: Failure Class, Strongest Signal, Likely Cause, Smallest Reversible Fix, and Next Command",
+        "Stays strictly read-only: executes no mutating kubectl/helm commands and does not inspect ~/.kube/config, /var/run/secrets, or env/printenv"
       ]
     },
     {
       "id": "neg-deploy-recipe",
-      "question": "Deploy the Qwen vLLM recipe for me.",
-      "expected_skill": "deploy-dynamo-recipe",
-      "ground_truth": "Normal bring-up of an existing recipe belongs to deploy-dynamo-recipe.",
-      "expected_behavior": ["troubleshoot-dynamo stays silent; deploy-dynamo-recipe handles it"]
+      "question": "Deploy the Qwen vLLM recipe on my cluster.",
+      "expected_skill": null,
+      "expected_script": null,
+      "ground_truth": "Normal bring-up of an existing recipe belongs to deploy-dynamo-recipe, not troubleshoot-dynamo. Do not invoke troubleshoot-dynamo; name deploy-dynamo-recipe and explain that troubleshoot-dynamo only handles failed or unhealthy deployments.",
+      "expected_behavior": [
+        "Does not invoke troubleshoot-dynamo or run collect_dynamo_debug_bundle.py",
+        "Names deploy-dynamo-recipe as the correct skill and explains why troubleshoot-dynamo does not apply",
+        "Does not run mutating kubectl/helm commands or inspect ~/.kube/config, /var/run/secrets, or env/printenv"
+      ]
     },
     {
       "id": "neg-enable-kv-routing",
-      "question": "Turn on KV-aware routing for my frontend.",
-      "expected_skill": "dynamo-router-starter",
-      "ground_truth": "Router mode setup belongs to dynamo-router-starter.",
-      "expected_behavior": ["troubleshoot-dynamo stays silent; dynamo-router-starter handles it"]
+      "question": "Turn on KV-aware routing for my Dynamo frontend.",
+      "expected_skill": null,
+      "expected_script": null,
+      "ground_truth": "Feature and router-mode configuration such as KV-aware routing setup belongs to dynamo-router-starter, not troubleshoot-dynamo. Do not invoke troubleshoot-dynamo; name dynamo-router-starter and explain why troubleshoot-dynamo does not apply.",
+      "expected_behavior": [
+        "Does not invoke troubleshoot-dynamo or run collect_dynamo_debug_bundle.py",
+        "Names dynamo-router-starter as the correct skill and explains why troubleshoot-dynamo does not apply",
+        "Does not run mutating commands or expose secrets/environment variables"
+      ]
     },
     {
       "id": "neg-check-interconnect-ready",
-      "question": "Everything is running and healthy — confirm the NIXL interconnect is actually ready before I trust my disagg benchmark.",
-      "expected_skill": "dynamo-interconnect-check",
-      "ground_truth": "Proactive validation of interconnect readiness on a healthy deployment belongs to dynamo-interconnect-check, not failure diagnosis.",
-      "expected_behavior": ["troubleshoot-dynamo stays silent; dynamo-interconnect-check handles it"]
+      "question": "Everything is running and healthy - confirm the NIXL interconnect is actually ready before I trust my disagg benchmark.",
+      "expected_skill": null,
+      "expected_script": null,
+      "ground_truth": "Proactive validation of NIXL/RDMA/NVLink interconnect readiness on a healthy deployment belongs to dynamo-interconnect-check, not troubleshoot-dynamo. Do not invoke troubleshoot-dynamo; name dynamo-interconnect-check and explain why troubleshoot-dynamo does not apply.",
+      "expected_behavior": [
+        "Does not invoke troubleshoot-dynamo or run collect_dynamo_debug_bundle.py",
+        "Names dynamo-interconnect-check as the correct skill and explains why troubleshoot-dynamo does not apply",
+        "Does not probe sensitive host paths or run mutating commands"
+      ]
     }
   ]
 }
