@@ -16,7 +16,10 @@ to choose a traffic predictor or provide runtime latency targets.
   installing the Dynamo platform and verifying that a model serves requests.
 - Have four schedulable GPUs on hardware supported by the profiler's
   [rapid search](../../developer-guide/knowledge-base/modular-components/profiler/profiler-guide.md#support-matrix).
-  The profiler and serving workers use the operator's matching release images.
+  Keep the version-selector exports from that quickstart: `DYNAMO_IMAGE`,
+  `DYNAMO_VERSION`, and `DYNAMO_RUNTIME_VERSION` when provided. The example reuses
+  them so the profiler and workers follow your selected install instead of
+  deriving an image tag from the operator version.
 - Install [AIPerf](../operations/benchmarking-with-aiperf.mdx#prerequisites) on the
   machine from which you run the load test.
 
@@ -29,11 +32,12 @@ requests from a worker being removed.
 <Steps toc={true}>
 <Step title="Create a deployment request" id="create-a-deployment-request">
 
-Save the following as `planner-demo.yaml`. A DynamoGraphDeploymentRequest (DGDR)
-selects an initial configuration and generates the serving deployment with a
-Planner component.
+In the terminal with the quickstart's version exports, create `planner-demo.yaml`.
+A DynamoGraphDeploymentRequest (DGDR) selects an initial configuration and
+generates the serving deployment with a Planner component.
 
-```yaml
+```bash
+cat > planner-demo.yaml <<EOF
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeploymentRequest
 metadata:
@@ -41,6 +45,8 @@ metadata:
 spec:
   model: Qwen/Qwen3-0.6B
   backend: vllm
+  image: ${DYNAMO_IMAGE}
+  runtimeVersionOverride: "${DYNAMO_RUNTIME_VERSION:-${DYNAMO_VERSION}}"
   searchStrategy: rapid
   autoApply: true
   hardware:
@@ -56,12 +62,14 @@ spec:
       optimization_target: throughput
       min_endpoint: 1
       max_gpu_budget: 4
+EOF
 ```
 
 `optimization_target: throughput` uses built-in thresholds on prompt queues and
 KV cache utilization. It does not require a Prometheus traffic query or a
-latency-performance model. DGDR still runs rapid search to choose the initial
-worker configuration.
+latency-performance model. DGDR still uses its default profiling latency targets
+in rapid search to choose the initial worker configuration; these are separate
+from the runtime Planner policy.
 
 In a terminal, set the namespace to the one prepared in the quickstart and apply
 the request:
@@ -136,16 +144,18 @@ replicas while the load test runs and after it ends:
 export NAMESPACE=dynamo-system
 export DGD_NAME=$(kubectl get dgdr planner-demo -n "$NAMESPACE" \
   -o jsonpath='{.status.dgdName}')
-kubectl get dynamocomponentdeployments -n "$NAMESPACE" \
-  -l "nvidia.com/dynamo-graph-deployment-name=$DGD_NAME" \
-  -o custom-columns=NAME:.metadata.name,DESIRED:.spec.replicas,READY:.status.component.readyReplicas,AVAILABLE:.status.component.availableReplicas \
-  -w
+kubectl get dgd "$DGD_NAME" -n "$NAMESPACE" -o yaml -w
 ```
 
-Compare `DESIRED` with `READY` or `AVAILABLE`, depending on the deployment
-backend; an unreported status appears as `<none>`. Check the Planner logs from the
-previous step as well. Under sustained overload, look for a higher desired count followed by
-additional ready workers. After load falls, look for scale-down toward the
+Compare each desired count in `spec.components[].replicas` with the matching
+entry in `status.components`, keyed by component name. Read `readyReplicas` or
+`availableReplicas`, depending on which the workload provider reports. The DGD
+status works across Grove, DisaggregatedSet, and DCD-backed deployments.
+
+A successful smoke test shows valid inputs and explained hold or scale decisions
+in the Planner logs. Applied changes then appear in the DGD status. Under
+sustained overload, look for a higher desired count followed by additional ready
+workers. After load falls, look for scale-down toward the
 configured floors. A short or light test may leave the counts unchanged; a hold
 decision with valid inputs is different from missing metrics. Pending pods mean
 the deployment has not yet supplied the requested capacity.

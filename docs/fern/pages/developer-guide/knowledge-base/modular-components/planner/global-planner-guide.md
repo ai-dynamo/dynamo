@@ -289,7 +289,7 @@ The planner inside each pool must be configured for `global-planner` mode so it 
 
 `global_planner_namespace` must point to the control stack's **Dynamo namespace**. In the reference manifests, that is the namespace string passed to the control `Frontend` and `GlobalRouter`.
 
-`throughput_metrics_source: "router"` is required for pool-local Planner in GlobalPlanner deployments. The pool Planner should forecast demand from its own `LocalRouter` `dynamo_component_router_*` Prometheus metrics, not from the shared public `Frontend`. See the [Planner overview](overview.md#prometheus-metrics) for the exact frontend and router metric sources.
+`throughput_metrics_source: "router"` is required for pool-local Planner in GlobalPlanner deployments. The pool Planner should forecast demand from its own `LocalRouter` `dynamo_component_router_*` Prometheus metrics, not from the shared public `Frontend`. See the [Planner metrics](planner-guide.md#prometheus-metrics) for the exact frontend and router metric sources.
 
 Use:
 

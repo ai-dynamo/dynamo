@@ -559,7 +559,7 @@ Reports aggregate per-tick snapshots and use `TickInput.now_s` for timestamps, s
 
 ## See Also
 
-- [Planner overview](overview.md) — Why LLM inference needs a different autoscaler
+- [Planner overview](overview.md) — Capacity decisions and the getting-started workflow
 - [Planner Design](planner-design.md) — Architecture and algorithm internals
 - [Planner Examples](planner-examples.md) — Planner-specific configuration examples
 - [Simulate Planner Decisions with AISimulate](aisimulate-planner-replay.mdx) — Replay a trace through the Planner offline, including retune
