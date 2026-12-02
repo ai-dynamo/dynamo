@@ -2147,7 +2147,7 @@ pub struct OpenAIPreprocessor {
     routing_image_dimension_policy: RoutingImageDimensionPolicy,
     /// BOS token id to prepend to the routing-side sequence so per-block
     /// hashes match the backend's HF processor output on models with
-    /// `add_bos_token: true` (LLaVA-1.5 and other `LlamaTokenizer`
+    /// `add_bos_token: true` (for example `LlamaTokenizer`
     /// families). Applied only to requests containing images; video-only
     /// routing starts from the frontend-tokenized prompt. `None` when the
     /// model doesn't need it or `bos_token` doesn't round-trip to one id.
@@ -3267,9 +3267,8 @@ impl OpenAIPreprocessor {
                         if !img_ok {
                             reasons.push(
                                 "image-placeholder token or model-specific prompt layout \
-                                     unresolvable from \
-                                     config.json / processor_config.json / \
-                                     tokenizer_config.json / vocab probe"
+                                     unresolvable from config.json, \
+                                     preprocessor_config.json or processor_config.json"
                                     .to_string(),
                             );
                         }
@@ -4897,7 +4896,7 @@ impl OpenAIPreprocessor {
                     target: "mm_routing",
                     "mm-routing: exact MM routing disabled because mm_processor_kwargs is non-empty"
                 );
-            } else if !mm_routing_entries.is_empty() {
+            } else if !mm_routing_entries.is_empty() && self.image_token_counter.is_some() {
                 tracing::warn!(
                     target: "mm_routing",
                     resolved = mm_routing_entries.len(),

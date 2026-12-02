@@ -117,7 +117,7 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                     )
                 ],
             ),
-            # Pre_merge gater for the lightseek MM-routing path. Fine-grained
+            # Pre_merge gater for the Rust-frontend MM-routing path. Fine-grained
             # assertions live in tests/mm_router/test_router_rust_mm_router_e2e.py
             # (post_merge).
             "agg_router": TopologyConfig(
@@ -138,8 +138,8 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             ),
             # The chat-processor variant of the MM-aware router: same routing
             # architecture, but the frontend uses --dyn-chat-processor=vllm
-            # (Python preprocessor) instead of the Rust+lightseek path. Kept
-            # on post_merge — the lightseek variant above (`agg_router`) is
+            # (Python preprocessor) instead of the Rust-frontend path. Kept
+            # on post_merge — the Rust-frontend variant above (`agg_router`) is
             # the pre_merge gate; adding chat_processor doubles the XPU0
             # queue time at worker scale without catching distinct bugs
             # (both paths share the kv_router downstream).
@@ -191,11 +191,11 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
         },
         extra_vllm_args=["--block-size", "16"],
     ),
-    # Lightseek-supported VLM coverage on `agg_router` (Rust-frontend
+    # Rust-frontend VLM coverage on `agg_router` (Rust-frontend
     # MM-aware routing path). Each profile below adds the same smoke test
     # as Qwen3-VL-2B's agg_router (pre_merge), but on post_merge with the
     # corresponding family (Qwen2.5-VL, Qwen2-VL) — Qwen-family coverage,
-    # not the full lightseek FAMILIES list. SINGLE_GPU=true packs both workers onto GPU 0 to match
+    # not every supported family. SINGLE_GPU=true packs both workers onto GPU 0 to match
     # the gpu_1 single-GPU box. Initial VRAM profiles are estimates; the
     # first post_merge run will surface real peaks and we'll tighten.
     MultimodalModelProfile(

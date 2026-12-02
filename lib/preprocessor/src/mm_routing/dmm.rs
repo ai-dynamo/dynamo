@@ -152,8 +152,8 @@ pub(crate) mod tests {
         std::fs::write(dir.join(name), value.to_string()).unwrap();
     }
 
-    // Trimmed checkpoint metadata, shared with the Python binding tests. No
-    // tokenizer or weights are needed to resolve the GLM planner.
+    /// Trimmed checkpoint metadata, shared with the Python binding tests. No
+    /// tokenizer or weights are needed to resolve the GLM planner.
     pub(crate) fn glm5_next_model_dir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         for (name, contents) in [
@@ -323,7 +323,7 @@ pub(crate) mod tests {
         }
     }
 
-    // The checkpoint's own navit_resize_image (moonshotai/Kimi-K3 f831ab66).
+    /// The checkpoint's own navit_resize_image (moonshotai/Kimi-K3 f831ab66).
     const KIMI_K3_HF_COUNTS: &[((u32, u32), usize)] = &[
         ((1, 1), 1),
         ((13, 15), 1),
