@@ -59,7 +59,7 @@ def systemone_sglang_server(
         DynamoFrontendProcess(
             request,
             frontend_port=ports.frontend_port,
-            extra_args=["--enable-systemone-api"],
+            extra_args=["--enable-decisions"],
             extra_env={"DYN_SGLANG_ENABLE_GENERATE": "1"},
             terminate_all_matching_process_names=False,
         ),

@@ -28,10 +28,10 @@ In the first terminal, select a dedicated namespace and enable both public route
 DYN_NAMESPACE=decision-model \
 python -m dynamo.frontend \
   --http-host 127.0.0.1 --http-port 8000 \
-  --enable-systemone-api
+  --enable-decisions
 ```
 
-`--enable-systemone-api` defaults to `false` and enables both public decision APIs.
+`--enable-decisions` defaults to `false` and enables both public decision APIs.
 
 ## Start the Worker
 

@@ -11,7 +11,11 @@ import sys
 import pytest
 
 from dynamo.common.configuration.utils import env_or_default
-from dynamo.frontend.frontend_args import build_frontend_parser
+from dynamo.frontend.frontend_args import (
+    FrontendArgGroup,
+    FrontendConfig,
+    build_frontend_parser,
+)
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
@@ -105,3 +109,52 @@ def test_parses_without_notices_or_local_files(
     assert unknown == ["--ais-perf-config", "/not/a/local/file.yaml"]
     assert not caplog.records
     assert not recwarn
+
+
+@pytest.mark.parametrize(
+    "env, args, enabled",
+    [
+        ({}, [], False),
+        ({}, ["--enable-decisions"], True),
+        ({}, ["--enable-systemone-api"], True),
+        ({"DYN_ENABLE_DECISIONS": "true"}, [], True),
+        ({"DYN_ENABLE_SYSTEMONE_API": "true"}, [], True),
+        (
+            {"DYN_ENABLE_DECISIONS": "false", "DYN_ENABLE_SYSTEMONE_API": "true"},
+            [],
+            False,
+        ),
+        (
+            {"DYN_ENABLE_DECISIONS": "true", "DYN_ENABLE_SYSTEMONE_API": "false"},
+            [],
+            True,
+        ),
+        ({"DYN_ENABLE_DECISIONS": "true"}, ["--no-enable-decisions"], False),
+        ({"DYN_ENABLE_DECISIONS": "true"}, ["--no-enable-systemone-api"], False),
+        ({"DYN_ENABLE_SYSTEMONE_API": "true"}, ["--no-enable-decisions"], False),
+        ({"DYN_ENABLE_DECISIONS": "false"}, ["--enable-systemone-api"], True),
+        ({}, ["--enable-systemone-api", "--no-enable-decisions"], False),
+        ({}, ["--no-enable-systemone-api", "--enable-decisions"], True),
+    ],
+)
+def test_decision_flag_aliases_and_precedence(
+    env: dict[str, str], args: list[str], enabled: bool
+) -> None:
+    parser, env_dests = build_frontend_parser(env)
+    config = FrontendConfig.from_cli_args(parser.parse_args(args))
+
+    assert config.enable_systemone_api is enabled
+    assert env_dests["DYN_ENABLE_DECISIONS"] == "enable_systemone_api"
+    assert env_dests["DYN_ENABLE_SYSTEMONE_API"] == "enable_systemone_api"
+
+
+def test_decision_flag_uses_local_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DYN_ENABLE_DECISIONS", "false")
+    monkeypatch.setenv("DYN_ENABLE_SYSTEMONE_API", "true")
+    before = dict(os.environ)
+    parser = argparse.ArgumentParser()
+    FrontendArgGroup().add_arguments(parser)
+
+    assert not parser.parse_args([]).enable_systemone_api
+    assert parser.parse_args(["--enable-decisions"]).enable_systemone_api
+    assert dict(os.environ) == before
