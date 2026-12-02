@@ -18,6 +18,28 @@ Runtime weight updates require the engine to report support for weight updates. 
 
 If an output stream closes early without an error, the sidecar treats the closure as a protocol error. Request migration does not retry this error. See the [shared operational limits](#operational-limits) for migration rules, observability, planning, cache offloading, and shutdown behavior.
 
+### Native generation and realtime ASR
+
+Start vLLM with the model you want to serve. Both `dynamo-vllm-sidecar` and
+`python -m dynamo.vllm.sidecar` use the same flags for endpoint selection,
+namespace, component, and Dynamo discovery. Select the mode with
+`--endpoint-types` or `DYN_ENDPOINT_TYPES`. When the engine advertises one ID,
+either sidecar mode can start without repeating it.
+
+| Operator or client choice | Native generation | Realtime transcription |
+| --- | --- | --- |
+| Sidecar mode and upstream address | Defaults to `--endpoint-types chat,completions`. Set `--grpc-endpoint` or `DYN_SIDECAR_GRPC_ENDPOINT`. Native RL operations can also use an HTTP URL. | Set `--endpoint-types realtime` and the vLLM HTTP base URL via `--vllm-http-endpoint` or `VLLM_HTTP_ENDPOINT`. |
+| Model published to Dynamo | gRPC model metadata identifies the model, preferred served name, and aliases. | The worker registers one ID from `GET /v1/models`. It selects the sole distinct ID automatically. With several IDs, even aliases of one checkpoint, pass `--model <id>`. An empty catalog or unknown selection fails startup. |
+| Client requests | A chat or completions request names the served model in its `model` field. | In a transcription session, set `session.audio.input.transcription.model` to the registered ID. The sidecar forwards it to vLLM over the upstream WebSocket. |
+| Routing and controls | Supports aggregated and disaggregated generation, KV routing, and engine-dependent controls. | Serves one manually committed utterance per connection on an aggregated worker. The sidecar rejects mixed native/realtime endpoint types, disaggregation, encoder routing, and RL. |
+| Upstream health | Waits for gRPC services to report ready within a configurable startup deadline and watches their health after registration. | Checks the HTTP catalog and WebSocket greeting at startup. A later upstream outage can leave the worker registered. |
+
+**Follow-ups for a consistent CLI and readiness contract**
+
+- Group CLI help by mode and diagnose explicit options that have no effect, such as gRPC connection tuning on a realtime worker. Keep the explicit endpoint type selector because an HTTP URL can also be present on a native worker.
+- Give both modes the same startup retry and deadline controls. Define when loss of the realtime upstream should withdraw its worker from discovery and when recovery makes it ready again.
+- To publish aliases or select a protocol for future realtime models automatically, use explicit model metadata for preferred names, aliases, and supported capabilities. A list of model IDs alone cannot establish those relationships.
+
 ### Streaming transcription
 
 The experimental `--endpoint-types realtime` worker serves transcription
@@ -32,7 +54,7 @@ vllm serve Qwen/Qwen3-ASR-0.6B --port 8001 \
   --hf-overrides '{"architectures":["Qwen3ASRRealtimeGeneration"]}'
 
 # Sidecar
-dynamo-vllm-sidecar --endpoint-types realtime --model Qwen/Qwen3-ASR-0.6B \
+dynamo-vllm-sidecar --endpoint-types realtime \
   --vllm-http-endpoint http://127.0.0.1:8001
 
 # Client (Dynamo frontend on port 8000)
@@ -48,13 +70,10 @@ Commit once to receive the final transcript, then open a new connection for the
 next utterance. vLLM detects the language. This mode accepts the example client's
 default English hint but cannot enforce a language or transcription prompt.
 
-Before registration, the worker verifies the configured model ID against vLLM's
-`/v1/models` and checks the upstream WebSocket greeting. The first audio append
-starts the capture timeout. After the worker acknowledges a commit, it sends
-either a completed transcript or a transcription failure with the same `item_id`.
+The first audio append starts the capture timeout. After the worker acknowledges
+a commit, it sends either a completed transcript or a transcription failure with the same `item_id`.
 A duplicate commit receives its own error and the accepted utterance continues.
-Readiness follows the Dynamo worker after startup, so a later vLLM outage can
-leave the worker registered. Open a new session to retry a failed utterance.
+Open a new session to retry a failed utterance.
 
 ## SGLang
 

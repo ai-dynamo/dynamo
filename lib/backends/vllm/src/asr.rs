@@ -42,17 +42,18 @@ const OUTPUT_EVENTS: usize = 8;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The HTTP base URL must serve vLLM's transcription WebSocket for `model`.
+/// The HTTP base URL must serve the vLLM model catalog and transcription WebSocket.
 /// Authentication, custom headers, and proxy configuration are outside this experiment.
 #[derive(Clone, Debug)]
 pub struct AsrOptions {
     pub http_endpoint: HttpEndpoint,
-    pub model: String,
+    /// Select a served model when the catalog advertises multiple IDs.
+    pub model: Option<String>,
 }
 
 impl AsrOptions {
     pub fn validate(&self) -> Result<(), DynamoError> {
-        if self.model.trim().is_empty() {
+        if self.model.as_ref().is_some_and(|id| id.trim().is_empty()) {
             return Err(invalid_argument("ASR requires a nonempty served model"));
         }
         Ok(())
@@ -68,7 +69,7 @@ pub struct AsrEngine {
 }
 
 impl AsrEngine {
-    /// Check the served model ID and transcription greeting before worker registration.
+    /// Resolve the served model ID and check the transcription greeting before registration.
     pub async fn connect(options: AsrOptions) -> Result<Self, DynamoError> {
         options.validate()?;
         let base_url = options.http_endpoint.as_str().trim_end_matches('/');
@@ -77,7 +78,6 @@ impl AsrEngine {
         let secure = url.scheme() == "https";
         url.set_scheme(if secure { "wss" } else { "ws" })
             .map_err(|_| invalid_argument("invalid ASR WebSocket URL"))?;
-        url.query_pairs_mut().append_pair("model", &options.model);
         let connector = if secure {
             tokio::task::spawn_blocking(tls_connector)
                 .await
@@ -85,11 +85,17 @@ impl AsrEngine {
         } else {
             Connector::Plain
         };
-        catalog::check_model(&format!("{base_url}/v1/models"), &options.model, &connector).await?;
+        let model = catalog::resolve_model(
+            &format!("{base_url}/v1/models"),
+            options.model.as_deref(),
+            &connector,
+        )
+        .await?;
+        url.query_pairs_mut().append_pair("model", &model);
         let mut probe = open_socket(&url, connector.clone()).await?;
         let _ = tokio::time::timeout(Duration::from_secs(1), probe.close(None)).await;
         Ok(Self {
-            model: options.model,
+            model,
             websocket_url: url,
             connector,
             shutdown: CancellationToken::new(),

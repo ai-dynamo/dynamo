@@ -69,9 +69,9 @@ fn endpoint_type_selects_the_required_upstream() {
         assert_eq!(output.status.code(), Some(2));
         String::from_utf8(output.stderr).unwrap()
     };
-    assert!(run("realtime", None, &["--model", "qwen"]).contains("requires --vllm-http-endpoint"));
-    assert!(run("realtime", Some("http://localhost:8001"), &[]).contains("requires --model"));
+    assert!(run("realtime", None, &[]).contains("requires --vllm-http-endpoint"));
     assert!(run("chat", Some("http://localhost:8001"), &[]).contains("--grpc-endpoint"));
+    assert!(run("chat", None, &["--model", "qwen"]).contains("--model is only supported"));
 }
 
 struct Sidecar(std::process::Child);

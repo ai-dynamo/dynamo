@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{path::Path, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{State, WebSocketUpgrade, ws::Message},
+    extract::{Query, State, WebSocketUpgrade, ws::Message},
     routing::get,
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -40,12 +40,13 @@ pub enum Finish {
     Disconnect,
 }
 
-pub async fn start_upstream() -> Upstream {
+pub async fn start_upstream(model_ids: &[&str]) -> Upstream {
     let (tx, commits) = mpsc::channel(1);
+    let models: Vec<_> = model_ids.iter().map(|id| json!({"id": id})).collect();
     let app = Router::new()
         .route(
             "/v1/models",
-            get(|| async { Json(json!({"data": [{"id": MODEL}]})) }),
+            get(move || async move { Json(json!({"data": models})) }),
         )
         .route("/v1/realtime", get(upstream))
         .with_state(tx);
@@ -63,8 +64,10 @@ pub async fn start_upstream() -> Upstream {
 
 async fn upstream(
     State(commits): State<mpsc::Sender<oneshot::Sender<Finish>>>,
+    Query(query): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> axum::response::Response {
+    assert_eq!(query.get("model").map(String::as_str), Some(MODEL));
     ws.on_upgrade(move |mut socket| async move {
         socket
             .send(Message::Text(

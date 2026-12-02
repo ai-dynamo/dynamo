@@ -32,7 +32,7 @@ pub struct Args {
     #[command(flatten)]
     grpc: GrpcTransportArgs,
 
-    /// Served model ID for --endpoint-types realtime.
+    /// Served model ID for realtime. Omit when vLLM advertises exactly one ID.
     #[arg(long)]
     model: Option<String>,
 
@@ -89,17 +89,14 @@ impl Args {
         config.enable_local_indexer = false;
         config.enable_kv_routing = false;
         config.validate_realtime()?;
-        let missing = |flag: &str| {
-            Self::command().error(
-                ErrorKind::MissingRequiredArgument,
-                format!("--endpoint-types realtime requires {flag}"),
-            )
-        };
         let options = AsrOptions {
-            http_endpoint: self
-                .vllm_http_endpoint
-                .ok_or_else(|| missing("--vllm-http-endpoint"))?,
-            model: self.model.ok_or_else(|| missing("--model"))?,
+            http_endpoint: self.vllm_http_endpoint.ok_or_else(|| {
+                Self::command().error(
+                    ErrorKind::MissingRequiredArgument,
+                    "--endpoint-types realtime requires --vllm-http-endpoint",
+                )
+            })?,
+            model: self.model,
         };
         options.validate()?;
         Ok((options, config))
@@ -235,8 +232,6 @@ mod tests {
             endpoint_types,
             "--vllm-http-endpoint",
             "http://127.0.0.1:8000",
-            "--model",
-            "asr-model",
         ];
         argv.extend_from_slice(extra);
         Args::try_parse_from(argv)?.realtime_options()
@@ -249,7 +244,7 @@ mod tests {
             &["--namespace", "audio", "--discovery-backend", "file"],
         )
         .unwrap();
-        assert_eq!(options.model, "asr-model");
+        assert!(options.model.is_none());
         assert_eq!(config.namespace, "audio");
         assert_eq!(config.runtime.discovery_backend.as_deref(), Some("file"));
         assert_eq!(config.endpoint_types, "realtime");
@@ -269,5 +264,11 @@ mod tests {
         ] {
             assert!(parse(types, extra).is_err());
         }
+    }
+
+    #[test]
+    fn asr_rejects_an_explicit_blank_model_before_connecting() {
+        let error = parse("realtime", &["--model", " "]).unwrap_err();
+        assert!(error.to_string().contains("nonempty served model"));
     }
 }

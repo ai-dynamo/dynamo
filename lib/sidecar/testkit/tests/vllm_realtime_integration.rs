@@ -36,7 +36,11 @@ impl Drop for Sidecar {
     }
 }
 
-fn start_sidecar(url: &str, model: &str, discovery: &Path) -> (Sidecar, tempfile::NamedTempFile) {
+fn start_sidecar(
+    url: &str,
+    model: Option<&str>,
+    discovery: &Path,
+) -> (Sidecar, tempfile::NamedTempFile) {
     let logs = tempfile::NamedTempFile::new().unwrap();
     let mut command = support::sidecar_command("dynamo-vllm-sidecar", "DYNAMO_VLLM_SIDECAR_BIN");
     for (key, _) in std::env::vars_os() {
@@ -47,6 +51,9 @@ fn start_sidecar(url: &str, model: &str, discovery: &Path) -> (Sidecar, tempfile
             command.env_remove(key);
         }
     }
+    if let Some(model) = model {
+        command.args(["--model", model]);
+    }
     let child = Sidecar(
         command
             .args([
@@ -54,8 +61,6 @@ fn start_sidecar(url: &str, model: &str, discovery: &Path) -> (Sidecar, tempfile
                 "realtime",
                 "--vllm-http-endpoint",
                 url,
-                "--model",
-                model,
                 "--namespace",
                 "media-test",
                 "--component",
@@ -96,10 +101,10 @@ async fn wait_for_exit(child: &mut Sidecar) -> ExitStatus {
 
 #[tokio::test]
 async fn wrong_model_fails_before_registration() {
-    let upstream = common::start_upstream().await;
+    let upstream = common::start_upstream(&[MODEL]).await;
     let discovery = tempfile::tempdir().unwrap();
     let wrong_model = "Qwen/Qwen3-ASR-0.6";
-    let (mut child, logs) = start_sidecar(&upstream.url, wrong_model, discovery.path());
+    let (mut child, logs) = start_sidecar(&upstream.url, Some(wrong_model), discovery.path());
     assert!(!wait_for_exit(&mut child).await.success());
     let logs = std::fs::read_to_string(logs.path()).unwrap();
     assert!(
@@ -109,19 +114,42 @@ async fn wrong_model_fails_before_registration() {
 }
 
 #[tokio::test]
+async fn omitted_model_reports_empty_or_ambiguous_upstream_catalog() {
+    for (models, expected) in [
+        (&[][..], &["/v1/models", "no model IDs"][..]),
+        (
+            &["asr-alias", MODEL][..],
+            &["--model", "asr-alias", MODEL][..],
+        ),
+    ] {
+        let upstream = common::start_upstream(models).await;
+        let discovery = tempfile::tempdir().unwrap();
+        let (mut child, logs) = start_sidecar(&upstream.url, None, discovery.path());
+        assert!(!wait_for_exit(&mut child).await.success());
+        let logs = std::fs::read_to_string(logs.path()).unwrap();
+        for diagnostic in expected {
+            assert!(
+                logs.contains(diagnostic),
+                "missing {diagnostic:?} in {logs}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn duplicate_commit_preserves_accepted_transcript() {
-    exercise_committed_turn(Finish::Complete).await;
+    exercise_committed_turn(Finish::Complete, &[MODEL], None).await;
 }
 
 #[tokio::test]
 async fn disconnected_upstream_fails_the_committed_item() {
-    exercise_committed_turn(Finish::Disconnect).await;
+    exercise_committed_turn(Finish::Disconnect, &["another-id", MODEL], Some(MODEL)).await;
 }
 
-async fn exercise_committed_turn(outcome: Finish) {
-    let mut upstream = common::start_upstream().await;
+async fn exercise_committed_turn(outcome: Finish, models: &[&str], selected: Option<&str>) {
+    let mut upstream = common::start_upstream(models).await;
     let discovery = tempfile::tempdir().unwrap();
-    let (mut child, _logs) = start_sidecar(&upstream.url, MODEL, discovery.path());
+    let (mut child, _logs) = start_sidecar(&upstream.url, selected, discovery.path());
     let (runtime, drt) = common::runtime(discovery.path()).await;
     let endpoint = common::endpoint(&drt);
     let router = common::router(&endpoint).await;
