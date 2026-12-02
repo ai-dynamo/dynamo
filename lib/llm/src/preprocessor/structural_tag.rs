@@ -810,6 +810,13 @@ impl OpenAIPreprocessor {
         }
     }
 
+    pub(super) fn uses_sglang_reasoning_gate(&self) -> bool {
+        self.structural_tag_reasoning_metadata(TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY)
+            || self.runtime_config.supports_runtime_capability(
+                dynamo_model_card::local_model::runtime_config::SGLANG_GENERATE_CAPABILITY,
+            )
+    }
+
     fn structural_tag_reasoning_metadata(&self, key: &str) -> bool {
         match self.runtime_config.get_engine_specific::<bool>(key) {
             Ok(Some(excludes_reasoning)) => excludes_reasoning,

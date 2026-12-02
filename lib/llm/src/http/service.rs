@@ -130,6 +130,7 @@ fn apply_request_tool_call_parsing_options(
             parser_name,
             !parsing_options.reasoning_disabled,
             reasoning_boundary,
+            structural_tag_config.is_some(),
         ) {
             uses_structural_tag = true;
         }
@@ -734,6 +735,7 @@ mod tests {
         let non_gating = ParsingOptions {
             tool_call_parser: Some("kimi_k3".to_string()),
             reasoning_parser: Some("kimi_k3".to_string()),
+            structural_tag: Some(Default::default()),
             backend_defers_structured_output_reasoning: false,
             ..Default::default()
         };
@@ -746,9 +748,20 @@ mod tests {
         );
         assert!(result.guided_tool_constraint.frames_structured_answer());
 
+        let tags_disabled = ParsingOptions {
+            tool_call_parser: Some("kimi_k3".to_string()),
+            reasoning_parser: Some("kimi_k3".to_string()),
+            structural_tag: None,
+            backend_defers_structured_output_reasoning: false,
+            ..Default::default()
+        };
+        let result = apply_request_tool_call_parsing_options(tags_disabled, &req).unwrap();
+        assert_eq!(result.guided_tool_constraint, GuidedToolConstraint::None);
+
         let gating = ParsingOptions {
             tool_call_parser: Some("kimi_k3".to_string()),
             reasoning_parser: Some("kimi_k3".to_string()),
+            structural_tag: Some(Default::default()),
             backend_defers_structured_output_reasoning: true,
             ..Default::default()
         };
@@ -764,6 +777,7 @@ mod tests {
         let non_gating = ParsingOptions {
             tool_call_parser: Some("kimi_k3".to_string()),
             reasoning_parser: Some("kimi_k3".to_string()),
+            structural_tag: Some(Default::default()),
             backend_defers_structured_output_reasoning: false,
             ..Default::default()
         };
