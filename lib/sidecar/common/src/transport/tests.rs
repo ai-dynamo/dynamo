@@ -29,6 +29,7 @@ fn config() -> GrpcTransportConfig {
         connect_attempt_timeout: Duration::from_millis(80),
         retry_interval: Duration::from_millis(10),
         startup_deadline: Duration::from_millis(100),
+        ..GrpcTransportConfig::default()
     }
 }
 
@@ -190,6 +191,7 @@ async fn a_unix_socket_endpoint_waits_for_its_socket_then_serves_rpcs() {
         connect_attempt_timeout: Duration::from_millis(500),
         retry_interval: Duration::from_millis(10),
         startup_deadline: Duration::from_secs(5),
+        ..GrpcTransportConfig::default()
     };
     let server_path = path.clone();
     let server = tokio::spawn(async move {

@@ -7,9 +7,7 @@ use std::time::Duration;
 
 use dynamo_backend_common::DynamoError;
 use dynamo_backend_common::error::connection_timeout;
-use dynamo_sidecar_common::{
-    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig,
-};
+use dynamo_sidecar_common::{GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tonic::transport::Channel;
 
@@ -71,14 +69,14 @@ impl OpenEngineClient {
 
     fn inference(&self) -> InferenceClient<Channel> {
         InferenceClient::new(self.pool.next_channel())
-            .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-            .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
+            .max_decoding_message_size(self.pool.max_message_size())
+            .max_encoding_message_size(self.pool.max_message_size())
     }
 
     fn control(&self) -> ControlClient<Channel> {
         ControlClient::new(self.pool.next_channel())
-            .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-            .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
+            .max_decoding_message_size(self.pool.max_message_size())
+            .max_encoding_message_size(self.pool.max_message_size())
     }
 
     /// Opens a `Generate` stream. The status comes back raw because its code

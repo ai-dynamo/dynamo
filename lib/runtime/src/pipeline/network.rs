@@ -131,7 +131,7 @@ impl ResponsePlaneMode {
 crate::env_config! {
     /// Read the configured TCP max message size once and share it across client,
     /// server, and zero-copy decoder code paths.
-    pub(crate) fn get_tcp_max_message_size() -> usize =
+    pub fn get_tcp_max_message_size() -> usize =
         crate::config::environment_names::request_plane::DYN_TCP_MAX_MESSAGE_SIZE,
         default = DEFAULT_TCP_MAX_MESSAGE_SIZE;
 }

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use dynamo_backend_common::DynamoError;
 use dynamo_sidecar_common::v14::GrpcChannelPool;
-use dynamo_sidecar_common::{DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig};
+use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
@@ -63,8 +63,8 @@ impl VllmClient {
 
     pub(crate) fn control_client(&self) -> pb::control_client::ControlClient<Channel> {
         pb::control_client::ControlClient::new(self.pool.next_channel())
-            .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-            .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
+            .max_encoding_message_size(self.pool.max_message_size())
+            .max_decoding_message_size(self.pool.max_message_size())
     }
 
     pub(crate) async fn wait_for_services(
@@ -169,8 +169,8 @@ impl VllmClient {
         data_parallel_rank: Option<u32>,
     ) -> Result<tonic::Streaming<pb::GenerateResponse>, DynamoError> {
         let mut client = pb::inference_client::InferenceClient::new(self.pool.next_channel())
-            .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-            .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE);
+            .max_encoding_message_size(self.pool.max_message_size())
+            .max_decoding_message_size(self.pool.max_message_size());
         let mut request = tonic::Request::new(request);
         if let Some(rank) = data_parallel_rank {
             request
@@ -186,8 +186,8 @@ impl VllmClient {
 
     pub(crate) async fn kv_event_sources(&self) -> Result<Vec<pb::KvEventSource>, DynamoError> {
         let mut client = pb::control_client::ControlClient::new(self.pool.next_channel())
-            .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-            .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE);
+            .max_encoding_message_size(self.pool.max_message_size())
+            .max_decoding_message_size(self.pool.max_message_size());
         client
             .get_kv_event_sources(pb::GetKvEventSourcesRequest {})
             .await
