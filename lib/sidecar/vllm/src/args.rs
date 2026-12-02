@@ -16,6 +16,9 @@ fn parse_http_endpoint(raw: &str) -> Result<HttpEndpoint, String> {
     about = "Run a Dynamo worker against vLLM's native gRPC service"
 )]
 pub struct Args {
+    /// Enable experimental serialized text decisions after native gRPC qualification.
+    #[arg(long, env = "DYN_VLLM_SYSTEMONE_SERIAL")]
+    pub systemone_serial: bool,
     #[command(flatten)]
     pub sidecar: SidecarArgs,
 
@@ -39,6 +42,7 @@ impl Args {
     pub fn engine_options(self) -> VllmEngineOptions {
         let mut common = self.sidecar.common;
         VllmEngineOptions {
+            systemone_serial: self.systemone_serial,
             endpoint: self.sidecar.grpc_endpoint,
             transport: self.sidecar.grpc.config(),
             http_endpoint: self.vllm_http_endpoint,
@@ -148,5 +152,22 @@ mod tests {
         assert_eq!(options.structural_tag, None);
         assert_eq!(options.http_endpoint, None);
         assert_eq!(options.rl_world_size, None);
+        assert!(!options.systemone_serial);
+    }
+
+    #[test]
+    fn decision_opt_in_rejects_disaggregated_serving_before_connecting() {
+        let options = Args::try_parse_from([
+            "sidecar",
+            "--grpc-endpoint",
+            "worker.example:12345",
+            "--systemone-serial",
+            "--disaggregation-mode",
+            "decode",
+        ])
+        .unwrap()
+        .engine_options();
+        assert!(options.systemone_serial);
+        assert!(options.validate().is_err());
     }
 }

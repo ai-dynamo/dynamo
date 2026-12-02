@@ -337,7 +337,8 @@ impl SamplingParams {
 
     pub(crate) fn project_output_options(&self) -> Result<OutputOptions, String> {
         Ok(OutputOptions {
-            logprobs: project_logprob_count(self.logprobs, "logprobs")?,
+            logprobs: project_logprob_count(self.logprobs, "logprobs")?
+                .or_else(|| self.logprob_token_ids.as_ref().map(|ids| ids.len() as u32)),
             prompt_logprobs: project_logprob_count(self.prompt_logprobs, "prompt_logprobs")?,
             skip_special_tokens: self.skip_special_tokens,
             ..Default::default()

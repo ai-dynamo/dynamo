@@ -12,6 +12,25 @@ Check the versions in your deployment.
 
 ## vLLM
 
+### Experimental Text Decisions
+
+Set `DYN_VLLM_SYSTEMONE_SERIAL=true` (or pass `--systemone-serial` to `dynamo-vllm-sidecar`) to opt in to causal scoring for OpenAI `POST /v1/decisions` and Jev `POST /v1/systemone`. The sidecar uses native `Inference.GenerateStream` with explicit candidate token IDs; it does not proxy the engine's HTTP decision endpoints or require a new Decisions RPC. The public [decision API contracts](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/use-cases/decision-model/apis.md) remain unchanged.
+
+The initial profile requires vLLM `0.34.0`, native protocol `0.6` or later, `--max-num-seqs 1`, DP=1, aggregated serving, no LoRA, no engine reasoning parser, and `--logprobs-mode raw_logprobs`. Reported version, parallelism, concurrency and parser settings are checked before registration. A startup scoring probe must return complete finite candidate scores and measured cache-read usage before the decision capability is published. The probe does not replace model-specific numerical or SDK qualification. Ordinary workers do not advertise decisions by default.
+
+Use the standard causal generation runner and scheduler, without speculative decoding or KV/encoder transfer configuration. Native discovery does not expose all resolved settings checked by the in-process Python decision profile, including model implementation, logprob mode and scheduler class. These remain operator configuration requirements, not automatically verified facts. Extending discovery and completing live qualification are required before treating the sidecar profile as equivalent to the in-process qualified profile.
+
+With matching native-engine and Dynamo builds, the existing launcher accepts:
+
+```bash
+DYN_VLLM_SYSTEMONE_SERIAL=true MAX_CONCURRENT_SEQS=1 \
+  bash lib/sidecar/vllm/launch/agg.sh --logprobs-mode raw_logprobs
+```
+
+This profile supports text-only causal models and the frontend's existing vLLM limit of 26 candidates. Each question performs one internal generation step, counted in output usage. Cache salts stay request-local. Native decision heads, multimodal decisions, disaggregation, and relaxed scheduling are outside this profile. CPU protocol and lifecycle tests do not establish live GPU parity or physical cancellation settlement; qualify the exact engine, checkpoint, tokenizer and template before production use.
+
+### Standard Generation
+
 The standard generation path requires one completion per request (`n=1`). It accepts image, video, and audio input. It does not accept prompt embeddings or per-request `mm_processor_kwargs`. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend.
 
 Runtime weight updates require the engine to report support for weight updates. Sleep and wake controls require engine support for sleep mode. Configure speculative decoding in the native engine. Test each model, algorithm, routing, disaggregation, and telemetry combination separately.

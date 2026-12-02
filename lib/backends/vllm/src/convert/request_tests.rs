@@ -67,6 +67,95 @@ fn plugin_request(body: serde_json::Value) -> PreprocessedRequest {
 }
 
 #[test]
+fn causal_candidate_scores_reach_native_grpc() {
+    let native = dynamo_frontend_protocols::systemone::causal_scoring_request(
+        &[11, 22, 33],
+        &[43, 42],
+        "decision-scope",
+    )
+    .unwrap();
+    let request = plugin_request(native);
+    let mut state = ResponseState::new(&request, DisaggregationMode::Aggregated);
+    let wire =
+        build_generate_request(request, "decision".into(), DisaggregationMode::Aggregated).unwrap();
+    let response_options = wire.response.unwrap();
+    assert_eq!(
+        response_options.output_candidates.unwrap().select,
+        Some(pb::candidate_tokens::Select::TokenIds(pb::TokenIds {
+            ids: vec![43, 42]
+        }))
+    );
+    assert!(response_options.output_logprobs);
+    assert_eq!(wire.stopping.unwrap().max_new_tokens, 1);
+    assert_eq!(
+        wire.kv.unwrap().cache_salt,
+        "dynamo-cache-salt:decision-scope"
+    );
+    let mut response = sequence_response(true, true, None);
+    response
+        .outputs
+        .as_mut()
+        .unwrap()
+        .finish_info
+        .as_mut()
+        .unwrap()
+        .num_cached_tokens = Some(0);
+    let output = state.convert(response).unwrap().unwrap();
+    assert_eq!(
+        output.completion_usage.as_ref().unwrap().completion_tokens,
+        1
+    );
+    let mut collector =
+        dynamo_frontend_protocols::systemone::VllmScoreCollector::new(vec![43, 42], 3).unwrap();
+    collector.observe(&output).unwrap();
+    let result = collector.finish().unwrap();
+    assert_eq!(result.cached_tokens, 0);
+    assert_eq!(result.scores, vec![-0.5, -0.25]);
+}
+
+#[test]
+fn candidate_reads_reject_incomplete_or_ambiguous_controls() {
+    for ids in [json!([]), json!([3, 3]), json!([-1]), json!([true])] {
+        let mut request = minimal_request();
+        request.extra_args =
+            Some(json!({"vllm_tito": {"sampling_params": {"logprob_token_ids": ids}}}));
+        assert_invalid(
+            build_generate_request(
+                request,
+                "bad-candidates".into(),
+                DisaggregationMode::Aggregated,
+            )
+            .unwrap_err(),
+        );
+    }
+    let mut request = plugin_request(
+        dynamo_frontend_protocols::systemone::causal_scoring_request(&[11], &[42, 43], "scope")
+            .unwrap(),
+    );
+    request.extra_args.as_mut().unwrap()["vllm_tito"]["sampling_params"]["logprobs"] = json!(2);
+    assert_invalid(
+        build_generate_request(
+            request,
+            "ambiguous-candidates".into(),
+            DisaggregationMode::Aggregated,
+        )
+        .unwrap_err(),
+    );
+}
+
+#[test]
+fn candidate_reads_never_clamp_nonfinite_scores_into_success() {
+    let request = plugin_request(
+        dynamo_frontend_protocols::systemone::causal_scoring_request(&[11], &[42, 43], "scope")
+            .unwrap(),
+    );
+    let mut state = ResponseState::new(&request, DisaggregationMode::Aggregated);
+    let mut response = sequence_response(true, true, None);
+    response.outputs.as_mut().unwrap().candidate_tokens[0].tokens[0].logprob = f32::NEG_INFINITY;
+    assert!(state.convert(response).is_err());
+}
+
+#[test]
 fn plugin_preserves_typed_controls() {
     for mode in [DisaggregationMode::Aggregated, DisaggregationMode::Decode] {
         let mut request = plugin_request(json!({

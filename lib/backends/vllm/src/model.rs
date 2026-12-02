@@ -44,6 +44,26 @@ pub(crate) struct DiscoveredModel {
 }
 
 impl DiscoveredModel {
+    pub(crate) fn qualify_decisions(&self) -> Result<(), DynamoError> {
+        if self.server.engine_version.split('+').next() != Some("0.34.0")
+            || !self.reports_proto_0_6()
+            || self.server.max_running_requests != 1
+            || self.server.max_model_len < 2
+            || self.supports_lora()
+            || self.reasoning_parser().is_some()
+            || !self.server.parallelism.as_ref().is_some_and(|parallel| {
+                parallel.data_parallel_size == 1
+                    && parallel.data_parallel_rank == 0
+                    && parallel.decode_context_parallel_size <= 1
+            })
+        {
+            return Err(client::invalid_argument(
+                "--systemone-serial requires vLLM 0.34.0 with vllm-proto >=0.6, max-num-seqs=1, DP=1, no LoRA, and reasoning-parser=none",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn from_proto(
         model: pb::ModelInfo,
         server: pb::ServerInfo,
@@ -789,6 +809,31 @@ mod tests {
                 registration.total_kv_blocks, None,
                 "{case}: KV routing disabled"
             );
+        }
+    }
+    #[test]
+    fn decision_runtime_requires_reported_serial_profile() {
+        let mut info = model_info();
+        info.supports_lora = false;
+        info.reasoning_parser.clear();
+        let mut server = server_info();
+        server.engine_version = "0.34.0".into();
+        server.max_running_requests = 1;
+        let parallel = server.parallelism.as_mut().unwrap();
+        parallel.data_parallel_size = 1;
+        parallel.data_parallel_size_local = 1;
+        let good = DiscoveredModel::from_proto(info, server).unwrap();
+        good.qualify_decisions().unwrap();
+        for change in [
+            |model: &mut DiscoveredModel| model.server.max_running_requests = 2,
+            |model: &mut DiscoveredModel| model.server.proto_version.clear(),
+            |model: &mut DiscoveredModel| model.server.engine_version = "0.33.0".into(),
+            |model: &mut DiscoveredModel| model.server.parallelism = None,
+            |model: &mut DiscoveredModel| model.identity.reasoning_parser = Some("auto".into()),
+        ] {
+            let mut bad = good.clone();
+            change(&mut bad);
+            assert!(bad.qualify_decisions().is_err());
         }
     }
 }

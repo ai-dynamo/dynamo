@@ -27,6 +27,107 @@ use support::{
     WireFixture,
 };
 
+#[tokio::test]
+async fn vllm_decisions_register_only_after_a_complete_native_probe() {
+    use dynamo_frontend_protocols::systemone::{VllmScoreCollector, causal_scoring_request};
+    use dynamo_llm::generate_format::{ClientRequest, GenerateFormat, Worker};
+    use dynamo_vllm::generate_format::VllmFormat;
+
+    let control = Controller::<vllm_fixture::Adapter>::default();
+    let mut fixture = vllm_fixture::Fixture::start(control.clone(), FixtureConfig::default()).await;
+    fixture.enable_decision_profile();
+    let mut options = dynamo_vllm::VllmEngineOptions::new(
+        dynamo_vllm::GrpcEndpoint::parse(&fixture.server.endpoint(), "test").unwrap(),
+    );
+    options.systemone_serial = true;
+    let engine = bounded(
+        "connect decision sidecar",
+        dynamo_vllm::VllmEngine::connect(options),
+    )
+    .await
+    .unwrap()
+    .0;
+    let metadata = bounded("qualify decision sidecar", engine.start(0))
+        .await
+        .unwrap();
+    assert_eq!(metadata.runtime_data["vllm_causal_decision_v1"], true);
+    let ctx = mock_context();
+    let body =
+        serde_json::to_vec(&causal_scoring_request(&[11, 22], &[43, 42], "request-scope").unwrap())
+            .unwrap();
+    let headers = [(
+        "content-type".parse().unwrap(),
+        "application/json".parse().unwrap(),
+    )]
+    .into_iter()
+    .collect();
+    let opened = VllmFormat
+        .open(ClientRequest {
+            body: &body,
+            headers: &headers,
+            default_request_id: ctx.id(),
+        })
+        .unwrap();
+    opened.validation.unwrap();
+    let request = (opened.bind)(&Worker {
+        model: &metadata.model,
+        engine_info: &serde_json::Value::Null,
+        kv_cache_block_size: 16,
+        lora_name: None,
+        tower_connector_lora_enabled: false,
+        supports_content_parts: false,
+    })
+    .unwrap()
+    .request;
+    let handle = control.request(ctx.id(), RequestPlan::default());
+    let outputs = collect(&engine, request, GenerateContext::new(ctx, None)).await;
+    let mut collector = VllmScoreCollector::new(vec![43, 42], 2).unwrap();
+    for output in outputs {
+        collector.observe(&output.unwrap()).unwrap();
+    }
+    assert_eq!(collector.finish().unwrap().scores.len(), 2);
+    let native = handle.native_request().unwrap();
+    assert_eq!(
+        native.kv.unwrap().cache_salt,
+        "dynamo-cache-salt:request-scope"
+    );
+    assert_eq!(
+        native.response.unwrap().output_candidates.unwrap().select,
+        Some(dynamo_vllm::proto::candidate_tokens::Select::TokenIds(
+            dynamo_vllm::proto::TokenIds { ids: vec![43, 42] }
+        ))
+    );
+    finish(&mut fixture, &engine).await;
+}
+
+#[tokio::test]
+async fn vllm_decisions_do_not_register_when_the_native_probe_fails() {
+    let control = Controller::<vllm_fixture::Adapter>::default();
+    let mut fixture = vllm_fixture::Fixture::start(control.clone(), FixtureConfig::default()).await;
+    fixture.enable_decision_profile();
+    let mut options = dynamo_vllm::VllmEngineOptions::new(
+        dynamo_vllm::GrpcEndpoint::parse(&fixture.server.endpoint(), "test").unwrap(),
+    );
+    options.systemone_serial = true;
+    let engine = bounded(
+        "connect decision sidecar",
+        dynamo_vllm::VllmEngine::connect(options),
+    )
+    .await
+    .unwrap()
+    .0;
+    control.next_request(RequestPlan {
+        open: OpenAction::Reject,
+        ..Default::default()
+    });
+    assert!(
+        bounded("reject failed scoring probe", engine.start(0))
+            .await
+            .is_err()
+    );
+    finish(&mut fixture, &engine).await;
+}
+
 fn after_token_responses(count: usize, action: StreamAction) -> RequestPlan {
     RequestPlan {
         stream: Some(StreamFault {
