@@ -276,7 +276,7 @@ When the client requests response metadata via `extra_fields`, the response incl
 
 ### Activation monitor scores
 
-**Configure.** A sidecar-enabled worker sends monitor data to a separate, running scorer.
+**Single fixed scorer.** A sidecar-enabled worker sends monitor data to a separate, running scorer.
 For SGLang, start `python -m sglang_activation_monitor_sidecar` with a named probe such as
 `--monitor cyber=/models/probe`. Launch each Dynamo SGLang worker with
 `--activation-monitor-sidecar-probes '[{"name":"cyber","checkpoint":"/models/probe"}]'` and
@@ -293,24 +293,27 @@ Set the same owner map on every frontend, for example `DYN_MONITOR_SCORES_ENDPOI
 Setting this variable enables `GET /v1/monitor_scores`. Each value must be a bare HTTP(S) origin
 without credentials, a path, a query, or a fragment. Dynamo appends `/v1/monitor_scores`.
 
-**SGLang per-request scorers.** With a named-owner-capable SGLang build, configure a pool
-by served model name on each frontend. Use the scorer IDs derived from their advertised HTTP addresses.
+**SGLang per-request scorer pool.** With a named-owner-capable SGLang build, list each scorer once in `scorers.yaml`. Use its advertised HTTP **IP and port** (bracket IPv6) and the feature socket reachable by every participating worker. For example:
+
+```yaml
+scorers:
+  - score_http: 10.0.0.7:8001
+    feature_endpoint: tcp://10.0.0.7:5557
+  - score_http: 10.0.0.8:8001
+    feature_endpoint: tcp://10.0.0.8:5557
+```
+
+From the Dynamo repository root, render the settings once for the worker's `--served-model-name`. The HTTP address determines the owner ID. The feature endpoint tells workers where to send that owner's features.
 
 ```bash
-export DYN_MONITOR_SCORES_ENDPOINTS='{"489c8830ffcaf9b267f8e8036966e212":"http://10.0.0.7:8001","c204257de9cf5173818fb7dc57ae38ff":"http://10.0.0.8:8001"}'
-export DYN_SGLANG_SCORER_POOLS='{"my-model":["489c8830ffcaf9b267f8e8036966e212","c204257de9cf5173818fb7dc57ae38ff"]}'
+python3 examples/backends/sglang/deploy/render_scorer_pool.py --model my-model scorers.yaml > scorer-pool.env
 ```
 
-On every participating SGLang worker, replace the single feature endpoint with the same map of private feature endpoints.
+Source the generated file before starting each frontend and worker. Frontends read `DYN_SGLANG_SCORER_POOLS` and `DYN_MONITOR_SCORES_ENDPOINTS` from the environment. On each aggregate, prefill, or decode worker, use `--activation-monitor-sidecar-owners "$SGLANG_SCORER_OWNERS"` in place of the fixed endpoint. Keep the probe settings from the single-scorer setup.
 
-```text
---activation-monitor-sidecar-owners '{"489c8830ffcaf9b267f8e8036966e212":"tcp://10.0.0.7:5557","c204257de9cf5173818fb7dc57ae38ff":"tcp://10.0.0.8:5557"}'
-```
+Dynamo selects an owner before prefix lookup and keeps it through prefill and decode. A separately admitted continuation may select a different owner and start with a cold prefix. Use frontend-tokenized LLM workers. Signed remote re-prefill requires a compatible prefill ingress. A scorer restart can invalidate retained history.
 
-Dynamo selects one configured owner before prefix lookup. Any eligible worker can use that
-owner. A separately admitted continuation may use another owner and start with a cold prefix.
-Use frontend-tokenized LLM workers. Signed remote re-prefill needs a compatible prefill ingress;
-scorer restarts can invalidate retained history.
+Render after individual addresses have been assigned. Processes can then start together. If addresses or membership change, regenerate the file and roll it out to workers and frontends. Add new owners to eligible workers before frontends can select them. Drain retiring scorers before removing their routes. Removing a read route also makes outstanding handles for that owner unreachable through Dynamo.
 
 **Request and read scores.** For a single-choice, frontend-tokenized chat or text completion,
 include `{"nvext":{"extra_fields":["monitor_scores_handle"]}}` in the request body.

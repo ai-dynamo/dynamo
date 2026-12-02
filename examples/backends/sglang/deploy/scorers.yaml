@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+scorers:
+  - score_http: 10.0.0.7:8001
+    feature_endpoint: tcp://10.0.0.7:5557
+  - score_http: 10.0.0.8:8001
+    feature_endpoint: tcp://10.0.0.8:5557

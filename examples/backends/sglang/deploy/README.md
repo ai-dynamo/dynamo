@@ -51,6 +51,24 @@ See the [XPU deployment README](./xpu/README.md) for detailed prerequisites and 
 per SGLang worker. For model selection before worker selection, see the
 [Switchyard deployment example](gaie/switchyard/README.md).
 
+## Per-request scorer pool
+
+For a single fixed scorer, use `--activation-monitor-sidecar-endpoint`. To let Dynamo choose a scorer for each request, edit [scorers.yaml](scorers.yaml) with the HTTP and feature addresses of each individual scorer. Each scorer must listen on both addresses and load the same named probes as the workers.
+
+For example, from the repository root, start the aggregate launcher with a compatible model and probe checkpoint at `/models/probe`:
+
+```bash
+MODEL=Qwen/Qwen3-0.6B
+DEPLOY=examples/backends/sglang/deploy
+python3 "$DEPLOY/render_scorer_pool.py" --model "$MODEL" "$DEPLOY/scorers.yaml" > scorer-pool.env &&
+  source ./scorer-pool.env &&
+  examples/backends/sglang/launch/agg.sh --model-path "$MODEL" \
+    --activation-monitor-sidecar-probes '[{"name":"cyber","checkpoint":"/models/probe"}]' \
+    --activation-monitor-sidecar-owners "$SGLANG_SCORER_OWNERS"
+```
+
+For Kubernetes, set the generated `DYN_SGLANG_SCORER_POOLS` and `DYN_MONITOR_SCORES_ENDPOINTS` on every frontend. Pass the generated owner map as one JSON argument to `--activation-monitor-sidecar-owners` on every participating worker, including both roles in disaggregated serving. The renderer runs offline once the scorer addresses are assigned. Rerender and roll out the settings whenever they change.
+
 ## CRD Structure
 
 All templates use the **DynamoGraphDeployment** CRD:
