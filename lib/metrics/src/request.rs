@@ -15,9 +15,10 @@ use prometheus::{
     proto::{Metric, MetricFamily},
 };
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::{
-        Arc, LazyLock, OnceLock,
+        Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -549,6 +550,7 @@ pub struct RequestMetrics {
     generating_input_tokens: prometheus::IntGauge,
     input_tokens: prometheus::IntCounter,
     output_tokens: prometheus::IntCounter,
+    finish_reason: Mutex<Option<Cow<'static, str>>>,
 }
 
 const STATE_AWAITING_FIRST_TOKEN: &str = "awaiting_first_token";
@@ -577,7 +579,25 @@ impl RequestMetrics {
                 .with_label_values(&[model, STATE_GENERATING]),
             input_tokens: metrics.input_tokens_counter.with_label_values(labels),
             output_tokens: metrics.output_tokens_counter.with_label_values(labels),
+            finish_reason: Mutex::new(None),
         }
+    }
+
+    /// Record the terminal finish reason observed for this request (e.g. `"stop"`,
+    /// `"length"`, `"tool_calls"`). Logged on request completion; adds no Prometheus
+    /// series.
+    pub fn observe_finish_reason(&self, finish_reason: impl Into<Cow<'static, str>>) {
+        if let Ok(mut guard) = self.finish_reason.lock() {
+            *guard = Some(finish_reason.into());
+        }
+    }
+
+    /// Terminal finish reason recorded for this request, if any.
+    pub fn finish_reason(&self) -> Option<Cow<'static, str>> {
+        self.finish_reason
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     /// Count a prompt of `tokens` tokens as soon as it is tokenized. A batched
@@ -2046,6 +2066,7 @@ impl Drop for InflightGuard {
 
         let elapsed_ms = (duration * 1000.0) as u64;
         let status_str = self.status.as_str();
+        let finish_reason = self.request.finish_reason();
         match completion {
             RequestCompletion::Error => {
                 let detail = match self.error_type {
@@ -2071,6 +2092,7 @@ impl Drop for InflightGuard {
                     status = %status_str,
                     error_type = %self.error_type,
                     error_detail = %detail,
+                    finish_reason = finish_reason.as_deref(),
                     elapsed_ms = %elapsed_ms,
                     "request completed"
                 );
@@ -2084,6 +2106,7 @@ impl Drop for InflightGuard {
                     status = %completion.as_str(),
                     error_type = %self.error_type,
                     error_detail = "cancelled before completion",
+                    finish_reason = finish_reason.as_deref(),
                     elapsed_ms = %elapsed_ms,
                     "request completed"
                 );
@@ -2095,6 +2118,7 @@ impl Drop for InflightGuard {
                     endpoint = %self.endpoint,
                     request_type = %self.request_type,
                     status = %status_str,
+                    finish_reason = finish_reason.as_deref(),
                     elapsed_ms = %elapsed_ms,
                     "request completed"
                 );
@@ -2406,6 +2430,11 @@ impl ResponseMetricCollector {
         if let Some(count) = detokenize_count {
             self.detokenize_count_total = count;
         }
+    }
+
+    /// Record the terminal finish reason for request-completion logging.
+    pub fn observe_finish_reason(&mut self, finish_reason: impl Into<Cow<'static, str>>) {
+        self.request.observe_finish_reason(finish_reason);
     }
 
     /// Observe a response with input sequence length and number of new tokens

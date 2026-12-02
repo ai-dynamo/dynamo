@@ -96,7 +96,7 @@ fn apply_request_tool_call_parsing_options(
         .response_format
         .as_ref()
         .is_some_and(|format| !matches!(format, dynamo_protocols::types::ResponseFormat::Text));
-    let uses_structural_tag = dynamo_preprocessor::structural_tag::structural_tag_decision(
+    let mut uses_structural_tag = dynamo_preprocessor::structural_tag::structural_tag_decision(
         (
             parsing_options.tool_call_parser.as_deref(),
             parsing_options.reasoning_parser.as_deref(),
@@ -109,6 +109,34 @@ fn apply_request_tool_call_parsing_options(
         parsing_options.exclude_tools_when_tool_choice_none,
     )?
     .is_required();
+    let is_forced_tool_choice = matches!(
+        tool_choice,
+        ChatCompletionToolChoiceOption::Required | ChatCompletionToolChoiceOption::Named(_)
+    );
+    if !uses_structural_tag
+        && !is_forced_tool_choice
+        && has_structured_output
+        && !dynamo_preprocessor::tool_choice::has_explicit_guided_decoding(request)
+        && let Some((parser_name, _)) =
+            dynamo_preprocessor::structural_tag::SelectedStructuralTagBuilder::for_unified_parser(
+                parsing_options.tool_call_parser.as_deref(),
+                parsing_options.reasoning_parser.as_deref(),
+            )
+    {
+        let reasoning_boundary = if parsing_options.backend_defers_structured_output_reasoning {
+            dynamo_preprocessor::structural_tag::ResolvedReasoningBoundary::Backend
+        } else {
+            dynamo_preprocessor::structural_tag::ResolvedReasoningBoundary::StructuralTag
+        };
+        if dynamo_preprocessor::tool_choice::uses_standalone_structured_output_tag(
+            parser_name,
+            !parsing_options.reasoning_disabled,
+            reasoning_boundary,
+            structural_tag_config.is_some(),
+        ) {
+            uses_structural_tag = true;
+        }
+    }
     let guided_tool_constraint =
         dynamo_preprocessor::tool_choice::guided_tool_constraint_with_effective_tools(
             request,
@@ -689,6 +717,75 @@ mod tests {
             result.guided_tool_constraint,
             GuidedToolConstraint::StructuralTag
         );
+    }
+
+    #[test]
+    fn kimi_k3_standalone_response_format_reconstructs_structural_tag_on_non_gating_backend() {
+        let req: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "answer"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "schema": {"type": "object", "properties": {"a": {"type": "integer"}}}
+                }
+            }
+        }))
+        .expect("request must deserialize");
+
+        let non_gating = ParsingOptions {
+            tool_call_parser: Some("kimi_k3".to_string()),
+            reasoning_parser: Some("kimi_k3".to_string()),
+            structural_tag: Some(Default::default()),
+            backend_defers_structured_output_reasoning: false,
+            ..Default::default()
+        };
+        let result = apply_request_tool_call_parsing_options(non_gating, &req).unwrap();
+        assert!(result.suppress_tool_calls);
+        assert!(result.structured_response);
+        assert_eq!(
+            result.guided_tool_constraint,
+            GuidedToolConstraint::StructuralTag
+        );
+        assert!(result.guided_tool_constraint.frames_structured_answer());
+
+        let tags_disabled = ParsingOptions {
+            tool_call_parser: Some("kimi_k3".to_string()),
+            reasoning_parser: Some("kimi_k3".to_string()),
+            structural_tag: None,
+            backend_defers_structured_output_reasoning: false,
+            ..Default::default()
+        };
+        let result = apply_request_tool_call_parsing_options(tags_disabled, &req).unwrap();
+        assert_eq!(result.guided_tool_constraint, GuidedToolConstraint::None);
+
+        let gating = ParsingOptions {
+            tool_call_parser: Some("kimi_k3".to_string()),
+            reasoning_parser: Some("kimi_k3".to_string()),
+            structural_tag: Some(Default::default()),
+            backend_defers_structured_output_reasoning: true,
+            ..Default::default()
+        };
+        let result = apply_request_tool_call_parsing_options(gating, &req).unwrap();
+        assert_eq!(result.guided_tool_constraint, GuidedToolConstraint::None);
+
+        let mut no_think_req = req.clone();
+        no_think_req.chat_template_args = Some(
+            [("thinking".to_string(), json!(false))]
+                .into_iter()
+                .collect(),
+        );
+        let non_gating = ParsingOptions {
+            tool_call_parser: Some("kimi_k3".to_string()),
+            reasoning_parser: Some("kimi_k3".to_string()),
+            structural_tag: Some(Default::default()),
+            backend_defers_structured_output_reasoning: false,
+            ..Default::default()
+        };
+        let result = apply_request_tool_call_parsing_options(non_gating, &no_think_req).unwrap();
+        assert!(result.reasoning_disabled);
+        assert_eq!(result.guided_tool_constraint, GuidedToolConstraint::None);
     }
 
     #[test]
