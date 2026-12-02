@@ -20,6 +20,8 @@ pub mod mm_routing;
 #[cfg(all(test, feature = "mm-routing"))]
 mod glm5_next_tests;
 pub mod prompt;
+pub mod request_envelope;
+pub mod request_metrics;
 pub mod speculative_prefill;
 pub(crate) mod structural_tag;
 pub use structural_tag::structural_tag_parser_names;
@@ -61,28 +63,27 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use tracing::{self, Instrument};
 
-use crate::http::service::metrics::RequestMetrics;
+#[cfg(feature = "mm-routing")]
+use crate::preprocessor::media::MediaFetcherPolicy;
+use crate::preprocessor::media::{MediaLoader, max_data_url_bytes};
+use crate::tokenizers::Encoding;
+use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
+use dynamo_frontend_protocols::worker::preprocessor::{
+    MultimodalData, MultimodalDataMap, MultimodalItemRef, MultimodalUuidMap,
+    PreprocessedRequestBuilder,
+};
 #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
-use crate::local_model::runtime_config::{
+use dynamo_model_card::local_model::runtime_config::{
     ModelRuntimeConfig, SGLANG_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
     VLLM_NEMOTRON_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
     VLLM_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
 };
-use crate::local_model::runtime_config::{
-    SGLANG_GENERATE_CAPABILITY, TOKEN_BUDGET_RUNTIME_KEY, TokenBudget,
-};
+use dynamo_model_card::local_model::runtime_config::{SGLANG_GENERATE_CAPABILITY, TokenBudget};
+use dynamo_model_card::media_config::MediaDecoder;
 #[cfg(feature = "mm-routing")]
-use crate::model_card::ModelInfoType;
-use crate::model_card::{ModelDeploymentCard, ModelInfo, PromptFormatterArtifact};
-#[cfg(feature = "mm-routing")]
-use crate::preprocessor::media::MediaFetcher;
-use crate::preprocessor::media::{MediaDecoder, MediaLoader, max_data_url_bytes};
-use crate::protocols::common::preprocessor::{
-    MultimodalData, MultimodalDataMap, MultimodalItemRef, MultimodalUuidMap,
-    PreprocessedRequestBuilder, RoutingHints,
-};
-use crate::protocols::common::timing::RequestTracker;
-use crate::tokenizers::Encoding;
+use dynamo_model_card::model_card::ModelInfoType;
+use dynamo_model_card::model_card::{ModelDeploymentCard, ModelInfo, PromptFormatterArtifact};
+use dynamo_state_sync::runtime_configs::RuntimeConfigWatch;
 
 use dynamo_parsers::{
     ReasoningParser, ReasoningParserType, reasoning::ParserResult,
@@ -94,15 +95,10 @@ use dynamo_runtime::pipeline::{
 };
 use dynamo_runtime::protocols::annotated::{Annotated, AnnotationsProvider};
 
-use crate::protocols::{
+use crate::tokenizers::traits::Tokenizer;
+use dynamo_frontend_protocols::{
     TokenIdType,
-    common::{
-        OutputOptionsProvider, SamplingOptionsProvider, StopConditionsProvider,
-        extensions::{
-            AgentHints, NvExtProvider, merge_response_nvext, request_cache_salt,
-            routing_constraints_to_kv,
-        },
-    },
+    nvext::{NvExtProvider, merge_response_nvext},
     openai::{
         DeltaGeneratorExt, ParsingOptions,
         chat_completions::{
@@ -112,22 +108,24 @@ use crate::protocols::{
         completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
         embeddings::{NvCreateEmbeddingRequest, NvCreateEmbeddingResponse},
     },
+    worker::{OutputOptionsProvider, SamplingOptionsProvider, StopConditionsProvider},
 };
-use crate::tokenizers::traits::Tokenizer;
 
 use crate::preprocessor::prompt::{
-    MediaRequestExt, apply_continue_final_message, prompt_formatter_from_mdc,
+    MediaRequestExt, PromptToolHistory, ToolResultIndices, apply_continue_final_message,
+    prompt_formatter_from_mdc, prompt_formatter_with_history_from_mdc,
 };
-use crate::protocols::openai::common_ext::CommonExtProvider;
+use crate::preprocessor::request_envelope::{
+    RequestEnvelope, RequestScope, nvext_passthrough_args, routing_hints, sampling_passthrough_args,
+};
+use dynamo_frontend_protocols::openai::common_ext::CommonExtProvider;
 use dynamo_renderer::{OAIChatLikeRequest, PromptFormatter, PromptInput, TextInput, TokenInput};
 
-pub use crate::protocols::common::llm_backend::{BackendOutput, PreprocessedRequest};
-pub use crate::protocols::common::metrics::{
-    ANNOTATION_LLM_METRICS, ANNOTATION_PAYLOAD_USAGE, LLMMetricAnnotation,
+use dynamo_frontend_protocols::annotations::{ANNOTATION_PAYLOAD_USAGE, LLMMetricAnnotation};
+use dynamo_frontend_protocols::worker::llm_backend::{
+    BackendOutput, EmbeddingsEngineOutput, PreprocessedRequest,
 };
-pub use crate::protocols::common::preprocessor::PreprocessedEmbeddingRequest;
-
-use crate::protocols::common::llm_backend::EmbeddingsEngineOutput;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
 
 /// Takes the encoder's token buffer rather than copying it. The tokenizer cache and fastokens
 /// return `Encoding::Sp` with an exactly sized buffer, so a copy only adds a prompt-sized
@@ -137,17 +135,6 @@ fn into_token_ids(encoding: Encoding) -> Vec<TokenIdType> {
         Encoding::Sp(token_ids) => token_ids,
         encoding => encoding.token_ids().to_vec(),
     }
-}
-
-fn routing_priorities(hints: Option<&AgentHints>) -> (Option<f64>, Option<u32>, Option<i32>) {
-    let priority_jump = hints.and_then(|h| {
-        h.priority
-            .map(|priority| priority.max(0) as f64)
-            .or(h.latency_sensitivity)
-    });
-    let strict_priority = hints.and_then(|h| h.strict_priority);
-    let priority = hints.and_then(|h| h.priority);
-    (priority_jump, strict_priority, priority)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -197,7 +184,7 @@ enum ImageDimFetchFailure {
 #[cfg(feature = "mm-routing")]
 impl ImageDimFetchFailure {
     fn from_error(error: anyhow::Error) -> Self {
-        if MediaFetcher::is_policy_rejection(&error) {
+        if crate::preprocessor::media::is_policy_rejection(&error) {
             Self::InvalidArgument(error.to_string())
         } else {
             Self::Recoverable(error.to_string())
@@ -589,9 +576,9 @@ mod into_token_ids_tests {
 #[cfg(test)]
 mod embedding_base64_transport_tests {
     use super::{OpenAIPreprocessor, decode_base64_to_floats};
-    use crate::protocols::common::llm_backend::EmbeddingsEngineOutput;
-    use crate::protocols::openai::embeddings::NvCreateEmbeddingRequest;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use dynamo_frontend_protocols::openai::embeddings::NvCreateEmbeddingRequest;
+    use dynamo_frontend_protocols::worker::llm_backend::EmbeddingsEngineOutput;
     use dynamo_runtime::protocols::annotated::Annotated;
     use futures::StreamExt;
     use futures::stream;
@@ -660,7 +647,7 @@ pub(crate) const DEFAULT_THINKING_MODE_RUNTIME_KEY: &str = "default_thinking_mod
 /// frontend's own recordings (when present) take precedence over the forwarded values.
 fn drain_router_routing_data(
     data: &mut Option<BackendOutput>,
-    tracker: Option<&crate::protocols::common::timing::RequestTracker>,
+    tracker: Option<&dynamo_frontend_protocols::request_state::tracker::RequestTracker>,
 ) {
     let Some(routing_data) = data.as_mut().and_then(|d| d.routing_data.take()) else {
         return;
@@ -709,6 +696,7 @@ fn build_llm_metric_annotation(
     mm_counts: MultimodalCounts,
     image_tokens: Option<usize>,
 ) -> LLMMetricAnnotation {
+    let workers = tracker.map(RequestTracker::workers).unwrap_or_default();
     LLMMetricAnnotation {
         input_tokens,
         output_tokens,
@@ -718,16 +706,12 @@ fn build_llm_metric_annotation(
         video_count: mm_counts.video,
         audio_count: mm_counts.audio,
         image_tokens,
-        prefill_worker_id: tracker.and_then(|t| t.prefill_worker_id()),
-        prefill_dp_rank: tracker.and_then(|t| t.prefill_dp_rank()),
-        prefill_worker_type: tracker
-            .and_then(|t| t.prefill_worker_type())
-            .map(String::from),
-        decode_worker_id: tracker.and_then(|t| t.decode_worker_id()),
-        decode_dp_rank: tracker.and_then(|t| t.decode_dp_rank()),
-        decode_worker_type: tracker
-            .and_then(|t| t.decode_worker_type())
-            .map(String::from),
+        prefill_worker_id: workers.prefill.id,
+        prefill_dp_rank: workers.prefill.dp_rank,
+        prefill_worker_type: workers.prefill.worker_type.map(String::from),
+        decode_worker_id: workers.decode.id,
+        decode_dp_rank: workers.decode.dp_rank,
+        decode_worker_type: workers.decode.worker_type.map(String::from),
         tokenize_latency: tracker.and_then(|t| t.tokenize_latency()),
         detokenize_total_latency: tracker.and_then(|t| t.detokenize_total_latency()),
         detokenize_count: tracker.map(|t| t.detokenize_count()),
@@ -1188,9 +1172,9 @@ enum RoutingImageDimensionPolicy {
 
 #[cfg(feature = "mm-routing")]
 fn runtime_has_vllm_generate_capability(
-    runtime_config: &crate::local_model::runtime_config::ModelRuntimeConfig,
+    runtime_config: &dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
 ) -> bool {
-    use crate::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY;
+    use dynamo_model_card::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY;
 
     runtime_config
         .get_engine_specific::<bool>(VLLM_INFERENCE_V1_GENERATE_CAPABILITY)
@@ -1201,7 +1185,7 @@ fn runtime_has_vllm_generate_capability(
 
 #[cfg(feature = "mm-routing")]
 fn routing_image_dimension_policy(
-    runtime_config: &crate::local_model::runtime_config::ModelRuntimeConfig,
+    runtime_config: &dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
     frontend_decoding: bool,
     prompt_layout: Option<RoutingImagePromptLayout>,
 ) -> RoutingImageDimensionPolicy {
@@ -1715,8 +1699,8 @@ fn mdc_model_dir(mdc: &ModelDeploymentCard) -> Option<std::path::PathBuf> {
 /// request 20 minutes in. Text-only deployments skip the force, leaving
 /// the LazyLock dormant.
 #[cfg(feature = "mm-routing")]
-static DIM_FETCH_MEDIA_FETCHER: std::sync::LazyLock<crate::preprocessor::media::MediaFetcher> =
-    std::sync::LazyLock::new(crate::preprocessor::media::MediaFetcher::from_env);
+static DIM_FETCH_MEDIA_FETCHER: std::sync::LazyLock<dynamo_model_card::media_config::MediaFetcher> =
+    std::sync::LazyLock::new(dynamo_model_card::media_config::MediaFetcher::from_env);
 
 #[cfg(feature = "mm-routing")]
 static DIM_FETCH_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
@@ -1817,49 +1801,6 @@ fn embedding_prompt_formatter(mdc: &ModelDeploymentCard) -> Result<PromptFormatt
         Err(_) if !embedding_chat_template_present(mdc)? => Ok(PromptFormatter::no_op()),
         Err(err) => Err(err),
     }
-}
-
-fn attach_agent_context_from_context(
-    request: &mut PreprocessedRequest,
-    context: &PipelineContext<()>,
-) {
-    if let Ok(agent_context) = context.get::<crate::protocols::common::extensions::AgentContext>(
-        crate::protocols::common::extensions::AGENT_CONTEXT_CONTEXT_KEY,
-    ) {
-        request.agent_context = Some(agent_context.as_ref().clone());
-    }
-}
-
-fn attach_image_cache_scope_from_context(
-    request: &mut PreprocessedRequest,
-    context: &PipelineContext<()>,
-) {
-    use crate::protocols::common::extensions::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId};
-
-    if let Ok(session_affinity) = context.get::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY) {
-        request.image_cache_scope = Some(session_affinity.as_str().to_owned());
-    }
-}
-
-/// Start the tracker's arrival age from the time a gateway reports it held the request, so a
-/// backend that orders admission by arrival counts the wait in front of this process too.
-fn apply_upstream_elapsed(context: &PipelineContext<()>, tracker: Option<&RequestTracker>) {
-    use crate::protocols::common::extensions::UPSTREAM_ELAPSED_CONTEXT_KEY;
-
-    if let Some(tracker) = tracker
-        && let Ok(upstream_elapsed) =
-            context.get::<std::time::Duration>(UPSTREAM_ELAPSED_CONTEXT_KEY)
-    {
-        tracker.set_upstream_elapsed(*upstream_elapsed);
-    }
-}
-
-fn attach_request_context_metadata(
-    request: &mut PreprocessedRequest,
-    context: &PipelineContext<()>,
-) {
-    attach_agent_context_from_context(request, context);
-    attach_image_cache_scope_from_context(request, context);
 }
 
 fn validate_custom_kind(kind: &str) -> Result<()> {
@@ -2030,25 +1971,29 @@ impl<R: AnnotationsProvider> AnnotationsProvider for NormalizedArgsRequest<'_, R
 impl<R: SamplingOptionsProvider> SamplingOptionsProvider for NormalizedArgsRequest<'_, R> {
     fn extract_sampling_options(
         &self,
-    ) -> anyhow::Result<crate::protocols::common::SamplingOptions> {
+    ) -> anyhow::Result<dynamo_frontend_protocols::worker::SamplingOptions> {
         self.inner.extract_sampling_options()
     }
 }
 
 impl<R: StopConditionsProvider> StopConditionsProvider for NormalizedArgsRequest<'_, R> {
-    fn extract_stop_conditions(&self) -> anyhow::Result<crate::protocols::common::StopConditions> {
+    fn extract_stop_conditions(
+        &self,
+    ) -> anyhow::Result<dynamo_frontend_protocols::worker::StopConditions> {
         self.inner.extract_stop_conditions()
     }
 }
 
 impl<R: OutputOptionsProvider> OutputOptionsProvider for NormalizedArgsRequest<'_, R> {
-    fn extract_output_options(&self) -> anyhow::Result<crate::protocols::common::OutputOptions> {
+    fn extract_output_options(
+        &self,
+    ) -> anyhow::Result<dynamo_frontend_protocols::worker::OutputOptions> {
         self.inner.extract_output_options()
     }
 }
 
 impl<R: NvExtProvider> NvExtProvider for NormalizedArgsRequest<'_, R> {
-    fn nvext(&self) -> Option<&crate::protocols::common::extensions::NvExt> {
+    fn nvext(&self) -> Option<&dynamo_frontend_protocols::nvext::NvExt> {
         self.inner.nvext()
     }
 
@@ -2064,6 +2009,21 @@ impl<R: NvExtProvider> NvExtProvider for NormalizedArgsRequest<'_, R> {
 #[derive(Clone, Copy, Debug, Default)]
 struct PreprocessRequestOptions {
     preserve_omitted_max_tokens: bool,
+}
+
+struct ResponseGrammarContext {
+    require_reasoning: bool,
+    tracker: Option<Arc<RequestTracker>>,
+}
+
+impl Default for ResponseGrammarContext {
+    fn default() -> Self {
+        // Without a preprocessed request, a conditional gate may still be active.
+        Self {
+            require_reasoning: true,
+            tracker: None,
+        }
+    }
 }
 
 struct EmbeddingTokenizerState {
@@ -2112,8 +2072,10 @@ impl EmbeddingTokenizerState {
 }
 
 pub struct OpenAIPreprocessor {
-    mdcsum: String,
+    envelope: RequestEnvelope,
     formatter: Arc<dyn OAIPromptFormatter>,
+    chat_pipeline: bool,
+    prompt_tool_history: PromptToolHistory,
     tokenizer: Arc<dyn Tokenizer>,
     /// Present only for token-input embedding pipelines. The two tokenizer
     /// variants are initialized independently on demand.
@@ -2122,9 +2084,10 @@ pub struct OpenAIPreprocessor {
     /// Exclusive bound for client token ids (`nvext.token_data`, token
     /// prompts, and embedding token input), from `token_id_bound`.
     token_id_bound: Option<usize>,
-    lora_name: Option<String>,
     /// Per-model runtime configuration propagated to response generator (e.g., reasoning/tool parser)
-    runtime_config: crate::local_model::runtime_config::ModelRuntimeConfig,
+    runtime_config: dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
+    /// Resolve grammar timing against the selected worker during mixed-version serving.
+    runtime_configs: Option<RuntimeConfigWatch>,
     structural_tag_reasoning_boundary: structural_tag::ResolvedReasoningBoundary,
     /// KV cache block size published in the model deployment card.
     kv_cache_block_size: usize,
@@ -2143,8 +2106,6 @@ pub struct OpenAIPreprocessor {
     /// ModelRuntimeConfig; disabled for all other models.
     normalize_tool_call_args: bool,
     media_loader: Option<MediaLoader>,
-    /// Engine-published request-token admission policy.
-    token_budget: Option<TokenBudget>,
     /// Model context limit used by the embedding truncation contract.
     context_length: u32,
     /// Tracks warmups and cancels them when this preprocessor is retired.
@@ -2167,7 +2128,7 @@ pub struct OpenAIPreprocessor {
     /// `None` disables MM-aware routing for this model and the router falls
     /// back to text-prefix routing.
     #[cfg(feature = "mm-routing")]
-    routing_image_token_id: Option<crate::protocols::TokenIdType>,
+    routing_image_token_id: Option<dynamo_frontend_protocols::TokenIdType>,
     /// Model-specific routing-side image prompt shape. Most families replace
     /// only an existing pad token; Kimi-K3 inserts its structural/dimension
     /// block, while Nemotron wraps its repeated image tokens in delimiters.
@@ -2185,7 +2146,7 @@ pub struct OpenAIPreprocessor {
     /// routing starts from the frontend-tokenized prompt. `None` when the
     /// model doesn't need it or `bos_token` doesn't round-trip to one id.
     #[cfg(feature = "mm-routing")]
-    routing_prepend_bos: Option<crate::protocols::TokenIdType>,
+    routing_prepend_bos: Option<dynamo_frontend_protocols::TokenIdType>,
 }
 
 pub(crate) const LORA_NAME_CONTEXT_KEY: &str = "discovery.lora_name";
@@ -2206,7 +2167,7 @@ fn token_id_bound(model_vocab: Option<usize>, tokenizer_bound: Option<usize>) ->
 /// `field` names the request field in the error.
 fn ensure_token_ids_in_vocab(
     field: &str,
-    tokens: &[crate::protocols::TokenIdType],
+    tokens: &[dynamo_frontend_protocols::TokenIdType],
     bound: Option<usize>,
 ) -> anyhow::Result<()> {
     if let Some(bound) = bound
@@ -2384,63 +2345,6 @@ impl OpenAIPreprocessor {
         Ok(exact_prompt_len)
     }
 
-    fn nvext_passthrough_args<R: NvExtProvider>(
-        request: &R,
-    ) -> Option<serde_json::Map<String, serde_json::Value>> {
-        let mut nvext_passthrough = serde_json::Map::new();
-
-        if let Some(nvext) = request.nvext() {
-            if let Some(ref fields) = nvext.extra_fields {
-                nvext_passthrough.insert("extra_fields".to_string(), serde_json::json!(fields));
-            }
-            if let Some(ref metadata_upload) = nvext.metadata_upload {
-                nvext_passthrough.insert(
-                    "metadata_upload".to_string(),
-                    serde_json::json!(metadata_upload),
-                );
-            }
-            if nvext.token_data.is_some() {
-                nvext_passthrough.insert("token_in".to_string(), serde_json::Value::Bool(true));
-            }
-        }
-
-        if let Some(salt) = request_cache_salt(request) {
-            nvext_passthrough.insert("cache_salt".to_string(), serde_json::json!(salt));
-        }
-
-        if nvext_passthrough.is_empty() {
-            None
-        } else {
-            Some(nvext_passthrough)
-        }
-    }
-
-    fn sampling_passthrough_args<R: NvExtProvider>(
-        request: &R,
-    ) -> Option<serde_json::Map<String, serde_json::Value>> {
-        let mut sampling_passthrough = serde_json::Map::new();
-
-        if let Some(fields) = request.unsupported_fields() {
-            for key in [
-                "detokenize",
-                "allowed_token_ids",
-                "bad_words_token_ids",
-                "logprob_token_ids",
-                "vllm_xargs",
-            ] {
-                if let Some(value) = fields.get(key) {
-                    sampling_passthrough.insert(key.to_string(), value.clone());
-                }
-            }
-        }
-
-        if sampling_passthrough.is_empty() {
-            None
-        } else {
-            Some(sampling_passthrough)
-        }
-    }
-
     fn backend_extra_args<R: OAIChatLikeRequest + NvExtProvider>(
         request: &R,
         reasoning_parser_configured: bool,
@@ -2448,14 +2352,14 @@ impl OpenAIPreprocessor {
     ) -> Option<serde_json::Value> {
         let mut extra_args = serde_json::Map::new();
 
-        if let Some(nvext_passthrough) = Self::nvext_passthrough_args(request) {
+        if let Some(nvext_passthrough) = nvext_passthrough_args(request) {
             extra_args.insert(
                 "nvext".to_string(),
                 serde_json::Value::Object(nvext_passthrough),
             );
         }
 
-        if let Some(sampling_passthrough) = Self::sampling_passthrough_args(request) {
+        if let Some(sampling_passthrough) = sampling_passthrough_args(request) {
             extra_args.insert(
                 "sampling_options".to_string(),
                 serde_json::Value::Object(sampling_passthrough),
@@ -2506,7 +2410,7 @@ impl OpenAIPreprocessor {
     }
 
     fn apply_default_thinking_mode_from_runtime_config(
-        runtime_config: &crate::local_model::runtime_config::ModelRuntimeConfig,
+        runtime_config: &dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
         request: &mut NvCreateChatCompletionRequest,
     ) {
         let default_mode = runtime_config
@@ -2651,10 +2555,11 @@ impl OpenAIPreprocessor {
 
     /// Validate the client's effective reasoning toggle against the model's policy.
     fn validate_reasoning_request(&self, request: &NvCreateChatCompletionRequest) -> Result<()> {
-        let family = crate::protocols::openai::chat_completions::unified_parser::selected_family(
-            self.tool_call_parser.as_deref(),
-            self.runtime_config.reasoning_parser.as_deref(),
-        );
+        let family =
+            dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
+                self.tool_call_parser.as_deref(),
+                self.runtime_config.reasoning_parser.as_deref(),
+            );
         if Self::reasoning_is_mandatory(family)
             && Self::normalize_thinking_aliases(request.chat_template_args.as_ref(), family)
                 == Some(false)
@@ -3007,11 +2912,27 @@ impl OpenAIPreprocessor {
     }
 
     pub fn new(mdc: ModelDeploymentCard) -> Result<Arc<Self>> {
-        let formatter = prompt_formatter_from_mdc(&mdc)?;
         let tokenizer = mdc.tokenizer()?;
-        match formatter {
-            PromptFormatter::OAI(formatter) => Self::new_with_parts(mdc, formatter, tokenizer),
-        }
+        Self::new_with_model_formatter(mdc, tokenizer, None, None)
+    }
+
+    pub(crate) fn new_with_model_formatter(
+        mdc: ModelDeploymentCard,
+        tokenizer: crate::tokenizers::Tokenizer,
+        speculative_prefill_cancel: Option<CancellationToken>,
+        runtime_configs: Option<RuntimeConfigWatch>,
+    ) -> Result<Arc<Self>> {
+        let (PromptFormatter::OAI(formatter), prompt_tool_history) =
+            prompt_formatter_with_history_from_mdc(&mdc)?;
+        Self::new_with_parts_inner(
+            mdc,
+            (formatter, prompt_tool_history),
+            tokenizer,
+            None,
+            speculative_prefill_cancel,
+            true,
+            runtime_configs,
+        )
     }
 
     /// Build the preprocessor used by token-input embedding pipelines.
@@ -3025,11 +2946,12 @@ impl OpenAIPreprocessor {
         let embedding_tokenizers = EmbeddingTokenizerState::new(&mdc)?;
         Self::new_with_parts_inner(
             mdc,
-            formatter,
+            (formatter, PromptToolHistory::AsProvided),
             tokenizer,
             Some(embedding_tokenizers),
             None,
             false,
+            None,
         )
     }
 
@@ -3038,7 +2960,15 @@ impl OpenAIPreprocessor {
         tokenizer: crate::tokenizers::Tokenizer,
     ) -> Result<Arc<Self>> {
         let PromptFormatter::OAI(formatter) = PromptFormatter::no_op();
-        Self::new_with_parts_inner(mdc, formatter, tokenizer, None, None, false)
+        Self::new_with_parts_inner(
+            mdc,
+            (formatter, PromptToolHistory::AsProvided),
+            tokenizer,
+            None,
+            None,
+            false,
+            None,
+        )
     }
 
     pub fn new_with_parts(
@@ -3058,28 +2988,52 @@ impl OpenAIPreprocessor {
     ) -> Result<Arc<Self>> {
         Self::new_with_parts_inner(
             mdc,
-            formatter,
+            (formatter, PromptToolHistory::AsProvided),
             tokenizer,
             None,
             speculative_prefill_cancel,
             true,
+            None,
         )
     }
 
-    fn new_with_parts_inner(
+    /// Build a discovered-worker pipeline with per-worker grammar timing metadata.
+    pub fn new_with_parts_and_runtime_configs(
         mdc: ModelDeploymentCard,
         formatter: Arc<dyn OAIPromptFormatter>,
         tokenizer: crate::tokenizers::Tokenizer,
+        speculative_prefill_cancel: Option<CancellationToken>,
+        runtime_configs: RuntimeConfigWatch,
+    ) -> Result<Arc<Self>> {
+        Self::new_with_parts_inner(
+            mdc,
+            (formatter, PromptToolHistory::AsProvided),
+            tokenizer,
+            None,
+            speculative_prefill_cancel,
+            true,
+            Some(runtime_configs),
+        )
+    }
+
+    /// Assemble preprocessing state for the requested OpenAI surface.
+    ///
+    /// Embedding and completion constructors skip chat-parser validation while
+    /// preserving the deployment card's identity and decode defaults.
+    fn new_with_parts_inner(
+        mdc: ModelDeploymentCard,
+        (formatter, prompt_tool_history): (Arc<dyn OAIPromptFormatter>, PromptToolHistory),
+        tokenizer: crate::tokenizers::Tokenizer,
         embedding_tokenizers: Option<EmbeddingTokenizerState>,
         speculative_prefill_cancel: Option<CancellationToken>,
-        validate_chat_parsers: bool,
+        chat_pipeline: bool,
+        runtime_configs: Option<RuntimeConfigWatch>,
     ) -> Result<Arc<Self>> {
-        let validate_chat_parsers = validate_chat_parsers && mdc.model_type.supports_chat();
-        use crate::protocols::openai::chat_completions::unified_parser;
+        let validate_chat_parsers = chat_pipeline && mdc.model_type.supports_chat();
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
 
-        let mdcsum = mdc.mdcsum().to_string();
+        let envelope = RequestEnvelope::from_card(&mdc);
         let tokenizer: Arc<dyn Tokenizer> = (*tokenizer).clone();
-        let lora_name = mdc.lora.as_ref().map(|l| l.name.clone());
         let Some(model_info) = mdc.resolved_model_info()? else {
             anyhow::bail!(
                 "Blank ModelDeploymentCard cannot be used for pre-processing, no model_info"
@@ -3096,7 +3050,7 @@ impl OpenAIPreprocessor {
         let token_id_bound = token_id_bound(model_info.vocab_size(), tokenizer_id_bound);
         let tool_call_parser = mdc.runtime_config.tool_call_parser.clone();
         if validate_chat_parsers {
-            crate::protocols::openai::chat_completions::tool_parser_v2::validate_parser_version(
+            dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::validate_parser_version(
                 tool_call_parser.as_deref(),
                 mdc.runtime_config.reasoning_parser.as_deref(),
             )?;
@@ -3117,7 +3071,7 @@ impl OpenAIPreprocessor {
         if validate_chat_parsers {
             tracing::info!(
                 model = %mdc.display_name,
-                parser_version = ?crate::protocols::openai::chat_completions::tool_parser_v2::selected_version()?,
+                parser_version = ?dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::selected_version()?,
                 unified_family = ?unified_family,
                 tool_parser = ?tool_call_parser,
                 reasoning_parser = ?mdc.runtime_config.reasoning_parser,
@@ -3142,7 +3096,7 @@ impl OpenAIPreprocessor {
                 mdc.runtime_config.reasoning_parser.as_deref(),
             )?;
         let mistral_tool_call_grammar = if mdc.model_type.supports_chat()
-            && unified_family == Some(unified_parser::MISTRAL_UNIFIED_FAMILY)
+            && unified_family == Some(dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY)
         {
             match mistral_grammar::MistralToolCallGrammar::for_model(
                 &mdc.runtime_config,
@@ -3162,37 +3116,22 @@ impl OpenAIPreprocessor {
             None
         };
         let normalize_tool_call_args = mdc.runtime_config.tool_call_arguments_format
-            == crate::local_model::runtime_config::ToolCallArgumentsFormat::JsonObject
+            == dynamo_model_card::local_model::runtime_config::ToolCallArgumentsFormat::JsonObject
             || mdc.runtime_config.tool_call_parser.as_deref() == Some("glm47");
         let beam_route = mdc.model_type.supports_chat()
-            && crate::protocols::openai::chat_completions::unified_parser::selected_family(
+            && dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
                 tool_call_parser.as_deref(),
                 mdc.runtime_config.reasoning_parser.as_deref(),
-            ) == Some(
-                crate::protocols::openai::chat_completions::unified_parser::BEAM_UNIFIED_FAMILY,
-            );
+            ) == Some(dynamo_model_card::parser_family::BEAM_UNIFIED_FAMILY);
 
-        if let Some(ref lora_name) = lora_name {
-            tracing::info!(model = %mdc.display_name, lora_name, "LoRA adapter detected in MDC");
+        if let Some(lora) = mdc.lora.as_ref() {
+            tracing::info!(model = %mdc.display_name, lora_name = lora.name, "LoRA adapter detected in MDC");
         }
 
         // // Initialize runtime config from the ModelDeploymentCard
         let runtime_config = mdc.runtime_config.clone();
         let structural_tag_reasoning_boundary =
             structural_tag::validate_runtime_config(&runtime_config)?;
-        let token_budget = match runtime_config
-            .get_engine_specific::<TokenBudget>(TOKEN_BUDGET_RUNTIME_KEY)
-        {
-            Ok(token_budget) => token_budget,
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    key = TOKEN_BUDGET_RUNTIME_KEY,
-                    "Ignoring invalid runtime metadata; token overflow handling will be delegated to the backend"
-                );
-                None
-            }
-        };
         let kv_cache_block_size = mdc.kv_cache_block_size as usize;
         let context_length = mdc.effective_context_length();
 
@@ -3484,14 +3423,16 @@ impl OpenAIPreprocessor {
         };
 
         Ok(Arc::new(Self {
+            envelope,
             formatter,
+            chat_pipeline,
+            prompt_tool_history,
             tokenizer,
             embedding_tokenizers,
             model_info,
             token_id_bound,
-            mdcsum,
-            lora_name,
             runtime_config,
+            runtime_configs,
             structural_tag_reasoning_boundary,
             kv_cache_block_size,
             tool_call_parser,
@@ -3500,7 +3441,6 @@ impl OpenAIPreprocessor {
             mistral_tool_call_grammar,
             normalize_tool_call_args,
             media_loader,
-            token_budget,
             context_length,
             speculative_prefill_tasks: speculative_prefill::PrefillTasks::new(
                 speculative_prefill_cancel.as_ref(),
@@ -3660,6 +3600,7 @@ impl OpenAIPreprocessor {
                 tracker,
                 PreprocessRequestOptions::default(),
                 None,
+                None,
             )
             .await?;
         Ok((request, annotations, prompt_injected_reasoning))
@@ -3680,6 +3621,7 @@ impl OpenAIPreprocessor {
         tracker: Option<&RequestTracker>,
         options: PreprocessRequestOptions,
         lora_name: Option<String>,
+        tool_result_indices: Option<&ToolResultIndices>,
     ) -> Result<(
         PreprocessedRequest,
         HashMap<String, String>,
@@ -3693,8 +3635,15 @@ impl OpenAIPreprocessor {
         let template_start = Instant::now();
         let (formatted_prompt, prompt_injected_reasoning) = {
             let _nvtx = dynamo_nvtx_range!("preprocess.template");
-            off_runtime(|| self.apply_template_and_prefill(request))
-                .with_context(|| "Failed to apply prompt template")?
+            off_runtime(|| {
+                let (prompt, prefill) = self.apply_template_and_prefill(request)?;
+                let prompt = match (prompt, tool_result_indices) {
+                    (Some(prompt), Some(indices)) => Some(indices.apply(prompt)?),
+                    (prompt, _) => prompt,
+                };
+                Ok::<_, anyhow::Error>((prompt, prefill))
+            })
+            .with_context(|| "Failed to apply prompt template")?
         };
         TEMPLATE_SECONDS.observe(template_start.elapsed().as_secs_f64());
 
@@ -3781,20 +3730,23 @@ impl OpenAIPreprocessor {
         //
         // Multimodal `token_ids` carry unexpanded image placeholders, so prefer
         // the MM-expanded length when available, else defer to the backend.
-        let exact_prompt_len =
-            Self::validate_preprocessed_token_budget(&preprocessed, self.token_budget.as_ref())?;
+        let exact_prompt_len = Self::validate_preprocessed_token_budget(
+            &preprocessed,
+            self.envelope.token_budget.as_ref(),
+        )?;
         if preprocessed.stop_conditions.max_tokens.is_none()
             && let Some(prompt_len) = exact_prompt_len
             // Preserve omission when the prompt itself is backend-owned. In
             // particular, setting a saturating zero here would interfere with
             // SGLang's auto-truncation before the backend sees the request.
-            && !self.token_budget.is_some_and(|token_budget| {
+            && !self.envelope.token_budget.is_some_and(|token_budget| {
                 prompt_len >= token_budget.combined_limit as usize
                     && !token_budget.reject_prompt_overflow
             })
             && let Some(max_tokens) = Self::omitted_max_tokens_default(
                 prompt_len,
-                self.token_budget
+                self.envelope
+                    .token_budget
                     .map(|token_budget| token_budget.combined_limit),
                 options,
             )
@@ -3803,7 +3755,10 @@ impl OpenAIPreprocessor {
             // A strict limit may be smaller than the raw context window because
             // the engine reserves tokens. Revalidate the derived budget so an
             // already-over-limit prompt fails before streaming begins.
-            Self::validate_preprocessed_token_budget(&preprocessed, self.token_budget.as_ref())?;
+            Self::validate_preprocessed_token_budget(
+                &preprocessed,
+                self.envelope.token_budget.as_ref(),
+            )?;
         }
 
         Ok((
@@ -3831,7 +3786,7 @@ impl OpenAIPreprocessor {
     }
 
     fn validate_model_request<R: OAIChatLikeRequest>(&self, request: &R) -> Result<()> {
-        if crate::protocols::openai::chat_completions::unified_parser::selected_family(
+        if dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
             self.tool_call_parser.as_deref(),
             self.runtime_config.reasoning_parser.as_deref(),
         ) == Some("gpt_oss")
@@ -3963,47 +3918,10 @@ impl OpenAIPreprocessor {
         }
         builder.output_options(output_options);
         builder.annotations(request.annotations().unwrap_or_default());
-        builder.mdc_sum(Some(self.mdcsum.clone()));
-        let lora_name = self.lora_name.clone().or(lora_name_override);
-        let cache_namespace = request_cache_salt(request).map(str::to_owned);
-
-        // Extract routing hints from nvext if present
-        if let Some(nvext) = request.nvext() {
-            // Build routing hints from nvext fields
-            let hints = nvext.agent_hints.as_ref();
-            let (priority_jump, strict_priority, priority) = routing_priorities(hints);
-            builder.request_timestamp_ms(nvext.request_timestamp_ms);
-            let routing = RoutingHints {
-                backend_instance_id: nvext.backend_instance_id,
-                prefill_worker_id: nvext.prefill_worker_id,
-                decode_worker_id: nvext.decode_worker_id,
-                dp_rank: nvext.dp_rank,
-                prefill_dp_rank: nvext.prefill_dp_rank,
-                expected_output_tokens: hints.and_then(|h| h.osl),
-                priority_jump,
-                strict_priority,
-                priority,
-                lora_name,
-                base_model_name: None,
-                lora_source_uri: None,
-                lora_resolution_version: None,
-                cache_namespace: cache_namespace.clone(),
-                allowed_worker_ids: None,
-                routing_constraints: nvext
-                    .routing_constraints
-                    .clone()
-                    .map(routing_constraints_to_kv),
-            };
-            builder.routing(Some(routing));
-        } else if lora_name.is_some() || cache_namespace.is_some() {
-            // Ensure routing hints exist when we have LoRA or a legacy
-            // top-level cache_salt, even when nvext is absent.
-            builder.routing(Some(RoutingHints {
-                lora_name,
-                cache_namespace,
-                ..Default::default()
-            }));
-        }
+        builder.mdc_sum(Some(self.envelope.mdcsum.clone()));
+        let lora_name = self.envelope.lora_name.clone().or(lora_name_override);
+        builder.routing(routing_hints(request, lora_name));
+        builder.request_timestamp_ms(request.nvext().and_then(|nvext| nvext.request_timestamp_ms));
 
         if let Some(extra_args) = Self::backend_extra_args(
             request,
@@ -4199,7 +4117,7 @@ impl OpenAIPreprocessor {
             None
         };
         let final_message_start_tag = (emulate_continuation
-            && crate::protocols::openai::chat_completions::unified_parser::configured_family(
+            && dynamo_model_card::parser_family::configured_family(
                 self.tool_call_parser.as_deref(),
                 self.runtime_config.reasoning_parser.as_deref(),
             ) == Some("gpt_oss"))
@@ -4287,21 +4205,22 @@ impl OpenAIPreprocessor {
                 .nvext()
                 .is_some_and(|ext| ext.use_raw_prompt.unwrap_or(false));
 
-            let formatted_prompt = if use_raw_prompt {
-                match request.raw_prompt() {
-                    Some(prompt) => RenderedPrompt::text(prompt),
-                    None => {
-                        tracing::warn!("Raw prompt requested but not available");
-                        self.formatter
-                            .render_prompt(request)
-                            .map_err(Self::map_prompt_render_error)?
-                    }
+            if use_raw_prompt {
+                if let Some(prompt) = request.raw_prompt() {
+                    return Ok(Some(RenderedPrompt::text(prompt)));
                 }
-            } else {
-                self.formatter
-                    .render_prompt(request)
-                    .map_err(Self::map_prompt_render_error)?
-            };
+                tracing::warn!("Raw prompt requested but not available");
+            }
+            let formatted_prompt = self
+                .formatter
+                .render_prompt(request)
+                .map_err(Self::map_prompt_render_error)?;
+            // Removing NUL after rendering can join text into a control token.
+            if self.chat_pipeline && formatted_prompt.as_str().contains('\0') {
+                return Err(invalid_argument_error(
+                    "Rendered chat prompt contains a NUL byte",
+                ));
+            }
             Ok(Some(formatted_prompt))
         } else {
             Ok(None)
@@ -4372,7 +4291,7 @@ impl OpenAIPreprocessor {
         formatted_prompt: Option<&str>,
         // Worker-bound token ids; used (mm-routing only) to build the exact
         // routing sequence and atomically gate worker `mm_hashes`.
-        token_ids: &[crate::protocols::TokenIdType],
+        token_ids: &[dynamo_frontend_protocols::TokenIdType],
     ) -> Result<Vec<MmImageEntry>> {
         let (entries, _image_tokens) = self
             .gather_multi_modal_data_with_image_tokens(
@@ -4406,7 +4325,7 @@ impl OpenAIPreprocessor {
         request: &R,
         builder: &mut PreprocessedRequestBuilder,
         formatted_prompt: Option<&str>,
-        token_ids: &[crate::protocols::TokenIdType],
+        token_ids: &[dynamo_frontend_protocols::TokenIdType],
     ) -> Result<(Vec<MmRoutingEntry>, Option<usize>)> {
         // `token_ids` is only consumed by exact MM-routing construction below.
         #[cfg(not(feature = "mm-routing"))]
@@ -4471,7 +4390,7 @@ impl OpenAIPreprocessor {
                 let Some((type_str, url, uuid)) = content_part.media_info()? else {
                     if let Some(part) = content_part.custom_part() {
                         if !self.runtime_config.runtime_flag_enabled(
-                            crate::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
+                            dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
                         ) {
                             return Err(custom_transport_error(CUSTOM_CONTENT_UNSUPPORTED));
                         }
@@ -4536,9 +4455,11 @@ impl OpenAIPreprocessor {
                                 );
                                 // The text holds a fixed modality key and two
                                 // numbers, so the 400 body can carry it.
-                                return Err(crate::protocols::common::invalid_argument_error(
-                                    message,
-                                ));
+                                return Err(
+                                    dynamo_frontend_protocols::worker::invalid_argument_error(
+                                        message,
+                                    ),
+                                );
                             }
                         }
                         if has_media_loader {
@@ -4734,7 +4655,7 @@ impl OpenAIPreprocessor {
                     &mut media_map,
                     task.modality,
                     task.slot_idx,
-                    MultimodalData::Decoded(rdma_descriptor),
+                    MultimodalData::Decoded(rdma_descriptor.try_into()?),
                 )?;
             }
         }
@@ -4791,7 +4712,7 @@ impl OpenAIPreprocessor {
                         });
                     }
                     Err(e) => {
-                        if MediaFetcher::is_policy_rejection(&e) {
+                        if crate::preprocessor::media::is_policy_rejection(&e) {
                             return Err(e);
                         }
                         // Redact `data:` URIs to just the media-type prefix —
@@ -5010,7 +4931,7 @@ impl OpenAIPreprocessor {
         &self,
         builder: &mut PreprocessedRequestBuilder,
         image_entries: &[MmImageEntry],
-        token_ids: &[crate::protocols::TokenIdType],
+        token_ids: &[dynamo_frontend_protocols::TokenIdType],
     ) -> Result<()> {
         let entries: Vec<_> = image_entries
             .iter()
@@ -5030,10 +4951,10 @@ impl OpenAIPreprocessor {
     fn build_mm_exact_routing_info(
         &self,
         entries: &[MmRoutingEntry],
-        token_ids: &[crate::protocols::TokenIdType],
+        token_ids: &[dynamo_frontend_protocols::TokenIdType],
         image_text_prompt_len: Option<usize>,
-    ) -> Option<crate::protocols::common::preprocessor::MmRoutingInfo> {
-        use crate::protocols::common::preprocessor::MmRoutingInfo;
+    ) -> Option<dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo> {
+        use dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo;
 
         if entries.is_empty() {
             return None;
@@ -5499,9 +5420,7 @@ impl OpenAIPreprocessor {
                 .timeout(DIM_FETCH_TIMEOUT)
                 .send()
                 .await
-                .map_err(|error| {
-                    crate::preprocessor::media::MediaFetcher::map_fetch_error(error.into())
-                })?;
+                .map_err(|error| crate::preprocessor::media::map_fetch_error(error.into()))?;
             let status = resp.status();
             // Require 206 Partial Content — if the origin ignored the
             // Range header and answered 200 OK, `.bytes()` would buffer
@@ -5572,9 +5491,12 @@ impl OpenAIPreprocessor {
         request: &R,
         formatted_prompt: Option<&RenderedPrompt>,
         tracker: Option<&RequestTracker>,
-    ) -> Result<(Vec<crate::protocols::TokenIdType>, HashMap<String, String>)> {
+    ) -> Result<(
+        Vec<dynamo_frontend_protocols::TokenIdType>,
+        HashMap<String, String>,
+    )> {
         let mut annotations = HashMap::new();
-        let mut tokens_out: Vec<crate::protocols::TokenIdType> = Vec::new();
+        let mut tokens_out: Vec<dynamo_frontend_protocols::TokenIdType> = Vec::new();
         // match request type before any conversion/processing
         match request.prompt_input_type() {
             PromptInput::Tokens(_) => {
@@ -5610,10 +5532,6 @@ impl OpenAIPreprocessor {
                                     f.as_str().to_string(),
                                 );
                             }
-
-                            // Completions will use raw_prompt, no template.
-                            // K3 keeps control-token spans distinct from user text until
-                            // tokenization; all other renderers use the plain text path.
 
                             // If nvext.token_data is present, use the pre-computed tokens
                             // directly and skip tokenization.  This avoids redundant
@@ -5897,7 +5815,7 @@ impl OpenAIPreprocessor {
         builder.dimensions(request.inner.dimensions);
 
         builder.annotations(request.annotations().unwrap_or_default());
-        builder.mdc_sum(Some(self.mdcsum.clone()));
+        builder.mdc_sum(Some(self.envelope.mdcsum.clone()));
 
         Ok((builder.build()?, annotations))
     }
@@ -6000,7 +5918,7 @@ impl OpenAIPreprocessor {
 
     /// The Unified family that parses this model's output.
     fn unified_family(&self) -> Option<&'static str> {
-        crate::protocols::openai::chat_completions::unified_parser::selected_family(
+        dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
             self.tool_call_parser.as_deref(),
             self.runtime_config.reasoning_parser.as_deref(),
         )
@@ -6009,9 +5927,9 @@ impl OpenAIPreprocessor {
     fn tool_processing_route(
         &self,
         request: &NvCreateChatCompletionRequest,
-        guided_tool_constraint: &crate::protocols::openai::GuidedToolConstraint,
+        guided_tool_constraint: &dynamo_frontend_protocols::openai::GuidedToolConstraint,
     ) -> anyhow::Result<ToolProcessingRoute> {
-        use crate::protocols::openai::chat_completions::{tool_parser_v2, unified_parser};
+        use dynamo_frontend_protocols::openai::chat_completions::{tool_parser_v2, unified_parser};
 
         let family = unified_parser::selected_request_family(
             self.tool_call_parser.as_deref(),
@@ -6068,7 +5986,7 @@ impl OpenAIPreprocessor {
         )
         .map_err(|error| invalid_argument_error(format!("{error:#}")))?;
 
-        if selected_version == tool_parser_v2::ParserVersion::V2 {
+        if selected_version == dynamo_runtime::config::ParserVersion::V2 {
             return Err(invalid_argument_error(format!(
                 "{}=2 was requested, but this tool choice requires the v1 tool-call jail",
                 env_llm::DYN_PARSER_VERSION
@@ -6077,6 +5995,41 @@ impl OpenAIPreprocessor {
         Ok(ToolProcessingRoute::LegacyJail(effective_tool_call_parser))
     }
 
+    /// Whether the worker contract proves that bare JSON starts in the answer phase.
+    ///
+    /// A request gate defers grammar activation only when `require_reasoning` is set.
+    /// Missing, malformed, or conflicting metadata is unknown and must keep parsing.
+    fn json_grammar_is_immediate(
+        config: &dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
+        require_reasoning: bool,
+    ) -> bool {
+        use dynamo_model_card::local_model::runtime_config::{
+            TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+            TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+        };
+        let Ok(native_gate) = config
+            .get_engine_specific::<bool>(TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY)
+        else {
+            return false;
+        };
+        let Ok(request_gate) =
+            config.get_engine_specific::<bool>(TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY)
+        else {
+            return false;
+        };
+        match (native_gate, request_gate) {
+            (Some(false), None) => true,
+            (None, Some(gate)) => !gate || !require_reasoning,
+            // Older workers, invalid or conflicting contracts cannot prove that
+            // JSON-shaped output is an answer rather than reasoning.
+            _ => false,
+        }
+    }
+
+    /// Parse a standalone response stream without final preprocessing context.
+    ///
+    /// Conditional worker gates are treated as active. Discovered pipelines use
+    /// the internal entry point with their effective gate state and request tracker.
     pub fn postprocessor_parsing_stream<S>(
         &self,
         stream: S,
@@ -6104,23 +6057,36 @@ impl OpenAIPreprocessor {
             prompt_injected_reasoning.into(),
             guided_tool_constraint,
             tool_processing_route,
+            ResponseGrammarContext {
+                require_reasoning: true,
+                tracker: None,
+            },
         )
     }
 
+    /// Apply the selected parser route using final request and worker grammar timing.
+    ///
+    /// Resolve the decode worker after its first semantic chunk, then apply shared
+    /// response policies after either native JSON pass-through or parsing.
     fn postprocessor_parsing_stream_with_constraint<S>(
         &self,
         stream: S,
         request: &NvCreateChatCompletionRequest,
         prompt_injected_reasoning: PromptReasoningPrefill,
-        guided_tool_constraint: crate::protocols::openai::GuidedToolConstraint,
+        guided_tool_constraint: dynamo_frontend_protocols::openai::GuidedToolConstraint,
         tool_processing_route: ToolProcessingRoute,
+        grammar_context: ResponseGrammarContext,
     ) -> anyhow::Result<
         impl Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
     >
     where
         S: Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
     {
-        use crate::protocols::openai::chat_completions::unified_parser;
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
+        let ResponseGrammarContext {
+            require_reasoning,
+            tracker,
+        } = grammar_context;
         let prompt_prefill = prompt_injected_reasoning;
         let prompt_injected_reasoning = prompt_prefill.for_route(&tool_processing_route);
         let uses_tool_call_structural_tag = guided_tool_constraint.uses_structural_tag();
@@ -6180,7 +6146,8 @@ impl OpenAIPreprocessor {
             let prefill = policy.resolve_stream_prefill(
                 family,
                 unified_parser::StreamPrefill {
-                    starting_state: if *family == unified_parser::BEAM_UNIFIED_FAMILY
+                    starting_state: if *family
+                        == dynamo_model_card::parser_family::BEAM_UNIFIED_FAMILY
                         && (prompt_prefill.response || self.beam_output_is_bare_guidance(request))
                     {
                         dynamo_parsers_v2::UnifiedParserStartingState::Response
@@ -6211,7 +6178,66 @@ impl OpenAIPreprocessor {
                         )
                 },
             );
-            let unified: Pin<Box<dyn Stream<Item = _> + Send>> =
+            let family = *family;
+            let tool_call_parsing_enabled = Self::tool_call_parsing_enabled(request);
+            // Some models emit native tool calls without a separate tool constraint.
+            let unified: Pin<Box<dyn Stream<Item = _> + Send>> = if policy.structured_response
+                && !tool_call_parsing_enabled
+                && matches!(
+                    guided_tool_constraint,
+                    dynamo_frontend_protocols::openai::GuidedToolConstraint::None
+                ) {
+                let runtime_configs = self.runtime_configs.clone();
+                // Only in-process, single-engine constructors have no worker watch.
+                let static_immediate = runtime_configs.is_none()
+                    && Self::json_grammar_is_immediate(&self.runtime_config, require_reasoning);
+                Box::pin(async_stream::stream! {
+                    let mut stream = Box::pin(stream);
+                    // Split routers report the actual worker on their first data
+                    // chunk. Forward leading metadata without waiting for output.
+                    let first = loop {
+                        let Some(chunk) = stream.next().await else { break None; };
+                        if chunk.is_error() {
+                            yield chunk;
+                            return;
+                        }
+                        let semantic = chunk.data.as_ref().is_some_and(|data| {
+                            data.inner.choices.iter().any(|choice| {
+                                choice.delta.content.is_some()
+                                    || choice.delta.reasoning_content.is_some()
+                                    || choice.delta.tool_calls.is_some()
+                                    || choice.finish_reason.is_some()
+                            })
+                        });
+                        if semantic { break Some(chunk); }
+                        yield chunk;
+                    };
+                    let immediate = runtime_configs.as_ref().map_or(static_immediate, |configs| {
+                        if configs.has_changed().is_err() { return false; }
+                        tracker.as_ref().and_then(|tracker| tracker.decode_worker_id())
+                            .and_then(|id| configs.borrow().get(&id).map(|config| {
+                                Self::json_grammar_is_immediate(config, require_reasoning)
+                            }))
+                            .unwrap_or(false)
+                    });
+                    let stream = stream::iter(first).chain(stream);
+                    let mut parsed: Pin<Box<dyn Stream<Item = _> + Send>> = if immediate {
+                        // A native grammar owns bare JSON from token zero. Model
+                        // parsers would reinterpret literal markers inside strings.
+                        Box::pin(stream)
+                    } else {
+                        Box::pin(unified_parser::apply_stream_with_policy(
+                            stream, tool_definitions, guided_tool_constraint, prefill,
+                            family, guided_tool_streaming, policy,
+                        ))
+                    };
+                    while let Some(chunk) = parsed.next().await {
+                        let terminal_error = chunk.is_error();
+                        yield chunk;
+                        if terminal_error { return; }
+                    }
+                })
+            } else {
                 Box::pin(unified_parser::apply_stream_with_policy(
                     stream,
                     tool_definitions,
@@ -6220,10 +6246,11 @@ impl OpenAIPreprocessor {
                     family,
                     guided_tool_streaming,
                     policy,
-                ));
+                ))
+            };
             return Ok(Self::apply_unified_response_policies(
                 unified,
-                Self::tool_call_parsing_enabled(request),
+                tool_call_parsing_enabled,
                 defer_reasoning_for_nonempty_content,
                 reasoning_disabled,
             ));
@@ -6947,7 +6974,7 @@ impl OpenAIPreprocessor {
     where
         S: Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send + 'static,
     {
-        use crate::protocols::openai::chat_completions::unified_parser::empty_choice;
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser::empty_choice;
         use dynamo_parsers::tool_calling::jail::{
             Annotated as JailAnnotated, apply_tool_calling_jail,
             apply_tool_calling_jail_with_guided_streaming,
@@ -6982,7 +7009,8 @@ impl OpenAIPreprocessor {
             metrics_template: Option<LLMMetricAnnotation>,
             chunk_tokens: usize,
             nvext: Option<serde_json::Value>,
-            prompt_logprobs: Option<Arc<crate::protocols::common::llm_backend::PromptLogprobs>>,
+            prompt_logprobs:
+                Option<Arc<dynamo_frontend_protocols::worker::llm_backend::PromptLogprobs>>,
             logprobs: std::collections::BTreeMap<u32, dynamo_protocols::types::ChatChoiceLogprobs>,
             response_template: Option<dynamo_protocols::types::CreateChatCompletionStreamResponse>,
         }
@@ -7107,7 +7135,7 @@ impl OpenAIPreprocessor {
                         // the suffix after it, so terminal recovery examines the
                         // final unfinished call while the shared scanner decides
                         // whether each opener is real or quoted prose.
-                        while let Some(marker_start) = crate::protocols::openai::chat_completions::unified_parser::first_unquoted_native_tool_call_marker(&state.input_text, "glm47") {
+                        while let Some(marker_start) = dynamo_frontend_protocols::openai::chat_completions::unified_parser::first_unquoted_native_tool_call_marker(&state.input_text, "glm47") {
                             let after_marker =
                                 &state.input_text[marker_start + glm47_start_in.len()..];
                             let Some(end) = after_marker.find(&glm47_end_in) else {
@@ -7133,7 +7161,7 @@ impl OpenAIPreprocessor {
                         // A response that quotes on every chunk keeps the old growth.
                         if !state.emitted_text.is_empty()
                             && !state.input_text.contains(['"', '\'', '`'])
-                            && crate::protocols::openai::chat_completions::unified_parser::unquoted_native_tool_call_marker_or_prefix_start(&state.input_text, "glm47").is_none()
+                            && dynamo_frontend_protocols::openai::chat_completions::unified_parser::unquoted_native_tool_call_marker_or_prefix_start(&state.input_text, "glm47").is_none()
                             && let Some(unemitted) =
                                 state.input_text.strip_prefix(state.emitted_text.as_str())
                         {
@@ -7244,13 +7272,13 @@ impl OpenAIPreprocessor {
                     .expect("choice recovery buffer poisoned");
                 for choice in &mut data.inner.choices {
                     let state = recovery.entry(choice.index).or_default();
-                    if let Some(marker_start) = crate::protocols::openai::chat_completions::unified_parser::unquoted_native_tool_call_marker_or_prefix_start(&state.input_text, "glm47") {
+                    if let Some(marker_start) = dynamo_frontend_protocols::openai::chat_completions::unified_parser::unquoted_native_tool_call_marker_or_prefix_start(&state.input_text, "glm47") {
                         let desired_content = &state.input_text[..marker_start];
                         // An EOS inside a tool call is incomplete even if the engine reports stop.
                         let dropped_call_reported_as_length = choice.finish_reason
                             == Some(dynamo_protocols::types::FinishReason::Stop)
                             && choice.delta.tool_calls.is_none()
-                            && crate::protocols::openai::chat_completions::unified_parser::first_unquoted_native_tool_call_marker(&state.input_text, "glm47").is_some();
+                            && dynamo_frontend_protocols::openai::chat_completions::unified_parser::first_unquoted_native_tool_call_marker(&state.input_text, "glm47").is_some();
                         if dropped_call_reported_as_length {
                             tracing::warn!(
                                 choice_index = choice.index,
@@ -7263,7 +7291,7 @@ impl OpenAIPreprocessor {
                         }
                         if choice.finish_reason
                             == Some(dynamo_protocols::types::FinishReason::Length)
-                            && crate::protocols::openai::chat_completions::unified_parser::first_unquoted_native_tool_call_marker(&state.input_text, "glm47").is_some()
+                            && dynamo_frontend_protocols::openai::chat_completions::unified_parser::first_unquoted_native_tool_call_marker(&state.input_text, "glm47").is_some()
                         {
                             // Count EOS drops separately from max_tokens truncation.
                             if !dropped_call_reported_as_length {
@@ -7565,7 +7593,7 @@ impl OpenAIPreprocessor {
     ) -> bool {
         // Unified families share reasoning-only output deferral with the legacy path.
         let has_reasoning_decoder = reasoning_parser.is_some()
-            || crate::protocols::openai::chat_completions::unified_parser::selected_content_decoder_family(
+            || dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_content_decoder_family(
                 tool_call_parser,
                 reasoning_parser,
             )
@@ -7711,11 +7739,9 @@ impl OpenAIPreprocessor {
         reasoning_parser: Option<&str>,
         formatted_prompt: Option<&str>,
     ) -> bool {
-        let parser = crate::protocols::openai::chat_completions::unified_parser::configured_family(
-            tool_call_parser,
-            reasoning_parser,
-        )
-        .or(reasoning_parser);
+        let parser =
+            dynamo_model_card::parser_family::configured_family(tool_call_parser, reasoning_parser)
+                .or(reasoning_parser);
         Self::prompt_injected_reasoning_start(parser, formatted_prompt)
     }
 
@@ -7739,10 +7765,8 @@ impl OpenAIPreprocessor {
         formatted_prompt: Option<&str>,
         header_search_end: Option<usize>,
     ) -> PromptReasoningPrefill {
-        let family = crate::protocols::openai::chat_completions::unified_parser::configured_family(
-            tool_call_parser,
-            reasoning_parser,
-        );
+        let family =
+            dynamo_model_card::parser_family::configured_family(tool_call_parser, reasoning_parser);
         let assistant_prefill = (family == Some("gpt_oss"))
             .then(|| {
                 formatted_prompt
@@ -7798,16 +7822,13 @@ impl OpenAIPreprocessor {
                 .then(|| formatted_prompt.map(|prompt| prompt.trim_end().ends_with("</mm:think>")))
                 .flatten()
         };
-        let beam_channel = (family
-            == Some(
-                crate::protocols::openai::chat_completions::unified_parser::BEAM_UNIFIED_FAMILY,
-            ))
-        .then(|| {
-            formatted_prompt
-                .map(str::trim_end)
-                .and_then(beam_prompt_open_channel)
-        })
-        .flatten();
+        let beam_channel = (family == Some(dynamo_model_card::parser_family::BEAM_UNIFIED_FAMILY))
+            .then(|| {
+                formatted_prompt
+                    .map(str::trim_end)
+                    .and_then(beam_prompt_open_channel)
+            })
+            .flatten();
         let response =
             beam_channel == Some(dynamo_parsers_v2::UnifiedParserStartingState::Response);
         PromptReasoningPrefill {
@@ -7907,9 +7928,7 @@ impl OpenAIPreprocessor {
                 }
                 // Mistral output starts in content and only `[THINK]` opens
                 // reasoning; disabling would fold an emitted thought into `content`.
-                crate::protocols::openai::chat_completions::unified_parser::MISTRAL_UNIFIED_FAMILY => {
-                    false
-                }
+                dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY => false,
                 _ => thinking == Some(false),
             };
         }
@@ -7939,10 +7958,10 @@ impl OpenAIPreprocessor {
         reasoning_parser: Option<&str>,
     ) -> bool {
         Self::is_gemma4_tool_parser(tool_parser)
-            && crate::protocols::openai::chat_completions::unified_parser::selected_content_decoder_family(
+            && dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_content_decoder_family(
                 tool_parser,
                 reasoning_parser,
-            ) == Some(crate::protocols::openai::chat_completions::unified_parser::GEMMA4_UNIFIED_FAMILY)
+            ) == Some(dynamo_model_card::parser_family::GEMMA4_UNIFIED_FAMILY)
     }
 
     /// Leading marker the model can still emit after the request turned reasoning off,
@@ -7957,7 +7976,7 @@ impl OpenAIPreprocessor {
         match reasoning_parser {
             parser if Self::is_nemotron_force_reasoning(parser) => Some("<think>"),
             Some("gemma4" | "gemma-4") if Self::is_gemma4_tool_parser(tool_parser) => Some(
-                crate::protocols::openai::chat_completions::unified_parser::GEMMA4_EMPTY_THOUGHT_CHANNEL,
+                dynamo_frontend_protocols::openai::chat_completions::unified_parser::GEMMA4_EMPTY_THOUGHT_CHANNEL,
             ),
             _ => None,
         }
@@ -8841,8 +8860,12 @@ impl
             self.runtime_config.reasoning_parser.as_deref(),
         ));
         request
-            .normalize_responses_tools(self.formatter.supports_native_tools(&request))
+            .normalize_responses_tools_for_renderer(
+                self.formatter.supports_native_tools(&request),
+                self.prompt_tool_history,
+            )
             .map_err(|error| invalid_argument_error(error.to_string()))?;
+        let tool_result_indices = self.prompt_tool_history.prepare_request(&mut request);
 
         // Preserve original inbound streaming flag before any internal overrides
         let request_id = context.id().to_string();
@@ -8897,8 +8920,9 @@ impl
 
         // create a response generator
         let response_generator = request.response_generator(context.id().to_string());
+        let scope = RequestScope::from_context(&context);
         let tracker = Some(response_generator.tracker());
-        apply_upstream_elapsed(&context, tracker.as_deref());
+        scope.apply_upstream_elapsed(tracker.as_deref());
         let preprocess_options = PreprocessRequestOptions {
             preserve_omitted_max_tokens: context
                 .get::<bool>(PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY)
@@ -8912,18 +8936,15 @@ impl
                 &request,
                 tracker.as_deref(),
                 preprocess_options,
-                context
-                    .get_optional::<String>(LORA_NAME_CONTEXT_KEY)
-                    .ok()
-                    .flatten()
-                    .map(|name| name.as_ref().clone()),
+                scope.lora_name(),
+                Some(&tool_result_indices),
             )
             .instrument(preprocessing.clone())
             .await?;
-        if let Some(tracked) = RequestMetrics::from_context(&context) {
+        if let Some(tracked) = request_metrics::from_context(&context) {
             tracked.add_input_tokens(common_request.token_ids.len());
         }
-        attach_request_context_metadata(&mut common_request, &context);
+        scope.complete_request(&mut common_request);
 
         let guided_tool_constraint = self.apply_tool_choice_guided_decoding(
             &request,
@@ -8943,6 +8964,7 @@ impl
                         self.tool_call_parser.clone(),
                         self.runtime_config.reasoning_parser.clone(),
                     );
+                    options.structured_response = Self::has_structured_response_format(&request);
                     options.tool_choice = request.inner.tool_choice.clone();
                     options.guided_tool_constraint = guided_tool_constraint.clone();
                     options.parallel_tool_calls = request.inner.parallel_tool_calls;
@@ -8977,7 +8999,8 @@ impl
 
         let reply_tracker = tracker.clone();
         // Attach the timing tracker to the request so downstream components can record metrics
-        common_request.tracker = tracker;
+        common_request.tracker = tracker.clone();
+        let require_reasoning = common_request.require_reasoning;
 
         // Capture media counts before `common_request` is moved into the context.
         let mm_counts = MultimodalCounts::from_preprocessed(&common_request);
@@ -8985,7 +9008,7 @@ impl
         let mut response_generator = Box::new(response_generator);
         response_generator.enable_tool_call_eos(matches!(
             guided_tool_constraint,
-            crate::protocols::openai::GuidedToolConstraint::BeamTurnGrammar { .. }
+            dynamo_frontend_protocols::openai::GuidedToolConstraint::BeamTurnGrammar { .. }
         ));
 
         // Update ISL only for text prompts (embeddings get sequence length from tensor shape)
@@ -9028,6 +9051,10 @@ impl
             prompt_injected_reasoning,
             guided_tool_constraint,
             tool_processing_route,
+            ResponseGrammarContext {
+                require_reasoning,
+                tracker,
+            },
         )?;
         // After tool-call parsing, which is what turns `stop` into `tool_calls`. The router
         // leaves its handle before `next.generate` returns, so one check here is enough.
@@ -9128,17 +9155,11 @@ impl
         // create a response generator
         let response_generator = request.response_generator(request_id.clone());
         let mut response_generator = Box::new(response_generator);
+        let scope = RequestScope::from_context(&context);
         let tracker = Some(response_generator.tracker());
-        apply_upstream_elapsed(&context, tracker.as_deref());
+        scope.apply_upstream_elapsed(tracker.as_deref());
         // convert the chat completion request to a common completion request
-        let mut builder = self.builder_with_lora(
-            &request,
-            context
-                .get_optional::<String>(LORA_NAME_CONTEXT_KEY)
-                .ok()
-                .flatten()
-                .map(|name| name.as_ref().clone()),
-        )?;
+        let mut builder = self.builder_with_lora(&request, scope.lora_name())?;
 
         // Check if embeddings are provided - skip tokenization path
         let annotations = if let Some(ref prompt_embeds) = request.inner.prompt_embeds {
@@ -9173,11 +9194,14 @@ impl
             .as_object_mut()
             .context("preprocessed extra_args must be an object")?;
         extra_args.insert("request_type".to_string(), "completions".into());
-        Self::validate_preprocessed_token_budget(&common_request, self.token_budget.as_ref())?;
-        if let Some(tracked) = RequestMetrics::from_context(&context) {
+        Self::validate_preprocessed_token_budget(
+            &common_request,
+            self.envelope.token_budget.as_ref(),
+        )?;
+        if let Some(tracked) = request_metrics::from_context(&context) {
             tracked.add_input_tokens(common_request.token_ids.len());
         }
-        attach_request_context_metadata(&mut common_request, &context);
+        scope.complete_request(&mut common_request);
 
         let trace_state = crate::request_trace::build_request_end_trace_state(
             &common_request,
@@ -9286,7 +9310,7 @@ impl
         // Preprocess the embedding request
         let (preprocessed_request, annotations) =
             self.preprocess_embedding_request(&request).await?;
-        if let Some(metrics) = RequestMetrics::from_context(&context) {
+        if let Some(metrics) = request_metrics::from_context(&context) {
             metrics.add_input_tokens(preprocessed_request.token_ids.iter().map(Vec::len).sum());
         }
 
@@ -9318,8 +9342,8 @@ impl
 #[cfg(test)]
 mod token_data_tests {
     use super::*;
-    use crate::common::checked_file::CheckedFile;
-    use crate::model_card::{ModelDeploymentCard, ModelInfoType, TokenizerKind};
+    use dynamo_model_card::checked_file::CheckedFile;
+    use dynamo_model_card::model_card::{ModelDeploymentCard, ModelInfoType, TokenizerKind};
 
     /// `config.json` has `vocab_size` 128256; the mock tokenizer is smaller.
     const LLAMA_DIR: &str = "tests/data/sample-models/mock-llama-3.1-8b-instruct";
@@ -9331,8 +9355,17 @@ mod token_data_tests {
         "model":{"type":"WordLevel","vocab":{"<unk>":0,"b":2},"unk_token":"<unk>"}}"#;
     /// Ids 0 and 1, and an added token that HF gives id 2.
     const ADDED_TOKEN_TOKENIZER: &str = r#"{"version":"1.0","added_tokens":[{"id":2,
-        "content":"<x>","special":true,"single_word":false,"lstrip":false,"rstrip":false,
+        "content":"<x>","special":false,"single_word":false,"lstrip":false,"rstrip":false,
         "normalized":false}],
+        "model":{"type":"WordLevel","vocab":{"<unk>":0,"a":1},"unk_token":"<unk>"}}"#;
+    /// A template that writes [`ADDED_TOKEN_TOKENIZER`]'s `<x>` before each message.
+    const ADDED_TOKEN_TEMPLATE: &str = "{% for m in messages %}<x>{{ m.content }}{% endfor %}";
+    /// Declared as in GLM-5.3, whose `tokenizer.json` alone lists them: the role
+    /// marker `<|user|>` is special (id 2), `<think>` is `special: false` (id 3).
+    const GLM_MARKERS_TOKENIZER: &str = r#"{"version":"1.0","added_tokens":[{"id":2,
+        "content":"<|user|>","special":true,"single_word":false,"lstrip":false,"rstrip":false,
+        "normalized":false},{"id":3,"content":"<think>","special":false,"single_word":false,
+        "lstrip":false,"rstrip":false,"normalized":false}],
         "model":{"type":"WordLevel","vocab":{"<unk>":0,"a":1},"unk_token":"<unk>"}}"#;
 
     /// TinyLlama's card with the given `config.json` and, if set, `tokenizer.json`.
@@ -9355,6 +9388,46 @@ mod token_data_tests {
             ));
         }
         (mdc, dir)
+    }
+
+    /// [`tinyllama_card`] with the given `tokenizer.json` and chat template.
+    fn tinyllama_card_with_template(
+        tokenizer: &str,
+        template: &str,
+    ) -> (ModelDeploymentCard, tempfile::TempDir) {
+        let (mut mdc, dir) = tinyllama_card(NO_VOCAB_SIZE, Some(tokenizer));
+        let path = dir.path().join("chat_template.jinja");
+        std::fs::write(&path, template).unwrap();
+        mdc.chat_template_file = Some(PromptFormatterArtifact::HfChatTemplateJinja {
+            is_custom: true,
+            file: CheckedFile::from_disk(&path).unwrap(),
+        });
+        (mdc, dir)
+    }
+
+    fn user_request(content: &str) -> NvCreateChatCompletionRequest {
+        serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": content}]
+        }))
+        .unwrap()
+    }
+
+    /// Token ids of the prompt `formatter` renders for `request`, encoded as the
+    /// preprocessor encodes it.
+    fn prompt_token_ids(
+        formatter: PromptFormatter,
+        mdc: &ModelDeploymentCard,
+        request: &NvCreateChatCompletionRequest,
+    ) -> Vec<u32> {
+        let PromptFormatter::OAI(formatter) = formatter;
+        let prompt = formatter.render_prompt(request).unwrap();
+        let tokenizer = mdc.tokenizer().unwrap();
+        let encoding = match prompt.encode_segments() {
+            Some(segments) => tokenizer.encode_segments(&segments),
+            None => tokenizer.encode(prompt.as_str()),
+        };
+        encoding.unwrap().token_ids().to_vec()
     }
 
     /// TinyLlama's tokenizer with the given `config.json`.
@@ -9474,6 +9547,131 @@ mod token_data_tests {
         assert_rejected(&preprocessor, &[0, 3]).await;
     }
 
+    #[test]
+    fn added_tokens_in_tokenizer_json_encode_as_ordinary_text() {
+        // Only tokenizer.json lists `<x>`, as `special: false` like DeepSeek-R1's
+        // `<｜User｜>`, and the template writes it. With the setting off, the
+        // prompt is one piece; with it on, the default, the user's `<x>` is text.
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, ADDED_TOKEN_TEMPLATE);
+        let request = user_request("a<x>");
+        let PromptFormatter::OAI(formatter) =
+            prompt::prompt_formatter_from_mdc_with(&mdc, false).unwrap();
+        assert!(
+            formatter
+                .render_prompt(&request)
+                .unwrap()
+                .segments()
+                .is_none()
+        );
+
+        let formatter = prompt::prompt_formatter_from_mdc_with(&mdc, true).unwrap();
+        // The template's `<x>` is id 2; the user's is unknown text, `<unk>` (0).
+        assert_eq!(prompt_token_ids(formatter, &mdc, &request), [2, 1, 0]);
+    }
+
+    #[test]
+    fn glm_markers_in_tokenizer_json_encode_as_ordinary_text() {
+        // As in GLM-5.3's template, `<|user|>` opens the user's turn and `<think>`
+        // opens the reply. The user's message spells both.
+        let (mdc, _dir) = tinyllama_card_with_template(
+            GLM_MARKERS_TOKENIZER,
+            "{% for m in messages %}<|user|>{{ m.content }}{% endfor %}<think>",
+        );
+        let request = user_request("a<|user|>a<think>");
+        // Setting off: the user's spellings are the added tokens too.
+        let formatter = prompt::prompt_formatter_from_mdc_with(&mdc, false).unwrap();
+        assert_eq!(
+            prompt_token_ids(formatter, &mdc, &request),
+            [2, 1, 2, 1, 3, 3]
+        );
+        // Setting on: only the template's are; the user's are unknown text, `<unk>` (0).
+        let formatter = prompt::prompt_formatter_from_mdc_with(&mdc, true).unwrap();
+        assert_eq!(
+            prompt_token_ids(formatter, &mdc, &request),
+            [2, 1, 0, 1, 0, 3]
+        );
+    }
+
+    #[test]
+    fn request_control_tokens_as_text_follows_the_variable() {
+        // The variable is read once per process, so each value gets a process of
+        // its own. Unset and blank values keep the user's `<x>` as text.
+        const CHILD: &str = "DYNAMO_REQUEST_CONTROL_TOKENS_AS_TEXT_CHILD";
+        let Ok(user_marker) = std::env::var(CHILD) else {
+            for (value, user_marker) in [
+                (None, "0"),
+                (Some(""), "0"),
+                (Some(" \t"), "0"),
+                (Some("0"), "2"),
+            ] {
+                let mut command = crate::test_utils::isolated_command(
+                    "preprocessor::token_data_tests::request_control_tokens_as_text_follows_the_variable",
+                );
+                command.env(CHILD, user_marker);
+                if let Some(value) = value {
+                    command.env(env_llm::DYN_REQUEST_CONTROL_TOKENS_AS_TEXT, value);
+                }
+                crate::test_utils::assert_isolated_success(&command.output().unwrap());
+            }
+            return;
+        };
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, ADDED_TOKEN_TEMPLATE);
+        let formatter = prompt::prompt_formatter_from_mdc(&mdc).unwrap();
+        assert_eq!(
+            prompt_token_ids(formatter, &mdc, &user_request("a<x>")),
+            [2, 1, user_marker.parse::<u32>().unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn rendered_chat_rejects_nul_before_tokenization() {
+        let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, ADDED_TOKEN_TEMPLATE);
+        let PromptFormatter::OAI(formatter) =
+            prompt::prompt_formatter_from_mdc_with(&mdc, true).unwrap();
+        let tokenizer = mdc.tokenizer().unwrap();
+        let chat =
+            OpenAIPreprocessor::new_with_parts(mdc.clone(), formatter.clone(), tokenizer.clone())
+                .unwrap();
+
+        for (content, expected) in [("a", &[2, 1][..]), ("a<x>", &[2, 1, 0][..])] {
+            let (processed, _, _) = chat
+                .preprocess_request(&user_request(content), None)
+                .await
+                .unwrap();
+            assert_eq!(processed.token_ids.as_slice(), expected);
+        }
+
+        for (content, segmented) in [("<\0x>", false), ("<x>a\0", true)] {
+            let request = user_request(content);
+            let prompt = formatter.render_prompt(&request).unwrap();
+            assert_eq!(prompt.segments().is_some(), segmented);
+            let error = chat.preprocess_request(&request, None).await.unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<DynamoError>()
+                    .map(DynamoError::error_type),
+                Some(ErrorType::InvalidArgument),
+                "{error:#}"
+            );
+            assert!(format!("{error:#}").contains("NUL"));
+        }
+
+        let completions = OpenAIPreprocessor::new_for_completions(mdc, tokenizer).unwrap();
+        for use_raw_prompt in [false, true] {
+            let request: NvCreateCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "test-model",
+                "prompt": "<\0x>",
+                "nvext": {"use_raw_prompt": use_raw_prompt}
+            }))
+            .unwrap();
+            let (processed, _, _) = completions
+                .preprocess_request(&request, None)
+                .await
+                .unwrap();
+            assert_eq!(processed.token_ids.as_slice(), [2]);
+        }
+    }
+
     fn completion(prompt: serde_json::Value) -> NvCreateCompletionRequest {
         serde_json::from_value(serde_json::json!({"model": "test-model", "prompt": prompt}))
             .unwrap()
@@ -9569,24 +9767,27 @@ mod token_data_tests {
             return;
         }
         let mut card = ModelDeploymentCard::load_from_disk(LLAMA_DIR, None).unwrap();
-        card.model_type =
-            crate::model_type::ModelType::Chat | crate::model_type::ModelType::Completions;
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat
+            | dynamo_model_card::model_type::ModelType::Completions;
         card.runtime_config.tool_call_parser = Some("engine_native_tool".to_string());
         card.runtime_config.reasoning_parser = Some("openai_gptoss".to_string());
         let tokenizer = card.tokenizer().unwrap();
-        for model_type in [crate::model_type::ModelType::empty(), card.model_type] {
+        for model_type in [
+            dynamo_model_card::model_type::ModelType::empty(),
+            card.model_type,
+        ] {
             let mut completion_card = card.clone();
             completion_card.model_type = model_type;
             let checksum = completion_card.mdcsum().to_string();
             let preprocessor =
                 OpenAIPreprocessor::new_for_completions(completion_card, tokenizer.clone())
                     .unwrap();
-            assert_eq!(preprocessor.mdcsum, checksum);
+            assert_eq!(preprocessor.envelope.mdcsum, checksum);
         }
         let checksum = card.mdcsum().to_string();
         let preprocessor =
             OpenAIPreprocessor::new_for_completions(card.clone(), tokenizer.clone()).unwrap();
-        assert_eq!(preprocessor.mdcsum, checksum);
+        assert_eq!(preprocessor.envelope.mdcsum, checksum);
         assert_eq!(
             preprocessor.runtime_config.tool_call_parser,
             card.runtime_config.tool_call_parser
@@ -9610,7 +9811,7 @@ mod token_data_tests {
         ) {
             return;
         }
-        use crate::model_type::ModelType;
+        use dynamo_model_card::model_type::ModelType;
 
         let base = ModelDeploymentCard::load_from_disk(LLAMA_DIR, None).unwrap();
         let tokenizer = base.tokenizer().unwrap();
@@ -9667,7 +9868,7 @@ mod token_data_tests {
     #[tokio::test]
     async fn embedding_token_input_is_bounded_by_model_vocab() {
         let mut mdc = ModelDeploymentCard::load_from_disk(LLAMA_DIR, None).unwrap();
-        mdc.model_type = crate::model_type::ModelType::Embedding;
+        mdc.model_type = dynamo_model_card::model_type::ModelType::Embedding;
         let preprocessor = OpenAIPreprocessor::new_for_embeddings(mdc).unwrap();
         let backend = Arc::new(RecordingEmbeddingBackend::default());
         let next: Arc<
@@ -9724,7 +9925,7 @@ mod token_data_tests {
     #[tokio::test]
     async fn embedding_token_input_is_bounded_by_largest_tokenizer_id() {
         let (mut mdc, _dir) = tinyllama_card(NO_VOCAB_SIZE, Some(GAP_TOKENIZER));
-        mdc.model_type = crate::model_type::ModelType::Embedding;
+        mdc.model_type = dynamo_model_card::model_type::ModelType::Embedding;
         let preprocessor = OpenAIPreprocessor::new_for_embeddings(mdc).unwrap();
         let backend = Arc::new(RecordingEmbeddingBackend::default());
         let next: Arc<
@@ -9873,8 +10074,8 @@ mod strip_tests {
 #[cfg(test)]
 mod extra_args_media_copy_tests {
     use super::*;
-    use crate::model_card::ModelDeploymentCard;
-    use crate::protocols::common::preprocessor::MultimodalData;
+    use dynamo_frontend_protocols::worker::preprocessor::MultimodalData;
+    use dynamo_model_card::model_card::ModelDeploymentCard;
 
     pub(super) fn test_preprocessor() -> OpenAIPreprocessor {
         let mdc = ModelDeploymentCard::load_from_disk(
@@ -9954,8 +10155,8 @@ mod extra_args_media_copy_tests {
 
     #[tokio::test]
     async fn deepseek_v41_display_name_fallback_orders_tool_media() {
-        use crate::common::checked_file::CheckedFile;
-        use crate::model_card::ModelInfoType;
+        use dynamo_model_card::checked_file::CheckedFile;
+        use dynamo_model_card::model_card::ModelInfoType;
 
         let mut mdc = ModelDeploymentCard::load_from_disk(
             "tests/data/sample-models/mock-llama-3.1-8b-instruct",
@@ -10016,7 +10217,7 @@ mod extra_args_media_copy_tests {
 
     #[tokio::test]
     async fn continue_final_message_rejects_reordered_tool_results() {
-        use crate::engines::ValidateRequest;
+        use dynamo_frontend_protocols::ValidateRequest;
         use dynamo_renderer::deepseek::v41::DeepSeekV41Formatter;
 
         let mut preprocessor = test_preprocessor();
@@ -10142,9 +10343,13 @@ mod extra_args_media_copy_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocols::common::extensions::{AGENT_CONTEXT_CONTEXT_KEY, AgentContext};
-    use crate::protocols::common::preprocessor::MultimodalData;
-    use crate::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_frontend_protocols::annotations::ANNOTATION_LLM_METRICS;
+    use dynamo_frontend_protocols::worker::preprocessor::MultimodalData;
+    use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
+    use dynamo_frontend_protocols::{
+        nvext::AGENT_CONTEXT_CONTEXT_KEY, worker::preprocessor::AgentContext,
+    };
+    use dynamo_model_card::local_model::runtime_config::TOKEN_BUDGET_RUNTIME_KEY;
     use dynamo_protocols::types::{
         ChatChoiceStream, ChatCompletionStreamResponseDelta, CreateChatCompletionStreamResponse,
         FinishReason, Role,
@@ -10225,9 +10430,9 @@ mod tests {
                 None,
                 Some("gpt_oss"),
             );
-            let batch = crate::protocols::openai::chat_completions::unified_parser::parse_complete_with_policy(
-                "gpt_oss", input, &crate::protocols::openai::GuidedToolConstraint::None, &[],
-                crate::protocols::openai::chat_completions::unified_parser::UnifiedRequestPolicy {
+            let batch = dynamo_frontend_protocols::openai::chat_completions::unified_parser::parse_complete_with_policy(
+                "gpt_oss", input, &dynamo_frontend_protocols::openai::GuidedToolConstraint::None, &[],
+                dynamo_frontend_protocols::openai::chat_completions::unified_parser::UnifiedRequestPolicy {
                     reasoning_disabled, ..Default::default()
                 },
             ).unwrap();
@@ -10330,7 +10535,7 @@ mod tests {
     // The parser corpus cannot exercise preprocessing seed compaction.
     #[test]
     fn gpt_oss_tool_prefill_preserves_consumed_json_state() {
-        use crate::protocols::openai::chat_completions::unified_parser::{
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser::{
             ChoiceState, StreamPrefill,
         };
         use dynamo_parsers_v2::{
@@ -10437,7 +10642,7 @@ mod tests {
                         .unwrap();
                     assert!(matches!(
                         &constraint,
-                        crate::protocols::openai::GuidedToolConstraint::GuidedJsonRequired
+                        dynamo_frontend_protocols::openai::GuidedToolConstraint::GuidedJsonRequired
                     ));
                     let route = preprocessor
                         .tool_processing_route(&request, &constraint)
@@ -10459,6 +10664,7 @@ mod tests {
                             prefill.clone(),
                             constraint,
                             route,
+                            ResponseGrammarContext::default(),
                         )
                         .unwrap()
                         .collect::<Vec<_>>()
@@ -10524,7 +10730,7 @@ mod tests {
                 assert!(!prefill.unified, "quoted analysis is tool data");
                 let input = "<|call|>";
                 for split in 0..=input.len() {
-                    use crate::protocols::openai::chat_completions::unified_parser::{
+                    use dynamo_frontend_protocols::openai::chat_completions::unified_parser::{
                         ChoiceState, StreamPrefill,
                     };
                     use dynamo_parsers_v2::{
@@ -10727,6 +10933,7 @@ mod tests {
                 prefill,
                 constraint,
                 route,
+                ResponseGrammarContext::default(),
             )
             .unwrap()
             .collect::<Vec<_>>()
@@ -10971,6 +11178,7 @@ mod tests {
                         prefill,
                         constraint,
                         route,
+                        ResponseGrammarContext::default(),
                     )
                     .unwrap()
                     .collect::<Vec<_>>()
@@ -11042,7 +11250,7 @@ mod tests {
 
     #[tokio::test]
     async fn eight_family_routes_and_tool_suppression() {
-        use crate::protocols::openai::chat_completions::unified_parser;
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
         let card = ModelDeploymentCard::load_from_disk(
             "tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
@@ -11135,8 +11343,9 @@ mod tests {
 
     #[tokio::test]
     async fn eight_family_request_initialization() {
-        use crate::protocols::openai::chat_completions::unified_parser;
-        for (family, native) in unified_parser::tests::eight_family_calls("é initialized") {
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
+        for (family, native) in unified_parser::test_fixtures::eight_family_calls("é initialized")
+        {
             let (tool, reason) = match family {
                 "qwen3" => ("qwen3_coder", "qwen3"),
                 "kimi_k2" => ("kimi_k2", "kimi_k25"),
@@ -11157,7 +11366,7 @@ mod tests {
             };
             preprocessor.tool_call_parser = Some(tool.into());
             preprocessor.runtime_config.reasoning_parser = Some(reason.into());
-            let (open, close) = unified_parser::tests::reasoning_markers(family);
+            let (open, close) = unified_parser::test_fixtures::reasoning_markers(family);
             for thinking in [false, true] {
                 for prefilled in [false, true] {
                     for choice in [
@@ -11176,10 +11385,10 @@ mod tests {
                         .unwrap();
                         let args = serde_json::json!({"count":2,"content":"é initialized"});
                         let payload = match &constraint {
-                            crate::protocols::openai::GuidedToolConstraint::GuidedJsonNamed {
+                            dynamo_frontend_protocols::openai::GuidedToolConstraint::GuidedJsonNamed {
                                 ..
                             } => args.to_string(),
-                            crate::protocols::openai::GuidedToolConstraint::GuidedJsonRequired => {
+                            dynamo_frontend_protocols::openai::GuidedToolConstraint::GuidedJsonRequired => {
                                 serde_json::json!([{"name":"write_file","arguments":args}])
                                     .to_string()
                             }
@@ -11210,6 +11419,7 @@ mod tests {
                                 preprocessor
                                     .tool_processing_route(&request, &constraint)
                                     .unwrap(),
+                                ResponseGrammarContext::default(),
                             )
                             .unwrap()
                             .collect::<Vec<_>>()
@@ -11261,7 +11471,6 @@ mod tests {
 
     #[tokio::test]
     async fn kimi2_plain_response_without_prompt_prefill_stays_content() {
-        use crate::protocols::openai::chat_completions::unified_parser;
         let mut card = ModelDeploymentCard::load_from_disk(
             "tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
@@ -11282,8 +11491,11 @@ mod tests {
                     futures::stream::iter([Annotated::from_data(source)]),
                     &request,
                     false.into(),
-                    crate::protocols::openai::GuidedToolConstraint::None,
-                    ToolProcessingRoute::Unified(unified_parser::KIMI_K2_UNIFIED_FAMILY),
+                    dynamo_frontend_protocols::openai::GuidedToolConstraint::None,
+                    ToolProcessingRoute::Unified(
+                        dynamo_model_card::parser_family::KIMI_K2_UNIFIED_FAMILY,
+                    ),
+                    ResponseGrammarContext::default(),
                 )
                 .unwrap()
                 .collect::<Vec<_>>()
@@ -11312,9 +11524,9 @@ mod tests {
 
     #[test]
     fn test_unified_mistral_keeps_reasoning_when_effort_none() {
-        use crate::protocols::openai::GuidedToolConstraint;
-        use crate::protocols::openai::chat_completions::unified_parser::{
-            self, UnifiedRequestPolicy, parse_complete_with_policy,
+        use dynamo_frontend_protocols::openai::GuidedToolConstraint;
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser::{
+            UnifiedRequestPolicy, parse_complete_with_policy,
         };
         for body in [
             serde_json::json!({
@@ -11341,10 +11553,10 @@ mod tests {
                 Some("mistral"),
                 Some("mistral"),
                 None,
-                Some(unified_parser::MISTRAL_UNIFIED_FAMILY),
+                Some(dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY),
             );
             let output = parse_complete_with_policy(
-                unified_parser::MISTRAL_UNIFIED_FAMILY,
+                dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY,
                 "[THINK]plan[/THINK]answer",
                 &GuidedToolConstraint::None,
                 &[],
@@ -11373,7 +11585,7 @@ mod tests {
         let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/data/sample-models/mock-mistral-tekken");
         let mut card = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
-        card.model_type = crate::model_type::ModelType::Chat;
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
         card.runtime_config.tool_call_parser = Some("mistral".to_string());
         card.runtime_config.reasoning_parser = Some("mistral".to_string());
         let preprocessor = OpenAIPreprocessor::new(card).unwrap();
@@ -11405,9 +11617,9 @@ mod tests {
                 .unwrap();
             // Default options skip the batch pass, so the calls come from the stream.
             let result =
-                crate::protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
+                dynamo_frontend_protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
                     output,
-                    crate::protocols::openai::ParsingOptions::default(),
+                    dynamo_frontend_protocols::openai::ParsingOptions::default(),
                 )
                 .await
                 .unwrap();
@@ -11453,7 +11665,7 @@ mod tests {
         let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/data/sample-models/mock-llama-3.1-8b-instruct");
         let mut card = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
-        card.model_type = crate::model_type::ModelType::Chat;
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
         card.runtime_config.tool_call_parser = Some("mistral".to_string());
         let tokenizer = card.tokenizer().unwrap();
         assert!(OpenAIPreprocessor::new_for_completions(card.clone(), tokenizer).is_ok());
@@ -11472,7 +11684,7 @@ mod tests {
         let route = preprocessor
             .tool_processing_route(
                 &parser_route_test_request(ChatCompletionToolChoiceOption::Auto),
-                &crate::protocols::openai::GuidedToolConstraint::None,
+                &dynamo_frontend_protocols::openai::GuidedToolConstraint::None,
             )
             .unwrap();
         assert!(!matches!(route, ToolProcessingRoute::Unified(_)));
@@ -11481,7 +11693,7 @@ mod tests {
 
     #[tokio::test]
     async fn gemma_prompt_channel_preserves_optional_label_ownership() {
-        use crate::protocols::openai::chat_completions::unified_parser;
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
         if unified_parser::selected_family(Some("gemma4"), Some("gemma4")).is_none() {
             return;
         }
@@ -11528,8 +11740,9 @@ mod tests {
                         futures::stream::iter(chunks),
                         &request,
                         prefill.clone(),
-                        crate::protocols::openai::GuidedToolConstraint::None,
+                        dynamo_frontend_protocols::openai::GuidedToolConstraint::None,
                         ToolProcessingRoute::Unified("gemma4"),
+                        ResponseGrammarContext::default(),
                     )
                     .unwrap()
                     .collect::<Vec<_>>()
@@ -11642,6 +11855,7 @@ mod tests {
                     false.into(),
                     constraint,
                     route,
+                    ResponseGrammarContext::default(),
                 )?;
             Ok(ResponseStream::new(Box::pin(parsed), context.context()))
         }
@@ -11709,17 +11923,19 @@ mod tests {
     // The backend cannot emit either continuation until the client releases it.
     // This catches transport buffering even when the final aggregate is correct.
     async fn paused_http_tool_progress(guided: bool) {
-        use crate::protocols::openai::chat_completions::unified_parser;
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
         assert!(
             unified_parser::parsers_v2_selected(),
             "run with DYN_PARSER_VERSION=2"
         );
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let mut failures = Vec::new();
-        for (shape, fields) in unified_parser::tests::write_file_progress_cases() {
+        for (shape, fields) in unified_parser::test_fixtures::write_file_progress_cases() {
             let expected_arguments: serde_json::Value =
-                serde_json::from_str(&unified_parser::tests::ordered_arguments(&fields)).unwrap();
-            for (family, native) in unified_parser::tests::native_write_file_calls(&fields) {
+                serde_json::from_str(&unified_parser::test_fixtures::ordered_arguments(&fields))
+                    .unwrap();
+            for (family, native) in unified_parser::test_fixtures::native_write_file_calls(&fields)
+            {
                 for named in if guided {
                     vec![false, true]
                 } else {
@@ -11729,7 +11945,7 @@ mod tests {
                     let (port, cancel, join) = start_unified_replay(
                         family,
                         native.clone(),
-                        unified_parser::tests::ordered_arguments(&fields),
+                        unified_parser::test_fixtures::ordered_arguments(&fields),
                         Some(release.clone()),
                     )
                     .await;
@@ -11886,13 +12102,13 @@ mod tests {
 
     #[tokio::test]
     async fn eight_family_http_sse_replay() {
-        use crate::protocols::openai::chat_completions::unified_parser;
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
         // Run with the experiment enabled in a separate process: its flag is cached.
         if unified_parser::selected_family(Some("qwen3_coder"), Some("qwen3")).is_none() {
             return;
         }
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        for (family, native) in unified_parser::tests::eight_family_calls("é replay") {
+        for (family, native) in unified_parser::test_fixtures::eight_family_calls("é replay") {
             let (port, cancel, join) = start_unified_replay(
                 family,
                 native,
@@ -12070,7 +12286,7 @@ mod tests {
             ModelDeploymentCard::load_from_disk("tests/data/sample-models/TinyLlama_v1.1", None)
                 .unwrap();
         card.runtime_config.tokenizer_backend =
-            Some(crate::local_model::runtime_config::TokenizerBackend::Default);
+            Some(dynamo_model_card::local_model::runtime_config::TokenizerBackend::Default);
         let mut preprocessor = OpenAIPreprocessor::new(card).unwrap();
         let (prompt_ids, label_ids, _) = preprocessor
             .render_systemone_question(
@@ -12208,7 +12424,7 @@ mod tests {
             ModelDeploymentCard::load_from_disk("tests/data/sample-models/TinyLlama_v1.1", None)
                 .unwrap();
         card.runtime_config.tokenizer_backend =
-            Some(crate::local_model::runtime_config::TokenizerBackend::Fastokens);
+            Some(dynamo_model_card::local_model::runtime_config::TokenizerBackend::Fastokens);
         let mut preprocessor = OpenAIPreprocessor::new(card).unwrap();
         Arc::get_mut(&mut preprocessor).unwrap().formatter = Arc::new(SystemOneSegmentedFormatter);
         let error = preprocessor
@@ -12232,7 +12448,7 @@ mod tests {
         for (tool, reasoning) in [(Some("deepseek_v41"), None), (None, Some("deepseek_v41"))] {
             assert!(
                 OpenAIPreprocessor::parser_requires_special_tokens(
-                    crate::protocols::openai::chat_completions::unified_parser::selected_family(
+                    dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
                         tool, reasoning,
                     ),
                     tool,
@@ -12394,9 +12610,9 @@ mod tests {
             .postprocessor_parsing_stream(stream::iter(chunks), &request, prefill, false)
             .unwrap();
         let result =
-            crate::protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
+            dynamo_frontend_protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
                 output,
-                crate::protocols::openai::ParsingOptions::default(),
+                dynamo_frontend_protocols::openai::ParsingOptions::default(),
             )
             .await
             .unwrap();
@@ -12599,8 +12815,8 @@ mod tests {
                                     "missing finish: {alias} {choice:?} tag={structural_tag} prompt={prompt} split={split} chunks={:?}",
                                     snapshot(&actual)
                                 );
-                                let batch = crate::protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
-                                    stream::iter(actual), crate::protocols::openai::ParsingOptions::default(),
+                                let batch = dynamo_frontend_protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
+                                    stream::iter(actual), dynamo_frontend_protocols::openai::ParsingOptions::default(),
                                 ).await.unwrap();
                                 if forced && !structural_tag {
                                     let calls =
@@ -12737,7 +12953,7 @@ mod tests {
             let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/data/sample-models/mock-llama-3.1-8b-instruct");
             let mut card = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
-            card.model_type = crate::model_type::ModelType::Chat;
+            card.model_type = dynamo_model_card::model_type::ModelType::Chat;
             card.runtime_config.tool_call_parser = Some(tool.to_string());
             card.runtime_config.reasoning_parser = reasoning.map(str::to_string);
             let error = OpenAIPreprocessor::new(card)
@@ -13002,8 +13218,8 @@ mod tests {
 
     #[tokio::test]
     async fn reasoning_usage_excludes_a_held_tool_call() {
-        use crate::protocols::openai::GuidedToolConstraint;
-        use crate::protocols::openai::chat_completions::unified_parser;
+        use dynamo_frontend_protocols::openai::GuidedToolConstraint;
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
         let thought = ["The user", " wants", " a file", ".</think>"];
         let call = format!(
             "<tool_call>write<arg_key>content</arg_key><arg_value>{}</arg_value></tool_call>",
@@ -13125,8 +13341,8 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_unified_reasoning_keeps_interleaved_text_order_in_stream_and_batch() {
-        use crate::protocols::openai::GuidedToolConstraint;
-        use crate::protocols::openai::chat_completions::unified_parser;
+        use dynamo_frontend_protocols::openai::GuidedToolConstraint;
+        use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
         for (family, input) in [
             (
                 "kimi_k3",
@@ -13265,7 +13481,7 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_jail_preserves_prompt_logprobs_metadata() {
-        let expected: crate::protocols::common::llm_backend::PromptLogprobs =
+        let expected: dynamo_frontend_protocols::worker::llm_backend::PromptLogprobs =
             serde_json::from_value(serde_json::json!([
                 null,
                 {"17": {"logprob": -0.25, "rank": 1, "decoded_token": " hello"}}
@@ -13336,7 +13552,7 @@ mod tests {
         assert_eq!(choices[0].finish_reason, Some(FinishReason::Stop));
         assert_eq!(choices[0].logprobs, score("thought"));
         let mut score_only =
-            crate::protocols::openai::chat_completions::unified_parser::empty_choice(0);
+            dynamo_frontend_protocols::openai::chat_completions::unified_parser::empty_choice(0);
         score_only.logprobs = score("eos");
         assert_eq!(choices[1], &score_only);
     }
@@ -13378,7 +13594,7 @@ mod tests {
             chunk
         }
         fn recorded(chunks: &[Annotated<NvCreateChatCompletionStreamResponse>]) -> Option<bool> {
-            let (progress, updater) = dynamo_admission::host::RequestProgress::new(0);
+            let (progress, updater) = dynamo_admission::host::request_progress(0);
             let tracker = RequestTracker::new();
             tracker.set_classifier_progress(updater);
             for chunk in chunks {
@@ -14017,9 +14233,9 @@ mod tests {
         );
 
         let response =
-            crate::protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
+            dynamo_frontend_protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
                 stream::iter(responses),
-                crate::protocols::openai::ParsingOptions::new(None, None),
+                dynamo_frontend_protocols::openai::ParsingOptions::new(None, None),
             )
             .await
             .unwrap();
@@ -14072,9 +14288,9 @@ mod tests {
         );
 
         let response =
-            crate::protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
+            dynamo_frontend_protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
                 stream::iter(responses),
-                crate::protocols::openai::ParsingOptions::new(None, None),
+                dynamo_frontend_protocols::openai::ParsingOptions::new(None, None),
             )
             .await
             .unwrap();
@@ -14871,7 +15087,7 @@ mod tests {
             "video": {"num_frames": 2}
         }))
         .unwrap();
-        let media_fetcher = MediaFetcher {
+        let media_fetcher = dynamo_model_card::media_config::MediaFetcher {
             allow_direct_ip: true,
             allow_direct_port: true,
             allow_private_ips: true,
@@ -14926,7 +15142,7 @@ mod tests {
                 panic!("video must reach the media loader and be decoded");
             };
             assert!(
-                descriptor.content_hash().is_none(),
+                descriptor.content_hash_key().is_none(),
                 "adjacent videos must reach the media loader with hashing disabled"
             );
         }
@@ -14973,21 +15189,6 @@ mod tests {
         )
         .expect_err("an out-of-range reserved slot must return an error");
         assert!(error.to_string().contains("image_url[3]"));
-    }
-
-    #[test]
-    fn routing_priorities_keep_strict_tier_independent() {
-        let hints = crate::protocols::common::extensions::AgentHints {
-            priority: Some(-3),
-            strict_priority: Some(7),
-            ..Default::default()
-        };
-
-        assert_eq!(
-            routing_priorities(Some(&hints)),
-            (Some(0.0), Some(7), Some(-3))
-        );
-        assert_eq!(routing_priorities(None), (None, None, None));
     }
 
     fn test_llm_metrics_annotation() -> LLMMetricAnnotation {
@@ -15089,7 +15290,7 @@ mod tests {
             None,
         )
         .unwrap();
-        card.model_type = crate::model_type::ModelType::Chat;
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
         card.runtime_config.tool_call_parser = Some("kimi_k3".into());
         let preprocessor = OpenAIPreprocessor::new(card).unwrap();
         assert_eq!(CREATED.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -15132,7 +15333,7 @@ mod tests {
             None,
         )
         .unwrap();
-        card.model_type = crate::model_type::ModelType::Chat;
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
         card.runtime_config.tool_call_parser = Some("kimi_k3".into());
         let error = OpenAIPreprocessor::new(card)
             .err()
@@ -15157,7 +15358,7 @@ mod tests {
                 let version = std::env::var(env_llm::DYN_PARSER_VERSION).unwrap();
                 assert_eq!(
                     OpenAIPreprocessor::parser_requires_special_tokens(
-                        crate::protocols::openai::chat_completions::unified_parser::selected_family(
+                        dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
                             Some("hermes"),
                             None,
                         ),
@@ -15302,7 +15503,7 @@ mod tests {
         for (tool, reasoning, expected, desc) in cases {
             assert_eq!(
                 OpenAIPreprocessor::parser_requires_special_tokens(
-                    crate::protocols::openai::chat_completions::unified_parser::selected_family(
+                    dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
                         *tool, *reasoning,
                     ),
                     *tool,
@@ -15752,8 +15953,9 @@ mod tests {
 
     fn runtime_config_with_default_thinking_mode(
         mode: &str,
-    ) -> crate::local_model::runtime_config::ModelRuntimeConfig {
-        let mut runtime_config = crate::local_model::runtime_config::ModelRuntimeConfig::new();
+    ) -> dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig {
+        let mut runtime_config =
+            dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig::new();
         runtime_config
             .set_engine_specific(DEFAULT_THINKING_MODE_RUNTIME_KEY, mode)
             .unwrap();
@@ -15951,7 +16153,7 @@ mod tests {
 
     #[test]
     fn test_sglang_gpt_oss_structured_output_rejects_thinking_budget() {
-        use crate::local_model::runtime_config::SGLANG_GENERATE_CAPABILITY;
+        use dynamo_model_card::local_model::runtime_config::SGLANG_GENERATE_CAPABILITY;
 
         let mut mdc = ModelDeploymentCard::load_from_disk(
             "tests/data/sample-models/mock-llama-3.1-8b-instruct",
@@ -16001,7 +16203,7 @@ mod tests {
 
     #[test]
     fn test_gpt_oss_thinking_budget_preserves_supported_output_paths() {
-        use crate::local_model::runtime_config::{
+        use dynamo_model_card::local_model::runtime_config::{
             SGLANG_GENERATE_CAPABILITY, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
         };
 
@@ -16622,7 +16824,7 @@ mod tests {
     }
 
     fn preprocessed_budget_request(max_tokens: Option<u32>) -> PreprocessedRequest {
-        let stop_conditions = crate::protocols::common::StopConditions {
+        let stop_conditions = dynamo_frontend_protocols::worker::StopConditions {
             max_tokens,
             ..Default::default()
         };
@@ -16631,27 +16833,27 @@ mod tests {
             .model("test-model".to_string())
             .token_ids(vec![1, 2, 3])
             .stop_conditions(stop_conditions)
-            .sampling_options(crate::protocols::common::SamplingOptions::default())
-            .output_options(crate::protocols::common::OutputOptions::default())
+            .sampling_options(dynamo_frontend_protocols::worker::SamplingOptions::default())
+            .output_options(dynamo_frontend_protocols::worker::OutputOptions::default())
             .build()
             .unwrap()
     }
 
     #[test]
     fn upstream_elapsed_in_the_context_starts_the_tracker_from_it() {
-        use crate::protocols::common::extensions::UPSTREAM_ELAPSED_CONTEXT_KEY;
+        use dynamo_frontend_protocols::nvext::UPSTREAM_ELAPSED_CONTEXT_KEY;
         use std::time::Duration;
 
         let mut context = PipelineContext::new(());
         let untouched = RequestTracker::new();
-        apply_upstream_elapsed(&context, Some(&untouched));
+        RequestScope::from_context(&context).apply_upstream_elapsed(Some(&untouched));
         assert!(untouched.elapsed_since_arrival() < Duration::from_secs(1));
 
         context.insert(UPSTREAM_ELAPSED_CONTEXT_KEY, Duration::from_secs(40));
         let tracker = RequestTracker::new();
-        apply_upstream_elapsed(&context, Some(&tracker));
+        RequestScope::from_context(&context).apply_upstream_elapsed(Some(&tracker));
         assert!(tracker.elapsed_since_arrival() >= Duration::from_secs(40));
-        apply_upstream_elapsed(&context, None);
+        RequestScope::from_context(&context).apply_upstream_elapsed(None);
     }
 
     #[test]
@@ -16671,7 +16873,7 @@ mod tests {
         context.insert(AGENT_CONTEXT_CONTEXT_KEY, agent_context.clone());
         let mut request = preprocessed_budget_request(None);
 
-        attach_agent_context_from_context(&mut request, &context);
+        RequestScope::from_context(&context).complete_request(&mut request);
 
         assert_eq!(request.agent_context.as_ref(), Some(&agent_context));
         let wire = serde_json::to_value(&request).unwrap();
@@ -16688,10 +16890,8 @@ mod tests {
     }
 
     #[test]
-    fn attach_request_context_metadata_keeps_affinity_separate_from_agent_context() {
-        use crate::protocols::common::extensions::{
-            SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId,
-        };
+    fn request_scope_keeps_affinity_separate_from_agent_context() {
+        use dynamo_frontend_protocols::nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId};
 
         let agent_context = AgentContext {
             session_id: "agent-session".to_string(),
@@ -16708,7 +16908,7 @@ mod tests {
         );
         let mut request = preprocessed_budget_request(None);
 
-        attach_request_context_metadata(&mut request, &context);
+        RequestScope::from_context(&context).complete_request(&mut request);
 
         assert_eq!(request.agent_context.as_ref(), Some(&agent_context));
         assert_eq!(
@@ -16725,7 +16925,8 @@ mod tests {
             SessionAffinityId::new("routing-only"),
         );
         let mut affinity_only_request = preprocessed_budget_request(None);
-        attach_request_context_metadata(&mut affinity_only_request, &affinity_only_context);
+        RequestScope::from_context(&affinity_only_context)
+            .complete_request(&mut affinity_only_request);
         assert!(affinity_only_request.agent_context.is_none());
         assert_eq!(
             affinity_only_request.image_cache_scope.as_deref(),
@@ -16786,7 +16987,7 @@ mod tests {
             None,
         )
         .unwrap();
-        mdc.model_type = crate::model_type::ModelType::Chat;
+        mdc.model_type = dynamo_model_card::model_type::ModelType::Chat;
         mdc.runtime_config.tool_call_parser = Some("beam".to_string());
         mdc.runtime_config.reasoning_parser = Some("beam".to_string());
         let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
@@ -17021,7 +17222,7 @@ mod tests {
         ) -> Result<ManyOut<Annotated<BackendOutput>>, Error> {
             let (request, context) = request.transfer(());
             let tracker = request.tracker.clone().unwrap();
-            tracker.set_classifier_progress(dynamo_admission::host::RequestProgress::new(0).1);
+            tracker.set_classifier_progress(dynamo_admission::host::request_progress(0).1);
             let classifier_progress = self.classifier_progress.clone();
             let output = BackendOutput {
                 token_ids: vec![],
@@ -17030,7 +17231,7 @@ mod tests {
                 cum_log_probs: None,
                 log_probs: None,
                 top_logprobs: None,
-                finish_reason: Some(crate::protocols::common::FinishReason::Stop),
+                finish_reason: Some(dynamo_frontend_protocols::worker::FinishReason::Stop),
                 stop_reason: None,
                 index: Some(0),
                 completion_usage: None,
@@ -17074,7 +17275,7 @@ mod tests {
             "tool_choice": "auto",
         }))
         .unwrap();
-        let (progress, classifier_progress) = dynamo_admission::host::RequestProgress::new(0);
+        let (progress, classifier_progress) = dynamo_admission::host::request_progress(0);
         let next: Arc<
             dyn AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>,
         > = Arc::new(RepliesWith {
@@ -17139,21 +17340,21 @@ mod tests {
             None,
         )
         .unwrap();
-        mdc.model_type = crate::model_type::ModelType::Embedding;
+        mdc.model_type = dynamo_model_card::model_type::ModelType::Embedding;
         let preprocessor = OpenAIPreprocessor::new_for_embeddings(mdc).unwrap();
         let request: NvCreateEmbeddingRequest = serde_json::from_value(serde_json::json!({
             "model": "test-model", "input": [[1, 2, 3], [4, 5]],
         }))
         .unwrap();
-        let metrics = Arc::new(crate::http::service::metrics::Metrics::new());
+        let metrics = Arc::new(dynamo_metrics::request::Metrics::new());
         let inflight = metrics.clone().create_inflight_guard(
             "test-model",
-            crate::http::service::metrics::Endpoint::Embeddings,
+            dynamo_metrics::request::Endpoint::Embeddings,
             false,
             "",
         );
         let mut context = PipelineContext::new(request);
-        inflight.request_metrics().attach_to(&mut context);
+        request_metrics::attach(inflight.request_metrics(), &mut context);
         let backend = Arc::new(PromptRecordingBackend::default());
         let Err(error) = Operator::generate(preprocessor.as_ref(), context, backend.clone()).await
         else {
@@ -17166,8 +17367,8 @@ mod tests {
         assert_eq!(awaiting_first_token_input_tokens(&metrics), 0);
     }
 
-    fn awaiting_first_token_input_tokens(metrics: &crate::http::service::metrics::Metrics) -> u64 {
-        let view = crate::discovery::CommittedModelView {
+    fn awaiting_first_token_input_tokens(metrics: &dynamo_metrics::request::Metrics) -> u64 {
+        let view = dynamo_metrics::load::ModelLoadView {
             name: "test-model".to_string(),
             is_ready: true,
             aliases: Vec::new(),
@@ -17194,15 +17395,15 @@ mod tests {
             "messages": [{"role": "user", "content": "What is the weather?"}],
         }))
         .unwrap();
-        let metrics = Arc::new(crate::http::service::metrics::Metrics::new());
+        let metrics = Arc::new(dynamo_metrics::request::Metrics::new());
         let inflight = metrics.clone().create_inflight_guard(
             "test-model",
-            crate::http::service::metrics::Endpoint::ChatCompletions,
+            dynamo_metrics::request::Endpoint::ChatCompletions,
             false,
             "",
         );
         let mut context = PipelineContext::new(request);
-        inflight.request_metrics().attach_to(&mut context);
+        request_metrics::attach(inflight.request_metrics(), &mut context);
         let backend = Arc::new(PromptRecordingBackend::default());
 
         let result = Operator::generate(preprocessor.as_ref(), context, backend.clone()).await;
@@ -17516,7 +17717,7 @@ mod tests {
     #[test]
     fn test_nonleading_system_message_normalized_for_strict_template() {
         let formatter = test_prompt_formatter(REQUIRES_LEADING_SYSTEM_TEMPLATE);
-        let anthropic_request: crate::protocols::anthropic::AnthropicCreateMessageRequest =
+        let anthropic_request: dynamo_frontend_protocols::anthropic::AnthropicCreateMessageRequest =
             serde_json::from_value(serde_json::json!({
                 "model": "test-model",
                 "max_tokens": 100,
@@ -17721,7 +17922,7 @@ mod tests {
         formatter: &dyn OAIPromptFormatter,
         request: &NvCreateChatCompletionRequest,
     ) -> RenderedPrompt {
-        use crate::protocols::openai::common_ext::CommonExtProvider;
+        use dynamo_frontend_protocols::openai::common_ext::CommonExtProvider;
 
         let continue_final = request.get_continue_final_message() == Some(true);
         let rendered = if continue_final {
@@ -18808,9 +19009,9 @@ mod tests {
             .filter_map(|annotated| annotated.data.clone())
             .collect();
         let response =
-            crate::protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
+            dynamo_frontend_protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
                 stream::iter(output),
-                crate::protocols::openai::ParsingOptions::default(),
+                dynamo_frontend_protocols::openai::ParsingOptions::default(),
             )
             .await
             .unwrap();
@@ -18837,7 +19038,7 @@ mod tests {
     }
 
     fn minimax_m3_uses_unified_parser() -> bool {
-        crate::protocols::openai::chat_completions::unified_parser::selected_family(
+        dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
             Some("minimax_m3"),
             Some("minimax_m3"),
         )
@@ -19004,12 +19205,12 @@ mod tests {
                 );
                 assert_eq!(trip.message, (answer.to_string(), "Plan.".to_string()));
                 assert_eq!(minimax_m3_streamed_text(&trip.chunks), trip.message);
-                let mut options = crate::protocols::openai::ParsingOptions::new(
+                let mut options = dynamo_frontend_protocols::openai::ParsingOptions::new(
                     Some("minimax_m3".into()),
                     Some("minimax_m3".into()),
                 );
                 options.reasoning_disabled = mode == "disabled";
-                let response = crate::protocols::openai::chat_completions::aggregator::DeltaAggregator::apply_for_selected_unified_parser(
+                let response = dynamo_frontend_protocols::openai::chat_completions::aggregator::DeltaAggregator::apply_for_selected_unified_parser(
                     stream::iter(trip.chunks.into_iter().map(Annotated::from_data)), options,
                 ).await.unwrap();
                 assert_eq!(
@@ -19080,9 +19281,9 @@ mod tests {
                         .all(|choice| choice.finish_reason.is_none())
                 );
                 assert!(
-                    crate::protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
+                    dynamo_frontend_protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
                         stream::iter(output),
-                        crate::protocols::openai::ParsingOptions::default(),
+                        dynamo_frontend_protocols::openai::ParsingOptions::default(),
                     )
                     .await
                     .is_err()
@@ -20802,12 +21003,14 @@ mod tests {
             "media destination rejected by SSRF policy",
         ));
         let terminal = terminal.to_error();
-        assert!(MediaFetcher::is_policy_rejection(&terminal));
+        assert!(crate::preprocessor::media::is_policy_rejection(&terminal));
 
         let recoverable =
             ImageDimFetchFailure::from_error(anyhow::anyhow!("image header was truncated"));
         let recoverable = recoverable.to_error();
-        assert!(!MediaFetcher::is_policy_rejection(&recoverable));
+        assert!(!crate::preprocessor::media::is_policy_rejection(
+            &recoverable
+        ));
     }
 
     /// The gather loop applies the workers' data: URL cap on the path that
@@ -20912,7 +21115,7 @@ mod tests {
             .await
             .expect_err("URL-passthrough must stop at the policy rejection");
 
-        assert!(MediaFetcher::is_policy_rejection(&error));
+        assert!(crate::preprocessor::media::is_policy_rejection(&error));
     }
 
     /// Object-store and file URLs are backend-owned passthrough schemes, so a
@@ -20932,7 +21135,7 @@ mod tests {
             .await
             .expect_err("a non-fetchable scheme cannot yield dimensions");
             assert!(
-                !MediaFetcher::is_policy_rejection(&error),
+                !crate::preprocessor::media::is_policy_rejection(&error),
                 "{url} must be a skippable dim-fetch failure, not a terminal 4xx: {error:#}"
             );
         }
@@ -20941,7 +21144,7 @@ mod tests {
     #[cfg(feature = "mm-routing")]
     #[test]
     fn exif_dimension_policy_is_limited_to_kimi_k3_vllm_url_passthrough() {
-        use crate::local_model::runtime_config::{
+        use dynamo_model_card::local_model::runtime_config::{
             ModelRuntimeConfig, SGLANG_GENERATE_CAPABILITY, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
         };
 
@@ -21489,12 +21692,536 @@ mod tests {
             video(2)
         ]));
     }
+    /// Retain raw metadata types so malformed contracts reach the production validator.
+    fn glm_json_timing_config(
+        native_gate: Option<serde_json::Value>,
+        request_gate: Option<serde_json::Value>,
+    ) -> dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig {
+        use dynamo_model_card::local_model::runtime_config::{
+            ModelRuntimeConfig, TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+            TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+        };
+        let mut config = ModelRuntimeConfig::new();
+        config.reasoning_parser = Some("glm45".into());
+        config.tool_call_parser = Some("glm47".into());
+        for (key, value) in [
+            (
+                TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+                native_gate,
+            ),
+            (
+                TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+                request_gate,
+            ),
+        ] {
+            if let Some(value) = value {
+                config.set_engine_specific(key, value).unwrap();
+            }
+        }
+        config
+    }
+
+    /// Build independently releasable payload and terminal chunks for ordering checks.
+    fn glm_json_chunk(
+        text: &str,
+        terminal: bool,
+    ) -> Annotated<NvCreateChatCompletionStreamResponse> {
+        let mut chunk = chat_stream_chunk(0, None);
+        let choice = &mut chunk.data.as_mut().unwrap().inner.choices[0];
+        choice.delta.content =
+            (!text.is_empty()).then(|| ChatCompletionMessageContent::Text(text.into()));
+        choice.finish_reason = terminal.then_some(FinishReason::Stop);
+        chunk
+    }
+
+    /// Workers sharing a model identity can advertise opposite grammar timing;
+    /// parser initialization must follow the actual decode worker.
+    #[tokio::test]
+    async fn glm_json_stream_uses_the_selected_worker_contract() {
+        use dynamo_frontend_protocols::openai::GuidedToolConstraint;
+        use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
+        use std::time::Duration;
+
+        let native_immediate = || glm_json_timing_config(Some(serde_json::json!(false)), None);
+        let native_deferred = || glm_json_timing_config(Some(serde_json::json!(true)), None);
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "return JSON"}],
+            "stream": true,
+            "response_format": {"type": "json_object"},
+            "chat_template_kwargs": {"enable_thinking": false},
+        }))
+        .unwrap();
+        enum Selection {
+            Config(Box<dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig>),
+            MissingWorker,
+            MissingId,
+            MissingTracker,
+            ClosedWatch,
+        }
+        use Selection::*;
+        let with_config = |config| Config(Box::new(config));
+        // Each case specifies the actual worker contract, require_reasoning, and
+        // whether JSON may arrive before the reasoning boundary or terminal chunk.
+        let cases = [
+            (
+                "selected native immediate",
+                with_config(native_immediate()),
+                true,
+                true,
+            ),
+            (
+                "selected native deferred",
+                with_config(native_deferred()),
+                true,
+                false,
+            ),
+            ("selected worker absent", MissingWorker, true, false),
+            (
+                "selected metadata absent",
+                with_config(glm_json_timing_config(None, None)),
+                true,
+                false,
+            ),
+            (
+                "selected metadata malformed",
+                with_config(glm_json_timing_config(
+                    Some(serde_json::json!("false")),
+                    None,
+                )),
+                true,
+                false,
+            ),
+            (
+                "selected contracts conflict",
+                with_config(glm_json_timing_config(
+                    Some(serde_json::json!(false)),
+                    Some(serde_json::json!(true)),
+                )),
+                false,
+                false,
+            ),
+            ("watch closed", ClosedWatch, true, false),
+            ("worker id missing", MissingId, true, false),
+            ("tracker missing", MissingTracker, true, false),
+            (
+                "SGLang gate without reasoning",
+                with_config(glm_json_timing_config(None, Some(serde_json::json!(true)))),
+                false,
+                true,
+            ),
+            (
+                "SGLang gate with reasoning",
+                with_config(glm_json_timing_config(None, Some(serde_json::json!(true)))),
+                true,
+                false,
+            ),
+            (
+                "SGLang immediate",
+                with_config(glm_json_timing_config(None, Some(serde_json::json!(false)))),
+                true,
+                true,
+            ),
+        ];
+        for (name, selection, require_reasoning, immediate) in cases {
+            let closed = matches!(&selection, ClosedWatch);
+            let has_tracker = !matches!(&selection, MissingTracker);
+            let record_worker = !matches!(&selection, MissingId | MissingTracker);
+            let selected = match selection {
+                Config(config) => Some(*config),
+                MissingWorker => None,
+                _ => Some(native_immediate()),
+            };
+            let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
+            // The representative model card deliberately advertises the opposite
+            // timing, so using it for a discovered worker breaks either expectation.
+            preprocessor.runtime_config = if immediate {
+                native_deferred()
+            } else {
+                native_immediate()
+            };
+            preprocessor.tool_call_parser = Some("glm47".into());
+            let mut configs = HashMap::from([(7, preprocessor.runtime_config.clone())]);
+            if let Some(config) = selected {
+                configs.insert(42, config);
+            }
+            let (watch_tx, watch_rx) = tokio::sync::watch::channel(configs);
+            let _watch_tx = (!closed).then_some(watch_tx);
+            preprocessor.runtime_configs = Some(watch_rx);
+            let tracker = has_tracker.then(|| Arc::new(RequestTracker::new()));
+            let upstream_tracker = tracker.clone();
+            let (tx, rx) = futures::channel::mpsc::unbounded();
+            let input = rx.inspect(
+                move |chunk: &Annotated<NvCreateChatCompletionStreamResponse>| {
+                    let has_content = chunk.data.as_ref().is_some_and(|data| {
+                        data.inner
+                            .choices
+                            .iter()
+                            .any(|choice| choice.delta.content.is_some())
+                    });
+                    if record_worker
+                        && has_content
+                        && let Some(tracker) = &upstream_tracker
+                    {
+                        tracker.record_worker(42, None, WORKER_TYPE_DECODE);
+                    }
+                },
+            );
+            let output = preprocessor
+                .postprocessor_parsing_stream_with_constraint(
+                    input,
+                    &request,
+                    true.into(),
+                    GuidedToolConstraint::None,
+                    ToolProcessingRoute::Unified("glm47"),
+                    ResponseGrammarContext {
+                        require_reasoning,
+                        tracker,
+                    },
+                )
+                .unwrap();
+            tokio::pin!(output);
+            let mut observed = Vec::new();
+            // The worker is still unknown while processing this role-only chunk.
+            let mut role = chat_stream_chunk(0, Some(Role::Assistant));
+            role.data.as_mut().unwrap().inner.choices[0].delta.content = None;
+            tx.unbounded_send(role).unwrap();
+            let prefix = if immediate {
+                r#"{"answer":"hello"}"#
+            } else {
+                r#"{"plan":"check"}"#
+            };
+            tx.unbounded_send(glm_json_chunk(prefix, false)).unwrap();
+            if immediate {
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while gpt_oss_stream_text(&observed).0 != prefix {
+                        let chunk = output.next().await.expect("input remains open");
+                        if let Some(data) = &chunk.data {
+                            assert!(
+                                data.inner
+                                    .choices
+                                    .iter()
+                                    .all(|choice| choice.finish_reason.is_none()),
+                                "{name}"
+                            );
+                        }
+                        observed.push(chunk);
+                        let (content, reasoning) = gpt_oss_stream_text(&observed);
+                        assert!(prefix.starts_with(&content), "{name}: {content:?}");
+                        assert!(reasoning.is_empty(), "{name}: {reasoning:?}");
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{name}: JSON must arrive before the terminal chunk"));
+            } else {
+                let pending = tokio::time::timeout(Duration::from_millis(50), async {
+                    loop {
+                        observed.push(output.next().await.expect("input remains open"));
+                        assert!(
+                            gpt_oss_stream_text(&observed).0.is_empty(),
+                            "{name}: private JSON leaked before </think>"
+                        );
+                    }
+                })
+                .await;
+                assert!(pending.is_err(), "{name}: input must remain open");
+                tx.unbounded_send(glm_json_chunk(r#"</think>{"answer":"hello"}"#, false))
+                    .unwrap();
+            }
+            tx.unbounded_send(glm_json_chunk("", true)).unwrap();
+            drop(tx);
+            observed.extend(
+                tokio::time::timeout(Duration::from_secs(1), output.collect::<Vec<_>>())
+                    .await
+                    .expect("stream finishes after EOF"),
+            );
+            assert_eq!(
+                gpt_oss_stream_text(&observed),
+                (
+                    r#"{"answer":"hello"}"#.into(),
+                    if immediate {
+                        String::new()
+                    } else {
+                        prefix.into()
+                    }
+                ),
+                "{name}"
+            );
+            assert_eq!(
+                observed
+                    .iter()
+                    .filter_map(|chunk| chunk.data.as_ref())
+                    .flat_map(|data| &data.inner.choices)
+                    .filter_map(|choice| choice.finish_reason)
+                    .collect::<Vec<_>>(),
+                vec![FinishReason::Stop],
+                "{name}"
+            );
+        }
+    }
+
+    /// Prompt-prefilled reasoning can coexist with a disabled native gate when
+    /// only a tool selector is configured; use the final preprocessing decision.
+    #[tokio::test]
+    async fn glm_tool_only_json_uses_the_preprocessed_sglang_gate() {
+        use dynamo_frontend_protocols::openai::GuidedToolConstraint;
+        let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
+        preprocessor.runtime_config = glm_json_timing_config(None, Some(serde_json::json!(true)));
+        preprocessor.runtime_config.reasoning_parser = None;
+        preprocessor.tool_call_parser = Some("glm47".into());
+        preprocessor.formatter = test_prompt_formatter("<|assistant|><think>\n");
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "return JSON"}],
+            "stream": true,
+            "response_format": {"type": "json_object"},
+            "chat_template_kwargs": {"enable_thinking": false},
+        }))
+        .unwrap();
+        let (common, _, prefill) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        assert!(prefill.unified, "the rendered GLM reasoning prefix is open");
+        assert!(
+            !common.require_reasoning,
+            "no native reasoning parser is configured"
+        );
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let output = preprocessor
+            .postprocessor_parsing_stream_with_constraint(
+                rx,
+                &request,
+                prefill,
+                GuidedToolConstraint::None,
+                ToolProcessingRoute::Unified("glm47"),
+                ResponseGrammarContext {
+                    require_reasoning: common.require_reasoning,
+                    tracker: None,
+                },
+            )
+            .unwrap();
+        tokio::pin!(output);
+        let answer = r#"{"answer":"hello"}"#;
+        tx.unbounded_send(glm_json_chunk(answer, false)).unwrap();
+        let mut observed = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while gpt_oss_stream_text(&observed).0 != answer {
+                observed.push(output.next().await.expect("input remains open"));
+                assert!(gpt_oss_stream_text(&observed).1.is_empty());
+            }
+        })
+        .await
+        .expect("the actual preprocessed gate must allow early JSON");
+        tx.unbounded_send(glm_json_chunk("", true)).unwrap();
+        drop(tx);
+        observed.extend(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                output.collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            gpt_oss_stream_text(&observed),
+            (answer.into(), String::new())
+        );
+    }
+
+    /// Selecting a grammar policy must neither hold metadata behind the first
+    /// token nor expose queued content after a backend error.
+    #[tokio::test]
+    async fn glm_json_stream_forwards_leading_metadata_and_stops_at_errors() {
+        use dynamo_frontend_protocols::openai::GuidedToolConstraint;
+        use std::time::Duration;
+        for after_content in [false, true] {
+            let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
+            preprocessor.runtime_config =
+                glm_json_timing_config(Some(serde_json::json!(false)), None);
+            preprocessor.tool_call_parser = Some("glm47".into());
+            let request = serde_json::from_value(serde_json::json!({
+                "model": "test-model", "messages": [{"role": "user", "content": "JSON"}],
+                "response_format": {"type": "json_object"}, "stream": true
+            }))
+            .unwrap();
+            let (tx, rx) = futures::channel::mpsc::unbounded();
+            let output = preprocessor
+                .postprocessor_parsing_stream_with_constraint(
+                    rx,
+                    &request,
+                    true.into(),
+                    GuidedToolConstraint::None,
+                    ToolProcessingRoute::Unified("glm47"),
+                    ResponseGrammarContext {
+                        require_reasoning: true,
+                        tracker: None,
+                    },
+                )
+                .unwrap();
+            tokio::pin!(output);
+            let mut role = chat_stream_chunk(0, Some(Role::Assistant));
+            role.data.as_mut().unwrap().inner.choices[0].delta.content = None;
+            tx.unbounded_send(role).unwrap();
+            let role = tokio::time::timeout(Duration::from_secs(1), output.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                role.data.unwrap().inner.choices[0].delta.role,
+                Some(Role::Assistant)
+            );
+            tx.unbounded_send(Annotated::from_annotation("test", &42).unwrap())
+                .unwrap();
+            let annotation = tokio::time::timeout(Duration::from_secs(1), output.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(annotation.event.as_deref(), Some("test"));
+            if after_content {
+                tx.unbounded_send(glm_json_chunk("{}", false)).unwrap();
+                let chunk = tokio::time::timeout(Duration::from_secs(1), output.next())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(gpt_oss_stream_text(&[chunk]).0, "{}");
+            }
+            tx.unbounded_send(Annotated::from_error("worker failed"))
+                .unwrap();
+            tx.unbounded_send(glm_json_chunk("must not escape", false))
+                .unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(1), output.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(error.is_error());
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), output.next())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    /// A tool parser can hold a possible call opener past the chunk that
+    /// carries the matched stop, then release it with the finish reason.
+    #[tokio::test]
+    async fn test_stream_stop_sequence_survives_tool_parser_split() {
+        use crate::preprocessor::OpenAIPreprocessor;
+        use dynamo_frontend_protocols::anthropic::stream_converter::{
+            AnthropicStreamConverter,
+            test_fixtures::{sse_values, text_chunk},
+        };
+        use dynamo_model_card::model_card::ModelDeploymentCard;
+        use dynamo_runtime::protocols::annotated::Annotated;
+        use futures::StreamExt;
+
+        let request: dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest =
+            serde_json::from_value(serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true,
+                "tools": [{"type": "function", "function": {"name": "calculate"}}]
+            }))
+            .unwrap();
+        for parser in ["hermes", "glm47"] {
+            for text in ["hello<", "hello<tool"] {
+                let mut card = ModelDeploymentCard::load_from_disk(
+                    "tests/data/sample-models/mock-llama-3.1-8b-instruct",
+                    None,
+                )
+                .unwrap();
+                card.runtime_config.tool_call_parser = Some(parser.to_string());
+                let mut terminal = text_chunk(text);
+                terminal.inner.choices[0].finish_reason = Some(FinishReason::Stop);
+                terminal.nvext = Some(serde_json::json!({"stop_reason": "</answer>"}));
+                let parsed: Vec<_> = OpenAIPreprocessor::new(card)
+                    .unwrap()
+                    .postprocessor_parsing_stream(
+                        futures::stream::iter([Annotated::from_data(terminal)]),
+                        &request,
+                        false,
+                        false,
+                    )
+                    .unwrap()
+                    .filter_map(|chunk| async move { chunk.data })
+                    .collect()
+                    .await;
+
+                let mut converter = AnthropicStreamConverter::new("test-model".into(), 0);
+                let mut events = converter.emit_start_events();
+                for chunk in &parsed {
+                    converter.append_chunk_events(chunk, &mut events);
+                }
+                converter.append_end_events(&mut events);
+                let values = sse_values(events).await;
+                let streamed: String = values
+                    .iter()
+                    .filter_map(|event| event["delta"]["text"].as_str())
+                    .collect();
+                assert_eq!(streamed, text, "{parser}");
+                let terminal = values
+                    .iter()
+                    .find(|event| event["type"] == "message_delta")
+                    .unwrap();
+                assert_eq!(
+                    terminal["delta"]["stop_reason"], "stop_sequence",
+                    "{parser}: {text}"
+                );
+                assert_eq!(
+                    terminal["delta"]["stop_sequence"], "</answer>",
+                    "{parser}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn named_tool_rendering_policy_matches_the_production_preprocessor() {
+        use crate::preprocessor::OpenAIPreprocessor;
+        use dynamo_frontend_protocols::openai::responses::test_fixtures::{
+            TEMPLATE, formatter, namespace, request,
+        };
+        use dynamo_model_card::model_card::ModelDeploymentCard;
+        use serde_json::json;
+        let mut tools = namespace(true);
+        tools
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"function","name":"other","parameters":{"type":"object"}}));
+        for parser in [None, Some("muse_spark_open")] {
+            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/data/sample-models/mock-llama-3.1-8b-instruct");
+            let mut mdc = ModelDeploymentCard::load_from_disk(path, None).unwrap();
+            mdc.runtime_config.tool_call_parser = parser.map(str::to_owned);
+            let mut response = request(tools.clone(), json!("Read a file."));
+            response.inner.tool_choice =
+                Some(serde_json::from_value(json!({"type":"function","name":"fs.read"})).unwrap());
+            let mut chat: NvCreateChatCompletionRequest = response.try_into().unwrap();
+            chat.normalize_responses_tools(true).unwrap();
+            let python = chat
+                .python_chat_processor_request_json(&mdc.runtime_config)
+                .unwrap();
+            let spark = parser.is_some();
+            assert_eq!(
+                python["responses_native_tools"]["render_named_tool_eagerly"],
+                spark
+            );
+            let tokenizer = mdc.tokenizer().unwrap();
+            let preprocessor =
+                OpenAIPreprocessor::new_with_parts(mdc, formatter(TEMPLATE), tokenizer).unwrap();
+            let prompt = preprocessor.apply_template(&chat).unwrap().unwrap();
+            assert_eq!(prompt.as_str().contains("\"path\""), spark);
+            assert_eq!(prompt.as_str().contains("\"name\": \"other\""), !spark);
+        }
+    }
 }
 
 #[cfg(test)]
 mod beam_route_tests {
     use super::*;
-    use crate::protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+    use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
     use std::collections::HashMap;
 
     fn test_prompt_formatter_with_exclusion(
@@ -21747,7 +22474,7 @@ mod beam_route_tests {
             None,
         )
         .unwrap();
-        card.model_type = crate::model_type::ModelType::Chat;
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
         card.runtime_config.tool_call_parser = parsers.map(str::to_string);
         card.runtime_config.reasoning_parser = parsers.map(str::to_string);
         card
@@ -21840,7 +22567,7 @@ mod beam_route_tests {
     /// debris between messages. Whole and one-byte delivery, then the aggregated reply.
     #[tokio::test]
     async fn beam_bare_explicit_guidance_streams_as_visible_text() {
-        use crate::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+        use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
         let preprocessor = OpenAIPreprocessor::new(mock_card(Some("beam"))).unwrap();
         let base = || -> NvCreateChatCompletionRequest {
             serde_json::from_value(serde_json::json!({
@@ -21925,9 +22652,9 @@ mod beam_route_tests {
                     pieces.len()
                 );
                 let response =
-                    crate::protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
+                    dynamo_frontend_protocols::openai::chat_completions::aggregator::DeltaAggregator::apply(
                         stream::iter(output),
-                        crate::protocols::openai::ParsingOptions::new(
+                        dynamo_frontend_protocols::openai::ParsingOptions::new(
                             Some("beam".to_string()),
                             Some("beam".to_string()),
                         ),
@@ -22035,20 +22762,20 @@ mod beam_route_tests {
 #[cfg(test)]
 mod custom_content_template_tests {
     use super::*;
-    use crate::protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+    use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
 
     // Consumer-owned template; these marker spellings are confined to tests.
     const CUSTOM_TEMPLATE: &str = include_str!("../tests/data/custom_modality_chat_template.jinja");
 
     fn custom_preprocessor(template: &str) -> OpenAIPreprocessor {
-        let mut card = crate::model_card::ModelDeploymentCard::load_from_disk(
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::load_from_disk(
             "tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
         )
         .unwrap();
         card.runtime_config
             .set_engine_specific(
-                crate::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
+                dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
                 true,
             )
             .unwrap();

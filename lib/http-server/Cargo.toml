@@ -12,14 +12,14 @@ repository.workspace = true
 description = "Plane-independent production HTTP server for Dynamo services"
 
 [dependencies]
+dynamo-metrics = { workspace = true }
 anyhow = { workspace = true }
 axum = { workspace = true }
+http-body = "1"
 hyper-util = { version = "0.1.17", features = ["server-auto", "service", "tokio"] }
 tokio-rustls = { workspace = true }
 tower = { workspace = true }
 parking_lot = { workspace = true }
-rand = { workspace = true }
-serde = { workspace = true }
 dynamo-runtime = { workspace = true }
 futures = { workspace = true }
 prometheus = { workspace = true }
@@ -28,6 +28,7 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+http-body-util = "0.1"
 rcgen = { workspace = true }
 rustls = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
