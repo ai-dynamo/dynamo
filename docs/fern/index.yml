@@ -1048,6 +1048,13 @@ navigation:
               - page: Solar Open2 250B
                 path: pages/recipes/model-recipes/solar-open2-250b.mdx
                 slug: solar-open2-250b
+          - section: Amazon
+            skip-slug: true
+            collapsed: true
+            contents:
+              - page: Ergo
+                path: pages/recipes/model-recipes/ergo.mdx
+                slug: ergo
           - section: Meta
             skip-slug: true
             collapsed: true
