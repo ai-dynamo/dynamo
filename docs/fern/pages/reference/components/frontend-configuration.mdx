@@ -1202,6 +1202,8 @@ workers publish the list:
 - Native vLLM workers and Python SGLang workers, as `["text"]`, when the engine
   reports a text-only model. They don't publish it for a multimodal model.
 - Python vLLM workers, when vLLM reports the model's full set of input modalities.
+  Workers started with `--custom-encoder-class` don't publish it, because their
+  encoder accepts images for a text-only decoder.
 
 Other workers, such as native SGLang workers, always receive images.
 
@@ -1219,7 +1221,10 @@ explicit status.
 </Warning>
 
 At debug log level, the frontend records the model name and number of replaced
-images. Image replacement doesn't emit a dedicated metric.
+images. Image replacement doesn't emit a dedicated metric. Telemetry recorded
+after replacement sees the rewritten request: the `request_payload` trace row
+holds it instead of the client's request, and `dynamo_frontend_images_per_request`
+records 0 for it.
 
 Replacement applies to:
 

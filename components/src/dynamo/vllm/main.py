@@ -995,7 +995,9 @@ async def register_vllm_model(
     publish_vllm_structural_tag_reasoning_policy(runtime_config, vllm_config)
     publish_vllm_llguidance_lark_grammar(runtime_config, vllm_config)
     publish_vllm_structural_tag_backend(runtime_config, vllm_config)
-    publish_vllm_supported_input_modalities(runtime_config, vllm_config)
+    # A custom in-process encoder gives a text-only decoder image input.
+    if not config.custom_encoder_class:
+        publish_vllm_supported_input_modalities(runtime_config, vllm_config)
     publish_vllm_qwen_video_processor_contract(runtime_config, vllm_config)
     publish_vllm_nemotron_video_processor_contract(runtime_config, vllm_config)
     dp_range = get_dp_range_for_worker(vllm_config)

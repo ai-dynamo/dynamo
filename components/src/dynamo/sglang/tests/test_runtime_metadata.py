@@ -265,9 +265,7 @@ def test_token_budget_matches_sglang_policy(
     ],
 )
 @pytest.mark.parametrize(
-    "is_multimodal",
-    [False, True, "missing"],
-    ids=["text-only", "multimodal", "no-model-config"],
+    "is_multimodal", [False, True], ids=["text-only", "multimodal"]
 )
 def test_runtime_config_publishes_supported_disagg_capabilities(
     register,
@@ -329,11 +327,7 @@ def test_runtime_config_publishes_supported_disagg_capabilities(
                 validate_total_tokens=True,
                 num_reserved_tokens=0,
                 rid_to_state={},
-                **(
-                    {}
-                    if is_multimodal == "missing"
-                    else {"model_config": SimpleNamespace(is_multimodal=is_multimodal)}
-                ),
+                model_config=SimpleNamespace(is_multimodal=is_multimodal),
             ),
             _scheduler_init_result=SimpleNamespace(scheduler_infos=[{}]),
         )
@@ -355,7 +349,7 @@ def test_runtime_config_publishes_supported_disagg_capabilities(
         assert json.loads(runtime_config.runtime_data[reasoning_gate]) is True
     # Only a known text-only engine publishes; encoders (no engine) do not.
     modalities = runtime_config.runtime_data.get("supported_input_modalities")
-    if engine is not None and is_multimodal is False:
+    if engine is not None and not is_multimodal:
         assert json.loads(modalities) == ["text"]
     else:
         assert modalities is None

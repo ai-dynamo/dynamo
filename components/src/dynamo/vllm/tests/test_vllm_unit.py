@@ -2981,7 +2981,10 @@ def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
 
 
 @pytest.mark.asyncio
-async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch):
+@pytest.mark.parametrize("custom_encoder_class", [None, "pkg.Encoder"])
+async def test_register_vllm_model_freezes_gc_before_register_model(
+    monkeypatch, custom_encoder_class
+):
     vllm_main = _load_vllm_main()
     order: list[str] = []
     monkeypatch.setattr(
@@ -3035,7 +3038,11 @@ async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch)
         },
     )
 
-    config = Mock(freeze_gc_after_init=True, dyn_default_thinking_mode=None)
+    config = Mock(
+        freeze_gc_after_init=True,
+        dyn_default_thinking_mode=None,
+        custom_encoder_class=custom_encoder_class,
+    )
     vllm_config = Mock(lora_config=None)
 
     await vllm_main.register_vllm_model(
@@ -3049,6 +3056,10 @@ async def test_register_vllm_model_freezes_gc_before_register_model(monkeypatch)
     )
 
     assert order == ["freeze_gc_heap", "register_model"]
+    # A custom encoder takes images for a text-only decoder; keep the list absent.
+    assert vllm_main.publish_vllm_supported_input_modalities.call_count == (
+        0 if custom_encoder_class else 1
+    )
 
 
 @pytest.mark.parametrize(
