@@ -39,6 +39,10 @@ from vllm.config import CUDAGraphMode  # noqa: E402
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_manager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -7751,6 +7755,57 @@ def test_kvwarm_live_state_keeps_circular_kpool_geometry():
     assert InstrumentedScheduler._kvwarm_shadow_tail_blocks_for(stub, 255, 3) == 1
     assert InstrumentedScheduler._kvwarm_shadow_pool_shortfall(stub, [255], 3) == 0
     assert InstrumentedScheduler._kvwarm_shadow_tail_blocks(stub, 3) == 2
+
+
+def _newer_vllm_shadow_stub(manager_cls, chain_len, cap=None):
+    """Shadow stub on newer vLLM: the manager has no kv_cache_spec, and its group,
+    found through kv_cache_group_id, names the manager class."""
+    stub, mgr, pool, chain = _shadow_stub(cow=True)
+    mgr.req_to_blocks["chain"] = chain[:chain_len]
+    mgr.kv_cache_group_id = 0
+    if cap is not None:
+        mgr.max_admission_blocks_per_request = cap
+    stub.kv_cache_manager.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(
+                kv_cache_specs={"l0": object()},
+                manager_cls=manager_cls,
+                prefix_cacheable=False,
+            )
+        ]
+    )
+    return stub, mgr, pool, chain
+
+
+def test_kvwarm_shadow_registration_forks_the_ring_block_on_newer_vllm():
+    """CircularBufferManager claims one ring block per request and has no
+    admission cap. Walking positions at ctx 64 with headroom 2 would need 5
+    blocks of 16 tokens, so the shadow must fork the ring block instead."""
+    stub, mgr, pool, chain = _newer_vllm_shadow_stub(CircularBufferManager, 1)
+    table, zero_ids = InstrumentedScheduler._kvwarm_register_shadow(
+        stub, "shadow", "chain", 64, 2
+    )
+    assert table == ([1000],)
+    assert mgr.cows == [(0, 1000)]
+    assert zero_ids == []
+    assert stub._kvwarm_circular_table_manager(mgr)
+    assert InstrumentedScheduler._kvwarm_shadow_tail_blocks_for(stub, 64, 2) == 1
+    assert stub._bench_blocks_per_req(152, apply_admission_cap=True) == 1
+
+
+def test_kvwarm_bounded_replay_window_keeps_its_positional_table_on_newer_vllm():
+    """A bounded-replay sliding window is left out of prefix caching like a
+    ring, but its table stays positional: the shadow at ctx 40 shares blocks
+    0 and 1 and forks block 2."""
+    stub, mgr, pool, chain = _newer_vllm_shadow_stub(SlidingWindowManager, 4, cap=4)
+    assert not stub._kvwarm_circular_table_manager(mgr)
+    table, zero_ids = InstrumentedScheduler._kvwarm_register_shadow(
+        stub, "shadow", "chain", 40, 3
+    )
+    assert table == ([0, 1, 1000],)
+    assert mgr.cows == [(2, 1000)]
+    assert zero_ids == []
+    assert InstrumentedScheduler._kvwarm_shadow_tail_blocks_for(stub, 40, 3) == 1
 
 
 def test_kvwarm_plan_keeps_kimi_long_context_real_kv_coverage(monkeypatch):

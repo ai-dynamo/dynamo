@@ -132,6 +132,11 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.engine.core import EngineCore
 
 try:
+    from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+except ImportError:  # vLLM without ring-buffer KV cache groups
+    CircularBufferManager = None
+
+try:
     # vLLM <= 0.34.0rc1.dev5xx: one spec class per attention allocation policy.
     from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
 except ImportError:
@@ -4426,6 +4431,9 @@ class InstrumentedScheduler(AsyncScheduler):
 
             blocks = math.ceil(num_tokens / block_size)
             admission_cap = self._kvwarm_admission_cap(manager)
+            if admission_cap is None and self._kvwarm_circular_table_manager(manager):
+                # Newer vLLM's ring has no admission cap and holds one block.
+                admission_cap = self._kvwarm_ring_blocks(manager)
             if (
                 apply_admission_cap
                 and isinstance(admission_cap, int)
@@ -6948,23 +6956,35 @@ class InstrumentedScheduler(AsyncScheduler):
         return cap if isinstance(cap, int) and cap > 0 else None
 
     def _kvwarm_circular_table_manager(self, manager) -> bool:
-        """True for admission-capped groups whose block table is a fixed-length circular
-        buffer rather than a position-indexed table (GLM5-Next's k-pool tail: one block
-        per request, excluded from prefix caching). Sliding-window / chunked-local
-        groups are admission-capped too, but keep positional tables with null
-        placeholders for expired positions, so they take the positional path.
+        """True for groups whose block table is a fixed-length circular buffer rather
+        than a position-indexed table (GLM5-Next's k-pool tail: one block per request,
+        excluded from prefix caching). Sliding-window / chunked-local groups are
+        admission-capped too, but keep positional tables with null placeholders for
+        expired positions, so they take the positional path.
         """
-        if self._kvwarm_admission_cap(manager) is None:
-            return False
         spec = getattr(manager, "kv_cache_spec", None)
         if spec is None:
-            # Newer vLLM: prefix caching is a property of the group's manager policy.
+            # Newer vLLM: the group's manager class is the allocation policy. Its
+            # CircularBufferManager has no admission cap, and a bounded-replay
+            # window is also left out of prefix caching but stays positional.
             config = getattr(
                 getattr(self, "kv_cache_manager", None), "kv_cache_config", None
             )
             group = _kv_manager_group(manager, config)
-            return getattr(group, "prefix_cacheable", True) is False
+            manager_cls = getattr(group, "manager_cls", None)
+            return (
+                CircularBufferManager is not None
+                and isinstance(manager_cls, type)
+                and issubclass(manager_cls, CircularBufferManager)
+            )
+        if self._kvwarm_admission_cap(manager) is None:
+            return False
         return getattr(spec, "participates_in_prefix_caching", True) is False
+
+    def _kvwarm_ring_blocks(self, manager) -> int:
+        """Blocks a circular table holds per request: its admission cap, or the one
+        block that newer vLLM's CircularBufferManager claims."""
+        return self._kvwarm_admission_cap(manager) or 1
 
     def _kvwarm_live_state_manager(self, manager) -> bool:
         """Recurrent-state groups served by live-state borrowing (hybrid live-state mode,
@@ -7033,9 +7053,8 @@ class InstrumentedScheduler(AsyncScheduler):
                 )
             )
             if self._kvwarm_circular_table_manager(manager):
-                need += (
-                    self._kvwarm_admission_cap(manager) or 0
-                )  # fixed ring, whatever the mode
+                # Fixed ring, whatever the mode.
+                need += self._kvwarm_ring_blocks(manager)
                 continue
             if self._kvwarm_random_state_manager(
                 manager
@@ -7595,7 +7614,7 @@ class InstrumentedScheduler(AsyncScheduler):
                 chain_blocks = list(mgr.req_to_blocks[chain_id])
                 is_circular = self._kvwarm_circular_table_manager(mgr) and len(
                     chain_blocks
-                ) <= (self._kvwarm_admission_cap(mgr) or 0)
+                ) <= self._kvwarm_ring_blocks(mgr)
                 # A circular table (k-pool tail) is a fixed ring, never a positional
                 # state table: it keeps its own geometry even when live-state mode is on
                 # (the manager matches both predicates).
