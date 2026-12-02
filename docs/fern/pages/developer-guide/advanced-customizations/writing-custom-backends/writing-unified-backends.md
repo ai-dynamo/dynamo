@@ -959,10 +959,7 @@ inside `dynamo-runtime`:
 
    Older toolchains fail with `feature edition2024 is required`.
 
-> **Tip — local development**: while iterating against an unreleased
-> change in `dynamo-backend-common`, point the dep at a local clone:
-> `dynamo-backend-common = { path = "/path/to/dynamo/lib/backend-common" }`.
-> Switch back to the git dep before publishing your crate.
+> **Tip — local development**: while iterating against an unreleased change in `dynamo-backend-common`, point every Dynamo dependency at the same local clone, the `[dev-dependencies]` entry included: `dynamo-backend-common = { path = "/path/to/dynamo/lib/backend-common" }` and `dynamo-sidecar-common = { path = "/path/to/dynamo/lib/sidecar/common" }`. A git `dynamo-sidecar-common` beside a local `dynamo-backend-common` builds a second copy of `dynamo-backend-common`, and the two copies' types do not match. Switch back to the git deps before publishing your crate.
 
 If you'd rather develop *inside* the dynamo workspace as a new
 sub-crate, drop your crate under `dynamo/lib/` and use
