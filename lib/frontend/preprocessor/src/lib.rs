@@ -15050,7 +15050,7 @@ mod tests {
     #[test]
     fn runtime_lora_preprocessor_preserves_wire_identity_and_constraints() {
         let card = ModelDeploymentCard::load_from_disk(
-            "tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
         )
         .unwrap();
