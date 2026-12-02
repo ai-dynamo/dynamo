@@ -158,6 +158,10 @@ pub async fn completion_response_stream(
     // Tap on the stream to collect response metrics and handle http_queue_guard
     let mut http_queue_guard = Some(http_queue_guard);
     let stream = stream.inspect(move |response| {
+        crate::http::service::metrics::observe_completion_finish_reason(
+            response,
+            &mut response_collector,
+        );
         // Calls observe_response() on each token - drops http_queue_guard on first token
         process_response_and_observe_metrics(
             response,
