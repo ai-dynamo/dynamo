@@ -39,6 +39,7 @@ depend on is in [`../AGENTS.md`](../AGENTS.md).
     manager: one per-worker runtime-config lookup per request (`prefill_worker_info`) and the
     `KvRouter` of the prefill worker set.
 - `encoder_router.rs`: `EncoderRouter`, the optional encode hop for multimodal inputs.
+  - `encoder_router/cleanup.rs`: releases unused outputs at their original encoder.
 - `worker_set_target.rs`: the worker set an encode or prefill hop targets, and the id its
   binding is keyed on. Discovery chooses the target.
 - `plugins.rs`: installs the linked router plugin registry.
