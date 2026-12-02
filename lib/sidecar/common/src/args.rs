@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Command-line flags: [`CommonArgs`], which every Rust backend needs, and
-//! [`GrpcTransportArgs`] and [`SidecarArgs`], which a gRPC sidecar adds.
+//! Command-line flags: [`CommonArgs`], the worker flags a Rust backend's binary
+//! flattens, and [`GrpcTransportArgs`] and [`SidecarArgs`] for a gRPC sidecar.
 //!
 //! `CommonArgs` flag names match the Python runtime's `WorkerConfig` knobs so
 //! operators see the same CLI surface across Rust and Python backends. A
@@ -20,8 +20,7 @@ use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{DisaggregationMode, RuntimeConfig, WorkerConfig};
 use dynamo_model_card::local_model::runtime_config::StructuralTagConfig;
 
-/// CLI flags that every Rust backend needs. Flatten these into your engine's
-/// `Args` struct:
+/// The worker CLI flags. Flatten these into your engine's `Args` struct:
 ///
 /// ```ignore
 /// #[derive(clap::Parser)]
