@@ -154,7 +154,6 @@ impl PrefillEndpointProvider for TestEndpointProvider {
             None,
             None,
             scheduler_load,
-            None,
             cancellation_token,
             false,
         )

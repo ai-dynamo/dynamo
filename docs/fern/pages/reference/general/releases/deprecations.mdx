@@ -183,12 +183,12 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
   > **Migrate (Rust):** A crate that imported `dynamo_llm::preprocessor::...` or `dynamo_llm::backend::...` adds `dynamo-preprocessor` to its `Cargo.toml` and imports `dynamo_preprocessor::...` or `dynamo_preprocessor::backend::...`, for example `dynamo_preprocessor::OpenAIPreprocessor` and `dynamo_preprocessor::backend::Backend`. `dynamo-llm` does not re-export them.
 
 
-<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Router state-sync modules moved into `dynamo-state-sync`; Rust imports and log targets follow.** KV index ingest and recovery, the remote indexer, active-sequence replica sync, worker load monitoring, KV event-source membership, and the runtime-config watch moved out of `dynamo-llm` into `dynamo-state-sync` (and the scheduler-load publisher moved to `dynamo_discovery::scheduler_load`), so their module-path log lines report a `dynamo_state_sync` (or `dynamo_discovery::scheduler_load`) target and Rust code imports them from the new crate.
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **Router state-sync modules moved into `dynamo-state-sync`; Rust imports and log targets follow.** KV index ingest and recovery, the remote indexer, active-sequence replica sync, worker load monitoring, KV event-source membership, and the runtime-config watch moved out of `dynamo-llm` into `dynamo-state-sync` (and the scheduler-load publisher moved to `dynamo_router_host::scheduler_load`), so their module-path log lines report a `dynamo_state_sync` (or `dynamo_router_host::scheduler_load`) target and Rust code imports them from the new crate.
 
 | Log target before | Log target now |
 | :---- | :---- |
 | `dynamo_llm::kv_router::indexer` and its submodules (`embedding_cache`, `ingress`, `remote`, `runtime_metrics`, `recovery::*`) | `dynamo_state_sync::indexer` and the same submodule |
-| `dynamo_llm::kv_router::sequence` and `dynamo_llm::kv_router::sequence::direct_zmq` | `dynamo_state_sync::sequence` and `dynamo_state_sync::sequence::direct_zmq`, and `dynamo_discovery::scheduler_load` for the scheduler-load publisher |
+| `dynamo_llm::kv_router::sequence` and `dynamo_llm::kv_router::sequence::direct_zmq` | `dynamo_state_sync::sequence` and `dynamo_state_sync::sequence::direct_zmq`, and `dynamo_router_host::scheduler_load` for the scheduler-load publisher |
 | `dynamo_llm::kv_router::{metrics_subscriber, routing_load}`, `dynamo_llm::discovery::worker_monitor` | `dynamo_state_sync::load::{metrics_subscriber, routing_load, worker_monitor}` |
 | `dynamo_llm::discovery::kv_source_watch` | `dynamo_state_sync::membership::kv_source_watch` |
 | `dynamo_llm::discovery::runtime_configs` | `dynamo_state_sync::runtime_configs` |
@@ -217,7 +217,7 @@ With one config that has no `worker_type` and without `--router-prefill-load-wor
 | `dynamo_llm::discovery::{allocator, controller, endpoint_card, model, model_manager, watcher}`, except `watcher` events with an explicit `mm_routing` target | `dynamo_discovery::{allocator, controller, endpoint_card, model, model_manager, watcher}` |
 | `dynamo_llm::lora::subscription` | `dynamo_discovery::lora::subscription` |
 | `dynamo_llm::kv_router::shared_cache` | `dynamo_discovery::shared_cache` |
-| `dynamo_llm::scheduler_load` | `dynamo_discovery::scheduler_load` |
+| `dynamo_llm::scheduler_load` | `dynamo_router_host::scheduler_load` |
 | `dynamo_llm::chat_input` | `dynamo_discovery::chat_input` |
 
   > **Migrate:** A `DYN_LOG` filter scoped to `dynamo_llm`, `dynamo_llm::discovery`, `dynamo_llm::kv_router`, `dynamo_llm::lora`, or `dynamo_llm::scheduler_load` must also name `dynamo_discovery` or the new target, for example `dynamo_discovery=debug` or `dynamo_discovery::shared_cache=debug` (the KV event publisher logs under `dynamo_backend_common::kv_publisher`; see below). There is no runtime alias, so the old directive no longer selects the moved lines.

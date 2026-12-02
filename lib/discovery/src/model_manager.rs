@@ -2591,7 +2591,6 @@ impl ModelManager {
                 dynamo_router_host::lora_routing::LoraKvPolicy::kv(lora_domain.filter.clone())
             }),
             scheduler_load,
-            Some(crate::scheduler_load::start_scheduler_load_publisher),
             cancellation_token,
             has_direct_kv_events,
         )

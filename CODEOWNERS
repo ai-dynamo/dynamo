@@ -550,7 +550,6 @@ requirements.txt                                                                
 /lib/model-card/src/tensor_model.rs                                                                     @ai-dynamo/dynamo-frontend-codeowners
 /lib/backend-common/examples/mocker/                                                                    @ai-dynamo/dynamo-performance-codeowners
 /lib/bindings/python/rust/parsers.rs                                                                    @ai-dynamo/dynamo-frontend-codeowners
-/lib/discovery/src/scheduler_load.rs                                                                    @ai-dynamo/dynamo-router-codeowners
 /lib/model-card/src/parser_family.rs                                                                    @ai-dynamo/dynamo-frontend-codeowners
 /lib/router-host/src/lora_routing.rs                                                                    @ai-dynamo/dynamo-frontend-codeowners
 /tests/fault_tolerance/cancellation/                                                                    @ai-dynamo/dynamo-fault-tolerance-codeowners

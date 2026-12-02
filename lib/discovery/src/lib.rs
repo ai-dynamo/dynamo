@@ -41,7 +41,6 @@ pub use watcher::{ModelUpdate, ModelWatcher};
 
 pub mod chat_input;
 pub mod engines;
-mod scheduler_load;
 pub mod shared_cache;
 
 #[cfg(test)]

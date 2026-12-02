@@ -80,7 +80,6 @@ areas:
   - lib/router/worker-selection/
   - lib/router-host/
   - lib/discovery/src/shared_cache.rs
-  - lib/discovery/src/scheduler_load.rs
   - lib/state-sync/src/indexer/
   - lib/state-sync/src/sequence.rs
   - lib/state-sync/src/sequence/
