@@ -1379,6 +1379,105 @@ class PlannerConfig(BaseModel):
         ),
     )
     load_min_observations: int = SLAPlannerDefaults.load_min_observations
+
+    # --- Load-scaling gates (0 / None = off) and the aggregated ITL estimate ---
+    load_agg_itl_estimate: Literal["worst_case", "expected"] = Field(
+        default=SLAPlannerDefaults.load_agg_itl_estimate,
+        description=(
+            "Aggregated ITL estimate used by SLA load scaling. 'worst_case' "
+            "(default) is the duration of a forward pass that carries a typical "
+            "prefill. 'expected' estimates the mean inter-token latency as "
+            "1 / ((1 - s) / T_decode_only + s / T_mixed), where s is the share "
+            "of the decode passes sampled on recent load ticks (the last "
+            "completed pass of each engine) that carried prefill. The estimate "
+            "is at or below the mean inter-token latency, and close to it when "
+            "passes with prefill come in runs."
+        ),
+    )
+    load_scale_cooldown_seconds: float = Field(
+        default=SLAPlannerDefaults.load_scale_cooldown_seconds,
+        ge=0,
+        description=(
+            "After a load-scaling change of a pool, hold further "
+            "load-scaling changes of that pool (scale-ups included) for this "
+            "many seconds. Each pool of a disaggregated deployment has its "
+            "own cooldown. A raise to the throughput lower bound is not held "
+            "by the cooldown and restarts it. 0 disables."
+        ),
+    )
+    load_scale_down_min_completion_ratio: Optional[float] = Field(
+        default=SLAPlannerDefaults.load_scale_down_min_completion_ratio,
+        gt=0,
+        le=1,
+        description=(
+            "Hold load-driven scale-downs while in-flight work is growing: "
+            "over the last minute fewer requests completed than this "
+            "fraction of the requests that arrived. Idle pools are exempt. "
+            "Needs request arrival and completion counts; without them the "
+            "check never applies. None disables."
+        ),
+    )
+    load_scale_down_spacing_request_factor: float = Field(
+        default=SLAPlannerDefaults.load_scale_down_spacing_request_factor,
+        ge=0,
+        description=(
+            "Minimum time between two load-driven scale-downs of the same "
+            "pool, as a multiple of the observed mean request duration (at "
+            "most 600 s). Idle pools are exempt. No spacing until a request "
+            "duration has been observed. 0 disables."
+        ),
+    )
+    load_scale_down_hold_share_ticks: float = Field(
+        default=SLAPlannerDefaults.load_scale_down_hold_share_ticks,
+        ge=0,
+        le=100,
+        description=(
+            "A load-driven scale-down of a pool must be asked for on "
+            "floor(k * G / g) consecutive load ticks, with k this value, G "
+            "the GPUs of the ready fleet and g the GPUs of one replica of the "
+            "pool: the smaller a replica's share of the fleet, the longer "
+            "the hold. Idle pools are exempt. 0 disables."
+        ),
+    )
+
+    # --- Throughput scaling: capacity and mode ---
+    throughput_require_eligible_capacity: bool = Field(
+        default=SLAPlannerDefaults.throughput_require_eligible_capacity,
+        description=(
+            "Do not size a pool from a capacity estimate that misses the "
+            "SLA (reason capacity_misses_sla). While it misses, the pool has "
+            "no throughput lower bound, so load scaling may scale it down, "
+            "and the other pool of a disaggregated deployment is still "
+            "sized. An estimate at the SLA boundary can flip between ticks. "
+            "When false (default) the estimate is used and a warning is "
+            "logged."
+        ),
+    )
+    throughput_target_utilization: float = Field(
+        default=SLAPlannerDefaults.throughput_target_utilization,
+        gt=0,
+        le=2,
+        description=(
+            "Share of the per-worker capacity throughput sizing plans for: "
+            "replicas = ceil(demand / (utilization * capacity)). Below 1 "
+            "leaves headroom. Above 1 plans fewer replicas than the perf "
+            "model asks for, for a model that underestimates the capacity. "
+            "1.0 (default) sizes at the capacity."
+        ),
+    )
+    throughput_mode: Literal["floor", "feedforward"] = Field(
+        default=SLAPlannerDefaults.throughput_mode,
+        description=(
+            "How throughput scaling acts next to load scaling. 'floor' "
+            "(default): the replica count sized on a throughput tick is a "
+            "lower bound for load scaling. 'feedforward': that count is "
+            "applied only when load scaling scales a pool up or the demand "
+            "has risen, and an idle deployment steps down to it. Requires "
+            "mode 'disagg' or 'agg', optimization_target 'sla', "
+            "enable_throughput_scaling and enable_load_scaling."
+        ),
+    )
+
     speculative_nextn: int = Field(
         default=SLAPlannerDefaults.speculative_nextn,
         ge=0,
@@ -1666,6 +1765,33 @@ class PlannerConfig(BaseModel):
             ):
                 raise ValueError(
                     "report_interval_hours must be a positive finite number or None"
+                )
+
+        for name, value in (
+            ("load_scale_cooldown_seconds", self.load_scale_cooldown_seconds),
+            (
+                "load_scale_down_spacing_request_factor",
+                self.load_scale_down_spacing_request_factor,
+            ),
+        ):
+            # A lower bound alone lets inf through.
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+        if self.throughput_mode == "feedforward":
+            if self.optimization_target != "sla":
+                # Throughput scaling runs for the SLA target only.
+                raise ValueError(
+                    "throughput_mode='feedforward' requires optimization_target='sla'"
+                )
+            if not (self.enable_throughput_scaling and self.enable_load_scaling):
+                # The model sizes what the load loop triggers.
+                raise ValueError(
+                    "throughput_mode='feedforward' requires "
+                    "enable_throughput_scaling and enable_load_scaling"
+                )
+            if self.mode not in ("disagg", "agg"):
+                raise ValueError(
+                    "throughput_mode='feedforward' requires mode 'disagg' or 'agg'"
                 )
 
         sqrt = math.isqrt(self.fpm_sample_bucket_size)

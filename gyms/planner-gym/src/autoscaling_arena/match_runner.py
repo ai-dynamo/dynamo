@@ -1746,6 +1746,10 @@ def _limit_sim_factory(factory, backend, autoscaler, log_path):
             log_path=log_path,
         )
 
+    # The wrapped engine reads the capabilities, so keep its factory's convention.
+    limited_factory.per_rank_capabilities = getattr(
+        factory, "per_rank_capabilities", False
+    )
     return limited_factory
 
 

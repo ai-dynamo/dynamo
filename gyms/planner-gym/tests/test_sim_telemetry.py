@@ -82,6 +82,13 @@ def sims_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[types.ModuleType]:
     replay_adapter.ReplayPlannerAdapter = object
     budgeted_replay = types.ModuleType("autoscaling_arena.runners.budgeted_replay")
     budgeted_replay.BudgetedReplayPlannerAdapter = object
+    # The two engine classes that the replay setup checks an engine against.
+    limited = types.ModuleType("autoscaling_arena.adapters.limited")
+    limited.LimitedEngine = type("LimitedEngine", (), {})
+    engine_adapter = types.ModuleType(
+        "dynamo.planner.plugins.orchestrator.engine_adapter"
+    )
+    engine_adapter.OrchestratorEngineAdapter = type("OrchestratorEngineAdapter", (), {})
     trace_data = types.ModuleType("dynamo.planner.offline.trace_data")
     trace_data.extract_traffic_observations_from_trace = lambda path, interval: []
 
@@ -115,6 +122,7 @@ def sims_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[types.ModuleType]:
     replay_reporting.write_report_json = lambda *args, **kwargs: None
 
     stubs = {
+        "autoscaling_arena.adapters.limited": limited,
         "autoscaling_arena.runners.budgeted_replay": budgeted_replay,
         "dynamo": dynamo,
         "dynamo._core": dynamo_core,
@@ -132,6 +140,7 @@ def sims_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[types.ModuleType]:
         "dynamo.planner.offline": planner_offline,
         "dynamo.planner.offline.replay_adapter": replay_adapter,
         "dynamo.planner.offline.trace_data": trace_data,
+        "dynamo.planner.plugins.orchestrator.engine_adapter": engine_adapter,
     }
     for name, module in stubs.items():
         monkeypatch.setitem(sys.modules, name, module)
@@ -701,9 +710,10 @@ def test_run_arena_replay_ingests_only_the_persisted_telemetry_stream(
 ) -> None:
     # An advisory rival config: the arena must still apply its decisions.
     config = types.SimpleNamespace(mode="agg", advisory=True)
-    engine_args = _canonical_engine_args(
-        {"backend": "vllm", "backend_version": "current"}
-    )
+    engine_args = {
+        "dp_size": 1,
+        **_canonical_engine_args({"backend": "vllm", "backend_version": "current"}),
+    }
     capabilities = types.SimpleNamespace(decode="decode-caps")
     engine = object()
     lifecycle: list[str] = []

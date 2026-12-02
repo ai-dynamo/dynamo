@@ -26,7 +26,7 @@ import logging
 import math
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
 
@@ -59,6 +59,51 @@ _engine_caps = _replay_planner._engine_caps
 _performance_config = _replay_planner.performance_config
 _generate_ais_decode_fpms = _replay_planner._generate_ais_decode_fpms
 _generate_ais_prefill_fpms = _replay_planner._generate_ais_prefill_fpms
+
+
+def _whole_worker_capabilities(
+    capabilities: WorkerCapabilities,
+    *,
+    prefill_args: Optional[dict[str, Any]],
+    decode_args: Optional[dict[str, Any]],
+) -> WorkerCapabilities:
+    """Return ``capabilities`` with the KV capacity of a whole worker.
+
+    Dynamo reports ``max_kv_tokens`` for one attention-DP rank. Rival
+    controllers compare it with the KV usage summed over a worker's ranks.
+    """
+    # Remove this conversion when adapters/aggregation.py reads KV use per rank.
+    whole_worker = {}
+    for role, args in (("prefill", prefill_args), ("decode", decode_args)):
+        ranks = max(args["dp_size"], 1) if args else 1
+        if ranks == 1:
+            continue
+        caps = getattr(capabilities, role)
+        if caps.max_kv_tokens is not None:
+            whole_worker[role] = replace(caps, max_kv_tokens=caps.max_kv_tokens * ranks)
+    return replace(capabilities, **whole_worker) if whole_worker else capabilities
+
+
+def _reject_unmarked_planner(engine: Any) -> None:
+    """Fail when the builtin Planner was built with whole-worker capabilities.
+
+    This happens when a factory wraps the builtin Planner's factory without
+    copying ``per_rank_capabilities``.
+    """
+    from autoscaling_arena.adapters.limited import LimitedEngine
+
+    from dynamo.planner.plugins.orchestrator.engine_adapter import (
+        OrchestratorEngineAdapter,
+    )
+
+    # A wrapper may wrap another wrapper.
+    while isinstance(engine, LimitedEngine):
+        engine = engine._engine
+    if isinstance(engine, OrchestratorEngineAdapter):
+        raise ValueError(
+            "the builtin Planner reads max_kv_tokens per attention-DP rank: "
+            "set per_rank_capabilities = True on the factory that builds it"
+        )
 
 
 def _native_replay_accepts(parameter: str) -> bool:
@@ -1035,11 +1080,45 @@ def _validate_telemetry_destination(
             )
 
 
+def _reject_unknown_planner_fields(substrate_config: Mapping[str, Any]) -> None:
+    """Fail on keys that are not fields of this Dynamo's ``PlannerConfig``.
+
+    ``PlannerConfig`` drops an unknown key silently. An alias of a field is
+    rejected as well: the match runner sets some fields by name, and the name
+    wins over the alias.
+    """
+
+    fields = PlannerConfig.model_fields
+    unknown = sorted(set(substrate_config) - set(fields))
+    if not unknown:
+        return
+    aliases = {
+        choice: name
+        for name, field in fields.items()
+        for choice in getattr(field.validation_alias, "choices", ())
+        if isinstance(choice, str) and choice != name
+    }
+    hints = [f"use {aliases[key]} for {key}" for key in unknown if key in aliases]
+    raise ValueError(
+        "substrate_config has keys that this Dynamo's PlannerConfig does not "
+        f"define: {unknown} (Match Config: backend.planner_config)"
+        + "".join(f"; {hint}" for hint in hints)
+    )
+
+
 def _as_config(substrate_config: Union[PlannerConfig, str, dict]) -> PlannerConfig:
+    """Build the ``PlannerConfig`` of a replay.
+
+    Unknown keys are rejected for mapping input only, which is what the match
+    runner passes. ``PlannerConfig`` validates first, so its own messages (for
+    example for a retired key) are not replaced.
+    """
     if isinstance(substrate_config, PlannerConfig):
         return copy.deepcopy(substrate_config)
     if isinstance(substrate_config, dict):
-        return PlannerConfig.from_config_arg(json.dumps(substrate_config))
+        config = PlannerConfig.from_config_arg(json.dumps(substrate_config))
+        _reject_unknown_planner_fields(substrate_config)
+        return config
     return PlannerConfig.from_config_arg(substrate_config)
 
 
@@ -1417,7 +1496,10 @@ def run_arena_replay(
         trace_format: ``"mooncake"`` for a single Mooncake JSONL trace or
             ``"dynamo"`` for one or more native Dynamo request-trace shards.
         autoscaler: factory ``(PlannerConfig, WorkerCapabilities) -> EngineProtocol``
-            building the autoscaler-under-test (e.g. ``StaticAutoscaler``).
+            building the autoscaler-under-test (e.g. ``StaticAutoscaler``). Its
+            capabilities carry the ``max_kv_tokens`` of a whole worker. A
+            factory with ``per_rank_capabilities = True`` (the builtin
+            Planner's) gets the limit of one attention-DP rank instead.
         substrate_config: deployment substrate descriptor (mode, per-engine GPU
             counts, SLA targets) — NOT autoscaler-algorithm config. A
             ``PlannerConfig``, JSON string, or dict.
@@ -1581,7 +1663,20 @@ def run_arena_replay(
             report_json=report_json,
         )
 
+    # Only the builtin Planner reads max_kv_tokens per attention-DP rank. Every
+    # other controller, and what the replay adapter records for it, keeps the
+    # max_kv_tokens of a whole worker.
+    per_rank = getattr(autoscaler, "per_rank_capabilities", False)
+    if not per_rank:
+        disagg = config.mode == "disagg"
+        capabilities = _whole_worker_capabilities(
+            capabilities,
+            prefill_args=p_args if disagg else None,
+            decode_args=d_args if disagg else agg_args,
+        )
     engine = autoscaler(config, capabilities)
+    if not per_rank:
+        _reject_unmarked_planner(engine)
     telemetry_consumer = _replay_telemetry_consumer(
         engine, telemetry_sample_interval_s=telemetry_sample_interval_s
     )

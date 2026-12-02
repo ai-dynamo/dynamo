@@ -24,4 +24,10 @@ def planner_engine_factory(
     )
 
 
+# The builtin Planner reads max_kv_tokens per attention-DP rank, as Dynamo
+# reports it. The replay runner gives every other factory the max_kv_tokens
+# of a whole worker.
+planner_engine_factory.per_rank_capabilities = True  # type: ignore[attr-defined]
+
+
 __all__ = ["planner_engine_factory"]
