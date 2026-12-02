@@ -11,7 +11,7 @@ The router has three useful test layers. When you add a non-trivial or potential
 
 ## 1. Rust Unit and Integration Tests
 
-Use Rust tests in `lib/kv-router` and `lib/llm` for local correctness:
+Use Rust tests in `lib/router`, `lib/state-sync`, `lib/router-host`, `lib/discovery`, and `lib/backend-common` for local correctness:
 
 - cost-model math
 - indexer behavior
@@ -24,14 +24,18 @@ These tests should be the first line of defense for narrowly scoped logic. They 
 
 Examples:
 
-- `lib/kv-router/src/indexer/tests.rs`
-- `lib/kv-router/src/sequences/*`
-- `lib/llm/src/kv_router/indexer/worker_query.rs`
+- `lib/router/kv-indexer/src/tests.rs`
+- `lib/router/slot-tracker/src/*`
+- `lib/state-sync/src/indexer/recovery/worker_query.rs`
 
 Typical commands:
 
 ```bash
 cargo test -p dynamo-kv-router
+cargo test -p dynamo-state-sync
+cargo test -p dynamo-router-host      # request path: RoutingHost and the prefill hop
+cargo test -p dynamo-backend-common   # worker-side KV event publisher
+cargo test -p dynamo-discovery        # model catalog
 cargo test -p dynamo-llm --no-default-features
 ```
 

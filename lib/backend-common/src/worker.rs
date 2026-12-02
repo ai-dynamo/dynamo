@@ -13,15 +13,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dynamo_llm::admission_gate::{AdmissionEngine, WorkerAdmissionGate};
-use dynamo_llm::first_token::FirstTokenSource;
-use dynamo_llm::local_model::runtime_config::{
+use dynamo_model_card::local_model::runtime_config::{
     DisaggregatedEndpoint, ModelRuntimeConfig, StructuralTagConfig, TOPOLOGY_TAINT_PREFIX,
 };
-use dynamo_llm::local_model::{LocalModel, LocalModelBuilder, update_model_taints};
-use dynamo_llm::model_type::{ModelInput, ModelType};
-use dynamo_llm::preprocessor::media::{MediaDecoder, MediaFetcher};
-use dynamo_llm::worker_type::WorkerType;
+use dynamo_model_card::local_model::{LocalModel, LocalModelBuilder, update_model_taints};
+use dynamo_model_card::media_config::{MediaDecoder, MediaFetcher};
+use dynamo_model_card::model_type::{ModelInput, ModelType};
+use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::config::HealthStatus;
 use dynamo_runtime::engine_routes::EngineRouteCallback;
 use dynamo_runtime::pipeline::network::Ingress;
@@ -33,11 +31,13 @@ use dynamo_runtime::{DistributedRuntime, Runtime};
 use tokio_util::sync::CancellationToken;
 
 use crate::adapter::{EngineAdapter, RawEngineAdapter};
+use crate::admission_gate::{AdmissionEngine, WorkerAdmissionGate};
 use crate::disagg::DisaggregationMode;
 use crate::engine::{
     EngineConfig, KvEventSource, LLMEngine, MetricsBindings, MetricsCtx, RawEngine,
 };
 use crate::error::{BackendError, DynamoError, ErrorType};
+use crate::first_token::FirstTokenSource;
 use crate::publisher::{PublisherHandles, setup_publishers};
 
 /// Default grace-period in seconds between discovery unregister and engine drain.
@@ -164,7 +164,8 @@ pub struct WorkerConfig {
     /// Optional KV-state event endpoint. When unset, KV state uses the serving endpoint.
     pub kv_state_endpoint: Option<EndpointId>,
     /// HF repo name or local model path. Empty means name-only registration
-    /// (no tokenizer / chat-template on the card).
+    /// (no tokenizer / chat-template on the card). An HF repo is fetched
+    /// without weight files; the engine loads weights itself.
     pub model_name: String,
     /// Public-facing model name (operator CLI override). When unset, the
     /// served name falls back to `EngineConfig.served_model_name`, then to
@@ -174,7 +175,7 @@ pub struct WorkerConfig {
     pub model_input: ModelInput,
     /// Comma-separated list, e.g. `"chat,completions"`.
     /// Accepted values: `chat`, `completions`, `embedding`/`embeddings`,
-    /// `tensor`, `prefill` (see `parse_endpoint_types`).
+    /// `classify`, `tensor`, `prefill` (see `parse_endpoint_types`).
     pub endpoint_types: String,
     /// Optional path to a custom Jinja chat template. When `None`, the
     /// template shipped with `model_name` is used.
@@ -357,6 +358,13 @@ impl EngineKind {
         match self {
             EngineKind::Llm(e) => e.health_check_payload().await,
             EngineKind::Raw(e) => e.health_check_payload().await,
+        }
+    }
+
+    fn tensor_model_config(&self) -> Option<dynamo_model_card::tensor_model::TensorModelConfig> {
+        match self {
+            EngineKind::Llm(_) => None,
+            EngineKind::Raw(engine) => engine.tensor_model_config(),
         }
     }
 
@@ -1064,8 +1072,13 @@ impl Worker {
         } else {
             None
         };
-        let mut local_model =
-            build_local_model(&self.config, engine_config, self.engine.is_raw()).await?;
+        let mut local_model = build_local_model(
+            &self.config,
+            engine_config,
+            self.engine.is_raw(),
+            self.engine.tensor_model_config(),
+        )
+        .await?;
         tracing::debug!("local model built");
 
         // An LLM engine admits its network requests through this worker's
@@ -2057,7 +2070,7 @@ fn resolve_served_name(config: &WorkerConfig, engine_config: &EngineConfig) -> O
 /// carried by `WorkerType::Encode`.
 ///
 /// Everything else falls back to the parsed `endpoint_types`.
-fn resolve_model_type(config: &WorkerConfig) -> Result<ModelType, DynamoError> {
+pub(crate) fn resolve_model_type(config: &WorkerConfig) -> Result<ModelType, DynamoError> {
     if config.disaggregation_mode.is_prefill() {
         return Ok(ModelType::Prefill);
     }
@@ -2077,7 +2090,9 @@ fn resolve_model_type(config: &WorkerConfig) -> Result<ModelType, DynamoError> {
 /// `Encode` with `route_to_encoder=true`) are rejected upstream in
 /// `validate_route_to_encoder`; this function trusts that gate and only
 /// applies the flag when it is meaningful.
-fn resolve_worker_type_and_needs(config: &WorkerConfig) -> (WorkerType, Vec<Vec<WorkerType>>) {
+pub(crate) fn resolve_worker_type_and_needs(
+    config: &WorkerConfig,
+) -> (WorkerType, Vec<Vec<WorkerType>>) {
     match config.disaggregation_mode {
         DisaggregationMode::Prefill => {
             let inner = if config.route_to_encoder {
@@ -2143,6 +2158,7 @@ fn parse_endpoint_types(s: &str) -> Result<ModelType, DynamoError> {
             "chat" => ModelType::Chat,
             "completions" => ModelType::Completions,
             "embedding" | "embeddings" => ModelType::Embedding,
+            "classify" => ModelType::Classify,
             "tensor" => ModelType::TensorBased,
             // The prefill role is declared via `worker_type` (driven by the
             // disaggregation mode), not as an endpoint type. Reject
@@ -2170,24 +2186,26 @@ fn parse_endpoint_types(s: &str) -> Result<ModelType, DynamoError> {
     Ok(out)
 }
 
+/// An [`LLMEngine`] takes tokens: `model_input` must be `Tokens`.
+pub(crate) fn validate_llm_model_input(model_input: ModelInput) -> Result<(), DynamoError> {
+    if model_input == ModelInput::Tokens {
+        return Ok(());
+    }
+    Err(err(
+        ErrorType::Backend(BackendError::InvalidArgument),
+        format!(
+            "LLMEngine (token pipeline) requires ModelInput::Tokens; got '{}'. \
+             Use a RawEngine for ModelInput::Text / Tensor.",
+            model_input.as_str()
+        ),
+    ))
+}
+
 /// Check `model_input` matches the engine modality: [`LLMEngine`] needs
 /// `Tokens`; [`RawEngine`] needs `Text`/`Tensor` (no tokenizer stage).
 fn validate_model_input(model_input: ModelInput, engine: &EngineKind) -> Result<(), DynamoError> {
     match engine {
-        EngineKind::Llm(_) => {
-            if model_input == ModelInput::Tokens {
-                Ok(())
-            } else {
-                Err(err(
-                    ErrorType::Backend(BackendError::InvalidArgument),
-                    format!(
-                        "LLMEngine (token pipeline) requires ModelInput::Tokens; got '{}'. \
-                         Use a RawEngine for ModelInput::Text / Tensor.",
-                        model_input.as_str()
-                    ),
-                ))
-            }
-        }
+        EngineKind::Llm(_) => validate_llm_model_input(model_input),
         EngineKind::Raw(_) => {
             if model_input == ModelInput::Tokens {
                 Err(err(
@@ -2203,10 +2221,11 @@ fn validate_model_input(model_input: ModelInput, engine: &EngineKind) -> Result<
     }
 }
 
-async fn build_local_model(
+pub(crate) async fn build_local_model(
     config: &WorkerConfig,
     engine_config: &EngineConfig,
     name_only: bool,
+    tensor_model_config: Option<dynamo_model_card::tensor_model::TensorModelConfig>,
 ) -> Result<LocalModel, DynamoError> {
     let served_name = resolve_served_name(config, engine_config)
         .or_else(|| Some(engine_config.model.clone()))
@@ -2221,7 +2240,7 @@ async fn build_local_model(
     // Publish the disaggregated bootstrap endpoint when the engine
     // returned one. Only meaningful for prefill workers — decode/agg
     // engines leave both fields `None`. The frontend's `PrefillRouter`
-    // reads this from `model_manager.get_disaggregated_endpoint(...)` to
+    // reads this from `model_manager.prefill_worker_info(...)` to
     // take its optimised "Bootstrap path" (route decode concurrent with
     // prefill instead of waiting for prefill to drain).
     let disaggregated_endpoint = match (&llm.bootstrap_host, llm.bootstrap_port) {
@@ -2283,6 +2302,7 @@ async fn build_local_model(
         .custom_template_path(config.custom_jinja_template.clone())
         .media_decoder(config.media_decoder.clone())
         .media_fetcher(config.media_fetcher.clone())
+        .tensor_model_config(tensor_model_config)
         .runtime_config(rt_cfg);
 
     // Resolve model_name to a local path. Empty string or a raw media engine
@@ -2299,7 +2319,8 @@ async fn build_local_model(
         })? {
             PathBuf::from(&source)
         } else {
-            LocalModel::fetch(&source, false).await.map_err(|e| {
+            // Skip weights: the engine loaded them in start(); the card needs only metadata.
+            LocalModel::fetch(&source, true).await.map_err(|e| {
                 err(
                     ErrorType::Backend(BackendError::CannotConnect),
                     format!("fetch '{source}': {e}"),
@@ -2388,6 +2409,10 @@ mod tests {
         assert_eq!(
             parse_endpoint_types("completions").unwrap(),
             ModelType::Completions
+        );
+        assert_eq!(
+            parse_endpoint_types("classify").unwrap(),
+            ModelType::Classify
         );
         assert_eq!(
             parse_endpoint_types("embedding").unwrap(),
@@ -2623,7 +2648,7 @@ mod tests {
             ..EngineConfig::default()
         };
 
-        let local_model = build_local_model(&config, &engine_config, false)
+        let local_model = build_local_model(&config, &engine_config, false, None)
             .await
             .unwrap();
         let runtime_config = local_model.runtime_config();
@@ -2682,9 +2707,36 @@ mod tests {
             ..EngineConfig::default()
         };
         // name_only=true must succeed offline; name_only=false would fetch.
-        build_local_model(&config, &engine_config, true)
+        build_local_model(&config, &engine_config, true, None)
             .await
             .expect("name-only build must not fetch");
+    }
+
+    #[tokio::test]
+    async fn build_local_model_carries_tensor_model_config() {
+        let tensor_model_config = dynamo_model_card::tensor_model::TensorModelConfig {
+            name: "identity".to_string(),
+            triton_model_config: Some(vec![1, 2, 3]),
+            ..Default::default()
+        };
+        let engine_config = EngineConfig {
+            model: "identity".to_string(),
+            ..Default::default()
+        };
+
+        let local_model = build_local_model(
+            &WorkerConfig::default(),
+            &engine_config,
+            true,
+            Some(tensor_model_config.clone()),
+        )
+        .await
+        .expect("tensor model card");
+
+        assert_eq!(
+            local_model.card().tensor_model_config.as_ref(),
+            Some(&tensor_model_config)
+        );
     }
 
     #[tokio::test]
@@ -2700,13 +2752,51 @@ mod tests {
             ..EngineConfig::default()
         };
 
-        let local_model = build_local_model(&config, &engine_config, true)
+        let local_model = build_local_model(&config, &engine_config, true, None)
             .await
             .expect("name-only model with media config must build");
 
         assert!(local_model.card().media_decoder.is_some());
         assert!(local_model.card().media_fetcher.is_some());
         assert_eq!(local_model.card().aliases, ["media-alias"]);
+    }
+
+    /// A weights-free HF cache is enough to register: the engine loads weights itself.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn build_local_model_uses_weights_free_hf_cache() {
+        use dynamo_runtime::config::environment_names::model::huggingface;
+
+        // hf-hub cache layout whose snapshot is the metadata-only fixture.
+        let cache = tempfile::TempDir::new().unwrap();
+        let repo = cache.path().join("models--test-org--weights-free");
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::create_dir_all(repo.join("snapshots")).unwrap();
+        std::fs::write(repo.join("refs/main"), "rev").unwrap();
+        std::os::unix::fs::symlink(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
+            ),
+            repo.join("snapshots/rev"),
+        )
+        .unwrap();
+
+        let config = WorkerConfig {
+            model_name: "test-org/weights-free".to_string(),
+            ..WorkerConfig::default()
+        };
+        temp_env::async_with_vars(
+            [
+                (huggingface::HF_HUB_CACHE, cache.path().to_str()),
+                // Offline mode accepts a weights-free cache even without the fix.
+                (huggingface::HF_HUB_OFFLINE, None),
+                (huggingface::HF_ENDPOINT, Some("http://127.0.0.1:9")),
+            ],
+            build_local_model(&config, &EngineConfig::default(), false, None),
+        )
+        .await
+        .expect("a weights-free cache must be enough to register");
     }
 
     #[test]
@@ -2957,7 +3047,7 @@ mod tests {
             ..EngineConfig::default()
         };
 
-        let local_model = build_local_model(&config, &engine_config, false)
+        let local_model = build_local_model(&config, &engine_config, false, None)
             .await
             .unwrap();
         assert!(local_model.runtime_config().enable_local_indexer);
@@ -2975,7 +3065,7 @@ mod tests {
             ..EngineConfig::default()
         };
 
-        let local_model = build_local_model(&config, &engine_config, false)
+        let local_model = build_local_model(&config, &engine_config, false, None)
             .await
             .unwrap();
         assert!(local_model.runtime_config().enable_local_indexer);
@@ -3001,7 +3091,7 @@ mod tests {
             ..EngineConfig::default()
         };
 
-        let local_model = build_local_model(&config, &engine_config, false)
+        let local_model = build_local_model(&config, &engine_config, false, None)
             .await
             .unwrap();
         let endpoint = local_model
@@ -3025,7 +3115,7 @@ mod tests {
             ..EngineConfig::default()
         };
 
-        let local_model = build_local_model(&config, &engine_config, false)
+        let local_model = build_local_model(&config, &engine_config, false, None)
             .await
             .unwrap();
         assert!(

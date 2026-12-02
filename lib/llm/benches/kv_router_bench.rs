@@ -30,15 +30,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokenizers::Tokenizer;
 use tokio::sync::{Mutex, Semaphore};
 
-use dynamo_kv_router::protocols::{
-    ExternalSequenceBlockHash, KvCacheEvent, KvCacheEventData, KvCacheStoreData,
-    KvCacheStoredBlockData, LocalBlockHash, RouterEvent, WorkerId, compute_block_hash,
-    compute_seq_hash_for_block,
+use dynamo_kv_events::event::{
+    KvCacheEvent, KvCacheEventData, KvCacheStoreData, KvCacheStoredBlockData, RouterEvent,
 };
-use dynamo_llm::model_card::ModelDeploymentCard;
-use dynamo_llm::preprocessor::prompt::prompt_formatter_from_mdc;
+use dynamo_kv_hashing::routing::{compute_block_hash, compute_seq_hash_for_block};
+use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
 use dynamo_mocker::loadgen::RouterSequence;
+use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_preprocessor::prompt::prompt_formatter_from_mdc;
 use dynamo_renderer::{ChatTemplate, ContextMixins, OAIChatLikeRequest, PromptFormatter};
+use dynamo_router_protocol::worker::WorkerId;
 
 /// KV Router event subject suffix (appended to Component.subject())
 /// Full subject format: namespace.{namespace}.component.{component}.kv-events
@@ -188,7 +189,7 @@ struct Args {
 }
 
 /// Compute LocalBlockHash (tokens_hash) from a slice of token IDs.
-/// Uses the same algorithm as lib/llm/src/kv_router/protocols.rs::compute_block_hash_for_seq
+/// Uses the same algorithm as lib/kv-hashing/src/routing.rs::compute_block_hash_for_seq
 fn compute_block_hashes(tokens: &[u32], kv_block_size: u32) -> Vec<LocalBlockHash> {
     tokens
         .chunks_exact(kv_block_size as usize)
