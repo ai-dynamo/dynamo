@@ -29,11 +29,11 @@ permissions:
   # compliance-extract downloads the previous run's compliance artifact.
   actions: read
 
-# Release-branch pushes key on the SHA so each commit builds its own image in
-# parallel, as post-merge does; queued pushes would otherwise cancel each other.
+# A newer push to a release branch cancels the in-progress push run there.
+# Scheduled and dispatched runs use a separate group and are never cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && 'push' || 'manual' }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   # ============================================================================
