@@ -36,7 +36,7 @@ its default is never refused.
 | `--router <id>=<url>` | None | A static Global Router replica. Repeat for each replica. IDs must be unique. Conflicts with `--router-discovery registrations`. |
 | `--router-discovery <mode>` | `static` | `static` reads `--router` entries; `registrations` accepts trusted-network router registration using the selected registration store. |
 
-### With `--pool-discovery karmada` or `mcs`
+### With `--pool-discovery mcs` or `karmada`
 
 | Flag | Default | Meaning |
 | --- | --- | --- |

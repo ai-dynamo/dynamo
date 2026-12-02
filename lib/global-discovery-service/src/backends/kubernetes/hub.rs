@@ -468,6 +468,7 @@ mod tests {
     use super::super::regions::FIRST_READ_WAIT;
     use super::mcs::{
         KARMADA_SLICE_MANAGER, KUBERNETES_SERVICE_NAME_LABEL, MANAGED_BY_LABEL, REGION_LABEL,
+        SERVICE_NAME_LABEL, SOURCE_CLUSTER_LABEL,
     };
     use super::*;
 
@@ -718,12 +719,44 @@ mod tests {
         slice
     }
 
+    /// A slice of `mocker-pool-relay` from `cluster` as standard MCS imports
+    /// it, with one Ready endpoint, and with `region` as its region label if
+    /// given.
+    fn standard_slice(
+        cluster: &str,
+        suffix: &str,
+        region: Option<&str>,
+        address: &str,
+    ) -> EndpointSlice {
+        let service = format!("mocker{SUFFIX}");
+        let mut slice = slice(cluster, "mocker", suffix, &[(address, true)]);
+        slice.metadata.name = Some(format!("{service}-{suffix}"));
+        let mut labels = BTreeMap::from([
+            (SOURCE_CLUSTER_LABEL.to_owned(), cluster.to_owned()),
+            (SERVICE_NAME_LABEL.to_owned(), service),
+        ]);
+        if let Some(region) = region {
+            labels.insert(REGION_LABEL.to_owned(), region.to_owned());
+        }
+        slice.metadata.labels = Some(labels);
+        slice
+    }
+
     fn key(cluster: &str, dgd: &str) -> PoolKey {
         PoolKey::new(cluster, "dynamo", dgd).unwrap()
     }
 
     fn cache() -> Arc<SliceCache<PoolIndex>> {
         Arc::new(SliceCache::new(naming()))
+    }
+
+    /// A cache of [`standard_slice`]s.
+    fn standard_cache() -> Arc<SliceCache<PoolIndex>> {
+        let standard = PoolNaming {
+            mcs: McsImplementation::Standard,
+            ..naming()
+        };
+        Arc::new(SliceCache::new(standard))
     }
 
     fn sync(cache: &SliceCache<PoolIndex>, slices: Vec<EndpointSlice>) {
@@ -821,32 +854,69 @@ mod tests {
     }
 
     #[test]
-    fn a_slices_region_label_places_its_pool() {
-        let cache = cache();
-        let pool = key("west", "mocker");
-        let labelled = |suffix: &str, region: &str| {
-            let mut slice = slice("west", "mocker", suffix, &[("10.43.66.175", true)]);
-            if let Some(labels) = slice.metadata.labels.as_mut() {
-                labels.insert(REGION_LABEL.to_owned(), region.to_owned());
-            }
-            slice
-        };
-
-        // The label names the pool's region; an empty one names none.
-        sync(&cache, vec![labelled("b", "us-west-2")]);
-        assert_eq!(listing(&cache, &pool).unwrap().location.region, "us-west-2");
-        sync(&cache, vec![labelled("b", "")]);
-        assert_eq!(listing(&cache, &pool).unwrap().location.region, "");
-
-        // Slices that disagree list the first one's region in key order, so
-        // every instance agrees, and its removal lists the next one's.
+    fn the_region_label_names_the_pool_region() {
+        let cache = standard_cache();
         sync(
             &cache,
-            vec![labelled("b", "us-west-2"), labelled("a", "us-west-1")],
+            vec![
+                standard_slice("aws-west", "a1b2c", Some("us-west-2"), "10.43.0.1"),
+                standard_slice("aws-ohio", "d3e4f", None, "10.42.0.1"),
+                standard_slice("aws-texas", "g5h6i", Some(""), "10.41.0.1"),
+            ],
         );
-        assert_eq!(listing(&cache, &pool).unwrap().location.region, "us-west-1");
-        sync(&cache, vec![labelled("b", "us-west-2")]);
-        assert_eq!(listing(&cache, &pool).unwrap().location.region, "us-west-2");
+        let region = |cluster: &str| {
+            listing(&cache, &key(cluster, "mocker"))
+                .expect("live pool")
+                .location
+                .region
+        };
+        assert_eq!(region("aws-west"), "us-west-2");
+        // Without the label, or with an empty one, the pool waits for
+        // ClusterRegions to place it.
+        assert_eq!(region("aws-ohio"), "");
+        assert_eq!(region("aws-texas"), "");
+    }
+
+    #[test]
+    fn every_instance_picks_the_same_region_when_slices_disagree() {
+        let pool = key("west", "mocker");
+        let unlabelled = || standard_slice("west", "a1b2c", None, "10.43.0.1");
+        let first_labelled = || standard_slice("west", "d3e4f", Some("us-west-1"), "10.43.0.2");
+        let last_labelled = || standard_slice("west", "g5h6i", Some("us-west-2"), "10.43.0.3");
+        // One instance saw the last slice alone first.
+        let first = standard_cache();
+        sync(&first, vec![last_labelled()]);
+        first.apply(watcher::Event::Apply(unlabelled()));
+        first.apply(watcher::Event::Apply(first_labelled()));
+        // Another started later.
+        let second = standard_cache();
+        sync(
+            &second,
+            vec![unlabelled(), first_labelled(), last_labelled()],
+        );
+        let region = |cache: &SliceCache<PoolIndex>| listing(cache, &pool).unwrap().location.region;
+        // The first slice by name that has the label wins.
+        assert_eq!(region(&first), "us-west-1");
+        assert_eq!(region(&second), "us-west-1");
+
+        // Once that slice loses its label, the next labelled one wins. The
+        // PoolRelays are unchanged, so the new region alone publishes the
+        // pool again.
+        let mut events = first.events.subscribe();
+        first.apply(watcher::Event::Apply(standard_slice(
+            "west",
+            "d3e4f",
+            None,
+            "10.43.0.2",
+        )));
+        let WatchEvent::Upserted(upserted) = events.try_recv().unwrap() else {
+            panic!("expected Upserted");
+        };
+        assert_eq!(upserted.location.region, "us-west-2");
+        assert_eq!(
+            upserted.relay_identities,
+            ["ip:10.43.0.1", "ip:10.43.0.2", "ip:10.43.0.3"]
+        );
     }
 
     #[test]

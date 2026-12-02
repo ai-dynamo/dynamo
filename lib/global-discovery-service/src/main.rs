@@ -5,8 +5,8 @@
 //!
 //! `--pool-discovery` chooses where pools and routers come from: PoolRelays'
 //! registrations (`registrations`), or the EndpointSlices that MCS imports,
-//! named the Karmada way (`karmada`) or the standard way (`mcs`). With
-//! registrations, `--registration-storage` keeps them in this process
+//! with the standard MCS labels (`mcs`) or named the Karmada way (`karmada`).
+//! With registrations, `--registration-storage` keeps them in this process
 //! (`memory`, one replica) or in a shared DynamoDB table (`dynamodb`).
 //!
 //! ```bash
@@ -78,7 +78,7 @@ const _: () = assert!(KUBE_CONNECT_TIMEOUT.as_secs() + KUBE_READ_TIMEOUT.as_secs
 /// values. A flag under the heading of another value fails at startup, rather
 /// than being ignored.
 const WITH_REGISTRATIONS: &str = "With --pool-discovery registrations";
-const WITH_MCS: &str = "With --pool-discovery karmada or mcs";
+const WITH_MCS: &str = "With --pool-discovery mcs or karmada";
 /// The `--help` heading for the flags that only `--registration-storage
 /// dynamodb` reads. That storage needs `--pool-discovery registrations`, and
 /// without it such a flag fails at startup.
@@ -251,13 +251,17 @@ enum PoolDiscovery {
     /// The pools PoolRelays register (`POST /pools`), while their leases
     /// last. Router replicas come from `--router`.
     Registrations,
-    /// The pools whose PoolRelay Services Karmada imports, and the replicas
-    /// of the router Service, from EndpointSlices named the Karmada way. The
-    /// service takes no registrations.
-    Karmada,
-    /// As `karmada`, from EndpointSlices with the standard
-    /// `multicluster.kubernetes.io` labels.
+    /// The pools whose PoolRelay Services MCS imports, and the replicas of
+    /// the router Service, from EndpointSlices with the standard
+    /// `multicluster.kubernetes.io` labels. The service takes no registrations.
+    /// A pool's region is its slices' `topology.kubernetes.io/region` label,
+    /// else its cluster's `--cluster-region`, else the cluster's name.
     Mcs,
+    /// As `mcs`, from EndpointSlices named the Karmada way instead:
+    /// `imported-<cluster>-<slice>`, of a Service named `derived-<service>`.
+    /// Karmada sets no region label, so a pool's region is its member
+    /// `Cluster`'s `spec.region`, else `--cluster-region`, else the cluster's name.
+    Karmada,
 }
 
 impl PoolDiscovery {
@@ -632,7 +636,7 @@ async fn mcs_backend(args: &Args, mcs: McsImplementation) -> Result<PoolDiscover
         &args.router_port_name,
     ) else {
         bail!(
-            "--pool-discovery karmada and mcs need --router-namespace, --router-service and \
+            "--pool-discovery mcs and karmada need --router-namespace, --router-service and \
              --router-port-name"
         );
     };
@@ -813,17 +817,17 @@ mod tests {
         assert_refused(
             &["gds", "--router-service", "global-router"],
             "router-service",
-            "karmada or mcs",
+            "mcs or karmada",
         );
         assert_refused(
             &["gds", "--frontend-service-suffix=-web"],
             "frontend-service-suffix",
-            "karmada or mcs",
+            "mcs or karmada",
         );
         assert_refused(
             &["gds", "--cluster-region=east=us-east-2"],
             "cluster-region",
-            "karmada or mcs",
+            "mcs or karmada",
         );
         // With MCS the service takes no registrations, so it keeps none.
         for flags in [
