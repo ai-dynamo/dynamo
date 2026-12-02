@@ -23,7 +23,7 @@ pub use network::egress::addressed_router::{
     propagate_first_response_guard,
 };
 pub use network::egress::push_router::{
-    CleanupRoute, MultimodalCacheIndex, MultimodalCacheKeyExtractor, PushRouter, PushRouterOptions,
+    MultimodalCacheIndex, MultimodalCacheKeyExtractor, PinnedRoute, PushRouter, PushRouterOptions,
     RouterMode, WorkerLoadMonitor,
 };
 pub mod registry;

@@ -85,14 +85,12 @@ pub(crate) enum EncoderPolicy {
 
 impl EncoderPolicy {
     pub(crate) fn from_card(card: &ModelDeploymentCard) -> Self {
-        let enabled = |key| {
+        if matches!(
             card.runtime_config
                 .runtime_data
-                .get(key)
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-        };
-        if enabled(REQUIRES_ENCODER_RESULT) {
+                .get(REQUIRES_ENCODER_RESULT),
+            Some(serde_json::Value::Bool(true))
+        ) {
             Self::EncoderRequired
         } else {
             Self::InlineAllowed
@@ -125,13 +123,9 @@ fn cohort_excludes_images(members: &[DesiredInstance]) -> bool {
 fn cohort_fingerprint(
     mdc_checksum: &str,
     video_contract: Option<&str>,
-    policy: EncoderPolicy,
     excludes_images: bool,
 ) -> String {
     let mut fingerprint = mdc_checksum.to_string();
-    if policy == EncoderPolicy::EncoderRequired {
-        fingerprint.push_str("\0encoder_required");
-    }
     if let Some(contract) = video_contract {
         fingerprint.push_str("\0video_contract\0");
         fingerprint.push_str(contract);
@@ -144,22 +138,15 @@ fn cohort_fingerprint(
 
 const EXCLUDES_IMAGES_FINGERPRINT: &str = "\0excludes_images";
 
-fn fingerprint_parts(fingerprint: &str) -> (&str, Option<&str>, EncoderPolicy, bool) {
+fn fingerprint_parts(fingerprint: &str) -> (&str, Option<&str>, bool) {
     let (base, excludes_images) = match fingerprint.strip_suffix(EXCLUDES_IMAGES_FINGERPRINT) {
         Some(base) => (base, true),
         None => (fingerprint, false),
     };
-    let (checksum_policy, video_contract) = match base.split_once("\0video_contract\0") {
-        Some((checksum, contract)) => (checksum, Some(contract)),
-        None => (base, None),
-    };
-    let (checksum, policy) =
-        if let Some(checksum) = checksum_policy.strip_suffix("\0encoder_required") {
-            (checksum, EncoderPolicy::EncoderRequired)
-        } else {
-            (checksum_policy, EncoderPolicy::InlineAllowed)
-        };
-    (checksum, video_contract, policy, excludes_images)
+    match base.split_once("\0video_contract\0") {
+        Some((mdc_checksum, contract)) => (mdc_checksum, Some(contract), excludes_images),
+        None => (base, None, excludes_images),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -288,6 +275,8 @@ struct DesiredGroup {
     reported_rejections: HashSet<String>,
     admission_tx: watch::Sender<Vec<u64>>,
     retained: Option<RetainedPipeline>,
+    /// Encoder policy of the current status; a retained pipeline owns its prior policy.
+    encoder_policy: EncoderPolicy,
     status: GroupStatus,
 }
 
@@ -301,6 +290,7 @@ impl DesiredGroup {
             reported_rejections: HashSet::new(),
             admission_tx,
             retained: None,
+            encoder_policy: EncoderPolicy::default(),
             status: GroupStatus::Idle,
         }
     }
@@ -639,7 +629,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 model: key.model_name.clone(),
                 endpoint: representative.endpoint_id.clone(),
                 model_type: card.model_type,
-                worker_type: crate::kv_router::RouterLoadSource::from_worker_type(
+                worker_type: dynamo_state_sync::load::RouterLoadSource::from_worker_type(
                     ModelDeploymentCard::resolve_worker_type(card.worker_type, card.model_type),
                 )
                 .metric_label(),
@@ -691,14 +681,15 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             .to_string();
         let member_keys = group.cohorts[&mdc_checksum].clone();
         let members = self.members(&member_keys);
+        let encoder_policy = cohort_encoder_policy(&members);
+        let policy_changed = group.encoder_policy != encoder_policy;
         let fingerprint = cohort_fingerprint(
             &mdc_checksum,
             cohort_video_contract(&members).as_deref(),
-            cohort_encoder_policy(&members),
             cohort_excludes_images(&members),
         );
-        let fingerprint_changed =
-            status_checksum(&old_status).is_some_and(|previous| previous != fingerprint);
+        let contract_changed = status_checksum(&old_status)
+            .is_some_and(|previous| previous != fingerprint || policy_changed);
         let mut retained_commit = status_committed_members(&old_status).cloned();
         // The contract the currently committed pipeline serves with. While a rebuild
         // is pending, `old_status` names the replacement, so the retained pipeline is
@@ -711,15 +702,15 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
         };
         let committed_policy = match &group.retained {
             Some(retained) => retained.encoder_policy,
-            None => fingerprint_parts(status_checksum(&old_status).unwrap_or_default()).2,
+            None => group.encoder_policy,
         };
         let committed_excludes_images = match &group.retained {
             Some(retained) => retained.excludes_images,
-            None => fingerprint_parts(status_checksum(&old_status).unwrap_or_default()).3,
+            None => fingerprint_parts(status_checksum(&old_status).unwrap_or_default()).2,
         };
-        if fingerprint_changed {
+        if contract_changed {
             retained_commit = retained_commit.and_then(|committed_members| {
-                let (previous_checksum, _, _, _) = fingerprint_parts(status_checksum(&old_status)?);
+                let (previous_checksum, _, _) = fingerprint_parts(status_checksum(&old_status)?);
                 if previous_checksum != mdc_checksum {
                     return None;
                 }
@@ -799,11 +790,12 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
         if !matches!(
             &old_status,
             GroupStatus::Ready { .. } | GroupStatus::BlockedReady { .. }
-        ) || (fingerprint_changed && retained_commit.is_some())
+        ) || (contract_changed && retained_commit.is_some())
         {
             group.admission_tx.send_replace(admitted);
         }
 
+        group.encoder_policy = encoder_policy;
         group.status = match old_status {
             GroupStatus::Ready {
                 mdc_checksum: ready_checksum,
@@ -813,7 +805,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 mdc_checksum: ready_checksum,
                 committed_members,
                 ..
-            } if ready_checksum == fingerprint => {
+            } if ready_checksum == fingerprint && !policy_changed => {
                 let current_members = member_keys;
                 let old_admitted = group.admission_tx.borrow().clone();
                 let new_admitted = admitted_ids(&members);
@@ -868,7 +860,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                     }
                 }
             }
-            // These arms hold a replacement whose fingerprint has not moved. They carry
+            // These arms hold a replacement whose contracts have not changed. They carry
             // `retained_commit` rather than the commit the status arrived with, so a
             // commit withdrawn above is not claimed again by the pending rebuild.
             GroupStatus::Building {
@@ -876,7 +868,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 generation,
                 cancellation,
                 ..
-            } if building_checksum == fingerprint => GroupStatus::Building {
+            } if building_checksum == fingerprint && !policy_changed => GroupStatus::Building {
                 mdc_checksum: fingerprint,
                 generation,
                 cancellation,
@@ -885,7 +877,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             GroupStatus::Queued {
                 mdc_checksum: queued_checksum,
                 ..
-            } if queued_checksum == fingerprint => GroupStatus::Queued {
+            } if queued_checksum == fingerprint && !policy_changed => GroupStatus::Queued {
                 mdc_checksum: fingerprint,
                 committed_members: retained_commit,
             },
@@ -893,20 +885,24 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 mdc_checksum: retry_checksum,
                 deadline,
                 ..
-            } if retry_checksum == fingerprint && !desired_changed => GroupStatus::Retrying {
-                mdc_checksum: fingerprint,
-                deadline,
-                committed_members: retained_commit,
-            },
+            } if retry_checksum == fingerprint && !policy_changed && !desired_changed => {
+                GroupStatus::Retrying {
+                    mdc_checksum: fingerprint,
+                    deadline,
+                    committed_members: retained_commit,
+                }
+            }
             GroupStatus::Blocked {
                 mdc_checksum: blocked_checksum,
                 deadline,
                 ..
-            } if blocked_checksum == fingerprint && !desired_changed => GroupStatus::Blocked {
-                mdc_checksum: fingerprint,
-                deadline,
-                committed_members: retained_commit,
-            },
+            } if blocked_checksum == fingerprint && !policy_changed && !desired_changed => {
+                GroupStatus::Blocked {
+                    mdc_checksum: fingerprint,
+                    deadline,
+                    committed_members: retained_commit,
+                }
+            }
             previous => {
                 cancel_build(&previous);
                 group.admission_tx.send_replace(admitted_ids(&members));
@@ -1018,12 +1014,8 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             let video_contract = cohort_video_contract(&members);
             let encoder_policy = cohort_encoder_policy(&members);
             let excludes_images = cohort_excludes_images(&members);
-            let fingerprint = cohort_fingerprint(
-                &mdc_checksum,
-                video_contract.as_deref(),
-                encoder_policy,
-                excludes_images,
-            );
+            let fingerprint =
+                cohort_fingerprint(&mdc_checksum, video_contract.as_deref(), excludes_images);
 
             let cancellation = CancellationToken::new();
             let generation = self.next_build_generation;
@@ -1101,7 +1093,8 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 generation,
                 ..
             } if mdc_checksum == &result.spec.fingerprint && *generation == result.spec.generation
-        ) && group.selected_checksum() == Some(result.spec.mdc_checksum.as_str())
+        ) && group.encoder_policy == result.spec.encoder_policy
+            && group.selected_checksum() == Some(result.spec.mdc_checksum.as_str())
             && group.cohorts.contains_key(&result.spec.mdc_checksum)
             && group
                 .cohorts
@@ -1111,9 +1104,9 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                     cohort_fingerprint(
                         &result.spec.mdc_checksum,
                         cohort_video_contract(&members).as_deref(),
-                        cohort_encoder_policy(&members),
                         cohort_excludes_images(&members),
                     ) == result.spec.fingerprint
+                        && cohort_encoder_policy(&members) == result.spec.encoder_policy
                 });
         let committed_members = match &group.status {
             GroupStatus::Building {
@@ -1939,10 +1932,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_ne!(replacement.generation, initial.generation);
-        assert_ne!(replacement.fingerprint, initial.fingerprint);
+        assert_eq!(replacement.fingerprint, initial.fingerprint);
+        assert_eq!(initial.encoder_policy, EncoderPolicy::InlineAllowed);
+        assert_eq!(replacement.encoder_policy, EncoderPolicy::EncoderRequired);
 
-        // The replacement is already strict: this update leaves its fingerprint
-        // unchanged, but worker 2 must still leave the old permissive channel.
+        // The pending replacement is already strict, but worker 2 must still
+        // leave the old permissive channel.
         assert!(controller.apply_added(encoder_consumer(2, "same", true)));
         assert_eq!(old_admission.borrow().as_slice(), &[3]);
         controller.start_queued_builds();
@@ -1960,35 +1955,16 @@ mod tests {
             host.admissions.lock().unwrap()[1].borrow().as_slice(),
             &[1, 2]
         );
-    }
 
-    #[tokio::test]
-    async fn optional_consumers_can_keep_using_retained_strict_generation() {
-        let (host, mut starts) = FakeHost::new();
-        let mut controller = ModelDiscoveryController::new(host.clone());
-        controller.apply_added(encoder_consumer(1, "same", true));
-        controller.apply_added(instance(2, "same"));
-        controller.start_queued_builds();
-        let strict = tokio::time::timeout(Duration::from_secs(5), starts.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        host.release.add_permits(1);
-        finish_build(&mut controller).await;
-        let old_admission = host.admissions.lock().unwrap()[0].clone();
-
+        let strict_admission = host.admissions.lock().unwrap()[1].clone();
         controller.apply_added(instance(1, "same"));
-        assert_eq!(old_admission.borrow().as_slice(), &[1, 2]);
-        controller.start_queued_builds();
-        let relaxed = tokio::time::timeout(Duration::from_secs(5), starts.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_ne!(strict.generation, relaxed.generation);
+        controller.apply_added(instance(2, "same"));
+        assert_eq!(*strict_admission.borrow(), vec![1, 2]);
+        let relaxed = commit_next_build(&mut controller, &host, &mut starts).await;
+        assert_ne!(replacement.generation, relaxed.generation);
+        assert_eq!(relaxed.encoder_policy, EncoderPolicy::InlineAllowed);
         assert_eq!(relaxed.fingerprint, relaxed.mdc_checksum);
-        assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
-        host.release.add_permits(1);
-        finish_build(&mut controller).await;
+        assert_eq!(host.removed_groups.load(Ordering::SeqCst), 1);
         assert_eq!(host.prepared_replacements.load(Ordering::SeqCst), 1);
     }
 
@@ -2029,18 +2005,14 @@ mod tests {
     #[test]
     fn excludes_images_fingerprint_is_independent_of_checksum_and_video() {
         for video in [None, Some("video-digest")] {
-            for policy in [EncoderPolicy::InlineAllowed, EncoderPolicy::EncoderRequired] {
-                for excludes_images in [false, true] {
-                    let fingerprint =
-                        cohort_fingerprint("checksum", video, policy, excludes_images);
-                    assert_eq!(
-                        fingerprint_parts(&fingerprint),
-                        ("checksum", video, policy, excludes_images)
-                    );
-                    if video.is_none() && policy == EncoderPolicy::InlineAllowed && !excludes_images
-                    {
-                        assert_eq!(fingerprint, "checksum");
-                    }
+            for excludes_images in [false, true] {
+                let fingerprint = cohort_fingerprint("checksum", video, excludes_images);
+                assert_eq!(
+                    fingerprint_parts(&fingerprint),
+                    ("checksum", video, excludes_images)
+                );
+                if video.is_none() && !excludes_images {
+                    assert_eq!(fingerprint, "checksum");
                 }
             }
         }
@@ -2317,7 +2289,6 @@ mod tests {
             cohort_fingerprint(
                 &upgraded_spec.mdc_checksum,
                 Some(&contract_digest("round_ties_even")),
-                EncoderPolicy::InlineAllowed,
                 false,
             )
         );

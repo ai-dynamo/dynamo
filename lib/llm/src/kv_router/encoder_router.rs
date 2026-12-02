@@ -76,7 +76,7 @@ pub struct EncoderRouter {
     target_tx: Option<watch::Sender<Option<WorkerSetTarget>>>,
     cancel_token: CancellationToken,
     lifecycle: AtomicU8,
-    required: AtomicBool,
+    needs_encoder: AtomicBool,
     model_name: String,
     namespace: String,
     router_mode: RouterMode,
@@ -162,7 +162,7 @@ impl EncoderRouter {
             target_tx: None,
             cancel_token: CancellationToken::new(),
             lifecycle: AtomicU8::new(EncoderLifecycleState::Pending as u8),
-            required: AtomicBool::new(false),
+            needs_encoder: AtomicBool::new(false),
             model_name: String::new(),
             namespace: String::new(),
             router_mode: RouterMode::KV,
@@ -197,7 +197,7 @@ impl EncoderRouter {
             target_tx: Some(target_tx),
             cancel_token: cancel_token.clone(),
             lifecycle: AtomicU8::new(EncoderLifecycleState::Pending as u8),
-            required: AtomicBool::new(false),
+            needs_encoder: AtomicBool::new(false),
             model_name,
             namespace,
             router_mode,
@@ -336,12 +336,12 @@ impl EncoderRouter {
         EncoderLifecycleState::load(self.lifecycle.load(Ordering::Acquire))
     }
 
-    pub(crate) fn set_required(&self, required: bool) {
-        self.required.store(required, Ordering::Release);
+    pub(crate) fn set_needs_encoder(&self, needs_encoder: bool) {
+        self.needs_encoder.store(needs_encoder, Ordering::Release);
     }
 
-    pub(crate) fn is_required(&self) -> bool {
-        self.required.load(Ordering::Acquire)
+    pub(crate) fn needs_encoder(&self) -> bool {
+        self.needs_encoder.load(Ordering::Acquire)
     }
 
     fn unavailable(&self, message: &str) -> anyhow::Error {
@@ -453,9 +453,9 @@ impl
         if !self.should_encode(&request) {
             return next.generate(context.map(|_| request)).await;
         }
-        let required = self.is_required();
+        let needs_encoder = self.needs_encoder();
         if self.lifecycle_state() != EncoderLifecycleState::Active {
-            if required {
+            if needs_encoder {
                 return Err(self.unavailable("no active encoder is available"));
             }
             return next.generate(context.map(|_| request)).await;
@@ -483,7 +483,7 @@ impl
                 .ok_or_else(|| self.unavailable("encoder binding changed during activation"))?;
             let (route, response) = binding
                 .router
-                .select_and_dispatch_with_cleanup(encode_context)
+                .select_and_dispatch_with_pinned_route(encode_context)
                 .await?;
             let mut cleanup = EncoderResultCleanup {
                 route,
@@ -495,7 +495,7 @@ impl
                 {
                     Ok(result) => result,
                     Err(error) => {
-                        cleanup.release().await;
+                        cleanup.release();
                         return Err(error);
                     }
                 };
@@ -514,7 +514,7 @@ impl
                 cleanup
             }
             Err(error) => {
-                if self.is_required() {
+                if self.needs_encoder() {
                     return Err(error.context("Required encoder hop failed"));
                 }
                 tracing::error!(
@@ -530,7 +530,7 @@ impl
         let mut response = match next.generate(context.map(|_| request)).await {
             Ok(response) => response,
             Err(error) => {
-                cleanup.release().await;
+                cleanup.release();
                 return Err(error);
             }
         };
@@ -551,7 +551,7 @@ impl
                 if item.err().is_some() || item.data.as_ref().is_some_and(|output| {
                     matches!(output.finish_reason, Some(FinishReason::Error(_) | FinishReason::Cancelled))
                 }) {
-                    cleanup.release().await;
+                    cleanup.release();
                 }
                 yield item;
             }

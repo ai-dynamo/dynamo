@@ -58,7 +58,7 @@ impl PrefillRouter {
                 .as_ref()
                 .is_some_and(|media| media.values().any(|items| !items.is_empty()));
         if has_raw_media
-            && (self.required.load(Ordering::Acquire)
+            && (self.handoff_needs_prefill.load(Ordering::Acquire)
                 || request
                     .get_optional::<InlineEncoderFallback>(INLINE_ENCODER_FALLBACK)
                     .map_err(anyhow::Error::msg)?

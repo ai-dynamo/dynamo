@@ -22,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     chat_input::ChatInputPolicy,
-    discovery::{LoadThresholdHandle, allocator::AllocatorTrimOnDrop},
-    kv_router::{EncoderRouter, RoutingLoadContext, prefill_router::PrefillRouterLifecycle},
+    discovery::allocator::AllocatorTrimOnDrop,
+    kv_router::{EncoderRouter, prefill_router::PrefillRouterLifecycle},
     preprocessor::OpenAIPreprocessor,
 };
 use dynamo_frontend_protocols::types::{
@@ -40,6 +40,7 @@ use dynamo_frontend_protocols::types::{
     },
 };
 use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_state_sync::load::{LoadThresholdHandle, RoutingLoadContext};
 
 type StreamingEngine<Req, Resp> = Arc<dyn AsyncEngine<SingleIn<Req>, ManyOut<Resp>, Error>>;
 

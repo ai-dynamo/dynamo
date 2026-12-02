@@ -24,7 +24,8 @@ use crate::TokenIdType;
 use crate::request_state::migration::{MigrationState, RequestContinuation};
 use crate::request_state::tracker::{RequestPhase, RequestTracker};
 
-/// Encoder output metadata declaring that an unused result can be returned to its producer.
+/// Producer release is idempotent and atomic against a consumer claim. Unclaimed
+/// outputs can be revoked; claimed transfer buffers survive until settlement.
 pub const ENCODER_RESULT_RELEASE_SUPPORTED: &str = "encoder_result_release";
 /// Internal encode-worker request to release the attached opaque result.
 pub const RELEASE_ENCODER_RESULT: &str = "release_encoder_result";

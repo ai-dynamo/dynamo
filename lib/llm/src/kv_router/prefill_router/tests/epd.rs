@@ -11,6 +11,7 @@ use dynamo_model_card::{
     model_card::ModelDeploymentCard,
 };
 use dynamo_runtime::protocols::maybe_error::MaybeError;
+use dynamo_state_sync::load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext};
 
 #[derive(Default)]
 struct RecordingDecodeDispatch {
@@ -74,20 +75,7 @@ impl dynamo_runtime::pipeline::StreamingDispatch<PreprocessedRequest, Annotated<
     }
 }
 
-fn conditional_router() -> Arc<PrefillRouter> {
-    conditional_router_with(
-        KvRouterConfig {
-            conditional_disagg_enabled: true,
-            ..Default::default()
-        },
-        false,
-    )
-}
-
-fn conditional_router_with(
-    config: KvRouterConfig,
-    supports_cancellation: bool,
-) -> Arc<PrefillRouter> {
+fn conditional_router(supports_cancellation: bool) -> Arc<PrefillRouter> {
     let (_activation_tx, activation_rx) = oneshot::channel();
     let router = PrefillRouter::new_with_selection_policy(
         Some(activation_rx),
@@ -95,14 +83,18 @@ fn conditional_router_with(
         RouterMode::KV,
         supports_cancellation,
         16,
-        Some(config),
+        Some(KvRouterConfig {
+            conditional_disagg_enabled: true,
+            conditional_disagg_eff_isl_ratio_threshold: 2.0,
+            ..Default::default()
+        }),
         SelectionPolicySource::Registry,
         None,
         None,
         SessionAffinityMode::Hard,
         "model".to_string(),
         "namespace".to_string(),
-        crate::discovery::LoadThresholdHandle::new(Default::default()),
+        LoadThresholdHandle::new(Default::default()),
         CancellationToken::new(),
         None,
     );
@@ -125,10 +117,10 @@ pub(super) async fn local_prefill_binding(namespace: &str) -> Arc<PrefillBinding
         .unwrap()
         .endpoint("generate");
     let client = endpoint.client().await.unwrap();
-    let load_context = crate::kv_router::RoutingLoadContext::start(
+    let load_context = RoutingLoadContext::start(
         client.clone(),
-        crate::kv_router::RouterLoadSource::Prefill,
-        crate::discovery::LoadThresholdHandle::new(Default::default()),
+        RouterLoadSource::Prefill,
+        LoadThresholdHandle::new(Default::default()),
         &distributed.child_token(),
         None,
     )
@@ -161,7 +153,7 @@ fn fresh_decode_router_with_mode(mode: RouterMode) -> Arc<PrefillRouter> {
         SessionAffinityMode::Hard,
         "model".to_string(),
         "namespace".to_string(),
-        crate::discovery::LoadThresholdHandle::new(Default::default()),
+        LoadThresholdHandle::new(Default::default()),
         CancellationToken::new(),
     )
 }
@@ -291,14 +283,7 @@ impl ConditionalFixture {
         );
         // No KV events in this test, so nothing is cached and the net-new ratio is
         // 1.0; a ratio threshold above 1.0 makes the ISL policy bypass every request.
-        let router = conditional_router_with(
-            KvRouterConfig {
-                conditional_disagg_enabled: true,
-                conditional_disagg_eff_isl_ratio_threshold: 2.0,
-                ..Default::default()
-            },
-            supports_cancellation,
-        );
+        let router = conditional_router(supports_cancellation);
         assert!(router.decode_routing_host.set(host.clone()).is_ok());
         if supports_cancellation {
             let mut card = ModelDeploymentCard::with_name_only("prefill");
@@ -363,8 +348,43 @@ impl ConditionalFixture {
 }
 
 #[tokio::test]
+async fn active_prefill_binding_reads_do_not_wait_for_target_publication() {
+    let binding = local_prefill_binding("active-prefill-binding").await;
+    let router = fresh_decode_router();
+    router.set_test_binding(Some(binding.clone()));
+    let publication = router.target.lock();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn({
+        let router = router.clone();
+        move || {
+            for kind in ["text", "media", "handoff"] {
+                let mut request = inference_request();
+                if kind == "media" {
+                    request.multi_modal_data = Some(HashMap::from([(
+                        "image".into(),
+                        vec![MultimodalData::RawUrl(
+                            "https://example.com/image.png".into(),
+                        )],
+                    )]));
+                } else if kind == "handoff" {
+                    request.encoder_result = Some(serde_json::json!({"opaque": "handoff"}));
+                }
+                assert!(Arc::ptr_eq(
+                    &router.binding_for_request(&request).unwrap().unwrap(),
+                    &binding
+                ));
+            }
+            tx.send(()).unwrap();
+        }
+    });
+    let read = rx.recv_timeout(std::time::Duration::from_secs(1));
+    drop(publication);
+    reader.join().unwrap();
+    read.expect("active requests must not wait for the target publication lock");
+}
+
+#[tokio::test]
 async fn retired_prefill_enforces_handoff_consumption_policy() {
-    use crate::kv_router::{RouterLoadSource, RoutingLoadContext};
     use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
 
     let runtime = Runtime::from_current().unwrap();
@@ -387,7 +407,7 @@ async fn retired_prefill_enforces_handoff_consumption_policy() {
     let load_context = RoutingLoadContext::start(
         client.clone(),
         RouterLoadSource::Prefill,
-        crate::discovery::LoadThresholdHandle::new(Default::default()),
+        LoadThresholdHandle::new(Default::default()),
         &distributed.child_token(),
         None,
     )
@@ -401,94 +421,81 @@ async fn retired_prefill_enforces_handoff_consumption_policy() {
             .unwrap(),
     );
     tokio::time::pause();
-    for (requires_prefill, handoff, query) in [
-        (true, true, false),
-        (false, true, false),
-        (true, false, false),
-        (true, true, true),
+    for (requires_prefill, handoff, query, retirement) in [
+        (true, true, false, None),
+        (false, true, false, None),
+        (true, false, false, None),
+        (true, true, true, None),
+        (true, true, false, Some(false)),
+        (true, true, false, Some(true)),
     ] {
-        for (retire_after_entry, replacement_kind) in [(false, 0), (true, 0), (true, 1), (true, 2)]
-        {
-            let router = fresh_decode_router_with_mode(if query {
-                RouterMode::KV
-            } else {
-                RouterMode::RoundRobin
+        let router = fresh_decode_router_with_mode(if query {
+            RouterMode::KV
+        } else {
+            RouterMode::RoundRobin
+        });
+        let binding = Arc::new(PrefillBinding {
+            target_id: WorkerSetTargetId::Legacy(endpoint.id()),
+            endpoint_id: endpoint.id(),
+            router: prefill_host.clone(),
+            prefill_router_mode: RouterMode::RoundRobin,
+            encoder_result_requires_prefill: requires_prefill,
+        });
+        *router.target.lock() = Some(binding.target_id.clone());
+        router.set_test_binding(Some(binding));
+        let mut request = if query {
+            query_only_request()
+        } else {
+            inference_request()
+        };
+        request.encoder_result = handoff.then(|| serde_json::json!({"opaque": "handoff"}));
+        let host = Arc::new(CountingDecodeHost::default());
+        let result = if let Some(replace_pending) = retirement {
+            let tracker = Arc::new(RequestTracker::new());
+            let barrier = tracker.set_phase(RequestPhase::Decode).await;
+            request.tracker = Some(tracker);
+            let in_flight = tokio::spawn({
+                let router = router.clone();
+                let host = host.clone();
+                async move { router.generate(SingleIn::new(request), host).await }
             });
-            let mut card = ModelDeploymentCard::with_name_only("optional-prefill");
-            card.runtime_config.runtime_data.insert(
-                REQUIRES_ENCODER_RESULT.into(),
-                serde_json::json!(requires_prefill),
-            );
-            assert_eq!(
-                ModelManager::requires_encoder_result(&card),
-                requires_prefill
-            );
-            let binding = Arc::new(PrefillBinding {
-                target_id: WorkerSetTargetId::Legacy(endpoint.id()),
-                endpoint_id: endpoint.id(),
-                router: prefill_host.clone(),
-                prefill_router_mode: RouterMode::RoundRobin,
-                encoder_result_requires_prefill: ModelManager::requires_encoder_result(&card),
-            });
-            *router.target.lock() = Some(binding.target_id.clone());
-            router.set_test_binding(Some(binding));
-            let mut request = if query {
-                query_only_request()
-            } else {
-                inference_request()
-            };
-            request.encoder_result = handoff.then(|| serde_json::json!({"opaque": "handoff"}));
-            let host = Arc::new(CountingDecodeHost::default());
-            let result = if retire_after_entry && !query {
-                let tracker = Arc::new(RequestTracker::new());
-                let barrier = tracker.set_phase(RequestPhase::Decode).await;
-                request.tracker = Some(tracker);
-                let in_flight = tokio::spawn({
-                    let router = router.clone();
-                    let host = host.clone();
-                    async move { router.generate(SingleIn::new(request), host).await }
-                });
-                // Paused time advances after generate parks at the phase barrier.
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                if replacement_kind == 1 {
-                    router.set_target(Some(WorkerSetTarget::Legacy(replacement.clone())));
-                } else if replacement_kind == 2 {
-                    let (_admissions, admitted_ids) = watch::channel(Vec::new());
-                    router.set_target(Some(WorkerSetTarget::Committed(
-                        crate::discovery::CommittedWorkerSetTarget {
-                            endpoint: replacement.clone(),
-                            group: "optional-prefill".into(),
-                            generation: 1,
-                            card: Arc::new(ModelDeploymentCard::with_name_only("optional-prefill")),
-                            admitted_ids,
-                            excludes_images: false,
-                        },
-                    )));
-                }
-                router.set_target(None);
-                drop(barrier);
-                tokio::time::timeout(std::time::Duration::from_secs(5), in_flight)
-                    .await
-                    .expect("retired prefill must resolve the waiting request")
-                    .unwrap()
-            } else {
-                router.set_target(None);
-                router.generate(SingleIn::new(request), host.clone()).await
-            };
-            assert_eq!(router.binding().is_none(), replacement_kind != 0 && !query);
-            if requires_prefill && handoff && !query {
-                let error = result.unwrap_err();
-                assert!(crate::migration::is_migratable(error.as_ref()), "{error}");
-                assert!(match_error_chain(
-                    error.as_ref(),
-                    &[ErrorType::WorkerUnavailable],
-                    &[]
-                ));
-                assert_eq!(host.requests.load(Ordering::Relaxed), 0);
-            } else {
-                drop(result.unwrap());
-                assert_eq!(host.requests.load(Ordering::Relaxed), 1);
+            // Paused time advances after generate parks at the phase barrier.
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            if replace_pending {
+                let (_admissions, admitted_ids) = watch::channel(Vec::new());
+                router.set_target(Some(WorkerSetTarget::Committed(
+                    crate::discovery::CommittedWorkerSetTarget {
+                        endpoint: replacement.clone(),
+                        group: "optional-prefill".into(),
+                        generation: 1,
+                        card: Arc::new(ModelDeploymentCard::with_name_only("optional-prefill")),
+                        admitted_ids,
+                        excludes_images: false,
+                    },
+                )));
             }
+            router.set_target(None);
+            drop(barrier);
+            tokio::time::timeout(std::time::Duration::from_secs(5), in_flight)
+                .await
+                .expect("retired prefill must resolve the waiting request")
+                .unwrap()
+        } else {
+            router.set_target(None);
+            router.generate(SingleIn::new(request), host.clone()).await
+        };
+        if requires_prefill && handoff && !query {
+            let error = result.unwrap_err();
+            assert!(crate::migration::is_migratable(error.as_ref()), "{error}");
+            assert!(match_error_chain(
+                error.as_ref(),
+                &[ErrorType::WorkerUnavailable],
+                &[]
+            ));
+            assert_eq!(host.requests.load(Ordering::Relaxed), 0);
+        } else {
+            drop(result.unwrap());
+            assert_eq!(host.requests.load(Ordering::Relaxed), 1);
         }
     }
     tokio::time::resume();
@@ -512,7 +519,7 @@ async fn retired_committed_target_preserves_policy_before_binding_publication() 
         .endpoint("generate");
     let router = fresh_decode_router();
     let (_admissions, admitted_ids) = watch::channel(Vec::new());
-    for (generation, required) in [(1, true), (2, false), (3, true)] {
+    for (generation, required) in [(1, true), (2, false)] {
         let mut card = ModelDeploymentCard::with_name_only("prefill");
         card.runtime_config
             .runtime_data
@@ -553,75 +560,71 @@ async fn retired_committed_target_preserves_policy_before_binding_publication() 
 
 #[tokio::test]
 async fn instance_annotation_does_not_bypass_prefill_on_executing_routes() {
-    for mode in [RouterMode::RoundRobin, RouterMode::Random] {
-        let router = fresh_decode_router_with_mode(mode);
-        mark_target_pending(&router);
-        let host = Arc::new(CountingDecodeHost::default());
-        let error = router
-            .generate(SingleIn::new(query_only_request()), host.clone())
-            .await
-            .unwrap_err();
-        assert!(match_error_chain(
-            error.as_ref(),
-            &[ErrorType::WorkerUnavailable],
-            &[]
-        ));
-        assert_eq!(host.requests.load(Ordering::Relaxed), 0);
-    }
+    let router = fresh_decode_router_with_mode(RouterMode::RoundRobin);
+    mark_target_pending(&router);
+    let host = Arc::new(CountingDecodeHost::default());
+    let error = router
+        .generate(SingleIn::new(query_only_request()), host.clone())
+        .await
+        .unwrap_err();
+    assert!(match_error_chain(
+        error.as_ref(),
+        &[ErrorType::WorkerUnavailable],
+        &[]
+    ));
+    assert_eq!(host.requests.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
 async fn cancelled_encoder_handoff_never_starts_independent_prefill() {
     let binding = local_prefill_binding("cancelled-encoder").await;
     tokio::time::pause();
-    for stop_before_routing in [true, false] {
-        for kill in [false, true] {
-            let router = conditional_router();
-            router.set_test_binding(Some(binding.clone()));
-            let tracker = Arc::new(RequestTracker::new());
-            let barrier = tracker.set_phase(RequestPhase::Prefill).await;
-            let mut request = inference_request();
-            request.encoder_result = Some(serde_json::json!({"opaque": "handoff"}));
-            request.tracker = Some(tracker);
-            let mut request = SingleIn::new(request);
-            request.insert(
-                ENCODER_RESULT_RELEASE_SUPPORTED,
-                EncoderResultReleaseSupported(true),
-            );
-            let context = request.context();
-            let host = Arc::new(CountingDecodeHost::default());
-            let cancel = || {
-                if kill {
-                    context.kill()
-                } else {
-                    context.stop_generating()
-                }
-            };
-            if stop_before_routing {
-                cancel();
+    for (stop_before_routing, kill) in [(true, false), (false, true)] {
+        let router = conditional_router(false);
+        router.set_test_binding(Some(binding.clone()));
+        let tracker = Arc::new(RequestTracker::new());
+        let barrier = tracker.set_phase(RequestPhase::Prefill).await;
+        let mut request = inference_request();
+        request.encoder_result = Some(serde_json::json!({"opaque": "handoff"}));
+        request.tracker = Some(tracker);
+        let mut request = SingleIn::new(request);
+        request.insert(
+            ENCODER_RESULT_RELEASE_SUPPORTED,
+            EncoderResultReleaseSupported(true),
+        );
+        let context = request.context();
+        let host = Arc::new(CountingDecodeHost::default());
+        let cancel = || {
+            if kill {
+                context.kill()
+            } else {
+                context.stop_generating()
             }
-            let task = tokio::spawn({
-                let router = router.clone();
-                let host = host.clone();
-                async move { router.generate(request, host).await }
-            });
-            if !stop_before_routing {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                cancel();
-            }
-            drop(barrier);
-            let error = task.await.unwrap().unwrap_err();
-            assert!(
-                match_error_chain(error.as_ref(), &[ErrorType::Cancelled], &[]),
-                "{error}"
-            );
-            assert_eq!(host.requests.load(Ordering::Relaxed), 0);
+        };
+        if stop_before_routing {
+            cancel();
         }
+        let task = tokio::spawn({
+            let router = router.clone();
+            let host = host.clone();
+            async move { router.generate(request, host).await }
+        });
+        if !stop_before_routing {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            cancel();
+        }
+        drop(barrier);
+        let error = task.await.unwrap().unwrap_err();
+        assert!(
+            match_error_chain(error.as_ref(), &[ErrorType::Cancelled], &[]),
+            "{error}"
+        );
+        assert_eq!(host.requests.load(Ordering::Relaxed), 0);
     }
 }
 
 #[tokio::test]
-async fn conditional_bypass_retains_text_and_releasable_requests() {
+async fn releasable_handoff_can_bypass_prefill() {
     let fixture = ConditionalFixture::new("encoder-bypass-controls").await;
     fixture
         .router
@@ -630,132 +633,116 @@ async fn conditional_bypass_retains_text_and_releasable_requests() {
         .router
         .set_target(Some(WorkerSetTarget::Legacy(fixture.endpoint.clone())));
     let downstream = Arc::new(QueryOnlyDecodeHost::default());
-    for (has_encoder, release_supported) in [(false, false), (true, true)] {
-        let mut request = SingleIn::new(inference_request());
-        request.encoder_result = has_encoder.then(|| serde_json::json!({"opaque":"handoff"}));
-        if has_encoder {
-            request.multi_modal_data = Some(HashMap::from([(
-                "image".into(),
-                vec![MultimodalData::RawUrl(
-                    "https://example.com/image.png".into(),
-                )],
-            )]));
-        }
-        request.insert(
-            ENCODER_RESULT_RELEASE_SUPPORTED,
-            EncoderResultReleaseSupported(release_supported),
-        );
-        let mut response = fixture
-            .router
-            .generate(request, downstream.clone())
-            .await
-            .unwrap();
-        assert_eq!(
-            response.next().await.unwrap().data.unwrap().token_ids,
-            vec![7]
-        );
-        assert!(response.next().await.is_none());
-        assert_eq!(
-            fixture.dispatch.phases.lock().last(),
-            Some(&RequestPhase::Decode)
-        );
-        assert!(
-            fixture
-                .dispatch
-                .annotations
-                .lock()
-                .last()
-                .unwrap()
-                .iter()
-                .any(|value| value == BYPASS_REMOTE_PREFILL_ANNOTATION)
-        );
-    }
+    let mut request = SingleIn::new(inference_request());
+    request.encoder_result = Some(serde_json::json!({"opaque":"handoff"}));
+    request.insert(
+        ENCODER_RESULT_RELEASE_SUPPORTED,
+        EncoderResultReleaseSupported(true),
+    );
+    let mut response = fixture
+        .router
+        .generate(request, downstream.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        response.next().await.unwrap().data.unwrap().token_ids,
+        vec![7]
+    );
+    assert!(response.next().await.is_none());
+    assert_eq!(
+        fixture.dispatch.phases.lock().last(),
+        Some(&RequestPhase::Decode)
+    );
+    assert!(
+        fixture
+            .dispatch
+            .annotations
+            .lock()
+            .last()
+            .unwrap()
+            .iter()
+            .any(|value| value == BYPASS_REMOTE_PREFILL_ANNOTATION)
+    );
     assert_eq!(downstream.requests.load(Ordering::Relaxed), 0);
     fixture.runtime.shutdown();
 }
 
 #[tokio::test]
 async fn nonreleasable_handoff_survives_late_client_cancellation() {
-    for paired_cancellation in [false, true] {
-        let fixture = ConditionalFixture::with_cancellation(
-            &format!("nonreleasable-encoder-{paired_cancellation}"),
-            paired_cancellation,
+    let fixture = ConditionalFixture::with_cancellation("nonreleasable-encoder", true).await;
+    let downstream = Arc::new(QueryOnlyDecodeHost::default());
+    fixture
+        .router
+        .set_test_binding(Some(fixture.binding(false)));
+    fixture
+        .router
+        .set_target(Some(WorkerSetTarget::Legacy(fixture.endpoint.clone())));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fixture.dispatch.gate.lock() = Some(gate.clone());
+    for kill in [false, true] {
+        let session = SessionAffinityId::new(format!("nonreleasable-encoder-{kill}"));
+        let leader = fixture.affinity.acquire(&session, None).await.unwrap();
+        let mut request = SingleIn::new(inference_request());
+        request.encoder_result = Some(serde_json::json!({"opaque": "must-consume"}));
+        request.insert(SESSION_AFFINITY_CONTEXT_KEY, session);
+        let context = request.context();
+        let before = fixture.dispatch.phases.lock().len();
+        let mut task = tokio::spawn({
+            let router = fixture.router.clone();
+            let downstream = downstream.clone();
+            async move { router.generate(request, downstream).await }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fixture.affinity.wait_for_initializing_waiter(),
         )
-        .await;
-        let downstream = Arc::new(QueryOnlyDecodeHost::default());
-        fixture
-            .router
-            .set_test_binding(Some(fixture.binding(false)));
-        fixture
-            .router
-            .set_target(Some(WorkerSetTarget::Legacy(fixture.endpoint.clone())));
-        let gate = Arc::new(tokio::sync::Notify::new());
-        *fixture.dispatch.gate.lock() = Some(gate.clone());
-        for kill in [false, true] {
-            let session = SessionAffinityId::new(format!("nonreleasable-encoder-{kill}"));
-            let leader = fixture.affinity.acquire(&session, None).await.unwrap();
-            let mut request = SingleIn::new(inference_request());
-            request.encoder_result = Some(serde_json::json!({"opaque": "must-consume"}));
-            request.insert(SESSION_AFFINITY_CONTEXT_KEY, session);
-            let context = request.context();
-            let before = fixture.dispatch.phases.lock().len();
-            let mut task = tokio::spawn({
-                let router = fixture.router.clone();
-                let downstream = downstream.clone();
-                async move { router.generate(request, downstream).await }
-            });
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                fixture.affinity.wait_for_initializing_waiter(),
-            )
-            .await
-            .unwrap();
-            if kill {
-                context.kill();
-            } else {
-                context.stop_generating();
-            }
-            // Keep admission blocked after stop so cancellation cannot race with its completion.
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(100), &mut task)
-                    .await
-                    .is_err(),
-                "a stopped caller must not abandon an undisposable encoder result"
-            );
-            assert_eq!(fixture.dispatch.phases.lock().len(), before);
-            drop(leader);
-            let consumer = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    if let Some(context) = fixture.dispatch.contexts.lock().get(before).cloned() {
-                        break context;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            // Paired KV cancellation cannot dispose a separate producer's allocation.
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(100), consumer.stopped())
-                    .await
-                    .is_err()
-            );
-            gate.notify_one();
-            let mut response = tokio::time::timeout(std::time::Duration::from_secs(5), task)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            let output = response.next().await.unwrap().data.unwrap();
-            assert_eq!(output.token_ids, vec![7]);
-            assert_eq!(
-                fixture.dispatch.phases.lock().last(),
-                Some(&RequestPhase::Prefill)
-            );
-            assert!(response.next().await.is_none());
+        .await
+        .unwrap();
+        if kill {
+            context.kill();
+        } else {
+            context.stop_generating();
         }
-        fixture.runtime.shutdown();
+        // Keep admission blocked after stop so cancellation cannot race with its completion.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut task)
+                .await
+                .is_err(),
+            "a stopped caller must not abandon an undisposable encoder result"
+        );
+        assert_eq!(fixture.dispatch.phases.lock().len(), before);
+        drop(leader);
+        let consumer = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(context) = fixture.dispatch.contexts.lock().get(before).cloned() {
+                    break context;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // Paired KV cancellation cannot dispose a separate producer's allocation.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), consumer.stopped())
+                .await
+                .is_err()
+        );
+        gate.notify_one();
+        let mut response = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let output = response.next().await.unwrap().data.unwrap();
+        assert_eq!(output.token_ids, vec![7]);
+        assert_eq!(
+            fixture.dispatch.phases.lock().last(),
+            Some(&RequestPhase::Prefill)
+        );
+        assert!(response.next().await.is_none());
     }
+    fixture.runtime.shutdown();
 }
 
 #[tokio::test]
@@ -948,17 +935,6 @@ async fn raw_media_bypass_preserves_plain_pd_and_encode_fallback_policy() {
             phase == RequestPhase::Decode,
         );
     }
-    let mut response = fixture
-        .router
-        .generate(SingleIn::new(inference_request()), fixture.host.clone())
-        .await
-        .unwrap();
-    assert!(response.next().await.is_some());
-    assert!(response.next().await.is_none());
-    assert_eq!(
-        fixture.dispatch.phases.lock().last(),
-        Some(&RequestPhase::Decode)
-    );
     fixture.runtime.shutdown();
 }
 

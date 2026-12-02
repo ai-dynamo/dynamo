@@ -23,11 +23,14 @@ use tokio_util::sync::CancellationToken;
 
 use super::controller::EncoderPolicy;
 use super::{
-    ChatEngineSelection, GenerateEngineSelection, KvSourceMembershipWatch, Model,
-    RuntimeConfigWatch, SystemOneExecutionSelection, SystemOneSelectionError, WorkerSet,
-    kv_source_watch::KvSourceMembershipCoordinator, runtime_config_watch,
+    ChatEngineSelection, GenerateEngineSelection, Model, SystemOneExecutionSelection,
+    SystemOneSelectionError, WorkerSet,
 };
 use dynamo_model_card::router_config::LoadThresholdConfig;
+use dynamo_state_sync::{
+    membership::{KvSourceMembershipCoordinator, KvSourceMembershipWatch},
+    runtime_configs::{RuntimeConfigWatch, runtime_config_watch},
+};
 
 use dynamo_runtime::{
     component::{Client, Endpoint},
@@ -37,14 +40,11 @@ use dynamo_runtime::{
 };
 
 use crate::{
-    kv_router::{
-        KvEventSourceRequirement, KvRouter, SelectionPolicySource,
-        shared_cache::HicacheSharedKvCache,
-    },
-    lora::state_tracker::{LoraWorkerObservation, LoraWorkerProjection},
+    kv_router::{KvRouter, SelectionPolicySource, shared_cache::HicacheSharedKvCache},
     lora::{
         LoadEstimatorSubscription, LoraFilter, LoraRoutingTable, LoraStateTracker,
         load_estimator::LoadEstimator,
+        state_tracker::{LoraWorkerObservation, LoraWorkerProjection},
     },
     worker_type::WorkerType,
 };
@@ -69,6 +69,7 @@ use dynamo_model_card::{
     model_card::ModelDeploymentCard,
     model_type::ModelType,
 };
+use dynamo_state_sync::indexer::KvEventSourceRequirement;
 
 struct LoraEndpointDomain {
     routing_table: LoraRoutingTable,
@@ -2321,7 +2322,7 @@ impl ModelManager {
         let client = endpoint.client().await?;
         let parent_token = endpoint.component().drt().child_token();
         let scheduler_load =
-            crate::kv_router::SchedulerLoadSender::disabled(parent_token.child_token());
+            dynamo_state_sync::load::SchedulerLoadSender::disabled(parent_token.child_token());
         self.kv_chooser_for_with_policy_and_client(
             client,
             kv_cache_block_size,
@@ -2403,14 +2404,14 @@ impl ModelManager {
         is_eagle: bool,
     ) -> anyhow::Result<crate::kv_router::ManagedKvRouter> {
         let client = endpoint.client().await?;
-        let source = crate::kv_router::RouterLoadSource::from_worker_role_or_metric(
+        let source = dynamo_state_sync::load::RouterLoadSource::from_worker_role_or_metric(
             worker_role,
             metric_worker_type,
         );
-        let load_context = crate::kv_router::RoutingLoadContext::start(
+        let load_context = dynamo_state_sync::load::RoutingLoadContext::start(
             client.clone(),
             source,
-            crate::discovery::LoadThresholdHandle::new(Default::default()),
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
             &endpoint.component().drt().child_token(),
             None,
         )
@@ -2446,7 +2447,7 @@ impl ModelManager {
         metric_worker_type: &'static str,
         model_name: Option<String>,
         is_eagle: bool,
-        scheduler_load: crate::kv_router::SchedulerLoadSender,
+        scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
         cancellation_token: CancellationToken,
     ) -> anyhow::Result<Arc<KvRouter>> {
         if let Some(config) = &kv_router_config {
@@ -2483,7 +2484,7 @@ impl ModelManager {
         metric_worker_type: &'static str,
         model_name: Option<String>,
         is_eagle: bool,
-        scheduler_load: crate::kv_router::SchedulerLoadSender,
+        scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
         cancellation_token: CancellationToken,
     ) -> anyhow::Result<Arc<KvRouter>> {
         if let Some(config) = &mut kv_router_config {
@@ -2795,9 +2796,9 @@ impl ModelManager {
         let capable_prefill = (prefill_providers.len() == 1)
             && Self::supports_encoder_result_handoff(&prefill_providers[0].card);
         let required_prefill = (!prefill_providers.is_empty()).then(|| {
-            prefill_providers
-                .iter()
-                .any(|target| Self::requires_encoder_result(&target.card))
+            prefill_providers.iter().any(|target| {
+                EncoderPolicy::from_card(&target.card) == EncoderPolicy::EncoderRequired
+            })
         });
 
         for worker_set in &worker_sets {
@@ -2806,11 +2807,12 @@ impl ModelManager {
             };
             // Consumer policy remains authoritative even without an Encode
             // endpoint. Vision-disabled consumers cannot fall back inline.
-            router.set_required(
-                Self::requires_encoder_result(worker_set.card())
+            router.set_needs_encoder(
+                EncoderPolicy::from_card(worker_set.card()) == EncoderPolicy::EncoderRequired
                     || (worker_set.card().worker_type == Some(WorkerType::Decode)
-                        // A missing Prefill group does not revoke its policy.
-                        && required_prefill.unwrap_or_else(|| router.is_required())),
+                        // Losing P does not make local encoding safe. Retain its
+                        // requirement until a replacement P publishes its policy.
+                        && required_prefill.unwrap_or_else(|| router.needs_encoder())),
             );
             let routing_enabled = match worker_set.card().worker_type {
                 Some(WorkerType::Decode) => capable_prefill && decode_consumers.len() == 1,
@@ -2826,10 +2828,6 @@ impl ModelManager {
                     .map(super::WorkerSetTarget::Committed),
             );
         }
-    }
-
-    pub(crate) fn requires_encoder_result(card: &ModelDeploymentCard) -> bool {
-        EncoderPolicy::from_card(card) == EncoderPolicy::EncoderRequired
     }
 
     // -- Worker monitoring --
@@ -3090,7 +3088,6 @@ mod tests {
         transports::event_plane::EventScope,
     };
 
-    use crate::discovery::{KvEventSource, KvSourceStatus};
     use dynamo_frontend_protocols::{
         Annotated,
         worker::{llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest},
@@ -3099,6 +3096,7 @@ mod tests {
         DISAGG_PREFILL_CANCEL_ANYTIME_V1, ModelRuntimeConfig,
     };
     use dynamo_model_card::model_card::ModelDeploymentCard;
+    use dynamo_state_sync::membership::{KvEventSource, KvSourceStatus};
 
     fn make_worker_set(namespace: &str, mdcsum: &str) -> WorkerSet {
         WorkerSet::new(
@@ -4652,7 +4650,7 @@ mod tests {
             crate::session_affinity::SessionAffinityMode::Hard,
             "topology-model".to_string(),
             worker_set.namespace().to_string(),
-            crate::discovery::LoadThresholdHandle::new(Default::default()),
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
             CancellationToken::new(),
         );
         let encoder = crate::kv_router::EncoderRouter::new(
@@ -4715,10 +4713,10 @@ mod tests {
             )
             .unwrap();
         let encoder = encoder.unwrap();
-        assert!(encoder.is_required());
+        assert!(encoder.needs_encoder());
         assert_eq!(encoder.target_endpoint_id(), None);
         manager.remove_discovery_group("prefill").unwrap();
-        assert!(encoder.is_required());
+        assert!(encoder.needs_encoder());
         manager.remove_discovery_group("decode").unwrap();
         runtime.shutdown();
     }
@@ -4754,11 +4752,11 @@ mod tests {
                 Vec::new(),
             )
             .unwrap();
-        assert!(router.is_required());
+        assert!(router.needs_encoder());
         assert_eq!(router.target_endpoint_id(), None);
         manager.remove_discovery_group("required-consumer").unwrap();
         // An older pipeline snapshot must retain fail-closed policy after removal.
-        assert!(router.is_required());
+        assert!(router.needs_encoder());
     }
 
     #[tokio::test]
@@ -4814,7 +4812,7 @@ mod tests {
                     .unwrap();
                 if let Some(router) = &encoder_router {
                     assert_eq!(
-                        router.is_required(),
+                        router.needs_encoder(),
                         order[..=step].contains(&WorkerType::Prefill),
                         "Prefill consumer policy must be enforced even before Encode discovery"
                     );
@@ -4883,7 +4881,7 @@ mod tests {
                         .ready
                 );
                 assert_eq!(prefill_router.target_endpoint_id(), None);
-                assert!(encoder_router.is_required());
+                assert!(encoder_router.needs_encoder());
                 assert_eq!(encoder_router.target_endpoint_id(), None);
 
                 let removed_group = if index == 0 {
@@ -4905,7 +4903,7 @@ mod tests {
                         .ready
                 );
                 assert_eq!(prefill_router.target_endpoint_id(), Some(expected));
-                assert_eq!(encoder_router.is_required(), index == 0);
+                assert_eq!(encoder_router.needs_encoder(), index == 0);
 
                 let remaining = if index == 0 {
                     format!("{namespace}-Prefill")
@@ -4915,7 +4913,7 @@ mod tests {
                 manager.remove_discovery_group(&remaining).unwrap();
                 assert_eq!(prefill_router.target_endpoint_id(), None);
                 assert_eq!(encoder_router.target_endpoint_id(), None);
-                assert_eq!(encoder_router.is_required(), index == 0);
+                assert_eq!(encoder_router.needs_encoder(), index == 0);
             }
         }
         runtime.shutdown();
