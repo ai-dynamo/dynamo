@@ -66,6 +66,7 @@ pub(super) struct ErgoStreamConfig {
     no_stop_trim: bool,
     starts_in_reasoning: bool,
     parse_tools: bool,
+    streaming: bool,
     separate_reasoning: bool,
     choices: usize,
     tracker: Option<Arc<RequestTracker>>,
@@ -124,6 +125,7 @@ impl ErgoStreamConfig {
                         Some(dynamo_protocols::types::ChatCompletionRequestMessage::Assistant(_))
                     )),
             parse_tools: super::OpenAIPreprocessor::tool_call_parsing_enabled(request),
+            streaming: request.inner.stream.unwrap_or(false),
             separate_reasoning: request
                 .chat_template_args
                 .as_ref()
@@ -230,6 +232,7 @@ impl Choice {
     fn finish(
         &mut self,
         flush_decoder: bool,
+        suppress_unterminated_call: bool,
         out: &mut UnifiedParserOutput,
     ) -> Result<Option<StopTrigger>> {
         let mut trigger = None;
@@ -242,7 +245,18 @@ impl Choice {
         // On a matched stop, queued bytes are deliberately unadmitted. Finishing
         // flushes an incomplete call as ordinary text without decoding its ID.
         self.pending.clear();
-        out.events.extend(self.parser.finish()?.events);
+        // Dynamo's SGLang unary path hides unfinished tool payloads at a length
+        // cutoff. Match that projection using CONTROL-token provenance instead
+        // of reparsing arbitrary JSON in assistant text. Resolve decoder stops
+        // first, and leave the native parser's default EOF policy unchanged.
+        let suppress_call_tail = suppress_unterminated_call
+            && trigger.is_none()
+            && self.parser.has_unterminated_tool_call();
+        out.events
+            .extend(self.parser.finish()?.events.into_iter().filter(|event| {
+                !suppress_call_tail
+                    || !matches!(event, dynamo_parsers_v2::UnifiedParserEvent::Text(_))
+            }));
         self.finished = true;
         Ok(trigger)
     }
@@ -279,7 +293,15 @@ impl Choice {
                 data.finish_reason,
                 Some(FinishReason::Error(_) | FinishReason::Cancelled)
             );
-            let flush_stop = self.finish(stop.is_none() && successful, &mut out)?;
+            let suppress_unterminated_call = !config.streaming
+                && config.parse_tools
+                && stop.is_none()
+                && matches!(data.finish_reason, Some(FinishReason::Length));
+            let flush_stop = self.finish(
+                stop.is_none() && successful,
+                suppress_unterminated_call,
+                &mut out,
+            )?;
             if stop.is_none() {
                 stop = flush_stop;
             }
@@ -349,7 +371,7 @@ where
             for (index, choice) in &mut choices {
                 if !choice.finished {
                     let mut out = UnifiedParserOutput::default();
-                    match choice.finish(true, &mut out) {
+                    match choice.finish(true, false, &mut out) {
                         Ok(_) => yield Annotated::from_data(BackendOutput {
                             index: Some(*index),
                             token_parser_output: Some(Box::new(TokenParserOutput { events: out.events, separate_reasoning: config.separate_reasoning, has_tool_calls: choice.parser.has_tool_calls() })),
@@ -506,6 +528,140 @@ mod tests {
             terminal.stop_reason,
             Some(dynamo_protocols::types::StopReason::String("ox".into()))
         );
+    }
+
+    #[test]
+    fn unary_length_cutoff_hides_only_the_unfinished_tool_tail() {
+        let complete = r#"{"name":"f","arguments":{"x":1}}"#;
+        let incomplete = r#"{"name":"f","arguments":{"x":"cut"#;
+        let tokens = [
+            vec![8],
+            ids("reasoning"),
+            vec![9],
+            ids("before"),
+            vec![10],
+            ids(complete),
+            vec![11],
+            ids("after"),
+            vec![10],
+            ids(incomplete),
+        ]
+        .concat();
+        for streaming in [false, true] {
+            let (config, _) = setup(json!({"stream":streaming}), &[]);
+            for chunk_size in 1..=tokens.len() {
+                let (events, terminal) = process(&config, &tokens, chunk_size);
+                assert_eq!(reasoning(&events), "reasoning");
+                assert_eq!(
+                    text(&events),
+                    if streaming {
+                        format!("beforeafter{incomplete}")
+                    } else {
+                        "beforeafter".into()
+                    },
+                    "stream={streaming}, chunk={chunk_size}"
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(event, UnifiedParserEvent::ToolCall(call) if call.complete))
+                        .count(),
+                    1
+                );
+                assert_eq!(terminal.finish_reason, Some(FinishReason::Length));
+                assert!(terminal.token_parser_output.unwrap().has_tool_calls);
+            }
+        }
+    }
+
+    #[test]
+    fn unary_cutoff_preserves_disabled_closed_and_nonlength_tool_payloads() {
+        let payload = r#"{"name":"f","arguments":{"x":"cut"#;
+        for (extra, tokens, expected) in [
+            (json!({}), ids(payload), payload),
+            (
+                json!({}),
+                [vec![10], ids("not json"), vec![11]].concat(),
+                "not json",
+            ),
+            (
+                json!({"tool_choice":"none"}),
+                [vec![10], ids(payload)].concat(),
+                payload,
+            ),
+        ] {
+            let (config, _) = setup(extra, &[]);
+            for chunk_size in [1, tokens.len()] {
+                let (events, terminal) = process(&config, &tokens, chunk_size);
+                assert_eq!(text(&events), expected);
+                assert_eq!(terminal.finish_reason, Some(FinishReason::Length));
+            }
+        }
+        for reason in [
+            FinishReason::Stop,
+            FinishReason::Cancelled,
+            FinishReason::Error("worker failed".into()),
+        ] {
+            let (config, _) = setup(json!({}), &[]);
+            let mut choice = config.choice().unwrap();
+            let mut output = BackendOutput {
+                token_ids: [vec![10], ids(payload)].concat(),
+                finish_reason: Some(reason.clone()),
+                ..Default::default()
+            };
+            choice.process(&mut output, &config).unwrap();
+            assert_eq!(text(&output.token_parser_output.unwrap().events), payload);
+            assert_eq!(output.finish_reason, Some(reason));
+        }
+    }
+
+    #[tokio::test]
+    async fn unary_cutoff_aggregation_keeps_literal_json_and_hides_framed_tail() {
+        use crate::protocols::openai::{
+            DeltaGeneratorExt, ParsingOptions, chat_completions::aggregator::DeltaAggregator,
+        };
+        use dynamo_runtime::{engine::AsyncEngineContextProvider, pipeline::Context};
+
+        let payload = r#"{"name":"f","arguments":{"x":"cut"#;
+        for framed in [false, true] {
+            let (config, _) = setup(json!({"stream":false}), &[]);
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+                "model":"neutral", "messages":[{"role":"user", "content":"go"}],
+                "tools":[{"type":"function", "function":{"name":"f"}}]
+            }))
+            .unwrap();
+            let tokens = [if framed { vec![10] } else { vec![] }, ids(payload)].concat();
+            let source = futures::stream::iter([Annotated::from_data(BackendOutput {
+                token_ids: tokens,
+                finish_reason: Some(FinishReason::Length),
+                ..Default::default()
+            })]);
+            let outputs: Vec<_> = parse_stream(source, config, Context::new(()).context())
+                .collect()
+                .await;
+            let mut generator = request.response_generator("test".into());
+            let parsed = outputs.into_iter().map(|item| {
+                item.map_data(|data| {
+                    generator
+                        .choice_from_postprocessor(data)
+                        .map_err(|error| error.to_string())
+                })
+            });
+            let response = DeltaAggregator::apply(
+                futures::stream::iter(parsed),
+                ParsingOptions::new(Some("ergo".into()), Some("ergo".into())),
+            )
+            .await
+            .unwrap();
+            let content = match &response.inner.choices[0].message.content {
+                Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(text)) => {
+                    text.as_str()
+                }
+                None => "",
+                Some(_) => panic!("text-only Ergo returned non-text content"),
+            };
+            assert_eq!(content, if framed { "" } else { payload });
+        }
     }
 
     #[tokio::test]

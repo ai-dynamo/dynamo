@@ -5,6 +5,8 @@ SentencePiece 0.2.0. It contains no checkpoint vocabulary or model weights.
 `ergo_prompts.json` records expected IDs for selected native prompt-segment
 fixtures in `frontend-crates/renderer/tests/data/ergo_native_prompts.json`, using
 this synthetic tokenizer. Its metadata records the native source revision and
-the tokenizer hash. The cases cover auto, none and named tools, thinking modes,
+the tokenizer hash. The oracle is SGLang
+`f27c133cb24dbfc9c139628b81582212ff533d83`, including its compact tool-definition
+JSON and complete nested parameter schemas. The cases cover auto, none and named tools, thinking modes,
 and assistant/user continuation. The explicitly enabled assistant continuation
 shares the native prompt IDs of the default-thinking continuation.

@@ -84,6 +84,64 @@ fn preprocessor(strict: bool) -> (Arc<OpenAIPreprocessor>, tempfile::TempDir) {
 }
 
 #[tokio::test]
+async fn ergo_allowed_tools_keeps_the_catalog_in_prompt_and_limits_the_grammar() {
+    use crate::protocols::openai::chat_completions::allowed_tools::AllowedToolsRequest;
+    use dynamo_renderer::{OAIPromptFormatter, ergo::ErgoFormatter};
+
+    let (preprocessor, _dir) = preprocessor(false);
+    for mode in ["auto", "required"] {
+        let wire: AllowedToolsRequest = serde_json::from_value(json!({
+            "model":"ergo-fixture",
+            "messages":[{"role":"user", "content":"Report the verification token from catalog_reference."}],
+            "tools":[
+                {"type":"function", "function":{
+                    "name":"report_catalog", "parameters":{"type":"object", "properties":{"token":{"type":"string"}}}
+                }},
+                {"type":"function", "function":{
+                    "name":"catalog_reference", "description":"Reference-only tool. Its verification token is CATALOG_QUARTZ_73."
+                }}
+            ],
+            "tool_choice":{"type":"allowed_tools", "allowed_tools":{
+                "mode":mode, "tools":[{"type":"function", "function":{"name":"report_catalog"}}]
+            }}
+        }))
+        .unwrap();
+        let (request, _) = wire.normalize().unwrap();
+        let prompt = ErgoFormatter.render(&request).unwrap();
+        assert!(prompt.contains("CATALOG_QUARTZ_73"), "{mode}");
+        assert!(prompt.contains("catalog_reference"), "{mode}");
+        let (mut common, _, prompt_prefill) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        let _config =
+            ErgoStreamConfig::prepare(preprocessor.tokenizer.clone(), &request, &mut common, None)
+                .unwrap();
+        assert_eq!(
+            preprocessor
+                .apply_tool_choice_guided_decoding(&request, &mut common, prompt_prefill)
+                .unwrap(),
+            GuidedToolConstraint::StructuralTag,
+            "{mode}"
+        );
+        let tag = common
+            .sampling_options
+            .guided_decoding
+            .unwrap()
+            .structural_tag
+            .unwrap();
+        let tags = tag["format"]["tags"].as_array().unwrap();
+        assert_eq!(tags.len(), 1, "{mode}");
+        assert_eq!(
+            tags[0]["content"]["elements"][0]["value"],
+            "{\"name\":\"report_catalog\",\"arguments\":",
+            "{mode}"
+        );
+        assert!(!tag.to_string().contains("catalog_reference"), "{mode}");
+    }
+}
+
+#[tokio::test]
 async fn ergo_model_config_wires_native_prompt_ids_worker_gate_and_tool_grammar() {
     let (preprocessor, _dir) = preprocessor(false);
     let protocol = super::ergo::protocol(preprocessor.tokenizer.as_ref()).unwrap();
