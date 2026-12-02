@@ -54,7 +54,6 @@ mm-routing = [
     "dynamo-llm/mm-routing",
     "dynamo-vllm-sidecar/mm-routing",
     "dynamo-sglang-sidecar/mm-routing",
-    "dynamo-trtllm-sidecar/mm-routing",
 ]
 # Enable the native S3 destination for the request-trace sink. Production wheel
 # builds enable this flag in container/templates/wheel_builder.Dockerfile so
@@ -78,8 +77,10 @@ dynamo-frontend-protocols = { path = "../../frontend-protocols" }
 dynamo-model-card = { path = "../../model-card" }
 dynamo-error = { path = "../../error", features = ["http"] }
 dynamo-mocker = { path = "../../mocker" }
+dynamo-mocker-engine = { path = "../../mocker/engine" }
 dynamo-parsers = { version = "=11.0.11" }
 dynamo-backend-common = { path = "../../backend-common" }
+dynamo-fpm = { path = "../../fpm" }
 dynamo-kv-state-agent = { path = "../../kv-state-agent" }
 dynamo-sidecar-common = { path = "../../sidecar/common" }
 # default-features = false: sidecar defaults (mm-routing, jemalloc) must not reach the wheel.
@@ -125,6 +126,7 @@ dynamo-worker-selection = { path = "../../router/worker-selection" }
 dynamo-router-policies = { path = "../../router-plugins/builtin" }
 dynamo-worker-selection-policy-catalog = { path = "../../router-plugins/catalog", optional = true }
 # The replaceable /generate format catalog; custom images point this name at their own.
+dynamo-generate-format = { path = "../../generate-format" }
 dynamo-generate-format-catalog = { path = "../../generate-format-catalog" }
 clap = { version = "4.5", features = ["derive"], optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }

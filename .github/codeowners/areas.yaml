@@ -11,8 +11,7 @@ areas:
   - examples/chat_templates/
   - lib/bindings/python/rust/parsers.rs
   - lib/generate-format-catalog/
-  - lib/llm/src/generate_format.rs
-  - lib/llm/src/generate_format/
+  - lib/generate-format/
   - lib/llm/src/entrypoint.rs
   - lib/llm/src/entrypoint/
   - lib/llm/src/entrypoint/input.rs
@@ -28,7 +27,6 @@ areas:
   - lib/llm/src/http/
   - lib/llm/src/http/service.rs
   - lib/llm/src/http/service/
-  - lib/llm/src/lora.rs
   - lib/discovery/src/lora.rs
   - lib/discovery/src/lora/
   - lib/discovery/src/pipeline.rs
@@ -250,7 +248,6 @@ areas:
   - lib/state-sync/
   - lib/llm/benches/
   - lib/llm/src/bin/
-  - lib/llm/src/common/
   - lib/discovery/
   - lib/model-card/src/local_model/
   - lib/lora/src/huggingface.rs
@@ -837,11 +834,11 @@ shared:
   owners:
   - backend-vllm
   - observability
-- glob: lib/backend-common/src/fpm_publisher.rs
+- glob: lib/fpm/
   owners:
   - runtime
   - observability
-- glob: lib/llm/src/mocker/
+- glob: lib/mocker/engine/
   owners:
   - runtime
   - performance

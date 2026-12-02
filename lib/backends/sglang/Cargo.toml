@@ -11,15 +11,21 @@ homepage.workspace = true
 repository.workspace = true
 description = "Dynamo's SGLang integration: the engine for SGLang's native gRPC server and the SGLang /generate format."
 
+[package.metadata.cargo-machete]
+# dynamo-preprocessor: no source names it; the `mm-routing` feature below forwards to it.
+ignored = ["dynamo-preprocessor"]
+
 [features]
-mm-routing = ["dynamo-llm/mm-routing"]
+mm-routing = ["dynamo-preprocessor/mm-routing"]
 testkit = ["dep:proptest"]
 
 [dependencies]
 dynamo-backend-common = { workspace = true }
 dynamo-error = { workspace = true, features = ["http"] }
 dynamo-frontend-protocols = { workspace = true }
-dynamo-llm = { workspace = true }
+dynamo-generate-format = { workspace = true }
+# For the `mm-routing` forward only: keeps dynamo-sglang-sidecar's feature set unchanged.
+dynamo-preprocessor = { workspace = true }
 dynamo-metrics = { workspace = true }
 dynamo-model-card = { workspace = true }
 dynamo-protocols = { workspace = true }

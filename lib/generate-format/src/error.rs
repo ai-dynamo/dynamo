@@ -37,7 +37,7 @@ impl WorkerError {
     pub fn canonical_invalid_request_message(
         error: &(dyn std::error::Error + 'static),
     ) -> Option<String> {
-        use crate::http::service::error::{Protocol, public_message_for};
+        use dynamo_error::http::{Protocol, public_message_for};
 
         dynamo_error::http::find_canonical_error_in_chain(error)
             .filter(|error| error.class() == dynamo_runtime::error::ErrorClass::InvalidRequest)

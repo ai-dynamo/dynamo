@@ -406,7 +406,6 @@ lib/backend-common/
         kv_publisher/    # KvEventPublisher, WorkerMetricsPublisher, ZMQ listener
                          #   and recovery (see its AGENTS.md); the KV state agent
                          #   is lib/kv-state-agent
-        fpm_publisher.rs # FpmEventRelay / FpmDirectPublisher (forward-pass metrics)
         args.rs          # CommonArgs — shared CLI flags every engine flattens
         disagg.rs        # DisaggregationMode enum + clap value-parser
         error.rs         # Re-exports DynamoError / ErrorType / BackendError

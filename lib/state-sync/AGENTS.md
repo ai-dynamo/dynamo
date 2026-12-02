@@ -4,8 +4,6 @@
 
 ## Rules
 
-- **Layering.** Must not depend on `dynamo-llm`, `dynamo-discovery`, or any crate above them. Callers (router host, `dynamo-discovery`, worker-side publisher in `dynamo-backend-common`, KV state agent in `dynamo-kv-state-agent`, Pool Relay, session affinity, LoRA) pass what this crate needs as arguments, such as the router-mode selectors for the remote indexer.
-- **No re-exports.** Hosts and sidecars import `dynamo_state_sync` directly; `dynamo-llm` does not re-export it.
 - **Worker query boundary.** The router-side recovery client (`indexer/recovery/worker_query.rs`) and shared stream item (`indexer::WorkerKvQueryReply`) stay here; the worker-side query endpoint lives in `dynamo_backend_common::kv_publisher` (`worker_query_endpoint.rs`).
 - **Worker-facing wire vocabulary and compatibility.** This crate also owns the worker-to-router event-plane and runtime-coupled wire contracts shared with state-sync subscribers (`ActiveLoad`, `KV_METRICS_SUBJECT`, `WorkerKvQueryReply`, `MultimodalEmbeddingCacheEvent`, `KvEventSource`, and the `kv_state_agent` discovery vocabulary), so worker publishers and sidecars intentionally link `dynamo-state-sync` rather than adding a separate wire crate. Treat these types and event-plane subjects as cross-process wire contracts under the [N-2 worker/frontend compatibility rules](../llm/AGENTS.md#n-2-worker--frontend-compatibility). Metric names, labels, and event-plane subjects are operational contracts; do not change them in refactors.
 - **Features.** `ckf-diagnostics` gates pull-only worker query health snapshots (forwarded by `dynamo-pool-relay`). `testing` exports test fixtures and test-only handles for the tests of `dynamo-router-host`, `dynamo-discovery`, and `dynamo-pool-relay`; enable it only from `[dev-dependencies]`.
@@ -25,5 +23,4 @@ PR numbers point to worked examples; open one only when you need to see how a ru
 ```bash
 cargo test -p dynamo-state-sync
 cargo clippy --locked --no-deps -p dynamo-state-sync --all-targets --features ckf-diagnostics -- -D warnings
-cargo tree -p dynamo-state-sync | grep dynamo-llm   # must print nothing
 ```

@@ -3,7 +3,7 @@
 
 use axum::http::StatusCode;
 use dynamo_error::{http::SanitizedError, request_was_cancelled, request_was_unavailable};
-use dynamo_llm::generate_format::{ErrorPhase, WorkerError};
+use dynamo_generate_format::{ErrorPhase, WorkerError};
 use dynamo_metrics::request::ErrorType;
 
 pub(super) fn classify(

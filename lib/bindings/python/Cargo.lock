@@ -2169,7 +2169,6 @@ dependencies = [
  "dynamo-kv-events",
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
- "dynamo-mocker",
  "dynamo-model-card",
  "dynamo-protocols 10.0.1",
  "dynamo-rl",
@@ -2178,7 +2177,6 @@ dependencies = [
  "dynamo-scheduler",
  "dynamo-slot-tracker",
  "dynamo-state-sync",
- "dynamo-telemetry",
  "futures",
  "opentelemetry",
  "parking_lot",
@@ -2264,6 +2262,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-fpm"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "dynamo-mocker",
+ "dynamo-runtime",
+ "dynamo-telemetry",
+ "futures",
+ "parking_lot",
+ "rmp-serde",
+ "serde",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "dynamo-frontend-protocols"
 version = "1.8.0"
 dependencies = [
@@ -2308,11 +2324,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-generate-format"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "dynamo-error",
+ "dynamo-frontend-protocols",
+ "dynamo-metrics",
+ "dynamo-runtime",
+ "mime",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dynamo-generate-format-catalog"
 version = "1.8.0"
 dependencies = [
  "anyhow",
- "dynamo-llm",
+ "dynamo-generate-format",
  "dynamo-sglang",
  "dynamo-vllm",
 ]
@@ -2528,13 +2559,13 @@ dependencies = [
  "dynamo-discovery",
  "dynamo-error",
  "dynamo-frontend-protocols",
+ "dynamo-generate-format",
  "dynamo-http-server",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
  "dynamo-kv-router",
  "dynamo-lora",
  "dynamo-metrics",
- "dynamo-mocker",
  "dynamo-model-card",
  "dynamo-preprocessor",
  "dynamo-protocols 10.0.1",
@@ -2686,6 +2717,32 @@ dependencies = [
  "uuid",
  "validator",
  "zip",
+]
+
+[[package]]
+name = "dynamo-mocker-engine"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "dynamo-backend-common",
+ "dynamo-fpm",
+ "dynamo-frontend-protocols",
+ "dynamo-kv-events",
+ "dynamo-mocker",
+ "dynamo-preprocessor",
+ "dynamo-protocols 10.0.1",
+ "dynamo-runtime",
+ "futures",
+ "prometheus",
+ "rand 0.9.4",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2942,7 +2999,9 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-discovery",
  "dynamo-error",
+ "dynamo-fpm",
  "dynamo-frontend-protocols",
+ "dynamo-generate-format",
  "dynamo-generate-format-catalog",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
@@ -2952,6 +3011,7 @@ dependencies = [
  "dynamo-llm",
  "dynamo-lora",
  "dynamo-mocker",
+ "dynamo-mocker-engine",
  "dynamo-model-card",
  "dynamo-parsers",
  "dynamo-pool-relay",
@@ -3242,9 +3302,10 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-error",
  "dynamo-frontend-protocols",
- "dynamo-llm",
+ "dynamo-generate-format",
  "dynamo-metrics",
  "dynamo-model-card",
+ "dynamo-preprocessor",
  "dynamo-protocols 10.0.1",
  "dynamo-runtime",
  "dynamo-sidecar-common",
@@ -3444,7 +3505,6 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-model-card",
- "dynamo-preprocessor",
  "dynamo-runtime",
  "dynamo-sidecar-common",
  "dynamo-state-sync",
@@ -3494,9 +3554,9 @@ dependencies = [
  "dynamo-backend-common",
  "dynamo-error",
  "dynamo-frontend-protocols",
+ "dynamo-generate-format",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
- "dynamo-llm",
  "dynamo-lora",
  "dynamo-metrics",
  "dynamo-model-card",

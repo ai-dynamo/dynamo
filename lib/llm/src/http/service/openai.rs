@@ -9347,7 +9347,7 @@ mod tests {
             .build();
 
         let message =
-            crate::generate_format::WorkerError::canonical_invalid_request_message(&error)
+            dynamo_generate_format::WorkerError::canonical_invalid_request_message(&error)
                 .expect("context overflow is an invalid-request error");
 
         assert!(

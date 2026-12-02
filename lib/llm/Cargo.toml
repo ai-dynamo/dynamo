@@ -40,6 +40,7 @@ required-features = ["request-trace-bench"]
 
 [dependencies]
 dynamo-metrics = { workspace = true }
+dynamo-generate-format = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }
 dynamo-model-card = { workspace = true }
 dynamo-preprocessor = { workspace = true }
@@ -60,7 +61,6 @@ dynamo-scheduler = { workspace = true }
 dynamo-slot-tracker = { workspace = true }
 dynamo-telemetry = { workspace = true }
 dynamo-state-sync = { workspace = true }
-dynamo-mocker = { workspace = true, features = ["zmq-events"] }
 dynamo-rl = { workspace = true }
 dynamo-runtime = { workspace = true }
 dynamo-tokenizers = { workspace = true }
@@ -141,6 +141,7 @@ image = { version = "0.25", features = ["serde"] }
 
 [dev-dependencies]
 dynamo-backend-common = { workspace = true, features = ["testing"] }
+dynamo-generate-format = { workspace = true, features = ["testing"] }
 dynamo-discovery = { workspace = true, features = ["testing"] }
 dynamo-frontend-protocols = { workspace = true, features = ["testing"] }
 dynamo-preprocessor = { workspace = true, features = ["testing"] }
@@ -175,6 +176,8 @@ mockito = "1.7.0"
 dynamo-bench = { path = "../bench", default-features = false, features = [
   "kv-router-stress-support",
 ] }
+# kv_router_bench replays the mocker's load sequences.
+dynamo-mocker = { workspace = true }
 tokio-tungstenite = "0.26"
 
 [[bin]]

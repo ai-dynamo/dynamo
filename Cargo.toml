@@ -22,6 +22,7 @@ members = [
     "lib/data-gen",
     "lib/kv-hashing",
     "lib/mocker",
+    "lib/mocker/engine",
     "lib/kv-events",
     "lib/router/admission",
     "lib/router/kv-hints",
@@ -43,6 +44,7 @@ members = [
     "lib/global-view-receiver",
     "lib/router-plugins/catalog",
     "lib/router-plugins/builtin",
+    "lib/generate-format",
     "lib/generate-format-catalog",
     "lib/backends/sglang",
     "lib/backends/vllm",
@@ -59,6 +61,7 @@ members = [
     "lib/memory",
     "lib/bench",
     "lib/backend-common",
+    "lib/fpm",
     "lib/backend-common/examples/mocker",
     "lib/kv-state-agent",
     "lib/sidecar/common",
@@ -90,6 +93,7 @@ keywords = ["llm", "genai", "inference", "nvidia", "distributed"]
 
 [workspace.dependencies]
 dynamo-router-policies = { path = "lib/router-plugins/builtin", version = "1.8.0" }
+dynamo-generate-format = { path = "lib/generate-format", version = "1.8.0" }
 dynamo-generate-format-catalog = { path = "lib/generate-format-catalog", version = "1.8.0" }
 # Published separately by https://github.com/ai-dynamo/aisimulate.
 aisim-core = { version = "=0.15.0-dev.202611230000000114" }
@@ -131,6 +135,7 @@ dynamo-global-router-store-dynamodb = { path = "lib/global-router-store-dynamodb
 dynamo-http-server = { path = "lib/http-server", version = "1.8.0" }
 dynamo-memory = { path = "lib/memory", version = "1.8.0" }
 dynamo-mocker = { path = "lib/mocker", version = "1.8.0" }
+dynamo-mocker-engine = { path = "lib/mocker/engine", version = "1.8.0" }
 dynamo-kv-router = { path = "lib/router/kv-router", version = "1.8.0" }
 dynamo-router-protocol = { path = "lib/router/protocol", version = "1.8.0" }
 dynamo-scheduler = { path = "lib/router/scheduler", version = "1.8.0" }
@@ -146,6 +151,7 @@ dynamo-parsers = { version = "=11.0.11" }
 #   sparse index: curl https://index.crates.io/dy/na/dynamo-parsers-v2   (one JSON line per release; read the "vers" field)
 dynamo-parsers-v2 = { version = "=0.10.3" }
 dynamo-backend-common = { path = "lib/backend-common", version = "1.8.0" }
+dynamo-fpm = { path = "lib/fpm", version = "1.8.0" }
 dynamo-kv-state-agent = { path = "lib/kv-state-agent", version = "1.8.0" }
 dynamo-sidecar-common = { path = "lib/sidecar/common", version = "1.8.0" }
 

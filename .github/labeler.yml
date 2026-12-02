@@ -59,7 +59,8 @@ frontend:
           - lib/llm/src/grpc/**
           - lib/preprocessor/src/**
           - lib/frontend-protocols/src/**
-          - lib/llm/src/tokenizers.rs
+          - lib/generate-format/**
+          - lib/preprocessor/src/lib.rs
 
 planner:
   - changed-files:

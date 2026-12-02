@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::{entrypoint::EngineConfig, namespace::NamespaceFilter};
+use crate::entrypoint::EngineConfig;
 use dynamo_discovery::{ModelManager, ModelWatcher, engines::StreamingEngineAdapter};
 use dynamo_frontend_protocols::types::{
     Annotated,
@@ -22,6 +22,7 @@ use dynamo_metrics::request::Metrics;
 use dynamo_model_card::{model_card::ModelDeploymentCard, request_template::RequestTemplate};
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_preprocessor::backend::{Backend, ExecutionContext};
+use dynamo_runtime::namespace::NamespaceFilter;
 use dynamo_runtime::{
     DistributedRuntime,
     engine::{AsyncEngineStream, Data},
@@ -156,7 +157,7 @@ pub async fn prepare_engine(
 pub async fn build_pipeline<Req, Resp>(
     card: &ModelDeploymentCard,
     engine: ExecutionContext,
-    tokenizer: crate::tokenizers::Tokenizer,
+    tokenizer: dynamo_tokenizers::Tokenizer,
 ) -> anyhow::Result<Arc<ServiceFrontend<SingleIn<Req>, ManyOut<Annotated<Resp>>>>>
 where
     Req: Data,
@@ -185,7 +186,7 @@ type InputFrontend<Req, Resp> = Arc<ServiceFrontend<SingleIn<Req>, ManyOut<Annot
 pub(crate) fn build_completions_pipeline(
     card: &ModelDeploymentCard,
     engine: ExecutionContext,
-    tokenizer: crate::tokenizers::Tokenizer,
+    tokenizer: dynamo_tokenizers::Tokenizer,
 ) -> anyhow::Result<InputFrontend<NvCreateCompletionRequest, NvCreateCompletionResponse>> {
     let preprocessor = OpenAIPreprocessor::new_for_completions(card.clone(), tokenizer.clone())?;
     link_pipeline(engine, tokenizer, preprocessor)
@@ -193,7 +194,7 @@ pub(crate) fn build_completions_pipeline(
 
 fn link_pipeline<Req, Resp>(
     engine: ExecutionContext,
-    tokenizer: crate::tokenizers::Tokenizer,
+    tokenizer: dynamo_tokenizers::Tokenizer,
     preprocessor: Arc<OpenAIPreprocessor>,
 ) -> anyhow::Result<InputFrontend<Req, Resp>>
 where

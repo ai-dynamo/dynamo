@@ -1,3 +1,7 @@
+# lib/llm
+
+`dynamo-llm` is the Dynamo frontend crate: it owns the OpenAI, Anthropic, System One, and `/generate` HTTP routes (`http`), the KServe gRPC service (`grpc`), the engine/input entrypoints (`entrypoint`), and the frontend serving-load publisher (`frontend_load`).
+
 # Protocol Field Handling
 
 Before changing request or response fields, validation, preprocessing, backend translation, or
