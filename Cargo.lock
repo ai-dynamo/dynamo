@@ -4253,7 +4253,6 @@ dependencies = [
  "dynamo-frontend-protocols",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
- "dynamo-llm",
  "dynamo-model-card",
  "dynamo-preprocessor",
  "dynamo-router-protocol",

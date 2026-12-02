@@ -13,18 +13,19 @@ description = "Dynamo's TensorRT-LLM integration: the engine for TensorRT-LLM's 
 
 [package.metadata.cargo-machete]
 # prost, prost-types: referenced by protobuf code generated into OUT_DIR.
-# dynamo-llm: no source names it since the KV event publisher moved to
-# dynamo-backend-common; the `mm-routing` feature below still forwards to it.
-ignored = ["prost", "prost-types", "dynamo-llm"]
+# dynamo-preprocessor: optional and unnamed in source; only the `mm-routing`
+# feature below pulls it in, so the shared sidecar build keeps exact multimodal
+# KV routing in its SBOM.
+ignored = ["prost", "prost-types", "dynamo-preprocessor"]
 
 [features]
-mm-routing = ["dynamo-llm/mm-routing"]
+mm-routing = ["dep:dynamo-preprocessor", "dynamo-preprocessor/mm-routing"]
 
 [dependencies]
 dynamo-backend-common = { workspace = true }
 dynamo-sidecar-common = { workspace = true }
 dynamo-kv-events = { workspace = true }
-dynamo-llm = { workspace = true }
+dynamo-preprocessor = { workspace = true, optional = true }
 dynamo-state-sync = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }
 dynamo-model-card = { workspace = true }
