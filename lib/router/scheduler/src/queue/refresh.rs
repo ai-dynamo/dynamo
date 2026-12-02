@@ -8,7 +8,7 @@ use super::*;
 /// Scheduler work that arrives during an optional overlap refresh.
 #[allow(clippy::large_enum_variant)]
 enum RefreshEvent {
-    ClassTimer,
+    DueTime,
     Capacity,
     Command(AdmissionCommand),
 }
@@ -41,7 +41,7 @@ impl<
     RF: OverlapScoresRefresh + Send + Sync + 'static,
 > SchedulerQueueActor<P, C, Sel, RF>
 {
-    /// Runs the optional overlap refresh of an extracted candidate while class timers, capacity
+    /// Runs the optional overlap refresh of an extracted candidate while due times, capacity
     /// wakes, and commands are handled, each in a new actor turn. A command applied here is
     /// answered at once; the drain it calls for is the one that resumes. The candidate has left
     /// its class queue, so class expiry no longer covers it: the refresh races its own due time.
@@ -69,7 +69,7 @@ impl<
         let capacity_updates = Arc::clone(&self.capacity_updates);
         let due_at = queued.due_at;
         loop {
-            let timer = self.class_timers.next_deadline();
+            let expiry = self.pending.next_expiry();
             let response = &mut queued.request.resp_tx;
             let event = tokio::select! {
                 biased;
@@ -87,10 +87,10 @@ impl<
                     }
                 }, if due_at.is_some() => return RefreshEnd::DueTimePassed,
                 _ = async {
-                    if let Some(timer) = timer {
-                        tokio::time::sleep_until(timer).await;
+                    if let Some(expiry) = expiry {
+                        tokio::time::sleep_until(expiry).await;
                     }
-                }, if timer.is_some() => RefreshEvent::ClassTimer,
+                }, if expiry.is_some() => RefreshEvent::DueTime,
                 _ = capacity_updates.notified() => RefreshEvent::Capacity,
                 command = self.commands.next() => match command {
                     Some(command) => RefreshEvent::Command(command),
@@ -99,7 +99,7 @@ impl<
             };
             self.turn_prepared.begin_turn();
             match event {
-                RefreshEvent::ClassTimer => {
+                RefreshEvent::DueTime => {
                     self.expire_due_classes(Instant::now());
                 }
                 RefreshEvent::Capacity => {
