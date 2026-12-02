@@ -138,9 +138,9 @@ mod tests {
         time::Duration,
     };
 
-    use crate::local_model::runtime_config::ModelRuntimeConfig;
     use async_trait::async_trait;
     use dynamo_kv_router::config::KvRouterConfig;
+    use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
     use dynamo_runtime::{
         DistributedRuntime, Runtime,
         component::Instance,
@@ -160,13 +160,13 @@ mod tests {
     use super::*;
     use crate::{
         discovery::ModelManager,
-        kv_router::prefill_router::PrefillBinding,
-        kv_router::{KvRouter, RouterLoadSource, RoutingHost, RoutingLoadContext},
-        protocols::common::{
-            FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest,
-        },
+        kv_router::{KvRouter, RoutingHost, prefill_router::PrefillBinding},
         worker_type::WorkerType,
     };
+    use dynamo_frontend_protocols::worker::{
+        FinishReason, llm_backend::LLMEngineOutput, preprocessor::PreprocessedRequest,
+    };
+    use dynamo_state_sync::load::{RouterLoadSource, RoutingLoadContext};
 
     type LlmResponse = dynamo_runtime::protocols::annotated::Annotated<LLMEngineOutput>;
 
@@ -331,7 +331,7 @@ mod tests {
         let load_context = RoutingLoadContext::start(
             client.clone(),
             RouterLoadSource::Prefill,
-            crate::discovery::LoadThresholdHandle::new(Default::default()),
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
             &client.endpoint.drt().child_token(),
             None,
         )
@@ -631,7 +631,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_class_decode_refusal_stops_pending_prefill() {
         use super::super::handoff::PrefillTask;
-        use crate::protocols::response_merge::PrefillNeed;
+        use dynamo_frontend_protocols::response_merge::PrefillNeed;
         use dynamo_runtime::engine::AsyncEngineContextProvider;
         use dynamo_runtime::error::{DynamoError, ErrorType};
         use dynamo_runtime::pipeline::context::Controller;
