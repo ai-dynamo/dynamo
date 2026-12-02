@@ -18,15 +18,12 @@ use super::frontend_extension::{
     FrontendExtensionContext, FrontendRouteExtension, FrontendRouteSet,
 };
 use super::metrics;
-use super::metrics::{
-    register_frontend_metrics_start_time_metric, register_lora_allocation_metrics,
-    register_model_ready_metric,
-};
+use super::metrics::{register_frontend_metrics_start_time_metric, register_model_ready_metric};
 use super::worker_metrics::register_worker_metrics;
-use crate::discovery::ModelManager;
-use crate::kv_router::metrics::{RoutingOverheadMetrics, register_router_queue_metrics};
 use anyhow::Result;
 use derive_builder::Builder;
+use dynamo_discovery::ModelManager;
+use dynamo_discovery::lora::register_lora_allocation_metrics;
 use dynamo_http_server::lifecycle::{
     InflightPermit, ServiceObserver, ServiceStage, echo_request_id_header, track_inflight_response,
 };
@@ -35,6 +32,7 @@ use dynamo_metrics::request::Metrics;
 use dynamo_model_card::endpoint_type::EndpointType;
 use dynamo_model_card::reasoning_field::ReasoningField;
 use dynamo_model_card::request_template::RequestTemplate;
+use dynamo_router_host::metrics::{RoutingOverheadMetrics, register_router_queue_metrics};
 use dynamo_runtime::DistributedRuntime;
 use dynamo_runtime::config::env_is_truthy;
 use dynamo_runtime::config::environment_names::llm as env_llm;
@@ -599,7 +597,7 @@ impl State {
     /// Check the model's local HTTP routes independently of process readiness.
     /// Tensor-only models have no HTTP inference route. Every HTTP engine
     /// registered for this model must have its corresponding route enabled.
-    pub(crate) fn model_http_routes_ready(&self, model: &crate::discovery::Model) -> bool {
+    pub(crate) fn model_http_routes_ready(&self, model: &dynamo_discovery::Model) -> bool {
         let routes = [
             (model.has_chat_engine(), EndpointType::Chat),
             (
@@ -1054,7 +1052,7 @@ impl HttpService {
     }
 
     fn start_frontend_load_publisher(&self, cancel_token: &CancellationToken) {
-        if !crate::pool_relay::serving_load_publishing_enabled() {
+        if !dynamo_state_sync::load::serving_load_publishing_enabled() {
             return;
         }
         let Some(target) = &self.frontend_load_target else {
@@ -1213,8 +1211,8 @@ pub(super) static HTTP_SVC_SYSTEMONE_PATH_ENV: &str = "DYN_HTTP_SVC_SYSTEMONE_PA
 /// Resolve legacy backend switches once; readiness and routing use the same formats.
 fn configured_generate_routes(
     enable_engine_apis: bool,
-) -> Result<Vec<(String, crate::generate_format::SharedFormat)>> {
-    use crate::generate_format::{named, selected};
+) -> Result<Vec<(String, dynamo_generate_format::SharedFormat)>> {
+    use dynamo_generate_format::{named, selected};
     resolve_generate_routes(
         [
             (
@@ -1242,8 +1240,8 @@ fn configured_generate_routes(
 }
 
 fn resolve_generate_routes(
-    entries: impl IntoIterator<Item = (Result<crate::generate_format::SharedFormat>, String)>,
-) -> Result<Vec<(String, crate::generate_format::SharedFormat)>> {
+    entries: impl IntoIterator<Item = (Result<dynamo_generate_format::SharedFormat>, String)>,
+) -> Result<Vec<(String, dynamo_generate_format::SharedFormat)>> {
     let mut routes = Vec::new();
     for (format, path) in entries {
         validate_generate_route_path(&path)?;
@@ -1695,7 +1693,7 @@ impl HttpServiceConfigBuilder {
         state: Arc<State>,
         request_template: &Option<RequestTemplate>,
         enable_anthropic_endpoints: bool,
-        generate_routes: Vec<(String, crate::generate_format::SharedFormat)>,
+        generate_routes: Vec<(String, dynamo_generate_format::SharedFormat)>,
         systemone_enabled: bool,
         enable_batch_endpoints: bool,
     ) -> Result<Vec<(EndpointType, Vec<RouteDoc>, axum::Router)>> {
@@ -2132,10 +2130,10 @@ mod tests {
         );
 
         let mut card = dynamo_model_card::model_card::ModelDeploymentCard::default();
-        card.worker_type = Some(crate::worker_type::WorkerType::Aggregated);
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
         card.needs = Vec::new();
         let mut workers =
-            crate::discovery::WorkerSet::new("test-ns".to_string(), "worker".to_string(), card);
+            dynamo_discovery::WorkerSet::new("test-ns".to_string(), "worker".to_string(), card);
         let (members, receiver) = tokio::sync::watch::channel::<Vec<u64>>(vec![]);
         workers.set_instance_watcher(receiver);
         state
@@ -2166,8 +2164,8 @@ mod tests {
             .add_chat_completions_model(
                 model_name,
                 "worker",
-                Arc::new(crate::engines::StreamingEngineAdapter::new(
-                    crate::engines::make_echo_engine(),
+                Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
+                    dynamo_discovery::engines::make_echo_engine(),
                 )),
             )
             .unwrap();
@@ -2241,8 +2239,8 @@ mod tests {
             .add_chat_completions_model(
                 "http-model",
                 "worker",
-                Arc::new(crate::engines::StreamingEngineAdapter::new(
-                    crate::engines::make_echo_engine(),
+                Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
+                    dynamo_discovery::engines::make_echo_engine(),
                 )),
             )
             .unwrap();
@@ -2315,7 +2313,7 @@ mod tests {
 
     // These tests own route readiness, not either backend's wire format.
     fn install_readiness_formats() {
-        crate::generate_format::test_formats::install();
+        dynamo_generate_format::test_formats::install();
     }
 
     #[tokio::test]
@@ -3465,8 +3463,8 @@ mod tests {
 
     fn make_chat_engine()
     -> dynamo_frontend_protocols::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine{
-        Arc::new(crate::engines::StreamingEngineAdapter::new(
-            crate::engines::make_echo_engine(),
+        Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
+            dynamo_discovery::engines::make_echo_engine(),
         ))
     }
 
@@ -3923,8 +3921,8 @@ mod tests {
                     .add_chat_completions_model(
                         "decision-model",
                         "chat-worker",
-                        Arc::new(crate::engines::StreamingEngineAdapter::new(
-                            crate::engines::make_echo_engine(),
+                        Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
+                            dynamo_discovery::engines::make_echo_engine(),
                         )),
                     )
                     .unwrap();
@@ -4127,7 +4125,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn systemone_does_not_bypass_disabled_public_generate_route() {
-        crate::generate_format::test_formats::install();
+        dynamo_generate_format::test_formats::install();
         let mut api = FrontendApiConfig::default();
         api.set_systemone_enabled(true);
         let service = HttpService::builder()
@@ -4181,7 +4179,7 @@ mod tests {
         install_readiness_formats();
         let error = resolve_generate_routes(["vllm", "sglang"].map(|name| {
             (
-                crate::generate_format::named(name),
+                dynamo_generate_format::named(name),
                 "/native/shared".to_string(),
             )
         }))

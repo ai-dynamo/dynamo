@@ -7,13 +7,12 @@ use dynamo_error::http::{
 use dynamo_runtime::error::ErrorClass;
 
 use super::DispatchError;
-use dynamo_metrics::request;
 
 pub(super) fn classify(cause: &(dyn std::error::Error + 'static)) -> DispatchError {
-    if request::request_was_cancelled(cause) {
+    if dynamo_error::request_was_cancelled(cause) {
         return DispatchError::cancelled();
     }
-    if request::request_was_rejected(cause) {
+    if dynamo_error::request_was_rejected(cause) {
         return DispatchError {
             status: overload_status_code(),
             public_message: "SGLang scoring worker capacity is exhausted",

@@ -6,7 +6,6 @@ use dynamo_runtime::metrics::prometheus_names::{
     frontend_service, name_prefix, sanitize_frontend_prometheus_prefix,
 };
 use prometheus::{
-    IntGaugeVec, Opts,
     core::{Collector, Desc},
     proto::{Gauge, LabelPair, Metric, MetricFamily, MetricType},
 };
@@ -16,7 +15,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::discovery::ModelManager;
+use dynamo_discovery::ModelManager;
 use dynamo_frontend_protocols::{
     annotations::{ANNOTATION_LLM_METRICS, LLMMetricAnnotation},
     openai::chat_completions::NvCreateChatCompletionStreamResponse,
@@ -136,119 +135,6 @@ pub fn register_model_ready_metric(
     registry.register(Box::new(ModelReadyCollector::new(manager, metrics_prefix)?))
 }
 
-// ---------------------------------------------------------------------------
-// LoRA allocation metrics (updated by LoraController each tick)
-// ---------------------------------------------------------------------------
-
-pub static LORA_REPLICA_FACTOR_GAUGE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    IntGaugeVec::new(
-        Opts::new(
-            format!("dynamo_frontend_{}", frontend_service::LORA_REPLICA_FACTOR),
-            "Number of replicas allocated for a LoRA adapter",
-        ),
-        &["endpoint", "lora"],
-    )
-    .expect("Failed to create lora_replica_factor gauge")
-});
-
-pub static LORA_IS_ACTIVE_GAUGE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    IntGaugeVec::new(
-        Opts::new(
-            format!("dynamo_frontend_{}", frontend_service::LORA_IS_ACTIVE),
-            "Whether a LoRA adapter is active (1) or inactive (0)",
-        ),
-        &["endpoint", "lora"],
-    )
-    .expect("Failed to create lora_is_active gauge")
-});
-
-pub static LORA_RAW_ARRIVAL_COUNT_GAUGE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    IntGaugeVec::new(
-        Opts::new(
-            format!(
-                "dynamo_frontend_{}",
-                frontend_service::LORA_RAW_ARRIVAL_COUNT
-            ),
-            "Raw arrival count (windowed rate counter) for a LoRA adapter",
-        ),
-        &["endpoint", "lora"],
-    )
-    .expect("Failed to create lora_raw_arrival_count gauge")
-});
-
-pub static LORA_ESTIMATED_LOAD_GAUGE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    IntGaugeVec::new(
-        Opts::new(
-            format!("dynamo_frontend_{}", frontend_service::LORA_ESTIMATED_LOAD),
-            "Estimated load (windowed request count) for a LoRA adapter",
-        ),
-        &["endpoint", "lora"],
-    )
-    .expect("Failed to create lora_estimated_load gauge")
-});
-
-pub static LORA_ACTIVE_REQUESTS_GAUGE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    IntGaugeVec::new(
-        Opts::new(
-            format!("dynamo_frontend_{}", frontend_service::LORA_ACTIVE_REQUESTS),
-            "Number of in-flight requests for a LoRA adapter",
-        ),
-        &["endpoint", "lora"],
-    )
-    .expect("Failed to create lora_active_requests gauge")
-});
-
-pub static LORA_CHURN_LOADS_GAUGE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    IntGaugeVec::new(
-        Opts::new(
-            format!(
-                "dynamo_frontend_{}",
-                frontend_service::LORA_CHURN_LOADS_TOTAL
-            ),
-            "Total LoRA loads (new placements) this tick",
-        ),
-        &["endpoint"],
-    )
-    .expect("Failed to create lora_churn_loads gauge")
-});
-
-pub static LORA_CHURN_UNLOADS_GAUGE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    IntGaugeVec::new(
-        Opts::new(
-            format!(
-                "dynamo_frontend_{}",
-                frontend_service::LORA_CHURN_UNLOADS_TOTAL
-            ),
-            "Total LoRA unloads (removed placements) this tick",
-        ),
-        &["endpoint"],
-    )
-    .expect("Failed to create lora_churn_unloads gauge")
-});
-
-pub static LORA_OVERFLOW_COUNT_GAUGE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    IntGaugeVec::new(
-        Opts::new(
-            format!("dynamo_frontend_{}", frontend_service::LORA_OVERFLOW_COUNT),
-            "MCF solver overflow count (unplaceable replicas)",
-        ),
-        &["endpoint"],
-    )
-    .expect("Failed to create lora_overflow_count gauge")
-});
-
-pub fn register_lora_allocation_metrics(registry: &Registry) -> Result<(), prometheus::Error> {
-    registry.register(Box::new(LORA_REPLICA_FACTOR_GAUGE.clone()))?;
-    registry.register(Box::new(LORA_IS_ACTIVE_GAUGE.clone()))?;
-    registry.register(Box::new(LORA_RAW_ARRIVAL_COUNT_GAUGE.clone()))?;
-    registry.register(Box::new(LORA_ESTIMATED_LOAD_GAUGE.clone()))?;
-    registry.register(Box::new(LORA_ACTIVE_REQUESTS_GAUGE.clone()))?;
-    registry.register(Box::new(LORA_CHURN_LOADS_GAUGE.clone()))?;
-    registry.register(Box::new(LORA_CHURN_UNLOADS_GAUGE.clone()))?;
-    registry.register(Box::new(LORA_OVERFLOW_COUNT_GAUGE.clone()))?;
-    Ok(())
-}
-
 struct ModelServingLoadCollector {
     manager: Arc<ModelManager>,
     metrics: ServingLoadCollector,
@@ -327,6 +213,56 @@ pub fn process_response_and_observe_metrics<T>(
     }
 }
 
+fn completion_finish_reason_str(
+    reason: dynamo_protocols::types::CompletionFinishReason,
+) -> &'static str {
+    match reason {
+        dynamo_protocols::types::CompletionFinishReason::Stop => "stop",
+        dynamo_protocols::types::CompletionFinishReason::Length => "length",
+        dynamo_protocols::types::CompletionFinishReason::ContentFilter => "content_filter",
+    }
+}
+
+pub fn observe_completion_finish_reason(
+    annotated: &dynamo_runtime::protocols::annotated::Annotated<
+        dynamo_frontend_protocols::openai::completions::NvCreateCompletionResponse,
+    >,
+    response_collector: &mut ResponseMetricCollector,
+) {
+    if let Some(reason) = annotated.data.as_ref().and_then(|data| {
+        data.inner
+            .choices
+            .iter()
+            .find_map(|choice| choice.finish_reason)
+    }) {
+        response_collector.observe_finish_reason(completion_finish_reason_str(reason));
+    }
+}
+
+fn chat_finish_reason_str(reason: dynamo_protocols::types::FinishReason) -> &'static str {
+    match reason {
+        dynamo_protocols::types::FinishReason::Stop => "stop",
+        dynamo_protocols::types::FinishReason::Length => "length",
+        dynamo_protocols::types::FinishReason::ToolCalls => "tool_calls",
+        dynamo_protocols::types::FinishReason::ContentFilter => "content_filter",
+        dynamo_protocols::types::FinishReason::FunctionCall => "function_call",
+    }
+}
+
+fn observe_chat_finish_reason(
+    data: &NvCreateChatCompletionStreamResponse,
+    response_collector: &mut ResponseMetricCollector,
+) {
+    if let Some(reason) = data
+        .inner
+        .choices
+        .iter()
+        .find_map(|choice| choice.finish_reason)
+    {
+        response_collector.observe_finish_reason(chat_finish_reason_str(reason));
+    }
+}
+
 /// Process streaming metrics for chat-derived responses.
 ///
 /// The typed metrics field is the hot path. Annotation parsing remains as a compatibility
@@ -336,15 +272,14 @@ pub fn process_chat_response_and_observe_metrics(
     response_collector: &mut ResponseMetricCollector,
     http_queue_guard: &mut Option<HttpQueueGuard>,
 ) {
-    if let Some(metrics) = annotated
-        .data
-        .as_ref()
-        .and_then(|data| data.llm_metrics.as_ref())
-    {
-        observe_llm_metrics(metrics, response_collector, http_queue_guard);
-    } else {
-        process_response_and_observe_metrics(annotated, response_collector, http_queue_guard);
+    if let Some(data) = annotated.data.as_ref() {
+        observe_chat_finish_reason(data, response_collector);
+        if let Some(metrics) = data.llm_metrics.as_ref() {
+            observe_llm_metrics(metrics, response_collector, http_queue_guard);
+            return;
+        }
     }
+    process_response_and_observe_metrics(annotated, response_collector, http_queue_guard);
 }
 
 /// Event converter wrapper for streaming responses
@@ -510,6 +445,9 @@ pub fn process_chat_response_using_event_converter_and_observe_metrics(
     reasoning_field: ReasoningField,
 ) -> Result<Option<Event>, axum::Error> {
     let mut annotated = annotated.0;
+    if let Some(data) = annotated.data.as_ref() {
+        observe_chat_finish_reason(data, response_collector);
+    }
     if let Some(data) = annotated.data.as_mut() {
         data.tool_call_completion.clear();
         data.model_eos.clear();
@@ -562,7 +500,7 @@ pub(crate) fn router(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discovery::UNKNOWN_METRIC_MODEL;
+    use dynamo_discovery::UNKNOWN_METRIC_MODEL;
     use dynamo_metrics::request::*;
     use std::time::Duration;
     const STATE_AWAITING_FIRST_TOKEN: &str = "awaiting_first_token";
@@ -642,17 +580,19 @@ mod tests {
         assert_eq!(model_ready_value(&registry, "test-model"), None);
 
         let mut card = ModelDeploymentCard::default();
-        card.worker_type = Some(crate::worker_type::WorkerType::Aggregated);
-        let mut worker_set = crate::discovery::WorkerSet::new(
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+        let mut worker_set = dynamo_discovery::WorkerSet::new(
             "watched".to_string(),
             "watched-mdc".to_string(),
             card,
         );
         let (worker_tx, worker_rx) = tokio::sync::watch::channel(Vec::new());
         worker_set.set_instance_watcher(worker_rx);
-        worker_set.chat_engine = Some(Arc::new(crate::engines::StreamingEngineAdapter::new(
-            crate::engines::make_echo_engine(),
-        )));
+        worker_set.set_chat_engine(Arc::new(
+            dynamo_discovery::engines::StreamingEngineAdapter::new(
+                dynamo_discovery::engines::make_echo_engine(),
+            ),
+        ));
         assert!(manager.add_worker_set("test-model", "watched", worker_set));
         assert_eq!(model_ready_value(&registry, "test-model"), Some(0.0));
         assert!(!load_ready());
@@ -728,17 +668,19 @@ mod tests {
         register_model_ready_metric(&registry, manager.clone(), None).unwrap();
 
         let mut card = ModelDeploymentCard::default();
-        card.worker_type = Some(crate::worker_type::WorkerType::Aggregated);
-        let mut worker_set = crate::discovery::WorkerSet::new(
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+        let mut worker_set = dynamo_discovery::WorkerSet::new(
             "watched".to_string(),
             "watched-mdc".to_string(),
             card,
         );
         let (worker_tx, worker_rx) = tokio::sync::watch::channel(Vec::new());
         worker_set.set_instance_watcher(worker_rx);
-        worker_set.chat_engine = Some(Arc::new(crate::engines::StreamingEngineAdapter::new(
-            crate::engines::make_echo_engine(),
-        )));
+        worker_set.set_chat_engine(Arc::new(
+            dynamo_discovery::engines::StreamingEngineAdapter::new(
+                dynamo_discovery::engines::make_echo_engine(),
+            ),
+        ));
         let worker_set = Arc::new(worker_set);
 
         // `register_alias` refuses a name that is already a live primary, so it must
@@ -766,6 +708,125 @@ mod tests {
     /// force_nonempty_content deferral, both produce them), so it observes their
     /// metrics explicitly before discarding. This pins the helper it calls: an
     /// empty delta carrying `llm_metrics` must still count.
+    #[test]
+    fn test_chat_metrics_records_finish_reason_without_new_prometheus_series() {
+        use dynamo_protocols::types::{
+            ChatChoiceStream, ChatCompletionStreamResponseDelta,
+            CreateChatCompletionStreamResponse, FinishReason,
+        };
+
+        let metrics = Arc::new(Metrics::new());
+        let registry = prometheus::Registry::new();
+        metrics.register(&registry).unwrap();
+        let inflight = metrics.clone().create_inflight_guard(
+            "test-model",
+            Endpoint::ChatCompletions,
+            true,
+            "req-finish-reason",
+        );
+        let mut collector = inflight.response_collector();
+        let mut queue_guard = None;
+
+        for (reason, expected) in [
+            (FinishReason::Length, "length"),
+            (FinishReason::Stop, "stop"),
+        ] {
+            #[allow(deprecated)]
+            let choice = ChatChoiceStream {
+                index: 0,
+                delta: ChatCompletionStreamResponseDelta {
+                    role: None,
+                    content: None,
+                    tool_calls: None,
+                    function_call: None,
+                    refusal: None,
+                    reasoning_content: None,
+                },
+                finish_reason: Some(reason),
+                logprobs: None,
+            };
+            let data = NvCreateChatCompletionStreamResponse {
+                message_boundary: None,
+                inner: CreateChatCompletionStreamResponse {
+                    id: "test".to_string(),
+                    choices: vec![choice],
+                    created: 0,
+                    model: "test-model".to_string(),
+                    system_fingerprint: None,
+                    object: "chat.completion.chunk".to_string(),
+                    usage: None,
+                    service_tier: None,
+                },
+                nvext: None,
+                prompt_logprobs: None,
+                llm_metrics: None,
+                tool_call_completion: Vec::new(),
+                model_eos: Vec::new(),
+            };
+            let annotated = dynamo_runtime::protocols::annotated::Annotated::from_data(data);
+            process_chat_response_and_observe_metrics(&annotated, &mut collector, &mut queue_guard);
+            assert_eq!(
+                inflight.request_metrics().finish_reason().as_deref(),
+                Some(expected)
+            );
+        }
+
+        let inflight_stream = metrics.create_inflight_guard(
+            "test-model",
+            Endpoint::ChatCompletions,
+            true,
+            "req-finish-reason-stream",
+        );
+        let mut stream_collector = inflight_stream.response_collector();
+        let mut stream_queue_guard = None;
+        #[allow(deprecated)]
+        let stream_choice = ChatChoiceStream {
+            index: 0,
+            delta: ChatCompletionStreamResponseDelta {
+                role: None,
+                content: None,
+                tool_calls: None,
+                function_call: None,
+                refusal: None,
+                reasoning_content: None,
+            },
+            finish_reason: Some(FinishReason::Length),
+            logprobs: None,
+        };
+        let stream_data = NvCreateChatCompletionStreamResponse {
+            message_boundary: None,
+            inner: CreateChatCompletionStreamResponse {
+                id: "test-stream".to_string(),
+                choices: vec![stream_choice],
+                created: 0,
+                model: "test-model".to_string(),
+                system_fingerprint: None,
+                object: "chat.completion.chunk".to_string(),
+                usage: None,
+                service_tier: None,
+            },
+            nvext: None,
+            prompt_logprobs: None,
+            llm_metrics: None,
+            tool_call_completion: Vec::new(),
+            model_eos: Vec::new(),
+        };
+        let event = process_chat_response_using_event_converter_and_observe_metrics(
+            EventConverter::from(dynamo_runtime::protocols::annotated::Annotated::from_data(
+                stream_data,
+            )),
+            &mut stream_collector,
+            &mut stream_queue_guard,
+            ReasoningField::ReasoningContent,
+        )
+        .expect("SSE conversion should succeed");
+        assert!(event.is_some());
+        assert_eq!(
+            inflight_stream.request_metrics().finish_reason().as_deref(),
+            Some("length")
+        );
+    }
+
     #[test]
     fn test_empty_delta_with_metrics_is_still_counted() {
         use dynamo_frontend_protocols::annotations::LLMMetricAnnotation;
@@ -902,8 +963,8 @@ mod tests {
             .add_chat_completions_model(
                 "registered-model",
                 "checksum",
-                Arc::new(crate::engines::StreamingEngineAdapter::new(
-                    crate::engines::make_echo_engine(),
+                Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
+                    dynamo_discovery::engines::make_echo_engine(),
                 )),
             )
             .unwrap();
@@ -1655,8 +1716,6 @@ mod tests {
         use super::*;
         use crate::http::service::openai::check_for_backend_error;
         use crate::http::service::service_v2::BackendErrorCheck;
-        use crate::preprocessor::OpenAIPreprocessor;
-        use crate::request_trace::payload_stream::scan_aggregate_with_future;
         use dynamo_frontend_protocols::annotations::ANNOTATION_PAYLOAD_USAGE;
         use dynamo_frontend_protocols::openai::ParsingOptions;
         use dynamo_frontend_protocols::openai::chat_completions::aggregator::ChatCompletionAggregator;
@@ -1665,7 +1724,9 @@ mod tests {
         };
         use dynamo_frontend_protocols::types::Annotated;
         use dynamo_frontend_protocols::worker::llm_backend::{BackendOutput, FinishReason};
+        use dynamo_preprocessor::OpenAIPreprocessor;
         use dynamo_runtime::engine::AsyncEngineContext;
+        use dynamo_telemetry::request_trace::payload_stream::scan_aggregate_with_future;
         use futures::{Stream, StreamExt};
 
         const MODEL: &str = "test-model";
@@ -1794,7 +1855,9 @@ mod tests {
         ) -> (
             (Registry, Result<NvCreateChatCompletionResponse, Rejected>),
             (Registry, Result<NvCreateChatCompletionResponse, Rejected>),
-            impl std::future::Future<Output = crate::request_trace::payload_stream::PayloadOutcome>,
+            impl std::future::Future<
+                Output = dynamo_telemetry::request_trace::payload_stream::PayloadOutcome,
+            >,
         ) {
             let plain = observe_and_aggregate(preprocessed(false, outputs.clone())).await;
             let (captured, future) = scan_aggregate_with_future(
