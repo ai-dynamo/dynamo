@@ -26,7 +26,8 @@ use dynamo_http_server::metrics::request_deadline_exceeded;
 pub(super) type PrefillOutput = Option<Box<serde_json::Value>>;
 
 /// Bounds the wait for stopped decode to end after a prefill failure. The
-/// routing host's stream ends as soon as it sees the stop.
+/// routing host's stream ends as soon as it sees the stop. Past this bound the
+/// failure is returned anyway, and a retry may still find decode's booking.
 const DECODE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Dropping the observer detaches the task: client disconnects must not abort a
@@ -109,7 +110,8 @@ impl PrefillTask {
     }
 
     /// Observe prefill failures both during decode dispatch and while streaming.
-    /// A failure while decode streams stops decode and waits for it to end first.
+    /// A failure while decode streams stops decode and waits up to
+    /// `DECODE_DRAIN_TIMEOUT` for it to end before returning the failure.
     /// Successful decode terminals wait only for required prefill metadata.
     /// After success, drain decode and await prefill cleanup; late failures are logged.
     /// `output` sends prefill's output into the stream as soon as prefill
@@ -179,7 +181,6 @@ impl PrefillTask {
                     Err(error) => {
                         request_context.stop_generating();
                         stream_context.stop_generating();
-                        // An ended stream must not be polled again.
                         if !decode_ended {
                             drain_stopped_decode(&mut response).await;
                         }
@@ -278,12 +279,15 @@ impl PrefillTask {
     }
 }
 
-/// Wait for stopped decode to end before a prefill failure reaches the caller.
+/// Wait up to `DECODE_DRAIN_TIMEOUT` for stopped decode to end before a prefill
+/// failure reaches the caller.
 ///
 /// Decode's routing host releases decode's booking and classifier lifecycle,
-/// both keyed by the request ID, only when its stream ends. Migration retries a
-/// prefill failure under the same request ID and keeps this stream until that
-/// retry dispatches, so decode must end first or the retry collides with it.
+/// both keyed by the request ID, when its stream ends, and waits until the
+/// scheduler has released the booking; dropping the stream only queues that
+/// release. Migration retries a prefill failure under the same request ID and
+/// keeps this stream until that retry dispatches, so decode must end first or
+/// the retry collides with it.
 async fn drain_stopped_decode(response: &mut ManyOut<Annotated<LLMEngineOutput>>) {
     let drained = tokio::time::timeout(DECODE_DRAIN_TIMEOUT, async {
         while response.next().await.is_some() {}

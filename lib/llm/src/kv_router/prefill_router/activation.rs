@@ -1420,9 +1420,14 @@ mod tests {
     }
 
     /// Remote prefill followed by decode, as the pipeline below `Migration`.
+    /// Records each attempt's dispatch error.
     struct PrefillThenDecode {
         router: Arc<PrefillRouter>,
-        decode: Arc<UnreachableDecodeHost>,
+        decode: dynamo_runtime::pipeline::ServerStreamingEngine<
+            PreprocessedRequest,
+            Annotated<LLMEngineOutput>,
+        >,
+        errors: std::sync::Mutex<Vec<String>>,
     }
 
     #[async_trait::async_trait]
@@ -1437,7 +1442,11 @@ mod tests {
             &self,
             request: SingleIn<PreprocessedRequest>,
         ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
-            self.router.generate(request, self.decode.clone()).await
+            let result = self.router.generate(request, self.decode.clone()).await;
+            if let Err(error) = &result {
+                self.errors.lock().unwrap().push(format!("{error:#}"));
+            }
+            result
         }
     }
 
@@ -1460,6 +1469,7 @@ mod tests {
         > = Arc::new(PrefillThenDecode {
             router: router.clone(),
             decode: Arc::new(decode),
+            errors: Default::default(),
         });
         let request = dynamo_runtime::pipeline::Context::with_id_and_metadata(
             request(),
@@ -1756,38 +1766,9 @@ mod tests {
         }
     }
 
-    /// Leaves every request unchanged.
     struct PassThroughClassifier;
 
     impl dynamo_kv_router::plugins::request_classifier::RequestClassifier for PassThroughClassifier {}
-
-    /// Remote prefill, then the KV-routed decode hop, as the pipeline below
-    /// `Migration`. Records each attempt's dispatch error.
-    struct PrefillThenRoutedDecode {
-        router: Arc<PrefillRouter>,
-        decode: Arc<RoutingHost>,
-        errors: std::sync::Mutex<Vec<String>>,
-    }
-
-    #[async_trait::async_trait]
-    impl
-        AsyncEngine<
-            SingleIn<PreprocessedRequest>,
-            ManyOut<Annotated<LLMEngineOutput>>,
-            anyhow::Error,
-        > for PrefillThenRoutedDecode
-    {
-        async fn generate(
-            &self,
-            request: SingleIn<PreprocessedRequest>,
-        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
-            let result = self.router.generate(request, self.decode.clone()).await;
-            if let Err(error) = &result {
-                self.errors.lock().unwrap().push(format!("{error:#}"));
-            }
-            result
-        }
-    }
 
     /// On the bootstrap path decode runs while prefill finishes. Prefill fails
     /// with a migratable error after decode streamed `decode_tokens`, and
@@ -1942,7 +1923,7 @@ mod tests {
         let decode_endpoint = frontend_workers.endpoint("decode");
         let decode_client = decode_endpoint.client().await.unwrap();
         tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(5),
             decode_client
                 .instance_avail_watcher()
                 .wait_for(|ids| ids.len() == decode_workers.len()),
@@ -1996,7 +1977,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let pipeline = Arc::new(PrefillThenRoutedDecode {
+        let pipeline = Arc::new(PrefillThenDecode {
             router: router.clone(),
             decode,
             errors: Default::default(),
@@ -2016,7 +1997,7 @@ mod tests {
             uuid::Uuid::new_v4().to_string(),
             Default::default(),
         );
-        let result = tokio::time::timeout(Duration::from_secs(20), async {
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
             // Returns once decode's dispatch returns, while prefill still runs.
             let mut response = migration.generate(request, next).await?;
             let mut tokens = Vec::new();
@@ -2084,6 +2065,8 @@ mod tests {
                 .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
                 .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
                 .kill_on_drop(true);
+            // Longer than both scenarios' own deadlines (20 s each), so a hang
+            // fails inside the child, whose output shows where it stopped.
             let output = tokio::time::timeout(Duration::from_secs(60), child.output())
                 .await
                 .unwrap()
