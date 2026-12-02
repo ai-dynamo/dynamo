@@ -115,6 +115,29 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	alphaDecodeRoles := alphaPrefillRoles.DeepCopy()
 	alphaDecodeRoles.Spec.Services[dgdAdmissionWorkerName].SubComponentType = "decode"
 
+	t.Log("Prepare a legacy Alpha EPP config and its Beta update view")
+	legacyAlphaEPP := alphaDGDForAdmission(func(dgd *nvidiacomv1alpha1.DynamoGraphDeployment) {
+		worker := dgd.Spec.Services[dgdAdmissionWorkerName]
+		worker.ComponentType = consts.ComponentTypeEPP
+		worker.Replicas = new(int32(1))
+		worker.RuntimeVersionOverride = ""
+		worker.ExtraPodSpec.MainContainer.Image = legacyEPPImage140
+		worker.EPPConfig = &nvidiacomv1alpha1.EPPConfig{
+			ConfigMapRef: &corev1.ConfigMapKeySelector{Name: "epp-config"},
+			Config: &apixv1alpha1.EndpointPickerConfig{
+				Plugins:            []apixv1alpha1.PluginSpec{},
+				SchedulingProfiles: []apixv1alpha1.SchedulingProfile{},
+			},
+		}
+	})
+	legacyBetaEPP := &nvidiacomv1beta1.DynamoGraphDeployment{}
+	if err := legacyAlphaEPP.ConvertTo(legacyBetaEPP); err != nil {
+		t.Fatalf("convert legacy EPP graph to Beta: %v", err)
+	}
+	legacyBetaEPP.SetGroupVersionKind(nvidiacomv1beta1.DynamoGraphDeploymentGVK)
+	repairedBetaEPP := legacyBetaEPP.DeepCopy()
+	betaWorkerComponent(repairedBetaEPP).EPPConfig.Config = nil
+
 	tests := []dgdAdmissionTestCase{
 		{name: "vLLM multi-GPU snapshot failover is admitted", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 			enableBetaContainerDiscovery(dgd)
@@ -666,6 +689,32 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				worker.ExtraPodSpec.MainContainer.Image = customRuntimeImage
 				dgd.Labels = map[string]string{"updated": "true"}
 			}),
+		},
+		{
+			name:               "beta label update preserves an unchanged legacy alpha EPP config",
+			seedWithoutWebhook: true,
+			oldDeployment:      legacyAlphaEPP,
+			deployment:         dgdAdmissionWithLabel(t, legacyBetaEPP),
+			wantWarnings:       []string{`spec.components[0].eppConfig: Invalid value: "object": exactly one of configMapRef or config must be specified`},
+		},
+		{
+			name:               "alpha label update still rejects an invalid EPP config",
+			seedWithoutWebhook: true,
+			oldDeployment:      legacyAlphaEPP,
+			deployment:         dgdAdmissionWithLabel(t, legacyAlphaEPP),
+			wantWebhookErrs:    []string{"spec.services[worker].eppConfig: Forbidden: exactly one of configMapRef or config is required"},
+		},
+		{
+			name:          "beta update rejects a newly invalid EPP config",
+			oldDeployment: repairedBetaEPP,
+			deployment:    legacyBetaEPP,
+			wantCELErr:    "spec.components[0].eppConfig: Invalid value: exactly one of configMapRef or config must be specified",
+		},
+		{
+			name:               "beta update repairs an invalid legacy alpha EPP config",
+			seedWithoutWebhook: true,
+			oldDeployment:      legacyAlphaEPP,
+			deployment:         repairedBetaEPP,
 		},
 		{
 			name: "existing v1beta1 DGD with a 1.4 Go EPP remains editable after operator upgrade",

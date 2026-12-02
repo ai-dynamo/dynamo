@@ -338,7 +338,11 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 	}
 	// Conversion preserves the config-map reference for every source version.
 	if spec.EPPConfig != nil {
-		allErrs = append(allErrs, v.validateEPPConfig(spec.EPPConfig, options.sourcePath.Child("eppConfig"))...)
+		var oldConfig *nvidiacomv1beta1.EPPConfig
+		if options.oldComponent != nil {
+			oldConfig = options.oldComponent.EPPConfig
+		}
+		allErrs = append(allErrs, v.validateEPPConfig(spec.EPPConfig, oldConfig, options.sourcePath.Child("eppConfig"))...)
 	}
 
 	if spec.FrontendSidecar != nil {
@@ -867,12 +871,18 @@ func (v *sharedValidation) validateComponentRoleSpec(
 }
 
 // validateEPPConfig validates converted Go-EPP settings for every source version.
-// The shared check also covers Alpha requests, which do not run Beta CEL.
+// Beta updates ratchet unchanged configs; Alpha requests enforce their shape.
 // config and fldPath must not be nil.
+// oldConfig is nil on create or when the component previously had no EPP config.
 func (v *sharedValidation) validateEPPConfig(
 	config *nvidiacomv1beta1.EPPConfig,
+	oldConfig *nvidiacomv1beta1.EPPConfig,
 	fldPath *field.Path,
 ) field.ErrorList {
+	if v.runtimeVersionSource == runtimeVersionSourceV1Beta1 && apiequality.Semantic.DeepEqual(config, oldConfig) {
+		return nil
+	}
+
 	allErrs := field.ErrorList{}
 	if (config.ConfigMapRef == nil) == (config.Config == nil) {
 		allErrs = append(allErrs, field.Forbidden(fldPath, "exactly one of configMapRef or config is required"))
