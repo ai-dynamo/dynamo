@@ -413,6 +413,7 @@ class Client:
         ) -> int:
         """
         Wait for exactly one instance whose MDC runtime_data contains the given string value.
+        An instance that is discovered but unready counts, unlike for wait_for_instances.
         """
         ...
 
@@ -425,7 +426,8 @@ class Client:
         ) -> List[int]:
         """
         Wait until at least min_count instances have MDC runtime_data containing the
-        given string value, and return their sorted instance IDs.
+        given string value, and return their sorted instance IDs. An instance that is
+        discovered but unready counts, unlike for wait_for_instances.
         """
         ...
 

@@ -618,7 +618,12 @@ mod tests {
             .component("workers")
             .unwrap()
             .endpoint("generate");
-        let client = endpoint.client().await.unwrap();
+        // No periodic reconciliation. It republishes the routable instances every interval, so
+        // a deadline that restarts on each publication would also outlast the three minutes.
+        let client = endpoint
+            .client_with_inhibited_duration(Duration::ZERO)
+            .await
+            .unwrap();
         endpoint.register_endpoint_instance().await.unwrap();
         let first_worker = client.wait_for_routable_instances().await.unwrap()[0].id();
 

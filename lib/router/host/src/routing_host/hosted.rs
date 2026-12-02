@@ -143,6 +143,24 @@ impl RoutingHost {
         let budget = CleanupBudget::default();
         let staged_kv = StagedKv::for_request(request.content());
         check_candidate_policy(request.content(), self.candidate_policy.is_some())?;
+        // A request reaches the worker it names, or fails. A worker that local fault detection
+        // has inhibited is still in discovery, so the request is refused as one the caller can
+        // retry. The check runs before adapter selection, which sees only the live workers and
+        // would report the named one as unable to serve the adapter. An ID that discovery does
+        // not list is rejected below. A session's hard binding is not the caller's choice of a
+        // worker, and it keeps its worker.
+        if let Some(pin) = explicit
+            && self.inner.client.is_instance_discovered(pin.worker_id)
+        {
+            self.inner
+                .ensure_dispatchable(pin.worker_id)
+                .map_err(|error| {
+                    DynamoError::builder()
+                        .error_type(ErrorType::CannotConnect)
+                        .message(error.to_string())
+                        .build()
+                })?;
+        }
         // An unready worker takes only the request that names it. That request's candidates come
         // from the dispatchable instances, and the named worker is free unless it is overloaded
         // itself: the free set that automatic routing reads leaves unready workers out. Every
@@ -212,19 +230,6 @@ impl RoutingHost {
             )
         } else {
             self.validate_explicit_worker(request.content(), phase)?;
-            // Direct sends to the worker the caller names and to no other. A worker that local
-            // fault detection has inhibited is refused like one that has left. A session's
-            // hard binding is not the caller's choice of a worker, and it keeps its worker.
-            if is_direct && let Some(pin) = explicit {
-                self.inner
-                    .ensure_dispatchable(pin.worker_id)
-                    .map_err(|error| {
-                        DynamoError::builder()
-                            .error_type(ErrorType::CannotConnect)
-                            .message(error.to_string())
-                            .build()
-                    })?;
-            }
             self.select_with_session_affinity(&request, phase, is_query_only, &budget, |target| {
                 let pinned_target = explicit.or(match self.session_affinity_mode {
                     SessionAffinityMode::Hard => target,

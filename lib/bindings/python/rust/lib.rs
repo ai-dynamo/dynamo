@@ -2196,8 +2196,9 @@ impl Client {
         })
     }
 
-    /// Wait for exactly one ready endpoint instance whose MDC runtime_data contains
-    /// the requested JSON string value.
+    /// Wait for exactly one discovered endpoint instance whose MDC runtime_data contains
+    /// the requested JSON string value. An unready instance counts, unlike for
+    /// `wait_for_instances`.
     #[pyo3(signature = (key, value, timeout_s=None))]
     fn wait_for_instance_by_runtime_data<'p>(
         &self,
@@ -2269,8 +2270,9 @@ impl Client {
         })
     }
 
-    /// Wait until at least `min_count` ready endpoint instances have MDC runtime_data
-    /// containing the requested JSON string value; returns their sorted worker ids.
+    /// Wait until at least `min_count` discovered endpoint instances have MDC runtime_data
+    /// containing the requested JSON string value; returns their sorted worker ids. An
+    /// unready instance counts, unlike for `wait_for_instances`.
     #[pyo3(signature = (key, value, min_count, timeout_s=None))]
     fn wait_for_instances_by_runtime_data<'p>(
         &self,

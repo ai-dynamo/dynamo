@@ -390,6 +390,26 @@ impl RoutingInstances {
         )
     }
 
+    /// Apply a discovery update. An update that leaves the discovered IDs unchanged, such as
+    /// an instance turning ready, keeps an instance that `report_instance_down` removed out of
+    /// the dispatchable IDs: the periodic reconciliation restores it. A change in membership
+    /// restores every instance.
+    fn update_discovered(&self, mut discovered_ids: Vec<u64>, unready_ids: Vec<u64>) -> Self {
+        discovered_ids.sort_unstable();
+        discovered_ids.dedup();
+        if discovered_ids != *self.discovered_ids {
+            return self.reconcile_discovered(discovered_ids, unready_ids);
+        }
+        Self::from_parts(
+            discovered_ids,
+            self.dispatchable_ids.to_vec(),
+            unready_ids,
+            self.monitor_overloaded_ids.clone(),
+            self.request_overload_deadlines.clone(),
+            self.availability_initialized,
+        )
+    }
+
     fn report_instance_down(&self, instance_id: u64) -> Self {
         self.with_dispatchable(
             self.dispatchable_ids
@@ -663,6 +683,17 @@ impl RoutingInstancesState {
     ) -> Arc<RoutingInstances> {
         self.update(
             move |current| current.reconcile_discovered(discovered_ids, unready_ids),
+            true,
+        )
+    }
+
+    fn update_discovered(
+        &self,
+        discovered_ids: Vec<u64>,
+        unready_ids: Vec<u64>,
+    ) -> Arc<RoutingInstances> {
+        self.update(
+            move |current| current.update_discovered(discovered_ids, unready_ids),
             true,
         )
     }
@@ -1098,10 +1129,10 @@ impl Client {
 
     /// Monitor the key-value instance source and update instance_avail.
     ///
-    /// This function also performs periodic reconciliation: if `instance_source` hasn't
-    /// changed for `reconcile_interval`, we reset `instance_avail` to match
-    /// `instance_source`. This ensures instances removed via `report_instance_down`
-    /// are eventually restored even if the discovery source doesn't emit updates.
+    /// This function also performs periodic reconciliation: every `reconcile_interval`, we
+    /// reset `instance_avail` to match `instance_source`. This ensures instances removed via
+    /// `report_instance_down` are restored. A discovery update restores them earlier only
+    /// when it changes the membership: an instance that turns ready or unready does not.
     ///
     /// The spawned task runs until `cancel_token` cancels. A caller that wants
     /// this task to outlive nothing shorter than the process should pass
@@ -1119,10 +1150,21 @@ impl Client {
         let endpoint_id = self.endpoint.id();
         tokio::task::spawn(async move {
             let mut rx = instance_source.as_ref().clone();
+            // The first pass and each periodic reconciliation restore the instances that
+            // `report_instance_down` removed. A discovery update in between restores them only
+            // when it changes the membership. The timer runs across those updates, so frequent
+            // ones cannot postpone the reconciliation.
+            let mut restore_inhibited = true;
+            let periodic_reconcile = tokio::time::sleep(reconcile_interval);
+            tokio::pin!(periodic_reconcile);
             while !cancel_token.is_cancelled() {
                 let (instance_ids, unready_ids) = instance_and_unready_ids(&rx.borrow_and_update());
 
-                let snapshot = routing_instances.reconcile_discovered(instance_ids, unready_ids);
+                let snapshot = if std::mem::take(&mut restore_inhibited) {
+                    routing_instances.reconcile_discovered(instance_ids, unready_ids)
+                } else {
+                    routing_instances.update_discovered(instance_ids, unready_ids)
+                };
 
                 // Clean up stale occupancy counters for instances that no longer exist.
                 if prune_shared_occupancy {
@@ -1151,10 +1193,12 @@ impl Client {
                             cancel_token.cancel();
                         }
                     }
-                    _ = tokio::time::sleep(reconcile_interval), if !reconcile_interval.is_zero() => {
+                    _ = &mut periodic_reconcile, if !reconcile_interval.is_zero() => {
                         tracing::trace!(
                             "monitor_instance_source: periodic reconciliation for endpoint={endpoint_id}",
                         );
+                        restore_inhibited = true;
+                        periodic_reconcile.set(tokio::time::sleep(reconcile_interval));
                     }
                 }
             }
@@ -2656,6 +2700,71 @@ mod tests {
         assert_eq!(client.instance_ids_avail(), vec![1, 2]);
         assert_eq!(client.instance_ids_free(), vec![1, 2]);
         assert!(!client.is_instance_unready(2));
+
+        rt.shutdown();
+    }
+
+    /// An instance that turns ready or unready reaches the routing monitor as a discovery
+    /// update with the same instances. An instance that local fault detection has inhibited
+    /// stays out through such updates, however often they arrive, until the periodic
+    /// reconciliation restores it.
+    #[tokio::test]
+    async fn a_readiness_update_keeps_an_inhibited_instance_out() {
+        const TEST_RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
+
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("test_readiness_update_keeps_inhibition".to_string())
+            .unwrap()
+            .component("test_component".to_string())
+            .unwrap()
+            .endpoint("test_endpoint".to_string());
+        let mut unready = endpoint_instance(&endpoint, 2);
+        unready.ready = false;
+        let (source_tx, source_rx) =
+            tokio::sync::watch::channel(vec![endpoint_instance(&endpoint, 1), unready]);
+        let source =
+            EndpointDiscoverySource::new(source_rx.clone(), CancellationToken::new().drop_guard());
+        let (routing, available) = RoutingInstancesState::new(vec![1, 2], vec![2]);
+        let client = Client {
+            endpoint,
+            endpoint_discovery_source: Arc::new(source),
+            instance_source: Arc::new(source_rx),
+            routing_instances: Arc::new(routing),
+            instance_avail_owner: Arc::new(available),
+            reconcile_interval: TEST_RECONCILE_INTERVAL,
+        };
+        client.monitor_instance_source_with_cancellation(CancellationToken::new(), false);
+        // The monitor restores every instance on its first pass, so let it run first.
+        tokio::task::yield_now().await;
+
+        client.report_instance_down(1);
+        assert_eq!(client.instance_ids_dispatchable(), vec![2]);
+
+        // Instance 2 turns ready.
+        let mut routable = client.instance_avail_watcher();
+        source_tx.send_modify(|instances| instances[1].ready = true);
+        wait_for_watch_state(&mut routable, |ids| ids.contains(&2)).await;
+        assert_eq!(
+            client.instance_ids_dispatchable(),
+            vec![2],
+            "a readiness update restored the inhibited instance"
+        );
+        assert_eq!(client.instance_ids_avail(), vec![2]);
+
+        // Readiness keeps changing, four times per reconciliation interval. Time is paused, so
+        // each sleep runs the timers that are due in it.
+        tokio::time::pause();
+        for _ in 0..8 {
+            tokio::time::sleep(TEST_RECONCILE_INTERVAL / 4).await;
+            source_tx.send_modify(|instances| instances[1].ready = !instances[1].ready);
+        }
+        tokio::time::resume();
+        wait_for_watch_state(&mut routable, |ids| ids.contains(&1)).await;
+        assert_eq!(client.instance_ids_dispatchable(), vec![1, 2]);
 
         rt.shutdown();
     }

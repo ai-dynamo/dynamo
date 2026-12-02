@@ -1617,6 +1617,20 @@ async fn lora_request_naming_an_unready_worker_reaches_only_that_worker() {
             match_error_chain(error.as_ref(), &[ErrorType::ResourceExhausted], &[]),
             "{case}: {error:#}"
         );
+
+        // Local fault detection has inhibited the unready worker, which discovery still lists:
+        // the caller can retry, so the request is not rejected as a bad one.
+        client.set_overloaded_instances(&[]);
+        client.report_instance_down(UNREADY_WORKER);
+        assert!(client.is_instance_discovered(UNREADY_WORKER));
+        let error = match host.generate(lora_request(Some(UNREADY_WORKER))).await {
+            Err(error) => error,
+            Ok(_) => panic!("{case}: a request was sent to an inhibited worker"),
+        };
+        assert!(
+            match_error_chain(error.as_ref(), &[ErrorType::CannotConnect], &[]),
+            "{case}: {error:#}"
+        );
         assert_eq!(dispatch.worker_ids.lock().unwrap().len(), 8, "{case}");
         drop(host);
     }
@@ -1719,6 +1733,17 @@ async fn legacy_lora_request_naming_a_worker_is_never_answered_by_another() {
         "overloaded",
     );
     client.set_overloaded_instances(&[]);
+
+    // Local fault detection has inhibited the named worker, which discovery still lists and
+    // which has the adapter: the caller can retry, so the request is not rejected as a bad one.
+    client.report_instance_down(named);
+    assert!(client.is_instance_discovered(named));
+    rejected(
+        host.generate(lora_request(Some(named))).await,
+        ErrorType::CannotConnect,
+        "inhibited",
+    );
+    client.override_discovered_instances_with_unready(vec![named, other], vec![]);
 
     // The named worker has left discovery.
     source_tx.send_modify(|instances| instances.retain(|instance| instance.instance_id == other));
