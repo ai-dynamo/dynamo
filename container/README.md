@@ -12,7 +12,7 @@ The NVIDIA Dynamo project uses containerized development and deployment to maint
 
 ### Core Components
 
-- **`render.py`** - A render script used to generate Dockerfiles for AI inference frameworks (vLLM, TensorRT-LLM, SGLang) and the frontend image. The generated Dockerfile includes the needed multi-stage steps for development vs production configurations.
+- **`render.py`** - A render script used to generate Dockerfiles for AI inference frameworks (vLLM, TensorRT-LLM, SGLang, Triton Inference Server) and the frontend image. The generated Dockerfile includes the needed multi-stage steps for development vs production configurations.
 
 - **`run.sh`** - A container runtime manager that launches Docker containers with proper GPU access, volume mounts, and environment configurations. It supports different development workflows from root-based legacy setups to user-based development environments.
 
@@ -34,11 +34,10 @@ Below is a summary of the general file structure for the framework Dockerfile st
 |  /usr/local/cargo/ | Installed via rustup-init (→ wheel_builder, dev) |
 |  /usr/local/cuda/ | Inherited from BASE_IMAGE (→ wheel_builder, runtime) |
 | **STAGE: wheel_builder** | **FROM quay.io/pypa/manylinux_2_28_${ARCH_ALT}** |
-|  /usr/local/ucx/ | Built from source (→ runtime)
-|  /opt/nvidia/nvda_nixl/ | Built from source (→ runtime)
-|  /opt/nvidia/nvda_nixl/lib64/ | Built from source (→ runtime)
-|  /opt/dynamo/target/ | Cargo build output (→ runtime)
 |  /opt/dynamo/dist/*.whl | Built wheels (→ runtime)
+| **STAGE: nixl_builder** (XPU and CPU only) | **FROM wheel_builder_base** |
+|  /usr/local/ucx/ | Built from source (→ runtime)
+|  /opt/intel/intel_nixl/ (XPU), /opt/nvidia/nvda_nixl/ (CPU) | Built from source (→ runtime)
 |  /opt/dynamo/dist/nixl/ | Built nixl wheels (→ runtime)
 | **STAGE: runtime** | **FROM ${RUNTIME_IMAGE} (multi-arch upstream runtime image)** |
 |  /usr/bin/nats-server | COPY from dynamo_base |
@@ -243,12 +242,19 @@ container/render.py --framework=vllm --target=local-dev --output-short-filename
 docker build --build-arg USER_UID=$(id -u) --build-arg USER_GID=$(id -g) -f container/rendered.Dockerfile -t dynamo:latest-vllm-local-dev .
 
 # Build TensorRT-LLM runtime image called dynamo:latest-trtllm-runtime
-container/render.py --framework=trtllm --target=runtime --output-short-filename --cuda-version=13.1
+container/render.py --framework=trtllm --target=runtime --output-short-filename --cuda-version=13.4
 docker build -t dynamo:latest-trtllm-runtime -f container/rendered.Dockerfile .
 
 # Build SGLang runtime image for Intel XPU (instead of the default CUDA device)
 container/render.py --framework=sglang --device=xpu --target=runtime
 docker build -t dynamo:latest-sglang-xpu-runtime -f container/sglang-runtime-xpu-amd64-rendered.Dockerfile .
+
+# Build Triton runtime image (prebuilt Dynamo wheels from PyPI on the upstream
+# Triton release image). --network=host lets the build reach PyPI.
+# The Triton release is selected with --build-arg RUNTIME_IMAGE_TAG=<tag>
+# (defaults to 26.11-py3); pick any nvcr.io/nvidia/tritonserver:<tag>.
+container/render.py --framework=triton --target=runtime --output-short-filename
+docker build --network=host --build-arg RUNTIME_IMAGE_TAG=26.11-py3 -t dynamo:latest-triton-runtime -f container/rendered.Dockerfile .
 ```
 
 The `--device` flag selects the accelerator backend. It defaults to `cuda`; pass `--device=xpu`
@@ -472,13 +478,10 @@ container/run.sh --image dynamo:latest-sglang-xpu-local-dev --device=xpu \
 
 # From this point forward, commands run inside the container started in step 2.
 
-# 3. Editable install of dynamo into the SGLang conda env
+# 3. Editable install of dynamo into the upstream SGLang venv at /opt/venv
 # (local-dev images intentionally skip the dynamo wheel install; see
 #  container/templates/dev.Dockerfile -> "The editable install must be done at runtime")
-# The conda env at /opt/miniforge3/envs/sglang is root-owned, so chown it once
-# to the dynamo user (the image grants NOPASSWD sudo) before installing.
-sudo chown -R dynamo:0 /opt/miniforge3/envs/sglang
-cargo build --locked --features dynamo-llm/block-manager --workspace
+cargo build --locked --workspace
 # 3a. ai_dynamo_runtime (Rust bindings: dynamo._core)
 # Add `--features request-trace-s3` to enable the S3 request-trace sink
 # (DYN_REQUEST_TRACE_SINKS=s3); it is off by default to keep the local build lean.
@@ -541,7 +544,7 @@ nats-server -js &
 etcd --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://0.0.0.0:2379 --data-dir /tmp/etcd &
 
 # 4. Compile code
-cargo build --locked --features dynamo-llm/block-manager --workspace
+cargo build --locked --workspace
 # Add `--features request-trace-s3` to enable the S3 request-trace sink
 # (DYN_REQUEST_TRACE_SINKS=s3); it is off by default to keep the local build lean.
 cd lib/bindings/python && maturin develop --uv && cd -
@@ -570,4 +573,3 @@ DYN_SYSTEM_PORT=8081 python -m dynamo.trtllm --model Qwen/Qwen3-0.6B --free-gpu-
 - **vLLM**: `--gpu-memory-utilization 0.20` (use 20% GPU memory), `--enforce-eager` (disable CUDA graphs), `--no-enable-prefix-caching` (save memory), `--max-num-seqs 64` (max concurrent sequences)
 - **SGLang**: `--mem-fraction-static 0.20` (20% GPU memory for static allocation), `--max-running-requests 64` (max concurrent requests)
 - **TensorRT-LLM**: `--free-gpu-memory-fraction 0.20` (reserve 20% GPU memory), `--max-num-tokens 8192` (max tokens in batch), `--max-batch-size 64` (max batch size)
-

@@ -3,18 +3,18 @@
 
 use anyhow::Error;
 use async_stream::stream;
-use dynamo_llm::{
-    discovery::UNKNOWN_METRIC_MODEL,
-    http::service::{metrics::Endpoint, service_v2::HttpService},
-    model_card::ModelDeploymentCard,
-    preprocessor::LLMMetricAnnotation,
-    protocols::{
-        Annotated,
-        openai::chat_completions::{
-            NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
-        },
+use dynamo_discovery::UNKNOWN_METRIC_MODEL;
+use dynamo_frontend_protocols::annotations::LLMMetricAnnotation;
+use dynamo_frontend_protocols::{
+    Annotated,
+    openai::chat_completions::{
+        NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
     },
+    openai::completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
 };
+use dynamo_llm::http::service::service_v2::HttpService;
+use dynamo_metrics::request::Endpoint;
+use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_runtime::metrics::prometheus_names::frontend_service::METRICS_PREFIX_ENV;
 use dynamo_runtime::{
     CancellationToken,
@@ -152,6 +152,133 @@ impl
                 }
                 yield annotated;
             }
+        };
+
+        Ok(ResponseStream::new(Box::pin(stream), ctx))
+    }
+}
+
+/// Engine for pinning the non-streaming handler's observation order. It emits
+/// a data-less `llm_metrics` frame first, then holds the content chunk back
+/// until the test opens `gate`, so the test can read what the collector has
+/// observed while that frame sits in the backend-error preflight buffer.
+struct MockGatedMetricsEngine {
+    gate: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl
+    AsyncEngine<
+        SingleIn<NvCreateChatCompletionRequest>,
+        ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>,
+        Error,
+    > for MockGatedMetricsEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateChatCompletionRequest>,
+    ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
+        let (request, context) = request.transfer(());
+        let ctx = context.context();
+        let mut generator = request.response_generator(ctx.id().to_string());
+        let gate = Arc::clone(&self.gate);
+
+        let stream = stream! {
+            // Leading data-less metrics frame, as legacy engines emit and as the
+            // preflight buffers until the first data-bearing event.
+            let leading = LLMMetricAnnotation {
+                input_tokens: 5,
+                output_tokens: 1,
+                chunk_tokens: 1,
+                ..Default::default()
+            };
+            yield leading
+                .to_annotation::<NvCreateChatCompletionStreamResponse>()
+                .expect("metrics serialize");
+
+            // Hold the first data-bearing chunk until the test opens the gate.
+            gate.notified().await;
+
+            let output = generator.create_choice(
+                0,
+                Some("gated".to_string()),
+                Some(dynamo_protocols::types::FinishReason::Stop),
+                None,
+            );
+            let mut annotated = Annotated::from_data(output);
+            let metrics = LLMMetricAnnotation {
+                input_tokens: 5,
+                output_tokens: 2,
+                chunk_tokens: 1,
+                ..Default::default()
+            };
+            let ann = metrics
+                .to_annotation::<NvCreateChatCompletionStreamResponse>()
+                .expect("metrics serialize");
+            annotated.event = ann.event;
+            annotated.comment = ann.comment;
+            yield annotated;
+        };
+
+        Ok(ResponseStream::new(Box::pin(stream), ctx))
+    }
+}
+
+/// The completions-shaped twin of [`MockGatedMetricsEngine`]: same leading
+/// frame, same gate, so `/v1/completions` pins the same observation order.
+struct MockGatedCompletionsEngine {
+    gate: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl
+    AsyncEngine<
+        SingleIn<NvCreateCompletionRequest>,
+        ManyOut<Annotated<NvCreateCompletionResponse>>,
+        Error,
+    > for MockGatedCompletionsEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateCompletionRequest>,
+    ) -> Result<ManyOut<Annotated<NvCreateCompletionResponse>>, Error> {
+        let (request, context) = request.transfer(());
+        let ctx = context.context();
+        let generator = request.response_generator(ctx.id().to_string());
+        let gate = Arc::clone(&self.gate);
+
+        let stream = stream! {
+            let leading = LLMMetricAnnotation {
+                input_tokens: 5,
+                output_tokens: 1,
+                chunk_tokens: 1,
+                ..Default::default()
+            };
+            yield leading
+                .to_annotation::<NvCreateCompletionResponse>()
+                .expect("metrics serialize");
+
+            gate.notified().await;
+
+            let output = generator.create_choice(
+                0,
+                Some("gated".to_string()),
+                Some(dynamo_protocols::types::CompletionFinishReason::Stop),
+                None,
+            );
+            let mut annotated = Annotated::from_data(output);
+            let metrics = LLMMetricAnnotation {
+                input_tokens: 5,
+                output_tokens: 2,
+                chunk_tokens: 1,
+                ..Default::default()
+            };
+            let ann = metrics
+                .to_annotation::<NvCreateCompletionResponse>()
+                .expect("metrics serialize");
+            annotated.event = ann.event;
+            annotated.comment = ann.comment;
+            yield annotated;
         };
 
         Ok(ResponseStream::new(Box::pin(stream), ctx))
@@ -609,16 +736,465 @@ async fn test_unknown_model_uses_sentinel_label() {
     .await;
 }
 
+/// #11349: a non-streaming handler must observe metrics before the
+/// backend-error preflight. The preflight buffers leading data-less
+/// annotation frames until the first data-bearing event, so an observer
+/// placed after it would stamp TTFT with release time rather than arrival
+/// time. The engine holds its first data chunk behind a gate; TTFT must
+/// already be exposed on `/metrics` while the gate is closed. With the
+/// observer after the preflight the frame sits unobserved in the buffer and
+/// the case times out.
+///
+/// `path` selects the handler under test; `request` is the non-streaming
+/// request body for that endpoint. Chat and Responses route to the same
+/// chat engine; completions has its own twin with the same gate.
+async fn assert_non_streaming_observes_metrics_before_preflight(
+    path: &str,
+    request: serde_json::Value,
+) {
+    temp_env::async_with_vars([(METRICS_PREFIX_ENV, None::<&str>)], async {
+        let (listener, port) = bind_random_port().await;
+        let service = HttpService::builder()
+            .port(port)
+            .enable_chat_endpoints(true)
+            .enable_cmpl_endpoints(true)
+            .enable_responses_endpoints(true)
+            .build()
+            .unwrap();
+
+        let state = service.state_clone();
+        let manager = state.manager();
+
+        let token = CancellationToken::new();
+        let cancel_token = token.clone();
+        let task =
+            tokio::spawn(async move { service.run_with_listener(token.clone(), listener).await });
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let card = ModelDeploymentCard::with_name_only("gatedmodel");
+        let engine = Arc::new(MockGatedMetricsEngine {
+            gate: Arc::clone(&gate),
+        });
+        manager
+            .add_chat_completions_model("gatedmodel", card.mdcsum(), engine)
+            .unwrap();
+        manager
+            .add_completions_model(
+                "gatedmodel",
+                card.mdcsum(),
+                Arc::new(MockGatedCompletionsEngine {
+                    gate: Arc::clone(&gate),
+                }),
+            )
+            .unwrap();
+
+        wait_for_metrics_ready(port).await;
+
+        let client = reqwest::Client::new();
+        let metrics_url = format!("http://localhost:{port}/metrics");
+        let request_task = {
+            let client = client.clone();
+            let url = format!("http://localhost:{port}{path}");
+            tokio::spawn(async move { client.post(url).json(&request).send().await })
+        };
+
+        // While the gate is closed, the only frame the handler has received is
+        // the leading metrics frame. Its TTFT must already be exposed.
+        let ttft_line =
+            "dynamo_frontend_time_to_first_token_seconds_count{model=\"gatedmodel\"} 1\n";
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut metrics_body = String::new();
+        while !metrics_body.contains(ttft_line) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{path}: TTFT was not observed while the leading metrics frame sat in the \
+                 backend-error preflight buffer; got:\n{metrics_body}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            metrics_body = client
+                .get(metrics_url.as_str())
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+        }
+
+        gate.notify_one();
+
+        let response = request_task.await.unwrap().unwrap();
+        assert!(
+            response.status().is_success(),
+            "{path}: request failed: {response:?}"
+        );
+        let body: serde_json::Value = response.json().await.unwrap();
+        // Exact content per endpoint shape: chat puts it on the message,
+        // completions on the choice text, the Responses API on an
+        // `output_text` item.
+        let content = if path == "/v1/chat/completions" {
+            body["choices"][0]["message"]["content"].as_str()
+        } else if path == "/v1/completions" {
+            body["choices"][0]["text"].as_str()
+        } else {
+            body["output"].as_array().and_then(|items| {
+                items.iter().find_map(|item| {
+                    item["content"]
+                        .as_array()
+                        .and_then(|parts| parts.iter().find_map(|part| part["text"].as_str()))
+                })
+            })
+        };
+        assert_eq!(
+            content,
+            Some("gated"),
+            "{path}: response must carry exactly the gated chunk's content; got:\n{body}"
+        );
+
+        // Give the handler time to drop the collector, which flushes OSL.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let metrics_body = client
+            .get(metrics_url.as_str())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+
+        // Both frames were observed exactly once: 1 + 1 output tokens, OSL 2,
+        // ISL 5, and still a single TTFT sample.
+        for needle in [
+            ttft_line,
+            "dynamo_frontend_output_tokens_total{model=\"gatedmodel\"} 2\n",
+            "dynamo_frontend_output_sequence_tokens_sum{model=\"gatedmodel\"} 2\n",
+            "dynamo_frontend_input_sequence_tokens_sum{model=\"gatedmodel\"} 5\n",
+        ] {
+            assert!(
+                metrics_body.contains(needle),
+                "{path}: expected `{}` in metrics; got:\n{metrics_body}",
+                needle.trim_end()
+            );
+        }
+
+        cancel_token.cancel();
+        task.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+/// Non-streaming `/v1/chat/completions`: observe → preflight → aggregate.
+#[tokio::test]
+async fn test_non_streaming_observes_metrics_before_backend_error_preflight() {
+    assert_non_streaming_observes_metrics_before_preflight(
+        "/v1/chat/completions",
+        serde_json::json!({
+            "model": "gatedmodel",
+            "stream": false,
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+}
+
+/// Non-streaming `/v1/completions`: same order through its own engine type.
+#[tokio::test]
+async fn test_completions_non_streaming_observes_metrics_before_backend_error_preflight() {
+    assert_non_streaming_observes_metrics_before_preflight(
+        "/v1/completions",
+        serde_json::json!({
+            "model": "gatedmodel",
+            "stream": false,
+            "max_tokens": 8,
+            "prompt": "hi"
+        }),
+    )
+    .await;
+}
+
+/// Non-streaming `/v1/responses` reaches the same chat engine and must keep
+/// the same order; reverting only that handler fails
+/// this case while the chat case stays green.
+#[tokio::test]
+async fn test_responses_non_streaming_observes_metrics_before_backend_error_preflight() {
+    assert_non_streaming_observes_metrics_before_preflight(
+        "/v1/responses",
+        serde_json::json!({
+            "model": "gatedmodel",
+            "stream": false,
+            "max_output_tokens": 8,
+            "input": "hi"
+        }),
+    )
+    .await;
+}
+
+/// Family names declared by `# TYPE` lines, in order, duplicates kept.
+fn declared_families(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("# TYPE "))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .map(str::to_string)
+        .collect()
+}
+
+type Names = std::collections::BTreeSet<String>;
+
+fn family_names(families: &[prometheus::proto::MetricFamily]) -> Names {
+    families
+        .iter()
+        .map(|family| family.name().to_string())
+        .collect()
+}
+
+/// What the DRT's OTLP exporter sends: `otlp_export::run` exports exactly
+/// `metric_families_combined()` of the DRT registry.
+fn otlp_export_families(drt_metrics: &dynamo_runtime::metrics::MetricsRegistry) -> Names {
+    family_names(&drt_metrics.metric_families_combined().families)
+}
+
+/// A DistributedRuntime with no external services, for the OTLP export tests.
+async fn process_local_drt() -> dynamo_runtime::DistributedRuntime {
+    use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+    DistributedRuntime::new(
+        Runtime::from_current().unwrap(),
+        DistributedConfig::process_local(),
+    )
+    .await
+    .unwrap()
+}
+
+/// Assert that every family in a service's own `registry` is in the DRT's OTLP
+/// export -- checked against that registry directly, not only against
+/// `/metrics`, which reads the same merged tree as the export. Returns the
+/// registry's family names.
+fn assert_registry_is_exported(
+    registry: &prometheus::Registry,
+    drt_metrics: &dynamo_runtime::metrics::MetricsRegistry,
+) -> Names {
+    let own = family_names(&registry.gather());
+    let exported = otlp_export_families(drt_metrics);
+    let not_exported: Vec<_> = own.difference(&exported).collect();
+    assert!(
+        not_exported.is_empty(),
+        "in the service's registry but not exported: {not_exported:?}"
+    );
+    own
+}
+
+fn spawn_service(
+    service: HttpService,
+    listener: tokio::net::TcpListener,
+) -> (
+    CancellationToken,
+    tokio::task::JoinHandle<Result<(), anyhow::Error>>,
+) {
+    let token = CancellationToken::new();
+    let task_token = token.clone();
+    let task = tokio::spawn(async move { service.run_with_listener(task_token, listener).await });
+    (token, task)
+}
+
+async fn chat_once(port: u16, model: &str) {
+    let response = reqwest::Client::new()
+        .post(format!("http://localhost:{port}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": model,
+            "stream": true,
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{response:?}");
+    let _ = response.bytes().await.unwrap();
+}
+
+async fn scrape(port: u16) -> String {
+    reqwest::get(format!("http://localhost:{port}/metrics"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
+/// A frontend wired to a DistributedRuntime exports over OTLP whatever the
+/// DRT's `metric_families_combined()` returns. That must include every family
+/// in the HTTP service's own registry, and `/metrics` must declare each family
+/// once.
+///
+/// Then the service is shut down and a second one is built on the same DRT:
+/// the first one's registry must leave the tree with it, so the second
+/// serves and exports only its own values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_frontend_metrics_reach_the_otlp_export_path() {
+    use dynamo_runtime::metrics::MetricsHierarchy;
+
+    temp_env::async_with_vars([(METRICS_PREFIX_ENV, None::<&str>)], async {
+        let drt = process_local_drt().await;
+        let drt_metrics = drt.get_metrics_registry().clone();
+        // A metric the DRT tree owns, so the scrape has both halves to merge.
+        drt_metrics
+            .add_metric(Box::new(
+                prometheus::IntCounter::new(
+                    "dynamo_component_otlp_parity_probe_total",
+                    "Probe registered on the DRT tree",
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+
+        // --- First service: serves one request.
+        let (listener, port) = bind_random_port().await;
+        let service = HttpService::builder()
+            .port(port)
+            .enable_chat_endpoints(true)
+            .drt_metrics(Some(drt_metrics.clone()))
+            .build()
+            .unwrap();
+        let own_registry = service.prometheus_registry().clone();
+        let state = service.state_clone();
+        let card = ModelDeploymentCard::with_name_only("otlpmodel");
+        state
+            .manager()
+            .add_chat_completions_model("otlpmodel", card.mdcsum(), Arc::new(MockModelEngine {}))
+            .unwrap();
+        let (token, task) = spawn_service(service, listener);
+        wait_for_metrics_ready(port).await;
+        // A labelled family with no children is not gathered at all, so serve
+        // one request to give the per-model families a sample.
+        chat_once(port, "otlpmodel").await;
+
+        let text = scrape(port).await;
+        let declared = declared_families(&text);
+        let scraped: Names = declared.iter().cloned().collect();
+        let duplicated: Names = scraped
+            .iter()
+            .filter(|name| declared.iter().filter(|d| d == name).count() > 1)
+            .cloned()
+            .collect();
+        assert!(
+            duplicated.is_empty(),
+            "/metrics declares these families more than once: {duplicated:?}"
+        );
+        let own = assert_registry_is_exported(&own_registry, &drt_metrics);
+        for name in [
+            "dynamo_frontend_requests_total",
+            "dynamo_frontend_request_duration_seconds",
+            "dynamo_frontend_time_to_first_token_seconds",
+        ] {
+            assert!(own.contains(name), "{name} not in the service's registry");
+        }
+        let exported = otlp_export_families(&drt_metrics);
+        assert!(exported.contains("dynamo_component_otlp_parity_probe_total"));
+
+        let missing: Vec<_> = scraped.difference(&exported).collect();
+        let extra: Vec<_> = exported.difference(&scraped).collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "/metrics and the OTLP export path disagree.\n\
+             on /metrics but not exported: {missing:?}\n\
+             exported but not on /metrics: {extra:?}"
+        );
+
+        // --- Shut the first service down; the task held the last clone.
+        token.cancel();
+        task.await.unwrap().unwrap();
+        drop(state);
+        let exported = otlp_export_families(&drt_metrics);
+        assert!(
+            !exported.contains("dynamo_frontend_requests_total"),
+            "a stopped service's metrics are still exported"
+        );
+
+        // --- Second service on the same DRT, no requests yet: none of the
+        // first service's request series may be served or exported. (Nor are
+        // the process-wide request-plane/tokio/transport/frontend-perf statics:
+        // they are registered once per process, into the first service's
+        // registry only.)
+        let (listener, port) = bind_random_port().await;
+        let service = HttpService::builder()
+            .port(port)
+            .enable_chat_endpoints(true)
+            .drt_metrics(Some(drt_metrics.clone()))
+            .build()
+            .unwrap();
+        let (token, task) = spawn_service(service, listener);
+        wait_for_metrics_ready(port).await;
+        let text = scrape(port).await;
+        let served: Names = declared_families(&text).into_iter().collect();
+        assert!(
+            !text.contains("dynamo_frontend_requests_total"),
+            "the first service's series are still served; families on /metrics: {served:?}"
+        );
+        for name in [
+            "dynamo_frontend_metrics_start_time_seconds",
+            "dynamo_component_otlp_parity_probe_total",
+        ] {
+            assert!(
+                text.contains(name),
+                "{name} not on /metrics; families on /metrics: {served:?}"
+            );
+        }
+        let exported = otlp_export_families(&drt_metrics);
+        assert!(exported.contains("dynamo_frontend_metrics_start_time_seconds"));
+        assert!(!exported.contains("dynamo_frontend_requests_total"));
+
+        token.cancel();
+        task.await.unwrap().unwrap();
+        drt.shutdown();
+    })
+    .await;
+}
+
+/// The KServe gRPC frontend builds its own HTTP service for /metrics. Given a
+/// runtime, that service's registry must be attached to the DRT tree too, so
+/// OTLP exports the same frontend families; dropping the service detaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_kserve_frontend_metrics_reach_the_otlp_export_path() {
+    use dynamo_llm::grpc::service::kserve::KserveService;
+    use dynamo_runtime::metrics::MetricsHierarchy;
+
+    temp_env::async_with_vars([(METRICS_PREFIX_ENV, None::<&str>)], async {
+        let drt = process_local_drt().await;
+        let drt_metrics = drt.get_metrics_registry().clone();
+
+        let service = KserveService::builder()
+            .runtime(Some(drt.clone()))
+            .build()
+            .unwrap();
+        let own =
+            assert_registry_is_exported(service.http_service().prometheus_registry(), &drt_metrics);
+        assert!(
+            own.contains("dynamo_frontend_metrics_start_time_seconds"),
+            "{own:?}"
+        );
+
+        drop(service);
+        let exported = otlp_export_families(&drt_metrics);
+        assert!(
+            !exported.contains("dynamo_frontend_metrics_start_time_seconds"),
+            "a dropped KServe service's metrics are still exported"
+        );
+
+        drt.shutdown();
+    })
+    .await;
+}
+
 // Integration tests that require distributed runtime with etcd
 #[cfg(feature = "integration")]
 mod integration_tests {
     use super::*;
-    use dynamo_llm::{
-        discovery::ModelWatcher, engines::make_echo_engine, entrypoint::EngineConfig,
-        local_model::LocalModelBuilder, namespace::NamespaceFilter,
-    };
+    use dynamo_discovery::{ModelWatcher, engines::make_echo_engine};
+    use dynamo_llm::entrypoint::EngineConfig;
+    use dynamo_model_card::local_model::LocalModelBuilder;
     use dynamo_runtime::DistributedRuntime;
     use dynamo_runtime::discovery::DiscoveryQuery;
+    use dynamo_runtime::namespace::NamespaceFilter;
     use std::sync::Arc;
 
     #[tokio::test]
@@ -658,7 +1234,7 @@ mod integration_tests {
         let model_watcher = ModelWatcher::new(
             distributed_runtime.clone(),
             service.state().manager_clone(),
-            dynamo_llm::entrypoint::RouterConfig::default(),
+            dynamo_model_card::router_config::RouterConfig::default(),
             0,    // migration_limit
             None, // migration_max_seq_len
             None,
@@ -687,7 +1263,9 @@ mod integration_tests {
         };
 
         let card = local_model.card().clone();
-        let engine = Arc::new(dynamo_llm::engines::StreamingEngineAdapter::new(engine));
+        let engine = Arc::new(dynamo_discovery::engines::StreamingEngineAdapter::new(
+            engine,
+        ));
         let manager = service.model_manager();
         manager
             .add_chat_completions_model(model.service_name(), card.mdcsum(), engine.clone())
@@ -703,10 +1281,10 @@ mod integration_tests {
         local_model
             .attach(
                 &test_endpoint,
-                dynamo_llm::model_type::ModelType::Chat,
-                dynamo_llm::model_type::ModelInput::Text,
+                dynamo_model_card::model_type::ModelType::Chat,
+                dynamo_model_card::model_type::ModelInput::Text,
                 None,
-                Some(dynamo_llm::worker_type::WorkerType::Aggregated),
+                Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated),
                 Vec::new(),
             )
             .await
@@ -716,17 +1294,11 @@ mod integration_tests {
         // This simulates what the ModelWatcher polling task would do in production
         let _ = manager.save_model_card("test-mdc-key", card.clone());
 
-        if let Err(e) = service
-            .state()
-            .metrics_clone()
-            .update_metrics_from_mdc(&card)
-        {
-            tracing::debug!(
-                model = %card.display_name,
-                error = %e,
-                "Failed to update MDC metrics in test"
-            );
-        }
+        dynamo_llm::http::service::metrics::update_metrics_from_mdc(
+            &service.state().metrics_clone(),
+            &card,
+            0,
+        );
 
         // Start the HTTP service
         let token = CancellationToken::new();
@@ -843,7 +1415,7 @@ mod integration_tests {
             let watcher = ModelWatcher::new(
                 distributed_runtime.clone(),
                 service.state().manager_clone(),
-                dynamo_llm::entrypoint::RouterConfig::default(),
+                dynamo_model_card::router_config::RouterConfig::default(),
                 0, // migration_limit
                 None,
                 service.state().metrics_clone(),

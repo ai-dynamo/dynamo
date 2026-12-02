@@ -13,8 +13,8 @@
 //! in a hashmap. We will then use these hashes to test that the tokenizer is working correctly. This
 //! will detect if upstream dependency changes result in different/new behavior.
 
-use dynamo_llm::tokenizers::traits::{Decoder, Encoder, Tokenizer};
-use dynamo_llm::tokenizers::*;
+use dynamo_tokenizers::traits::{Decoder, Encoder, Tokenizer};
+use dynamo_tokenizers::*;
 use rstest::rstest;
 use std::collections::HashMap;
 use std::path::Path;
@@ -220,6 +220,9 @@ fn test_decode_stream_basic(#[case] tokenizer: Arc<dyn Tokenizer>) {
             output.push_str(&chunk);
         }
     }
+    if let Some(chunk) = stream.finish().expect("Failed to finish decoding") {
+        output.push_str(&chunk);
+    }
     assert_eq!(output, text);
 }
 
@@ -248,6 +251,9 @@ fn test_decode_stream_with_prefill(#[case] tokenizer: Arc<dyn Tokenizer>) {
             }
         }
 
+        if let Some(chunk) = stream.finish().expect("Failed to finish decoding") {
+            output.push_str(&chunk);
+        }
         assert_eq!(output.trim(), output_text.to_string());
     }
 }
@@ -277,6 +283,9 @@ fn test_decode_stream_multibyte(#[case] tokenizer: Arc<dyn Tokenizer>) {
             }
         }
 
+        if let Some(chunk) = stream.finish().expect("Failed to finish decoding") {
+            reassembled.push_str(&chunk);
+        }
         assert_eq!(
             reassembled.trim(),
             output_text,

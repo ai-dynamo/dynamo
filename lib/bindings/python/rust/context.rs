@@ -11,8 +11,12 @@
 // `set_status` operations mirror the OTel `Span` API.
 
 use dynamo_backend_common::FirstTokenNotifier;
+use dynamo_frontend_protocols::nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId};
+use dynamo_llm::http::service::response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders};
+use dynamo_preprocessor::request_envelope::RequestScope;
 use dynamo_runtime::logging::DistributedTraceContext;
 pub use dynamo_runtime::pipeline::AsyncEngineContext;
+use dynamo_runtime::pipeline::Context as PipelineContext;
 use dynamo_runtime::pipeline::context::Controller;
 use opentelemetry::global::BoxedSpan;
 use opentelemetry::trace::{Span as OtelSpan, Status, TraceContextExt, Tracer};
@@ -40,7 +44,8 @@ fn warn_bridge_missing_once(method: &str) {
         tracing::warn!(
             method,
             "telemetry call is a no-op: OTel bridge layer not installed \
-             (enable OTEL_EXPORT_ENABLED=1, DYN_LOGGING_CONSOLE_FORMAT=jsonl, \
+             (enable OTEL_EXPORT_ENABLED=1, OTEL_TRACES_EXPORTER=otlp, \
+             OTEL_LOGS_EXPORTER=otlp, DYN_LOGGING_CONSOLE_FORMAT=jsonl, \
              or the legacy DYN_LOGGING_JSONL=1 switch). \
              Engine telemetry attributes / events / child spans are NOT \
              being recorded. Further no-ops in this process are silent."
@@ -57,12 +62,19 @@ fn warn_bridge_missing_once(method: &str) {
 /// facade in `dynamo.common.backend.telemetry` is a one-line wrapper around
 /// those methods.
 #[derive(Clone)]
-#[pyclass]
+#[pyclass(from_py_object)]
 pub struct Context {
     inner: Arc<dyn AsyncEngineContext>,
     trace_context: Option<DistributedTraceContext>,
     first_token: Option<FirstTokenNotifier>,
     metadata: Arc<Mutex<BTreeMap<String, String>>>,
+    session_affinity: Option<SessionAffinityId>,
+    /// What a chat request and its HTTP context say about the request to route. `None`
+    /// outside a frontend chat engine.
+    request_scope: Option<RequestScope>,
+    /// Where a frontend chat engine sets HTTP response headers. `None` when
+    /// the request's response cannot carry them.
+    response_headers: Option<ResponseHeaders>,
     /// Captured `engine.generate` span. `None` for Python-instantiated test
     /// contexts (where no parent span was plumbed in) — `current_span` /
     /// `start_span` return a no-op `SpanProxy` in that case.
@@ -182,8 +194,41 @@ impl Context {
             trace_context,
             first_token,
             metadata: Arc::new(Mutex::new(metadata)),
+            session_affinity: None,
+            request_scope: None,
+            response_headers: None,
             span: None,
         }
+    }
+
+    pub fn with_session_affinity_from<T: Send + Sync + 'static>(
+        mut self,
+        context: &PipelineContext<T>,
+    ) -> Result<Self, String> {
+        self.session_affinity = context
+            .get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)?
+            .map(|session_affinity| session_affinity.as_ref().clone());
+        Ok(self)
+    }
+
+    /// Keep a chat request's [`RequestScope`], to complete the request routed from Python.
+    pub fn with_request_scope(mut self, request_scope: Option<RequestScope>) -> Self {
+        self.request_scope = request_scope;
+        self
+    }
+
+    /// Share the [`ResponseHeaders`] the chat completions handler put on the
+    /// request's context, so the engine can set response headers.
+    pub fn with_response_headers_from<T: Send + Sync + 'static>(
+        mut self,
+        context: &PipelineContext<T>,
+    ) -> Self {
+        self.response_headers = context
+            .get_optional::<ResponseHeaders>(RESPONSE_HEADERS_CONTEXT_KEY)
+            .ok()
+            .flatten()
+            .map(|headers| headers.as_ref().clone());
+        self
     }
 
     /// Attach the `engine.generate` span. Called by `PyLLMEngine::generate`
@@ -211,7 +256,7 @@ impl Context {
 
     pub(crate) fn bind_first_token_source(
         &mut self,
-        source: &dynamo_llm::first_token::FirstTokenSource,
+        source: &dynamo_backend_common::first_token::FirstTokenSource,
         dp_rank: Option<u32>,
     ) {
         let Some(dp_rank) = dp_rank else {
@@ -223,6 +268,14 @@ impl Context {
         }
         self.first_token =
             FirstTokenNotifier::for_request(None, Some(source), self.inner.id(), Some(dp_rank));
+    }
+
+    pub fn session_affinity(&self) -> Option<&SessionAffinityId> {
+        self.session_affinity.as_ref()
+    }
+
+    pub fn request_scope(&self) -> Option<&RequestScope> {
+        self.request_scope.as_ref()
     }
 
     /// Build the `traceparent` header value. Prefers the engine.generate
@@ -272,6 +325,9 @@ impl Context {
             trace_context: None,
             first_token: None,
             metadata: Arc::new(Mutex::new(metadata.unwrap_or_default())),
+            session_affinity: None,
+            request_scope: None,
+            response_headers: None,
             span: None,
         }
     }
@@ -289,6 +345,9 @@ impl Context {
             trace_context: self.trace_context.clone(),
             first_token: None,
             metadata: Arc::new(Mutex::new(self.metadata_snapshot())),
+            session_affinity: self.session_affinity.clone(),
+            request_scope: self.request_scope.clone(),
+            response_headers: None,
             span: self.span.clone(),
         }
     }
@@ -312,7 +371,7 @@ impl Context {
     fn async_killed_or_stopped<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
         let inner = self.inner.clone();
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             tokio::select! {
                 _ = inner.killed() => {
                     Ok(true)
@@ -330,6 +389,21 @@ impl Context {
     fn notify_first_token(&self) {
         if let Some(notifier) = &self.first_token {
             notifier.notify();
+        }
+    }
+
+    /// Set an HTTP response header from a frontend chat engine.
+    ///
+    /// Returns `False` when this request's response cannot carry it: the
+    /// response is already committed, or the request is not a chat
+    /// completions request. Otherwise raises `ValueError` for a name or value
+    /// that is not a valid header, or for a header the HTTP layer owns.
+    fn set_response_header(&self, name: &str, value: &str) -> PyResult<bool> {
+        match &self.response_headers {
+            Some(headers) => headers
+                .set(name, value)
+                .map_err(pyo3::exceptions::PyValueError::new_err),
+            None => Ok(false),
         }
     }
 
@@ -592,15 +666,15 @@ impl Drop for SpanProxy {
 /// Primitive types preserve type; everything else renders via `repr()`.
 fn py_to_otel_value(v: &Bound<'_, PyAny>) -> PyResult<opentelemetry::Value> {
     use opentelemetry::Value;
-    if let Ok(b) = v.downcast::<PyBool>() {
+    if let Ok(b) = v.cast::<PyBool>() {
         Ok(Value::Bool(b.is_true()))
-    } else if let Ok(i) = v.downcast::<PyInt>() {
+    } else if let Ok(i) = v.cast::<PyInt>() {
         Ok(Value::I64(i.extract::<i64>()?))
-    } else if let Ok(f) = v.downcast::<PyFloat>() {
+    } else if let Ok(f) = v.cast::<PyFloat>() {
         Ok(Value::F64(f.extract::<f64>()?))
-    } else if let Ok(s) = v.downcast::<PyString>() {
+    } else if let Ok(s) = v.cast::<PyString>() {
         // `to_cow` (not `to_str`) for abi3 compatibility: enabling the
-        // `aic-forward-pass` pulls in AISimulate's consolidated perf-model core, which sets
+        // `ais-forward-pass` pulls in AISimulate's consolidated perf-model core, which sets
         // pyo3 `abi3-py39`; under the <3.10 limited API `PyString::to_str` is
         // compiled out, while `to_cow` is always available. Same conversion.
         Ok(Value::String(s.to_cow()?.into_owned().into()))

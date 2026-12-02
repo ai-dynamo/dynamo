@@ -11,7 +11,6 @@ Test Execution Times (Last Run: 2026-01-09):
 import json
 import logging
 import os
-from pathlib import Path
 
 import pytest
 
@@ -24,6 +23,7 @@ from tests.utils.port_utils import allocate_port, deallocate_ports
 # Customized utils for migration tests
 from .utils import (
     DynamoFrontendProcess,
+    expected_ongoing_migrations,
     managed_processes_concurrently,
     run_migration_test,
     wait_for_endpoint_instances,
@@ -248,7 +248,6 @@ class DynamoWorkerProcess(ManagedProcess):
         request,
         worker_id: str,
         frontend_port: int,
-        log_root: Path,
         is_prefill: bool | None = None,
         max_model_len: int = 8192,
     ):
@@ -304,10 +303,11 @@ class DynamoWorkerProcess(ManagedProcess):
             command.extend(["--disaggregation-mode", "decode"])
 
         if is_prefill is not None:
+            nixl_role = "kv_producer" if is_prefill else "kv_consumer"
             command.extend(
                 [
                     "--kv-transfer-config",
-                    '{"kv_connector":"NixlConnector","kv_role":"kv_both"}',
+                    json.dumps({"kv_connector": "NixlConnector", "kv_role": nixl_role}),
                 ]
             )
 
@@ -358,7 +358,7 @@ class DynamoWorkerProcess(ManagedProcess):
                 (f"http://localhost:{frontend_port}/v1/models", check_models_api)
             )
 
-        log_dir = log_root / worker_id
+        log_dir = f"{request.node.name}_{worker_id}"
 
         super().__init__(
             command=command,
@@ -391,7 +391,6 @@ def test_request_migration_vllm_aggregated(
     immediate_kill,
     request_api,
     stream,
-    tmp_path,
 ):
     """
     End-to-end test for aggregated worker request migration.
@@ -417,14 +416,12 @@ def test_request_migration_vllm_aggregated(
             request,
             "worker1",
             frontend.frontend_port,
-            tmp_path,
             max_model_len=AGGREGATED_MAX_MODEL_LEN,
         )
         worker2 = DynamoWorkerProcess(
             request,
             "worker2",
             frontend.frontend_port,
-            tmp_path,
             max_model_len=AGGREGATED_MAX_MODEL_LEN,
         )
         with managed_processes_concurrently(worker1, worker2):
@@ -443,7 +440,9 @@ def test_request_migration_vllm_aggregated(
                 use_chat_completion=(request_api == "chat"),
                 stream=stream,
                 max_tokens=AGGREGATED_MAX_TOKENS,
-                expected_ongoing_request_count=1,
+                expected_ongoing_request_count=expected_ongoing_migrations(
+                    migration_limit, migration_max_seq_len
+                ),
             )
 
 
@@ -462,7 +461,6 @@ def test_request_migration_vllm_kv_transfer(
     immediate_kill,
     request_api,
     stream,
-    tmp_path,
 ):
     """
     End-to-end test for request migration during KV transfer in disaggregated mode.
@@ -489,7 +487,6 @@ def test_request_migration_vllm_kv_transfer(
             request,
             "worker0",
             frontend.frontend_port,
-            tmp_path,
             is_prefill=True,
             max_model_len=KV_TRANSFER_MAX_MODEL_LEN,
         )
@@ -497,7 +494,6 @@ def test_request_migration_vllm_kv_transfer(
             request,
             "worker1",
             frontend.frontend_port,
-            tmp_path,
             is_prefill=False,
             max_model_len=KV_TRANSFER_MAX_MODEL_LEN,
         )
@@ -505,7 +501,6 @@ def test_request_migration_vllm_kv_transfer(
             request,
             "worker2",
             frontend.frontend_port,
-            tmp_path,
             is_prefill=False,
             max_model_len=KV_TRANSFER_MAX_MODEL_LEN,
         )
@@ -532,7 +527,9 @@ def test_request_migration_vllm_kv_transfer(
                 max_tokens=KV_TRANSFER_MAX_TOKENS,
                 use_long_prompt=True,
                 long_prompt_repetitions=KV_TRANSFER_PROMPT_REPETITIONS,
-                expected_ongoing_request_count=1,
+                expected_ongoing_request_count=expected_ongoing_migrations(
+                    migration_limit, migration_max_seq_len
+                ),
             )
 
 
@@ -550,7 +547,6 @@ def test_request_migration_vllm_decode(
     migration_max_seq_len,
     immediate_kill,
     request_api,
-    tmp_path,
 ):
     """
     End-to-end test for decode worker request migration in disaggregated mode.
@@ -579,7 +575,6 @@ def test_request_migration_vllm_decode(
             request,
             "worker0",
             frontend.frontend_port,
-            tmp_path,
             is_prefill=True,
             max_model_len=DECODE_MAX_MODEL_LEN,
         )
@@ -587,7 +582,6 @@ def test_request_migration_vllm_decode(
             request,
             "worker1",
             frontend.frontend_port,
-            tmp_path,
             is_prefill=False,
             max_model_len=DECODE_MAX_MODEL_LEN,
         )
@@ -595,7 +589,6 @@ def test_request_migration_vllm_decode(
             request,
             "worker2",
             frontend.frontend_port,
-            tmp_path,
             is_prefill=False,
             max_model_len=DECODE_MAX_MODEL_LEN,
         )
@@ -617,5 +610,7 @@ def test_request_migration_vllm_decode(
                 stream=True,
                 max_tokens=DECODE_MAX_TOKENS,
                 wait_for_new_response_before_stop=True,
-                expected_ongoing_request_count=1,
+                expected_ongoing_request_count=expected_ongoing_migrations(
+                    migration_limit, migration_max_seq_len
+                ),
             )

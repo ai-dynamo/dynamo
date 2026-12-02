@@ -22,9 +22,11 @@ import (
 	"fmt"
 	"strings"
 
+	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
@@ -58,20 +60,18 @@ func (v *DynamoComponentDeploymentValidator) validate(
 	runtimeVersionSource runtimeVersionValidationSource,
 ) (admission.Warnings, error) {
 	validation := &dynamoComponentDeploymentValidation{
-		sharedValidation: sharedValidation{
-			ctx:                                ctx,
-			runtimeVersionSource:               runtimeVersionSource,
-			allowMissingRuntimeVersionOverride: true,
-		},
+		ctx:                                ctx,
+		runtimeVersionSource:               runtimeVersionSource,
+		allowMissingRuntimeVersionOverride: true,
 	}
 
-	allErrs := validation.validateDynamoComponentDeployment(dcd)
+	allErrs := validation.validateDynamoComponentDeployment(dcd, nil)
 	allErrs = append(allErrs, validation.validateWorkerClassCheckpointRefOwnership(dcd)...)
 	alpha, err := alphaDynamoComponentDeploymentForValidation(dcd)
 	if err != nil {
 		return nil, fmt.Errorf("cannot validate preserved v1alpha1 DynamoComponentDeployment fields: %w", err)
 	}
-	allErrs = append(allErrs, validation.validateDynamoComponentDeploymentV1alpha1(alpha)...)
+	allErrs = append(allErrs, validation.validateDynamoComponentDeploymentV1alpha1(alpha, nil, dynamo.DCDUsesOrderedEnvironment(dcd))...)
 
 	return validation.warnings, invalidDynamoComponentDeploymentError(dcd, allErrs)
 }
@@ -86,28 +86,31 @@ func (v *DynamoComponentDeploymentValidator) ValidateUpdate(
 	runtimeVersionSource runtimeVersionValidationSource,
 ) (admission.Warnings, error) {
 	validation := &dynamoComponentDeploymentValidation{
-		sharedValidation: sharedValidation{
-			ctx:                                ctx,
-			runtimeVersionSource:               runtimeVersionSource,
-			ratchetRuntimeVersion:              true,
-			allowMissingRuntimeVersionOverride: true,
-		},
+		ctx:                                ctx,
+		runtimeVersionSource:               runtimeVersionSource,
+		ratchetRuntimeVersion:              true,
+		allowMissingRuntimeVersionOverride: true,
 	}
 
-	allErrs := validation.validateDynamoComponentDeployment(newDCD)
+	allErrs := validation.validateDynamoComponentDeployment(newDCD, oldDCD)
 	allErrs = append(allErrs, validation.validateWorkerClassCheckpointRefOwnership(newDCD)...)
 	newAlpha, err := alphaDynamoComponentDeploymentForValidation(newDCD)
 	if err != nil {
 		return nil, fmt.Errorf("cannot validate preserved v1alpha1 DynamoComponentDeployment fields: %w", err)
 	}
-	allErrs = append(allErrs, validation.validateDynamoComponentDeploymentV1alpha1(newAlpha)...)
-
-	// Run the source-version old/new ratchet after the stateless traversal.
+	var oldAlpha *nvidiacomv1alpha1.DynamoComponentDeployment
+	var oldEnv []corev1.EnvVar
 	if validation.hasRuntimeVersionSource(runtimeVersionSourceV1Alpha1) {
-		oldAlpha, err := alphaDynamoComponentDeploymentForValidation(oldDCD)
+		oldAlpha, err = alphaDynamoComponentDeploymentForValidation(oldDCD)
 		if err != nil {
 			return nil, fmt.Errorf("cannot validate old preserved v1alpha1 DynamoComponentDeployment fields: %w", err)
 		}
+		oldEnv = oldAlpha.Spec.Envs
+	}
+	allErrs = append(allErrs, validation.validateDynamoComponentDeploymentV1alpha1(newAlpha, oldEnv, dynamo.DCDUsesOrderedEnvironment(newDCD))...)
+
+	// Run the source-version old/new ratchet after the stateless traversal.
+	if validation.hasRuntimeVersionSource(runtimeVersionSourceV1Alpha1) {
 		allErrs = append(allErrs, validation.validateDynamoComponentDeploymentSharedSpecUpdateV1alpha1(
 			&newAlpha.Spec.DynamoComponentDeploymentSharedSpec,
 			&oldAlpha.Spec.DynamoComponentDeploymentSharedSpec,
@@ -140,12 +143,8 @@ func (v *dynamoComponentDeploymentValidation) validateWorkerClassCheckpointRefOw
 		return nil
 	}
 
-	controller := metav1.GetControllerOf(dcd)
-	if controller != nil && controller.Kind == nvidiacomv1beta1.DynamoGraphDeploymentGVK.Kind {
-		groupVersion, err := schema.ParseGroupVersion(controller.APIVersion)
-		if err == nil && groupVersion.Group == nvidiacomv1beta1.GroupVersion.Group {
-			return nil
-		}
+	if dcd.GetGraphDeploymentController() != nil {
+		return nil
 	}
 
 	checkpointRefPath := field.NewPath("spec", "experimental", "checkpoint", "checkpointRef")
@@ -161,27 +160,63 @@ func (v *dynamoComponentDeploymentValidation) validateWorkerClassCheckpointRefOw
 // validateDynamoComponentDeployment validates dcd. dcd must not be nil.
 func (v *dynamoComponentDeploymentValidation) validateDynamoComponentDeployment(
 	dcd *nvidiacomv1beta1.DynamoComponentDeployment,
+	oldDCD *nvidiacomv1beta1.DynamoComponentDeployment,
 ) field.ErrorList {
-	return v.validateDynamoComponentDeploymentSpec(&dcd.Spec, field.NewPath("spec"))
+	var oldSpec *nvidiacomv1beta1.DynamoComponentDeploymentSpec
+	var oldMeta *metav1.ObjectMeta
+	if oldDCD != nil {
+		oldSpec = &oldDCD.Spec
+		oldMeta = &oldDCD.ObjectMeta
+	}
+	allErrs := v.validateObjectMeta(&dcd.ObjectMeta, oldMeta, field.NewPath("metadata"))
+
+	// A standalone component cannot supply the graph's frontend/Planner wiring.
+	if dcd.Spec.Retune != nil && dcd.Spec.Retune.Enabled && dcd.GetGraphDeploymentController() == nil {
+		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "retune"), "enabled Retune is supported only on DynamoGraphDeployment-managed components"))
+	}
+	return append(allErrs, v.validateDynamoComponentDeploymentSpec(
+		&dcd.Spec, oldSpec, field.NewPath("spec"),
+		dynamo.DCDUsesOrderedEnvironment(dcd), oldDCD != nil && dynamo.DCDUsesOrderedEnvironment(oldDCD),
+	)...)
 }
 
 // validateDynamoComponentDeploymentSpec validates spec. spec and fldPath must not be nil.
+// oldSpec is nil on create; the booleans select the new and old rendering contracts.
 func (v *dynamoComponentDeploymentValidation) validateDynamoComponentDeploymentSpec(
 	spec *nvidiacomv1beta1.DynamoComponentDeploymentSpec,
+	oldSpec *nvidiacomv1beta1.DynamoComponentDeploymentSpec,
 	fldPath *field.Path,
+	orderedEnvironment, oldOrderedEnvironment bool,
 ) field.ErrorList {
 	// Standalone DCDs use neither Grove nor live InferencePool discovery.
 	const (
 		grovePathway                      = false
 		validateInferencePoolAvailability = false
 	)
-	allErrs := validateElasticEPRequiresCommand(spec.BackendFramework, &spec.DynamoComponentDeploymentSharedSpec, fldPath)
+	var oldSharedSpec *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec
+	if oldSpec != nil {
+		oldSharedSpec = &oldSpec.DynamoComponentDeploymentSharedSpec
+	}
+
+	// Entering the semantic contract does not grandfather an ineligible legacy list.
+	var allErrs field.ErrorList
+	if orderedEnvironment {
+		var oldEnv []corev1.EnvVar
+		if oldSpec != nil && oldOrderedEnvironment {
+			oldEnv = oldSpec.Env
+		}
+		allErrs = append(allErrs, v.validateEnvVars(spec.Env, oldEnv, fldPath.Child("env"), orderedEnvironment)...)
+	}
+	allErrs = append(allErrs, validateElasticEPRequiresCommand(spec.BackendFramework, &spec.DynamoComponentDeploymentSharedSpec, fldPath)...)
+	allErrs = append(allErrs, dynamo.ValidateSnapshotFailover(&spec.DynamoComponentDeploymentSharedSpec, fldPath, spec.BackendFramework)...)
 	allErrs = append(allErrs, v.validateDynamoComponentDeploymentSharedSpec(
 		&spec.DynamoComponentDeploymentSharedSpec,
 		fldPath,
 		dynamoComponentDeploymentSharedSpecValidationOptions{
 			grovePathway:                      grovePathway,
 			validateInferencePoolAvailability: validateInferencePoolAvailability,
+			backendFramework:                  spec.BackendFramework,
+			oldComponent:                      oldSharedSpec,
 		},
 	)...)
 	return allErrs
@@ -192,11 +227,12 @@ func (v *dynamoComponentDeploymentValidation) validateDynamoComponentDeploymentU
 	newDCD *nvidiacomv1beta1.DynamoComponentDeployment,
 	oldDCD *nvidiacomv1beta1.DynamoComponentDeployment,
 ) field.ErrorList {
-	return v.validateDynamoComponentDeploymentSpecUpdate(
+	allErrs := v.validateObjectMetaUpdate(&newDCD.ObjectMeta, &oldDCD.ObjectMeta, field.NewPath("metadata"))
+	return append(allErrs, v.validateDynamoComponentDeploymentSpecUpdate(
 		&newDCD.Spec,
 		&oldDCD.Spec,
 		field.NewPath("spec"),
-	)
+	)...)
 }
 
 // validateDynamoComponentDeploymentSpecUpdate validates a spec update.

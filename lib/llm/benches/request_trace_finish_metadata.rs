@@ -8,18 +8,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use dynamo_llm::preprocessor::OpenAIPreprocessor;
-use dynamo_llm::protocols::common::llm_backend::{
+use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+use dynamo_frontend_protocols::worker::llm_backend::{
     BackendOutput, FinishReason as BackendFinishReason,
 };
-use dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionRequest;
-use dynamo_llm::request_trace::SharedFinishReasonMetadata;
+use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_protocols::types::{
     ChatCompletionRequestMessage, ChatCompletionRequestUserMessage,
     ChatCompletionRequestUserMessageContent, CreateChatCompletionRequest,
 };
 use dynamo_runtime::engine::{AsyncEngineContext, AsyncEngineStream, ResponseStream};
 use dynamo_runtime::protocols::annotated::Annotated;
+use dynamo_telemetry::request_trace::SharedFinishReasonMetadata;
 use futures::StreamExt;
 use futures::stream;
 
@@ -115,6 +115,8 @@ fn backend_outputs(count: usize) -> Vec<BackendOutput> {
             worker_trace_link: None,
             engine_data: None,
             routing_data: None,
+            encoder_result: None,
+            jailed_text: None,
         })
         .collect()
 }

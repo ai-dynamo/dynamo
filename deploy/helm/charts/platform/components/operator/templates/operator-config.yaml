@@ -56,6 +56,7 @@ data:
     {{- end }}
     orchestrators:
       kaiScheduler:
+        schedulerName: {{ dig "kai-scheduler" "schedulerName" "kai-scheduler" (.Values.global | default dict) | quote }}
         enabled: {{ or (and .Values.global (index .Values.global "kai-scheduler") (index .Values.global "kai-scheduler").enabled) (and .Values.global (index .Values.global "kai-scheduler") (index .Values.global "kai-scheduler").install) }}
       volcanoScheduler:
         enabled: {{ and .Values.global (index .Values.global "volcano-scheduler") (index .Values.global "volcano-scheduler").enabled }}
@@ -182,6 +183,11 @@ data:
       {{- end }}
       {{- end }}
     {{- end }}
+    {{- $mcsImplementation := (.Values.dynamo.multiCluster | default dict).mcsImplementation | default "" }}
+    {{- if $mcsImplementation }}
+    multiCluster:
+      mcsImplementation: {{ $mcsImplementation | quote }}
+    {{- end }}
     {{- if not .Values.namespaceRestriction.enabled }}
     rbac:
       plannerClusterRoleName: {{ include "dynamo-operator.fullname" . }}-planner
@@ -213,3 +219,8 @@ data:
     gpu:
       discoveryEnabled: {{ .Values.gpuDiscovery.enabled }}
     {{- end }}
+    lpx:
+      enabled: {{ .Values.lpx.enabled }}
+      {{- with .Values.lpx.modelRegistryURL }}
+      modelRegistryURL: {{ . | quote }}
+      {{- end }}

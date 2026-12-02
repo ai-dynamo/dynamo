@@ -7,7 +7,7 @@
 //! is meant to be a gateway/ingress into the Dynamo LLM Distributed Runtime.
 //!
 //! In order to create a common pattern, the HttpService forwards the incoming OAI Chat Request or OAI Completion Request to the
-//! to a model-specific engines.  The engines can be attached and detached dynamically using the [`ModelManager`](crate::discovery::ModelManager).
+//! to a model-specific engines.  The engines can be attached and detached dynamically using the [`ModelManager`](dynamo_discovery::ModelManager).
 //!
 //! Note: All requests, whether the client requests `stream=true` or `stream=false`, are propagated downstream as `stream=true`.
 //! This enables use to handle only 1 pattern of request-response in the downstream services. Non-streaming user requests are
@@ -19,479 +19,97 @@
 //! The [`service_v2::HttpService`] can be further extended to host any [`axum::Router`] using the [`service_v2::HttpServiceConfigBuilder`].
 
 mod anthropic;
+mod batch_proxy;
+mod decision_lifecycle;
+mod image_edits;
+mod image_omission;
 pub mod metadata;
 mod openai;
+mod transcriptions;
 
 pub mod busy_threshold;
 pub mod disconnect;
-pub mod error;
+pub(crate) mod error;
+pub mod format_generate;
 pub mod frontend_extension;
-pub mod generate;
+
 pub mod health;
 pub mod metrics;
 pub mod openapi_docs;
 pub mod realtime;
+pub mod response_headers;
+pub mod router_policy;
 pub mod service_v2;
-pub mod sglang_generate;
+pub mod systemone;
+#[cfg(test)]
+mod unified_replay_tests;
+mod worker_metrics;
 
 pub use axum;
 pub use frontend_extension::{
     FrontendExtensionContext, FrontendRouteExtension, FrontendRouteSet,
-    validate_extension_route_path,
-};
-pub use metrics::Metrics;
-
-use crate::{
-    preprocessor::OpenAIPreprocessor,
-    protocols::openai::{ParsingOptions, chat_completions::NvCreateChatCompletionRequest},
+    validate_extension_route_method, validate_extension_route_path,
 };
 
-use dynamo_protocols::types::ChatCompletionToolChoiceOption;
-use dynamo_runtime::error::DynamoError;
+use dynamo_frontend_protocols::openai::chat_completions::{
+    NvCreateChatCompletionRequest, is_thinking_control_key,
+};
+use dynamo_model_card::frontend_config::ChatTemplateDefaults;
 
-/// Apply the request-level tool-call gates shared by the HTTP protocol handlers.
-fn apply_request_tool_call_parsing_options(
-    parsing_options: ParsingOptions,
-    request: &NvCreateChatCompletionRequest,
-) -> Result<ParsingOptions, DynamoError> {
-    let tool_call_parsing_enabled = OpenAIPreprocessor::tool_call_parsing_enabled(request);
-    let tool_choice = request
-        .inner
-        .tool_choice
-        .as_ref()
-        .unwrap_or(&ChatCompletionToolChoiceOption::Auto);
-    let converted_tool_choice = crate::preprocessor::tool_choice::convert_tool_choice(tool_choice);
-    let tools = request.inner.tools.as_deref().unwrap_or(&[]);
-    let converted_tools = crate::preprocessor::tool_choice::convert_tools(tools);
-    let uses_structural_tag = crate::preprocessor::structural_tag::structural_tag_decision(
-        parsing_options.tool_call_parser.as_deref(),
-        &converted_tool_choice,
-        &converted_tools,
-        request.inner.parallel_tool_calls,
-        parsing_options.structural_tag_mode,
-        parsing_options.structural_tag_scope,
-        parsing_options.exclude_tools_when_tool_choice_none,
-    )?
-    .is_required();
-    let guided_tool_constraint = crate::preprocessor::tool_choice::guided_tool_constraint(
-        request,
-        parsing_options.tool_call_parser.as_deref(),
-        parsing_options.reasoning_parser.as_deref(),
-        uses_structural_tag,
-    )?;
-    Ok(parsing_options
-        .with_guided_tool_constraint(guided_tool_constraint)
-        .with_tool_call_parsing_enabled(tool_call_parsing_enabled)
-        .with_tools(converted_tools))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::protocols::openai::GuidedToolConstraint;
-    use serde_json::{Value, json};
-
-    fn request(tool_choice: Value) -> NvCreateChatCompletionRequest {
-        let value = json!({
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "test"}],
-            "tool_choice": tool_choice,
-            "tools": [{
-                "type": "function",
-                "function": {
-                    "name": "get_weather",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"location": {"type": "string"}},
-                        "required": ["location"]
-                    }
-                }
-            }]
-        });
-        serde_json::from_value(value).expect("request must deserialize")
+/// Layer the frontend's default chat template kwargs under the request's own. The chat
+/// handlers call this before they resolve thinking controls, so every later reader sees
+/// the merged request.
+pub fn apply_chat_template_defaults(
+    defaults: &ChatTemplateDefaults,
+    request: &mut NvCreateChatCompletionRequest,
+) {
+    let Some(defaults) = defaults.default_chat_template_kwargs() else {
+        return;
+    };
+    // As in vLLM `merge_kwargs`: a null or "auto" request value leaves the key unset.
+    if let Some(args) = request.chat_template_args.as_mut() {
+        args.retain(|_, value| !(value.is_null() || value.as_str() == Some("auto")));
     }
-
-    // A Kimi K2 pair with a forced/named tool_choice must resolve to the real
-    // structural-tag decision computed by the single shared owner,
-    // `structural_tag::structural_tag_decision`, not to a second, independently
-    // reconstructed decision. `apply_tool_choice_structural_tag` is the in-process
-    // preprocessing owner that consults the same shared function; this HTTP-layer
-    // helper must agree with it, including when the parser registry does or does not
-    // actually have a builder for the parser (see `structural_tag_decision`'s own
-    // doc comment for why eligibility and registry-availability are bundled into one
-    // value rather than checked independently).
-    #[test]
-    fn kimi_k2_required_resolves_to_the_real_structural_tag_decision() {
-        let parsing_options = ParsingOptions {
-            tool_call_parser: Some("kimi_k2".to_string()),
-            ..Default::default()
-        };
-        let result =
-            apply_request_tool_call_parsing_options(parsing_options, &request(json!("required")))
-                .expect("kimi_k2 + required must resolve a constraint");
-        assert_eq!(
-            result.guided_tool_constraint,
-            GuidedToolConstraint::StructuralTag,
-            "kimi_k2 + required must use the intrinsic structural tag, not a reconstructed JSON schema"
-        );
+    // The thinking keys are dialects of one control, so a request control in any
+    // dialect replaces all of them.
+    let request_controls_thinking = request.thinking.is_some()
+        || request.inner.reasoning_effort.is_some()
+        || request
+            .chat_template_args
+            .as_ref()
+            .is_some_and(|args| args.keys().any(|key| is_thinking_control_key(key)));
+    let mut defaults = defaults
+        .iter()
+        .filter(|(key, _)| !(request_controls_thinking && is_thinking_control_key(key)))
+        .peekable();
+    if defaults.peek().is_none() {
+        return;
     }
-
-    #[test]
-    fn kimi_k2_named_resolves_to_the_real_structural_tag_decision() {
-        let parsing_options = ParsingOptions {
-            tool_call_parser: Some("kimi_k2".to_string()),
-            ..Default::default()
-        };
-        let named = json!({"type": "function", "function": {"name": "get_weather"}});
-        let result = apply_request_tool_call_parsing_options(parsing_options, &request(named))
-            .expect("kimi_k2 + named must resolve a constraint");
-        assert_eq!(
-            result.guided_tool_constraint,
-            GuidedToolConstraint::StructuralTag,
-            "kimi_k2 + a named tool choice must use the intrinsic structural tag, not a reconstructed JSON schema"
-        );
-    }
-
-    // Non-structural-tag parsers must be unaffected by this fix: they still get a
-    // reconstructed JSON-schema constraint for a forced tool_choice.
-    #[test]
-    fn non_structural_tag_parser_still_gets_guided_json_required() {
-        let parsing_options = ParsingOptions {
-            tool_call_parser: Some("hermes".to_string()),
-            ..Default::default()
-        };
-        let result =
-            apply_request_tool_call_parsing_options(parsing_options, &request(json!("required")))
-                .expect("hermes + required must resolve a constraint");
-        assert_eq!(
-            result.guided_tool_constraint,
-            GuidedToolConstraint::GuidedJsonRequired
-        );
-    }
-
-    // The registry-builder gap this test suite exists to close: a non-Kimi parser
-    // (qwen3_coder, which the parser registry does register a structural-tag builder
-    // for) with a forced tool_choice must still resolve to `StructuralTag` once the
-    // operator has globally enabled structural-tag mode — matching the real
-    // preprocessing path (`apply_tool_choice_structural_tag`'s
-    // `structural_tag_mode != Off` branch), not the narrower Kimi-only reconstruction
-    // this helper used before this fix.
-    #[test]
-    fn operator_enabled_mode_resolves_structural_tag_for_a_non_kimi_parser() {
-        let parsing_options = ParsingOptions {
-            tool_call_parser: Some("qwen3_coder".to_string()),
-            structural_tag_mode: crate::local_model::runtime_config::StructuralTagMode::On,
-            ..Default::default()
-        };
-        let result =
-            apply_request_tool_call_parsing_options(parsing_options, &request(json!("required")))
-                .expect("qwen3_coder + required must resolve a constraint");
-        assert_eq!(
-            result.guided_tool_constraint,
-            GuidedToolConstraint::StructuralTag,
-            "an operator-enabled structural_tag_mode must apply to any registry-supported \
-             parser, not only the Kimi-intrinsic case"
-        );
-    }
-
-    // With the operator default (`structural_tag_mode = Off`), the same non-Kimi
-    // parser must NOT get a structural tag — confirms the mode gate above is real,
-    // not a permanently-on regression.
-    #[test]
-    fn operator_default_mode_off_does_not_resolve_structural_tag_for_a_non_kimi_parser() {
-        let parsing_options = ParsingOptions {
-            tool_call_parser: Some("qwen3_coder".to_string()),
-            ..Default::default()
-        };
-        let result =
-            apply_request_tool_call_parsing_options(parsing_options, &request(json!("required")))
-                .expect("qwen3_coder + required (mode off) must resolve a constraint");
-        assert_ne!(
-            result.guided_tool_constraint,
-            GuidedToolConstraint::StructuralTag
-        );
-    }
-
-    // `tool_choice: none` must never leave the client able to observe a tool call or
-    // a tool-call finish reason, regardless of the operator's structural-tag mode or
-    // exclusion setting. The real preprocessing path may install a ban tag at
-    // generation time for `none` (which is a request-time generation constraint on
-    // the engine, tracked separately from this field), but that must not surface as
-    // a guided-tool-output-parsing constraint here: `with_tool_call_parsing_enabled`
-    // (called unconditionally by this function, below) always suppresses tool-call
-    // output and resets `guided_tool_constraint` to `None` whenever tool-call parsing
-    // is disabled, which `tool_choice: none` always is. Covering both the ban-enabled
-    // and default-exclusion configurations proves this safety invariant holds either
-    // way, not just in the configuration that happens not to trigger the ban path.
-    #[test]
-    fn tool_choice_none_never_exposes_tool_calls_regardless_of_ban_tag_configuration() {
-        for exclude_tools_when_tool_choice_none in [true, false] {
-            let parsing_options = ParsingOptions {
-                tool_call_parser: Some("qwen3_coder".to_string()),
-                structural_tag_mode: crate::local_model::runtime_config::StructuralTagMode::On,
-                exclude_tools_when_tool_choice_none,
-                ..Default::default()
-            };
-            let result =
-                apply_request_tool_call_parsing_options(parsing_options, &request(json!("none")))
-                    .expect("tool_choice=none must resolve a constraint");
-            assert_eq!(
-                result.guided_tool_constraint,
-                GuidedToolConstraint::None,
-                "tool_choice=none must never report a guided-tool-output constraint \
-                 (exclude_tools_when_tool_choice_none={exclude_tools_when_tool_choice_none})"
-            );
-            assert!(
-                result.suppress_tool_calls,
-                "tool_choice=none must suppress tool calls \
-                 (exclude_tools_when_tool_choice_none={exclude_tools_when_tool_choice_none})"
-            );
-        }
-    }
-
-    // `guided_tool_constraint` must validate the forced choice against the real
-    // `tools` list via `get_json_schema_from_tools` (the same function
-    // `apply_tool_choice_guided_decoding` calls at request-preprocessing time)
-    // instead of unconditionally installing a JSON-schema constraint. A
-    // `tool_choice: "required"` request with an empty `tools` list has nothing to
-    // constrain against and must be rejected, not silently resolved to
-    // `GuidedJsonRequired`.
-    #[test]
-    fn required_tool_choice_with_empty_tools_is_rejected() {
-        let value = json!({
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "test"}],
-            "tool_choice": "required",
-            "tools": []
-        });
-        let request: NvCreateChatCompletionRequest =
-            serde_json::from_value(value).expect("request must deserialize");
-        let parsing_options = ParsingOptions {
-            tool_call_parser: Some("hermes".to_string()),
-            ..Default::default()
-        };
-        let result = apply_request_tool_call_parsing_options(parsing_options, &request);
-        assert!(
-            result.is_err(),
-            "tool_choice=required with no tools must not resolve to a bogus GuidedJsonRequired"
-        );
-    }
-
-    // A named tool_choice that references a tool absent from `tools` is equally
-    // unvalidatable and must also be rejected rather than resolved to a
-    // constraint for a tool the request never declared.
-    #[test]
-    fn named_tool_choice_for_absent_tool_is_rejected() {
-        let value = json!({
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "test"}],
-            "tool_choice": {"type": "function", "function": {"name": "does_not_exist"}},
-            "tools": [{
-                "type": "function",
-                "function": {
-                    "name": "get_weather",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"location": {"type": "string"}},
-                        "required": ["location"]
-                    }
-                }
-            }]
-        });
-        let request: NvCreateChatCompletionRequest =
-            serde_json::from_value(value).expect("request must deserialize");
-        let parsing_options = ParsingOptions {
-            tool_call_parser: Some("hermes".to_string()),
-            ..Default::default()
-        };
-        let result = apply_request_tool_call_parsing_options(parsing_options, &request);
-        assert!(
-            result.is_err(),
-            "a named tool_choice for a tool absent from `tools` must not resolve to a \
-             bogus constraint"
-        );
-    }
-
-    // Regression for the CodeRabbit finding on PR #12576 (review comment 3836534587,
-    // filed against this file): `structural_tag_decision` returned `Required`
-    // without checking `tools`, so `guided_tool_constraint` skipped
-    // `get_json_schema_from_tools` entirely for the STRUCTURAL-TAG branch (it
-    // short-circuits to `Ok(StructuralTag)` whenever `uses_structural_tag` is true,
-    // without building or validating anything). The two `hermes` tests above only
-    // ever exercised the non-structural-tag JSON-schema fallback, which already
-    // validated correctly — they never covered the actual bug. Kimi K2 is the
-    // structural-tag-intrinsic parser, so this reproduces the real gap.
-    #[test]
-    fn kimi_k2_required_with_empty_tools_is_rejected() {
-        let value = json!({
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "test"}],
-            "tool_choice": "required",
-            "tools": []
-        });
-        let request: NvCreateChatCompletionRequest =
-            serde_json::from_value(value).expect("request must deserialize");
-        let parsing_options = ParsingOptions {
-            tool_call_parser: Some("kimi_k2".to_string()),
-            ..Default::default()
-        };
-        let result = apply_request_tool_call_parsing_options(parsing_options, &request);
-        assert!(
-            result.is_err(),
-            "kimi_k2 + required with no tools must not resolve to StructuralTag"
-        );
-    }
-
-    #[test]
-    fn kimi_k2_named_tool_choice_for_absent_tool_is_rejected() {
-        let value = json!({
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "test"}],
-            "tool_choice": {"type": "function", "function": {"name": "does_not_exist"}},
-            "tools": [{
-                "type": "function",
-                "function": {
-                    "name": "get_weather",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"location": {"type": "string"}},
-                        "required": ["location"]
-                    }
-                }
-            }]
-        });
-        let request: NvCreateChatCompletionRequest =
-            serde_json::from_value(value).expect("request must deserialize");
-        let parsing_options = ParsingOptions {
-            tool_call_parser: Some("kimi_k2".to_string()),
-            ..Default::default()
-        };
-        let result = apply_request_tool_call_parsing_options(parsing_options, &request);
-        assert!(
-            result.is_err(),
-            "kimi_k2 + a named tool_choice for a tool absent from `tools` must not \
-             resolve to StructuralTag"
-        );
-    }
-
-    #[test]
-    fn kimi_k3_named_tool_choice_for_absent_tool_is_rejected() {
-        let value = json!({
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "test"}],
-            "tool_choice": {"type": "function", "function": {"name": "does_not_exist"}},
-            "tools": [{
-                "type": "function",
-                "function": {
-                    "name": "get_weather",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"location": {"type": "string"}},
-                        "required": ["location"]
-                    }
-                }
-            }]
-        });
-        let request: NvCreateChatCompletionRequest =
-            serde_json::from_value(value).expect("request must deserialize");
-        let parsing_options = ParsingOptions {
-            tool_call_parser: Some("kimi_k3".to_string()),
-            ..Default::default()
-        };
-        let result = apply_request_tool_call_parsing_options(parsing_options, &request);
-        assert!(
-            result.is_err(),
-            "kimi_k3 + a named tool_choice for a tool absent from `tools` must not \
-             resolve to StructuralTag"
-        );
-    }
-
-    #[test]
-    fn kimi_k3_required_with_empty_tools_is_rejected() {
-        let value = json!({
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "test"}],
-            "tool_choice": "required",
-            "tools": []
-        });
-        let request: NvCreateChatCompletionRequest =
-            serde_json::from_value(value).expect("request must deserialize");
-        let parsing_options = ParsingOptions {
-            tool_call_parser: Some("kimi_k3".to_string()),
-            ..Default::default()
-        };
-        let result = apply_request_tool_call_parsing_options(parsing_options, &request);
-        assert!(
-            result.is_err(),
-            "kimi_k3 + required with no tools must be rejected before the XTML path"
-        );
-    }
-
-    // Same gap, operator-enabled path: qwen3_coder only gets a structural tag when
-    // `structural_tag_mode = On` (it is not Kimi-intrinsic). Confirms the fix isn't
-    // narrowly scoped to the two Kimi-intrinsic parsers.
-    #[test]
-    fn operator_enabled_qwen3_coder_required_with_empty_tools_is_rejected() {
-        let value = json!({
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "test"}],
-            "tool_choice": "required",
-            "tools": []
-        });
-        let request: NvCreateChatCompletionRequest =
-            serde_json::from_value(value).expect("request must deserialize");
-        let parsing_options = ParsingOptions {
-            tool_call_parser: Some("qwen3_coder".to_string()),
-            structural_tag_mode: crate::local_model::runtime_config::StructuralTagMode::On,
-            ..Default::default()
-        };
-        let result = apply_request_tool_call_parsing_options(parsing_options, &request);
-        assert!(
-            result.is_err(),
-            "operator-enabled qwen3_coder + required with no tools must not resolve \
-             to StructuralTag"
-        );
-    }
-
-    #[test]
-    fn operator_enabled_qwen3_coder_named_tool_choice_for_absent_tool_is_rejected() {
-        let value = json!({
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "test"}],
-            "tool_choice": {"type": "function", "function": {"name": "does_not_exist"}},
-            "tools": [{
-                "type": "function",
-                "function": {
-                    "name": "get_weather",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"location": {"type": "string"}},
-                        "required": ["location"]
-                    }
-                }
-            }]
-        });
-        let request: NvCreateChatCompletionRequest =
-            serde_json::from_value(value).expect("request must deserialize");
-        let parsing_options = ParsingOptions {
-            tool_call_parser: Some("qwen3_coder".to_string()),
-            structural_tag_mode: crate::local_model::runtime_config::StructuralTagMode::On,
-            ..Default::default()
-        };
-        let result = apply_request_tool_call_parsing_options(parsing_options, &request);
-        assert!(
-            result.is_err(),
-            "operator-enabled qwen3_coder + a named tool_choice for a tool absent from \
-             `tools` must not resolve to StructuralTag"
-        );
+    let args = request
+        .chat_template_args
+        .get_or_insert_with(Default::default);
+    for (key, value) in defaults {
+        args.entry(key.clone()).or_insert_with(|| value.clone());
     }
 }
 
-/// Documentation for a route
+/// Handler contract advertised by a route, independent of its configured URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpenApiRouteKind {
+    ChatCompletions,
+    Completions,
+    Embeddings,
+    Responses,
+    Decisions,
+    SystemOne,
+}
+
+/// Documentation for a route, with optional handler-specific schema metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RouteDoc {
     method: axum::http::Method,
     path: String,
+    openapi_kind: Option<OpenApiRouteKind>,
 }
 
 impl std::fmt::Display for RouteDoc {
@@ -501,18 +119,185 @@ impl std::fmt::Display for RouteDoc {
 }
 
 impl RouteDoc {
+    /// Describe a method/path without inferring a handler contract from its URL.
     pub fn new<T: Into<String>>(method: axum::http::Method, path: T) -> Self {
         RouteDoc {
             method,
             path: path.into(),
+            openapi_kind: None,
         }
     }
 
+    /// Associate this route with its handler contract, including at custom paths.
+    /// Only POST operations currently consume this metadata.
+    pub fn with_openapi_kind(mut self, kind: OpenApiRouteKind) -> Self {
+        self.openapi_kind = Some(kind);
+        self
+    }
+
+    /// Return the handler contract, if the registering router supplied one.
+    pub fn openapi_kind(&self) -> Option<OpenApiRouteKind> {
+        self.openapi_kind
+    }
+
+    /// Return the registered HTTP method.
     pub fn method(&self) -> &axum::http::Method {
         &self.method
     }
 
+    /// Return the registered URL path, including any operator override.
     pub fn path(&self) -> &str {
         &self.path
+    }
+}
+
+#[cfg(test)]
+mod chat_template_defaults_tests {
+    use super::*;
+
+    fn template_defaults(kwargs: serde_json::Value) -> ChatTemplateDefaults {
+        let mut defaults = ChatTemplateDefaults::default();
+        defaults.set_default_chat_template_kwargs(kwargs.as_object().cloned());
+        defaults
+    }
+
+    fn request(extra: serde_json::Value) -> NvCreateChatCompletionRequest {
+        let mut body = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn chat_template_defaults_layers_defaults_under_request_kwargs() {
+        let defaults = template_defaults(
+            serde_json::json!({"clear_thinking": false, "preserve_thinking": true}),
+        );
+        let mut req = request(serde_json::json!({
+            "chat_template_kwargs": {"preserve_thinking": false}
+        }));
+        apply_chat_template_defaults(&defaults, &mut req);
+        assert_eq!(
+            serde_json::to_value(req.chat_template_args).unwrap(),
+            serde_json::json!({"clear_thinking": false, "preserve_thinking": false})
+        );
+
+        let mut req = request(serde_json::json!({}));
+        apply_chat_template_defaults(&ChatTemplateDefaults::default(), &mut req);
+        assert!(req.chat_template_args.is_none());
+    }
+
+    #[test]
+    fn chat_template_defaults_thinking_defaults_yield_to_request_thinking_controls() {
+        let defaults = template_defaults(
+            serde_json::json!({"enable_thinking": false, "clear_thinking": false}),
+        );
+
+        let mut req = request(serde_json::json!({}));
+        apply_chat_template_defaults(&defaults, &mut req);
+        req.normalize_reasoning_template_args().unwrap();
+        let args = req.chat_template_args.unwrap();
+        assert_eq!(args.get("enable_thinking"), Some(&serde_json::json!(false)));
+        assert_eq!(args.get("thinking"), Some(&serde_json::json!(false)));
+
+        let mut req = request(serde_json::json!({"reasoning_effort": "high"}));
+        apply_chat_template_defaults(&defaults, &mut req);
+        req.normalize_reasoning_template_args().unwrap();
+        let args = req.chat_template_args.unwrap();
+        assert_eq!(args.get("enable_thinking"), Some(&serde_json::json!(true)));
+        assert_eq!(args.get("clear_thinking"), Some(&serde_json::json!(false)));
+    }
+
+    #[test]
+    fn chat_template_defaults_treats_null_and_auto_request_values_as_unset() {
+        let defaults = template_defaults(
+            serde_json::json!({"enable_thinking": false, "clear_thinking": false}),
+        );
+        for unset in [serde_json::Value::Null, serde_json::json!("auto")] {
+            let mut req = request(serde_json::json!({
+                "chat_template_kwargs": {"enable_thinking": unset, "reasoning_effort": unset, "x": unset}
+            }));
+            apply_chat_template_defaults(&defaults, &mut req);
+            assert_eq!(
+                serde_json::to_value(req.chat_template_args).unwrap(),
+                serde_json::json!({"enable_thinking": false, "clear_thinking": false})
+            );
+        }
+
+        let mut req = request(serde_json::json!({
+            "chat_template_kwargs": {"enable_thinking": true}
+        }));
+        apply_chat_template_defaults(&defaults, &mut req);
+        assert_eq!(
+            serde_json::to_value(req.chat_template_args).unwrap(),
+            serde_json::json!({"enable_thinking": true, "clear_thinking": false})
+        );
+
+        let mut req = request(serde_json::json!({
+            "chat_template_kwargs": {"enable_thinking": null}
+        }));
+        apply_chat_template_defaults(&ChatTemplateDefaults::default(), &mut req);
+        assert_eq!(
+            serde_json::to_value(req.chat_template_args).unwrap(),
+            serde_json::json!({"enable_thinking": null})
+        );
+    }
+
+    /// The merged defaults reach the reasoning policy that
+    /// `dynamo_preprocessor::parsing_options` applies after this layer.
+    #[test]
+    fn frontend_thinking_default_reaches_reasoning_policy() {
+        use dynamo_frontend_protocols::openai::ParsingOptions;
+        use dynamo_preprocessor::parsing_options::apply_request_tool_call_parsing_options;
+        use serde_json::{Value, json};
+
+        // Kimi K2.5 reasons unless the request or a default turns thinking off.
+        let options = ParsingOptions::new(None, Some("kimi_k25".to_string()));
+        let reasoning_disabled = |defaults: &ChatTemplateDefaults, kwargs: Value| {
+            let mut req = request(json!({
+                "tool_choice": "auto",
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"location": {"type": "string"}},
+                            "required": ["location"]
+                        }
+                    }
+                }]
+            }));
+            req.chat_template_args = serde_json::from_value(kwargs).unwrap();
+            apply_chat_template_defaults(defaults, &mut req);
+            req.normalize_reasoning_template_args().unwrap();
+            apply_request_tool_call_parsing_options(options.clone(), &req)
+                .unwrap()
+                .reasoning_disabled
+        };
+        let mut defaults = ChatTemplateDefaults::default();
+        assert!(!reasoning_disabled(&defaults, Value::Null));
+        defaults.set_default_chat_template_kwargs(
+            json!({"enable_thinking": false}).as_object().cloned(),
+        );
+        assert!(reasoning_disabled(&defaults, Value::Null));
+        for unset in [Value::Null, json!("auto")] {
+            assert!(reasoning_disabled(
+                &defaults,
+                json!({"enable_thinking": unset})
+            ));
+            assert!(reasoning_disabled(
+                &defaults,
+                json!({"reasoning_effort": unset})
+            ));
+        }
+        assert!(!reasoning_disabled(
+            &defaults,
+            json!({"enable_thinking": true})
+        ));
     }
 }

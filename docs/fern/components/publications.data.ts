@@ -18,7 +18,34 @@
  * published somewhere other than the author's own site (Doubleword on
  * TelecomTV, Deloitte on LinkedIn), and keying on the host credited the wrong
  * company. A partner absent from PUBLISHER_LOGOS falls back to its initials.
+ *
+ * `tags` drive the keyword filter. They were chosen by reading each article,
+ * so tag a new entry by what it covers, not by its title alone.
+ *
+ * To feature an entry, give it `pinned` and a `summary`. Keep the row to three:
+ * the cards are sized for one row of three on desktop.
  */
+
+export const PUBLICATION_TAGS = [
+  "Reinforcement learning",
+  "Agentic",
+  "Multimodal",
+  "Disaggregated serving",
+  "Routing",
+  "KV cache offloading",
+  "Storage",
+  "Kubernetes",
+  "Autoscaling",
+  "Fast startup",
+  "Benchmarks & performance",
+  "Wide EP / MoE",
+  "NIXL",
+  "Deployment guide",
+  "Case study",
+  "Announcements",
+] as const;
+
+export type PublicationTag = (typeof PUBLICATION_TAGS)[number];
 
 export interface Publication {
   title: string;
@@ -31,15 +58,434 @@ export interface Publication {
   iso: string | null;
   /** The publisher has since revised the article; shown next to the date. */
   updated?: boolean;
+  /**
+   * Pins the entry to the featured row above the list; lower numbers come
+   * first. A pinned entry still appears in the list below.
+   */
+  pinned?: number;
+  /**
+   * Our own one-line note on what the piece covers, shown only on pinned
+   * cards. Paraphrase; do not quote the article.
+   */
+  summary?: string;
+  /** Filter keywords, from PUBLICATION_TAGS, most relevant first. */
+  tags: PublicationTag[];
 }
 
 export const PUBLICATIONS: Publication[] = [
+  {
+    title: "MinIO AIStor + NVIDIA ModelExpress: 41x Faster Model Loading with GPUDirect",
+    url: "https://www.min.io/blog/from-object-bucket-to-gpu-41x-faster-minio-aistor-with-nvidia-modelexpress",
+    partner: "MinIO",
+    date: "Dec 1, 2026",
+    iso: "2026-12-01",
+    tags: ["Fast startup", "Storage"],
+  },
+  {
+    title: "Cerebras and NVIDIA Collaborate to Accelerate Agentic Inference",
+    url: "https://www.cerebras.ai/press-release/cerebras-and-nvidia-collaborate-to-accelerate-agentic-inference",
+    partner: "Cerebras",
+    date: "Dec 1, 2026",
+    iso: "2026-12-01",
+    tags: ["Agentic", "Disaggregated serving", "Announcements"],
+  },
+  {
+    title: "分離推論の KV 転送を push と pull で整理する",
+    url: "https://zenn.dev/tosshi/articles/4e75a768f14852",
+    partner: "Zenn",
+    date: "Nov 27, 2026",
+    iso: "2026-11-27",
+    tags: ["NIXL", "Disaggregated serving"],
+  },
+  {
+    title: "NVIDIA SnapshotはGPU推論の立ち上げを速めるか——チェックポイント方式の価値と導入判断",
+    url: "https://zenn.dev/mstmt/articles/a6596e8c0ca9fd",
+    partner: "Zenn",
+    date: "Nov 25, 2026",
+    iso: "2026-11-25",
+    tags: ["Fast startup"],
+  },
+  {
+    title: "Saturn Cloud and Tileward Partner to Serve More Tokens on Every GPU",
+    url: "https://saturncloud.io/blog/saturn-cloud-and-tileward-partner-to-serve-more-tokens-on-every-gpu/",
+    partner: "Saturn Cloud",
+    date: "Nov 19, 2026",
+    iso: "2026-11-19",
+    tags: ["Announcements"],
+  },
+  {
+    title: "Amazon SageMaker Inference: 2026 Launches in Review, Part 2",
+    url: "https://aws.amazon.com/blogs/machine-learning/amazon-sagemaker-inference-2026-launches-in-review-part-2/",
+    partner: "AWS",
+    date: "Nov 19, 2026",
+    iso: "2026-11-19",
+    tags: ["Announcements"],
+  },
+  {
+    title: "Serving GLM-5.3 Coding Agents Faster on NVIDIA GB200 NVL72",
+    url: "https://crusoe.ai/resources/blog/serving-glm-5-3-coding-agents-faster-on-nvidia-gb200-nvl72",
+    partner: "Crusoe",
+    date: "Nov 17, 2026",
+    iso: "2026-11-17",
+    tags: ["Agentic", "Disaggregated serving", "Benchmarks & performance"],
+  },
+  {
+    title: "Managed NVIDIA Dynamo on Amazon SageMaker HyperPod Inference",
+    url: "https://aws.amazon.com/blogs/machine-learning/managed-nvidia-dynamo-on-amazon-sagemaker-hyperpod-inference/",
+    partner: "AWS",
+    date: "Nov 17, 2026",
+    iso: "2026-11-17",
+    tags: ["Announcements", "Disaggregated serving", "Routing", "Kubernetes"],
+  },
+  {
+    title: "NVIDIA Dynamo Deep Dive: KV Routing, NIXL & Planner",
+    url: "https://blog.shubhamtatvamasi.com/inside-nvidia-dynamo-deep-dive",
+    partner: "Shubham Tatvamasi",
+    date: "Nov 17, 2026",
+    iso: "2026-11-17",
+    tags: ["Routing", "NIXL", "Autoscaling"],
+  },
+  {
+    title: "The Air-Cooled Token Factory: Intel GPU D-Series + SambaRack SN50",
+    url: "https://sambanova.ai/blog/the-air-cooled-token-factory-intel-gpu-d-series-sambarack-sn50",
+    partner: "SambaNova",
+    date: "Nov 15, 2026",
+    iso: "2026-11-15",
+    tags: ["Disaggregated serving", "Routing"],
+  },
+  {
+    title: "What I Learned in the Inference Tracks at KubeCon NA 2026",
+    url: "https://superlinked.com/blog/kubecon-na-2026-inference",
+    partner: "Superlinked",
+    date: "Nov 13, 2026",
+    iso: "2026-11-13",
+    tags: ["Kubernetes", "NIXL"],
+  },
+  {
+    title: "DeepSeek-V4.1-Flash on Vera Rubin NVL72: 58x Throughput vs. GB300 NVL72 at 387 tokens/s",
+    url: "https://vllm.ai/blog/2026-11-12-deepseek-v41-flash-vera-rubin",
+    partner: "vLLM",
+    date: "Nov 12, 2026",
+    iso: "2026-11-12",
+    tags: ["Wide EP / MoE", "Routing", "Benchmarks & performance"],
+  },
+  {
+    title: "Encoder Disaggregation in vLLM: Scaling Multimodal Serving with EPD",
+    url: "https://vllm.ai/blog/2026-11-11-encoder-disaggregation-epd",
+    partner: "vLLM",
+    date: "Nov 11, 2026",
+    iso: "2026-11-11",
+    tags: ["Multimodal", "Disaggregated serving", "NIXL"],
+  },
+  {
+    title: "NVIDIA and Crusoe Cut GLM-5.3 Startup from 8 Minutes to 31 Seconds with NVIDIA Snapshot",
+    url: "https://crusoe.ai/resources/blog/nvidia-snapshot-crusoe-cloud",
+    partner: "Crusoe",
+    date: "Nov 10, 2026",
+    iso: "2026-11-10",
+    tags: ["Fast startup", "Benchmarks & performance"],
+  },
+  {
+    title: "The RCA Bot Needed an RCA: Compute Confidence, Don't Generate It",
+    url: "https://events.linuxfoundation.org/kubecon-cloudnativecon-north-america/co-located-events/cncf-hosted-co-located-schedule/?id=1269543",
+    partner: "Adobe",
+    date: "Nov 9, 2026",
+    iso: "2026-11-09",
+    tags: ["Agentic", "Routing", "Case study"],
+  },
+  {
+    title: "Inference Performance Index: Changing the Way We Measure Inference Capacity",
+    url: "https://epoch.ai/publications/inference-performance-index",
+    partner: "Epoch AI",
+    date: "Nov 9, 2026",
+    iso: "2026-11-09",
+    tags: ["Benchmarks & performance"],
+  },
+  {
+    title: "Faster LLM Inference Startup: What You Need to Know",
+    url: "https://www.cncf.io/blog/2026/11/06/faster-llm-inference-startup-what-you-need-to-know/",
+    partner: "CNCF",
+    date: "Nov 6, 2026",
+    iso: "2026-11-06",
+    tags: ["Fast startup", "Kubernetes"],
+  },
+  {
+    title: "Where Does GPU Time Go Between the Checkpoint and the First Token?",
+    url: "https://www.ddn.com/blog/where-does-gpu-time-go-between-the-checkpoint-and-the-first-token/",
+    partner: "DDN",
+    date: "Nov 4, 2026",
+    iso: "2026-11-04",
+    tags: ["Fast startup", "KV cache offloading", "Storage"],
+  },
+  {
+    title: "Benchmarking NVIDIA Snapshot for Loading Large Models in Seconds",
+    url: "https://saturncloud.io/blog/benchmarking-nvidia-dynamo-snapshot/",
+    partner: "Saturn Cloud",
+    date: "Nov 2, 2026",
+    iso: "2026-11-02",
+    tags: ["Fast startup", "Benchmarks & performance"],
+  },
+  {
+    title: "NVIDIA Dynamo in Practice: Scaling Disaggregated Inference on Rafay Token Factory",
+    url: "https://rafay.co/ai-and-cloud-native-blog/nvidia-dynamo-disaggregated-inference-rafay-token-factory",
+    partner: "Rafay",
+    date: "Oct 29, 2026",
+    iso: "2026-10-29",
+    tags: ["Disaggregated serving", "Case study", "Kubernetes"],
+  },
+  {
+    title: "Accelerate Agentic AI with NVIDIA Nemotron Models on Amazon EKS and SageMaker HyperPod EKS",
+    url: "https://aws.amazon.com/blogs/machine-learning/accelerate-agentic-ai-with-nvidia-nemotron-models-on-amazon-eks-and-sagemaker-hyperpod-eks/",
+    partner: "AWS",
+    date: "Oct 29, 2026",
+    iso: "2026-10-29",
+    tags: ["Agentic", "Kubernetes", "Disaggregated serving", "Deployment guide"],
+  },
+  {
+    title: "Serving DeepSeek-V4.1-Flash at Scale: vLLM Matches DeepInfer and Scales to GB300 NVL72",
+    url: "https://vllm.ai/blog/2026-10-23-deepseek-v41-flash-pd-wide-ep",
+    partner: "vLLM",
+    date: "Oct 23, 2026",
+    iso: "2026-10-23",
+    tags: ["Wide EP / MoE", "Disaggregated serving", "NIXL"],
+  },
+  {
+    title: "Post-Training at the Frontier",
+    url: "https://www.coreweave.com/blog/post-training-at-the-frontier",
+    partner: "CoreWeave",
+    date: "Oct 22, 2026",
+    iso: "2026-10-22",
+    tags: ["Reinforcement learning", "Fast startup"],
+  },
+  {
+    title: "NVIDIA Vera Rubin Changes the Compute Architecture. The Data Architecture Has to Change With It",
+    url: "https://www.ddn.com/blog/nvidia-vera-rubin-changes-the-compute-architecture.-the-data-architecture-has-to-change-with-it/",
+    partner: "DDN",
+    date: "Oct 22, 2026",
+    iso: "2026-10-22",
+    tags: ["KV cache offloading", "Storage", "NIXL"],
+  },
+  {
+    title: "Inference Is Where AI Starts Paying Off: What M2M Tech and a Seattle Intersection Show Us",
+    url: "https://www.ddn.com/blog/inference-is-where-ai-starts-paying-off-what-m2m-tech-and-a-seattle-intersection-show-us/",
+    partner: "DDN",
+    date: "Oct 21, 2026",
+    iso: "2026-10-21",
+    tags: ["Case study", "KV cache offloading", "Storage"],
+  },
+  {
+    title: "Scaling KV Cache Beyond GPU and CPU Memory with IBM, Tensormesh, and Supermicro, Powered by NVIDIA Technology",
+    url: "https://tensormesh.ai/blog/blog-scaling-kv-cache-ibm-storage-scale",
+    partner: "Tensormesh",
+    date: "Oct 21, 2026",
+    iso: "2026-10-21",
+    tags: ["KV cache offloading", "Storage"],
+  },
+  {
+    title: "Day 0 Support for Reflection's Beam on Google Cloud: 5x Faster Perf with llm-d and NVIDIA Dynamo",
+    url: "https://cloud.google.com/blog/topics/ai-infrastructure/day-0-support-with-5x-perf-for-reflection-beam-on-google-cloud",
+    partner: "Google Cloud",
+    date: "Oct 16, 2026",
+    iso: "2026-10-16",
+    tags: ["Agentic", "Routing", "Kubernetes"],
+  },
+  {
+    title: "Push-Based KV Transfer to Improve TTFT and TPOT for Disaggregated Inference in vLLM",
+    url: "https://vllm.ai/blog/2026-10-14-nixl-push-connector",
+    partner: "vLLM",
+    date: "Oct 14, 2026",
+    iso: "2026-10-14",
+    tags: ["NIXL", "Disaggregated serving"],
+  },
+  {
+    title: "Saturn Cloud Brings Open-Source NVIDIA Run:ai to AI Cloud Operators",
+    url: "https://saturncloud.io/blog/saturn-cloud-nvidia-runai-integration/",
+    partner: "Saturn Cloud",
+    date: "Oct 12, 2026",
+    iso: "2026-10-12",
+    tags: ["Kubernetes", "Disaggregated serving", "Announcements"],
+  },
+  {
+    title: "Session-Aware Agentic Inference with NVIDIA Dynamo",
+    url: "https://pytorch.org/blog/session-aware-agentic-inference-with-nvidia-dynamo/",
+    partner: "PyTorch",
+    date: "Oct 8, 2026",
+    iso: "2026-10-08",
+    tags: ["Agentic", "Routing"],
+  },
+  {
+    title: "Turning GPU-Hours Into Tokens: How Viettel Cloud Serves Multiple LLM Families With NVIDIA Dynamo",
+    url: "https://viettelcloud.vn/en/tech-blog/4/142",
+    partner: "Viettel Cloud",
+    date: "Oct 4, 2026",
+    iso: "2026-10-04",
+    tags: ["Case study", "Agentic", "Routing", "Autoscaling", "Disaggregated serving"],
+  },
+  {
+    title: "Prime Inference: Fast, Reliable Serving for Frontier Open Models",
+    url: "https://www.primeintellect.ai/blog/prime-inference",
+    partner: "Prime Intellect",
+    date: "Oct 2, 2026",
+    iso: "2026-10-02",
+    tags: ["Case study", "Disaggregated serving", "Agentic"],
+    pinned: 3,
+    summary:
+      "How Prime Intellect serves frontier open models in production, with Dynamo routing and orchestrating disaggregated prefill and decode on top of vLLM.",
+  },
+  {
+    title: "CoreWeave Forge: Turn AI Iteration Into Compounding Improvement",
+    url: "https://www.coreweave.com/blog/coreweave-forge-turn-ai-iteration-into-compounding-improvement",
+    partner: "CoreWeave",
+    date: "Sep 30, 2026",
+    iso: "2026-09-30",
+    tags: ["Reinforcement learning"],
+    pinned: 1,
+    summary:
+      "CoreWeave's platform for turning model iteration into compounding gains, with RL rollouts built on the same Dynamo foundation as CoreWeave Inference.",
+  },
+  {
+    title: "FastVideo UniServe: Production Serving for FastH3 on NVIDIA Blackwell GPUs at 1.8x Lower Latency and 1.45x Higher Throughput",
+    url: "https://haoailab.com/blogs/uniserve-fasth3/",
+    partner: "Hao AI Lab / UCSD",
+    date: "Sep 29, 2026",
+    iso: "2026-09-29",
+    tags: ["Multimodal", "Benchmarks & performance"],
+  },
+  {
+    title: "Taking vLLM Apart: A Practical Guide to Disaggregated Serving",
+    url: "https://vllm.ai/blog/2026-09-29-disaggregated-serving-guide",
+    partner: "vLLM",
+    date: "Sep 29, 2026",
+    iso: "2026-09-29",
+    tags: ["Disaggregated serving"],
+  },
+  {
+    title: "Red Hat Delivers Peak Performance on Kubernetes and CPUs in MLPerf Inference v6.1",
+    url: "https://www.redhat.com/en/blog/red-hat-delivers-peak-performance-kubernetes-cpus-mlperf-inference-v61",
+    partner: "Red Hat",
+    date: "Sep 29, 2026",
+    iso: "2026-09-29",
+    tags: ["Benchmarks & performance", "Kubernetes", "Multimodal"],
+  },
+  {
+    title: "Crusoe's MLPerf Inference v6.1 Results on NVIDIA GB200 NVL72",
+    url: "https://www.crusoe.ai/resources/blog/crusoes-mlperf-inference-v6-1-results-on-nvidia-gb200-nvl72",
+    partner: "Crusoe",
+    date: "Sep 16, 2026",
+    iso: "2026-09-16",
+    tags: ["Benchmarks & performance", "Disaggregated serving"],
+  },
+  {
+    title: "One Model, Two GPU Vendors: Disaggregated Inference from H100 to MI300X",
+    url: "https://www.neureality.ai/one-model-two-gpu-vendors-disaggregated-inference-from-h100-to-mi300x/",
+    partner: "NeuReality",
+    date: "Sep 15, 2026",
+    iso: "2026-09-15",
+    tags: ["Disaggregated serving", "NIXL"],
+  },
+  {
+    title: "Pinterest Builds a New Foundation for Multimodal AI With NVIDIA",
+    url: "https://newsroom.pinterest.com/news/newsroom-pinterest-x-nvidia/",
+    partner: "Pinterest",
+    date: "Sep 14, 2026",
+    iso: "2026-09-14",
+    tags: ["Multimodal", "Announcements"],
+  },
+  {
+    title: "Building Pinterest's VLM Serving Stack on NVIDIA Dynamo",
+    url: "https://medium.com/pinterest-engineering/building-pinterests-vlm-serving-stack-on-nvidia-dynamo-0dce6e93d0f3",
+    partner: "Pinterest",
+    date: "Sep 11, 2026",
+    iso: "2026-09-11",
+    tags: ["Case study", "Multimodal", "Disaggregated serving", "Routing"],
+  },
+  {
+    title: "DeepSeek-V4.1-Flash: More Efficient Prefill for Coding Agents",
+    url: "https://www.baseten.co/blog/deepseek-v41-flash-more-efficient-prefill-for-coding-agents/",
+    partner: "Baseten",
+    date: "Sep 11, 2026",
+    iso: "2026-09-11",
+    tags: ["Agentic", "Routing"],
+  },
+  {
+    title: "Reproducing (and Beating) a Published Inference Benchmark: A DeepSeek V4 Pro Debugging Story",
+    url: "https://www.neureality.ai/reproducing-and-beating-a-published-inference-benchmark-a-deepseek-v4-pro-debugging-story/",
+    partner: "NeuReality",
+    date: "Sep 6, 2026",
+    iso: "2026-09-06",
+    tags: ["Benchmarks & performance"],
+  },
+  {
+    title: "Get Started with Kimi K3 on CoreWeave Dedicated Inference",
+    url: "https://www.coreweave.com/blog/get-started-with-kimi-k3-dedicated-inference",
+    partner: "CoreWeave",
+    date: "Aug 26, 2026",
+    iso: "2026-08-26",
+    tags: ["Deployment guide"],
+  },
+  {
+    title: "Optimizing LLM Serving Efficiency: Moving Beyond KV Cache Reuse to Token-Load Awareness with Ray Serve LLM",
+    url: "https://www.anyscale.com/blog/llm-kv-token-aware-routing",
+    partner: "Anyscale",
+    date: "Aug 25, 2026",
+    iso: "2026-08-25",
+    tags: ["Routing"],
+  },
+  {
+    title: "AgentX - InferenceXv3: Does the CUDA Moat Hold Up in Agentic Inferencing?",
+    url: "https://inferencex.semianalysis.com/blog/agentx-inferencexv3-does-cuda-moat",
+    partner: "SemiAnalysis / InferenceX",
+    date: "Aug 24, 2026",
+    iso: "2026-08-24",
+    tags: ["Agentic", "Benchmarks & performance"],
+  },
+  {
+    title: "Multi-Node Dynamo Model Loading: MatrixHub Distribution and GPU P2P",
+    url: "https://matrixhub.ai/blog/matrixhub-modelexpress-dynamo-p2p",
+    partner: "MatrixHub",
+    date: "Aug 12, 2026",
+    iso: "2026-08-12",
+    tags: ["Fast startup", "NIXL", "Kubernetes", "Deployment guide"],
+  },
+  {
+    title: "Accelerate Inference on AKS with Azure Blob Storage and NVIDIA Dynamo",
+    url: "https://techcommunity.microsoft.com/blog/azurestorageblog/accelerate-inference-on-aks-with-azure-blob-storage-and-nvidia-dynamo/4543408",
+    partner: "Microsoft Azure",
+    date: "Aug 11, 2026",
+    iso: "2026-08-11",
+    tags: ["Storage", "KV cache offloading", "Fast startup", "NIXL"],
+  },
+  {
+    title: "The Case for Disaggregated LLM Serving",
+    url: "https://blog.doubleword.ai/when-to-disaggregate",
+    partner: "Doubleword",
+    date: "Aug 11, 2026",
+    iso: "2026-08-11",
+    tags: ["Disaggregated serving"],
+  },
+  {
+    title: "Faster at Every Context Length: How KV Cache Offloading to Object Storage Transforms AI Inference",
+    url: "https://cloudian.com/blog/how-kv-cache-offloading-to-object-storage-transforms-ai-inference/",
+    partner: "Cloudian",
+    date: "Jul 28, 2026",
+    iso: "2026-07-28",
+    tags: ["KV cache offloading", "Storage"],
+  },
+  {
+    title: "How to Build a Day-0 API for Kimi K3",
+    url: "https://www.baseten.co/blog/how-to-build-a-day-zero-api-for-kimi-k3/",
+    partner: "Baseten",
+    date: "Jul 27, 2026",
+    iso: "2026-07-27",
+    tags: ["Routing", "Agentic"],
+  },
   {
     title: "How We Cut Inference Cold Start to Seconds With NVIDIA Dynamo",
     url: "https://www.photoroom.com/inside-photoroom/how-we-cut-gpu-cold-starts-from-minutes-to-seconds-with-memory-checkpointing",
     partner: "Photoroom",
     date: "Jul 23, 2026",
     iso: "2026-07-23",
+    tags: ["Case study", "Fast startup"],
   },
   {
     title: "NVIDIA Vera Rubin NVL72 on CoreWeave: 10x More Tokens per Megawatt",
@@ -47,6 +493,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "CoreWeave",
     date: "Jul 21, 2026",
     iso: "2026-07-21",
+    tags: ["Benchmarks & performance", "Disaggregated serving"],
   },
   {
     title: "Gcore Introduces Global Inference Routing Accelerated by NVIDIA Dynamo",
@@ -54,6 +501,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Gcore",
     date: "Jul 20, 2026",
     iso: "2026-07-20",
+    tags: ["Routing"],
   },
   {
     title: "SWE-1.7: Frontier Intelligence at a Fraction of the Cost",
@@ -61,6 +509,10 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Cognition",
     date: "Jul 8, 2026",
     iso: "2026-07-08",
+    tags: ["Case study", "Reinforcement learning", "Agentic"],
+    pinned: 2,
+    summary:
+      "How Cognition trained SWE-1.7 with RL across clusters on three continents, using Dynamo to manage inference engine lifecycles and reroute work when a replica fails.",
   },
   {
     title: "Booting Fast and Slow",
@@ -68,6 +520,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "H Company",
     date: "Jul 8, 2026",
     iso: "2026-07-08",
+    tags: ["Case study", "Fast startup"],
   },
   {
     title: "Introducing and a Deep Dive Into Dynamo with vCluster",
@@ -75,6 +528,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "vCluster",
     date: "Jul 7, 2026",
     iso: "2026-07-07",
+    tags: ["Kubernetes"],
   },
   {
     title: "Lowering Multimodal Inference Cost with Heterogeneous E/PD Disaggregation",
@@ -82,6 +536,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Intel",
     date: "Jun 26, 2026",
     iso: "2026-06-26",
+    tags: ["Multimodal", "Disaggregated serving"],
   },
   {
     title: "How We Built the World's Fastest API for GLM-5.2",
@@ -89,6 +544,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Baseten",
     date: "Jun 23, 2026",
     iso: "2026-06-23",
+    tags: ["Disaggregated serving", "Routing"],
   },
   {
     title: "RL at 1T Scale: prime-rl Performance Deep Dive",
@@ -96,6 +552,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Prime Intellect",
     date: "Jun 21, 2026",
     iso: "2026-06-21",
+    tags: ["Reinforcement learning", "Wide EP / MoE"],
   },
   {
     title: "Keynote: Plug in and Scale: Serving LLM Models on Kubernetes Made Simple",
@@ -103,6 +560,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "AstraZeneca",
     date: "Jun 18, 2026",
     iso: "2026-06-18",
+    tags: ["Kubernetes", "Autoscaling"],
   },
   {
     title: "Deploy a Dynamo Inference Service with PD Disaggregation",
@@ -110,6 +568,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Alibaba Cloud / ACK",
     date: "Jun 15, 2026",
     iso: "2026-06-15",
+    tags: ["Disaggregated serving", "Kubernetes", "Deployment guide", "NIXL"],
   },
   {
     title: "Deploying NVIDIA Dynamo PD Disaggregation With dstack",
@@ -117,6 +576,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "dstack",
     date: "Jun 10, 2026",
     iso: "2026-06-10",
+    tags: ["Disaggregated serving", "Deployment guide"],
   },
   {
     title: "How the UK Is Turning Sovereign AI Ambition Into Action With NVIDIA Technologies",
@@ -124,6 +584,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Doubleword",
     date: "Jun 8, 2026",
     iso: "2026-06-08",
+    tags: ["Announcements"],
   },
   {
     title: "What Is Context Memory? The New Infrastructure Layer Powering AI Inference",
@@ -131,6 +592,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "WEKA",
     date: "May 28, 2026",
     iso: "2026-05-28",
+    tags: ["KV cache offloading", "Storage"],
   },
   {
     title: "NVIDIA Dynamo on AKS - Autoscaling LLM Inference",
@@ -138,6 +600,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Microsoft Azure",
     date: "May 13, 2026",
     iso: "2026-05-13",
+    tags: ["Autoscaling", "Kubernetes"],
   },
   {
     title: "Serving DeepSeek-V4: Why Million-Token Context Is an Inference Systems Problem",
@@ -145,6 +608,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Together AI",
     date: "May 11, 2026",
     iso: "2026-05-11",
+    tags: ["Wide EP / MoE"],
   },
   {
     title: "NVIDIA Dynamo on AKS: Disaggregated LLM Inference with H100 GPUs",
@@ -152,6 +616,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Azure Global Black Belt",
     date: "May 8, 2026",
     iso: "2026-05-08",
+    tags: ["Kubernetes", "Disaggregated serving", "Deployment guide"],
   },
   {
     title: "GB200 NVL72 vs B200 on Kimi K2.5: 3.1x from Wide EP vLLM",
@@ -159,6 +624,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "SemiAnalysis / InferenceX",
     date: "Apr 23, 2026",
     iso: "2026-04-23",
+    tags: ["Wide EP / MoE", "Benchmarks & performance"],
   },
   {
     title: "Amazon SageMaker AI Now Supports Optimized Generative AI Inference Recommendations",
@@ -166,6 +632,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "AWS",
     date: "Apr 22, 2026",
     iso: "2026-04-22",
+    tags: ["Benchmarks & performance"],
   },
   {
     title: "ClearML + NVIDIA Dynamo: A Production Control Plane for Distributed AI Inference at Scale",
@@ -173,6 +640,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "ClearML",
     date: "Apr 9, 2026",
     iso: "2026-04-09",
+    tags: ["Autoscaling", "Kubernetes"],
   },
   {
     title: "NVIDIA Dynamo: Turning Disaggregated Inference Into a Production System",
@@ -180,6 +648,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Rafay",
     date: "Apr 7, 2026",
     iso: "2026-04-07",
+    tags: ["Disaggregated serving", "Kubernetes"],
   },
   {
     title: "Introduction to Disaggregated Inference: Why It Matters",
@@ -187,6 +656,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Rafay",
     date: "Mar 29, 2026",
     iso: "2026-03-29",
+    tags: ["Disaggregated serving"],
   },
   {
     title: "NVIDIA Dynamo 1.0: Disaggregated LLM Inference Deployment Guide (2026)",
@@ -194,6 +664,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Spheron",
     date: "Mar 25, 2026",
     iso: "2026-03-25",
+    tags: ["Disaggregated serving", "Deployment guide", "NIXL"],
   },
   {
     title: "San Jose GTC 2026 Wrap-Up",
@@ -201,6 +672,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "GMI Cloud",
     date: "Mar 24, 2026",
     iso: "2026-03-24",
+    tags: ["Announcements"],
   },
   {
     title: "NVIDIA Dynamo 1.0 Is Now Available to DigitalOcean Customers",
@@ -208,6 +680,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "DigitalOcean",
     date: "Mar 19, 2026",
     iso: "2026-03-19",
+    tags: ["Announcements"],
   },
   {
     title: "Infrastructure for Enterprise AI Inference With Vultr, DDN, NVIDIA Dynamo and Nemotron",
@@ -215,6 +688,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Vultr",
     date: "Mar 17, 2026",
     iso: "2026-03-17",
+    tags: ["Announcements", "Storage"],
   },
   {
     title: "How Rafay and NVIDIA Help Neoclouds Monetize Accelerated Computing",
@@ -222,6 +696,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Rafay",
     date: "Mar 17, 2026",
     iso: "2026-03-17",
+    tags: ["Kubernetes", "Announcements"],
   },
   {
     title: "Running GenAI at Amazon Ads Scale: Lessons from Building and Operating LLM Inference Systems",
@@ -229,6 +704,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Amazon Ads",
     date: "Mar 16, 2026",
     iso: "2026-03-16",
+    tags: ["Case study"],
   },
   {
     title: "LMCache + NVIDIA Dynamo 1.0: A Match Made in Inference Heaven",
@@ -236,6 +712,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "LMCache",
     date: "Mar 16, 2026",
     iso: "2026-03-16",
+    tags: ["KV cache offloading"],
   },
   {
     title: "2x Faster Inference With KV Cache-Aware Routing",
@@ -243,6 +720,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Baseten",
     date: "Mar 16, 2026",
     iso: "2026-03-16",
+    tags: ["Routing"],
   },
   {
     title: "Reducing TTFT by CPUMaxxing Tokenization",
@@ -250,6 +728,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Crusoe",
     date: "Mar 16, 2026",
     iso: "2026-03-16",
+    tags: ["Benchmarks & performance"],
   },
   {
     title: "Crusoe Expands NVIDIA Collaboration Across the Full AI Factory Stack",
@@ -257,6 +736,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Crusoe",
     date: "Mar 16, 2026",
     iso: "2026-03-16",
+    tags: ["Announcements"],
   },
   {
     title: "GMI Cloud Supports NVIDIA Dynamo 1.0 and OpenShell",
@@ -264,6 +744,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "GMI Cloud",
     date: "Mar 16, 2026",
     iso: "2026-03-16",
+    tags: ["Announcements"],
   },
   {
     title: "Google Cloud AI Infrastructure at NVIDIA GTC 2026",
@@ -271,6 +752,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Google Cloud",
     date: "Mar 16, 2026",
     iso: "2026-03-16",
+    tags: ["Announcements"],
   },
   {
     title: "Together AI at NVIDIA GTC 2026",
@@ -278,6 +760,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Together AI",
     date: "Mar 16, 2026",
     iso: "2026-03-16",
+    tags: ["Announcements"],
   },
   {
     title: "How DigitalOcean's Agentic Inference Cloud Achieved 67% Lower Inference Costs for Workato",
@@ -285,6 +768,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "DigitalOcean / Workato",
     date: "Mar 4, 2026",
     iso: "2026-03-04",
+    tags: ["Case study", "Routing", "Agentic"],
     updated: true,
   },
   {
@@ -293,6 +777,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Alibaba Cloud community",
     date: "Mar 1, 2026",
     iso: "2026-03-01",
+    tags: ["Disaggregated serving", "KV cache offloading", "Autoscaling"],
   },
   {
     title: "Deloitte Drives AI Transformations With NVIDIA Dynamo and Nemotron",
@@ -300,6 +785,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Deloitte",
     date: "Mar 2026",
     iso: "2026-03-01",
+    tags: ["Announcements"],
   },
   {
     title: "Deployment of NVIDIA Dynamo",
@@ -307,6 +793,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "OpenNebula",
     date: "Mar 2026",
     iso: "2026-03-01",
+    tags: ["Deployment guide", "Kubernetes"],
   },
   {
     title: "Introducing Faster, Lower-Cost LLM Inference With NVIDIA Dynamo",
@@ -314,6 +801,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Gcore",
     date: "Feb 25, 2026",
     iso: "2026-02-25",
+    tags: ["Announcements", "Disaggregated serving"],
   },
   {
     title: "Gcore Integrates NVIDIA Dynamo as a Fully Managed Service",
@@ -321,6 +809,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Gcore",
     date: "Feb 24, 2026",
     iso: "2026-02-24",
+    tags: ["Announcements"],
   },
   {
     title: "Unlocking 25x Inference Performance with SGLang on NVIDIA GB300 NVL72",
@@ -328,6 +817,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "LMSYS / SGLang",
     date: "Feb 20, 2026",
     iso: "2026-02-20",
+    tags: ["Benchmarks & performance", "Wide EP / MoE", "Disaggregated serving"],
   },
   {
     title: "The Baseten Inference Stack at NVIDIA Dynamo Day",
@@ -335,6 +825,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Baseten",
     date: "Feb 3, 2026",
     iso: "2026-02-03",
+    tags: ["Disaggregated serving", "Routing", "KV cache offloading"],
   },
   {
     title: "CoreWeave Achieves NVIDIA Exemplar Cloud Validation for Inference",
@@ -342,6 +833,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "CoreWeave",
     date: "Jan 28, 2026",
     iso: "2026-01-28",
+    tags: ["Benchmarks & performance"],
   },
   {
     title: "Scaling WideEP Mixture-of-Experts Inference with Google Cloud A4X (GB200) and NVIDIA Dynamo",
@@ -349,6 +841,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Google Cloud",
     date: "Jan 22, 2026",
     iso: "2026-01-22",
+    tags: ["Wide EP / MoE", "Kubernetes"],
   },
   {
     title: "Supercharging AI Inference: Pure KVA Now Integrates with NVIDIA Dynamo for Scalable, Low-Latency LLM Inference",
@@ -356,6 +849,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Everpure / Pure Storage",
     date: "Jan 14, 2026",
     iso: "2026-01-14",
+    tags: ["KV cache offloading", "Storage"],
   },
   {
     title: "NVIDIA Dynamo + VAST = Scalable, Optimized Inference",
@@ -363,6 +857,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "VAST Data",
     date: "Dec 16, 2025",
     iso: "2025-12-16",
+    tags: ["KV cache offloading", "Storage"],
   },
   {
     title: "Disaggregated Inference: 18 Months Later",
@@ -370,6 +865,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Hao AI Lab / UCSD",
     date: "Nov 3, 2025",
     iso: "2025-11-03",
+    tags: ["Disaggregated serving"],
   },
   {
     title: "Scaling Multi-Node LLM Inference with NVIDIA Dynamo and ND GB200 NVL72 GPUs on AKS",
@@ -377,6 +873,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Microsoft Azure / AKS",
     date: "Oct 24, 2025",
     iso: "2025-10-24",
+    tags: ["Kubernetes", "Disaggregated serving", "Wide EP / MoE"],
   },
   {
     title: "Fast and Efficient AI Inference with New NVIDIA Dynamo Recipe on AI Hypercomputer",
@@ -384,6 +881,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "Google Cloud",
     date: "Sep 10, 2025",
     iso: "2025-09-10",
+    tags: ["Disaggregated serving", "Deployment guide"],
   },
   {
     title: "Accelerate Generative AI Inference with NVIDIA Dynamo and Amazon EKS",
@@ -391,6 +889,7 @@ export const PUBLICATIONS: Publication[] = [
     partner: "AWS",
     date: "Jul 15, 2025",
     iso: "2025-07-15",
+    tags: ["Kubernetes", "Disaggregated serving", "Routing"],
   },
   {
     title: "Run Nvidia Dynamo on Any Cloud or Kubernetes with SkyPilot",
@@ -398,5 +897,6 @@ export const PUBLICATIONS: Publication[] = [
     partner: "SkyPilot",
     date: "Undated",
     iso: null,
+    tags: ["Deployment guide", "Kubernetes"],
   },
 ];

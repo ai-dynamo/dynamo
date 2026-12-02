@@ -37,21 +37,8 @@ spec:
                 - "1.0"
                 - --disaggregation-mode
                 - decode
-                - --aic-perf-model
-                - --aic-backend
-                - vllm
-                - --aic-backend-version
-                - 0.14.0
-                - --aic-system
-                - h100_sxm
-                - --aic-tp-size
-                - "1"
-                - --aic-moe-tp-size
-                - "1"
-                - --aic-moe-ep-size
-                - "1"
-                - --aic-attention-dp-size
-                - "1"
+                - --ais-perf-model
+                - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
                 - --engine-type
                 - vllm
               command:
@@ -80,21 +67,8 @@ spec:
                 - "1.0"
                 - --disaggregation-mode
                 - prefill
-                - --aic-perf-model
-                - --aic-backend
-                - vllm
-                - --aic-backend-version
-                - 0.14.0
-                - --aic-system
-                - h100_sxm
-                - --aic-tp-size
-                - "1"
-                - --aic-moe-tp-size
-                - "1"
-                - --aic-moe-ep-size
-                - "1"
-                - --aic-attention-dp-size
-                - "1"
+                - --ais-perf-model
+                - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
                 - --engine-type
                 - vllm
               command:
@@ -125,7 +99,7 @@ spec:
   podTemplate:
     metadata:
       annotations:
-        nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+        nvidia.com/dynamo-operator-origin-version: $var:operator-version
       labels:
         nvidia.com/dynamo-worker-hash: $var:worker-hash
     spec:
@@ -139,21 +113,8 @@ spec:
             - "1.0"
             - --disaggregation-mode
             - decode
-            - --aic-perf-model
-            - --aic-backend
-            - vllm
-            - --aic-backend-version
-            - 0.14.0
-            - --aic-system
-            - h100_sxm
-            - --aic-tp-size
-            - "1"
-            - --aic-moe-tp-size
-            - "1"
-            - --aic-moe-ep-size
-            - "1"
-            - --aic-attention-dp-size
-            - "1"
+            - --ais-perf-model
+            - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
             - --engine-type
             - vllm
           command:
@@ -319,21 +280,8 @@ spec:
               - "1.0"
               - --disaggregation-mode
               - decode
-              - --aic-perf-model
-              - --aic-backend
-              - vllm
-              - --aic-backend-version
-              - 0.14.0
-              - --aic-system
-              - h100_sxm
-              - --aic-tp-size
-              - "1"
-              - --aic-moe-tp-size
-              - "1"
-              - --aic-moe-ep-size
-              - "1"
-              - --aic-attention-dp-size
-              - "1"
+              - --ais-perf-model
+              - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
               - --engine-type
               - vllm
             command:
@@ -341,6 +289,10 @@ spec:
               - -m
               - dynamo.mocker
             env:
+              - name: DYNAMO_LEADER_ADDRESS
+                value: $(LWS_LEADER_ADDRESS)
+              - name: DYNAMO_RANK
+                value: $(LWS_WORKER_INDEX)
               - name: DYN_COMPONENT
                 value: decode
               - name: DYN_DISCOVERY_BACKEND
@@ -455,21 +407,8 @@ spec:
               - "1.0"
               - --disaggregation-mode
               - decode
-              - --aic-perf-model
-              - --aic-backend
-              - vllm
-              - --aic-backend-version
-              - 0.14.0
-              - --aic-system
-              - h100_sxm
-              - --aic-tp-size
-              - "1"
-              - --aic-moe-tp-size
-              - "1"
-              - --aic-moe-ep-size
-              - "1"
-              - --aic-attention-dp-size
-              - "1"
+              - --ais-perf-model
+              - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
               - --engine-type
               - vllm
             command:
@@ -477,6 +416,10 @@ spec:
               - -m
               - dynamo.mocker
             env:
+              - name: DYNAMO_LEADER_ADDRESS
+                value: $(LWS_LEADER_ADDRESS)
+              - name: DYNAMO_RANK
+                value: $(LWS_WORKER_INDEX)
               - name: DYN_COMPONENT
                 value: decode
               - name: DYN_DISCOVERY_BACKEND
@@ -617,21 +560,8 @@ spec:
             - "1.0"
             - --disaggregation-mode
             - prefill
-            - --aic-perf-model
-            - --aic-backend
-            - vllm
-            - --aic-backend-version
-            - 0.14.0
-            - --aic-system
-            - h100_sxm
-            - --aic-tp-size
-            - "1"
-            - --aic-moe-tp-size
-            - "1"
-            - --aic-moe-ep-size
-            - "1"
-            - --aic-attention-dp-size
-            - "1"
+            - --ais-perf-model
+            - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
             - --engine-type
             - vllm
           command:
@@ -755,7 +685,7 @@ spec:
   podTemplate:
     metadata:
       annotations:
-        nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+        nvidia.com/dynamo-operator-origin-version: $var:operator-version
     spec:
       containers:
         - args:
@@ -781,7 +711,7 @@ spec:
   podTemplate:
     metadata:
       annotations:
-        nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+        nvidia.com/dynamo-operator-origin-version: $var:operator-version
       labels:
         nvidia.com/dynamo-worker-hash: $var:worker-hash
     spec:
@@ -795,21 +725,8 @@ spec:
             - "1.0"
             - --disaggregation-mode
             - prefill
-            - --aic-perf-model
-            - --aic-backend
-            - vllm
-            - --aic-backend-version
-            - 0.14.0
-            - --aic-system
-            - h100_sxm
-            - --aic-tp-size
-            - "1"
-            - --aic-moe-tp-size
-            - "1"
-            - --aic-moe-ep-size
-            - "1"
-            - --aic-attention-dp-size
-            - "1"
+            - --ais-perf-model
+            - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
             - --engine-type
             - vllm
           command:

@@ -33,6 +33,7 @@ const knownV1Beta1ConversionFieldSet = `
 DynamoComponentDeploymentSpec.backendFramework
 DynamoComponentDeploymentSpec.compilationCache.mountPath
 DynamoComponentDeploymentSpec.compilationCache.pvcName
+DynamoComponentDeploymentSpec.env
 DynamoComponentDeploymentSpec.eppConfig.config
 DynamoComponentDeploymentSpec.eppConfig.configMapRef
 DynamoComponentDeploymentSpec.experimental.checkpoint.checkpointRef
@@ -61,6 +62,10 @@ DynamoComponentDeploymentSpec.experimental.gpuMemoryService.mode
 DynamoComponentDeploymentSpec.experimental.grove.forceScalingGroup
 DynamoComponentDeploymentSpec.frontendSidecar
 DynamoComponentDeploymentSpec.globalDynamoNamespace
+DynamoComponentDeploymentSpec.lpx.buildId
+DynamoComponentDeploymentSpec.lpx.experimental.localPartitions.ids
+DynamoComponentDeploymentSpec.lpx.experimental.localPartitions.mode
+DynamoComponentDeploymentSpec.lpx.scheduling.attemptDeadlineSeconds
 DynamoComponentDeploymentSpec.minAvailable
 DynamoComponentDeploymentSpec.modelRef.name
 DynamoComponentDeploymentSpec.modelRef.revision
@@ -71,10 +76,17 @@ DynamoComponentDeploymentSpec.providerOverride.apiVersion
 DynamoComponentDeploymentSpec.providerOverride.target
 DynamoComponentDeploymentSpec.providerOverride.value
 DynamoComponentDeploymentSpec.replicas
+DynamoComponentDeploymentSpec.retune.enabled
+DynamoComponentDeploymentSpec.retune.router.overlapScoreCredit
+DynamoComponentDeploymentSpec.retune.router.prefillLoadScale
+DynamoComponentDeploymentSpec.retune.router.temperature
+DynamoComponentDeploymentSpec.retune.traceStorage.claimName
 DynamoComponentDeploymentSpec.roles.name
+DynamoComponentDeploymentSpec.roles.podTemplate
 DynamoComponentDeploymentSpec.roles.providerOverride.apiVersion
 DynamoComponentDeploymentSpec.roles.providerOverride.target
 DynamoComponentDeploymentSpec.roles.providerOverride.value
+DynamoComponentDeploymentSpec.roles.replicas
 DynamoComponentDeploymentSpec.runtimeVersionOverride
 DynamoComponentDeploymentSpec.scalingAdapter
 DynamoComponentDeploymentSpec.sharedMemorySize
@@ -83,12 +95,16 @@ DynamoComponentDeploymentSpec.type
 DynamoComponentDeploymentStatus.component.availableReplicas
 DynamoComponentDeploymentStatus.component.componentKind
 DynamoComponentDeploymentStatus.component.componentNames
+DynamoComponentDeploymentStatus.component.gpuPowerLimitWatts
 DynamoComponentDeploymentStatus.component.gpusPerEngine
 DynamoComponentDeploymentStatus.component.gpusPerReplica
 DynamoComponentDeploymentStatus.component.readyReplicas
 DynamoComponentDeploymentStatus.component.replicas
+DynamoComponentDeploymentStatus.component.retune.configHash
+DynamoComponentDeploymentStatus.component.runtimeComponentName
 DynamoComponentDeploymentStatus.component.runtimeNamespace
 DynamoComponentDeploymentStatus.component.scheduledReplicas
+DynamoComponentDeploymentStatus.component.servedModelName
 DynamoComponentDeploymentStatus.component.updatedReplicas
 DynamoComponentDeploymentStatus.conditions
 DynamoComponentDeploymentStatus.observedGeneration
@@ -130,6 +146,10 @@ DynamoGraphDeploymentSpec.components.experimental.gpuMemoryService.mode
 DynamoGraphDeploymentSpec.components.experimental.grove.forceScalingGroup
 DynamoGraphDeploymentSpec.components.frontendSidecar
 DynamoGraphDeploymentSpec.components.globalDynamoNamespace
+DynamoGraphDeploymentSpec.components.lpx.buildId
+DynamoGraphDeploymentSpec.components.lpx.experimental.localPartitions.ids
+DynamoGraphDeploymentSpec.components.lpx.experimental.localPartitions.mode
+DynamoGraphDeploymentSpec.components.lpx.scheduling.attemptDeadlineSeconds
 DynamoGraphDeploymentSpec.components.minAvailable
 DynamoGraphDeploymentSpec.components.modelRef.name
 DynamoGraphDeploymentSpec.components.modelRef.revision
@@ -140,10 +160,17 @@ DynamoGraphDeploymentSpec.components.providerOverride.apiVersion
 DynamoGraphDeploymentSpec.components.providerOverride.target
 DynamoGraphDeploymentSpec.components.providerOverride.value
 DynamoGraphDeploymentSpec.components.replicas
+DynamoGraphDeploymentSpec.components.retune.enabled
+DynamoGraphDeploymentSpec.components.retune.router.overlapScoreCredit
+DynamoGraphDeploymentSpec.components.retune.router.prefillLoadScale
+DynamoGraphDeploymentSpec.components.retune.router.temperature
+DynamoGraphDeploymentSpec.components.retune.traceStorage.claimName
 DynamoGraphDeploymentSpec.components.roles.name
+DynamoGraphDeploymentSpec.components.roles.podTemplate
 DynamoGraphDeploymentSpec.components.roles.providerOverride.apiVersion
 DynamoGraphDeploymentSpec.components.roles.providerOverride.target
 DynamoGraphDeploymentSpec.components.roles.providerOverride.value
+DynamoGraphDeploymentSpec.components.roles.replicas
 DynamoGraphDeploymentSpec.components.runtimeVersionOverride
 DynamoGraphDeploymentSpec.components.scalingAdapter
 DynamoGraphDeploymentSpec.components.sharedMemorySize
@@ -172,12 +199,16 @@ DynamoGraphDeploymentStatus.checkpoints.ready
 DynamoGraphDeploymentStatus.components.availableReplicas
 DynamoGraphDeploymentStatus.components.componentKind
 DynamoGraphDeploymentStatus.components.componentNames
+DynamoGraphDeploymentStatus.components.gpuPowerLimitWatts
 DynamoGraphDeploymentStatus.components.gpusPerEngine
 DynamoGraphDeploymentStatus.components.gpusPerReplica
 DynamoGraphDeploymentStatus.components.readyReplicas
 DynamoGraphDeploymentStatus.components.replicas
+DynamoGraphDeploymentStatus.components.retune.configHash
+DynamoGraphDeploymentStatus.components.runtimeComponentName
 DynamoGraphDeploymentStatus.components.runtimeNamespace
 DynamoGraphDeploymentStatus.components.scheduledReplicas
+DynamoGraphDeploymentStatus.components.servedModelName
 DynamoGraphDeploymentStatus.components.updatedReplicas
 DynamoGraphDeploymentStatus.conditions
 DynamoGraphDeploymentStatus.observedGeneration
@@ -233,8 +264,7 @@ func appendV1Beta1ConversionFieldPaths(paths []string, prefix string, typ reflec
 
 	stack = append(stack, typ)
 	before := len(paths)
-	for i := 0; i < typ.NumField(); i++ {
-		field := typ.Field(i)
+	for field := range typ.Fields() {
 		if field.PkgPath != "" {
 			continue
 		}

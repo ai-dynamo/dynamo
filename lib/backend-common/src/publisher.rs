@@ -17,15 +17,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use dynamo_llm::first_token::FirstTokenSource;
-use dynamo_llm::kv_router::publisher::{
-    KvEventPublisher, KvEventSourceConfig, WorkerMetricsPublisher,
-};
 use dynamo_runtime::component::Endpoint;
 use dynamo_runtime::protocols::EndpointId;
 
 use crate::engine::KvEventSource;
 use crate::error::{BackendError, DynamoError, ErrorType};
+use crate::first_token::FirstTokenSource;
+use crate::kv_publisher::{KvEventPublisher, KvEventSourceConfig, WorkerMetricsPublisher};
 use crate::metrics::{ComponentGauges, EngineMetrics};
 use crate::snapshot_publisher::SnapshotPublisher;
 
@@ -72,13 +70,23 @@ fn setup_kv_publishers(
         let dp_rank = source.dp_rank();
         let (source_config, on_ready) = match source {
             KvEventSource::Zmq {
-                endpoint, topic, ..
+                endpoint,
+                topic,
+                image_token_id,
+                heartbeat_timeout,
+                idempotent_stores,
+                ..
             } => (
                 Some(KvEventSourceConfig::Zmq {
                     endpoint,
                     topic,
-                    image_token_id: None,
+                    image_token_id,
                     video_token_id: None,
+                    expected_rank: Some(dp_rank),
+                    liveness: heartbeat_timeout.map(|timeout| (dp_rank, timeout)),
+                    engine_owned_mm_identity: false,
+                    idempotent_stores,
+                    recovery: None,
                 }),
                 None,
             ),

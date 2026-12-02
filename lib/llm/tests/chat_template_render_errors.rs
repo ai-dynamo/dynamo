@@ -17,13 +17,15 @@
 use std::sync::Arc;
 
 use anyhow::Error;
-use dynamo_llm::http::service::service_v2::HttpService;
-use dynamo_llm::model_card::ModelDeploymentCard;
-use dynamo_llm::preprocessor::{BackendOutput, OpenAIPreprocessor, PreprocessedRequest};
-use dynamo_llm::protocols::Annotated;
-use dynamo_llm::protocols::openai::chat_completions::{
+use dynamo_frontend_protocols::Annotated;
+use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
+use dynamo_frontend_protocols::worker::llm_backend::BackendOutput;
+use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_llm::http::service::service_v2::HttpService;
+use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_runtime::CancellationToken;
 use dynamo_runtime::pipeline::{
     AsyncEngine, AsyncEngineContextProvider, ManyOut, Operator, ResponseStream, SingleIn,
@@ -74,7 +76,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>
             cum_log_probs: None,
             log_probs: None,
             top_logprobs: None,
-            finish_reason: Some(dynamo_llm::protocols::common::FinishReason::Stop),
+            finish_reason: Some(dynamo_frontend_protocols::worker::FinishReason::Stop),
             stop_reason: None,
             index: Some(0),
             completion_usage: None,
@@ -83,6 +85,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>
             worker_trace_link: None,
             engine_data: None,
             routing_data: None,
+            jailed_text: None,
         };
 
         Ok(ResponseStream::new(
@@ -280,10 +283,11 @@ async fn template_render_failure_returns_400_json_not_sse() {
 
         let body: serde_json::Value = response.json().await.expect("error body was not JSON");
         assert_eq!(body["code"], 400, "stream={stream}");
+        assert_eq!(body["message"], "Invalid request", "stream={stream}");
         assert!(
-            body["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("No user query found in messages.")),
+            !body
+                .to_string()
+                .contains("No user query found in messages."),
             "stream={stream}, body={body}"
         );
     }

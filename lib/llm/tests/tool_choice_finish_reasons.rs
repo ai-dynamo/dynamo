@@ -3,10 +3,10 @@
 
 //! Tests for tool_choice finish_reason handling.
 
-use dynamo_llm::protocols::common;
-use dynamo_llm::protocols::common::llm_backend::BackendOutput;
-use dynamo_llm::protocols::openai::DeltaGeneratorExt;
-use dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+use dynamo_frontend_protocols::openai::DeltaGeneratorExt;
+use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
+use dynamo_frontend_protocols::worker;
+use dynamo_frontend_protocols::worker::llm_backend::BackendOutput;
 use dynamo_protocols::types::{
     ChatCompletionNamedToolChoice, ChatCompletionRequestMessage, ChatCompletionRequestUserMessage,
     ChatCompletionRequestUserMessageContent, ChatCompletionToolChoiceOption,
@@ -22,6 +22,9 @@ fn create_test_request() -> NvCreateChatCompletionRequest {
     )];
 
     NvCreateChatCompletionRequest {
+        preserve_thinking: None,
+        responses_tools: None,
+        chat_template_tools: None,
         inner: CreateChatCompletionRequest {
             model: "test-model".to_string(),
             messages,
@@ -35,11 +38,12 @@ fn create_test_request() -> NvCreateChatCompletionRequest {
         thinking: None,
         media_io_kwargs: None,
         return_tokens_as_token_ids: None,
+        thinking_token_budget: None,
         unsupported_fields: Default::default(),
     }
 }
 
-fn build_backend_output_with_finish(text: &str, finish: common::FinishReason) -> BackendOutput {
+fn build_backend_output_with_finish(text: &str, finish: worker::FinishReason) -> BackendOutput {
     BackendOutput {
         token_ids: vec![],
         tokens: vec![],
@@ -56,14 +60,15 @@ fn build_backend_output_with_finish(text: &str, finish: common::FinishReason) ->
         worker_trace_link: None,
         engine_data: None,
         routing_data: None,
+        jailed_text: None,
     }
 }
 
 async fn apply_jail_transformation(
-    raw_response: dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse,
+    raw_response: dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse,
     tool_choice: Option<ChatCompletionToolChoiceOption>,
-) -> dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse {
-    use dynamo_llm::protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+) -> dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse {
+    use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
     use dynamo_parsers::tool_calling::jail::{Annotated as JailAnnotated, JailedStream};
     use futures::StreamExt;
     use futures::stream;
@@ -96,9 +101,13 @@ async fn apply_jail_transformation(
     tokio::pin!(output_stream);
     let out = output_stream.next().await.unwrap();
     NvCreateChatCompletionStreamResponse {
+        message_boundary: None,
         inner: out.data.unwrap(),
         nvext: None,
+        prompt_logprobs: None,
         llm_metrics: None,
+        tool_call_completion: Vec::new(),
+        model_eos: Vec::new(),
     }
 }
 
@@ -118,7 +127,7 @@ async fn test_named_tool_choice_preserves_length_finish_reason() {
     let mut generator = request.response_generator("req-length-1".to_string());
     let backend_output = build_backend_output_with_finish(
         r#"{"location":"Par"#, // Incomplete due to length limit
-        common::FinishReason::Length,
+        worker::FinishReason::Length,
     );
 
     let raw_response = generator
@@ -143,7 +152,7 @@ fn test_required_tool_choice_preserves_length_finish_reason() {
     let mut generator = request.response_generator("req-length-2".to_string());
     let backend_output = build_backend_output_with_finish(
         r#"[{"name":"search","parameters":{"query":"incomplete"#, // Incomplete due to length
-        common::FinishReason::Length,
+        worker::FinishReason::Length,
     );
 
     let response = generator
@@ -173,7 +182,7 @@ fn test_named_tool_choice_preserves_content_filter() {
     let mut generator = request.response_generator("req-filter-1".to_string());
     let backend_output = build_backend_output_with_finish(
         r#"{"query":"filtered content"#,
-        common::FinishReason::ContentFilter,
+        worker::FinishReason::ContentFilter,
     );
 
     let response = generator
@@ -196,7 +205,7 @@ fn test_required_tool_choice_preserves_content_filter() {
     let mut generator = request.response_generator("req-filter-2".to_string());
     let backend_output = build_backend_output_with_finish(
         r#"[{"name":"harmful_action"#,
-        common::FinishReason::ContentFilter,
+        worker::FinishReason::ContentFilter,
     );
 
     let response = generator
@@ -227,7 +236,7 @@ async fn test_named_tool_choice_normal_stop_becomes_tool_calls() {
     let mut generator = request.response_generator("req-stop-1".to_string());
     let backend_output = build_backend_output_with_finish(
         r#"{"location":"Paris","unit":"celsius"}"#,
-        common::FinishReason::Stop,
+        worker::FinishReason::Stop,
     );
 
     let raw_response = generator
@@ -253,7 +262,7 @@ async fn test_required_tool_choice_normal_stop_becomes_tool_calls() {
     let mut generator = request.response_generator("req-stop-2".to_string());
     let backend_output = build_backend_output_with_finish(
         r#"[{"name":"search","parameters":{"query":"rust"}}]"#,
-        common::FinishReason::Stop,
+        worker::FinishReason::Stop,
     );
 
     let raw_response = generator

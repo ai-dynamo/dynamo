@@ -4,15 +4,15 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, LazyLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::unified_client::RequestPlaneClient;
 use super::*;
 use crate::component::Instance;
 use crate::discovery::EndpointInstanceId;
-use crate::dynamo_nvtx_range;
+use crate::dynamo_nvtx_request_range;
 use crate::engine::{AsyncEngine, AsyncEngineContextProvider, Data, EngineContextGuard};
-use crate::error::{DynamoError, ErrorType};
+use crate::error::{DynamoError, ErrorClass, ErrorType};
 use crate::logging::inject_trace_headers_into_map;
 use crate::metrics::frontend_perf::STAGE_DURATION_SECONDS;
 use crate::metrics::request_plane::{
@@ -22,6 +22,7 @@ use crate::metrics::request_plane::{
 use crate::pipeline::network::ConnectionInfo;
 use crate::pipeline::network::NetworkStreamWrapper;
 use crate::pipeline::network::PendingConnections;
+use crate::pipeline::network::RegisteredResponsePlane;
 use crate::pipeline::network::RegisteredStream;
 use crate::pipeline::network::RequestControlMessage;
 use crate::pipeline::network::RequestPlanePayloadCodec;
@@ -30,13 +31,14 @@ use crate::pipeline::network::ResponsePlaneMode;
 use crate::pipeline::network::ResponseService;
 use crate::pipeline::network::ResponseType;
 use crate::pipeline::network::StreamOptions;
+use crate::pipeline::network::StreamPrologueError;
 use crate::pipeline::network::StreamProvider;
 use crate::pipeline::network::StreamReceiver;
 use crate::pipeline::network::StreamSender;
 use crate::pipeline::network::TwoPartCodec;
 use crate::pipeline::network::codec::TwoPartMessage;
-use crate::pipeline::network::quic_response;
 use crate::pipeline::network::tcp;
+use crate::pipeline::network::{quic_response, velo_response};
 use crate::pipeline::{ManyIn, ManyOut, PipelineError, ResponseStream, SingleIn};
 use crate::protocols::maybe_error::MaybeError;
 use crate::traits::DistributedRuntimeProvider;
@@ -49,6 +51,90 @@ use std::task::{Context, Poll};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::{StreamExt, StreamNotifyClose, wrappers::ReceiverStream};
 use tracing::Instrument;
+
+/// Error reasons that must never be attached as the cause of a pre-stream
+/// failure, because migration classification walks the whole cause chain.
+///
+/// This must match `MIGRATION_BLOCKING_REASONS` in `lib/router-host/src/migration.rs`.
+pub(crate) const MIGRATION_SENSITIVE_ERROR_REASONS: &[&str] = &[
+    "request.cancelled",
+    "request.deadline_exceeded",
+    "backend.cancelled",
+    "capacity.exhausted",
+    "capacity.pool_exhausted",
+];
+
+/// Whether any link of `err`'s chain carries a migration-sensitive reason.
+fn is_migration_sensitive(err: &DynamoError) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(source) = current {
+        if let Some(error) = source.downcast_ref::<DynamoError>()
+            && MIGRATION_SENSITIVE_ERROR_REASONS.contains(&error.reason().as_str())
+        {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
+
+/// Build the error returned when the worker fails before any response bytes.
+/// Public for a [`StreamingDispatch`] that reaches its workers another way and
+/// must report such a failure as the request plane does.
+///
+/// A typed [`ErrorClass::InvalidRequest`] or [`ErrorClass::NotImplemented`]
+/// refusal from the worker's prologue is returned as the worker's own error.
+/// The worker is reachable and refused the request itself, so a
+/// [`ErrorType::CannotConnect`] ancestor would make fault detection quarantine
+/// a healthy worker and make migration resend a request every worker would
+/// refuse.
+///
+/// Every other failure keeps the outer [`ErrorType::CannotConnect`], so retry
+/// classification of the outer error is unchanged. A typed error from the
+/// worker's prologue is attached as the cause, which consumers reach with the
+/// semantic migration classifier.
+///
+/// Because that walk covers the whole chain, an attached cause is as visible as
+/// the outer type, so causes typed one of [`MIGRATION_SENSITIVE_ERROR_REASONS`]
+/// are withheld rather than attached. The worker's text stays in the message
+/// either way; only the machine-readable type is withheld.
+pub fn pre_stream_failure_error(error: StreamPrologueError) -> DynamoError {
+    let builder = DynamoError::builder()
+        .error_type(ErrorType::CannotConnect)
+        .message(format!(
+            "Worker generate() failed before response stream: {error}"
+        ));
+
+    match error.typed_error {
+        Some(typed)
+            if !is_migration_sensitive(&typed) && is_worker_request_rejection(typed.class()) =>
+        {
+            typed
+        }
+        Some(typed) if !is_migration_sensitive(&typed) => builder.cause(typed).build(),
+        _ => builder.build(),
+    }
+}
+
+/// Worker prologue statuses that reject only this request rather than indicate
+/// a worker or transport fault.
+fn is_worker_request_rejection(class: ErrorClass) -> bool {
+    matches!(
+        class,
+        ErrorClass::InvalidRequest | ErrorClass::NotImplemented
+    )
+}
+
+/// White-box handles for the cross-crate tests in `dynamo-llm`. Gated so a
+/// normal build of this crate exposes no public API for them.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing {
+    /// The semantic reason set is pinned by a cross-crate test in `lib/router-host/src/migration.rs`.
+    pub fn migration_sensitive_error_reasons() -> &'static [&'static str] {
+        super::MIGRATION_SENSITIVE_ERROR_REASONS
+    }
+}
 
 const FIRST_RESPONSE_GUARD_CONTEXT_KEY: &str = "dynamo.request_plane.first_response_guard";
 // A timeout cannot safely release registered memory while a remote read may
@@ -114,16 +200,22 @@ fn try_acquire_retained_dispatch_permit(
 
 // Only dispatch and the first response are detached from the caller. The tail
 // is handed back so normal stream polling and cancellation stay on the caller.
+//
+// With `establish`, the caller stops waiting once the worker has ACKed and not
+// established its response stream within the timeout. The detached task keeps
+// the guard, permit, and response registration until the worker responds or
+// the stream closes, since a remote read of guarded memory may be active.
 async fn dispatch_with_first_response_guard<F, U>(
     dispatch: F,
     guard: EngineContextGuard,
     permit: OwnedSemaphorePermit,
+    establish: Option<(Duration, tokio::sync::oneshot::Receiver<()>)>,
 ) -> Result<ManyOut<U>, Error>
 where
     F: Future<Output = Result<ManyOut<U>, Error>> + Send + 'static,
     U: Data + MaybeError,
 {
-    let (dispatch_tx, dispatch_rx) = tokio::sync::oneshot::channel();
+    let (dispatch_tx, mut dispatch_rx) = tokio::sync::oneshot::channel();
 
     tokio::spawn(
         async move {
@@ -165,9 +257,55 @@ where
         .in_current_span(),
     );
 
-    dispatch_rx
-        .await
-        .map_err(|_| anyhow::anyhow!("retained request dispatch ended before setup completed"))?
+    let setup_ended = || anyhow::anyhow!("retained request dispatch ended before setup completed");
+    let Some((timeout, acked)) = establish else {
+        return dispatch_rx.await.map_err(|_| setup_ended())?;
+    };
+    // A dispatch that fails before the ACK drops `acked`; its error still
+    // arrives on `dispatch_rx`.
+    let expired = async move {
+        if acked.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(timeout).await;
+    };
+    tokio::select! {
+        biased;
+        result = &mut dispatch_rx => result.map_err(|_| setup_ended())?,
+        () = expired => {
+            tracing::warn!(
+                timeout_secs = timeout.as_secs_f64(),
+                "worker accepted the request but did not establish its response stream before the timeout"
+            );
+            Err(establish_timeout_error(timeout))
+        }
+    }
+}
+
+/// How `dispatch_and_finalize` waits for the worker's response stream after
+/// the worker ACKs the request.
+enum PrologueWait {
+    /// Wait until the stream is established, fails, or the request is cancelled.
+    Unbounded,
+    /// Fail with `ResponseTimeout` if the stream is not established within this
+    /// long after the ACK. Expiry drops the response registration.
+    Deadline(Duration),
+    /// First-response-guarded dispatch: cancellation is deferred until the
+    /// prologue and the wait is unbounded here. `acked` fires after the ACK so
+    /// the caller can bound its own wait.
+    Retained {
+        acked: Option<tokio::sync::oneshot::Sender<()>>,
+    },
+}
+
+fn establish_timeout_error(timeout: Duration) -> Error {
+    DynamoError::builder()
+        .error_type(ErrorType::ResponseTimeout)
+        .message(format!(
+            "worker did not establish its response stream within {timeout:?} of accepting the request"
+        ))
+        .build()
+        .into()
 }
 
 /// Stream transformation helper that:
@@ -176,7 +314,7 @@ where
 /// - hands off the `InflightGuard` to a stream-lifetime `InflightDecStream` so
 ///   the inflight gauge stays accurate for the whole response lifetime.
 fn decode_response_stream<U>(
-    response_rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    response_rx: super::super::ByteReceiver,
     engine_ctx: Arc<dyn crate::engine::AsyncEngineContext>,
     queue_start: Instant,
     tx_start: Instant,
@@ -189,8 +327,18 @@ where
     let engine_ctx_for_stream = engine_ctx.clone();
     let mut is_complete_final = false;
     let mut first_response = true;
-    let stream = StreamNotifyClose::new(ReceiverStream::new(response_rx)).filter_map(move |res| {
+    let stream = StreamNotifyClose::new(response_rx).filter_map(move |res| {
         if let Some(res_bytes) = res {
+            let res_bytes = match res_bytes {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    if is_complete_final || engine_ctx_for_stream.is_stopped() {
+                        return None;
+                    }
+                    is_complete_final = true; // Emit the transport error exactly once.
+                    return Some(U::from_err(error));
+                }
+            };
             if first_response {
                 first_response = false;
                 REQUEST_PLANE_ROUNDTRIP_TTFT_SECONDS.observe(tx_start.elapsed().as_secs_f64());
@@ -473,6 +621,9 @@ pub struct AddressedRequest<T> {
     /// Carries endpoint name + instance_id so cancellation is scoped to the
     /// exact (endpoint, instance) pair, not all endpoints on the same runtime.
     instance: Option<Instance>,
+    /// Bound on the wait for the worker's response stream, measured from the
+    /// worker's request-plane ACK. See [`Self::with_establish_timeout`].
+    establish_timeout: Option<Duration>,
 }
 
 impl<T> AddressedRequest<T> {
@@ -481,6 +632,7 @@ impl<T> AddressedRequest<T> {
             request,
             address,
             instance: None,
+            establish_timeout: None,
         }
     }
 
@@ -489,12 +641,31 @@ impl<T> AddressedRequest<T> {
             request,
             address,
             instance: Some(instance),
+            establish_timeout: None,
         }
+    }
+
+    /// Fail a unary dispatch with `ResponseTimeout` when the worker ACKs the
+    /// request but does not establish its response stream within `timeout`.
+    /// The deadline starts at the ACK, so time spent on local admission,
+    /// connection setup, and the send does not count against it.
+    pub fn with_establish_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.establish_timeout = timeout;
+        self
+    }
+
+    pub fn establish_timeout(&self) -> Option<Duration> {
+        self.establish_timeout
     }
 
     pub fn for_instance(request: T, instance: Instance) -> Self {
         let address = instance.transport.address().to_string();
         Self::with_instance(request, address, instance)
+    }
+
+    /// The worker this request was routed to, when the router knows it.
+    pub fn instance(&self) -> Option<&Instance> {
+        self.instance.as_ref()
     }
 
     /// `(request, address, instance)` — public so an external [`StreamingDispatch`]
@@ -516,7 +687,8 @@ pub struct AddressedPushRouter {
 #[derive(Clone)]
 enum ResponseServer {
     Tcp(Arc<tcp::server::TcpStreamServer>),
-    Quic(Arc<quic_response::QuicResponseServer>),
+    /// QUIC or Velo. Request streams still use `request_callbacks`.
+    Registered(Arc<dyn RegisteredResponsePlane>),
 }
 
 impl AddressedPushRouter {
@@ -543,7 +715,7 @@ impl AddressedPushRouter {
         Arc::new(Self {
             req_client,
             request_callbacks,
-            responses: ResponseServer::Quic(responses),
+            responses: ResponseServer::Registered(responses),
         })
     }
 
@@ -561,6 +733,14 @@ impl AddressedPushRouter {
 
         match provider.drt().response_plane() {
             ResponsePlaneMode::Tcp => Self::new(req_client, request_callbacks),
+            ResponsePlaneMode::Velo => {
+                let responses = provider.drt().velo_response_service().await?;
+                Ok(Arc::new(Self {
+                    req_client,
+                    request_callbacks,
+                    responses: ResponseServer::Registered(responses),
+                }))
+            }
             ResponsePlaneMode::Quic => {
                 let responses = provider.drt().quic_response_server().await?;
                 Ok(Self::new_quic(req_client, request_callbacks, responses))
@@ -568,11 +748,13 @@ impl AddressedPushRouter {
         }
     }
 
-    /// Cancel all pending response-stream registrations for an instance.
+    /// Cancel stream registrations for an instance. The TCP and Velo response
+    /// planes cancel pending handshakes and let established response streams
+    /// drain; the QUIC response plane also cancels active streams.
     pub async fn cancel_instance_streams(&self, instance_id: &EndpointInstanceId) -> usize {
         match &self.responses {
             ResponseServer::Tcp(responses) => responses.cancel_instance_streams(instance_id).await,
-            ResponseServer::Quic(responses) => {
+            ResponseServer::Registered(responses) => {
                 let response_count = responses.cancel_instance_streams(instance_id).await;
                 response_count
                     + self
@@ -589,7 +771,7 @@ impl AddressedPushRouter {
             ResponseServer::Tcp(responses) => {
                 responses.clear_instance_tombstone(instance_id).await;
             }
-            ResponseServer::Quic(responses) => {
+            ResponseServer::Registered(responses) => {
                 responses.clear_instance_tombstone(instance_id).await;
                 self.request_callbacks
                     .clear_instance_tombstone(instance_id)
@@ -624,6 +806,7 @@ impl AddressedPushRouter {
             Some(&instance),
             None,
             Some(input_stream),
+            PrologueWait::Unbounded,
         )
         .await
     }
@@ -642,12 +825,15 @@ impl AddressedPushRouter {
         instance: Option<&Instance>,
         request: Option<&T>,
         input_stream: Option<crate::engine::DataStream<T>>,
+        prologue_wait: PrologueWait,
     ) -> Result<ManyOut<U>, Error>
     where
         T: Data + Serialize,
         U: Data + for<'de> Deserialize<'de> + MaybeError,
     {
         let engine_ctx = context.context();
+        let defer_cancellation_until_prologue =
+            matches!(prologue_wait, PrologueWait::Retained { .. });
 
         let queue_start = Instant::now();
         REQUEST_PLANE_INFLIGHT.inc();
@@ -656,13 +842,15 @@ impl AddressedPushRouter {
         let enable_request_stream = input_stream.is_some();
         let payload_codec = payload_codec_for_worker(instance);
 
-        // Hold the `RegisteredStream` as their RAII cleanup stays armed while held,
-        // which simplifies the cancellation of registration on error. Each side is
-        // disarmed by `into_parts()` on awaiting stream provider: past that point the
-        // subject is reaped by the worker's dial-in (instance healthy) or the discovery
-        // watcher (instance dropped), so no cleanup is owed.
+        // Keep registration cleanup armed through dispatch errors. The response
+        // registration also stays armed while waiting for the response prologue;
+        // the request-stream registration is handed off to its forwarder below.
         let (send_registered, recv_registered) = self
-            .register_streams(engine_ctx.clone(), enable_request_stream)
+            .register_streams(
+                engine_ctx.clone(),
+                enable_request_stream,
+                defer_cancellation_until_prologue,
+            )
             .await?;
 
         // Tombstone check: if discovery already removed the worker, fail fast
@@ -684,7 +872,7 @@ impl AddressedPushRouter {
                     }
                     None => false,
                 },
-                ResponseServer::Quic(responses) => {
+                ResponseServer::Registered(responses) => {
                     let response_ok = match response_registration {
                         Some(registration_id) => {
                             responses
@@ -745,6 +933,17 @@ impl AddressedPushRouter {
             return Err(err.into());
         }
 
+        let establish_timeout = match prologue_wait {
+            PrologueWait::Unbounded => None,
+            PrologueWait::Deadline(timeout) => Some(timeout),
+            PrologueWait::Retained { acked } => {
+                if let Some(acked) = acked {
+                    let _ = acked.send(());
+                }
+                None
+            }
+        };
+
         // Spawn the forwarder before awaiting the response prologue so request
         // frames pre-load into the worker's input buffer while the engine
         // initialises in parallel. The response provider only resolves after
@@ -764,31 +963,40 @@ impl AddressedPushRouter {
             .await?;
         }
 
-        let _nvtx_wait = dynamo_nvtx_range!("transport.response.wait_backend");
+        let _nvtx_wait =
+            dynamo_nvtx_request_range!("transport.response.wait_backend", context.id());
         tracing::trace!(request_id = context.id(), "awaiting transport handshake");
 
-        // Disarms the recv-side cleanup; see the holding rationale above.
-        let (_recv_conn_info, response_stream_provider) = recv_registered.into_parts();
+        // Dropping the pending wait on expiry removes the response registration.
+        let prologue = recv_registered.wait();
+        let prologue = match establish_timeout {
+            Some(timeout) => match tokio::time::timeout(timeout, prologue).await {
+                Ok(prologue) => prologue,
+                Err(_) => {
+                    tracing::warn!(
+                        request_id = context.id(),
+                        instance_id = ?instance.map(|inst| inst.id()),
+                        timeout_secs = timeout.as_secs_f64(),
+                        "worker accepted the request but did not establish its response stream before the timeout"
+                    );
+                    return Err(establish_timeout_error(timeout));
+                }
+            },
+            None => prologue.await,
+        };
 
         // RecvError → migratable Disconnected (watcher cancelled the subject
         // or the worker died before establishing the response stream).
-        let response_stream = match response_stream_provider.await {
+        let response_stream = match prologue {
             Ok(Ok(stream)) => stream,
-            Ok(Err(e)) => {
-                // generate() failed before any response bytes; migrate via
-                // CannotConnect since the dominant cause is a worker-local
-                // setup/version issue. The wire prologue carries only an
-                // opaque string today, so app-level rejections also retry
-                // -- safe because no side effects are visible yet. Follow-up:
-                // structured prologue error type for finer routing.
-                return Err(anyhow::anyhow!(
-                    DynamoError::builder()
-                        .error_type(ErrorType::CannotConnect)
-                        .message(format!(
-                            "Worker generate() failed before response stream: {e}"
-                        ))
-                        .build()
+            Err(_) | Ok(Err(_)) if engine_ctx.is_stopped() || engine_ctx.is_killed() => {
+                return Ok(ResponseStream::new(
+                    Box::pin(futures::stream::empty()),
+                    engine_ctx,
                 ));
+            }
+            Ok(Err(e)) => {
+                return Err(anyhow::anyhow!(pre_stream_failure_error(e)));
             }
             Err(_recv_err) => {
                 // oneshot dropped: either the discovery watcher cancelled
@@ -818,6 +1026,7 @@ impl AddressedPushRouter {
         &self,
         engine_ctx: Arc<dyn crate::engine::AsyncEngineContext>,
         enable_request_stream: bool,
+        defer_cancellation_until_prologue: bool,
     ) -> Result<(
         Option<RegisteredStream<StreamSender>>,
         RegisteredStream<StreamReceiver>,
@@ -828,11 +1037,12 @@ impl AddressedPushRouter {
                     .context(engine_ctx)
                     .enable_request_stream(enable_request_stream)
                     .enable_response_stream(true)
+                    .defer_cancellation_until_prologue(defer_cancellation_until_prologue)
                     .build()?;
                 let pending: PendingConnections = responses.register(options).await;
                 pending.into_parts()
             }
-            ResponseServer::Quic(responses) => {
+            ResponseServer::Registered(responses) => {
                 let send_stream = if enable_request_stream {
                     let options = StreamOptions::builder()
                         .context(engine_ctx.clone())
@@ -845,7 +1055,14 @@ impl AddressedPushRouter {
                 } else {
                     None
                 };
-                (send_stream, Some(responses.register_response(engine_ctx)))
+                (
+                    send_stream,
+                    Some(
+                        responses
+                            .clone()
+                            .register_stream(engine_ctx, defer_cancellation_until_prologue)?,
+                    ),
+                )
             }
         };
         let recv_stream = recv_stream.ok_or_else(|| {
@@ -885,7 +1102,7 @@ impl AddressedPushRouter {
             .as_nanos() as u64;
         headers.insert("x-frontend-send-ts-ns".to_string(), send_ts_ns.to_string());
 
-        let _nvtx_send = dynamo_nvtx_range!("transport.tcp.send");
+        let _nvtx_send = dynamo_nvtx_request_range!("transport.tcp.send", request_id);
         let ack = self
             .req_client
             .send_request(address, buffer, headers)
@@ -970,6 +1187,7 @@ where
 {
     async fn generate(&self, request: SingleIn<AddressedRequest<T>>) -> Result<ManyOut<U>, Error> {
         let (addressed_request, context) = request.transfer(());
+        let establish_timeout = addressed_request.establish_timeout();
         let (request, address, instance_info) = addressed_request.into_parts();
 
         let first_response_guard = context
@@ -979,6 +1197,13 @@ where
         if let Some(guard) = first_response_guard.and_then(|guard| guard.take()) {
             let permit =
                 try_acquire_retained_dispatch_permit(&RETAINED_FIRST_RESPONSE_DISPATCH_PERMITS)?;
+            let (acked, establish) = match establish_timeout {
+                Some(timeout) => {
+                    let (acked_tx, acked_rx) = tokio::sync::oneshot::channel();
+                    (Some(acked_tx), Some((timeout, acked_rx)))
+                }
+                None => (None, None),
+            };
             let router = self.clone();
             let dispatch = async move {
                 router
@@ -988,18 +1213,24 @@ where
                         instance_info.as_ref(),
                         Some(&request),
                         None,
+                        PrologueWait::Retained { acked },
                     )
                     .await
             };
-            return dispatch_with_first_response_guard(dispatch, guard, permit).await;
+            return dispatch_with_first_response_guard(dispatch, guard, permit, establish).await;
         }
 
+        let prologue_wait = match establish_timeout {
+            Some(timeout) => PrologueWait::Deadline(timeout),
+            None => PrologueWait::Unbounded,
+        };
         self.dispatch_and_finalize::<T, U>(
             &context,
             address,
             instance_info.as_ref(),
             Some(&request),
             None,
+            prologue_wait,
         )
         .await
     }
@@ -1008,8 +1239,10 @@ where
 /// Transport seam beneath `PushRouter`: given an already-selected worker (typed
 /// request + resolved address), dispatch the final hop and return a typed stream.
 /// Selection, occupancy, fault detection, and migration stay in `PushRouter`
-/// above the seam; only the transport below it changes. [`AddressedPushRouter`]
-/// (the request plane) is the default impl.
+/// above the seam; only the transport below it changes. By default a router
+/// reaches `TransportType::Direct` instances through the runtime's registered
+/// direct dispatch and all others through [`AddressedPushRouter`] (the request
+/// plane).
 ///
 /// Impls MUST surface faults as top-level [`crate::error::ErrorType`] variants
 /// (`CannotConnect` / `Disconnected` / `ConnectionTimeout` / `ResponseTimeout` /
@@ -1020,7 +1253,8 @@ where
 /// The removal watcher behind `on_instance_removed` / `on_instance_added` is
 /// one-per-endpoint, so only one dispatch per endpoint receives them; an impl
 /// holding per-instance state must share it per endpoint (the default cleans up
-/// shared per-runtime state, so it is unaffected).
+/// shared per-runtime state and notifies every registered direct dispatch, so
+/// it is unaffected).
 #[async_trait::async_trait]
 pub trait StreamingDispatch<T, U>: Send + Sync
 where
@@ -1038,8 +1272,7 @@ where
         input: ManyIn<T>,
     ) -> Result<ManyOut<U>, Error>;
 
-    /// Discovery-driven cleanup when an instance leaves — the request plane
-    /// cancels its call-home streams; another transport frees per-instance state.
+    /// Release per-instance transport state when discovery removes an instance.
     async fn on_instance_removed(&self, _id: &EndpointInstanceId) {}
 
     /// Discovery-driven notification when an instance (re)appears — the request
@@ -1047,6 +1280,11 @@ where
     async fn on_instance_added(&self, _id: &EndpointInstanceId) {}
 }
 
+// A router built without a dispatch does not call `generate` or
+// `generate_bidirectional` here: to save a boxed future per request, its
+// default dispatch (`TransportDispatch` in push_router.rs) calls what they
+// forward to. Keep them forwarding only: logic added to them would not run
+// for those routers. The lifecycle hooks are the ones it calls.
 #[async_trait::async_trait]
 impl<T, U> StreamingDispatch<T, U> for AddressedPushRouter
 where
@@ -1080,7 +1318,7 @@ where
                 endpoint = %id.endpoint,
                 instance_id = id.instance_id,
                 cancelled = n,
-                "Cancelled pending response streams for removed instance (discovery-driven cleanup)"
+                "Cancelled stream registrations for removed instance (discovery-driven cleanup)"
             );
         }
     }
@@ -1093,17 +1331,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        CONTROL_MESSAGE_MAX_BYTES, ConnectionInfo, FIRST_RESPONSE_GUARD_CONTEXT_KEY,
-        FirstResponseGuard, RequestControlMessage, RequestPlanePayloadCodec, RequestType,
-        ResponseType, TwoPartCodec, attach_first_response_guard, build_request_envelope,
-        dispatch_with_first_response_guard, payload_codec_for_worker,
-        propagate_first_response_guard, serialize_control_message,
+        AddressedPushRouter, AddressedRequest, CONTROL_MESSAGE_MAX_BYTES, ConnectionInfo,
+        FIRST_RESPONSE_GUARD_CONTEXT_KEY, FirstResponseGuard, RequestControlMessage,
+        RequestPlaneClient, RequestPlanePayloadCodec, RequestType, ResponseType, TwoPartCodec,
+        attach_first_response_guard, build_request_envelope, dispatch_with_first_response_guard,
+        payload_codec_for_worker, propagate_first_response_guard, serialize_control_message,
         try_acquire_retained_dispatch_permit,
     };
     use crate::{
         component::{Instance, TransportType},
+        engine::AsyncEngine,
         error::{ErrorType, match_error_chain},
-        pipeline::{AsyncEngineContextProvider, Context, ManyOut, ResponseStream},
+        pipeline::{
+            AsyncEngineContextProvider, Context, ManyOut, ResponseStream,
+            network::{
+                egress::unified_client::Headers,
+                tcp::{client::TcpClient, server::TcpStreamServer},
+            },
+        },
         protocols::annotated::Annotated,
     };
     use serde::{Deserialize, Serialize};
@@ -1140,6 +1385,232 @@ mod tests {
     #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
     struct TestRequest {
         value: u64,
+    }
+
+    #[tokio::test]
+    async fn quic_router_delivers_data_after_successful_wait() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::quic_router_delivers_data_after_successful_wait"
+            ),
+            &[],
+        ) {
+            return;
+        }
+
+        use super::{
+            AddressedPushRouter, AddressedRequest, RequestPlaneClient, quic_response, tcp,
+        };
+        use crate::pipeline::{AsyncEngine, SingleIn};
+        use bytes::Bytes;
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        // Capture the request envelope, but exercise the real router and QUIC response plane.
+        struct CaptureRequest(mpsc::Sender<RequestControlMessage>);
+
+        #[async_trait::async_trait]
+        impl RequestPlaneClient for CaptureRequest {
+            async fn send_request(
+                &self,
+                _address: String,
+                payload: Bytes,
+                _headers: super::super::unified_client::Headers,
+            ) -> anyhow::Result<Bytes> {
+                let message = TwoPartCodec::default().decode_message(payload)?;
+                let control = serde_json::from_slice(&message.header)?;
+                self.0.send(control).await?;
+                Ok(Bytes::new())
+            }
+
+            fn transport_name(&self) -> &'static str {
+                "test"
+            }
+
+            fn is_healthy(&self) -> bool {
+                true
+            }
+        }
+
+        let shutdown = CancellationToken::new();
+        let _shutdown_guard = shutdown.clone().drop_guard();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let address = "127.0.0.1:0".parse().unwrap();
+            let responses =
+                quic_response::QuicResponseServer::new(address, address, shutdown).unwrap();
+            // The router also needs a TCP request-callback server. Isolate its TLS
+            // configuration from tests that change the process-wide environment.
+            let callbacks = temp_env::async_with_vars(
+                [
+                    ("DYN_TCP_TLS_CERT_PATH", None::<&str>),
+                    ("DYN_TCP_TLS_KEY_PATH", None),
+                    ("DYN_TCP_TLS_CLIENT_CA_CERT_PATH", None),
+                ],
+                tcp::server::TcpStreamServer::new(
+                    tcp::server::ServerOptions::builder()
+                        .interface(Some("127.0.0.1".to_string()))
+                        .build()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+            let (request_tx, mut request_rx) = mpsc::channel(1);
+            let router = AddressedPushRouter::new_quic(
+                Arc::new(CaptureRequest(request_tx)),
+                callbacks,
+                responses,
+            );
+            let removed = Instance {
+                component: "worker".to_string(),
+                endpoint: "generate".to_string(),
+                namespace: "default".to_string(),
+                instance_id: 42,
+                transport: TransportType::Nats("worker.generate".to_string()),
+                device_type: None,
+                request_plane_codec: None,
+            };
+            router
+                .cancel_instance_streams(&removed.endpoint_instance_id())
+                .await;
+            let rejected = SingleIn::new(AddressedRequest::with_instance(
+                42_u64,
+                "test".to_string(),
+                removed,
+            ));
+            let result: anyhow::Result<ManyOut<Annotated<u64>>> = router.generate(rejected).await;
+            let error = result.expect_err("tombstoned worker must reject before sending");
+            assert!(match_error_chain(
+                error.as_ref(),
+                &[ErrorType::Disconnected],
+                &[]
+            ));
+            assert!(matches!(
+                request_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+
+            let request = SingleIn::new(AddressedRequest::new(42_u64, "test".to_string()));
+            let pool = quic_response::QuicResponseClientPool::from_env().unwrap();
+            let (response, (mut sender, payload_codec)) =
+                tokio::join!(router.generate(request), async {
+                    let control = request_rx.recv().await.unwrap();
+                    let worker_context =
+                        Context::with_id_and_metadata((), control.id, control.metadata);
+                    let mut sender = pool
+                        .sender(worker_context.context(), control.connection_info)
+                        .await
+                        .unwrap();
+                    sender.send_prologue(None).await.unwrap();
+                    (sender, control.payload_codec)
+                });
+
+            // Send data only after generate() returns through wait(), so cleanup on
+            // success cannot be hidden by data buffered before the handshake finishes.
+            let mut response: ManyOut<Annotated<u64>> = response.unwrap();
+            // The first item uses QUIC's priority lane; the second uses its bulk lane.
+            for value in [1_u64, 2] {
+                sender
+                    .send(
+                        payload_codec
+                            .encode(&super::NetworkStreamWrapper {
+                                data: Some(Annotated::from_data(value)),
+                                complete_final: value == 2,
+                            })
+                            .unwrap()
+                            .into(),
+                    )
+                    .await
+                    .unwrap();
+                let item = response
+                    .next()
+                    .await
+                    .expect("QUIC stream ended before delivering data");
+                assert!(
+                    item.error.is_none(),
+                    "unexpected QUIC response error: {:?}",
+                    item.error
+                );
+                assert_eq!(item.data, Some(value));
+            }
+            sender.finish().await.unwrap();
+            assert!(
+                response.next().await.is_none(),
+                "QUIC stream must end after all data"
+            );
+        })
+        .await
+        .expect("QUIC router did not deliver the established response stream");
+    }
+
+    #[tokio::test]
+    async fn velo_transport_error_is_reported_only_for_active_requests() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::velo_transport_error_is_reported_only_for_active_requests"
+            ),
+            &[("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")],
+        ) {
+            return;
+        }
+        let runtime = crate::Runtime::from_current().unwrap();
+        let service = runtime.velo_response_service().service().await.unwrap();
+        for state in ["active", "stopped", "killed", "complete"] {
+            let context = Context::new(()).context();
+            let registered = service.register_response(context.clone(), false).unwrap();
+            let mut sender = service
+                .sender(
+                    Context::new(()).context(),
+                    registered.connection_info.clone(),
+                    None,
+                )
+                .await
+                .unwrap();
+            sender.send_prologue(None).await.unwrap();
+            let receiver = registered.wait().await.unwrap().unwrap();
+            if state == "complete" {
+                sender
+                    .send(
+                        RequestPlanePayloadCodec::Json
+                            .encode(&super::NetworkStreamWrapper::<Annotated<u64>> {
+                                data: None,
+                                complete_final: true,
+                            })
+                            .unwrap()
+                            .into(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            sender.abort().await.unwrap();
+            match state {
+                "stopped" => context.stop_generating(),
+                "killed" => context.kill(),
+                _ => {}
+            }
+            super::REQUEST_PLANE_INFLIGHT.inc();
+            let mut response = super::decode_response_stream::<Annotated<u64>>(
+                receiver.rx,
+                context,
+                std::time::Instant::now(),
+                std::time::Instant::now(),
+                super::InflightGuard::new(),
+                RequestPlanePayloadCodec::Json,
+            );
+            if state == "active" {
+                assert_eq!(
+                    response.next().await.unwrap().error.unwrap().error_type(),
+                    ErrorType::Disconnected
+                );
+            }
+            assert!(
+                response.next().await.is_none(),
+                "unexpected error after {state}"
+            );
+        }
+        runtime.velo_response_service().shutdown().await;
     }
 
     #[test]
@@ -1230,6 +1701,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_response_guard_defers_cancellation_until_prologue() {
+        struct CapturingClient(tokio::sync::mpsc::Sender<ConnectionInfo>);
+
+        #[async_trait::async_trait]
+        impl RequestPlaneClient for CapturingClient {
+            async fn send_request(
+                &self,
+                _address: String,
+                payload: bytes::Bytes,
+                _headers: Headers,
+            ) -> anyhow::Result<bytes::Bytes> {
+                let message = TwoPartCodec::default().decode_message(payload)?;
+                let control: RequestControlMessage = serde_json::from_slice(&message.header)?;
+                self.0.send(control.connection_info).await?;
+                Ok(bytes::Bytes::new())
+            }
+
+            fn transport_name(&self) -> &'static str {
+                "capturing"
+            }
+
+            fn is_healthy(&self) -> bool {
+                true
+            }
+        }
+
+        temp_env::async_with_vars(
+            [
+                ("DYN_TCP_RESPONSE_STREAM_HOST", Some("127.0.0.1")),
+                ("DYN_VELO_RESPONSE_TRANSPORT", Some("tcp")),
+                ("DYN_TCP_TLS_CERT_PATH", None::<&str>),
+                ("DYN_TCP_TLS_KEY_PATH", None),
+                ("DYN_TCP_TLS_CLIENT_CA_CERT_PATH", None),
+                ("DYN_TCP_TLS_CA_CERT_PATH", None),
+                ("DYN_TCP_TLS_INSECURE", None),
+                ("DYN_TCP_TLS_CLIENT_CERT_PATH", None),
+                ("DYN_TCP_TLS_CLIENT_KEY_PATH", None),
+            ],
+            async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let runtime = crate::Runtime::from_current().unwrap();
+                    for velo in [false, true] {
+                        let service = if velo {
+                            Some(runtime.velo_response_service().service().await.unwrap())
+                        } else {
+                            None
+                        };
+                        let server = TcpStreamServer::new(
+                            TcpStreamServer::options_builder()
+                                .interface(Some("127.0.0.1".to_string()))
+                                .build()
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                        let (connection_tx, mut connection_rx) = tokio::sync::mpsc::channel(1);
+                        let client = Arc::new(CapturingClient(connection_tx));
+                        let router = if let Some(service) = &service {
+                            Arc::new(AddressedPushRouter {
+                                req_client: client,
+                                request_callbacks: server,
+                                responses: super::ResponseServer::Registered(service.clone()),
+                            })
+                        } else {
+                            AddressedPushRouter::new(client, server).unwrap()
+                        };
+                        let (guard_dropped_tx, mut guard_dropped_rx) = oneshot::channel();
+                        let mut request =
+                            Context::new(AddressedRequest::new(1_u64, "worker".into()));
+                        attach_first_response_guard(
+                            &mut request,
+                            Arc::new(DropSignal(Some(guard_dropped_tx))),
+                        );
+                        let context = request.context();
+                        let generation = tokio::spawn(async move {
+                            let response: ManyOut<Annotated<u64>> =
+                                router.generate(request).await?;
+                            Ok::<_, anyhow::Error>(response)
+                        });
+                        let connection_info = connection_rx.recv().await.unwrap();
+                        let worker_context = Context::with_id_and_metadata(
+                            (),
+                            context.id().to_string(),
+                            Default::default(),
+                        )
+                        .context();
+                        let (mut tcp_sender, mut velo_sender) = if let Some(service) = service {
+                            (
+                                None,
+                                Some(
+                                    service
+                                        .sender(worker_context.clone(), connection_info, None)
+                                        .await
+                                        .unwrap(),
+                                ),
+                            )
+                        } else {
+                            (
+                                Some(
+                                    TcpClient::create_response_stream(
+                                        worker_context.clone(),
+                                        connection_info,
+                                        None,
+                                    )
+                                    .await
+                                    .unwrap(),
+                                ),
+                                None,
+                            )
+                        };
+
+                        for kill in [false, true] {
+                            if kill {
+                                context.kill();
+                            } else {
+                                context.stop_generating();
+                            }
+                            tokio::time::pause();
+                            tokio::time::advance(Duration::from_millis(100)).await;
+                            tokio::time::resume();
+                            assert!(!worker_context.is_stopped());
+                            assert_eq!(guard_dropped_rx.try_recv(), Err(TryRecvError::Empty));
+                            assert!(!generation.is_finished());
+                        }
+
+                        if let Some(sender) = &mut tcp_sender {
+                            sender
+                                .send_prologue(Some("worker setup failed".into()))
+                                .await
+                                .unwrap();
+                        } else {
+                            velo_sender
+                                .as_mut()
+                                .unwrap()
+                                .send_prologue(Some(
+                                    crate::pipeline::network::StreamPrologueError::from_message(
+                                        "worker setup failed",
+                                    ),
+                                ))
+                                .await
+                                .unwrap();
+                        }
+                        let mut response = generation.await.unwrap().unwrap();
+                        assert!(response.context().is_killed());
+                        assert!(response.next().await.is_none());
+                        guard_dropped_rx.await.unwrap();
+                    }
+                    runtime.velo_response_service().shutdown().await;
+                })
+                .await
+                .expect("guarded dispatch did not complete after the error prologue");
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn first_response_guard_outlives_cancelled_dispatch_waiter() {
         let (raw_tx, raw_rx) = tokio::sync::mpsc::channel(1);
         let response_context = Context::new(()).context();
@@ -1263,6 +1891,7 @@ mod tests {
             },
             guard,
             permit,
+            None,
         ));
 
         dispatch_started_rx.await.unwrap();
@@ -1295,6 +1924,102 @@ mod tests {
         drop(released_permit);
     }
 
+    /// The retained deadline starts at the ACK. On expiry the caller gets a
+    /// `ResponseTimeout` while the detached dispatch keeps its guard and permit
+    /// until the worker's first response.
+    #[tokio::test]
+    async fn retained_establish_timeout_starts_at_ack_and_keeps_guard() {
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::channel(1);
+        let response_context = Context::new(()).context();
+        let (acked_tx, acked_rx) = oneshot::channel();
+        let (ack_tx, ack_rx) = oneshot::channel::<()>();
+        let (release_dispatch_tx, release_dispatch_rx) = oneshot::channel::<()>();
+        let (guard_dropped_tx, mut guard_dropped_rx) = oneshot::channel();
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = try_acquire_retained_dispatch_permit(&permits).unwrap();
+        let timeout = Duration::from_millis(100);
+
+        let mut waiter = tokio::spawn(dispatch_with_first_response_guard(
+            async move {
+                let _ = ack_rx.await;
+                let _ = acked_tx.send(());
+                let _ = release_dispatch_rx.await;
+                let response: ManyOut<Annotated<u64>> =
+                    ResponseStream::new(Box::pin(ReceiverStream::new(raw_rx)), response_context);
+                Ok(response)
+            },
+            Arc::new(DropSignal(Some(guard_dropped_tx))),
+            permit,
+            Some((timeout, acked_rx)),
+        ));
+
+        assert!(
+            tokio::time::timeout(timeout * 3, &mut waiter)
+                .await
+                .is_err(),
+            "time before the ACK must not count against the establish timeout"
+        );
+
+        ack_tx.send(()).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter did not time out after the ACK")
+            .unwrap()
+            .expect_err("dispatch without a response stream must time out");
+        assert!(
+            match_error_chain(error.as_ref(), &[ErrorType::ResponseTimeout], &[]),
+            "expected ResponseTimeout, got: {error}"
+        );
+        assert_eq!(guard_dropped_rx.try_recv(), Err(TryRecvError::Empty));
+        assert!(try_acquire_retained_dispatch_permit(&permits).is_err());
+
+        release_dispatch_tx.send(()).unwrap();
+        raw_tx.send(Annotated::from_data(1_u64)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), guard_dropped_rx)
+            .await
+            .expect("guard was not released after the first worker response")
+            .unwrap();
+    }
+
+    /// A retained dispatch that fails before the ACK reports its own error,
+    /// not a response timeout.
+    #[tokio::test]
+    async fn retained_establish_timeout_passes_through_pre_ack_error() {
+        let (acked_tx, acked_rx) = oneshot::channel::<()>();
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = try_acquire_retained_dispatch_permit(&permits).unwrap();
+        let (guard_dropped_tx, _guard_dropped_rx) = oneshot::channel();
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            dispatch_with_first_response_guard::<_, Annotated<u64>>(
+                async move {
+                    drop(acked_tx);
+                    Err(anyhow::anyhow!(
+                        crate::error::DynamoError::builder()
+                            .error_type(ErrorType::ConnectionTimeout)
+                            .message("request plane send timed out")
+                            .build()
+                    ))
+                },
+                Arc::new(DropSignal(Some(guard_dropped_tx))),
+                permit,
+                Some((Duration::from_millis(50), acked_rx)),
+            ),
+        )
+        .await
+        .expect("waiter must resolve with the dispatch error")
+        .expect_err("dispatch error must propagate");
+        assert!(
+            match_error_chain(error.as_ref(), &[ErrorType::ConnectionTimeout], &[]),
+            "expected the dispatch error, got: {error}"
+        );
+        assert!(
+            !match_error_chain(error.as_ref(), &[ErrorType::ResponseTimeout], &[]),
+            "a pre-ACK failure must not be reported as a response timeout"
+        );
+    }
+
     #[tokio::test]
     async fn dropping_handed_off_tail_closes_upstream() {
         let (raw_tx, raw_rx) = tokio::sync::mpsc::channel(1);
@@ -1310,6 +2035,7 @@ mod tests {
             },
             Arc::new(DropSignal(Some(guard_dropped_tx))),
             permit,
+            None,
         )
         .await
         .unwrap();

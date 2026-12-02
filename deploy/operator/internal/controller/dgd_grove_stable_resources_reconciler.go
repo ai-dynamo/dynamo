@@ -21,16 +21,18 @@ import (
 	"context"
 	"fmt"
 
+	grove "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/grove"
+
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	componentdeployment "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/component"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
+	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	networkingv1beta1 "istio.io/client-go/pkg/apis/networking/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -57,16 +59,18 @@ func newGroveStableResourcesReconciler(
 
 func (r *groveStableResourcesReconciler) Reconcile(
 	ctx context.Context,
-	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
-	renderDeployment *nvidiacomv1beta1.DynamoGraphDeployment,
+	req groveReconcileRequest,
+	podCliqueSet *grovev1alpha1.PodCliqueSet,
 ) ([]Resource, error) {
 	logger := log.FromContext(ctx)
+
+	// Model discovery is owned by the DGD and spans managed and external components.
 	if err := dynamo.ReconcileModelServicesForComponents(
 		ctx,
 		r,
-		dgd,
-		dynamo.ComponentsByName(dgd),
-		dgd.Namespace,
+		req.DGD,
+		dynamo.ComponentsByName(req.DGD),
+		req.DGD.Namespace,
 	); err != nil {
 		logger.Error(err, "failed to reconcile model services")
 		return nil, fmt.Errorf("failed to reconcile model services: %w", err)
@@ -75,16 +79,17 @@ func (r *groveStableResourcesReconciler) Reconcile(
 	resources := []Resource{}
 	isK8sDiscoveryEnabled := commoncontroller.IsK8sDiscoveryEnabled(
 		r.config.Discovery.Backend,
-		dgd.Annotations,
+		req.DGD.Annotations,
 	)
-	for i := range renderDeployment.Spec.Components {
-		component := &renderDeployment.Spec.Components[i]
-		if isK8sDiscoveryEnabled || string(component.ComponentType) == commonconsts.ComponentTypeFrontend {
+	managedComponents := req.ManagedComponents()
+	for i := range managedComponents {
+		component := &managedComponents[i]
+		if componentdeployment.ServiceEnabled(string(component.ComponentType), isK8sDiscoveryEnabled) {
 			serviceResource, err := r.reconcileComponentService(
 				ctx,
-				dgd,
-				renderDeployment,
+				req.DGD,
 				component,
+				podCliqueSet,
 				isK8sDiscoveryEnabled,
 			)
 			if err != nil {
@@ -99,10 +104,9 @@ func (r *groveStableResourcesReconciler) Reconcile(
 		// Sync every component so one that stops qualifying has its Service deleted.
 		epService, err := r.reconcileElasticEPLeaderService(
 			ctx,
-			dgd,
-			renderDeployment,
+			req.DGD,
 			component,
-			!isSinglePodElasticEPLeader(component),
+			podCliqueSet,
 		)
 		if err != nil {
 			return nil, err
@@ -116,7 +120,7 @@ func (r *groveStableResourcesReconciler) Reconcile(
 		}
 		ingressResources, err := r.reconcileFrontendIngress(
 			ctx,
-			dgd,
+			req.DGD,
 			component,
 		)
 		if err != nil {
@@ -128,30 +132,58 @@ func (r *groveStableResourcesReconciler) Reconcile(
 	return resources, nil
 }
 
+// groveComponentServiceParams derives service identity from the rendered workload,
+// preserving legacy component labels. dgd and component must be non-nil; a nil
+// podCliqueSet uses the component's labels when no rendered workload is available.
+func groveComponentServiceParams(
+	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
+	component *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
+	podCliqueSet *grovev1alpha1.PodCliqueSet,
+) componentdeployment.ServiceParams {
+	componentName := component.ComponentName
+	componentType := string(component.ComponentType)
+	labels := dynamo.GetDGDComponentResourceLabels(dgd, componentName, component)
+	if clique := podCliqueSetCliqueForComponent(podCliqueSet, componentName); clique != nil {
+		// Preserve only the subcomponent label added by legacy worker conversion.
+		if renderedType := clique.Labels[commonconsts.KubeLabelDynamoComponentType]; renderedType != "" && renderedType != componentType {
+			if _, supplied := dynamo.GetPodTemplateLabels(component)[commonconsts.KubeLabelDynamoSubComponentType]; !supplied && componentType != "" {
+				labels[commonconsts.KubeLabelDynamoSubComponentType] = componentType
+			}
+			componentType = renderedType
+		}
+
+		// Worker hashes follow the rendered workload in either mode.
+		if value := clique.Labels[commonconsts.KubeLabelDynamoWorkerHash]; value != "" {
+			labels[commonconsts.KubeLabelDynamoWorkerHash] = value
+		}
+	}
+	return componentdeployment.ServiceParams{
+		ServiceName:     dynamo.GetDCDResourceName(dgd, componentName, ""),
+		Namespace:       dgd.Namespace,
+		ComponentType:   componentType,
+		DynamoNamespace: dgd.GetDynamoNamespaceForComponent(component),
+		ComponentName:   componentName,
+		Labels:          labels,
+		Annotations:     dynamo.GetDGDComponentResourceAnnotations(dgd, componentName, component),
+	}
+}
+
 func (r *groveStableResourcesReconciler) reconcileComponentService(
 	ctx context.Context,
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
-	renderDeployment *nvidiacomv1beta1.DynamoGraphDeployment,
 	component *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
+	podCliqueSet *grovev1alpha1.PodCliqueSet,
 	isK8sDiscoveryEnabled bool,
 ) (Resource, error) {
 	logger := log.FromContext(ctx)
 	componentName := component.ComponentName
-	service, err := dynamo.GenerateComponentService(dynamo.ComponentServiceParams{
-		ServiceName:     dynamo.GetDCDResourceName(dgd, componentName, ""),
-		Namespace:       dgd.Namespace,
-		ComponentType:   string(component.ComponentType),
-		DynamoNamespace: renderDeployment.GetDynamoNamespaceForComponent(component),
-		ComponentName:   componentName,
-		Labels:          dynamo.GetDGDComponentResourceLabels(renderDeployment, componentName, component),
-		Annotations:     dynamo.GetDGDComponentResourceAnnotations(renderDeployment, componentName, component),
-		IsK8sDiscovery:  isK8sDiscoveryEnabled,
-	})
+	params := groveComponentServiceParams(dgd, component, podCliqueSet)
+	params.IsK8sDiscovery = isK8sDiscoveryEnabled
+	service, err := componentdeployment.RenderService(params)
 	if err != nil {
 		logger.Error(err, "failed to generate the main component service")
 		return nil, fmt.Errorf("failed to generate the main component service: %w", err)
 	}
-
 	_, syncedService, err := commoncontroller.SyncResource(
 		ctx,
 		r,
@@ -168,12 +200,7 @@ func (r *groveStableResourcesReconciler) reconcileComponentService(
 		return nil, nil
 	}
 
-	desiredAnnotations := dynamo.GetDGDComponentResourceAnnotations(
-		renderDeployment,
-		componentName,
-		component,
-	)
-	if err := r.syncServiceAnnotations(ctx, dgd, syncedService, desiredAnnotations, componentName); err != nil {
+	if err := r.syncServiceAnnotations(ctx, dgd, syncedService, params.Annotations, componentName); err != nil {
 		logger.Error(err, "Failed to update main component service", "component", componentName)
 		return nil, fmt.Errorf("failed to update main component service %s: %w", componentName, err)
 	}
@@ -230,55 +257,26 @@ func (r *groveStableResourcesReconciler) syncServiceAnnotations(
 	return nil
 }
 
-// isSinglePodElasticEPLeader reports whether the component is the single-pod elastic-EP
-// leader the headless Service is meant to address.
-//
-// The Service selector matches every pod carrying the component labels, so it resolves
-// to the Ray head alone only while the component renders as one pod. Two shapes break
-// that:
-//
-//   - replicas > 1: every replica runs its own Ray head, so one DNS name would
-//     round-robin across unrelated clusters.
-//   - numberOfNodes > 1: worker pods share the component labels, so the Service would
-//     publish them as heads. That topology reaches its leader through the Grove leader
-//     hostname and does not need this Service.
-func isSinglePodElasticEPLeader(component *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) bool {
-	container := dynamo.GetMainContainer(component)
-	if container == nil || !dynamo.IsElasticEPRayLaunch(container) {
-		return false
-	}
-	if component.GetNumberOfNodes() > 1 {
-		return false
-	}
-	return component.Replicas == nil || *component.Replicas == 1
-}
-
 // reconcileElasticEPLeaderService creates the headless Service a single-pod elastic-EP
 // leader is reachable at, or deletes it when toDelete says the component no longer
-// qualifies. See dynamo.GenerateElasticEPHeadlessService and isSinglePodElasticEPLeader.
+// qualifies. See grove.RenderElasticEPLeaderService.
 func (r *groveStableResourcesReconciler) reconcileElasticEPLeaderService(
 	ctx context.Context,
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
-	renderDeployment *nvidiacomv1beta1.DynamoGraphDeployment,
 	component *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
-	toDelete bool,
+	podCliqueSet *grovev1alpha1.PodCliqueSet,
 ) (Resource, error) {
+	// Use the same rendered identity as discovery Services so followers find the leader.
 	componentName := component.ComponentName
-	desiredAnnotations := dynamo.GetDGDComponentResourceAnnotations(renderDeployment, componentName, component)
-	service := dynamo.GenerateElasticEPHeadlessService(dynamo.ComponentServiceParams{
-		ServiceName:     dynamo.GetDCDResourceName(dgd, componentName, ""),
-		Namespace:       dgd.Namespace,
-		ComponentType:   string(component.ComponentType),
-		DynamoNamespace: renderDeployment.GetDynamoNamespaceForComponent(component),
-		ComponentName:   componentName,
-		Labels:          dynamo.GetDGDComponentResourceLabels(renderDeployment, componentName, component),
-		Annotations:     desiredAnnotations,
-	})
+	params := groveComponentServiceParams(dgd, component, podCliqueSet)
+	container := dynamo.GetMainContainer(component)
+	elasticRayLaunch := container != nil && dynamo.IsElasticEPRayLaunch(container)
+	service := grove.RenderElasticEPLeaderService(component, params, elasticRayLaunch)
 
 	// Handle removal here rather than through SyncResource, which resolves the live object
 	// by name alone and would delete a Service this DGD never created.
-	if toDelete {
-		return nil, r.deleteOwnedService(ctx, dgd, service.Name)
+	if service == nil {
+		return nil, r.deleteOwnedService(ctx, dgd, grove.ElasticEPLeaderServiceName(params.ServiceName))
 	}
 
 	_, syncedService, err := commoncontroller.SyncResource(
@@ -297,7 +295,7 @@ func (r *groveStableResourcesReconciler) reconcileElasticEPLeaderService(
 		return nil, nil
 	}
 
-	if err := r.syncServiceAnnotations(ctx, dgd, syncedService, desiredAnnotations, componentName); err != nil {
+	if err := r.syncServiceAnnotations(ctx, dgd, syncedService, params.Annotations, componentName); err != nil {
 		return nil, fmt.Errorf("failed to update the elastic-EP leader service %s: %w", componentName, err)
 	}
 
@@ -308,35 +306,13 @@ func (r *groveStableResourcesReconciler) reconcileElasticEPLeaderService(
 	return resource, nil
 }
 
-// deleteOwnedService removes the named Service, but only the exact object it verified
-// this DGD controls.
-//
-// The UID precondition is what makes the check and the delete one decision: if the
-// Service is replaced by an unowned object of the same name in between, the delete fails
-// with a conflict and the reconcile retries against the replacement instead of removing
-// a Service this DGD does not own. An already-absent Service is success, not an error.
 func (r *groveStableResourcesReconciler) deleteOwnedService(
 	ctx context.Context,
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
 	name string,
 ) error {
-	existing := &corev1.Service{}
-	err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: dgd.Namespace}, existing)
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("failed to get service %s: %w", name, err)
-	}
-	if !metav1.IsControlledBy(existing, dgd) {
-		return nil
-	}
-
-	err = r.Delete(ctx, existing, client.Preconditions{UID: &existing.UID})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("failed to delete service %s: %w", name, err)
-	}
-	return nil
+	key := types.NamespacedName{Name: name, Namespace: dgd.Namespace}
+	return r.deleteIfControlledBy(ctx, dgd, key, &corev1.Service{}, "service")
 }
 
 func (r *groveStableResourcesReconciler) reconcileFrontendIngress(

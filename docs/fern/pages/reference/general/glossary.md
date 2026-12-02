@@ -9,7 +9,7 @@ subtitle: Definitions of core Dynamo terms covering disaggregated serving, KV ca
 **Block** - A fixed-size chunk of tokens (typically 16 or 64 tokens) used for efficient KV cache management and memory allocation, serving as the fundamental unit for techniques like PagedAttention.
 
 ## C
-**Component** - The fundamental deployable unit in Dynamo. A discoverable service entity that can host multiple endpoints and typically maps to a Docker container (such as VllmWorker, Router, Processor).
+**Component** - The fundamental deployable unit in Dynamo. A discoverable service entity that can host multiple endpoints and typically maps to a Docker container (such as worker, Router, Processor).
 
 **Conditional Disaggregation** - Dynamo's router policy within disaggregated serving that decides whether a request should use remote prefill or run local prefill+decode on a decode worker based on decode-side KV overlap, effective ISL, and prefill/decode load signals.
 
@@ -43,8 +43,6 @@ subtitle: Definitions of core Dynamo terms covering disaggregated serving, KV ca
 **Inter-Token Latency (ITL)** - The latency between consecutive output tokens during the decode phase; typically paired with TTFT to define performance SLAs.
 
 ## K
-**KV Block Manager (KVBM)** - Dynamo's scalable runtime component that handles memory allocation, management, and remote sharing of Key-Value blocks across heterogeneous and distributed environments.
-
 **KV Cache** - Key-Value cache that stores computed attention states from previous tokens to avoid recomputation during inference.
 
 **KV Router** - Dynamo's intelligent routing system that directs requests to workers with the highest cache overlap to maximize KV cache reuse. Determines routing based on KV cache hit rates and worker metrics.

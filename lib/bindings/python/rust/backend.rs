@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
+use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
 use dynamo_backend_common::{
     AsyncEngineContext, BackendError, ComponentSnapshot,
     DisaggregationMode as RsDisaggregationMode, DynamoError, EngineConfig as RsEngineConfig,
@@ -27,11 +28,8 @@ use dynamo_backend_common::{
     PreprocessedRequest, RawEngine, RuntimeConfig as RsRuntimeConfig,
     SnapshotPublisher as RsSnapshotPublisher, Worker as RsWorker, WorkerConfig as RsWorkerConfig,
 };
-use dynamo_llm::local_model::runtime_config::{
-    StructuralTagMode as RsStructuralTagMode, StructuralTagSchemaMode as RsStructuralTagSchemaMode,
-    StructuralTagScope as RsStructuralTagScope,
-};
-use dynamo_llm::model_type::ModelInput as RsModelInput;
+use dynamo_model_card::local_model::runtime_config::StructuralTagConfig as RsStructuralTagConfig;
+use dynamo_model_card::model_type::ModelInput as RsModelInput;
 use dynamo_runtime as rs;
 use dynamo_runtime::logging::{DistributedTraceContext, get_distributed_tracing_context};
 use dynamo_sidecar_common::SidecarStartupError;
@@ -43,7 +41,7 @@ use pythonize::{depythonize, pythonize};
 
 use crate::ModelInput;
 use crate::context::Context as PyContext;
-use crate::errors::{extract_http_like_error, py_exception_to_backend_error};
+use crate::errors::{http_like_error_to_dynamo, py_exception_to_backend_error};
 use crate::llm::kv::KvEventPublisher as PyKvEventPublisher;
 use crate::llm::preprocessor::{MediaDecoder, MediaFetcher};
 use crate::to_pyerr;
@@ -57,6 +55,13 @@ fn sidecar_startup_to_pyerr(error: SidecarStartupError) -> PyErr {
         SidecarStartupError::Dynamo(error) => {
             pyo3::exceptions::PyValueError::new_err(error.to_string())
         }
+    }
+}
+
+fn sidecar_run_to_pyerr(error: anyhow::Error) -> PyErr {
+    match error.downcast::<SidecarStartupError>() {
+        Ok(error) => sidecar_startup_to_pyerr(error),
+        Err(error) => pyo3::exceptions::PyRuntimeError::new_err(error.to_string()),
     }
 }
 
@@ -101,12 +106,8 @@ fn sglang_sidecar_argv(argv: Vec<String>) -> Vec<String> {
 #[pyo3(signature = (argv=None))]
 fn _run_sglang_sidecar(py: Python<'_>, argv: Option<Vec<String>>) -> PyResult<()> {
     let cli_argv = sglang_sidecar_argv(argv.unwrap_or_default());
-    let (engine, config) = py
-        .allow_threads(move || dynamo_sglang_sidecar::SglangSidecarEngine::try_from_args(cli_argv))
-        .map_err(sidecar_startup_to_pyerr)?;
-
-    py.allow_threads(move || dynamo_backend_common::run(Arc::new(engine), config))
-        .map_err(|err| pyo3::exceptions::PyRuntimeError::new_err(err.to_string()))
+    py.detach(move || dynamo_sglang_sidecar::run(cli_argv))
+        .map_err(sidecar_run_to_pyerr)
 }
 
 const VLLM_SIDECAR_PROGRAM_NAME: &str = "dynamo-vllm-sidecar";
@@ -127,12 +128,11 @@ fn vllm_sidecar_argv(argv: Vec<String>) -> Vec<String> {
 #[pyo3(signature = (argv=None))]
 fn _run_vllm_sidecar(py: Python<'_>, argv: Option<Vec<String>>) -> PyResult<()> {
     let cli_argv = vllm_sidecar_argv(argv.unwrap_or_default());
-    let (engine, config) = py
-        .allow_threads(move || dynamo_vllm_sidecar::VllmSidecarEngine::try_from_args(cli_argv))
-        .map_err(sidecar_startup_to_pyerr)?;
+    let bootstrap =
+        dynamo_vllm_sidecar::try_from_args_async(cli_argv).map_err(sidecar_startup_to_pyerr)?;
 
-    py.allow_threads(move || dynamo_backend_common::run(Arc::new(engine), config))
-        .map_err(|err| pyo3::exceptions::PyRuntimeError::new_err(err.to_string()))
+    py.detach(move || dynamo_sidecar_common::run(bootstrap))
+        .map_err(sidecar_run_to_pyerr)
 }
 
 const TRTLLM_SIDECAR_PROGRAM_NAME: &str = "dynamo-trtllm-sidecar";
@@ -153,12 +153,13 @@ fn trtllm_sidecar_argv(argv: Vec<String>) -> Vec<String> {
 #[pyo3(signature = (argv=None))]
 fn _run_trtllm_sidecar(py: Python<'_>, argv: Option<Vec<String>>) -> PyResult<()> {
     let cli_argv = trtllm_sidecar_argv(argv.unwrap_or_default());
-    let (engine, config) = py
-        .allow_threads(move || dynamo_trtllm_sidecar::TrtllmSidecarEngine::try_from_args(cli_argv))
-        .map_err(sidecar_startup_to_pyerr)?;
-
-    py.allow_threads(move || dynamo_backend_common::run(Arc::new(engine), config))
-        .map_err(|err| pyo3::exceptions::PyRuntimeError::new_err(err.to_string()))
+    py.detach(move || dynamo_trtllm_sidecar::run(cli_argv))
+        .map_err(
+            |err| match err.downcast::<dynamo_sidecar_common::SidecarStartupError>() {
+                Ok(startup) => sidecar_startup_to_pyerr(startup),
+                Err(error) => pyo3::exceptions::PyRuntimeError::new_err(error.to_string()),
+            },
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -173,7 +174,8 @@ fn _run_trtllm_sidecar(py: Python<'_>, argv: Option<Vec<String>>) -> PyResult<()
     module = "dynamo._core.backend",
     name = "DisaggregationMode",
     eq,
-    eq_int
+    eq_int,
+    from_py_object
 )]
 #[derive(Copy, Clone, Debug, PartialEq, Default)]
 pub enum DisaggregationMode {
@@ -207,7 +209,11 @@ impl From<DisaggregationMode> for RsDisaggregationMode {
 // opt in.
 // ---------------------------------------------------------------------------
 
-#[pyclass(module = "dynamo._core.backend", name = "LlmRegistration")]
+#[pyclass(
+    module = "dynamo._core.backend",
+    name = "LlmRegistration",
+    from_py_object
+)]
 #[derive(Clone, Default)]
 pub struct LlmRegistration {
     inner: RsLlmRegistration,
@@ -230,6 +236,7 @@ impl LlmRegistration {
         bootstrap_host = None,
         bootstrap_port = None,
         enable_eagle = false,
+        max_gpu_lora_count = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -243,6 +250,7 @@ impl LlmRegistration {
         bootstrap_host: Option<String>,
         bootstrap_port: Option<u16>,
         enable_eagle: bool,
+        max_gpu_lora_count: Option<u32>,
     ) -> Self {
         Self {
             inner: RsLlmRegistration {
@@ -251,6 +259,7 @@ impl LlmRegistration {
                 total_kv_blocks,
                 max_num_seqs,
                 max_num_batched_tokens,
+                max_gpu_lora_count,
                 data_parallel_size,
                 data_parallel_start_rank,
                 enable_eagle,
@@ -281,6 +290,10 @@ impl LlmRegistration {
         self.inner.max_num_batched_tokens
     }
     #[getter]
+    fn max_gpu_lora_count(&self) -> Option<u32> {
+        self.inner.max_gpu_lora_count
+    }
+    #[getter]
     fn data_parallel_size(&self) -> Option<u32> {
         self.inner.data_parallel_size
     }
@@ -303,7 +316,7 @@ impl LlmRegistration {
     }
 }
 
-#[pyclass(module = "dynamo._core.backend", name = "EngineConfig")]
+#[pyclass(module = "dynamo._core.backend", name = "EngineConfig", from_py_object)]
 #[derive(Clone, Default)]
 pub struct EngineConfig {
     inner: RsEngineConfig,
@@ -357,7 +370,7 @@ impl EngineConfig {
             .map(|inner| LlmRegistration { inner })
     }
     #[getter]
-    fn runtime_data(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn runtime_data(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         pythonize(py, &self.inner.runtime_data)
             .map(|value| value.unbind())
             .map_err(to_pyerr)
@@ -368,7 +381,11 @@ impl EngineConfig {
 // RuntimeConfig
 // ---------------------------------------------------------------------------
 
-#[pyclass(module = "dynamo._core.backend", name = "RuntimeConfig")]
+#[pyclass(
+    module = "dynamo._core.backend",
+    name = "RuntimeConfig",
+    from_py_object
+)]
 #[derive(Clone, Default)]
 pub struct RuntimeConfig {
     inner: RsRuntimeConfig,
@@ -377,17 +394,19 @@ pub struct RuntimeConfig {
 #[pymethods]
 impl RuntimeConfig {
     #[new]
-    #[pyo3(signature = (discovery_backend = None, request_plane = None, event_plane = None))]
+    #[pyo3(signature = (discovery_backend = None, request_plane = None, event_plane = None, *, response_plane = None))]
     fn new(
         discovery_backend: Option<String>,
         request_plane: Option<String>,
         event_plane: Option<String>,
+        response_plane: Option<String>,
     ) -> Self {
         Self {
             inner: RsRuntimeConfig {
                 discovery_backend,
                 request_plane,
                 event_plane,
+                response_plane,
             },
         }
     }
@@ -397,7 +416,7 @@ impl RuntimeConfig {
 // WorkerConfig
 // ---------------------------------------------------------------------------
 
-#[pyclass(module = "dynamo._core.backend", name = "WorkerConfig")]
+#[pyclass(module = "dynamo._core.backend", name = "WorkerConfig", from_py_object)]
 #[derive(Clone)]
 pub struct WorkerConfig {
     inner: RsWorkerConfig,
@@ -424,9 +443,7 @@ impl WorkerConfig {
         runtime = None,
         disaggregation_mode = DisaggregationMode::Aggregated,
         health_check_payload = None,
-        structural_tag_mode = "off".to_string(),
-        structural_tag_scope = "auto".to_string(),
-        structural_tag_schema = "auto".to_string(),
+        structural_tag = None,
         route_to_encoder = false,
         media_decoder = None,
         media_fetcher = None,
@@ -452,10 +469,8 @@ impl WorkerConfig {
         metrics_labels: Vec<(String, String)>,
         runtime: Option<RuntimeConfig>,
         disaggregation_mode: DisaggregationMode,
-        health_check_payload: Option<PyObject>,
-        structural_tag_mode: String,
-        structural_tag_scope: String,
-        structural_tag_schema: String,
+        health_check_payload: Option<Py<PyAny>>,
+        structural_tag: Option<&Bound<'_, PyDict>>,
         route_to_encoder: bool,
         media_decoder: Option<MediaDecoder>,
         media_fetcher: Option<MediaFetcher>,
@@ -488,33 +503,17 @@ impl WorkerConfig {
             }
             _ => None,
         };
-        let st_mode = match structural_tag_mode.as_str() {
-            "off" => RsStructuralTagMode::Off,
-            "on" => RsStructuralTagMode::On,
-            other => {
-                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                    "Invalid structural_tag_mode: {other}. Expected 'off' or 'on'."
-                )));
-            }
-        };
-        let st_scope = match structural_tag_scope.as_str() {
-            "auto" => RsStructuralTagScope::Auto,
-            "always" => RsStructuralTagScope::Always,
-            other => {
-                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                    "Invalid structural_tag_scope: {other}. Expected 'auto' or 'always'."
-                )));
-            }
-        };
-        let st_schema = match structural_tag_schema.as_str() {
-            "auto" => RsStructuralTagSchemaMode::Auto,
-            "strict" => RsStructuralTagSchemaMode::Strict,
-            other => {
-                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                    "Invalid structural_tag_schema: {other}. Expected 'auto' or 'strict'."
-                )));
-            }
-        };
+        let structural_tag = structural_tag
+            .map(|config| -> anyhow::Result<_> {
+                let value = depythonize(config)?;
+                Ok(RsStructuralTagConfig::from_value_strict(value)?)
+            })
+            .transpose()
+            .map_err(|error| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "Invalid structural_tag config: {error}"
+                ))
+            })?;
         Ok(Self {
             inner: RsWorkerConfig {
                 namespace,
@@ -537,9 +536,7 @@ impl WorkerConfig {
                 metrics_labels,
                 disaggregation_mode: disaggregation_mode.into(),
                 health_check_payload,
-                structural_tag_mode: st_mode,
-                structural_tag_scope: st_scope,
-                structural_tag_schema: st_schema,
+                structural_tag,
                 runtime: runtime.map(|r| r.inner).unwrap_or_default(),
                 route_to_encoder,
                 // Python vLLM owns and serves its existing `.rl` endpoint.
@@ -559,8 +556,8 @@ impl WorkerConfig {
 
 #[pyclass(module = "dynamo._core.backend", name = "Worker")]
 pub struct Worker {
-    engine: Arc<PyObject>,
-    event_loop: Arc<PyObject>,
+    engine: Arc<Py<PyAny>>,
+    event_loop: Arc<Py<PyAny>>,
     config: RsWorkerConfig,
     /// Single-shot guard — flipped to `true` on the first `run()` call.
     /// The Rust `Worker` underneath consumes `self`; calling `run()`
@@ -582,16 +579,16 @@ impl Worker {
     #[new]
     #[pyo3(signature = (engine, config, event_loop, raw = false))]
     fn new(
-        engine: PyObject,
+        engine: Py<PyAny>,
         config: WorkerConfig,
-        event_loop: PyObject,
+        event_loop: Py<PyAny>,
         raw: bool,
     ) -> PyResult<Self> {
         // Fetching may already have initialized Tokio. Transport options belong
         // to the worker's DistributedRuntime, not the process-wide executor, and
         // are resolved directly by RsWorker without changing environment vars.
         let primary = rs::Worker::ensure_process_runtime().map_err(to_pyerr)?;
-        let _ = pyo3_async_runtimes::tokio::init_with_runtime(primary);
+        crate::adopt_bridge_runtime(primary);
 
         Ok(Self {
             engine: Arc::new(engine),
@@ -625,7 +622,7 @@ impl Worker {
         let config = self.config.clone();
         let raw = self.raw;
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             // No fallback: `runtime_from_existing` creates the process runtime when there isn't
             // one, so it only fails when the settings themselves are bad. Retrying through
             // `Worker::from_settings` would read those same settings and fail the same way.
@@ -635,11 +632,9 @@ impl Worker {
             // the DistributedRuntime init path — required so workers using
             // `dynamo.common.backend.Worker` directly (without constructing a
             // DistributedRuntime first) install the tracing + OTLP exporter
-            // layers. Without this, OTEL_EXPORT_ENABLED workers emit no
+            // layers. Without this, OTLP-exporting workers emit no
             // logs and no spans.
-            if dynamo_runtime::config::env_is_truthy(
-                dynamo_runtime::config::environment_names::logging::otlp::OTEL_EXPORT_ENABLED,
-            ) {
+            if dynamo_runtime::logging::otlp_export_enabled() {
                 rs::logging::init();
                 // Runtime canary: if a future refactor drops or breaks the
                 // init above, this loud stderr message fires once per worker
@@ -650,7 +645,7 @@ impl Worker {
                 // signal MUST bypass tracing.
                 if !tracing::dispatcher::has_been_set() {
                     eprintln!(
-                        "ERROR: OTEL_EXPORT_ENABLED=1 but no tracing subscriber \
+                        "ERROR: OTLP export is enabled but no tracing subscriber \
                          installed after `Worker::run` init. Worker telemetry \
                          (spans, logs) will be SILENT — check the conditional \
                          `rs::logging::init()` call in `Worker::run`."
@@ -662,13 +657,20 @@ impl Worker {
             // pipeline) routes through `PyRawEngine` + `RsWorker::new_raw`
             // (JSON adapter); everything else is a token-pipeline
             // `LLMEngine`.
+            //
+            // One admission gate handle for this single-shot worker: the Rust
+            // `Worker` admits through it, and the engine hands it on with the
+            // serving endpoint, so the engine's own registrations size that
+            // same gate.
+            let admission_gate = WorkerAdmissionGate::default();
             let worker = if raw {
-                let py_engine = PyRawEngine::new(engine, event_loop);
+                let py_engine = PyRawEngine::new(engine, event_loop, admission_gate.clone());
                 RsWorker::new_raw(Arc::new(py_engine), config)
             } else {
-                let py_engine = PyLLMEngine::new(engine, event_loop);
+                let py_engine = PyLLMEngine::new(engine, event_loop, admission_gate.clone());
                 RsWorker::new(Arc::new(py_engine), config)
-            };
+            }
+            .with_admission_gate(admission_gate);
 
             let result = worker.run(runtime.clone()).await.map_err(to_pyerr);
 
@@ -692,28 +694,36 @@ impl Worker {
 
 struct PyEngineCore {
     // Wrapped in `Arc` so we can clone refcount-style without acquiring
-    // the GIL — `PyObject::clone` would otherwise need to bump Python's
+    // the GIL — `Py<PyAny>::clone` would otherwise need to bump Python's
     // own refcount, which requires the GIL. Same pattern as
     // `PythonAsyncEngine` in `engine.rs`.
-    engine: Arc<PyObject>,
-    event_loop: Arc<PyObject>,
+    engine: Arc<Py<PyAny>>,
+    event_loop: Arc<Py<PyAny>>,
     trace_contexts: Arc<StdMutex<HashMap<String, DistributedTraceContext>>>,
     request_metadata: Arc<StdMutex<HashMap<String, BTreeMap<String, String>>>>,
+    /// The admission gate of the `Worker` driving this engine, handed to the
+    /// engine with its serving endpoint.
+    admission_gate: WorkerAdmissionGate,
 }
 
 impl PyEngineCore {
-    fn new(engine: Arc<PyObject>, event_loop: Arc<PyObject>) -> Self {
+    fn new(
+        engine: Arc<Py<PyAny>>,
+        event_loop: Arc<Py<PyAny>>,
+        admission_gate: WorkerAdmissionGate,
+    ) -> Self {
         Self {
             engine,
             event_loop,
             trace_contexts: Arc::new(StdMutex::new(HashMap::new())),
             request_metadata: Arc::new(StdMutex::new(HashMap::new())),
+            admission_gate,
         }
     }
 
     /// Call a no-arg async method on `self.engine` and await it on
     /// `self.event_loop`. Used for `start`, `drain`, `cleanup`.
-    async fn call_method0_async(&self, method: &'static str) -> Result<PyObject, PyErr> {
+    async fn call_method0_async(&self, method: &'static str) -> Result<Py<PyAny>, PyErr> {
         let engine = self.engine.clone();
         let event_loop = self.event_loop.clone();
 
@@ -721,7 +731,7 @@ impl PyEngineCore {
         // worker; spawn_blocking matches the existing `PythonAsyncEngine`
         // pattern in `engine.rs`.
         let py_future = tokio::task::spawn_blocking(move || {
-            Python::with_gil(|py| -> PyResult<_> {
+            Python::attach(|py| -> PyResult<_> {
                 let bound = engine.bind(py);
                 let coroutine = bound.call_method0(method)?;
                 let locals = TaskLocals::new(event_loop.bind(py).clone());
@@ -741,7 +751,7 @@ impl PyEngineCore {
     /// `Serialize` — `PreprocessedRequest` or `serde_json::Value`), calls
     /// Python `generate(request, context=ctx)`, and returns the resulting
     /// stream of Python chunk objects + the state guard. The caller maps each
-    /// `PyObject` to its output type.
+    /// `Py<PyAny>` to its output type.
     ///
     /// Invariant: must be awaited within the `engine.generate` span (both
     /// adapters `.instrument()` it) so the span capture below sees the right
@@ -750,7 +760,7 @@ impl PyEngineCore {
         &self,
         request: T,
         ctx: dynamo_backend_common::GenerateContext,
-    ) -> Result<(BoxStream<'static, PyResult<PyObject>>, RequestStateGuard), DynamoError> {
+    ) -> Result<(BoxStream<'static, PyResult<Py<PyAny>>>, RequestStateGuard), DynamoError> {
         let engine = self.engine.clone();
         let event_loop = self.event_loop.clone();
         let trace_context = get_distributed_tracing_context();
@@ -796,7 +806,7 @@ impl PyEngineCore {
         // Pythonize the request, call generate(request, context=ctx), and
         // turn the resulting Python async generator into a Rust stream.
         let stream = tokio::task::spawn_blocking(move || -> PyResult<_> {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 let py_request = pythonize(py, &request)?;
                 let py_ctx = Py::new(
                     py,
@@ -859,7 +869,7 @@ impl PyEngineCore {
         // Forward worker_id to Python `start(worker_id)`. spawn_blocking
         // around the GIL section matches `call_method0_async`.
         let py_future = tokio::task::spawn_blocking(move || {
-            Python::with_gil(|py| -> PyResult<_> {
+            Python::attach(|py| -> PyResult<_> {
                 let bound = engine.bind(py);
                 let coroutine = bound.call_method1("start", (worker_id,))?;
                 let locals = TaskLocals::new(event_loop.bind(py).clone());
@@ -877,7 +887,7 @@ impl PyEngineCore {
 
         let result = py_future.await.map_err(py_err_to_dynamo)?;
 
-        Python::with_gil(|py| -> PyResult<RsEngineConfig> {
+        Python::attach(|py| -> PyResult<RsEngineConfig> {
             let bound = result.bind(py);
             // Accept either the Rust EngineConfig pyclass or any Python
             // object exposing the canonical attribute names (e.g. the
@@ -896,6 +906,7 @@ impl PyEngineCore {
                     total_kv_blocks: opt_attr::<u64>(&v, "total_kv_blocks")?,
                     max_num_seqs: opt_attr::<u64>(&v, "max_num_seqs")?,
                     max_num_batched_tokens: opt_attr::<u64>(&v, "max_num_batched_tokens")?,
+                    max_gpu_lora_count: opt_attr::<u32>(&v, "max_gpu_lora_count")?,
                     data_parallel_size: opt_attr::<u32>(&v, "data_parallel_size")?,
                     data_parallel_start_rank: opt_attr::<u32>(&v, "data_parallel_start_rank")?,
                     enable_eagle: opt_attr::<bool>(&v, "enable_eagle")?.unwrap_or(false),
@@ -943,7 +954,7 @@ impl PyEngineCore {
 
         let res: Result<(), PyErr> = async move {
             let py_future = tokio::task::spawn_blocking(move || {
-                Python::with_gil(|py| -> PyResult<_> {
+                Python::attach(|py| -> PyResult<_> {
                     let bound = engine.bind(py);
                     let py_ctx = Py::new(py, PyContext::new(ctx, trace_context, None, metadata))?;
                     let coroutine = bound.call_method1("abort", (py_ctx,))?;
@@ -972,7 +983,7 @@ impl PyEngineCore {
             .call_method0_async("is_quiescent")
             .await
             .map_err(py_err_to_dynamo)?;
-        Python::with_gil(|py| -> PyResult<Option<bool>> {
+        Python::attach(|py| -> PyResult<Option<bool>> {
             let bound = py_obj.bind(py);
             // Python `None` maps to `Ok(None)`; a bool to `Some(bool)`.
             if bound.is_none() {
@@ -995,7 +1006,7 @@ impl PyEngineCore {
             .call_method0_async("health_check_payload")
             .await
             .map_err(py_err_to_dynamo)?;
-        Python::with_gil(|py| -> PyResult<Option<serde_json::Value>> {
+        Python::attach(|py| -> PyResult<Option<serde_json::Value>> {
             let bound = py_obj.bind(py);
             if bound.is_none() {
                 return Ok(None);
@@ -1038,7 +1049,7 @@ impl PyEngineCore {
         let engine = self.engine.clone();
         let on_publisher_ready: dynamo_backend_common::OnSnapshotPublisherReady =
             Box::new(move |publisher: Arc<RsSnapshotPublisher>| {
-                Python::with_gil(|py| -> PyResult<()> {
+                Python::attach(|py| -> PyResult<()> {
                     let py_pub = Py::new(py, PySnapshotPublisher { inner: publisher })?;
                     engine
                         .bind(py)
@@ -1057,7 +1068,7 @@ impl PyEngineCore {
     async fn supported_controls(&self) -> Result<Vec<String>, DynamoError> {
         let engine = self.engine.clone();
         let join = tokio::task::spawn_blocking(move || {
-            Python::with_gil(|py| -> PyResult<Vec<String>> {
+            Python::attach(|py| -> PyResult<Vec<String>> {
                 let result = engine.bind(py).call_method0("supported_controls")?;
                 let mut controls = Vec::new();
                 for item in result.try_iter()? {
@@ -1088,7 +1099,7 @@ impl PyEngineCore {
         let engine = self.engine.clone();
         let event_loop = self.event_loop.clone();
         let py_future = tokio::task::spawn_blocking(move || {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 let py_body = pythonize(py, &body).map_err(|e| {
                     PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
                         "Failed to convert engine control request body to Python: {e}"
@@ -1113,7 +1124,7 @@ impl PyEngineCore {
         let py_result = py_future.await.map_err(py_err_to_dynamo)?;
 
         tokio::task::spawn_blocking(move || {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 depythonize::<serde_json::Value>(py_result.bind(py)).map_err(|e| {
                     PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
                         "Failed to serialize engine control response: {e}"
@@ -1134,7 +1145,7 @@ impl PyEngineCore {
     async fn supported_updates(&self) -> Result<Vec<String>, DynamoError> {
         let engine = self.engine.clone();
         let join = tokio::task::spawn_blocking(move || {
-            Python::with_gil(|py| -> PyResult<Vec<String>> {
+            Python::attach(|py| -> PyResult<Vec<String>> {
                 let result = engine.bind(py).call_method0("supported_updates")?;
                 let mut updates = Vec::new();
                 for item in result.try_iter()? {
@@ -1165,7 +1176,7 @@ impl PyEngineCore {
         let engine = self.engine.clone();
         let event_loop = self.event_loop.clone();
         let py_future = tokio::task::spawn_blocking(move || {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 let py_body = pythonize(py, &body).map_err(|e| {
                     PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
                         "Failed to convert engine update request body to Python: {e}"
@@ -1190,7 +1201,7 @@ impl PyEngineCore {
         let py_result = py_future.await.map_err(py_err_to_dynamo)?;
 
         tokio::task::spawn_blocking(move || {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 depythonize::<serde_json::Value>(py_result.bind(py)).map_err(|e| {
                     PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
                         "Failed to serialize engine update response: {e}"
@@ -1214,14 +1225,18 @@ impl PyEngineCore {
     ) -> Result<(), DynamoError> {
         let engine = self.engine.clone();
         let event_loop = self.event_loop.clone();
+        // The Worker's own gate, so a model the engine registers through this
+        // endpoint sizes the gate the Worker admits through.
+        let admission_gate = self.admission_gate.clone();
 
         let py_future = tokio::task::spawn_blocking(move || {
-            Python::with_gil(|py| -> PyResult<_> {
+            Python::attach(|py| -> PyResult<_> {
                 let py_endpoint = Py::new(
                     py,
                     crate::Endpoint {
                         inner: endpoint,
                         event_loop: event_loop.bind(py).clone().unbind(),
+                        admission_gate,
                     },
                 )?;
                 let coroutine = engine
@@ -1255,7 +1270,7 @@ impl PyEngineCore {
         let py_metrics_state = crate::prometheus_metrics::EngineMetrics::from_rust(metrics);
 
         let py_future = tokio::task::spawn_blocking(move || {
-            Python::with_gil(|py| -> PyResult<_> {
+            Python::attach(|py| -> PyResult<_> {
                 let bound = engine.bind(py);
                 let py_metrics = Py::new(py, py_metrics_state)?;
                 let coroutine = bound.call_method1("register_prometheus", (py_metrics,))?;
@@ -1281,9 +1296,9 @@ impl PyEngineCore {
     async fn read_dp_ranks(&self) -> Result<Vec<u32>, DynamoError> {
         let engine = self.engine.clone();
         let join = tokio::task::spawn_blocking(move || {
-            Python::with_gil(|py| -> PyResult<Vec<u32>> {
+            Python::attach(|py| -> PyResult<Vec<u32>> {
                 let result = engine.bind(py).call_method0("component_metrics_dp_ranks")?;
-                let list = result.downcast::<pyo3::types::PyList>()?;
+                let list = result.cast::<pyo3::types::PyList>()?;
                 list.iter().map(|item| item.extract::<u32>()).collect()
             })
         })
@@ -1311,9 +1326,13 @@ struct PyLLMEngine {
 }
 
 impl PyLLMEngine {
-    fn new(engine: Arc<PyObject>, event_loop: Arc<PyObject>) -> Self {
+    fn new(
+        engine: Arc<Py<PyAny>>,
+        event_loop: Arc<Py<PyAny>>,
+        admission_gate: WorkerAdmissionGate,
+    ) -> Self {
         Self {
-            core: PyEngineCore::new(engine, event_loop),
+            core: PyEngineCore::new(engine, event_loop, admission_gate),
         }
     }
 }
@@ -1346,7 +1365,7 @@ impl LLMEngine for PyLLMEngine {
                 // Depythonize the chunk dict on a blocking thread — same
                 // GIL-contention rationale as the request side.
                 let parsed = tokio::task::spawn_blocking(move || {
-                    Python::with_gil(|py| -> PyResult<LLMEngineOutput> {
+                    Python::attach(|py| -> PyResult<LLMEngineOutput> {
                         let bound = py_obj.into_bound(py);
                         let mut out: LLMEngineOutput = depythonize(&bound).map_err(|e| {
                             PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
@@ -1408,9 +1427,9 @@ impl LLMEngine for PyLLMEngine {
             .call_method0_async("kv_event_sources")
             .await
             .map_err(py_err_to_dynamo)?;
-        Python::with_gil(|py| -> PyResult<Vec<RsKvEventSource>> {
+        Python::attach(|py| -> PyResult<Vec<RsKvEventSource>> {
             let bound = py_list.bind(py);
-            let list = bound.downcast::<pyo3::types::PyList>()?;
+            let list = bound.cast::<pyo3::types::PyList>()?;
             let mut sources = Vec::with_capacity(list.len());
             for item in list.iter() {
                 sources.push(depythonize_kv_source(&item)?);
@@ -1467,9 +1486,13 @@ struct PyRawEngine {
 }
 
 impl PyRawEngine {
-    fn new(engine: Arc<PyObject>, event_loop: Arc<PyObject>) -> Self {
+    fn new(
+        engine: Arc<Py<PyAny>>,
+        event_loop: Arc<Py<PyAny>>,
+        admission_gate: WorkerAdmissionGate,
+    ) -> Self {
         Self {
-            core: PyEngineCore::new(engine, event_loop),
+            core: PyEngineCore::new(engine, event_loop, admission_gate),
         }
     }
 }
@@ -1504,7 +1527,7 @@ impl RawEngine for PyRawEngine {
                 // No `LLMEngineOutput` shaping: the media response body
                 // flows through verbatim.
                 let parsed = tokio::task::spawn_blocking(move || {
-                    Python::with_gil(|py| -> PyResult<serde_json::Value> {
+                    Python::attach(|py| -> PyResult<serde_json::Value> {
                         let bound = py_obj.into_bound(py);
                         depythonize(&bound).map_err(|e| {
                             PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
@@ -1590,7 +1613,7 @@ impl PySnapshotPublisher {
             dp_rank,
         };
         let inner = self.inner.clone();
-        py.allow_threads(move || inner.publish(dp_rank, snap));
+        py.detach(move || inner.publish(dp_rank, snap));
         Ok(())
     }
 }
@@ -1613,12 +1636,15 @@ fn depythonize_kv_source(item: &Bound<'_, PyAny>) -> PyResult<RsKvEventSource> {
     let dp_rank: u32 = item.getattr("dp_rank")?.extract()?;
     match cls.as_str() {
         "ZmqSource" => Ok(RsKvEventSource::Zmq {
+            heartbeat_timeout: None,
             endpoint: item.getattr("endpoint")?.extract()?,
             topic: item.getattr("topic")?.extract()?,
             dp_rank,
+            image_token_id: None,
+            idempotent_stores: false,
         }),
         "PushSource" => {
-            // Capture the Python callable as a `PyObject` and wrap in a
+            // Capture the Python callable as a `Py<PyAny>` and wrap in a
             // Rust closure. The closure runs once when Worker has the
             // publisher ready: it acquires the GIL, wraps the Rust
             // `Arc<KvEventPublisher>` as the existing Python pyclass, and
@@ -1626,9 +1652,9 @@ fn depythonize_kv_source(item: &Bound<'_, PyAny>) -> PyResult<RsKvEventSource> {
             // declared sync on the Python side (see `PushSource.on_ready`
             // in `dynamo.common.backend.publisher`), so no asyncio
             // round-trip is needed here.
-            let on_ready_obj: PyObject = item.getattr("on_ready")?.into();
+            let on_ready_obj: Py<PyAny> = item.getattr("on_ready")?.into();
             let on_ready: OnPublisherReady = Box::new(move |publisher| {
-                Python::with_gil(|py| -> PyResult<()> {
+                Python::attach(|py| -> PyResult<()> {
                     let py_pub = Py::new(py, PyKvEventPublisher::from_arc(publisher, dp_rank))?;
                     on_ready_obj.call1(py, (py_pub,))?;
                     Ok(())
@@ -1658,7 +1684,7 @@ fn depythonize_kv_source(item: &Bound<'_, PyAny>) -> PyResult<RsKvEventSource> {
 ///     rather than silently dropping them.
 fn opt_attr<T>(bound: &Bound<'_, PyAny>, name: &str) -> PyResult<Option<T>>
 where
-    T: for<'py> FromPyObject<'py>,
+    T: for<'py> FromPyObjectOwned<'py>,
 {
     let attr = match bound.getattr(name) {
         Ok(v) => v,
@@ -1670,28 +1696,35 @@ where
     if attr.is_none() {
         return Ok(None);
     }
-    Ok(Some(attr.extract()?))
+    Ok(Some(attr.extract::<T>().map_err(Into::into)?))
 }
 
 /// Map a Python exception to a `BackendError` variant. `DynamoException`
 /// subclasses go through the shared mapping table; built-in Python
 /// exceptions fall back to the closest category.
 fn py_err_to_dynamo(err: PyErr) -> DynamoError {
-    let (backend, message) = Python::with_gil(|py| {
-        if let Some(mapped) = py_exception_to_backend_error(py, &err) {
-            return mapped;
+    Python::attach(|py| {
+        if let Some((backend, message)) = py_exception_to_backend_error(py, &err) {
+            let mut builder = DynamoError::builder()
+                .error_type(ErrorType::Backend(backend))
+                .message(message.clone());
+            if backend == BackendError::InvalidArgument {
+                builder = builder.public_message(message);
+            }
+            return builder.build();
         }
-        // See engine.rs::process_item — emit JSON-shaped message so the OpenAI
-        // frontend can read the status code instead of defaulting to 500.
-        if let Some((code, message)) = extract_http_like_error(py, &err) {
-            let backend = if (400..500).contains(&code) {
-                BackendError::InvalidArgument
-            } else {
-                BackendError::Unknown
-            };
-            let json_msg = serde_json::json!({ "message": message, "code": code }).to_string();
-            return (backend, json_msg);
+
+        if let Some(error) = http_like_error_to_dynamo(py, &err) {
+            return error;
         }
+
+        if err.is_instance_of::<pyo3::exceptions::PyGeneratorExit>(py) {
+            return DynamoError::builder()
+                .error_type(ErrorType::Backend(BackendError::EngineShutdown))
+                .message("engine shutting down")
+                .build();
+        }
+
         let backend = if err.is_instance_of::<pyo3::exceptions::PyValueError>(py)
             || err.is_instance_of::<pyo3::exceptions::PyTypeError>(py)
         {
@@ -1707,15 +1740,13 @@ fn py_err_to_dynamo(err: PyErr) -> DynamoError {
             BackendError::Disconnected
         } else if err.is_instance_of::<pyo3::exceptions::asyncio::CancelledError>(py) {
             BackendError::Cancelled
-        } else if err.is_instance_of::<pyo3::exceptions::PyGeneratorExit>(py) {
-            BackendError::EngineShutdown
         } else {
             BackendError::Unknown
         };
-        (backend, err.to_string())
-    });
-    DynamoError::builder()
-        .error_type(ErrorType::Backend(backend))
-        .message(message)
-        .build()
+
+        DynamoError::builder()
+            .error_type(ErrorType::Backend(backend))
+            .message(err.to_string())
+            .build()
+    })
 }

@@ -21,19 +21,20 @@ use tokio::sync::watch;
 
 use crate::error::DynamoError;
 
-pub use dynamo_llm::first_token::FirstTokenNotifier;
-pub use dynamo_llm::kv_router::publisher::KvEventPublisher;
-pub use dynamo_llm::protocols::common::llm_backend::{
+pub use crate::first_token::FirstTokenNotifier;
+pub use crate::kv_publisher::KvEventPublisher;
+pub use dynamo_frontend_protocols::worker::llm_backend::{
     LLMEngineOutput, LogProbs, TopLogprob, TopLogprobs,
 };
-pub use dynamo_llm::protocols::common::preprocessor::{
+pub use dynamo_frontend_protocols::worker::preprocessor::{
     BootstrapInfo, KV_HINT_TRANSFER_CAPABILITY_KEY, KvHint, KvHintAction, KvSourceLocationsPayload,
-    MultimodalData, MultimodalDataMap, PrefillResult, PreprocessedRequest, RoutingHints,
+    MultimodalData, MultimodalDataMap, MultimodalItemRef, PrefillResult, PreprocessedRequest,
+    RoutingHints,
 };
-pub use dynamo_llm::protocols::common::{
+pub use dynamo_frontend_protocols::worker::{
     FinishReason, GuidedDecodingOptions, OutputOptions, SamplingOptions, StopConditions,
 };
-pub use dynamo_protocols::types::{CompletionUsage, StopReason};
+pub use dynamo_protocols::types::{CompletionUsage, PromptTokensDetails, StopReason};
 pub use dynamo_runtime::engine::AsyncEngineContext;
 
 /// Per-request handle wrapping the runtime context. `Deref`s to
@@ -141,6 +142,8 @@ pub struct LlmRegistration {
     pub max_num_seqs: Option<u64>,
     /// Maximum tokens the engine will process in a single batched step.
     pub max_num_batched_tokens: Option<u64>,
+    /// Maximum number of LoRA adapters the engine can keep resident on GPU.
+    pub max_gpu_lora_count: Option<u32>,
     /// DP ranks this worker hosts (default 1); the router enumerates per-rank
     /// load from it.
     pub data_parallel_size: Option<u32>,
@@ -276,6 +279,19 @@ pub trait LLMEngine: Send + Sync + 'static {
     /// can observe transfer completion (e.g. a connector or scheduler).
     async fn is_quiescent(&self) -> Result<Option<bool>, DynamoError> {
         Ok(None)
+    }
+
+    /// Resolves once the engine can no longer serve, with the error the
+    /// `Worker` returns. The `Worker` then shuts down as on SIGTERM, withdrawing
+    /// from discovery, draining and running `cleanup`, so the process exits
+    /// and its supervisor can restart it. Default: never resolves.
+    ///
+    /// The `Worker` may poll this before `start` completes, and drops the
+    /// future once it finishes or starts shutting down another way.
+    /// Implementations must allow polling during startup and must not use this
+    /// future to clean up.
+    async fn engine_lost(&self) -> DynamoError {
+        std::future::pending().await
     }
 
     /// Release all engine resources. Called exactly once.
@@ -422,13 +438,13 @@ pub trait LLMEngine: Send + Sync + 'static {
     }
 }
 
-/// Raw media-generation engine trait — the non-token sibling of [`LLMEngine`].
+/// Raw non-token engine trait — the sibling of [`LLMEngine`] used for tensor
+/// and media requests.
 ///
 /// Where [`LLMEngine`] sits behind the tokenizer/detokenizer pipeline
-/// (`PreprocessedRequest` → `LLMEngineOutput`), `RawEngine` serves modalities
-/// the frontend forwards verbatim (image/video/audio): request and response
-/// are plain [`serde_json::Value`]s. The contract is modality-neutral, so a
-/// new media modality is a new engine, not a new framework path.
+/// (`PreprocessedRequest` → `LLMEngineOutput`), `RawEngine` serves requests the
+/// frontend forwards as plain [`serde_json::Value`]s. The contract is
+/// modality-neutral, so tensor, image, video, and audio engines share it.
 ///
 /// Lifecycle is identical to [`LLMEngine`] (same `Worker` orchestrator); the
 /// only differences are `generate`'s request/response shape and the absence of
@@ -440,10 +456,9 @@ pub trait RawEngine: Send + Sync + 'static {
     /// the KV-related `EngineConfig` fields unset.
     async fn start(&self, worker_id: u64) -> Result<EngineConfig, DynamoError>;
 
-    /// Yield response object(s) for a single media-generation request.
+    /// Yield response object(s) for a single raw request.
     ///
-    /// `request` is the raw OpenAI-shaped request body. Yield the response
-    /// body as JSON: exactly one (terminal) object for non-streaming
+    /// Yield the response body as JSON: exactly one object for non-streaming
     /// modalities, or intermediate progress objects ending with a terminal
     /// one for streaming modalities (e.g. video progress).
     ///
@@ -482,6 +497,14 @@ pub trait RawEngine: Send + Sync + 'static {
     async fn health_check_payload(&self) -> Result<Option<serde_json::Value>, DynamoError> {
         Ok(None)
     }
+
+    /// Tensor-serving metadata to publish on the model deployment card.
+    ///
+    /// Raw media engines leave this unset. Generic tensor engines may expose
+    /// their KServe schema or a serialized Triton `ModelConfig`.
+    fn tensor_model_config(&self) -> Option<dynamo_model_card::tensor_model::TensorModelConfig> {
+        None
+    }
 }
 
 /// Marker key stamped on canary payloads. Handlers may inspect it to branch
@@ -503,6 +526,12 @@ pub enum KvEventSource {
         endpoint: String,
         topic: String,
         dp_rank: u32,
+        /// Model image-placeholder token used to normalize multimodal events.
+        image_token_id: Option<u32>,
+        /// Opt-in idle heartbeat deadline; absent preserves legacy publishers.
+        heartbeat_timeout: Option<std::time::Duration>,
+        /// Skip store refcounting; see [`crate::kv_publisher::KvEventSourceConfig::Zmq`].
+        idempotent_stores: bool,
     },
     Push {
         on_ready: OnPublisherReady,
@@ -652,7 +681,7 @@ impl LLMEngineOutputExt for LLMEngineOutput {
         mut self,
         encoder_result: serde_json::Map<String, serde_json::Value>,
     ) -> Self {
-        self.encoder_result = Some(serde_json::Value::Object(encoder_result));
+        self.encoder_result = Some(Box::new(serde_json::Value::Object(encoder_result)));
         self
     }
 }

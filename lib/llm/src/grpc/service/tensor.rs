@@ -2,33 +2,34 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use dynamo_runtime::{
-    engine::AsyncEngineContext,
     pipeline::{AsyncEngineContextProvider, Context},
     protocols::annotated::AnnotationsProvider,
 };
 use futures::{Stream, StreamExt, stream};
+use half::{bf16, f16};
 use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::grpc::service::dispatch_error_status;
+// Re-exported so the old per-module path keeps resolving for outside users.
+pub use crate::grpc::service::grpc_monitor_for_disconnects;
 use crate::http::service::metadata::extract_metadata_from_grpc;
-use crate::types::Annotated;
+use dynamo_frontend_protocols::types::Annotated;
 
 use super::kserve;
 
 use validator::Validate;
 
 // [gluo NOTE] These are common utilities that should be shared between frontends
-use crate::http::service::metrics::InflightGuard;
-use crate::http::service::{
-    disconnect::{ConnectionHandle, create_connection_monitor},
-    metrics::{CancellationLabels, Endpoint, process_response_and_observe_metrics},
-};
+use crate::http::service::metrics::process_response_and_observe_metrics;
+use dynamo_http_server::disconnect::create_connection_monitor;
+use dynamo_metrics::request::{CancellationLabels, Endpoint};
 
-use crate::protocols::tensor;
-use crate::protocols::tensor::{
-    NvCreateTensorRequest, NvCreateTensorResponse, Tensor, TensorMetadata,
+use dynamo_frontend_protocols::tensor;
+use dynamo_frontend_protocols::tensor::{
+    NvCreateTensorRequest, NvCreateTensorResponse, RequestedOutput, Tensor,
 };
+use dynamo_model_card::tensor_model::{self, TensorMetadata};
 
 use crate::grpc::service::kserve::inference;
 use crate::grpc::service::kserve::inference::DataType;
@@ -61,8 +62,8 @@ pub async fn tensor_response_stream(
     streaming: bool,
     metadata: &MetadataMap,
 ) -> Result<impl Stream<Item = Annotated<NvCreateTensorResponse>>, Status> {
-    // create the context for the request
-    let request_id = get_or_create_request_id(request.id.as_deref());
+    // Client ids remain in the payload; only a server-minted id may key in-flight state.
+    let request_id = uuid::Uuid::new_v4().to_string();
     let model_name = request.model.clone();
     let cancellation_labels = CancellationLabels {
         model: model_name.clone(),
@@ -92,7 +93,7 @@ pub async fn tensor_response_stream(
         .manager()
         .get_tensor_engine(model)
         .map_err(|e| match e {
-            crate::discovery::ModelManagerError::ModelUnavailable(_) => {
+            dynamo_discovery::ModelManagerError::ModelUnavailable(_) => {
                 Status::unavailable("model temporarily unavailable")
             }
             _ => Status::not_found("model not found"),
@@ -107,17 +108,24 @@ pub async fn tensor_response_stream(
         &request_id,
     );
 
-    let mut response_collector = state.metrics_clone().create_response_collector(model);
+    let mut response_collector = inflight_guard.response_collector();
 
     // prepare to process any annotations
     let annotations = request.annotations();
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        if crate::http::service::metrics::request_was_rejected(e.as_ref()) {
+        // Deadline is checked before overload so a chain carrying both markers
+        // keeps the deadline outcome. RESOURCE_EXHAUSTED mirrors the HTTP
+        // surfaces' 429: the deadline elapsed waiting for capacity, so it is
+        // backpressure rather than a gateway timeout. No rejection accounting.
+        if dynamo_error::request_deadline_exceeded(e.as_ref()) {
+            return Status::resource_exhausted(dynamo_error::REQUEST_DEADLINE_EXCEEDED_MESSAGE);
+        }
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             state
                 .metrics_clone()
-                .inc_rejection(&model_name, crate::http::service::metrics::Endpoint::Tensor);
+                .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Tensor);
             return Status::resource_exhausted(e.to_string());
         }
         dispatch_error_status(e.as_ref(), "Failed to generate tensor response stream")
@@ -167,88 +175,33 @@ pub async fn tensor_response_stream(
     Ok(stream)
 }
 
-/// This method will consume an AsyncEngineStream and monitor for disconnects or context cancellation.
-/// This is gRPC variant of `monitor_for_disconnects` as that implementation has SSE specific handling.
-/// Should decouple and reuse `monitor_for_disconnects`
-///
-/// Uses `tokio::select!` to choose between receiving responses from the source stream or detecting when
-/// the context is stopped. If the context is stopped, we break the stream. If the source stream ends
-/// naturally, we mark the request as successful and send the final `[DONE]` event.
-pub fn grpc_monitor_for_disconnects<T>(
-    stream: impl Stream<Item = Annotated<T>>,
-    context: Arc<dyn AsyncEngineContext>,
-    mut inflight_guard: InflightGuard,
-    mut stream_handle: ConnectionHandle,
-) -> impl Stream<Item = Annotated<T>> {
-    stream_handle.arm();
-    async_stream::stream! {
-        tokio::pin!(stream);
-        loop {
-            tokio::select! {
-                event = stream.next() => {
-                    match event {
-                        Some(response) => {
-                            yield response;
-                        }
-                        None => {
-                            // Stream ended normally
-                            inflight_guard.mark_ok();
-                            stream_handle.disarm();
-                            break;
-                        }
-                    }
-                }
-                // todo - test request cancellation with kserve frontend and tensor-based models
-                _ = context.stopped() => {
-                    tracing::trace!("Context stopped; breaking stream");
-                    break;
-                }
-            }
-        }
-    }
-}
-
-/// Get the request ID from a primary source, or lastly create a new one if not present
-fn get_or_create_request_id(primary: Option<&str>) -> String {
-    // Try to get the request ID from the primary source
-    if let Some(primary) = primary
-        && let Ok(uuid) = uuid::Uuid::parse_str(primary)
-    {
-        return uuid.to_string();
-    }
-
-    // Try to parse the request ID as a UUID, or generate a new one if missing/invalid
-    let uuid = uuid::Uuid::new_v4();
-    uuid.to_string()
-}
-
 /// Convert KServe InferParameter to Dynamo ParameterValue
 #[allow(clippy::result_large_err)]
 pub fn kserve_param_to_dynamo(
     key: &str,
     param: &inference::InferParameter,
-) -> Result<tensor::ParameterValue, Status> {
+) -> Result<tensor_model::ParameterValue, Status> {
     param
         .parameter_choice
         .as_ref()
         .ok_or_else(|| Status::invalid_argument(format!("Parameter '{}' has no value", key)))
         .map(|choice| match choice {
-            ParameterChoice::BoolParam(v) => tensor::ParameterValue::Bool(*v),
-            ParameterChoice::Int64Param(v) => tensor::ParameterValue::Int64(*v),
-            ParameterChoice::StringParam(v) => tensor::ParameterValue::String(v.clone()),
-            ParameterChoice::DoubleParam(v) => tensor::ParameterValue::Double(*v),
-            ParameterChoice::Uint64Param(v) => tensor::ParameterValue::Uint64(*v),
+            ParameterChoice::BoolParam(v) => tensor_model::ParameterValue::Bool(*v),
+            ParameterChoice::Int64Param(v) => tensor_model::ParameterValue::Int64(*v),
+            ParameterChoice::StringParam(v) => tensor_model::ParameterValue::String(v.clone()),
+            ParameterChoice::DoubleParam(v) => tensor_model::ParameterValue::Double(*v),
+            ParameterChoice::Uint64Param(v) => tensor_model::ParameterValue::Uint64(*v),
         })
 }
 
 /// Convert Dynamo ParameterValue to KServe InferParameter
-pub fn dynamo_param_to_kserve(param: &tensor::ParameterValue) -> inference::InferParameter {
+pub fn dynamo_param_to_kserve(param: &tensor_model::ParameterValue) -> inference::InferParameter {
     let parameter_choice = match param {
-        tensor::ParameterValue::Bool(v) => ParameterChoice::BoolParam(*v),
-        tensor::ParameterValue::Int64(v) => ParameterChoice::Int64Param(*v),
-        tensor::ParameterValue::String(v) => ParameterChoice::StringParam(v.clone()),
-        tensor::ParameterValue::Double(v) => ParameterChoice::DoubleParam(*v),
-        tensor::ParameterValue::Uint64(v) => ParameterChoice::Uint64Param(*v),
+        tensor_model::ParameterValue::Bool(v) => ParameterChoice::BoolParam(*v),
+        tensor_model::ParameterValue::Int64(v) => ParameterChoice::Int64Param(*v),
+        tensor_model::ParameterValue::String(v) => ParameterChoice::StringParam(v.clone()),
+        tensor_model::ParameterValue::Double(v) => ParameterChoice::DoubleParam(*v),
+        tensor_model::ParameterValue::Uint64(v) => ParameterChoice::Uint64Param(*v),
     };
 
     inference::InferParameter {
@@ -260,7 +213,7 @@ pub fn dynamo_param_to_kserve(param: &tensor::ParameterValue) -> inference::Infe
 #[allow(clippy::result_large_err)]
 fn convert_kserve_to_dynamo_params(
     kserve_params: &std::collections::HashMap<String, inference::InferParameter>,
-) -> Result<tensor::Parameters, Status> {
+) -> Result<tensor_model::Parameters, Status> {
     kserve_params
         .iter()
         .map(|(k, v)| kserve_param_to_dynamo(k, v).map(|param_value| (k.clone(), param_value)))
@@ -269,7 +222,7 @@ fn convert_kserve_to_dynamo_params(
 
 /// Convert Dynamo Parameters to KServe parameter map
 fn convert_dynamo_to_kserve_params(
-    dynamo_params: &tensor::Parameters,
+    dynamo_params: &tensor_model::Parameters,
 ) -> std::collections::HashMap<String, inference::InferParameter> {
     dynamo_params
         .iter()
@@ -302,9 +255,19 @@ impl TryFrom<inference::ModelInferRequest> for NvCreateTensorRequest {
             },
             model: request.model_name.clone(),
             tensors: Vec::new(),
+            outputs: Vec::with_capacity(request.outputs.len()),
             parameters,
             nvext: None,
         };
+
+        // Requested outputs select which model outputs come back and how; their
+        // parameters (e.g. `classification`) are interpreted by the worker.
+        for output in &request.outputs {
+            tensor_request.outputs.push(RequestedOutput {
+                name: output.name.clone(),
+                parameters: convert_kserve_to_dynamo_params(&output.parameters)?,
+            });
+        }
 
         // iterate through inputs
         for (idx, input) in request.inputs.into_iter().enumerate() {
@@ -314,7 +277,7 @@ impl TryFrom<inference::ModelInferRequest> for NvCreateTensorRequest {
             let mut tensor = Tensor {
                 metadata: TensorMetadata {
                     name: input.name.clone(),
-                    data_type: tensor::DataType::from_str(&input.datatype)
+                    data_type: tensor_model::DataType::from_str(&input.datatype)
                         .map_err(|err| Status::invalid_argument(err.to_string()))?,
                     shape: input.shape.clone(),
                     parameters: tensor_parameters,
@@ -325,7 +288,7 @@ impl TryFrom<inference::ModelInferRequest> for NvCreateTensorRequest {
             match &input.contents {
                 // If contents is provided in InferInputTensor
                 Some(contents) => {
-                    tensor.set_data_from_tensor_contents(contents);
+                    tensor.set_data_from_tensor_contents(contents)?;
                 }
                 // If not in InferInputTensor, contents is provided in raw_input_contents
                 None => {
@@ -341,45 +304,84 @@ impl TryFrom<inference::ModelInferRequest> for NvCreateTensorRequest {
     }
 }
 
-impl tensor::Tensor {
-    fn set_data_from_tensor_contents(&mut self, contents: &inference::InferTensorContents) {
+/// Fills a tensor from KServe request contents. An extension trait because the tensor
+/// type belongs to the protocols while these conversions are the gRPC service's.
+trait KserveTensorExt {
+    #[allow(clippy::result_large_err)]
+    fn set_data_from_tensor_contents(
+        &mut self,
+        contents: &inference::InferTensorContents,
+    ) -> Result<(), Status>;
+
+    #[allow(clippy::result_large_err)]
+    fn set_data_from_raw_contents(&mut self, raw_input: &[u8]) -> Result<(), Status>;
+
+    #[allow(clippy::result_large_err)]
+    fn raw_input_to_bytes_tensor(
+        &self,
+        element_count: usize,
+        raw_input: &[u8],
+    ) -> Result<tensor::FlattenTensor, Status>;
+
+    #[allow(clippy::result_large_err)]
+    fn raw_input_to_typed_tensor(&self, raw_input: &[u8]) -> Result<tensor::FlattenTensor, Status>;
+}
+
+impl KserveTensorExt for tensor::Tensor {
+    #[allow(clippy::result_large_err)]
+    fn set_data_from_tensor_contents(
+        &mut self,
+        contents: &inference::InferTensorContents,
+    ) -> Result<(), Status> {
         self.data = match self.metadata.data_type {
-            tensor::DataType::Bool => tensor::FlattenTensor::Bool(contents.bool_contents.clone()),
-            tensor::DataType::Uint8 => tensor::FlattenTensor::Uint8(
+            tensor_model::DataType::Bool => {
+                tensor::FlattenTensor::Bool(contents.bool_contents.clone())
+            }
+            tensor_model::DataType::Uint8 => tensor::FlattenTensor::Uint8(
                 contents.uint_contents.iter().map(|&x| x as u8).collect(),
             ),
-            tensor::DataType::Uint16 => tensor::FlattenTensor::Uint16(
+            tensor_model::DataType::Uint16 => tensor::FlattenTensor::Uint16(
                 contents.uint_contents.iter().map(|&x| x as u16).collect(),
             ),
-            tensor::DataType::Uint32 => {
+            tensor_model::DataType::Uint32 => {
                 tensor::FlattenTensor::Uint32(contents.uint_contents.clone())
             }
-            tensor::DataType::Uint64 => {
+            tensor_model::DataType::Uint64 => {
                 tensor::FlattenTensor::Uint64(contents.uint64_contents.clone())
             }
-            tensor::DataType::Int8 => tensor::FlattenTensor::Int8(
+            tensor_model::DataType::Int8 => tensor::FlattenTensor::Int8(
                 contents.int_contents.iter().map(|&x| x as i8).collect(),
             ),
-            tensor::DataType::Int16 => tensor::FlattenTensor::Int16(
+            tensor_model::DataType::Int16 => tensor::FlattenTensor::Int16(
                 contents.int_contents.iter().map(|&x| x as i16).collect(),
             ),
-            tensor::DataType::Int32 => tensor::FlattenTensor::Int32(contents.int_contents.clone()),
-            tensor::DataType::Int64 => {
+            tensor_model::DataType::Int32 => {
+                tensor::FlattenTensor::Int32(contents.int_contents.clone())
+            }
+            tensor_model::DataType::Int64 => {
                 tensor::FlattenTensor::Int64(contents.int64_contents.clone())
             }
 
-            tensor::DataType::Float32 => {
+            tensor_model::DataType::Float32 => {
                 tensor::FlattenTensor::Float32(contents.fp32_contents.clone())
             }
 
-            tensor::DataType::Float64 => {
+            tensor_model::DataType::Float64 => {
                 tensor::FlattenTensor::Float64(contents.fp64_contents.clone())
             }
 
-            tensor::DataType::Bytes => {
+            tensor_model::DataType::Bytes => {
                 tensor::FlattenTensor::Bytes(contents.bytes_contents.clone())
             }
-        }
+            tensor_model::DataType::Float16 | tensor_model::DataType::BFloat16 => {
+                return Err(Status::invalid_argument(format!(
+                    "FP16/BF16 tensors must be sent via `raw_input_contents`; \
+                     `InferTensorContents` has no typed field for half-precision (input '{}')",
+                    self.metadata.name
+                )));
+            }
+        };
+        Ok(())
     }
 
     #[allow(clippy::result_large_err)]
@@ -475,25 +477,25 @@ impl tensor::Tensor {
         // Here we assume little endianess for all types as the KServe protocol doesn't
         // specify the endianness while it should have.
         match self.metadata.data_type {
-            tensor::DataType::Bool => Ok(tensor::FlattenTensor::Bool(
+            tensor_model::DataType::Bool => Ok(tensor::FlattenTensor::Bool(
                 raw_input.iter().map(|&b| b != 0).collect(),
             )),
-            tensor::DataType::Uint8 => Ok(tensor::FlattenTensor::Uint8(
+            tensor_model::DataType::Uint8 => Ok(tensor::FlattenTensor::Uint8(
                 raw_input.chunks_exact(1).map(|chunk| chunk[0]).collect(),
             )),
-            tensor::DataType::Uint16 => Ok(tensor::FlattenTensor::Uint16(
+            tensor_model::DataType::Uint16 => Ok(tensor::FlattenTensor::Uint16(
                 raw_input
                     .chunks_exact(2)
                     .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
                     .collect(),
             )),
-            tensor::DataType::Uint32 => Ok(tensor::FlattenTensor::Uint32(
+            tensor_model::DataType::Uint32 => Ok(tensor::FlattenTensor::Uint32(
                 raw_input
                     .chunks_exact(4)
                     .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
                     .collect(),
             )),
-            tensor::DataType::Uint64 => Ok(tensor::FlattenTensor::Uint64(
+            tensor_model::DataType::Uint64 => Ok(tensor::FlattenTensor::Uint64(
                 raw_input
                     .chunks_exact(8)
                     .map(|chunk| {
@@ -504,25 +506,25 @@ impl tensor::Tensor {
                     })
                     .collect(),
             )),
-            tensor::DataType::Int8 => Ok(tensor::FlattenTensor::Int8(
+            tensor_model::DataType::Int8 => Ok(tensor::FlattenTensor::Int8(
                 raw_input
                     .chunks_exact(1)
                     .map(|chunk| chunk[0] as i8)
                     .collect(),
             )),
-            tensor::DataType::Int16 => Ok(tensor::FlattenTensor::Int16(
+            tensor_model::DataType::Int16 => Ok(tensor::FlattenTensor::Int16(
                 raw_input
                     .chunks_exact(2)
                     .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
                     .collect(),
             )),
-            tensor::DataType::Int32 => Ok(tensor::FlattenTensor::Int32(
+            tensor_model::DataType::Int32 => Ok(tensor::FlattenTensor::Int32(
                 raw_input
                     .chunks_exact(4)
                     .map(|chunk| i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
                     .collect(),
             )),
-            tensor::DataType::Int64 => Ok(tensor::FlattenTensor::Int64(
+            tensor_model::DataType::Int64 => Ok(tensor::FlattenTensor::Int64(
                 raw_input
                     .chunks_exact(8)
                     .map(|chunk| {
@@ -533,13 +535,25 @@ impl tensor::Tensor {
                     })
                     .collect(),
             )),
-            tensor::DataType::Float32 => Ok(tensor::FlattenTensor::Float32(
+            tensor_model::DataType::Float16 => Ok(tensor::FlattenTensor::Float16(
+                raw_input
+                    .chunks_exact(2)
+                    .map(|chunk| f16::from_le_bytes([chunk[0], chunk[1]]))
+                    .collect(),
+            )),
+            tensor_model::DataType::BFloat16 => Ok(tensor::FlattenTensor::BFloat16(
+                raw_input
+                    .chunks_exact(2)
+                    .map(|chunk| bf16::from_le_bytes([chunk[0], chunk[1]]))
+                    .collect(),
+            )),
+            tensor_model::DataType::Float32 => Ok(tensor::FlattenTensor::Float32(
                 raw_input
                     .chunks_exact(4)
                     .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
                     .collect(),
             )),
-            tensor::DataType::Float64 => Ok(tensor::FlattenTensor::Float64(
+            tensor_model::DataType::Float64 => Ok(tensor::FlattenTensor::Float64(
                 raw_input
                     .chunks_exact(8)
                     .map(|chunk| {
@@ -550,7 +564,7 @@ impl tensor::Tensor {
                     })
                     .collect(),
             )),
-            tensor::DataType::Bytes => Err(Status::internal(format!(
+            tensor_model::DataType::Bytes => Err(Status::internal(format!(
                 "Unexpected BYTES type in non-bytes branch for input '{}'",
                 self.metadata.name
             ))),
@@ -594,7 +608,7 @@ impl TryFrom<ExtendedNvCreateTensorResponse> for inference::ModelInferResponse {
             if extended_response.set_raw_output_contents {
                 infer_response.add_raw_output_contents(tensor)?;
             } else {
-                infer_response.fill_last_tensor_contents(tensor);
+                infer_response.fill_last_tensor_contents(tensor)?;
             }
         }
 
@@ -639,6 +653,12 @@ impl inference::ModelInferResponse {
             tensor::FlattenTensor::Int64(data) => {
                 data.iter().flat_map(|&x| x.to_le_bytes()).collect()
             }
+            tensor::FlattenTensor::Float16(data) => {
+                data.iter().flat_map(|&x| x.to_le_bytes()).collect()
+            }
+            tensor::FlattenTensor::BFloat16(data) => {
+                data.iter().flat_map(|&x| x.to_le_bytes()).collect()
+            }
             tensor::FlattenTensor::Float32(data) => {
                 data.iter().flat_map(|&x| x.to_le_bytes()).collect()
             }
@@ -659,9 +679,12 @@ impl inference::ModelInferResponse {
         Ok(())
     }
 
-    pub fn fill_last_tensor_contents(&mut self, tensor: &tensor::Tensor) {
+    pub fn fill_last_tensor_contents(
+        &mut self,
+        tensor: &tensor::Tensor,
+    ) -> Result<(), anyhow::Error> {
         if self.outputs.is_empty() {
-            return;
+            return Ok(());
         }
         self.outputs.last_mut().unwrap().contents = match &tensor.data {
             tensor::FlattenTensor::Bool(data) => Some(inference::InferTensorContents {
@@ -721,7 +744,15 @@ impl inference::ModelInferResponse {
                 bytes_contents: data.clone(),
                 ..Default::default()
             }),
+            tensor::FlattenTensor::Float16(_) | tensor::FlattenTensor::BFloat16(_) => {
+                anyhow::bail!(
+                    "FP16/BF16 tensors cannot be returned via `InferTensorContents`; \
+                     use `raw_output_contents` (set_raw_output_contents = true) for output '{}'",
+                    tensor.metadata.name
+                );
+            }
         };
+        Ok(())
     }
 }
 
@@ -742,62 +773,411 @@ impl TryFrom<ExtendedNvCreateTensorResponse> for inference::ModelStreamInferResp
     }
 }
 
-impl tensor::DataType {
-    pub fn to_kserve(&self) -> i32 {
-        match *self {
-            tensor::DataType::Bool => DataType::TypeBool as i32,
-            tensor::DataType::Uint8 => DataType::TypeUint8 as i32,
-            tensor::DataType::Uint16 => DataType::TypeUint16 as i32,
-            tensor::DataType::Uint32 => DataType::TypeUint32 as i32,
-            tensor::DataType::Uint64 => DataType::TypeUint64 as i32,
-            tensor::DataType::Int8 => DataType::TypeInt8 as i32,
-            tensor::DataType::Int16 => DataType::TypeInt16 as i32,
-            tensor::DataType::Int32 => DataType::TypeInt32 as i32,
-            tensor::DataType::Int64 => DataType::TypeInt64 as i32,
-            tensor::DataType::Float32 => DataType::TypeFp32 as i32,
-            tensor::DataType::Float64 => DataType::TypeFp64 as i32,
-            tensor::DataType::Bytes => DataType::TypeString as i32,
+pub fn data_type_to_kserve(data_type: &tensor_model::DataType) -> i32 {
+    match *data_type {
+        tensor_model::DataType::Bool => DataType::TypeBool as i32,
+        tensor_model::DataType::Uint8 => DataType::TypeUint8 as i32,
+        tensor_model::DataType::Uint16 => DataType::TypeUint16 as i32,
+        tensor_model::DataType::Uint32 => DataType::TypeUint32 as i32,
+        tensor_model::DataType::Uint64 => DataType::TypeUint64 as i32,
+        tensor_model::DataType::Int8 => DataType::TypeInt8 as i32,
+        tensor_model::DataType::Int16 => DataType::TypeInt16 as i32,
+        tensor_model::DataType::Int32 => DataType::TypeInt32 as i32,
+        tensor_model::DataType::Int64 => DataType::TypeInt64 as i32,
+        tensor_model::DataType::Float16 => DataType::TypeFp16 as i32,
+        tensor_model::DataType::BFloat16 => DataType::TypeBf16 as i32,
+        tensor_model::DataType::Float32 => DataType::TypeFp32 as i32,
+        tensor_model::DataType::Float64 => DataType::TypeFp64 as i32,
+        tensor_model::DataType::Bytes => DataType::TypeString as i32,
+    }
+}
+
+impl DataType {
+    /// The OIP wire name this datatype must be reported as in KServe v2
+    /// `ModelMetadata`, or `None` for `TYPE_INVALID`, which has no wire name.
+    ///
+    /// Not `as_str_name()`, which returns the `model_config.proto` variant name
+    /// (`TYPE_FP32`). That is the config spelling, not the wire spelling the
+    /// `datatype` field carries. Stripping the `TYPE_` prefix is not enough
+    /// either: `TYPE_STRING` is `BYTES` on the wire, the same pairing
+    /// [`data_type_to_kserve`] already encodes in the other direction.
+    pub fn oip_name(&self) -> Option<&'static str> {
+        Some(match self {
+            DataType::TypeInvalid => return None,
+            DataType::TypeBool => "BOOL",
+            DataType::TypeUint8 => "UINT8",
+            DataType::TypeUint16 => "UINT16",
+            DataType::TypeUint32 => "UINT32",
+            DataType::TypeUint64 => "UINT64",
+            DataType::TypeInt8 => "INT8",
+            DataType::TypeInt16 => "INT16",
+            DataType::TypeInt32 => "INT32",
+            DataType::TypeInt64 => "INT64",
+            DataType::TypeFp16 => "FP16",
+            DataType::TypeFp32 => "FP32",
+            DataType::TypeFp64 => "FP64",
+            DataType::TypeString => "BYTES",
+            DataType::TypeBf16 => "BF16",
+        })
+    }
+}
+
+/// KServe v2 `ModelMetadata` wire shape for a Triton tensor.
+///
+/// Triton's `ModelConfig` stores per-tensor `dims` without the batch dimension.
+/// When `max_batch_size > 0`, native Triton's KServe adapter prepends `-1`
+/// (variable batch) so clients can send batched inputs. Copying `dims`
+/// verbatim drops that axis and KServe v2 clients reject the tensor.
+pub fn kserve_metadata_shape(dims: &[i64], max_batch_size: i32) -> Vec<i64> {
+    if max_batch_size > 0 {
+        std::iter::once(-1).chain(dims.iter().copied()).collect()
+    } else {
+        dims.to_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inference::model_infer_request::InferRequestedOutputTensor;
+    use std::collections::HashMap;
+
+    fn param(choice: Option<ParameterChoice>) -> inference::InferParameter {
+        inference::InferParameter {
+            parameter_choice: choice,
+        }
+    }
+
+    fn classification(k: i64) -> HashMap<String, inference::InferParameter> {
+        HashMap::from([(
+            "classification".to_string(),
+            param(Some(ParameterChoice::Int64Param(k))),
+        )])
+    }
+
+    fn requested_output(
+        name: &str,
+        parameters: HashMap<String, inference::InferParameter>,
+    ) -> InferRequestedOutputTensor {
+        InferRequestedOutputTensor {
+            name: name.to_string(),
+            parameters,
+        }
+    }
+
+    fn infer_request(outputs: Vec<InferRequestedOutputTensor>) -> inference::ModelInferRequest {
+        inference::ModelInferRequest {
+            model_name: "classifier".to_string(),
+            outputs,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn requested_outputs_keep_their_parameters() {
+        let converted = NvCreateTensorRequest::try_from(infer_request(vec![
+            requested_output("OUTPUT0", classification(3)),
+            requested_output("OUTPUT1", HashMap::new()),
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            converted.outputs,
+            vec![
+                RequestedOutput {
+                    name: "OUTPUT0".to_string(),
+                    parameters: tensor_model::Parameters::from([(
+                        "classification".to_string(),
+                        tensor_model::ParameterValue::Int64(3),
+                    )]),
+                },
+                RequestedOutput {
+                    name: "OUTPUT1".to_string(),
+                    parameters: tensor_model::Parameters::new(),
+                },
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&converted.outputs[0]).unwrap(),
+            serde_json::json!({"name": "OUTPUT0", "parameters": {"classification": {"int64": 3}}})
+        );
+    }
+
+    #[test]
+    fn requested_outputs_empty_are_omitted_from_json() {
+        let converted = NvCreateTensorRequest::try_from(infer_request(vec![])).unwrap();
+        assert!(converted.outputs.is_empty());
+        assert!(
+            serde_json::to_value(&converted)
+                .unwrap()
+                .get("outputs")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn requested_outputs_valueless_parameter_is_rejected() {
+        let error = NvCreateTensorRequest::try_from(infer_request(vec![requested_output(
+            "OUTPUT0",
+            HashMap::from([("classification".to_string(), param(None))]),
+        )]))
+        .unwrap_err();
+
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(error.message().contains("classification"));
+    }
+
+    // Golden bytes hardcoded (not derived from to_le_bytes) so a symmetric
+    // break in both encode/decode still fires this test.
+    // FP16 LE for [1.5, -2.25, 3.125, -4.0, 0.5, 100.0, -0.0625, 65504.0].
+    const FP16_GOLDEN_BYTES: [u8; 16] = [
+        0x00, 0x3e, 0x80, 0xc0, 0x40, 0x42, 0x00, 0xc4, 0x00, 0x38, 0x40, 0x56, 0x00, 0xac, 0xff,
+        0x7b,
+    ];
+    // BF16 LE for [1.5, -2.25, 3.125, -4.0].
+    const BF16_GOLDEN_BYTES: [u8; 8] = [0xc0, 0x3f, 0x10, 0xc0, 0x48, 0x40, 0x80, 0xc0];
+
+    fn expected_fp16_values() -> Vec<f16> {
+        vec![
+            f16::from_f32(1.5),
+            f16::from_f32(-2.25),
+            f16::from_f32(3.125),
+            f16::from_f32(-4.0),
+            f16::from_f32(0.5),
+            f16::from_f32(100.0),
+            f16::from_f32(-0.0625),
+            f16::from_f32(65504.0),
+        ]
+    }
+
+    fn expected_bf16_values() -> Vec<bf16> {
+        vec![
+            bf16::from_f32(1.5),
+            bf16::from_f32(-2.25),
+            bf16::from_f32(3.125),
+            bf16::from_f32(-4.0),
+        ]
+    }
+
+    #[test]
+    fn fp16_raw_path_byte_exact_roundtrip() {
+        let mut t = tensor::Tensor {
+            metadata: tensor_model::TensorMetadata {
+                name: "test".to_string(),
+                data_type: tensor_model::DataType::Float16,
+                shape: vec![8],
+                parameters: Default::default(),
+            },
+            data: tensor::FlattenTensor::Float16(vec![f16::from_f32(0.0); 8]),
+        };
+
+        let decoded = t.raw_input_to_typed_tensor(&FP16_GOLDEN_BYTES).unwrap();
+        let values = match decoded {
+            tensor::FlattenTensor::Float16(v) => v,
+            other => panic!("expected Float16 variant, got {:?}", other),
+        };
+        assert_eq!(values, expected_fp16_values());
+
+        t.data = tensor::FlattenTensor::Float16(values);
+        let mut response = inference::ModelInferResponse::default();
+        response.add_raw_output_contents(&t).unwrap();
+        assert_eq!(response.raw_output_contents[0], FP16_GOLDEN_BYTES);
+    }
+
+    #[test]
+    fn bf16_raw_path_byte_exact_roundtrip() {
+        let mut t = tensor::Tensor {
+            metadata: tensor_model::TensorMetadata {
+                name: "test".to_string(),
+                data_type: tensor_model::DataType::BFloat16,
+                shape: vec![4],
+                parameters: Default::default(),
+            },
+            data: tensor::FlattenTensor::BFloat16(vec![bf16::from_f32(0.0); 4]),
+        };
+
+        let decoded = t.raw_input_to_typed_tensor(&BF16_GOLDEN_BYTES).unwrap();
+        let values = match decoded {
+            tensor::FlattenTensor::BFloat16(v) => v,
+            other => panic!("expected BFloat16 variant, got {:?}", other),
+        };
+        assert_eq!(values, expected_bf16_values());
+
+        t.data = tensor::FlattenTensor::BFloat16(values);
+        let mut response = inference::ModelInferResponse::default();
+        response.add_raw_output_contents(&t).unwrap();
+        assert_eq!(response.raw_output_contents[0], BF16_GOLDEN_BYTES);
+    }
+
+    fn assert_typed_input_rejects_and_hints_raw(dtype: tensor_model::DataType) {
+        let mut t = tensor::Tensor {
+            metadata: tensor_model::TensorMetadata {
+                name: "half_input".to_string(),
+                data_type: dtype,
+                shape: vec![0],
+                parameters: Default::default(),
+            },
+            data: tensor::FlattenTensor::Bool(vec![]),
+        };
+        let empty = inference::InferTensorContents::default();
+        let err = t.set_data_from_tensor_contents(&empty).unwrap_err();
+        assert!(
+            err.message().contains("raw_input_contents"),
+            "error must point users at `raw_input_contents`, got: {}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn typed_input_path_rejects_half_precision() {
+        for dtype in [
+            tensor_model::DataType::Float16,
+            tensor_model::DataType::BFloat16,
+        ] {
+            assert_typed_input_rejects_and_hints_raw(dtype);
+        }
+    }
+
+    fn assert_typed_output_rejects_and_hints_raw(data: tensor::FlattenTensor) {
+        let t = tensor::Tensor {
+            metadata: tensor_model::TensorMetadata {
+                name: "half_output".to_string(),
+                data_type: data.data_type(),
+                shape: vec![data.len() as i64],
+                parameters: Default::default(),
+            },
+            data,
+        };
+        let mut response = inference::ModelInferResponse::default();
+        response
+            .outputs
+            .push(inference::model_infer_response::InferOutputTensor::default());
+        let err = response.fill_last_tensor_contents(&t).unwrap_err();
+        assert!(
+            err.to_string().contains("raw_output_contents"),
+            "error must point users at `raw_output_contents`, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn typed_output_path_rejects_half_precision() {
+        for data in [
+            tensor::FlattenTensor::Float16(vec![f16::from_f32(0.0)]),
+            tensor::FlattenTensor::BFloat16(vec![bf16::from_f32(0.0)]),
+        ] {
+            assert_typed_output_rejects_and_hints_raw(data);
+        }
+    }
+
+    #[test]
+    fn half_precision_dtype_wire_contract() {
+        // Display
+        assert_eq!(tensor_model::DataType::Float16.to_string(), "FP16");
+        assert_eq!(tensor_model::DataType::BFloat16.to_string(), "BF16");
+
+        // FromStr (inverse of Display)
+        assert_eq!(
+            "FP16".parse::<tensor_model::DataType>().unwrap(),
+            tensor_model::DataType::Float16
+        );
+        assert_eq!(
+            "BF16".parse::<tensor_model::DataType>().unwrap(),
+            tensor_model::DataType::BFloat16
+        );
+
+        // data_type_to_kserve — protobuf enum wire values.
+        assert_eq!(
+            data_type_to_kserve(&tensor_model::DataType::Float16),
+            inference::DataType::TypeFp16 as i32
+        );
+        assert_eq!(
+            data_type_to_kserve(&tensor_model::DataType::BFloat16),
+            inference::DataType::TypeBf16 as i32
+        );
+    }
+}
+
+#[cfg(test)]
+mod oip_datatype_tests {
+    use super::*;
+
+    /// The two branches of `model_metadata` must name a datatype the same way.
+    ///
+    /// The Dynamo branch emits `tensor_model::DataType`'s `Display`; the Triton branch
+    /// emits `oip_name`. `data_type_to_kserve` already pairs the two enums, so composing it
+    /// with `oip_name` has to land back on the same string. This is what fails if
+    /// `oip_name` is ever written as "strip the `TYPE_` prefix": `TYPE_STRING`
+    /// would become `STRING`, but the wire name is `BYTES`.
+    #[test]
+    fn both_metadata_branches_agree_on_every_datatype_name() {
+        for dt in [
+            tensor_model::DataType::Bool,
+            tensor_model::DataType::Uint8,
+            tensor_model::DataType::Uint16,
+            tensor_model::DataType::Uint32,
+            tensor_model::DataType::Uint64,
+            tensor_model::DataType::Int8,
+            tensor_model::DataType::Int16,
+            tensor_model::DataType::Int32,
+            tensor_model::DataType::Int64,
+            tensor_model::DataType::Float32,
+            tensor_model::DataType::Float64,
+            tensor_model::DataType::Bytes,
+        ] {
+            let triton = DataType::try_from(data_type_to_kserve(&dt))
+                .expect("data_type_to_kserve must yield a valid model_config DataType");
+            let expected = dt.to_string();
+            assert_eq!(
+                triton.oip_name(),
+                Some(expected.as_str()),
+                "{dt} reports a different name through the Triton branch"
+            );
+        }
+    }
+
+    /// `datatype` carries the OIP wire name, never the `model_config.proto`
+    /// variant name that `as_str_name()` returns.
+    #[test]
+    fn oip_names_are_wire_names_not_protobuf_variant_names() {
+        assert_eq!(DataType::TypeString.oip_name(), Some("BYTES"));
+        assert_eq!(DataType::TypeFp32.oip_name(), Some("FP32"));
+        assert_eq!(DataType::TypeBf16.oip_name(), Some("BF16"));
+        assert_eq!(DataType::TypeInvalid.oip_name(), None);
+
+        for dt in [
+            DataType::TypeBool,
+            DataType::TypeUint8,
+            DataType::TypeInt64,
+            DataType::TypeFp16,
+            DataType::TypeFp64,
+            DataType::TypeString,
+            DataType::TypeBf16,
+        ] {
+            let name = dt.oip_name().expect("a valid datatype has a wire name");
+            assert!(
+                !name.starts_with("TYPE_"),
+                "{name} is the model_config spelling, not the wire spelling"
+            );
         }
     }
 }
 
-impl std::fmt::Display for tensor::DataType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match *self {
-            tensor::DataType::Bool => write!(f, "BOOL"),
-            tensor::DataType::Uint8 => write!(f, "UINT8"),
-            tensor::DataType::Uint16 => write!(f, "UINT16"),
-            tensor::DataType::Uint32 => write!(f, "UINT32"),
-            tensor::DataType::Uint64 => write!(f, "UINT64"),
-            tensor::DataType::Int8 => write!(f, "INT8"),
-            tensor::DataType::Int16 => write!(f, "INT16"),
-            tensor::DataType::Int32 => write!(f, "INT32"),
-            tensor::DataType::Int64 => write!(f, "INT64"),
-            tensor::DataType::Float32 => write!(f, "FP32"),
-            tensor::DataType::Float64 => write!(f, "FP64"),
-            tensor::DataType::Bytes => write!(f, "BYTES"),
-        }
+#[cfg(test)]
+mod kserve_metadata_shape_tests {
+    use super::kserve_metadata_shape;
+
+    #[test]
+    fn prepends_variable_batch_dim_when_batching_enabled() {
+        assert_eq!(kserve_metadata_shape(&[-1], 4), vec![-1, -1]);
+        assert_eq!(kserve_metadata_shape(&[768], 8), vec![-1, 768]);
+        assert_eq!(kserve_metadata_shape(&[], 1), vec![-1]);
     }
-}
 
-impl FromStr for tensor::DataType {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "BOOL" => Ok(tensor::DataType::Bool),
-            "UINT8" => Ok(tensor::DataType::Uint8),
-            "UINT16" => Ok(tensor::DataType::Uint16),
-            "UINT32" => Ok(tensor::DataType::Uint32),
-            "UINT64" => Ok(tensor::DataType::Uint64),
-            "INT8" => Ok(tensor::DataType::Int8),
-            "INT16" => Ok(tensor::DataType::Int16),
-            "INT32" => Ok(tensor::DataType::Int32),
-            "INT64" => Ok(tensor::DataType::Int64),
-            "FP32" => Ok(tensor::DataType::Float32),
-            "FP64" => Ok(tensor::DataType::Float64),
-            "BYTES" => Ok(tensor::DataType::Bytes),
-            _ => Err(anyhow::anyhow!("Invalid data type")),
-        }
+    #[test]
+    fn leaves_dims_unchanged_when_batching_disabled() {
+        assert_eq!(kserve_metadata_shape(&[-1], 0), vec![-1]);
+        assert_eq!(kserve_metadata_shape(&[3, 224, 224], 0), vec![3, 224, 224]);
+        assert_eq!(kserve_metadata_shape(&[], 0), Vec::<i64>::new());
     }
 }

@@ -147,12 +147,60 @@ def test_clamp_pair_asymmetric_overshoot_shrinks_to_strict_ceiling():
     assert new_p >= 1 and new_d >= 1  # min_endpoint preserved when feasible
 
 
+def test_clamp_pair_ceiling_never_grows_either_pool():
+    for num_p, num_d, p_gpu, d_gpu, ceiling in [
+        (10, 1, 8, 1, 20),
+        (12, 1, 8, 1, 32),
+        (8, 2, 8, 1, 20),
+        (6, 1, 4, 1, 12),
+        (5, 5, 1, 1, 4),
+    ]:
+        new_p, new_d = proportional_clamp_pair(
+            num_p, num_d, p_gpu, d_gpu, -1, ceiling, 1
+        )
+        assert new_p <= num_p, (num_p, num_d, p_gpu, d_gpu, ceiling, new_p)
+        assert new_d <= num_d, (num_p, num_d, p_gpu, d_gpu, ceiling, new_d)
+        assert new_p * p_gpu + new_d * d_gpu <= ceiling
+
+
 def test_clamp_pair_asymmetric_floor_grows():
     # prefill=1, decode=2. min=max=5. desired (1,1)=3 < min=5. tol=2 → [3, 5].
     # Floor logic pushes up; result must stay at or below the strict ceiling.
     new_p, new_d = proportional_clamp_pair(1, 1, 1, 2, 5, 5, 1)
     total = new_p * 1 + new_d * 2
     assert 3 <= total <= 5
+
+
+@pytest.mark.parametrize(
+    "current,min_gpus,max_gpus,expected",
+    [
+        ((1, 10), 27, -1, (2, 10)),
+        ((10, 10), 188, 202, (12, 10)),
+        # 186 GPUs fits the tolerance-relaxed [172, 200] band.
+        ((10, 10), 188, 200, (11, 10)),
+        ((1, 1), 35, 35, (1, 1)),
+    ],
+    ids=[
+        "floor-only",
+        "within-ceiling",
+        "fit-prefill-to-ceiling",
+        "unchanged-fallback-without-decode-shrink",
+    ],
+)
+def test_clamp_pair_floor_rounding_preserves_decode(
+    current, min_gpus, max_gpus, expected
+):
+    assert (
+        proportional_clamp_pair(
+            *current,
+            p_gpu=16,
+            d_gpu=1,
+            min_gpus=min_gpus,
+            max_gpus=max_gpus,
+            prefill_min_endpoint=1,
+        )
+        == expected
+    )
 
 
 def test_clamp_pair_asymmetric_unreachable_target_converges():

@@ -12,6 +12,7 @@ import sglang as sgl
 from sglang.srt.managers.io_struct import EmbeddingReqInput
 
 from dynamo._core import Context
+from dynamo.llm.exceptions import InvalidArgument
 from dynamo.sglang.args import Config
 from dynamo.sglang.protocol import EmbeddingRequest
 from dynamo.sglang.publisher import DynamoSglangPublisher
@@ -27,9 +28,8 @@ def _encode_floats_to_base64(floats: List[float]) -> str:
     ``encoding_format=base64`` spec: raw little-endian ``float32`` bytes
     are concatenated and base64-encoded with the standard alphabet.
 
-    Mirrors the Rust ``encode_floats_to_base64`` helper in
-    ``lib/llm/src/preprocessor.rs`` so the two backend code paths
-    produce identical bytes for the same input.
+    The frontend decodes this format with the Rust
+    ``decode_base64_to_floats`` helper in ``lib/preprocessor/src/lib.rs``.
     """
     packed = struct.pack(f"<{len(floats)}f", *floats)
     return base64.b64encode(packed).decode("ascii")
@@ -73,6 +73,7 @@ class EmbeddingWorkerHandler(BaseWorkerHandler):
         if isinstance(embedding_input, list) and (
             not embedding_input or not isinstance(embedding_input[0], str)
         ):
+            self._validate_token_ids(embedding_input, label="input")
             request = EmbeddingReqInput(
                 input_ids=embedding_input,
                 external_trace_header=trace_header,
@@ -97,6 +98,11 @@ class EmbeddingWorkerHandler(BaseWorkerHandler):
             request: Embedding request dictionary.
             context: Context object for cancellation handling.
         """
+        if request.get("messages") is not None:
+            raise InvalidArgument(
+                "chat-style embedding input (`messages`) is supported on vLLM "
+                "embedding workers only; send `input` to SGLang"
+            )
         embedding_input = request.get("input")
         if isinstance(embedding_input, str):
             input_type = "str"

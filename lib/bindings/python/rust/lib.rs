@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_llm::local_model::{
+use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
+use dynamo_model_card::local_model::{
     LocalModel, register_model_card, update_model_taints as update_model_taints_rs,
 };
 use dynamo_runtime::discovery::EventTransportKind;
@@ -11,20 +12,14 @@ use dynamo_runtime::storage::kv;
 use futures::StreamExt;
 use once_cell::sync::OnceCell;
 use pyo3::IntoPyObjectExt;
-#[cfg(feature = "custom-policy")]
-use pyo3::exceptions::PyRuntimeError;
-use pyo3::exceptions::{PyStopAsyncIteration, PyTimeoutError, PyValueError};
-use pyo3::types::PyCapsule;
+use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration, PyTimeoutError, PyValueError};
 use pyo3::types::{PyDict, PyString};
 use pyo3::{exceptions::PyException, prelude::*};
 use rs::pipeline::network::Ingress;
-use std::ffi::CString;
 use std::fs;
 use std::path::PathBuf;
-use std::{
-    fmt::Display,
-    sync::{Arc, Weak},
-};
+use std::thread::sleep;
+use std::{fmt::Display, sync::Arc};
 use tokio::sync::Mutex;
 use tracing::Instrument;
 
@@ -39,23 +34,23 @@ use dynamo_runtime::{
     traits::DistributedRuntimeProvider,
 };
 
-#[cfg(any(feature = "custom-policy", feature = "select-service"))]
-use dynamo_kv_router::services::selection::WorkerSelectionPolicyRegistry;
-use dynamo_kv_router::{KvRouterConfig, WorkerSelectionPolicyFactory};
-use dynamo_llm::entrypoint::RouterConfig;
-use dynamo_llm::{self as llm_rs};
+use dynamo_kv_router::config::KvRouterConfig;
+#[cfg(feature = "select-service")]
+use dynamo_kv_router::plugins::RouterPluginRegistry;
+use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
+use dynamo_kv_router::plugins::host::RouterPlugins;
+use dynamo_model_card::router_config::RouterConfig;
 
 use crate::llm::entrypoint::RouterConfig as PyRouterConfig;
 
 use crate::llm::local_model::{ModelRuntimeConfig, RoutingConstraints, parse_tensor_model_config};
 use crate::llm::preprocessor::{MediaDecoder, MediaFetcher};
 
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum RouterMode {
     RoundRobin,
     Random,
-    PowerOfTwoChoices,
     KV,
     /// Direct routing - reads worker ID from each request's routing hints.
     /// Used when an external orchestrator (e.g., EPP) handles worker selection.
@@ -69,7 +64,6 @@ impl From<RouterMode> for RsRouterMode {
         match mode {
             RouterMode::RoundRobin => Self::RoundRobin,
             RouterMode::Random => Self::Random,
-            RouterMode::PowerOfTwoChoices => Self::PowerOfTwoChoices,
             RouterMode::KV => Self::KV,
             RouterMode::Direct => Self::Direct,
             RouterMode::LeastLoaded => Self::LeastLoaded,
@@ -78,6 +72,12 @@ impl From<RouterMode> for RsRouterMode {
     }
 }
 
+#[cfg(all(
+    feature = "jemalloc",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+mod allocator;
 mod backend;
 mod context;
 mod engine;
@@ -93,7 +93,7 @@ mod python_payload;
 
 type PythonServerStreamingIngress = Ingress<
     SingleIn<python_payload::PythonPayload>,
-    ManyOut<python_payload::PythonResponseItem>,
+    ManyOut<python_payload::EncodedPythonResponse>,
     python_payload::PythonIngressPayloadAdapter,
 >;
 
@@ -108,16 +108,16 @@ type PythonPushEgressIngress = Ingress<
     python_payload::PythonIngressPayloadAdapter,
 >;
 
+/// Ingress for bidirectional endpoints, which backend admission never sees:
+/// its own adapter decodes request frames without the rank probe and encodes
+/// responses without classifying them.
 type PythonBidirectionalIngress = Ingress<
     rs::pipeline::ManyIn<python_payload::PythonPayload>,
     ManyOut<python_payload::PythonResponseItem>,
-    python_payload::PythonIngressPayloadAdapter,
+    python_payload::PythonBidirectionalPayloadAdapter,
 >;
 
 static INIT: OnceCell<()> = OnceCell::new();
-
-#[cfg(feature = "custom-policy")]
-static WORKER_SELECTION_POLICY_REGISTRY: OnceCell<WorkerSelectionPolicyRegistry> = OnceCell::new();
 
 const DEFAULT_ANNOTATED_SETTING: Option<bool> = Some(true);
 const SKIP_PYTHON_LOG_INIT_ENV: &str = "DYNAMO_SKIP_PYTHON_LOG_INIT";
@@ -147,10 +147,10 @@ fn get_span_for_direct_context(
 }
 
 // Helper to create request context with proper linking and cancellation handling
-fn create_request_context(
-    request: rmpv::Value,
+fn create_request_context<T: rs::pipeline::Data>(
+    request: T,
     parent_ctx: &Option<context::Context>,
-) -> RsContext<rmpv::Value> {
+) -> RsContext<T> {
     match parent_ctx {
         // If there is a parent context, link the request as a child context of it
         Some(parent_ctx) => {
@@ -160,7 +160,9 @@ fn create_request_context(
                 parent_ctx.metadata_snapshot(),
             );
             parent_ctx.inner().link_child(child_ctx.context());
-            if parent_ctx.inner().is_stopped() || parent_ctx.inner().is_killed() {
+            if parent_ctx.inner().is_killed() {
+                child_ctx.context().kill();
+            } else if parent_ctx.inner().is_stopped() {
                 // Let the server handle the cancellation for now since not all backends are
                 // properly handling request exceptions
                 // TODO: (DIS-830) Return an error if context is cancelled
@@ -173,10 +175,216 @@ fn create_request_context(
     }
 }
 
+#[cfg(test)]
+mod request_context_tests {
+    use super::*;
+    use rs::pipeline::AsyncEngineContext;
+    use rs::pipeline::context::Controller;
+
+    #[test]
+    fn create_request_context_preserves_killed_state() {
+        let parent_controller = Arc::new(Controller::new("parent".to_string()));
+        parent_controller.kill();
+        let parent = context::Context::new(parent_controller, None, None, Default::default());
+
+        let child = create_request_context(rmpv::Value::Nil, &Some(parent));
+
+        assert!(child.context().is_killed());
+    }
+
+    #[test]
+    fn create_request_context_preserves_stopped_state() {
+        let parent_controller = Arc::new(Controller::new("parent".to_string()));
+        parent_controller.stop_generating();
+        let parent = context::Context::new(parent_controller, None, None, Default::default());
+
+        let child = create_request_context(rmpv::Value::Nil, &Some(parent));
+
+        assert!(child.context().is_stopped());
+        assert!(!child.context().is_killed());
+    }
+}
+
+/// The runtime the PyO3 bridge settled on, recorded so the exit hook can name it.
+///
+/// There is no way to ask PyO3 for it at exit: `get_runtime()` builds a runtime rather than
+/// report that there is none, and an exiting process has no business starting worker threads.
+static BRIDGE_RUNTIME: std::sync::OnceLock<&'static tokio::runtime::Runtime> =
+    std::sync::OnceLock::new();
+
+/// Offer `primary` to the PyO3 bridge and report the runtime the bridge is using.
+///
+/// Recording that runtime is what lets [`wait_for_bridge_tasks_at_exit`] reach the bridge when
+/// something got to `future_into_py` first and PyO3 built a runtime of its own. Reading it
+/// straight after the offer is what makes the read safe: by then the bridge holds either
+/// `primary` or the runtime it already had, so nothing is constructed here either.
+pub(crate) fn adopt_bridge_runtime(
+    primary: &'static tokio::runtime::Runtime,
+) -> &'static tokio::runtime::Runtime {
+    // `Err(())` only means that the bridge runtime was already selected. It may already be
+    // borrowing `primary`, so identity has to be checked independently by the caller.
+    let _ = pyo3_async_runtimes::tokio::init_with_runtime(primary);
+    bridge_runtime()
+}
+
+/// Record the selected PyO3 runtime whenever bindings access it directly.
+///
+/// The bridge selects its runtime once, so the recorded value never goes stale.
+pub(crate) fn bridge_runtime() -> &'static tokio::runtime::Runtime {
+    BRIDGE_RUNTIME.get_or_init(pyo3_async_runtimes::tokio::get_runtime)
+}
+
+/// Convert a future and record its runtime for the bounded interpreter-exit drain.
+pub(crate) fn future_into_py<F, T>(py: Python<'_>, fut: F) -> PyResult<Bound<'_, PyAny>>
+where
+    F: std::future::Future<Output = PyResult<T>> + Send + 'static,
+    T: for<'py> IntoPyObject<'py> + Send + 'static,
+{
+    let future = pyo3_async_runtimes::tokio::future_into_py(py, fut)?;
+    // Successful conversion initialized the bridge without requiring a Dynamo runtime.
+    bridge_runtime();
+    Ok(future)
+}
+
+/// Preserve explicit task locals while recording the converted future's runtime.
+fn future_into_py_with_locals<F, T>(
+    py: Python<'_>,
+    locals: pyo3_async_runtimes::TaskLocals,
+    fut: F,
+) -> PyResult<Bound<'_, PyAny>>
+where
+    F: std::future::Future<Output = PyResult<T>> + Send + 'static,
+    T: for<'py> IntoPyObject<'py> + Send + 'static,
+{
+    let future = pyo3_async_runtimes::tokio::future_into_py_with_locals(py, locals, fut)?;
+    bridge_runtime();
+    Ok(future)
+}
+
+/// Longest the exit hook will wait for the runtimes it drains to go quiet.
+///
+/// A process whose service tasks never finish pays this in full on every exit: a frontend's
+/// alive-task count never reaches zero. That cost bounds how large this may be.
+const BRIDGE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+const BRIDGE_DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Give Tokio work a bounded chance to finish before CPython finalizes the interpreter.
+///
+/// pyo3-async-runtimes resolves a `future_into_py` future in a `spawn_blocking` closure that can
+/// still be attached to Python when the awaiting coroutine resumes, so the main thread can start
+/// finalizing while that closure still has Python objects to drop, and the process dies by
+/// `SIGSEGV`. The bounded wait only narrows that window: at the timeout, finalization continues
+/// regardless.
+///
+/// Drains both runtimes a bridge task can be on: Dynamo's process runtime, and the runtime PyO3
+/// built for itself when something reached `future_into_py` before [`adopt_bridge_runtime`]
+/// could offer the process runtime. The hook only reads the recorded runtime and never
+/// initializes one.
+#[pyfunction]
+fn wait_for_bridge_tasks_at_exit(py: Python<'_>) {
+    // At most two, so there is nothing here worth allocating for.
+    let process = rs::Worker::existing_process_runtime();
+    let bridge = BRIDGE_RUNTIME
+        .get()
+        .copied()
+        .filter(|bridge| !matches!(process, Some(rt) if std::ptr::eq(rt, *bridge)));
+    let runtimes: [Option<&'static tokio::runtime::Runtime>; 2] = [process, bridge];
+    if runtimes.iter().all(Option::is_none) {
+        return;
+    }
+    let busy = || -> usize {
+        runtimes
+            .iter()
+            .flatten()
+            .copied()
+            .map(bridge_busy_work)
+            .sum()
+    };
+    // An atexit callback holds the GIL and the tasks being waited on need it, so
+    // waiting without releasing it would deadlock against those same threads.
+    py.detach(|| {
+        let deadline = std::time::Instant::now() + BRIDGE_DRAIN_TIMEOUT;
+        while busy() > 0 {
+            if std::time::Instant::now() >= deadline {
+                // At the default level, and once per process at most: it is the only thing
+                // that accounts for the extra exit delay the operator just waited through.
+                tracing::info!(
+                    busy_work = busy(),
+                    runtimes = runtimes.iter().flatten().count(),
+                    "tasks still running at interpreter exit; continuing without them"
+                );
+                break;
+            }
+            sleep(BRIDGE_DRAIN_POLL);
+        }
+    });
+}
+
+/// Work on `rt` that the exit hook waits for: alive tasks, plus queued and busy blocking-pool
+/// closures. `future_into_py` sets each Python result in a `spawn_blocking` closure that no task
+/// awaits, and `num_alive_tasks` does not count that closure.
+fn bridge_busy_work(rt: &tokio::runtime::Runtime) -> usize {
+    let metrics = rt.metrics();
+    metrics.num_alive_tasks()
+        + metrics.blocking_queue_depth()
+        + metrics
+            .num_blocking_threads()
+            .saturating_sub(metrics.num_idle_blocking_threads())
+}
+
+#[cfg(test)]
+mod bridge_drain_tests {
+    use super::bridge_busy_work;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Same shape as pyo3-async-runtimes 0.30: the task that resolves a Python future ends
+    /// without awaiting the `spawn_blocking` closure that sets the result.
+    #[test]
+    fn busy_work_counts_a_blocking_closure_that_no_task_awaits() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        rt.spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        wait_until("the spawning task ends", || {
+            rt.metrics().num_alive_tasks() == 0
+        });
+        assert!(bridge_busy_work(&rt) > 0);
+        release_tx.send(()).unwrap();
+        wait_until("the blocking closure ends", || bridge_busy_work(&rt) == 0);
+    }
+}
+
 fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // OTLP export no longer requires a pre-existing runtime, so initialize at import.
     if std::env::var_os(SKIP_PYTHON_LOG_INIT_ENV).is_none() {
         rs::logging::init();
+    }
+
+    let mut formats = dynamo_generate_format::Registry::default();
+    dynamo_generate_format_catalog::register(&mut formats)
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    if !dynamo_generate_format::install(formats) {
+        return Err(PyRuntimeError::new_err(
+            "generate format registry already installed",
+        ));
     }
 
     // Size the runtime the bridge may build for itself.
@@ -198,11 +406,26 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ),
     }
 
+    // atexit runs before the interpreter is finalized, the last point where a bridge task
+    // still touching Python objects can be waited for.
+    m.py().import("atexit")?.call_method1(
+        "register",
+        (wrap_pyfunction!(wait_for_bridge_tasks_at_exit, m)?,),
+    )?;
+
     m.add_function(wrap_pyfunction!(llm::kv::compute_block_hash_for_seq_py, m)?)?;
     m.add_function(wrap_pyfunction!(lora_name_to_id, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        llm::preprocessor::_is_kimi_k3_prompt_hint,
+        m
+    )?)?;
     #[cfg(feature = "mm-routing")]
     m.add_function(wrap_pyfunction!(resolve_routing_image_token_id, m)?)?;
     m.add_function(wrap_pyfunction!(log_message, m)?)?;
+    m.add_function(wrap_pyfunction!(nvtx_enabled, m)?)?;
+    m.add_function(wrap_pyfunction!(nvtx_request_mark, m)?)?;
+    m.add_function(wrap_pyfunction!(nvtx_request_range, m)?)?;
+    m.add_class::<NvtxRange>()?;
     m.add_function(wrap_pyfunction!(register_model, m)?)?;
     m.add_function(wrap_pyfunction!(unregister_model, m)?)?;
     m.add_function(wrap_pyfunction!(update_model_taints, m)?)?;
@@ -233,16 +456,23 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<llm::frontend_routes::PyFrontendExtensionContext>()?;
     m.add_class::<llm::entrypoint::EngineConfig>()?;
     m.add_class::<llm::entrypoint::EngineType>()?;
-    m.add_class::<llm::entrypoint::AicPerfConfig>()?;
+    m.add_class::<llm::entrypoint::AisPerfConfig>()?;
     m.add_class::<llm::entrypoint::RouterConfig>()?;
     m.add_class::<llm::entrypoint::KvRouterConfig>()?;
     m.add_class::<llm::kv::LoadThresholdConfig>()?;
     m.add_class::<llm::replay::ReasoningConfig>()?;
-    m.add_class::<llm::replay::SglangArgs>()?;
-    m.add_class::<llm::replay::TrtllmArgs>()?;
-    m.add_class::<llm::replay::MockEngineArgs>()?;
+    m.add_function(wrap_pyfunction!(llm::replay::_normalize_mocker_config, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        llm::routed_engine::_convert_preprocessed_request,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(errors::_raise_routed_http_error, m)?)?;
     #[cfg(feature = "select-service")]
     m.add_class::<llm::kv::SelectionService>()?;
+    #[cfg(feature = "select-service")]
+    m.add_class::<llm::kv::WorkerSequenceEventPublisher>()?;
+    #[cfg(feature = "select-service")]
+    m.add_class::<llm::kv::SessionBindingStream>()?;
     #[cfg(feature = "select-service")]
     m.add_class::<llm::kv::SelectionCacheConfig>()?;
     m.add_class::<llm::kv::WorkerMetricsPublisher>()?;
@@ -258,6 +488,7 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<llm::fpm::FpmEventRelay>()?;
     m.add_class::<llm::fpm::FpmDirectPublisher>()?;
     m.add_class::<llm::fpm::FpmEventSubscriber>()?;
+    m.add_class::<llm::fpm::FpmHealthSnapshot>()?;
     m.add_class::<llm::lora::LoRADownloader>()?;
     m.add_class::<http::HttpService>()?;
     m.add_class::<http::HttpAsyncEngine>()?;
@@ -268,7 +499,7 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ModelInput>()?;
     m.add_class::<WorkerType>()?;
     m.add_class::<llm::kv::KvRouter>()?;
-    m.add_class::<llm::kv_dc_relay::KvDcRelay>()?;
+    m.add_class::<llm::pool_relay::PoolRelay>()?;
     m.add_class::<llm::kv_state_agent::KvStateAgentHost>()?;
     m.add_class::<llm::kv_state_agent::KvStateAttachmentOwner>()?;
     m.add_class::<llm::routed_engine::RoutedEngine>()?;
@@ -290,73 +521,72 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-pub(crate) fn worker_selection_policy_factory(
-    config: &KvRouterConfig,
-) -> anyhow::Result<Option<WorkerSelectionPolicyFactory>> {
+pub(crate) fn router_plugins(config: &KvRouterConfig) -> anyhow::Result<RouterPlugins> {
     #[cfg(feature = "custom-policy")]
     {
-        Ok(WORKER_SELECTION_POLICY_REGISTRY
-            .get()
-            .map(|registry| registry.resolve(config))
-            .transpose()?
-            .flatten())
+        Ok(dynamo_router_host::plugins::router_plugin_registry().resolve_plugins(config)?)
     }
 
     #[cfg(not(feature = "custom-policy"))]
     {
         if let Some(instance) = config.selected_worker_selection_policy_instance()? {
             anyhow::bail!(
-                "worker-selection instance {instance:?} is configured, but this Dynamo build has no linked worker-selection policy catalog; rebuild with --features custom-policy"
+                "worker-selection instance {instance:?} is configured, but this Dynamo build has no linked router plugin catalog; rebuild with --features custom-policy"
             );
         }
-        Ok(None)
+        if config.request_classifier_config()?.is_some() {
+            anyhow::bail!(
+                "request_classifier is configured, but no router plugin catalog is installed; rebuild with --features custom-policy"
+            );
+        }
+        Ok(dynamo_router_host::plugins::router_plugin_registry().resolve_plugins(config)?)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn builtin_default_does_not_require_custom_frontend() {
+    let config = KvRouterConfig::default();
+    let registry = dynamo_router_host::plugins::router_plugin_registry();
+    assert!(registry.resolve(&config).unwrap().is_some());
+    let plugins = router_plugins(&config).unwrap();
+    assert!(plugins.worker_selection().is_some());
+    assert!(!plugins.has_custom_plugins());
 }
 
 #[cfg(feature = "select-service")]
-pub(crate) fn linked_worker_selection_policy_registry() -> WorkerSelectionPolicyRegistry {
-    #[cfg(feature = "custom-policy")]
-    {
-        WORKER_SELECTION_POLICY_REGISTRY
-            .get()
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    #[cfg(not(feature = "custom-policy"))]
-    {
-        WorkerSelectionPolicyRegistry::default()
-    }
+pub(crate) fn linked_worker_selection_policy_registry() -> RouterPluginRegistry {
+    dynamo_router_host::plugins::router_plugin_registry()
 }
 
 #[cfg(feature = "custom-policy")]
-fn register_core_with_custom_worker_selection_policy(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    let mut registry = WorkerSelectionPolicyRegistry::default();
+fn register_core_with_router_plugins(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let mut registry = dynamo_router_policies::default_registry();
     // The policies Dynamo ships register first, so a replaced catalog that reuses one of their
     // type names fails here instead of silently overriding it.
-    dynamo_custom_policy_builtin::register(&mut registry)
+    dynamo_router_policies::register(&mut registry)
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     dynamo_worker_selection_policy_catalog::register(&mut registry)
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
 
-    WORKER_SELECTION_POLICY_REGISTRY
-        .set(registry)
-        .map_err(|_| {
-            PyRuntimeError::new_err("worker-selection policy registry already installed")
-        })?;
+    if !dynamo_router_host::plugins::install_router_plugin_registry(registry) {
+        return Err(PyRuntimeError::new_err(
+            "router plugin registry already installed",
+        ));
+    }
     register_core(m)
 }
 
 /// The extension-module entrypoint for a custom policy image.
 #[cfg(feature = "custom-policy")]
-#[pymodule]
+#[pymodule(gil_used = true)]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    register_core_with_custom_worker_selection_policy(m)
+    register_core_with_router_plugins(m)
 }
 
 /// The stock extension-module entrypoint.
 #[cfg(not(feature = "custom-policy"))]
-#[pymodule]
+#[pymodule(gil_used = true)]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     register_core(m)
 }
@@ -389,7 +619,9 @@ fn resolve_event_transport_kind(
     match event_plane {
         Some("nats") => Ok(EventTransportKind::Nats),
         Some("zmq") => Ok(EventTransportKind::Zmq),
-        Some("") | None => Ok(discovery_backend.resolve_event_transport_kind()),
+        Some("") | None => discovery_backend
+            .resolve_event_transport_kind()
+            .map_err(to_pyerr),
         Some(other) => Err(PyValueError::new_err(format!(
             "Invalid event_plane value '{other}'. Valid values: 'nats', 'zmq'"
         ))),
@@ -402,9 +634,10 @@ fn resolve_response_plane_mode(
     match response_plane {
         Some("tcp") => Ok(Some(ResponsePlaneMode::Tcp)),
         Some("quic") => Ok(Some(ResponsePlaneMode::Quic)),
+        Some("velo") => Ok(Some(ResponsePlaneMode::Velo)),
         Some("") | None => Ok(None),
         Some(other) => Err(PyValueError::new_err(format!(
-            "Invalid response_plane value '{other}'. Valid values: 'tcp', 'quic'"
+            "Invalid response_plane value '{other}'. Valid values: 'tcp', 'quic', 'velo'"
         ))),
     }
 }
@@ -413,7 +646,7 @@ fn resolve_response_plane_mode(
 #[pyo3(signature = (argv=None))]
 fn run_kv_indexer(py: Python<'_>, argv: Option<Vec<String>>) -> PyResult<()> {
     let argv = argv.unwrap_or_default();
-    py.allow_threads(move || llm::kv::run_kv_indexer_cli(argv))
+    py.detach(move || llm::kv::run_kv_indexer_cli(argv))
         .map_err(standalone_to_pyerr)
 }
 
@@ -421,7 +654,7 @@ fn run_kv_indexer(py: Python<'_>, argv: Option<Vec<String>>) -> PyResult<()> {
 #[pyo3(signature = (argv=None))]
 fn run_slot_tracker(py: Python<'_>, argv: Option<Vec<String>>) -> PyResult<()> {
     let argv = argv.unwrap_or_default();
-    py.allow_threads(move || llm::kv::run_slot_tracker_cli(argv))
+    py.detach(move || llm::kv::run_slot_tracker_cli(argv))
         .map_err(standalone_to_pyerr)
 }
 
@@ -430,7 +663,7 @@ fn run_slot_tracker(py: Python<'_>, argv: Option<Vec<String>>) -> PyResult<()> {
 #[cfg(feature = "select-service")]
 fn run_select_service(py: Python<'_>, argv: Option<Vec<String>>) -> PyResult<()> {
     let argv = argv.unwrap_or_default();
-    py.allow_threads(move || {
+    py.detach(move || {
         llm::kv::run_select_service_cli(argv, linked_worker_selection_policy_registry())
     })
     .map_err(standalone_to_pyerr)
@@ -441,7 +674,7 @@ fn run_select_service(py: Python<'_>, argv: Option<Vec<String>>) -> PyResult<()>
 #[cfg(not(feature = "select-service"))]
 fn run_select_service(py: Python<'_>, argv: Option<Vec<String>>) -> PyResult<()> {
     let argv = argv.unwrap_or_default();
-    py.allow_threads(move || llm::kv::run_select_service_cli(argv))
+    py.detach(move || llm::kv::run_select_service_cli(argv))
         .map_err(standalone_to_pyerr)
 }
 
@@ -452,11 +685,90 @@ fn log_message(level: &str, message: &str, module: &str, file: &str, line: u32) 
     logging::log_message(level, message, module, file, line);
 }
 
+/// True iff built with the `nvtx` feature and `DYN_NVTX` is on (after runtime init).
+#[pyfunction]
+fn nvtx_enabled() -> bool {
+    dynamo_runtime::nvtx::enabled()
+}
+
+/// Record a request-scoped NVTX marker: message `<stage>`, payload `rid_key(request_id)`;
+/// non-empty `attrs` also emit the `dynamo.request rid=... k=v` identity mark.
+/// No formatting or FFI when NVTX is disabled.
+#[pyfunction]
+#[pyo3(signature = (stage, request_id, attrs=None))]
+fn nvtx_request_mark(
+    stage: &str,
+    request_id: &str,
+    attrs: Option<std::collections::HashMap<String, String>>,
+) {
+    if dynamo_runtime::nvtx::enabled() {
+        let attrs = borrowed_attrs(attrs.as_ref());
+        dynamo_runtime::nvtx::request_mark_impl(stage, request_id, &attrs);
+    }
+}
+
+/// Open a request-scoped NVTX start/end range (static stage, payload `rid_key(request_id)`);
+/// non-empty `attrs` also emit the identity mark. Inert when NVTX is disabled.
+#[pyfunction]
+#[pyo3(signature = (stage, request_id, attrs=None))]
+fn nvtx_request_range(
+    stage: &str,
+    request_id: &str,
+    attrs: Option<std::collections::HashMap<String, String>>,
+) -> NvtxRange {
+    let guard = if dynamo_runtime::nvtx::enabled() {
+        let attrs = borrowed_attrs(attrs.as_ref());
+        dynamo_runtime::nvtx::request_range_impl(stage, request_id, &attrs)
+    } else {
+        dynamo_runtime::nvtx::NvtxRangeGuard::inactive()
+    };
+    NvtxRange {
+        guard: std::sync::Mutex::new(Some(guard)),
+    }
+}
+
+fn borrowed_attrs(attrs: Option<&std::collections::HashMap<String, String>>) -> Vec<(&str, &str)> {
+    attrs
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect()
+}
+
+/// Handle for a request-scoped NVTX range; ends on `end()`, context exit or drop.
+#[pyclass]
+struct NvtxRange {
+    guard: std::sync::Mutex<Option<dynamo_runtime::nvtx::NvtxRangeGuard>>,
+}
+
+#[pymethods]
+impl NvtxRange {
+    /// End the range. Idempotent.
+    fn end(&self) {
+        // Dropping the guard ends the range; a poisoned lock still holds a valid Option.
+        let guard = self
+            .guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(guard);
+    }
+
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    #[pyo3(signature = (*_exc))]
+    fn __exit__(&self, _exc: &Bound<'_, pyo3::types::PyTuple>) {
+        self.end();
+    }
+}
+
 /// Generate a deterministic signed int32 ID from a LoRA name using blake3 hash.
 #[pyfunction]
 #[pyo3(text_signature = "(lora_name)")]
 fn lora_name_to_id(lora_name: &str) -> i32 {
-    llm_rs::utils::lora_name_to_id(lora_name)
+    dynamo_lora::lora_name_to_id(lora_name)
 }
 
 /// Resolve the routing-side image-placeholder token id for a model using the
@@ -475,7 +787,7 @@ fn lora_name_to_id(lora_name: &str) -> i32 {
 #[pyo3(text_signature = "(model_id, model_dir)")]
 fn resolve_routing_image_token_id(model_id: &str, model_dir: &str) -> Option<u32> {
     let dir = std::path::Path::new(model_dir);
-    llm_rs::preprocessor::lightseek_mm::resolve_exact_routing_image_token_id(model_id, dir)
+    dynamo_preprocessor::mm_routing::image::resolve_exact_routing_image_token_id(model_id, dir)
 }
 
 /// Create an engine and attach it to an endpoint to make it visible to the frontend.
@@ -488,7 +800,7 @@ fn resolve_routing_image_token_id(model_id: &str, model_dir: &str) -> Option<u32
 /// For LoRA mode, both `lora_name` and `base_model_path` must be provided together.
 /// Providing only one of them will result in an error.
 #[pyfunction]
-#[pyo3(signature = (model_input, model_type, endpoint, model_path, model_name=None, kv_cache_block_size=None, router_config=None, runtime_config=None, user_data=None, custom_template_path=None, media_decoder=None, media_fetcher=None, lora_name=None, base_model_path=None, worker_type=None, needs=None, self_host_metadata=None, *, tensor_model_config=None, ignore_weights=false, max_gpu_lora_count=None, model_aliases=None))]
+#[pyo3(signature = (model_input, model_type, endpoint, model_path, model_name=None, kv_cache_block_size=None, router_config=None, runtime_config=None, user_data=None, custom_template_path=None, media_decoder=None, media_fetcher=None, lora_name=None, base_model_path=None, worker_type=None, needs=None, self_host_metadata=None, *, tensor_model_config=None, ignore_weights=false, max_gpu_lora_count=None, model_aliases=None, skip_model_assets=false))]
 #[allow(clippy::too_many_arguments)]
 fn register_model<'p>(
     py: Python<'p>,
@@ -513,6 +825,7 @@ fn register_model<'p>(
     ignore_weights: bool,
     max_gpu_lora_count: Option<u32>,
     model_aliases: Option<Vec<String>>,
+    skip_model_assets: bool,
 ) -> PyResult<Bound<'p, PyAny>> {
     // Every worker registers with an explicit `worker_type`. Reject `None`
     // outright — a missing role would produce a card whose readiness math
@@ -550,7 +863,7 @@ fn register_model<'p>(
     // `ModelType` (the OpenAI surface); the topology role is by `worker_type`.
     if matches!(worker_type_unwrapped, WorkerType::Prefill) {
         // Strip the allowed Prefill marker bit; whatever remains is a surface.
-        let surface = model_type.inner - llm_rs::model_type::ModelType::Prefill;
+        let surface = model_type.inner - dynamo_model_card::model_type::ModelType::Prefill;
         if !surface.is_empty() {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
                 "register_model: worker_type={:?} must not expose an OpenAI surface \
@@ -563,13 +876,14 @@ fn register_model<'p>(
     }
 
     let model_input = match model_input {
-        ModelInput::Text => llm_rs::model_type::ModelInput::Text,
-        ModelInput::Tokens => llm_rs::model_type::ModelInput::Tokens,
-        ModelInput::Tensor => llm_rs::model_type::ModelInput::Tensor,
+        ModelInput::Text => dynamo_model_card::model_type::ModelInput::Text,
+        ModelInput::Tokens => dynamo_model_card::model_type::ModelInput::Tokens,
+        ModelInput::Tensor => dynamo_model_card::model_type::ModelInput::Tensor,
     };
 
     let is_tensor_based = model_type.inner.supports_tensor();
     let is_images = model_type.inner.supports_images();
+    let is_audios = model_type.inner.supports_audios();
     let is_videos = model_type.inner.supports_videos();
     let is_realtime = model_type.inner.supports_realtime();
 
@@ -585,7 +899,7 @@ fn register_model<'p>(
     // (see the check above). Non-Aggregated workers must declare their peers
     // explicitly — an empty `needs` would make them immediately ready with
     // no dependencies, which is only correct for Aggregated.
-    let worker_type_value: Option<llm_rs::worker_type::WorkerType> =
+    let worker_type_value: Option<dynamo_router_protocol::worker_type::WorkerType> =
         Some(worker_type_unwrapped.into());
     let raw_needs: Vec<Vec<WorkerType>> = match (worker_type_unwrapped, needs) {
         (WorkerType::Aggregated, None) => Vec::new(),
@@ -606,7 +920,7 @@ fn register_model<'p>(
         }
         (_, Some(n)) => n,
     };
-    let needs_value: Vec<Vec<llm_rs::worker_type::WorkerType>> = raw_needs
+    let needs_value: Vec<Vec<dynamo_router_protocol::worker_type::WorkerType>> = raw_needs
         .into_iter()
         .map(|alt| alt.into_iter().map(|w| w.into()).collect())
         .collect();
@@ -662,16 +976,37 @@ fn register_model<'p>(
         cfg.validate_config()?;
     }
 
-    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+    let lifecycle_role = match worker_type_unwrapped {
+        WorkerType::Prefill => rs::telemetry::LifecycleOperationRole::Prefill,
+        WorkerType::Decode => rs::telemetry::LifecycleOperationRole::Decode,
+        WorkerType::Encode => rs::telemetry::LifecycleOperationRole::Encode,
+        WorkerType::Aggregated => rs::telemetry::LifecycleOperationRole::Worker,
+    };
+    // The gate of the worker this endpoint serves for, created by its first
+    // registration with its metrics exposed on the endpoint's component. It
+    // exists before the role is recorded: recording the role, before the card
+    // is built and published, is what makes this endpoint a model backend,
+    // whose requests that gate admits from now on, even if it is already
+    // serving.
+    let admission_gate = endpoint
+        .admission_gate
+        .get_or_create(endpoint.inner.component())
+        .map_err(to_pyerr)?;
+    endpoint
+        .inner
+        .set_lifecycle_operation_role(lifecycle_role)
+        .map_err(to_pyerr)?;
+
+    crate::future_into_py(py, async move {
         let runtime_config = runtime_config.unwrap_or_default();
 
-        // For TensorBased, Images, Videos, and Realtime models, skip
-        // HuggingFace downloads and register directly. These model types
-        // handle model loading internally; no tokenizer extraction is
-        // needed and the source path is not required to be a HF repo.
-        if is_tensor_based || is_images || is_videos || is_realtime {
+        // These model types handle model loading internally. External adapters can
+        // opt into the same minimal card without resolving local or HF assets.
+        // Ordinary audio registrations retain the builder's metadata and checksum.
+        if is_tensor_based || is_images || is_videos || is_realtime || skip_model_assets {
             let model_name = model_name.unwrap_or_else(|| source_path.clone());
-            let mut card = llm_rs::model_card::ModelDeploymentCard::with_name_only(&model_name);
+            let mut card =
+                dynamo_model_card::model_card::ModelDeploymentCard::with_name_only(&model_name);
             // Preserve source_path for compatibility checks (LoRA vs base model).
             // Only set if it differs from model_name to preserve legacy MDC checksums.
             if source_path != model_name {
@@ -680,7 +1015,7 @@ fn register_model<'p>(
 
             // Populate lora_info if this is a LoRA registration.
             if let Some(lora_name) = lora_identifier.clone() {
-                card.lora = Some(llm_rs::model_card::LoraInfo {
+                card.lora = Some(dynamo_model_card::model_card::LoraInfo {
                     name: lora_name,
                     max_gpu_lora_count,
                 });
@@ -690,13 +1025,15 @@ fn register_model<'p>(
             card.worker_type = worker_type_value;
             card.needs = needs_value.clone();
             card.user_data = user_data_json;
-            // Aliases are only honored on the LLM surfaces (their handlers
-            // canonicalize alias→primary); ignore them for these types.
-            if !model_aliases.is_empty() {
+            // The audio handler resolves aliases to the primary model name.
+            // Preserve the existing alias behavior for other minimal-card types.
+            if is_audios {
+                card.set_aliases(model_aliases);
+            } else if !model_aliases.is_empty() {
                 tracing::warn!(
                     model_name = %model_name,
                     "Ignoring served-model-name aliases: not supported for \
-                     tensor/images/videos/realtime models"
+                     non-audio minimal model cards"
                 );
             }
 
@@ -714,6 +1051,7 @@ fn register_model<'p>(
             register_model_card(&endpoint.inner, &card)
                 .await
                 .map_err(|e| PyException::new_err(format!("{}", e)))?;
+            admission_gate.record_model_card(&card);
 
             return Ok(());
         }
@@ -729,7 +1067,7 @@ fn register_model<'p>(
                 .map_err(to_pyerr)?
         };
 
-        let mut builder = dynamo_llm::local_model::LocalModelBuilder::default();
+        let mut builder = dynamo_model_card::local_model::LocalModelBuilder::default();
         builder
             // model path is the physical path on disk of the downloaded model
             .model_path(model_path)
@@ -764,12 +1102,13 @@ fn register_model<'p>(
         let mut local_model = builder.build().await.map_err(to_pyerr)?;
 
         // Convert lora_identifier (Option<String>) to Option<LoraInfo>
-        let lora_info = lora_identifier
-            .as_ref()
-            .map(|name| llm_rs::model_card::LoraInfo {
-                name: name.clone(),
-                max_gpu_lora_count,
-            });
+        let lora_info =
+            lora_identifier
+                .as_ref()
+                .map(|name| dynamo_model_card::model_card::LoraInfo {
+                    name: name.clone(),
+                    max_gpu_lora_count,
+                });
 
         local_model
             .attach(
@@ -782,6 +1121,7 @@ fn register_model<'p>(
             )
             .await
             .map_err(to_pyerr)?;
+        admission_gate.record_model_card(local_model.card());
 
         if let Some(lora_name) = lora_identifier {
             tracing::info!("Registered LoRA '{}' MDC", lora_name);
@@ -818,7 +1158,7 @@ fn unregister_model<'p>(
 ) -> PyResult<Bound<'p, PyAny>> {
     let lora_name_owned = lora_name.map(|s| s.to_string());
 
-    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+    crate::future_into_py(py, async move {
         // Unified detach method handles both base models and LoRA adapters
         LocalModel::detach_from_endpoint(&endpoint.inner, lora_name_owned.as_deref())
             .await
@@ -835,7 +1175,7 @@ fn update_model_taints<'p>(
     endpoint: Endpoint,
     taints: std::collections::HashSet<String>,
 ) -> PyResult<Bound<'p, PyAny>> {
-    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+    crate::future_into_py(py, async move {
         update_model_taints_rs(&endpoint.inner, taints)
             .await
             .map_err(to_pyerr)
@@ -849,10 +1189,7 @@ static FETCH_MODEL_RUNTIME_MISMATCH_WARNING: std::sync::Once = std::sync::Once::
 fn ensure_fetch_model_runtime() -> anyhow::Result<&'static tokio::runtime::Runtime> {
     let primary = rs::Worker::ensure_process_runtime()?;
 
-    // `Err(())` only means that the bridge runtime was already selected. It may already be
-    // borrowing `primary`, so identity has to be checked independently.
-    let _ = pyo3_async_runtimes::tokio::init_with_runtime(primary);
-    let bridge = pyo3_async_runtimes::tokio::get_runtime();
+    let bridge = adopt_bridge_runtime(primary);
 
     if !std::ptr::eq(bridge, primary) {
         FETCH_MODEL_RUNTIME_MISMATCH_WARNING.call_once(|| {
@@ -882,18 +1219,24 @@ fn fetch_model<'p>(
     let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
     let repo = remote_name.to_string();
     ensure_fetch_model_runtime().map_err(to_pyerr)?;
-    pyo3_async_runtimes::tokio::future_into_py_with_locals(py, locals, async move {
+    crate::future_into_py_with_locals(py, locals, async move {
         LocalModel::fetch(&repo, ignore_weights)
             .await
+            // pyo3 converts PathBuf to pathlib.Path. The stub returns str.
+            .map(std::path::PathBuf::into_os_string)
             .map_err(to_pyerr)
     })
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 pub struct DistributedRuntime {
     inner: rs::DistributedRuntime,
-    event_loop: PyObject,
+    event_loop: Py<PyAny>,
+    /// The admission gate of the Python worker this runtime serves, shared
+    /// with every endpoint it creates: a Python backend's runtime is its
+    /// worker, so backends sharing one runtime share one gate.
+    admission_gate: WorkerAdmissionGate,
 }
 
 impl DistributedRuntime {
@@ -909,17 +1252,20 @@ struct CancellationToken {
     inner: rs::CancellationToken,
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 struct Endpoint {
     inner: rs::component::Endpoint,
-    event_loop: PyObject,
+    event_loop: Py<PyAny>,
+    /// The admission gate of the worker this endpoint serves for: its
+    /// runtime's, or the backend `Worker`'s that handed it to its engine.
+    admission_gate: WorkerAdmissionGate,
 }
 
 #[pyclass(name = "FirstTokenSource")]
 #[derive(Clone)]
 struct PyFirstTokenSource {
-    inner: llm_rs::first_token::FirstTokenSource,
+    inner: dynamo_backend_common::first_token::FirstTokenSource,
 }
 
 #[pymethods]
@@ -944,7 +1290,7 @@ struct Client {
 }
 
 /// A read-only view of an instance's transport, wrapping the runtime
-/// `TransportType`. Exposes the transport `kind` ("tcp" / "nats_tcp") and its
+/// `TransportType`. Exposes the transport `kind` ("tcp" / "nats_tcp" / "direct") and its
 /// `address`; the address format is transport-specific and not a stable parse
 /// target.
 #[pyclass(eq, hash, frozen)]
@@ -960,6 +1306,7 @@ impl TransportType {
         match &self.inner {
             rs::component::TransportType::Nats(_) => "nats_tcp",
             rs::component::TransportType::Tcp(_) => "tcp",
+            rs::component::TransportType::Direct(_) => "direct",
         }
     }
 
@@ -1032,10 +1379,10 @@ impl Instance {
     }
 }
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, PartialEq)]
 struct ModelType {
-    inner: llm_rs::model_type::ModelType,
+    inner: dynamo_model_card::model_type::ModelType,
 }
 
 #[pymethods]
@@ -1048,24 +1395,24 @@ impl ModelType {
     /// values.)
     #[classattr]
     const Empty: Self = ModelType {
-        inner: llm_rs::model_type::ModelType::empty(),
+        inner: dynamo_model_card::model_type::ModelType::empty(),
     };
 
     #[classattr]
     const Chat: Self = ModelType {
-        inner: llm_rs::model_type::ModelType::Chat,
+        inner: dynamo_model_card::model_type::ModelType::Chat,
     };
     #[classattr]
     const Completions: Self = ModelType {
-        inner: llm_rs::model_type::ModelType::Completions,
+        inner: dynamo_model_card::model_type::ModelType::Completions,
     };
     #[classattr]
     const Embedding: Self = ModelType {
-        inner: llm_rs::model_type::ModelType::Embedding,
+        inner: dynamo_model_card::model_type::ModelType::Embedding,
     };
     #[classattr]
     const TensorBased: Self = ModelType {
-        inner: llm_rs::model_type::ModelType::TensorBased,
+        inner: dynamo_model_card::model_type::ModelType::TensorBased,
     };
     /// Legacy prefill marker (no OpenAI surface). The prefill role is
     /// expressed via `WorkerType::Prefill`; this bit is dual-emitted by new
@@ -1073,31 +1420,40 @@ impl ModelType {
     /// still detects them. Retained only for the cross-version compatibility window.
     #[classattr]
     const Prefill: Self = ModelType {
-        inner: llm_rs::model_type::ModelType::Prefill,
+        inner: dynamo_model_card::model_type::ModelType::Prefill,
     };
     #[classattr]
     const Images: Self = ModelType {
-        inner: llm_rs::model_type::ModelType::Images,
+        inner: dynamo_model_card::model_type::ModelType::Images,
     };
     #[classattr]
     const Audios: Self = ModelType {
-        inner: llm_rs::model_type::ModelType::Audios,
+        inner: dynamo_model_card::model_type::ModelType::Audios,
+    };
+    #[classattr]
+    const Transcriptions: Self = ModelType {
+        inner: dynamo_model_card::model_type::ModelType::Transcriptions,
     };
     #[classattr]
     const Videos: Self = ModelType {
-        inner: llm_rs::model_type::ModelType::Videos,
+        inner: dynamo_model_card::model_type::ModelType::Videos,
     };
     #[classattr]
     const Realtime: Self = ModelType {
-        inner: llm_rs::model_type::ModelType::Realtime,
+        inner: dynamo_model_card::model_type::ModelType::Realtime,
     };
     #[classattr]
     const Classify: Self = ModelType {
-        inner: llm_rs::model_type::ModelType::Classify,
+        inner: dynamo_model_card::model_type::ModelType::Classify,
     };
     #[classattr]
     const Pooling: Self = ModelType {
-        inner: llm_rs::model_type::ModelType::Pooling,
+        inner: dynamo_model_card::model_type::ModelType::Pooling,
+    };
+
+    #[classattr]
+    const Rerank: Self = ModelType {
+        inner: dynamo_model_card::model_type::ModelType::Rerank,
     };
 
     fn supports_chat(&self) -> bool {
@@ -1116,6 +1472,10 @@ impl ModelType {
         self.inner.supports_pooling()
     }
 
+    fn supports_rerank(&self) -> bool {
+        self.inner.supports_rerank()
+    }
+
     fn __or__(&self, other: &Self) -> Self {
         ModelType {
             inner: self.inner | other.inner,
@@ -1127,7 +1487,7 @@ impl ModelType {
     }
 }
 
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Clone, PartialEq)]
 enum ModelInput {
     Text = 1,
@@ -1140,9 +1500,9 @@ enum ModelInput {
 /// Each worker has exactly one role; values are not combinable. To express
 /// "an encode worker needs Prefill+Decode OR Aggregated", `register_model`
 /// takes `needs` in DNF form (a list of alternative AND-sets). See the Rust
-/// `WorkerType` enum in `lib/llm/src/worker_type.rs` and
+/// `WorkerType` enum in `lib/router/protocol/src/worker_type.rs` and
 /// `docs/proposals/health-disagg-readiness.md`.
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WorkerType {
     Prefill = 1,
@@ -1167,24 +1527,24 @@ impl WorkerType {
     }
 }
 
-impl From<WorkerType> for llm_rs::worker_type::WorkerType {
+impl From<WorkerType> for dynamo_router_protocol::worker_type::WorkerType {
     fn from(w: WorkerType) -> Self {
         match w {
-            WorkerType::Prefill => llm_rs::worker_type::WorkerType::Prefill,
-            WorkerType::Decode => llm_rs::worker_type::WorkerType::Decode,
-            WorkerType::Encode => llm_rs::worker_type::WorkerType::Encode,
-            WorkerType::Aggregated => llm_rs::worker_type::WorkerType::Aggregated,
+            WorkerType::Prefill => dynamo_router_protocol::worker_type::WorkerType::Prefill,
+            WorkerType::Decode => dynamo_router_protocol::worker_type::WorkerType::Decode,
+            WorkerType::Encode => dynamo_router_protocol::worker_type::WorkerType::Encode,
+            WorkerType::Aggregated => dynamo_router_protocol::worker_type::WorkerType::Aggregated,
         }
     }
 }
 
-impl From<llm_rs::worker_type::WorkerType> for WorkerType {
-    fn from(w: llm_rs::worker_type::WorkerType) -> Self {
+impl From<dynamo_router_protocol::worker_type::WorkerType> for WorkerType {
+    fn from(w: dynamo_router_protocol::worker_type::WorkerType) -> Self {
         match w {
-            llm_rs::worker_type::WorkerType::Prefill => WorkerType::Prefill,
-            llm_rs::worker_type::WorkerType::Decode => WorkerType::Decode,
-            llm_rs::worker_type::WorkerType::Encode => WorkerType::Encode,
-            llm_rs::worker_type::WorkerType::Aggregated => WorkerType::Aggregated,
+            dynamo_router_protocol::worker_type::WorkerType::Prefill => WorkerType::Prefill,
+            dynamo_router_protocol::worker_type::WorkerType::Decode => WorkerType::Decode,
+            dynamo_router_protocol::worker_type::WorkerType::Encode => WorkerType::Encode,
+            dynamo_router_protocol::worker_type::WorkerType::Aggregated => WorkerType::Aggregated,
         }
     }
 }
@@ -1194,7 +1554,7 @@ impl DistributedRuntime {
     #[new]
     #[pyo3(signature = (event_loop, discovery_backend, request_plane, enable_nats=None, *, event_plane=None, response_plane=None))]
     fn new(
-        event_loop: PyObject,
+        event_loop: Py<PyAny>,
         discovery_backend: String,
         request_plane: String,
         enable_nats: Option<bool>,
@@ -1202,7 +1562,7 @@ impl DistributedRuntime {
         response_plane: Option<String>,
     ) -> PyResult<Self> {
         if enable_nats.is_some() {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 let warnings = py.import("warnings")?;
                 warnings.call_method1(
                     "warn",
@@ -1224,7 +1584,6 @@ impl DistributedRuntime {
         };
         let request_plane: RequestPlaneMode = request_plane.parse().map_err(to_pyerr)?;
         let response_plane = resolve_response_plane_mode(response_plane.as_deref())?;
-        let explicit_event_plane = event_plane.as_deref().filter(|value| !value.is_empty());
         let event_transport_kind =
             resolve_event_transport_kind(&discovery_backend_config, event_plane.as_deref())?;
 
@@ -1232,14 +1591,12 @@ impl DistributedRuntime {
         // frontend in `future_into_py`, which spawns through `get_runtime()`, so this is the
         // call that decides which runtime serves traffic.
         let primary = rs::Worker::ensure_process_runtime().map_err(to_pyerr)?;
-        INIT.get_or_init(|| {
-            // An `Err` means the bridge already holds a runtime, and it never hands one back.
-            // That is a state to accept rather than a failure to report: `backend::Worker` may
-            // have registered this same `RT`, and `dynamo.sglang` reaches `get_runtime()`
-            // before we run. Refusing here broke every sglang test.
-            if pyo3_async_runtimes::tokio::init_with_runtime(primary).is_err()
-                && !std::ptr::eq(pyo3_async_runtimes::tokio::get_runtime(), primary)
-            {
+        // The bridge keeping a runtime of its own is a state to accept rather than a failure to
+        // report: `backend::Worker` may have registered this same `RT`, and `dynamo.sglang`
+        // reaches `get_runtime()` before we run. Refusing here broke every sglang test.
+        let bridge = adopt_bridge_runtime(primary);
+        if !std::ptr::eq(bridge, primary) {
+            INIT.get_or_init(|| {
                 // Both runtimes are sized from DYN_RUNTIME_*, since module init handed the
                 // bridge the same builder. The cost is that there are two of them, so the
                 // process carries twice the threads that configuration describes.
@@ -1248,8 +1605,8 @@ impl DistributedRuntime {
                      DistributedRuntime was created, so the process now has two; both are sized \
                      from DYN_RUNTIME_*, so the thread counts it describes are doubled"
                 );
-            }
-        });
+            });
+        }
 
         // The bridge needed the tokio runtime; this wraps that same one in a dynamo `Runtime`.
         let runtime = rs::Worker::runtime_from_existing().map_err(to_pyerr)?;
@@ -1258,9 +1615,7 @@ impl DistributedRuntime {
             || matches!(
                 event_transport_kind,
                 dynamo_runtime::discovery::EventTransportKind::Nats
-            )
-            || (explicit_event_plane.is_none()
-                && std::env::var(config::environment_names::nats::NATS_SERVER).is_ok());
+            );
 
         let runtime_config = DistributedConfig {
             discovery_backend: discovery_backend_config,
@@ -1278,11 +1633,17 @@ impl DistributedRuntime {
             .block_on(rs::DistributedRuntime::new(runtime, runtime_config))
             .map_err(to_pyerr)?;
 
-        Ok(DistributedRuntime { inner, event_loop })
+        Ok(DistributedRuntime {
+            inner,
+            event_loop,
+            admission_gate: WorkerAdmissionGate::default(),
+        })
     }
 
     #[staticmethod]
     fn detached(py: Python) -> PyResult<Self> {
+        let primary = rs::Worker::ensure_process_runtime().map_err(to_pyerr)?;
+        adopt_bridge_runtime(primary);
         let rt = rs::Worker::runtime_from_existing().map_err(to_pyerr)?;
         let handle = rt.primary();
 
@@ -1293,6 +1654,7 @@ impl DistributedRuntime {
         Ok(DistributedRuntime {
             inner,
             event_loop: py.None(),
+            admission_gate: WorkerAdmissionGate::default(),
         })
     }
 
@@ -1325,6 +1687,7 @@ impl DistributedRuntime {
         Ok(Endpoint {
             inner: endpoint,
             event_loop: self.event_loop.clone(),
+            admission_gate: self.admission_gate.clone(),
         })
     }
 
@@ -1332,7 +1695,14 @@ impl DistributedRuntime {
         self.inner.shutdown();
     }
 
-    fn event_loop(&self) -> PyObject {
+    /// The response transport this runtime uses ("tcp", "quic" or "velo"),
+    /// after the default and the TLS fallback are applied.
+    #[getter]
+    fn response_plane(&self) -> &'static str {
+        self.inner.response_plane().name()
+    }
+
+    fn event_loop(&self) -> Py<PyAny> {
         self.event_loop.clone()
     }
 
@@ -1341,15 +1711,49 @@ impl DistributedRuntime {
     /// Workers use this in their RL request-plane route descriptor so the
     /// frontend does not need to derive worker system URLs from static env vars.
     fn system_status_server_url(&self) -> Option<String> {
-        self.inner.system_status_server_info().map(|info| {
-            let socket_addr = info.socket_addr;
-            if socket_addr.ip().is_unspecified() {
-                let host = dynamo_runtime::utils::ip_resolver::local_ip_for_advertise();
-                format!("http://{host}:{}", socket_addr.port())
-            } else {
-                format!("http://{socket_addr}")
-            }
-        })
+        self.inner
+            .system_status_server_info()
+            .map(|info| format!("http://{}", info.advertised_socket_addr()))
+    }
+
+    /// Register a status-aware handler at `/engine/{name}` on the system listener.
+    /// Single-segment names also handle paths below that prefix.
+    /// The callback receives `{method, path, body}` and returns `{status, body}`.
+    fn register_engine_http_handler(
+        &self,
+        py: Python<'_>,
+        name: String,
+        callback: Py<PyAny>,
+    ) -> PyResult<()> {
+        if self.inner.system_status_server_info().is_none() {
+            return Err(to_pyerr("control handlers require DYN_SYSTEM_PORT"));
+        }
+        let locals = Arc::new(pyo3_async_runtimes::tokio::get_current_locals(py)?);
+        let callback = Arc::new(callback);
+        let handler: rs::engine_routes::EngineHttpCallback = Arc::new(move |request| {
+            let callback = Arc::clone(&callback);
+            let locals = Arc::clone(&locals);
+            Box::pin(async move {
+                let future = Python::attach(|py| {
+                    let request = pythonize::pythonize(py, &request)?;
+                    let coroutine = callback.call1(py, (request,))?;
+                    pyo3_async_runtimes::into_future_with_locals(&locals, coroutine.into_bound(py))
+                })?;
+                let result = future.await?;
+                Python::attach(|py| {
+                    pythonize::depythonize::<rs::engine_routes::EngineHttpResponse>(result.bind(py))
+                        .map_err(anyhow::Error::from)
+                })
+            })
+        });
+        self.inner
+            .engine_routes()
+            .register_http(name, handler)
+            .map_err(to_pyerr)
+    }
+
+    fn unregister_engine_http_handler(&self, name: &str) {
+        self.inner.engine_routes().unregister_http(name);
     }
 
     /// Register an async Python callback for /engine/{route_name}
@@ -1371,7 +1775,7 @@ impl DistributedRuntime {
         &self,
         py: Python<'_>,
         route_name: String,
-        callback: PyObject,
+        callback: Py<PyAny>,
     ) -> PyResult<()> {
         // Capture TaskLocals at registration time when Python's event loop is running.
         // This is needed because later, when the callback is invoked from an HTTP request,
@@ -1389,7 +1793,7 @@ impl DistributedRuntime {
                 // Return a boxed future
                 Box::pin(async move {
                     // Acquire GIL to call Python callback and convert coroutine to future
-                    let py_future = Python::with_gil(|py| {
+                    let py_future = Python::attach(|py| {
                         // Convert body to Python dict
                         let py_body = pythonize::pythonize(py, &body).map_err(|e| {
                             anyhow::anyhow!("Failed to convert request body to Python: {}", e)
@@ -1416,7 +1820,7 @@ impl DistributedRuntime {
                         .map_err(|e| anyhow::anyhow!("Python callback failed: {}", e))?;
 
                     // Convert result back to serde_json::Value
-                    Python::with_gil(|py| {
+                    Python::attach(|py| {
                         pythonize::depythonize::<serde_json::Value>(py_result.bind(py))
                             .map_err(|e| anyhow::anyhow!("Failed to serialize response: {}", e))
                     })
@@ -1440,21 +1844,6 @@ impl DistributedRuntime {
         self.inner.system_health().lock().set_health_status(status);
         Ok(())
     }
-
-    // This is used to pass the DistributedRuntime from the dynamo-runtime bindings
-    // to the KVBM bindings, since KVBM cannot directly use the struct from this cdylib.
-    // TODO: Create a separate crate "dynamo-python" so that all binding crates can import
-    // from it and share the same crate path. This will allow PyO3 to automatically
-    // recognize that both bindings use the same PyClass.
-    #[pyo3(name = "to_capsule")]
-    fn to_capsule<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
-        let arc: Arc<rs::DistributedRuntime> = Arc::new(self.inner.clone());
-        let weak: Weak<rs::DistributedRuntime> = Arc::downgrade(&arc);
-
-        let name = CString::new("dynamo.runtime.weak").expect("valid capsule name");
-
-        PyCapsule::new(py, weak, Some(name))
-    }
 }
 
 #[pymethods]
@@ -1466,24 +1855,34 @@ impl Endpoint {
         worker_type: WorkerType,
     ) -> PyResult<Bound<'p, PyAny>> {
         let endpoint = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             Ok(
-                llm_rs::first_token::FirstTokenSource::for_endpoint(&endpoint, worker_type.into())
-                    .await
-                    .map(|inner| PyFirstTokenSource { inner }),
+                dynamo_backend_common::first_token::FirstTokenSource::for_endpoint(
+                    &endpoint,
+                    worker_type.into(),
+                )
+                .await
+                .map(|inner| PyFirstTokenSource { inner }),
             )
         })
     }
 
-    #[pyo3(signature = (generator, graceful_shutdown = true, metrics_labels = None, health_check_payload = None))]
+    #[pyo3(signature = (generator, graceful_shutdown = true, metrics_labels = None, health_check_payload = None, *, track_response_completion = false))]
     fn serve_endpoint<'p>(
         &self,
         py: Python<'p>,
-        generator: PyObject,
+        generator: Py<PyAny>,
         graceful_shutdown: Option<bool>,
         metrics_labels: Option<Vec<(String, String)>>,
         health_check_payload: Option<&Bound<'p, PyDict>>,
+        track_response_completion: bool,
     ) -> PyResult<Bound<'p, PyAny>> {
+        // The network engines read the role per request, so one recorded later
+        // by `register_model` takes effect from then on, through the gate of
+        // the worker this endpoint serves for.
+        let backend_role = engine::BackendRole::of(&self.inner);
+        let admission = self.admission_gate.clone();
+
         // Push egress: the handler pushes each response into a Rust channel via
         // its `response_sender` argument, instead of Rust pulling `__anext__`
         // off its generator on a tokio thread once per response. Selected per
@@ -1529,6 +1928,8 @@ impl Endpoint {
                 Arc::new(push_egress::PythonPushEngine::new(
                     generator,
                     self.event_loop.clone(),
+                    backend_role,
+                    admission,
                 )),
                 python_payload::PythonIngressPayloadAdapter,
             )
@@ -1540,7 +1941,7 @@ impl Endpoint {
                 generator,
                 self.event_loop.clone(),
             )?);
-            let network_engine = Arc::new(engine.network_engine());
+            let network_engine = Arc::new(engine.network_engine(backend_role, admission));
             let ingress = PythonServerStreamingIngress::for_engine_with_adapter(
                 network_engine,
                 python_payload::PythonIngressPayloadAdapter,
@@ -1569,8 +1970,12 @@ impl Endpoint {
             ));
         }
 
-        let mut builder = self
-            .inner
+        let endpoint = if track_response_completion {
+            self.inner.clone().track_response_completion()
+        } else {
+            self.inner.clone()
+        };
+        let mut builder = endpoint
             .endpoint_builder()
             .metrics_labels(metrics_labels)
             .handler(ingress);
@@ -1588,7 +1993,7 @@ impl Endpoint {
         }
 
         let graceful_shutdown = graceful_shutdown.unwrap_or(true);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             builder
                 .graceful_shutdown(graceful_shutdown)
                 .start()
@@ -1616,7 +2021,7 @@ impl Endpoint {
     fn serve_bidirectional_endpoint<'p>(
         &self,
         py: Python<'p>,
-        generator: PyObject,
+        generator: Py<PyAny>,
         graceful_shutdown: Option<bool>,
         metrics_labels: Option<Vec<(String, String)>>,
     ) -> PyResult<Bound<'p, PyAny>> {
@@ -1624,9 +2029,11 @@ impl Endpoint {
             generator,
             self.event_loop.clone(),
         )?);
-        let ingress: Arc<PythonBidirectionalIngress> =
-            Ingress::for_engine_with_adapter(engine, python_payload::PythonIngressPayloadAdapter)
-                .map_err(to_pyerr)?;
+        let ingress: Arc<PythonBidirectionalIngress> = Ingress::for_engine_with_adapter(
+            engine,
+            python_payload::PythonBidirectionalPayloadAdapter,
+        )
+        .map_err(to_pyerr)?;
 
         let builder = self
             .inner
@@ -1660,7 +2067,7 @@ impl Endpoint {
         // builder = builder.register_local_engine(engine).map_err(to_pyerr)?;
 
         let graceful_shutdown = graceful_shutdown.unwrap_or(true);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             builder
                 .graceful_shutdown(graceful_shutdown)
                 .start()
@@ -1678,12 +2085,13 @@ impl Endpoint {
     ) -> PyResult<Bound<'p, PyAny>> {
         let router_mode = router_mode.unwrap_or(RouterMode::RoundRobin);
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let client = inner.client().await.map_err(to_pyerr)?;
             let push_router =
-                rs::pipeline::PushRouter::<rmpv::Value, RsAnnotated<rmpv::Value>>::from_client(
+                rs::pipeline::PushRouter::<rmpv::Value, RsAnnotated<rmpv::Value>>::from_client_with_options(
                     client,
                     router_mode.into(),
+                    dynamo_router_host::plugins::push_router_options(),
                 )
                 .await
                 .map_err(to_pyerr)?;
@@ -1705,6 +2113,11 @@ impl Endpoint {
         prometheus_metrics::RuntimeMetrics::from_endpoint(self.inner.clone())
     }
 
+    /// Active requests on an endpoint configured to track response completion.
+    fn inflight_requests(&self) -> Option<i64> {
+        self.inner.inflight_requests()
+    }
+
     /// Unregister this endpoint instance from discovery.
     ///
     /// This removes the endpoint from the instances bucket, preventing the router
@@ -1712,7 +2125,7 @@ impl Endpoint {
     /// and should not receive any requests.
     fn unregister_endpoint_instance<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             inner
                 .unregister_endpoint_instance()
                 .await
@@ -1728,7 +2141,7 @@ impl Endpoint {
     /// and should start receiving requests.
     fn register_endpoint_instance<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let inner = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             inner.register_endpoint_instance().await.map_err(to_pyerr)?;
             Ok(())
         })
@@ -1772,9 +2185,9 @@ impl Client {
     /// Replaces wait_for_endpoints.
     fn wait_for_instances<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let inner = self.router.client.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             inner
-                .wait_for_instances()
+                .wait_for_routable_instances()
                 .await
                 .map(|v| v.into_iter().map(|cei| cei.id()).collect::<Vec<u64>>())
                 .map_err(to_pyerr)
@@ -1792,13 +2205,13 @@ impl Client {
         timeout_s: Option<f64>,
     ) -> PyResult<Bound<'p, PyAny>> {
         let endpoint = self.endpoint.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let last_matches = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
             let wait_state = last_matches.clone();
             let error_key = key.clone();
             let error_value = value.clone();
             let wait = async move {
-                let mut rx = llm_rs::discovery::runtime_config_watch(
+                let mut rx = dynamo_state_sync::runtime_configs::runtime_config_watch(
                     &endpoint,
                     endpoint.drt().primary_token(),
                 )
@@ -1854,12 +2267,85 @@ impl Client {
         })
     }
 
+    /// Wait until at least `min_count` ready endpoint instances have MDC runtime_data
+    /// containing the requested JSON string value; returns their sorted worker ids.
+    #[pyo3(signature = (key, value, min_count, timeout_s=None))]
+    fn wait_for_instances_by_runtime_data<'p>(
+        &self,
+        py: Python<'p>,
+        key: String,
+        value: String,
+        min_count: usize,
+        timeout_s: Option<f64>,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        if min_count == 0 {
+            return Err(PyValueError::new_err("min_count must be positive"));
+        }
+        let endpoint = self.endpoint.clone();
+        crate::future_into_py(py, async move {
+            // Scope the discovery watcher to this lookup so every exit path stops it.
+            let lifecycle = endpoint.drt().primary_token().child_token();
+            let _guard = lifecycle.clone().drop_guard();
+            let mut last_matches: Vec<u64> = Vec::new();
+            let wait = async {
+                let mut rx = dynamo_state_sync::runtime_configs::runtime_config_watch(
+                    &endpoint,
+                    lifecycle.clone(),
+                )
+                .await
+                .map_err(to_pyerr)?;
+
+                loop {
+                    let mut matches: Vec<u64> = rx
+                        .borrow_and_update()
+                        .iter()
+                        .filter_map(|(worker_id, runtime_config)| {
+                            let matched = runtime_config
+                                .runtime_data
+                                .get(&key)
+                                .and_then(|value| value.as_str())
+                                == Some(value.as_str());
+                            matched.then_some(*worker_id)
+                        })
+                        .collect();
+                    matches.sort_unstable();
+
+                    if matches.len() >= min_count {
+                        return Ok(matches);
+                    }
+                    last_matches = matches;
+
+                    rx.changed().await.map_err(to_pyerr)?;
+                }
+            };
+
+            if let Some(timeout_s) = timeout_s {
+                if !timeout_s.is_finite() || timeout_s < 0.0 {
+                    return Err(PyValueError::new_err(
+                        "timeout_s must be a finite non-negative number",
+                    ));
+                }
+                let timeout = std::time::Duration::from_secs_f64(timeout_s);
+                let result = tokio::time::timeout(timeout, wait).await;
+                match result {
+                    Ok(result) => result,
+                    Err(_) => Err(PyTimeoutError::new_err(format!(
+                        "Timed out waiting for {min_count} endpoint instances with runtime_data[{key:?}] == {value:?}; last_match_count={}, matching_ids={last_matches:?}",
+                        last_matches.len(),
+                    ))),
+                }
+            } else {
+                wait.await
+            }
+        })
+    }
+
     /// Issue a request to the endpoint using the default routing strategy.
     #[pyo3(signature = (request, annotated=DEFAULT_ANNOTATED_SETTING, context=None))]
     fn generate<'p>(
         &self,
         py: Python<'p>,
-        request: PyObject,
+        request: Py<PyAny>,
         annotated: Option<bool>,
         context: Option<context::Context>,
     ) -> PyResult<Bound<'p, PyAny>> {
@@ -1871,7 +2357,7 @@ impl Client {
     fn round_robin<'p>(
         &self,
         py: Python<'p>,
-        request: PyObject,
+        request: Py<PyAny>,
         annotated: Option<bool>,
         context: Option<context::Context>,
     ) -> PyResult<Bound<'p, PyAny>> {
@@ -1882,7 +2368,7 @@ impl Client {
         let (tx, rx) = tokio::sync::mpsc::channel(32);
         let client = self.router.clone();
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let stream = match context {
                 Some(context) => {
                     // Always instrument with appropriate span (none if no trace context)
@@ -1905,7 +2391,7 @@ impl Client {
     fn random<'p>(
         &self,
         py: Python<'p>,
-        request: PyObject,
+        request: Py<PyAny>,
         annotated: Option<bool>,
         context: Option<context::Context>,
     ) -> PyResult<Bound<'p, PyAny>> {
@@ -1916,7 +2402,7 @@ impl Client {
         let (tx, rx) = tokio::sync::mpsc::channel(32);
         let client = self.router.clone();
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let stream = match context {
                 Some(context) => {
                     // Always instrument with appropriate span (none if no trace context)
@@ -1943,7 +2429,7 @@ impl Client {
     fn device_aware_weighted<'p>(
         &self,
         py: Python<'p>,
-        request: PyObject,
+        request: Py<PyAny>,
         annotated: Option<bool>,
         context: Option<context::Context>,
     ) -> PyResult<Bound<'p, PyAny>> {
@@ -1954,7 +2440,7 @@ impl Client {
         let (tx, rx) = tokio::sync::mpsc::channel(32);
         let client = self.router.clone();
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let stream = match context {
                 Some(context) => {
                     let span = get_span_for_context(&context, "device_aware_weighted");
@@ -1979,7 +2465,7 @@ impl Client {
     fn direct<'p>(
         &self,
         py: Python<'p>,
-        request: PyObject,
+        request: Py<PyAny>,
         instance_id: u64,
         annotated: Option<bool>,
         context: Option<context::Context>,
@@ -1991,7 +2477,7 @@ impl Client {
         let (tx, rx) = tokio::sync::mpsc::channel(32);
         let client = self.router.clone();
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let stream = match context {
                 Some(context) => {
                     // Always instrument with appropriate span (none if no trace context)
@@ -2018,14 +2504,14 @@ impl Client {
 
 async fn process_stream(
     stream: EngineStream<RsAnnotated<rmpv::Value>>,
-    tx: tokio::sync::mpsc::Sender<RsAnnotated<PyObject>>,
+    tx: tokio::sync::mpsc::Sender<RsAnnotated<Py<PyAny>>>,
 ) {
     let mut stream = stream;
     while let Some(response) = stream.next().await {
-        // Convert the response to a PyObject using Python's GIL
+        // Convert the response to a Py<PyAny> using Python's GIL
         let annotated: RsAnnotated<rmpv::Value> = response;
-        let annotated: RsAnnotated<PyObject> = annotated.map_data(|data| {
-            Python::with_gil(|py| match pythonize::pythonize(py, &data) {
+        let annotated: RsAnnotated<Py<PyAny>> = annotated.map_data(|data| {
+            Python::attach(|py| match pythonize::pythonize(py, &data) {
                 Ok(pyobj) => Ok(pyobj.into()),
                 Err(e) => Err(e.to_string()),
             })
@@ -2033,7 +2519,7 @@ async fn process_stream(
 
         let is_error = annotated.is_error();
 
-        // Send the PyObject through the channel or log an error
+        // Send the Py<PyAny> through the channel or log an error
         if let Err(e) = tx.send(annotated).await {
             tracing::error!("Failed to send response: {:?}", e);
             break;
@@ -2047,18 +2533,29 @@ async fn process_stream(
 
 #[pyclass]
 pub(crate) struct AsyncResponseStream {
-    rx: Arc<Mutex<tokio::sync::mpsc::Receiver<RsAnnotated<PyObject>>>>,
+    rx: Arc<Mutex<tokio::sync::mpsc::Receiver<RsAnnotated<Py<PyAny>>>>>,
     annotated: bool,
+    /// The stream of a `RoutedEngine`, whose errors raise `RoutedEngineError`.
+    routed_engine: bool,
 }
 
 impl AsyncResponseStream {
     pub(crate) fn new(
-        rx: tokio::sync::mpsc::Receiver<RsAnnotated<PyObject>>,
+        rx: tokio::sync::mpsc::Receiver<RsAnnotated<Py<PyAny>>>,
         annotated: bool,
     ) -> Self {
         Self {
             rx: Arc::new(Mutex::new(rx)),
             annotated,
+            routed_engine: false,
+        }
+    }
+
+    /// The annotated response stream of a `RoutedEngine`.
+    pub(crate) fn routed_engine(rx: tokio::sync::mpsc::Receiver<RsAnnotated<Py<PyAny>>>) -> Self {
+        Self {
+            routed_engine: true,
+            ..Self::new(rx, true)
         }
     }
 }
@@ -2075,23 +2572,18 @@ impl AsyncResponseStream {
     fn next<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let rx = self.rx.clone();
         let annotated = self.annotated;
+        let routed_engine = self.routed_engine;
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             loop {
                 let value = rx.lock().await.recv().await;
                 match value {
                     Some(pyobj) => {
-                        let pyobj = match pyobj.ok() {
-                            Ok(pyobj) => pyobj,
-                            Err(e) => {
-                                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(e));
-                            }
-                        };
+                        let pyobj = crate::errors::check_response_error(pyobj, routed_engine)?;
 
                         if annotated {
                             let object = Annotated { inner: pyobj };
-                            #[allow(deprecated)]
-                            let object = Python::with_gil(|py| object.into_py(py));
+                            let object = Python::attach(|py| object.into_py_any(py))?;
                             return Ok(object);
                         } else {
                             match pyobj.data {
@@ -2109,7 +2601,7 @@ impl AsyncResponseStream {
 
 /// Python-visible inbound iterator for bidirectional engines. Wraps an
 /// mpsc receiver of Python-owned request frames; `__anext__` is a thin
-/// `.recv()` that returns the next `PyObject` directly, with no per-frame
+/// `.recv()` that returns the next `Py<PyAny>` directly, with no per-frame
 /// GIL acquisition or value conversion on the consumer side. The producer
 /// moves the object decoded by the ingress adapter onto the channel.
 ///
@@ -2120,11 +2612,11 @@ impl AsyncResponseStream {
 /// they decide to return or observe `context.is_stopped()`.
 #[pyclass]
 pub(crate) struct PyAsyncRequestStream {
-    rx: Arc<Mutex<tokio::sync::mpsc::Receiver<PyObject>>>,
+    rx: Arc<Mutex<tokio::sync::mpsc::Receiver<Py<PyAny>>>>,
 }
 
 impl PyAsyncRequestStream {
-    pub(crate) fn new(rx: tokio::sync::mpsc::Receiver<PyObject>) -> Self {
+    pub(crate) fn new(rx: tokio::sync::mpsc::Receiver<Py<PyAny>>) -> Self {
         Self {
             rx: Arc::new(Mutex::new(rx)),
         }
@@ -2145,7 +2637,7 @@ impl PyAsyncRequestStream {
     #[pyo3(name = "__anext__")]
     fn next<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let rx = self.rx.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             match rx.lock().await.recv().await {
                 Some(pyobj) => Ok(pyobj),
                 None => Err(PyStopAsyncIteration::new_err("Request stream exhausted")),
@@ -2156,13 +2648,13 @@ impl PyAsyncRequestStream {
 
 #[pyclass]
 struct Annotated {
-    inner: RsAnnotated<PyObject>,
+    inner: RsAnnotated<Py<PyAny>>,
 }
 
 #[pymethods]
 impl Annotated {
     #[new]
-    fn new(data: PyObject) -> Self {
+    fn new(data: Py<PyAny>) -> Self {
         Annotated {
             inner: RsAnnotated::from_data(data),
         }
@@ -2172,7 +2664,7 @@ impl Annotated {
         self.inner.is_error()
     }
 
-    fn data(&self) -> Option<PyObject> {
+    fn data(&self) -> Option<Py<PyAny>> {
         self.inner.data.clone()
     }
 
@@ -2192,7 +2684,7 @@ impl Annotated {
     fn _repr(&self, py: Python) -> String {
         let data = self.inner.data.clone().map(|obj| {
             obj.call_method0(py, "__repr__")
-                .and_then(|repr_obj| repr_obj.extract::<Py<PyString>>(py))
+                .and_then(|repr_obj| repr_obj.extract::<Py<PyString>>(py).map_err(Into::into))
                 .map(|py_str| py_str.to_string_lossy(py).into_owned())
                 .unwrap_or_else(|_| "<failed_repr>".to_string())
         });

@@ -94,20 +94,19 @@ def test_new_request_data_has_fields_instrumented_scheduler_sets():
     )
 
 
-def test_scheduler_output_new_connector_fields_remain_optional():
-    """Dynamo constructs SchedulerOutput directly without v0.27's new fields."""
+def test_scheduler_output_new_connector_field_remains_optional():
     from vllm.v1.core.sched.output import SchedulerOutput
 
     fields = {field.name: field for field in dataclasses.fields(SchedulerOutput)}
-    for field_name in ("ec_manager_metadata", "partial_tail_offloads"):
-        assert field_name in fields, (
-            f"vLLM SchedulerOutput.{field_name} is gone — re-audit Dynamo's "
-            "direct SchedulerOutput construction."
-        )
-        assert fields[field_name].default is None, (
-            f"vLLM SchedulerOutput.{field_name} became required — update every "
-            "InstrumentedScheduler constructor."
-        )
+    field_name = "kv_connector_block_state"
+    assert field_name in fields, (
+        f"vLLM SchedulerOutput.{field_name} is gone — re-audit Dynamo's "
+        "direct SchedulerOutput construction."
+    )
+    assert fields[field_name].default is None, (
+        f"vLLM SchedulerOutput.{field_name} became required — update every "
+        "InstrumentedScheduler constructor."
+    )
 
 
 def test_async_scheduler_has_methods_instrumented_scheduler_overrides():
@@ -159,6 +158,20 @@ def test_request_exposes_all_token_ids():
         "vllm.v1.request.Request no longer exposes `_all_token_ids` — "
         "InstrumentedScheduler relies on it for NewRequestData.prefill_token_ids."
     )
+
+
+def test_model_config_exposes_get_vocab_size():
+    """``InstrumentedScheduler._bench_init`` bounds synthetic prompt token ids
+    with ``model_config.get_vocab_size()``. The call site degrades gracefully
+    (falls back to all-zero prompts), but that fallback reintroduces the MoE
+    routing-collapse bias the randomization exists to remove -- so a vLLM
+    rename must fail loudly here, not silently flip benchmarks back to
+    zeros."""
+    from vllm.config import ModelConfig
+
+    assert callable(
+        getattr(ModelConfig, "get_vocab_size", None)
+    ), "vLLM ModelConfig.get_vocab_size is gone — synthetic prompt randomization relies on it."
 
 
 def test_vllm_freezes_serving_heap_with_freeze_gc_heap():

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(feature = "select-service")]
+use dynamo_kv_router::plugins::RouterPluginRegistry;
 use pythonize::{depythonize, pythonize};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -20,52 +22,133 @@ use crate::Endpoint;
     feature = "select-service"
 ))]
 use clap::Parser;
-#[cfg(feature = "custom-policy")]
-use dynamo_kv_router::WorkerSelectionPolicy;
-use dynamo_kv_router::WorkerSelectionPolicyFactory;
+use dynamo_kv_events::event::{
+    KvCacheEvent, KvCacheEventData, KvCacheRemoveData, KvCacheStoreData, RouterEvent,
+};
+use dynamo_kv_hashing::multimodal::BlockExtraInfo;
+use dynamo_kv_hashing::routing::{BlockHashOptions, TokensWithHashes, compute_block_hash_for_seq};
+use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
+use dynamo_kv_router::config::KvRouterConfig;
 #[cfg(feature = "select-service")]
 use dynamo_kv_router::config::try_kv_router_config_from_dynamo_env;
-use dynamo_kv_router::config::{KvRouterConfig, RouterConfigOverride};
-use dynamo_kv_router::protocols::compute_block_hash_for_seq;
-use dynamo_kv_router::protocols::*;
-use dynamo_kv_router::scheduling::AdmissionAttempt;
+use dynamo_kv_router::plugins::host::RouterPlugins;
+use dynamo_kv_router::plugins::worker_selection::WorkerSelectionPolicyContext;
 #[cfg(feature = "kv-indexer")]
 use dynamo_kv_router::services::indexer::{self, IndexerConfig};
 #[cfg(feature = "select-service")]
 use dynamo_kv_router::services::selection::{
-    self, OverlapScoresRequest, PotentialLoadsRequest, ReservationRequest, SelectAndReserveRequest,
-    SelectRequest, SelectionCacheConfig as RsSelectionCacheConfig, SelectionError,
-    SelectionService as RustSelectionService, SelectionServiceBuilder, SelectionServiceConfig,
-    WorkerPatchRequest, WorkerRequest, WorkerSelectionPolicyRegistry,
-    warn_for_unserved_worker_selection_policies,
+    self, SelectionService as RustSelectionService, SelectionServiceBuilder,
+    SelectionServiceConfig, warn_for_unserved_worker_selection_policies,
 };
 #[cfg(feature = "slot-tracker")]
 use dynamo_kv_router::services::slot_tracker::{self, SlotTrackerConfig};
 #[cfg(feature = "select-service")]
-use dynamo_kv_router::{TrackingHashAlgorithm, WorkerType};
+use dynamo_router_protocol::WorkerType;
+use dynamo_router_protocol::worker::{DpRank, WorkerId};
+use dynamo_scheduler::host::RouterConfigOverride;
+#[cfg(feature = "select-service")]
+use dynamo_scheduler::host::TrackingHashAlgorithm;
+#[cfg(feature = "select-service")]
+use dynamo_scheduler::host::{
+    OverlapScoresRequest, PotentialLoadsRequest, PromptRequest, ReservationRequest,
+    SelectAndReserveRequest, SelectRequest, SelectionCacheConfig as RsSelectionCacheConfig,
+    SelectionError, WorkerPatchRequest, WorkerRequest,
+};
 use rs::pipeline::{AsyncEngine, SingleIn};
 use rs::protocols::annotated::Annotated as RsAnnotated;
-use tracing;
+use tracing::Instrument;
 
-use llm_rs::discovery::LoadThresholdConfig as RsLoadThresholdConfig;
-use llm_rs::kv_router::RoutingHost;
-#[cfg(not(feature = "custom-policy"))]
+use dynamo_model_card::router_config::LoadThresholdConfig as RsLoadThresholdConfig;
+use dynamo_router_host::RoutingHost;
 type RsRoutingHost = RoutingHost;
-#[cfg(feature = "custom-policy")]
-type RsRoutingHost = RoutingHost<WorkerSelectionPolicy>;
-#[cfg(not(feature = "custom-policy"))]
-type RsManagedKvRouter = llm_rs::kv_router::ManagedKvRouter;
-#[cfg(feature = "custom-policy")]
-type RsManagedKvRouter = llm_rs::kv_router::ManagedKvRouter<WorkerSelectionPolicy>;
-use llm_rs::kv_router::publisher::{KvEventSourceConfig, create_stored_blocks};
-use llm_rs::protocols::common::timing::RequestTracker;
-use llm_rs::protocols::common::{OutputOptions, SamplingOptions, StopConditions};
-use llm_rs::session_affinity::SessionAffinityMode as RsSessionAffinityMode;
+type RsManagedKvRouter = dynamo_router_host::ManagedKvRouter;
+use dynamo_backend_common::kv_publisher::{KvEventSourceConfig, create_stored_blocks};
+use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
+use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
+use dynamo_router_host::session_affinity::{
+    MAX_SESSION_AFFINITY_TTL_SECS, SessionAffinityMode as RsSessionAffinityMode,
+};
 
-use super::aic_callback::create_aic_prefill_load_estimator;
-use super::entrypoint::AicPerfConfig;
+use super::ais_callback::create_ais_prefill_load_estimator;
+use super::entrypoint::AisPerfConfig;
 
 mod demand_driven;
+
+#[cfg(feature = "select-service")]
+#[pyclass(frozen)]
+pub(crate) struct WorkerSequenceEventPublisher {
+    // Methods take this lock while attached to Python. Never call `py.detach` or
+    // run Python code while holding it: a thread that waits for the lock keeps
+    // the GIL, so the holder cannot attach again and both threads deadlock.
+    inner: std::sync::Mutex<Option<selection::WorkerSequenceEventPublisher>>,
+    endpoint: String,
+}
+
+#[cfg(feature = "select-service")]
+impl WorkerSequenceEventPublisher {
+    fn publisher(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<selection::WorkerSequenceEventPublisher>> {
+        // Like the RefCell it replaces, a panic does not block later calls.
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[cfg(feature = "select-service")]
+#[pymethods]
+impl WorkerSequenceEventPublisher {
+    #[new]
+    #[pyo3(signature = (*, model_name, routing_group, worker_id, dp_rank=0, bind_endpoint="tcp://*:*"))]
+    fn new(
+        model_name: String,
+        routing_group: String,
+        worker_id: WorkerId,
+        dp_rank: DpRank,
+        bind_endpoint: &str,
+    ) -> PyResult<Self> {
+        let publisher = selection::WorkerSequenceEventPublisher::new(
+            bind_endpoint,
+            model_name,
+            routing_group,
+            dynamo_router_protocol::worker::WorkerWithDpRank::new(worker_id, dp_rank),
+        )
+        .map_err(to_pyerr)?;
+        Ok(Self {
+            endpoint: publisher.endpoint().to_string(),
+            inner: std::sync::Mutex::new(Some(publisher)),
+        })
+    }
+
+    #[getter]
+    fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    fn mark_prefill_completed(&self, request_id: &str) -> PyResult<()> {
+        if let Some(publisher) = self.publisher().as_mut() {
+            publisher
+                .mark_prefill_completed(request_id)
+                .map_err(to_pyerr)?;
+        }
+        Ok(())
+    }
+
+    fn free(&self, request_id: &str) -> PyResult<()> {
+        if let Some(publisher) = self.publisher().as_mut() {
+            publisher.free(request_id).map_err(to_pyerr)?;
+        }
+        Ok(())
+    }
+
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        let publisher = self.publisher().take();
+        // Dropping the publisher terminates its ZMQ context, which can block.
+        py.detach(move || drop(publisher));
+        Ok(())
+    }
+}
 
 const MAX_RESPONSE_BUFFER_SIZE: usize = tokio::sync::Semaphore::MAX_PERMITS;
 
@@ -209,6 +292,16 @@ struct KvIndexerCli {
     #[arg(long, default_value = "default")]
     routing_group: String,
 
+    /// Initial workers registered via --workers derive multimodal pad values from
+    /// engine identities (SGLang after sgl-project/sglang#43043)
+    #[arg(long)]
+    engine_owned_mm_identity: bool,
+
+    /// Initial workers registered via --workers send one remove per block however
+    /// many times they stored it (SGLang), so repeated stores are not counted
+    #[arg(long)]
+    idempotent_stores: bool,
+
     /// Legacy compatibility input; accepted but ignored
     #[arg(long = "tenant-id", default_value = "default", hide = true)]
     _tenant_id: String,
@@ -258,6 +351,8 @@ where
             workers: cli.workers,
             model_name: cli.model_name,
             routing_group: cli.routing_group,
+            engine_owned_mm_identity: cli.engine_owned_mm_identity,
+            idempotent_stores: cli.idempotent_stores,
             peers: cli.peers,
             access_log: cli.access_log,
             trace_id_header,
@@ -371,6 +466,11 @@ struct SelectServiceCli {
     /// Comma-separated ZMQ PUB endpoints for peer selectors
     #[arg(long, value_delimiter = ',', requires = "replica_sync_port")]
     replica_sync_peers: Vec<String>,
+
+    /// Pin each session id (`session_id` on the request) to the worker that
+    /// served it for this many seconds after its last request
+    #[arg(long)]
+    session_affinity_ttl_secs: Option<f64>,
 
     /// Seconds an unclaimed pending selection lives before eviction
     #[arg(long)]
@@ -520,7 +620,7 @@ where
 #[cfg(feature = "select-service")]
 pub(crate) fn run_select_service_cli<I, T>(
     args: I,
-    policy_registry: WorkerSelectionPolicyRegistry,
+    policy_registry: RouterPluginRegistry,
 ) -> anyhow::Result<()>
 where
     I: IntoIterator<Item = T>,
@@ -554,6 +654,11 @@ where
         indexer_peers: cli.indexer_peers,
         replica_sync_port: cli.replica_sync_port,
         replica_sync_peers: cli.replica_sync_peers,
+        session_affinity_ttl: cli
+            .session_affinity_ttl_secs
+            .map(session_affinity_ttl_from_secs)
+            .transpose()
+            .map_err(anyhow::Error::msg)?,
         kv_router_config,
         selection_cache: selection_cache_config_from_overrides(
             cli.selection_cache_ttl_secs,
@@ -567,6 +672,48 @@ where
     rt.block_on(selection::run_server(config.port, service))
 }
 
+/// Depythonize a prompt-carrying request dict. `token_ids` is read by [`extract_token_ids`]
+/// rather than pythonize, whose per-element serde path costs several times more per token,
+/// all of it on the calling thread under the GIL.
+#[cfg(feature = "select-service")]
+fn depythonize_prompt_request<T: serde::de::DeserializeOwned>(
+    request: &Bound<'_, PyAny>,
+    prompt: impl FnOnce(&mut T) -> &mut PromptRequest,
+) -> PyResult<T> {
+    let invalid = |e: pythonize::PythonizeError| PyValueError::new_err(e.to_string());
+    let Ok(dict) = request.cast::<pyo3::types::PyDict>() else {
+        return depythonize(request).map_err(invalid);
+    };
+    let Some(tokens) = dict
+        .get_item("token_ids")?
+        .filter(|tokens| !tokens.is_none())
+    else {
+        return depythonize(request).map_err(invalid);
+    };
+    let token_ids = extract_token_ids(&tokens)?;
+    let rest = dict.copy()?;
+    rest.del_item("token_ids")?;
+    let mut req: T = depythonize(rest.as_any()).map_err(invalid)?;
+    prompt(&mut req).token_ids = Some(token_ids);
+    Ok(req)
+}
+
+/// `token_ids` as `Vec<u32>`. An exact `list` of `int`s is read by index with borrowed
+/// items, skipping the per-element iterator and refcount work of pyo3's generic
+/// conversion, which costs more than converting the ints at prompt sizes. Everything
+/// else (list subclasses, whose `__iter__` the generic conversion honors; other
+/// sequences; any element the fast read declines) takes the generic conversion, so
+/// accepted inputs and errors are unchanged.
+#[cfg(feature = "select-service")]
+fn extract_token_ids(tokens: &Bound<'_, PyAny>) -> PyResult<Vec<u32>> {
+    let generic = || {
+        tokens
+            .extract::<Vec<u32>>()
+            .map_err(|e| PyValueError::new_err(format!("token_ids: {e}")))
+    };
+    super::py_convert::read_exact_u32_list(tokens).map_or_else(generic, Ok)
+}
+
 /// Map a [`SelectionError`] to a Python exception: invalid input becomes a
 /// `ValueError`, anything else a `SelectionServiceError` carrying `kind` and
 /// `status_code`.
@@ -578,7 +725,7 @@ fn selection_to_pyerr(err: SelectionError) -> PyErr {
     let message = err.to_string();
     let kind = err.kind();
     let status_code = err.status_code();
-    Python::with_gil(|py| {
+    Python::attach(|py| {
         let pyerr = crate::errors::SelectionServiceError::new_err(message);
         let value = pyerr.value(py);
         let _ = value.setattr("kind", kind);
@@ -612,7 +759,7 @@ fn selection_cache_config_from_overrides(
 /// Bounds for the in-flight selection cache. Each field defaults to the
 /// service default when omitted.
 #[cfg(feature = "select-service")]
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, Default)]
 pub(crate) struct SelectionCacheConfig {
     inner: RsSelectionCacheConfig,
@@ -630,6 +777,22 @@ impl SelectionCacheConfig {
     }
 }
 
+fn session_affinity_ttl_from_secs(ttl: f64) -> Result<Duration, String> {
+    if !(1.0..=MAX_SESSION_AFFINITY_TTL_SECS as f64).contains(&ttl) {
+        return Err(format!(
+            "session_affinity_ttl_secs must be between 1 and {MAX_SESSION_AFFINITY_TTL_SECS}"
+        ));
+    }
+    Ok(Duration::from_secs_f64(ttl))
+}
+
+/// Range check for a whole-second TTL; `None` passes.
+pub(crate) fn check_session_affinity_ttl_secs(ttl: Option<u64>) -> PyResult<()> {
+    ttl.map(|ttl| session_affinity_ttl_from_secs(ttl as f64).map_err(PyValueError::new_err))
+        .transpose()?;
+    Ok(())
+}
+
 /// In-process handle to a managed Dynamo `SelectionService`.
 #[cfg(feature = "select-service")]
 #[pyclass]
@@ -638,11 +801,36 @@ pub(crate) struct SelectionService {
 }
 
 #[cfg(feature = "select-service")]
+#[pyclass]
+pub(crate) struct SessionBindingStream {
+    updates: Arc<selection::SessionBindingUpdates>,
+}
+
+#[cfg(feature = "select-service")]
+#[pymethods]
+impl SessionBindingStream {
+    fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __anext__<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        let updates = self.updates.clone();
+        crate::future_into_py(py, async move {
+            let events = updates.recv_many().await.ok_or_else(|| {
+                pyo3::exceptions::PyStopAsyncIteration::new_err("selection service shut down")
+            })?;
+            Python::attach(|py| pythonize(py, &events).map(|o| o.unbind()).map_err(to_pyerr))
+        })
+    }
+}
+
+#[cfg(feature = "select-service")]
 #[pymethods]
 impl SelectionService {
     /// Create a selection service. `indexer_threads` sizes the KV indexer pool.
     #[new]
-    #[pyo3(signature = (*, indexer_threads = 4, indexer_peers = None, replica_sync_port = None, replica_sync_peers = None, selection_cache = None))]
+    #[pyo3(signature = (*, indexer_threads = 4, indexer_peers = None, replica_sync_port = None, replica_sync_peers = None, selection_cache = None, session_affinity_ttl_secs = None, session_affinity_mode = "hard", session_replication_writer_id = None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         indexer_threads: usize,
@@ -650,7 +838,13 @@ impl SelectionService {
         replica_sync_port: Option<u16>,
         replica_sync_peers: Option<Vec<String>>,
         selection_cache: Option<SelectionCacheConfig>,
+        session_affinity_ttl_secs: Option<f64>,
+        session_affinity_mode: &str,
+        session_replication_writer_id: Option<u64>,
     ) -> PyResult<Self> {
+        let session_affinity_mode = session_affinity_mode
+            .parse::<RsSessionAffinityMode>()
+            .map_err(PyValueError::new_err)?;
         let replica_sync_peers = replica_sync_peers.unwrap_or_default();
         if replica_sync_port.is_none() && !replica_sync_peers.is_empty() {
             return Err(PyValueError::new_err(
@@ -668,12 +862,21 @@ impl SelectionService {
         )
         .indexer_threads(indexer_threads)
         .indexer_peers(indexer_peers.unwrap_or_default())
-        .selection_cache(selection_cache.unwrap_or_default().inner);
+        .selection_cache(selection_cache.unwrap_or_default().inner)
+        .session_affinity_mode(session_affinity_mode);
         if let Some(port) = replica_sync_port {
             builder = builder.replica_sync(port, replica_sync_peers);
         }
+        if let Some(ttl) = session_affinity_ttl_secs {
+            builder = builder.session_affinity(
+                session_affinity_ttl_from_secs(ttl).map_err(PyValueError::new_err)?,
+            );
+        }
+        if let Some(writer_id) = session_replication_writer_id {
+            builder = builder.session_binding_replication(writer_id);
+        }
         let inner = py
-            .allow_threads(|| pyo3_async_runtimes::tokio::get_runtime().block_on(builder.build()))
+            .detach(|| crate::bridge_runtime().block_on(builder.build()))
             .map_err(to_pyerr)?;
         Ok(Self {
             inner: Arc::new(inner),
@@ -687,26 +890,46 @@ impl SelectionService {
     /// dropped. Idempotent, and also run automatically on drop.
     fn shutdown(&self, py: Python<'_>) {
         let service = Arc::clone(&self.inner);
-        py.allow_threads(|| pyo3_async_runtimes::tokio::get_runtime().block_on(service.shutdown()));
+        py.detach(|| crate::bridge_runtime().block_on(service.shutdown()));
+    }
+
+    /// Session bindings this replica commits or refreshes, for the host to
+    /// broadcast to its peers. Ends when the service shuts down.
+    fn session_binding_updates(&self) -> PyResult<SessionBindingStream> {
+        Ok(SessionBindingStream {
+            updates: Arc::new(
+                self.inner
+                    .session_binding_updates()
+                    .map_err(selection_to_pyerr)?,
+            ),
+        })
+    }
+
+    fn apply_session_binding(&self, py: Python<'_>, update: Py<PyAny>) -> PyResult<()> {
+        let event =
+            depythonize(update.bind(py)).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        self.inner
+            .apply_session_binding(event)
+            .map_err(selection_to_pyerr)
     }
 
     /// Await service shutdown without blocking the Python event loop.
     fn shutdown_async<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let service = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             service.shutdown().await;
             Ok(())
         })
     }
 
     /// Upsert a worker and subscribe to its live KV events via each `kv_events_endpoints`.
-    fn upsert_worker<'p>(&self, py: Python<'p>, worker: PyObject) -> PyResult<Bound<'p, PyAny>> {
+    fn upsert_worker<'p>(&self, py: Python<'p>, worker: Py<PyAny>) -> PyResult<Bound<'p, PyAny>> {
         let req: WorkerRequest =
             depythonize(worker.bind(py)).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let core = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let record = core.upsert_worker(req).await.map_err(selection_to_pyerr)?;
-            Python::with_gil(|py| pythonize(py, &record).map(|o| o.unbind()).map_err(to_pyerr))
+            Python::attach(|py| pythonize(py, &record).map(|o| o.unbind()).map_err(to_pyerr))
         })
     }
 
@@ -715,29 +938,29 @@ impl SelectionService {
         &self,
         py: Python<'p>,
         worker_id: u64,
-        patch: PyObject,
+        patch: Py<PyAny>,
     ) -> PyResult<Bound<'p, PyAny>> {
         let patch: WorkerPatchRequest =
             depythonize(patch.bind(py)).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let service = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let record = service
                 .patch_worker(worker_id, patch)
                 .await
                 .map_err(selection_to_pyerr)?;
-            Python::with_gil(|py| pythonize(py, &record).map(|o| o.unbind()).map_err(to_pyerr))
+            Python::attach(|py| pythonize(py, &record).map(|o| o.unbind()).map_err(to_pyerr))
         })
     }
 
     /// Remove a worker and tear down its KV-event listener.
     fn delete_worker<'p>(&self, py: Python<'p>, worker_id: u64) -> PyResult<Bound<'p, PyAny>> {
         let core = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let record = core
                 .delete_worker(worker_id)
                 .await
                 .map_err(selection_to_pyerr)?;
-            Python::with_gil(|py| pythonize(py, &record).map(|o| o.unbind()).map_err(to_pyerr))
+            Python::attach(|py| pythonize(py, &record).map(|o| o.unbind()).map_err(to_pyerr))
         })
     }
 
@@ -748,7 +971,7 @@ impl SelectionService {
         py: Python<'_>,
         model_name: Option<String>,
         routing_group: Option<String>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let workers = self
             .inner
             .list_workers(model_name.as_deref(), routing_group.as_deref());
@@ -758,31 +981,32 @@ impl SelectionService {
     }
 
     /// Readiness: whether at least one worker is schedulable, plus catalog state.
-    fn ready(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn ready(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         pythonize(py, &self.inner.ready())
             .map(|o| o.unbind())
             .map_err(to_pyerr)
     }
 
     /// Per-worker KV-overlap scores for a prompt (dict, see `OverlapScoresRequest`).
-    fn overlap_scores<'p>(&self, py: Python<'p>, request: PyObject) -> PyResult<Bound<'p, PyAny>> {
-        let req: OverlapScoresRequest =
-            depythonize(request.bind(py)).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    fn overlap_scores<'p>(&self, py: Python<'p>, request: Py<PyAny>) -> PyResult<Bound<'p, PyAny>> {
+        let req = depythonize_prompt_request::<OverlapScoresRequest>(request.bind(py), |req| {
+            &mut req.prompt
+        })?;
         let core = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let resp = core.overlap_scores(req).await.map_err(selection_to_pyerr)?;
-            Python::with_gil(|py| pythonize(py, &resp).map(|o| o.unbind()).map_err(to_pyerr))
+            Python::attach(|py| pythonize(py, &resp).map(|o| o.unbind()).map_err(to_pyerr))
         })
     }
 
     /// Select the best worker by KV-overlap + load, no booking (dict, see `SelectRequest`).
-    fn select<'p>(&self, py: Python<'p>, request: PyObject) -> PyResult<Bound<'p, PyAny>> {
-        let req: SelectRequest =
-            depythonize(request.bind(py)).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    fn select<'p>(&self, py: Python<'p>, request: Py<PyAny>) -> PyResult<Bound<'p, PyAny>> {
+        let req =
+            depythonize_prompt_request::<SelectRequest>(request.bind(py), |req| &mut req.prompt)?;
         let core = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let resp = core.select(req).await.map_err(selection_to_pyerr)?;
-            Python::with_gil(|py| pythonize(py, &resp).map(|o| o.unbind()).map_err(to_pyerr))
+            Python::attach(|py| pythonize(py, &resp).map(|o| o.unbind()).map_err(to_pyerr))
         })
     }
 
@@ -790,17 +1014,18 @@ impl SelectionService {
     fn select_and_reserve<'p>(
         &self,
         py: Python<'p>,
-        request: PyObject,
+        request: Py<PyAny>,
     ) -> PyResult<Bound<'p, PyAny>> {
-        let req: SelectAndReserveRequest =
-            depythonize(request.bind(py)).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let req = depythonize_prompt_request::<SelectAndReserveRequest>(request.bind(py), |req| {
+            &mut req.prompt
+        })?;
         let core = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let resp = core
                 .select_and_reserve(req)
                 .await
                 .map_err(selection_to_pyerr)?;
-            Python::with_gil(|py| pythonize(py, &resp).map(|o| o.unbind()).map_err(to_pyerr))
+            Python::attach(|py| pythonize(py, &resp).map(|o| o.unbind()).map_err(to_pyerr))
         })
     }
 
@@ -809,17 +1034,18 @@ impl SelectionService {
     fn create_reservation<'p>(
         &self,
         py: Python<'p>,
-        request: PyObject,
+        request: Py<PyAny>,
     ) -> PyResult<Bound<'p, PyAny>> {
-        let req: ReservationRequest =
-            depythonize(request.bind(py)).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let req = depythonize_prompt_request::<ReservationRequest>(request.bind(py), |req| {
+            &mut req.prompt
+        })?;
         let core = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let resp = core
                 .create_reservation(req)
                 .await
                 .map_err(selection_to_pyerr)?;
-            Python::with_gil(|py| pythonize(py, &resp).map(|o| o.unbind()).map_err(to_pyerr))
+            Python::attach(|py| pythonize(py, &resp).map(|o| o.unbind()).map_err(to_pyerr))
         })
     }
 
@@ -830,7 +1056,7 @@ impl SelectionService {
         selection_id: String,
     ) -> PyResult<Bound<'p, PyAny>> {
         let core = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             core.prefill_complete(&selection_id)
                 .await
                 .map_err(selection_to_pyerr)?;
@@ -853,7 +1079,7 @@ impl SelectionService {
         selection_id: String,
     ) -> PyResult<Bound<'p, PyAny>> {
         let core = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             core.free_reservation(&selection_id)
                 .await
                 .map_err(selection_to_pyerr)?;
@@ -862,30 +1088,46 @@ impl SelectionService {
     }
 
     /// Current per-model active load (pending counts + per-worker potential loads).
+    ///
+    /// Each model entry also has `expired_requests`, the requests removed by expiry since
+    /// the service started. A worker row with an active request also has
+    /// `oldest_request_age_secs`. Treat that key as optional: the age is read after the
+    /// counts, so a request that finishes in between leaves it out.
+    ///
+    /// Each call reads every active request, so its cost grows with their number: poll it,
+    /// do not call it once per request. The call blocks its thread for that read; from an
+    /// event loop, run it with `asyncio.to_thread`.
     #[pyo3(signature = (*, model_name = None, routing_group = None))]
     fn loads(
         &self,
         py: Python<'_>,
         model_name: Option<String>,
         routing_group: Option<String>,
-    ) -> PyResult<PyObject> {
-        let loads = self
-            .inner
-            .loads(model_name.as_deref(), routing_group.as_deref());
+    ) -> PyResult<Py<PyAny>> {
+        // The age scan walks every active request: release the GIL for it.
+        let loads = py.detach(|| {
+            self.inner
+                .inspect_loads(model_name.as_deref(), routing_group.as_deref())
+        });
         pythonize(py, &loads).map(|o| o.unbind()).map_err(to_pyerr)
     }
 
     /// Per-worker potential loads for a prompt, without booking (dict, see `PotentialLoadsRequest`).
-    fn potential_loads<'p>(&self, py: Python<'p>, request: PyObject) -> PyResult<Bound<'p, PyAny>> {
-        let req: PotentialLoadsRequest =
-            depythonize(request.bind(py)).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    fn potential_loads<'p>(
+        &self,
+        py: Python<'p>,
+        request: Py<PyAny>,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        let req = depythonize_prompt_request::<PotentialLoadsRequest>(request.bind(py), |req| {
+            &mut req.prompt
+        })?;
         let core = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let resp = core
                 .potential_loads(req)
                 .await
                 .map_err(selection_to_pyerr)?;
-            Python::with_gil(|py| pythonize(py, &resp).map(|o| o.unbind()).map_err(to_pyerr))
+            Python::attach(|py| pythonize(py, &resp).map(|o| o.unbind()).map_err(to_pyerr))
         })
     }
 
@@ -896,7 +1138,7 @@ impl SelectionService {
         endpoint: String,
     ) -> PyResult<Bound<'p, PyAny>> {
         let service = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             service
                 .register_replica_peer(endpoint)
                 .await
@@ -911,7 +1153,7 @@ impl SelectionService {
         endpoint: String,
     ) -> PyResult<Bound<'p, PyAny>> {
         let service = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             service
                 .deregister_replica_peer(endpoint)
                 .await
@@ -924,12 +1166,48 @@ impl SelectionService {
         self.inner.list_replica_peers()
     }
 
+    /// Subscribe to a worker's prefill and request completion events.
+    /// Returns `true` if the subscription was added.
+    fn register_worker_publisher<'p>(
+        &self,
+        py: Python<'p>,
+        endpoint: String,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        let service = Arc::clone(&self.inner);
+        crate::future_into_py(py, async move {
+            service
+                .register_worker_publisher(endpoint)
+                .await
+                .map_err(to_pyerr)
+        })
+    }
+
+    /// Unsubscribe from a worker publisher. Returns `true` if the subscription was removed.
+    fn deregister_worker_publisher<'p>(
+        &self,
+        py: Python<'p>,
+        endpoint: String,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        let service = Arc::clone(&self.inner);
+        crate::future_into_py(py, async move {
+            service
+                .deregister_worker_publisher(endpoint)
+                .await
+                .map_err(to_pyerr)
+        })
+    }
+
+    /// List subscribed worker publishers.
+    fn list_worker_publishers(&self) -> Vec<String> {
+        self.inner.list_worker_publishers()
+    }
+
     /// Export the current indexer state in the standalone `/dump` shape.
     fn indexer_snapshot<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let service = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let snapshot = service.indexer_snapshot().await;
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 pythonize(py, &snapshot)
                     .map(|o| o.unbind())
                     .map_err(to_pyerr)
@@ -944,7 +1222,7 @@ impl SelectionService {
         peers: Vec<String>,
     ) -> PyResult<Bound<'p, PyAny>> {
         let service = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             service
                 .recover_indexer_from_peers(&peers)
                 .await
@@ -959,9 +1237,12 @@ mod selection_service_lifecycle_tests {
 
     #[test]
     fn idempotent_shutdown() {
-        let service =
-            Python::with_gil(|py| SelectionService::new(py, 1, None, None, None, None)).unwrap();
-        Python::with_gil(|py| {
+        pyo3::Python::initialize();
+        let service = Python::attach(|py| {
+            SelectionService::new(py, 1, None, None, None, None, None, "hard", None)
+        })
+        .unwrap();
+        Python::attach(|py| {
             service.shutdown(py);
             service.shutdown(py);
         });
@@ -1021,7 +1302,7 @@ pub fn compute_block_hash_for_seq_py(
 
 #[pyclass]
 pub(crate) struct WorkerMetricsPublisher {
-    inner: Arc<llm_rs::kv_router::publisher::WorkerMetricsPublisher>,
+    inner: Arc<dynamo_backend_common::kv_publisher::WorkerMetricsPublisher>,
 }
 
 #[pymethods]
@@ -1029,7 +1310,7 @@ impl WorkerMetricsPublisher {
     #[new]
     fn new() -> PyResult<Self> {
         let inner =
-            llm_rs::kv_router::publisher::WorkerMetricsPublisher::new().map_err(to_pyerr)?;
+            dynamo_backend_common::kv_publisher::WorkerMetricsPublisher::new().map_err(to_pyerr)?;
         Ok(Self {
             inner: inner.into(),
         })
@@ -1043,7 +1324,7 @@ impl WorkerMetricsPublisher {
     ) -> PyResult<Bound<'p, PyAny>> {
         let rs_publisher = self.inner.clone();
         let rs_endpoint = endpoint.inner;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             rs_publisher
                 .create_endpoint(rs_endpoint)
                 .await
@@ -1073,14 +1354,14 @@ impl WorkerMetricsPublisher {
 
 #[pyclass]
 pub(crate) struct MultimodalEmbeddingCachePublisher {
-    inner: Arc<llm_rs::kv_router::publisher::MultimodalEmbeddingCachePublisher>,
+    inner: Arc<dynamo_backend_common::kv_publisher::MultimodalEmbeddingCachePublisher>,
 }
 
 #[pymethods]
 impl MultimodalEmbeddingCachePublisher {
     #[new]
     fn new() -> Self {
-        let inner = llm_rs::kv_router::publisher::MultimodalEmbeddingCachePublisher::new();
+        let inner = dynamo_backend_common::kv_publisher::MultimodalEmbeddingCachePublisher::new();
         Self {
             inner: inner.into(),
         }
@@ -1094,7 +1375,7 @@ impl MultimodalEmbeddingCachePublisher {
     ) -> PyResult<Bound<'p, PyAny>> {
         let rs_publisher = self.inner.clone();
         let rs_endpoint = endpoint.inner;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             rs_publisher
                 .create_endpoint(rs_endpoint)
                 .await
@@ -1113,7 +1394,7 @@ impl MultimodalEmbeddingCachePublisher {
 
 #[pyclass]
 pub(crate) struct KvEventPublisher {
-    inner: Arc<llm_rs::kv_router::publisher::KvEventPublisher>,
+    inner: Arc<dynamo_backend_common::kv_publisher::KvEventPublisher>,
     kv_block_size: usize,
     dp_rank: DpRank,
     warning_count: Arc<AtomicU32>,
@@ -1152,7 +1433,7 @@ impl KvEventPublisher {
     /// engine without going through the Python-side `__init__` (which
     /// requires an `Endpoint` and rebuilds the publisher from scratch).
     pub(crate) fn from_arc(
-        inner: Arc<llm_rs::kv_router::publisher::KvEventPublisher>,
+        inner: Arc<dynamo_backend_common::kv_publisher::KvEventPublisher>,
         dp_rank: DpRank,
     ) -> Self {
         let kv_block_size = inner.kv_block_size() as usize;
@@ -1248,8 +1529,13 @@ impl KvEventPublisher {
     ///         does not change the endpoint used for request routing.
     ///     video_token_id: Optional model video-placeholder token used to
     ///         normalize vLLM KV events for exact MM routing.
+    ///     engine_owned_mm_identity: The source uses SGLang's wide multimodal pad
+    ///         format (after sgl-project/sglang#43043), including for caller hashes,
+    ///         so every event token at or above 1,000,000 is excluded from the
+    ///         index. Otherwise only values that do not fit in 32 bits are.
+    ///     idempotent_stores: Do not refcount repeated stores. Set for SGLang.
     #[new]
-    #[pyo3(signature = (endpoint, worker_id=None, kv_block_size=0, dp_rank=0, enable_local_indexer=false, zmq_endpoint=None, zmq_topic=None, batching_timeout_ms=llm_rs::kv_router::publisher::DEFAULT_BATCHING_TIMEOUT_MS, image_token_id=None, kv_state_endpoint=None, video_token_id=None))]
+    #[pyo3(signature = (endpoint, worker_id=None, kv_block_size=0, dp_rank=0, enable_local_indexer=false, zmq_endpoint=None, zmq_topic=None, batching_timeout_ms=dynamo_backend_common::kv_publisher::DEFAULT_BATCHING_TIMEOUT_MS, image_token_id=None, kv_state_endpoint=None, video_token_id=None, engine_owned_mm_identity=false, idempotent_stores=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         endpoint: Endpoint,
@@ -1263,12 +1549,19 @@ impl KvEventPublisher {
         image_token_id: Option<u32>,
         kv_state_endpoint: Option<String>,
         video_token_id: Option<u32>,
+        engine_owned_mm_identity: bool,
+        idempotent_stores: bool,
     ) -> PyResult<Self> {
         let source_config = zmq_endpoint.map(|ep| KvEventSourceConfig::Zmq {
+            liveness: None,
+            expected_rank: None,
             endpoint: ep,
             topic: zmq_topic.unwrap_or_default(),
             image_token_id,
             video_token_id,
+            engine_owned_mm_identity,
+            idempotent_stores,
+            recovery: None,
         });
 
         if kv_block_size == 0 {
@@ -1276,7 +1569,7 @@ impl KvEventPublisher {
         }
 
         let inner =
-            llm_rs::kv_router::publisher::KvEventPublisher::new_with_local_indexer_and_worker_id_at(
+            dynamo_backend_common::kv_publisher::KvEventPublisher::new_with_local_indexer_and_worker_id_at(
                 endpoint.inner.clone(),
                 kv_state_endpoint
                     .as_deref()
@@ -1322,7 +1615,7 @@ impl KvEventPublisher {
             .map(depythonize_block_mm_infos)
             .transpose()?;
 
-        py.allow_threads(|| {
+        py.detach(|| {
             let event = self.stored_event(
                 inner.next_event_id(),
                 &token_ids,
@@ -1341,7 +1634,7 @@ impl KvEventPublisher {
     fn publish_removed(&self, py: Python, block_hashes: Vec<i64>) -> PyResult<()> {
         let inner = self.inner.clone();
 
-        py.allow_threads(|| {
+        py.detach(|| {
             let event = self.removed_event(inner.next_event_id(), block_hashes);
             inner.publish(event).map_err(to_pyerr)
         })
@@ -1355,7 +1648,7 @@ impl KvEventPublisher {
     fn publish_batch(&self, py: Python, events: Bound<PyAny>) -> PyResult<()> {
         let inputs = depythonize_kv_event_inputs(&events)?;
         let inner = self.inner.clone();
-        py.allow_threads(|| {
+        py.detach(|| {
             let mut converted = Vec::with_capacity(inputs.len());
             for input in inputs {
                 let event_id = inner.next_event_id();
@@ -1403,7 +1696,7 @@ impl KvEventPublisher {
 #[pyclass]
 #[derive(Clone)]
 pub(crate) struct OverlapScores {
-    inner: dynamo_kv_router::protocols::OverlapScores,
+    inner: dynamo_kv_indexer::host::OverlapScores,
 }
 
 #[pymethods]
@@ -1429,7 +1722,7 @@ enum RadixTreeRequest {
     FindMatches {
         local_block_hashes: Vec<LocalBlockHash>,
         early_exit: bool,
-        response_tx: mpsc::SyncSender<dynamo_kv_router::protocols::OverlapScores>,
+        response_tx: mpsc::SyncSender<dynamo_kv_indexer::host::OverlapScores>,
     },
     ApplyEvent {
         worker_id: WorkerId,
@@ -1464,7 +1757,7 @@ impl RadixTree {
 
         // Spawn dedicated thread with simplified sync processing
         std::thread::spawn(move || {
-            let mut radix_tree = dynamo_kv_router::indexer::RadixTree::new();
+            let mut radix_tree = dynamo_kv_indexer::host::RadixTree::new();
 
             loop {
                 match request_rx.recv() {
@@ -1495,8 +1788,7 @@ impl RadixTree {
     ) -> PyResult<OverlapScores> {
         let (response_tx, response_rx) = mpsc::sync_channel(1);
 
-        let local_block_hashes =
-            py.allow_threads(|| sequence.into_iter().map(LocalBlockHash).collect());
+        let local_block_hashes = py.detach(|| sequence.into_iter().map(LocalBlockHash).collect());
 
         let request = RadixTreeRequest::FindMatches {
             local_block_hashes,
@@ -1511,7 +1803,7 @@ impl RadixTree {
         })?;
 
         // Release GIL while waiting for response
-        let result = py.allow_threads(move || {
+        let result = py.detach(move || {
             response_rx.recv().map_err(|_| {
                 PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("RadixTree request was cancelled")
             })
@@ -1541,7 +1833,7 @@ impl RadixTree {
         })?;
 
         // Release GIL while waiting for response
-        let result = py.allow_threads(move || response_rx.recv());
+        let result = py.detach(move || response_rx.recv());
 
         result.map_err(|_| {
             PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("RadixTree request was cancelled")
@@ -1563,7 +1855,7 @@ impl RadixTree {
         })?;
 
         // Release GIL while waiting for response
-        py.allow_threads(move || {
+        py.detach(move || {
             response_rx.recv().map_err(|_| {
                 PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("RadixTree request was cancelled")
             })
@@ -1585,7 +1877,7 @@ impl RadixTree {
         })?;
 
         // Release GIL while waiting for response
-        py.allow_threads(move || {
+        py.detach(move || {
             response_rx.recv().map_err(|_| {
                 PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("RadixTree request was cancelled")
             })
@@ -1602,7 +1894,7 @@ impl RadixTree {
         })?;
 
         // Release GIL while waiting for response from dedicated thread
-        let events = py.allow_threads(move || {
+        let events = py.detach(move || {
             response_rx.recv().map_err(|_| {
                 PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
                     "Failed to receive dump tree response",
@@ -1611,7 +1903,7 @@ impl RadixTree {
         })?;
 
         // Serialize RouterEvent structs to JSON strings with GIL released
-        py.allow_threads(move || {
+        py.detach(move || {
             events
                 .into_iter()
                 .map(|event| {
@@ -1629,7 +1921,7 @@ impl RadixTree {
 
 impl RadixTree {
     fn handle_request(
-        radix_tree: &mut dynamo_kv_router::indexer::RadixTree,
+        radix_tree: &mut dynamo_kv_indexer::host::RadixTree,
         request: RadixTreeRequest,
     ) {
         match request {
@@ -1707,19 +1999,19 @@ fn infer_metric_worker_type(
         || component.to_lowercase().contains("prefill")
         || endpoint.to_lowercase().contains("prefill");
     if endpoint_is_prefill || !track_active_blocks {
-        llm_rs::discovery::WORKER_TYPE_PREFILL
+        dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL
     } else {
-        llm_rs::discovery::WORKER_TYPE_DECODE
+        dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE
     }
 }
 
 /// Keep the advertised role for existing router metadata and require the same explicit role for
 /// custom-policy dispatch. Legacy cards are ambiguous between decode and aggregated workers.
 fn advertised_and_policy_worker_roles(
-    card: &llm_rs::model_card::ModelDeploymentCard,
+    card: &dynamo_model_card::model_card::ModelDeploymentCard,
 ) -> (
-    Option<llm_rs::worker_type::WorkerType>,
-    Option<llm_rs::worker_type::WorkerType>,
+    Option<dynamo_router_protocol::worker_type::WorkerType>,
+    Option<dynamo_router_protocol::worker_type::WorkerType>,
 ) {
     (card.worker_type, card.worker_type)
 }
@@ -1746,11 +2038,12 @@ mod metric_worker_type_tests {
             .unwrap()
             .endpoint("generate".to_string());
         inner.register_endpoint_instance().await.unwrap();
-        let mut card = llm_rs::model_card::ModelDeploymentCard::with_name_only("encode-model");
-        card.worker_type = Some(llm_rs::worker_type::WorkerType::Encode);
-        card.model_input = llm_rs::model_type::ModelInput::Tokens;
-        card.model_type = llm_rs::model_type::ModelType::Chat;
-        llm_rs::local_model::register_model_card(&inner, &card)
+        let mut card =
+            dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("encode-model");
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Encode);
+        card.model_input = dynamo_model_card::model_type::ModelInput::Tokens;
+        card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+        dynamo_model_card::local_model::register_model_card(&inner, &card)
             .await
             .unwrap();
         let client = inner.client().await.unwrap();
@@ -1767,7 +2060,7 @@ mod metric_worker_type_tests {
             Some(config),
             load_threshold_config,
             None,
-            None,
+            RouterPlugins::default(),
         )
         .await
         .unwrap();
@@ -1778,29 +2071,35 @@ mod metric_worker_type_tests {
     fn preserves_prefill_fallback_before_discovery() {
         assert_eq!(
             infer_metric_worker_type("prod", "prefill-workers", "generate", true),
-            llm_rs::discovery::WORKER_TYPE_PREFILL
+            dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL
         );
         assert_eq!(
             infer_metric_worker_type("prod", "workers", "generate", false),
-            llm_rs::discovery::WORKER_TYPE_PREFILL
+            dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL
         );
         assert_eq!(
             infer_metric_worker_type("prod", "decode-workers", "generate", true),
-            llm_rs::discovery::WORKER_TYPE_DECODE
+            dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE
         );
     }
 
     #[test]
     fn requires_explicit_policy_role_for_legacy_cards() {
-        let mut card = llm_rs::model_card::ModelDeploymentCard::with_name_only("legacy");
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("legacy");
         let (advertised, policy) = advertised_and_policy_worker_roles(&card);
         assert_eq!(advertised, None);
         assert_eq!(policy, None);
 
-        card.worker_type = Some(llm_rs::worker_type::WorkerType::Decode);
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Decode);
         let (advertised, policy) = advertised_and_policy_worker_roles(&card);
-        assert_eq!(advertised, Some(llm_rs::worker_type::WorkerType::Decode));
-        assert_eq!(policy, Some(llm_rs::worker_type::WorkerType::Decode));
+        assert_eq!(
+            advertised,
+            Some(dynamo_router_protocol::worker_type::WorkerType::Decode)
+        );
+        assert_eq!(
+            policy,
+            Some(dynamo_router_protocol::worker_type::WorkerType::Decode)
+        );
     }
 
     #[tokio::test]
@@ -1811,7 +2110,7 @@ mod metric_worker_type_tests {
 
         assert_eq!(
             router.load_context().source(),
-            llm_rs::kv_router::RouterLoadSource::Encode
+            dynamo_state_sync::load::RouterLoadSource::Encode
         );
         assert!(router.load_context().monitor().is_none());
         assert!(!router.load_context().scheduler_load_sender().is_enabled());
@@ -1880,11 +2179,11 @@ async fn create_kv_router_from_endpoint(
     block_size: usize,
     kv_router_config: Option<KvRouterConfig>,
     load_threshold_config: RsLoadThresholdConfig,
-    prefill_load_estimator: Option<Arc<dyn dynamo_kv_router::PrefillLoadEstimator>>,
-    worker_selection_policy_factory: Option<WorkerSelectionPolicyFactory>,
+    prefill_load_estimator: Option<Arc<dyn dynamo_scheduler::host::PrefillLoadEstimator>>,
+    plugins: RouterPlugins,
 ) -> anyhow::Result<RsManagedKvRouter> {
     // Create ModelManager and use it to create KvRouter (ensures registration)
-    let model_manager = Arc::new(llm_rs::discovery::ModelManager::new());
+    let model_manager = Arc::new(dynamo_discovery::ModelManager::new());
     let endpoint_id = endpoint.id();
     let track_active_blocks = kv_router_config
         .as_ref()
@@ -1905,7 +2204,7 @@ async fn create_kv_router_from_endpoint(
         .as_ref()
         .map(|cfg| cfg.use_remote_indexer || cfg.serve_indexer)
         .unwrap_or(false);
-    let needs_policy_role = worker_selection_policy_factory.is_some();
+    let needs_policy_role = plugins.has_custom_worker_selection();
     let (model_name, policy_model_name, enable_eagle, worker_role, policy_worker_role, load_source) = {
         let maybe_card = if needs_model_name || needs_policy_role {
             let wait_secs: u64 = std::env::var("DYN_ROUTER_MODEL_CARD_WAIT_SECS")
@@ -1921,7 +2220,7 @@ async fn create_kv_router_from_endpoint(
                 needs_policy_role,
                 "Waiting for worker model card in discovery"
             );
-            llm_rs::discovery::wait_for_endpoint_model_card(
+            dynamo_discovery::wait_for_endpoint_model_card(
                 endpoint,
                 std::time::Duration::from_secs(wait_secs),
                 None,
@@ -1938,7 +2237,7 @@ async fn create_kv_router_from_endpoint(
                 .await?;
             instances.into_iter().find_map(|instance| {
                 instance
-                    .deserialize_model::<llm_rs::model_card::ModelDeploymentCard>()
+                    .deserialize_model::<dynamo_model_card::model_card::ModelDeploymentCard>()
                     .ok()
             })
         };
@@ -1958,7 +2257,7 @@ async fn create_kv_router_from_endpoint(
                     card.runtime_config.enable_eagle,
                     worker_role,
                     policy_worker_role,
-                    llm_rs::kv_router::RouterLoadSource::from_worker_type(
+                    dynamo_state_sync::load::RouterLoadSource::from_worker_type(
                         card.effective_worker_type(),
                     ),
                 )
@@ -1981,37 +2280,56 @@ async fn create_kv_router_from_endpoint(
                     false,
                     None,
                     None,
-                    if metric_worker_type == llm_rs::protocols::common::timing::WORKER_TYPE_PREFILL
+                    if metric_worker_type
+                        == dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_PREFILL
                     {
-                        llm_rs::kv_router::RouterLoadSource::Prefill
+                        dynamo_state_sync::load::RouterLoadSource::Prefill
                     } else {
-                        llm_rs::kv_router::RouterLoadSource::Aggregated
+                        dynamo_state_sync::load::RouterLoadSource::Aggregated
                     },
                 )
             }
         }
     };
-    #[cfg(not(feature = "custom-policy"))]
-    let _ = (policy_model_name, policy_worker_role);
 
-    let load_context = llm_rs::kv_router::RoutingLoadContext::start(
+    let load_context = dynamo_state_sync::load::RoutingLoadContext::start(
         client.clone(),
         load_source,
-        llm_rs::discovery::LoadThresholdHandle::new(load_threshold_config),
+        dynamo_state_sync::load::LoadThresholdHandle::new(load_threshold_config),
         &endpoint.component().drt().child_token(),
         None,
     )
     .await?;
 
-    #[cfg(not(feature = "custom-policy"))]
+    // Preserve the model card's role and display name, which can differ
+    // from the metric role and the routing partition name.
+    let plugins = if let Some(factory) = plugins
+        .worker_selection()
+        .filter(|_| needs_policy_role)
+        .cloned()
+    {
+        let policy_worker_role = policy_worker_role
+            .expect("a configured worker-selection policy waits for a typed model card above");
+        let policy_model_name = policy_model_name.unwrap_or_default();
+        plugins.with_worker_selection(Arc::new(move |context| {
+            factory(WorkerSelectionPolicyContext::new(
+                context.selection_config(),
+                policy_worker_role,
+                dynamo_router_protocol::identity::RoutingPartitionRef::new(
+                    &policy_model_name,
+                    dynamo_router_protocol::identity::DEFAULT_ROUTING_GROUP,
+                ),
+            ))
+        }))
+    } else {
+        plugins
+    };
+    let plugins = dynamo_router_host::plugins::RouterPluginBuilder::new(plugins);
     let kv_router = model_manager
-        .kv_chooser_for_with_selector_and_client(
+        .kv_chooser_for_with_plugins_and_client(
             client,
             block_size as u32,
-            dynamo_kv_router::DefaultWorkerSelector::new(
-                kv_router_config.clone(),
-                metric_worker_type,
-            ),
+            &plugins,
             kv_router_config,
             prefill_load_estimator,
             worker_role,
@@ -2023,43 +2341,7 @@ async fn create_kv_router_from_endpoint(
         )
         .await?;
 
-    #[cfg(feature = "custom-policy")]
-    let kv_router = {
-        let effective_config = kv_router_config.clone().unwrap_or_default();
-        let selector = worker_selection_policy_factory.map_or_else(
-            || WorkerSelectionPolicy::default(effective_config.clone(), metric_worker_type),
-            |factory| {
-                let policy_worker_role = policy_worker_role.expect(
-                    "a configured worker-selection policy waits for a typed model card above",
-                );
-                factory(
-                    &effective_config,
-                    policy_worker_role,
-                    dynamo_kv_router::RoutingPartitionRef::new(
-                        policy_model_name.as_deref().unwrap_or_default(),
-                        dynamo_kv_router::DEFAULT_ROUTING_GROUP,
-                    ),
-                )
-            },
-        );
-        model_manager
-            .kv_chooser_for_with_selector_and_client(
-                client,
-                block_size as u32,
-                selector,
-                kv_router_config,
-                prefill_load_estimator,
-                worker_role,
-                metric_worker_type,
-                model_name,
-                enable_eagle,
-                load_context.scheduler_load_sender(),
-                load_context.cancellation_token(),
-            )
-            .await?
-    };
-
-    Ok(llm_rs::kv_router::ManagedKvRouter::new(
+    Ok(dynamo_router_host::ManagedKvRouter::new(
         load_context,
         kv_router,
     ))
@@ -2073,7 +2355,7 @@ pub(crate) struct KvRouter {
 /// Attach worker_id info from the tracker to `routing_data` so it survives the
 /// Rust->Python->Rust router path to the frontend (data survives, annotations don't).
 fn inject_worker_id_from_tracker(
-    data: &mut llm_rs::protocols::common::llm_backend::LLMEngineOutput,
+    data: &mut dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
     tracker: &RequestTracker,
 ) {
     let Some(worker_info) = tracker.get_worker_info() else {
@@ -2088,7 +2370,7 @@ fn inject_worker_id_from_tracker(
 /// Attach the request's timing to `routing_data` so it survives the
 /// Rust->Python->Rust router path to the frontend (data survives, annotations don't).
 fn inject_timing_from_tracker(
-    data: &mut llm_rs::protocols::common::llm_backend::LLMEngineOutput,
+    data: &mut dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput,
     tracker: &RequestTracker,
 ) {
     data.routing_data
@@ -2102,40 +2384,29 @@ impl KvRouter {
     fn process_request_to_stream<'p>(
         py: Python<'p>,
         inner: Arc<RsRoutingHost>,
-        request: llm_rs::protocols::common::preprocessor::PreprocessedRequest,
+        request: SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
         tracker: Option<Arc<RequestTracker>>,
         response_buffer_size: usize,
+        dispatch_span: tracing::Span,
     ) -> PyResult<Bound<'p, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let single_in = SingleIn::new(request);
-            let stream = inner.generate(single_in).await.map_err(to_pyerr)?;
+        crate::future_into_py(py, async move {
+            let stream = inner
+                .generate(request)
+                .instrument(dispatch_span)
+                .await
+                .map_err(to_pyerr)?;
             let (tx, rx) =
-                tokio::sync::mpsc::channel::<RsAnnotated<PyObject>>(response_buffer_size);
+                tokio::sync::mpsc::channel::<RsAnnotated<Py<PyAny>>>(response_buffer_size);
 
             tokio::spawn(async move {
                 let mut stream = stream;
                 let mut first_item = true;
-                let mut first_token_gauges_observed = false;
 
                 while let Some(mut response) = stream.next().await {
                     if first_item {
                         first_item = false;
                         if let (Some(tracker), Some(data)) = (&tracker, &mut response.data) {
                             inject_worker_id_from_tracker(data, tracker);
-                        }
-                    }
-
-                    if !first_token_gauges_observed {
-                        let has_tokens = response
-                            .data
-                            .as_ref()
-                            .map(|d| !d.token_ids.is_empty())
-                            .unwrap_or(false);
-                        if has_tokens {
-                            if let Some(ref tracker) = tracker {
-                                tracker.observe_first_token_gauges();
-                            }
-                            first_token_gauges_observed = true;
                         }
                     }
 
@@ -2148,7 +2419,7 @@ impl KvRouter {
                     }
 
                     let response = response.map_data(|data| {
-                        Python::with_gil(|py| {
+                        Python::attach(|py| {
                             pythonize(py, &data)
                                 .map(|obj| obj.unbind())
                                 .map_err(|error| error.to_string())
@@ -2163,10 +2434,6 @@ impl KvRouter {
                         break;
                     }
                 }
-
-                if let Some(ref tracker) = tracker {
-                    tracker.observe_finish_gauges();
-                }
             });
 
             Ok(crate::AsyncResponseStream::new(rx, false))
@@ -2176,17 +2443,23 @@ impl KvRouter {
     fn dispatch_request_to_stream<'p>(
         py: Python<'p>,
         inner: Arc<RsRoutingHost>,
-        request: llm_rs::protocols::common::preprocessor::PreprocessedRequest,
+        request: SingleIn<dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest>,
         tracker: Option<Arc<RequestTracker>>,
         response_buffer_mode: ResponseBufferMode,
+        dispatch_span: tracing::Span,
     ) -> PyResult<Bound<'p, PyAny>> {
         match response_buffer_mode {
             ResponseBufferMode::Rendezvous => {
-                demand_driven::process_request_to_stream(py, inner, request, tracker)
+                demand_driven::process_request_to_stream(py, inner, request, tracker, dispatch_span)
             }
-            ResponseBufferMode::Buffered(capacity) => {
-                Self::process_request_to_stream(py, inner, request, tracker, capacity)
-            }
+            ResponseBufferMode::Buffered(capacity) => Self::process_request_to_stream(
+                py,
+                inner,
+                request,
+                tracker,
+                capacity,
+                dispatch_span,
+            ),
         }
     }
 }
@@ -2203,22 +2476,18 @@ impl KvRouter {
     /// Worker role and Prometheus metric labels come from the endpoint's model card.
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (endpoint, block_size, kv_router_config, aic_perf_config=None, session_affinity_ttl_secs=None, *, load_threshold_config=None, session_affinity_mode="hard"))]
+    #[pyo3(signature = (endpoint, block_size, kv_router_config, ais_perf_config=None, session_affinity_ttl_secs=None, *, load_threshold_config=None, session_affinity_mode="hard"))]
     fn new(
         py: Python<'_>,
         endpoint: &Endpoint,
         block_size: usize,
         kv_router_config: &super::entrypoint::KvRouterConfig,
-        aic_perf_config: Option<&AicPerfConfig>,
+        ais_perf_config: Option<&AisPerfConfig>,
         session_affinity_ttl_secs: Option<u64>,
         load_threshold_config: Option<&LoadThresholdConfig>,
         session_affinity_mode: &str,
     ) -> PyResult<Self> {
-        if session_affinity_ttl_secs.is_some_and(|ttl| !(1..=31_536_000).contains(&ttl)) {
-            return Err(PyValueError::new_err(
-                "session_affinity_ttl_secs must be between 1 and 31536000",
-            ));
-        }
+        check_session_affinity_ttl_secs(session_affinity_ttl_secs)?;
         let session_affinity_mode = session_affinity_mode
             .parse::<RsSessionAffinityMode>()
             .map_err(PyValueError::new_err)?;
@@ -2226,38 +2495,18 @@ impl KvRouter {
         let load_threshold_config = load_threshold_config
             .map(LoadThresholdConfig::as_rust)
             .unwrap_or_default();
-        let worker_selection_policy_factory =
-            crate::worker_selection_policy_factory(&kv_router_config).map_err(to_pyerr)?;
-        let prefill_load_estimator = aic_perf_config
+        let plugins = crate::router_plugins(&kv_router_config).map_err(to_pyerr)?;
+        let prefill_load_estimator = ais_perf_config
             .map(|config| {
-                Python::with_gil(|py| {
-                    create_aic_prefill_load_estimator(
-                        py,
-                        config.backend_name(),
-                        config.system(),
-                        config.model_path(),
-                        config.tp_size(),
-                        config.backend_version(),
-                        config.moe_tp_size(),
-                        config.moe_ep_size(),
-                        config.attention_dp_size(),
-                        config.gemm_dtype(),
-                        config.moe_dtype(),
-                        config.fmha_dtype(),
-                        config.kv_cache_dtype(),
-                        config.comm_dtype(),
-                        config.nextn(),
-                        config.nextn_accept_rates(),
-                    )
-                })
+                Python::attach(|py| create_ais_prefill_load_estimator(py, config.config()))
             })
             .transpose()
             .map_err(to_pyerr)?;
 
         // The initial-worker wait can be unbounded. Releasing the GIL makes it
         // supervisable from another thread, but not cancellable.
-        let runtime = pyo3_async_runtimes::tokio::get_runtime();
-        py.allow_threads(|| {
+        let runtime = crate::bridge_runtime();
+        py.detach(|| {
             runtime.block_on(async move {
                 let client = endpoint.inner.client().await.map_err(to_pyerr)?;
 
@@ -2269,30 +2518,28 @@ impl KvRouter {
                     Some(kv_router_config),
                     load_threshold_config,
                     prefill_load_estimator,
-                    worker_selection_policy_factory,
+                    plugins,
                 )
                 .await
                 .map_err(to_pyerr)?;
 
-                let push_router = rs::pipeline::PushRouter::<
-                    llm_rs::protocols::common::preprocessor::PreprocessedRequest,
-                    rs::protocols::annotated::Annotated<
-                        llm_rs::protocols::common::llm_backend::LLMEngineOutput,
-                    >,
-                >::from_client(
+                let kv_router = managed_router.router().clone();
+                let affinity = session_affinity_ttl_secs
+                    .map(|ttl| {
+                        kv_router
+                            .affinity_coordinator(Duration::from_secs(ttl), session_affinity_mode)
+                    })
+                    .transpose()
+                    .map_err(to_pyerr)?;
+                let routing_host = RsRoutingHost::builder(
                     managed_router.load_context().client().clone(),
                     rs::pipeline::network::egress::push_router::RouterMode::KV,
                 )
+                .kv_router(kv_router)
+                .load_context(managed_router.load_context().clone())
+                .affinity_coordinator(affinity)
+                .build()
                 .await
-                .map_err(to_pyerr)?;
-
-                let routing_host = RsRoutingHost::new_with_load_context(
-                    push_router,
-                    managed_router.router().clone(),
-                    managed_router.load_context().clone(),
-                    session_affinity_ttl_secs.map(Duration::from_secs),
-                    session_affinity_mode,
-                )
                 .map_err(to_pyerr)?;
 
                 Ok(Self {
@@ -2309,16 +2556,16 @@ impl KvRouter {
         py: Python<'p>,
         token_ids: Vec<u32>,
         model: String,
-        stop_conditions: Option<PyObject>,
-        sampling_options: Option<PyObject>,
-        output_options: Option<PyObject>,
-        router_config_override: Option<PyObject>,
+        stop_conditions: Option<Py<PyAny>>,
+        sampling_options: Option<Py<PyAny>>,
+        output_options: Option<Py<PyAny>>,
+        router_config_override: Option<Py<PyAny>>,
         worker_id: Option<WorkerId>,
         dp_rank: Option<DpRank>,
-        extra_args: Option<PyObject>,
-        block_mm_infos: Option<PyObject>,
-        multi_modal_data: Option<PyObject>,
-        mm_routing_info: Option<PyObject>,
+        extra_args: Option<Py<PyAny>>,
+        block_mm_infos: Option<Py<PyAny>>,
+        multi_modal_data: Option<Py<PyAny>>,
+        mm_routing_info: Option<Py<PyAny>>,
         routing_constraints: Option<RoutingConstraints>,
         response_buffer_size: isize,
     ) -> PyResult<Bound<'p, PyAny>> {
@@ -2359,32 +2606,34 @@ impl KvRouter {
             .map(|obj| depythonize_block_mm_infos(obj.bind(py)))
             .transpose()?;
 
-        let multi_modal_data: Option<llm_rs::protocols::common::preprocessor::MultimodalDataMap> =
-            if let Some(obj) = multi_modal_data {
-                Some(depythonize(obj.bind(py)).map_err(to_pyerr)?)
-            } else {
-                None
-            };
+        let multi_modal_data: Option<
+            dynamo_frontend_protocols::worker::preprocessor::MultimodalDataMap,
+        > = if let Some(obj) = multi_modal_data {
+            Some(depythonize(obj.bind(py)).map_err(to_pyerr)?)
+        } else {
+            None
+        };
 
-        let mm_routing_info: Option<llm_rs::protocols::common::preprocessor::MmRoutingInfo> =
-            if let Some(obj) = mm_routing_info {
-                Some(depythonize(obj.bind(py)).map_err(to_pyerr)?)
-            } else {
-                block_mm_infos.map(
-                    |infos| llm_rs::protocols::common::preprocessor::MmRoutingInfo {
-                        routing_token_ids: token_ids.clone(),
-                        block_mm_infos: infos,
-                        expanded_prompt_len: token_ids.len(),
-                    },
-                )
-            };
+        let mm_routing_info: Option<
+            dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo,
+        > = if let Some(obj) = mm_routing_info {
+            Some(depythonize(obj.bind(py)).map_err(to_pyerr)?)
+        } else {
+            block_mm_infos.map(|infos| {
+                dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo {
+                    routing_token_ids: token_ids.clone(),
+                    block_mm_infos: infos,
+                    expanded_prompt_len: token_ids.len(),
+                }
+            })
+        };
 
         // Create tracker to capture worker routing info from KvRouter
         let tracker = Arc::new(RequestTracker::new());
 
         // Build the PreprocessedRequest
         let mut request_builder =
-            llm_rs::protocols::common::preprocessor::PreprocessedRequest::builder();
+            dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest::builder();
         request_builder
             .model(model)
             .token_ids(token_ids)
@@ -2399,7 +2648,7 @@ impl KvRouter {
 
         // Set routing hints if worker_id or dp_rank is provided
         if worker_id.is_some() || dp_rank.is_some() || routing_constraints.is_some() {
-            let routing = llm_rs::protocols::common::preprocessor::RoutingHints {
+            let routing = dynamo_frontend_protocols::worker::preprocessor::RoutingHints {
                 backend_instance_id: worker_id,
                 dp_rank,
                 routing_constraints: routing_constraints.map(Into::into),
@@ -2414,33 +2663,36 @@ impl KvRouter {
         Self::dispatch_request_to_stream(
             py,
             self.inner.clone(),
-            request,
+            SingleIn::new(request),
             Some(tracker),
             response_buffer_size,
+            tracing::Span::none(),
         )
     }
 
-    #[pyo3(signature = (request, response_buffer_size=100))]
+    /// Generate from a preprocessed request while optionally preserving its
+    /// parent Python context across the PyO3 task boundary.
+    #[pyo3(signature = (request, response_buffer_size=100, context=None))]
     fn generate_from_request<'p>(
         &self,
         py: Python<'p>,
-        request: PyObject,
+        request: Py<PyAny>,
         response_buffer_size: isize,
+        context: Option<crate::context::Context>,
     ) -> PyResult<Bound<'p, PyAny>> {
         let response_buffer_size = validate_response_buffer_size(response_buffer_size)?;
         // Depythonize the request directly into PreprocessedRequest
-        let mut request: llm_rs::protocols::common::preprocessor::PreprocessedRequest =
+        let mut request: dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest =
             depythonize(request.bind(py)).map_err(to_pyerr)?;
 
-        // Create tracker if not already set, to capture worker routing info
-        let tracker = match request.tracker {
-            Some(ref t) => t.clone(),
-            None => {
-                let t = Arc::new(RequestTracker::new());
-                request.tracker = Some(t.clone());
-                t
-            }
-        };
+        // The tracker captures worker routing info, and carries on from the age an upstream
+        // router stamped on the request.
+        let tracker = request.ensure_tracker().clone();
+        let request = crate::create_request_context(request, &context);
+        let dispatch_span = context
+            .as_ref()
+            .map(|context| crate::get_span_for_context(context, "kv_router.generate_from_request"))
+            .unwrap_or_else(tracing::Span::none);
 
         // Use the helper method to process the request
         Self::dispatch_request_to_stream(
@@ -2449,6 +2701,7 @@ impl KvRouter {
             request,
             Some(tracker),
             response_buffer_size,
+            dispatch_span,
         )
     }
 
@@ -2458,10 +2711,10 @@ impl KvRouter {
         &self,
         py: Python<'p>,
         token_ids: Vec<u32>,
-        router_config_override: Option<PyObject>,
+        router_config_override: Option<Py<PyAny>>,
         request_id: Option<String>,
         update_indexer: bool,
-        block_mm_infos: Option<PyObject>,
+        block_mm_infos: Option<Py<PyAny>>,
         lora_name: Option<String>,
         routing_constraints: Option<RoutingConstraints>,
         strict_priority: u32,
@@ -2483,7 +2736,7 @@ impl KvRouter {
         let chooser = Arc::clone(self.inner.kv_router());
         let update_states = request_id.is_some();
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let admitted = chooser
                 .find_best_match_details_with_policy_class_admitted(
                     request_id.as_deref(),
@@ -2505,14 +2758,14 @@ impl KvRouter {
                 )
                 .await
                 .map_err(to_pyerr)?;
-            let (outcome, attempt) = admitted.into_parts();
+            let (outcome, booking) = admitted.into_parts();
             let (best_worker, overlap_blocks) = match outcome {
-                llm_rs::kv_router::FindBestMatchOutcome::Routed {
+                dynamo_router_host::FindBestMatchOutcome::Routed {
                     worker,
                     overlap_blocks,
                     ..
                 } => (worker, overlap_blocks),
-                llm_rs::kv_router::FindBestMatchOutcome::QueueRejected { rejection } => {
+                dynamo_router_host::FindBestMatchOutcome::QueueRejected { rejection } => {
                     return Err(crate::errors::queue_rejection_to_pyerr(rejection));
                 }
             };
@@ -2541,19 +2794,9 @@ impl KvRouter {
                 None
             };
 
-            if let Some(request_id) = request_id {
-                let AdmissionAttempt::Tracked(attempt_id) = attempt else {
-                    return Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
-                        "tracked admission returned no attempt identity",
-                    ));
-                };
+            if let Some(booking) = booking {
                 chooser
-                    .enroll_public_request_attempt(
-                        request_id,
-                        best_worker,
-                        attempt_id,
-                        routing_decision,
-                    )
+                    .enroll_public_request_attempt(booking, routing_decision)
                     .await
                     .map_err(to_pyerr)?;
             } else if let Some(tokens_with_hashes) = routing_decision {
@@ -2575,7 +2818,7 @@ impl KvRouter {
     ) -> PyResult<Bound<'p, PyAny>> {
         let chooser = Arc::clone(self.inner.kv_router());
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             chooser
                 .mark_prefill_completed(&request_id)
                 .await
@@ -2588,7 +2831,7 @@ impl KvRouter {
     fn free<'p>(&self, py: Python<'p>, request_id: String) -> PyResult<Bound<'p, PyAny>> {
         let chooser = Arc::clone(self.inner.kv_router());
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             chooser.free(&request_id).await.map_err(to_pyerr)?;
             Ok(())
         })
@@ -2599,7 +2842,7 @@ impl KvRouter {
         &self,
         py: Python<'p>,
         token_ids: Vec<u32>,
-        block_mm_infos: Option<PyObject>,
+        block_mm_infos: Option<Py<PyAny>>,
         lora_name: Option<String>,
         cache_namespace: Option<String>,
     ) -> PyResult<Bound<'p, PyAny>> {
@@ -2608,7 +2851,7 @@ impl KvRouter {
             .transpose()?;
         let chooser = Arc::clone(self.inner.kv_router());
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let loads = chooser
                 .get_potential_loads(
                     &token_ids,
@@ -2622,7 +2865,7 @@ impl KvRouter {
 
             // Return loads without aggregation - each (worker_id, dp_rank) pair is a separate entry
             // Use pythonize to convert Vec<PotentialLoad> to Python list of dicts
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 pythonize(py, &loads)
                     .map(|obj| obj.unbind())
                     .map_err(to_pyerr)
@@ -2636,29 +2879,23 @@ impl KvRouter {
         &self,
         py: Python<'p>,
         token_ids: Vec<u32>,
-        router_config_override: Option<PyObject>,
-        block_mm_infos: Option<PyObject>,
+        router_config_override: Option<Py<PyAny>>,
+        block_mm_infos: Option<Py<PyAny>>,
         lora_name: Option<String>,
         include_shared: bool,
         cache_namespace: Option<String>,
     ) -> PyResult<Bound<'p, PyAny>> {
-        let router_config_override = if let Some(obj) = router_config_override {
-            let override_config: RouterConfigOverride =
-                depythonize(obj.bind(py)).map_err(to_pyerr)?;
-            Some(override_config)
-        } else {
-            None
-        };
+        // Retain the Python argument for existing callers; raw overlaps have no score weights.
+        let _ = router_config_override;
         let block_mm_infos = block_mm_infos
             .map(|obj| depythonize_block_mm_infos(obj.bind(py)))
             .transpose()?;
         let chooser = Arc::clone(self.inner.kv_router());
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let scores = chooser
                 .get_overlap_scores(
                     &token_ids,
-                    router_config_override.as_ref(),
                     block_mm_infos.as_deref(),
                     lora_name.as_deref(),
                     cache_namespace.as_deref(),
@@ -2667,7 +2904,7 @@ impl KvRouter {
                 .await
                 .map_err(to_pyerr)?;
 
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 pythonize(py, &scores)
                     .map(|obj| obj.unbind())
                     .map_err(to_pyerr)
@@ -2679,7 +2916,7 @@ impl KvRouter {
     fn dump_events<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
         let chooser = Arc::clone(self.inner.kv_router());
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::future_into_py(py, async move {
             let events = chooser.dump_events().await.map_err(to_pyerr)?;
             // Serialize to JSON string
             let json_str = serde_json::to_string(&events).map_err(to_pyerr)?;
