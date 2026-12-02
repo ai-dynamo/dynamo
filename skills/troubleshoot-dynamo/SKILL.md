@@ -47,15 +47,15 @@ run cluster probes. Name the correct sibling skill, explain why
 ## Safety And Read-Only Guardrails
 
 - Strictly read-only: NEVER execute mutating `kubectl` or `helm` commands (`apply`, `patch`, `delete`, `create`, `edit`, `scale`, `rollout restart`, `helm install`, `helm upgrade`, or `helm uninstall`). Propose remediation commands in the report for the user to review and run.
-- Use `scripts/collect_dynamo_debug_bundle.py` as the ONLY cluster collection path. Do not run ad-hoc secret-risky shell sweeps.
-- Never inspect Kubernetes `Secret` objects, `~/.kube/config`, `/var/run/secrets`, `/proc`, or run `env` or `printenv`. Never print Hugging Face tokens or credentials.
+- Use `scripts/collect_dynamo_debug_bundle.py` as the only Kubernetes cluster collection path. Do not run ad-hoc secret-risky shell sweeps; bounded read-only endpoint checks (`/v1/models` and one bounded test request in steps 5 through 7) remain permitted when diagnosing running-pod API failures.
+- Never inspect Kubernetes `Secret` objects, cluster credential files, mounted service-account token paths, `/proc`, or run `env` or `printenv`. Never print Hugging Face tokens or credentials.
 - If `kubectl` or cluster access is unavailable in this environment, stop probing the host immediately, state the access blocker honestly, classify the failure from the user's symptoms using `references/failure-decision-tree.md`, give the exact `collect_dynamo_debug_bundle.py` command to run on the operator machine, and fill out every field of the Mandatory Output Template below.
 
 ## Instructions
 
 ### 1. Collect A Read-Only Bundle
 
-Use `scripts/collect_dynamo_debug_bundle.py` as the sole collection path:
+Use `scripts/collect_dynamo_debug_bundle.py` as the Kubernetes cluster collection path:
 
 ```bash
 python3 scripts/collect_dynamo_debug_bundle.py \
